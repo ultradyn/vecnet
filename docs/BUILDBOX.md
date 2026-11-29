@@ -5,7 +5,7 @@ Run tests and gates on a LAN build box instead of xsm. `just bb <command…>`, f
 1. picks a box (see Box choice below);
 2. rsyncs the worktree to `~/bb-src/vecnet4/<lane>/src/` on the box (lane = worktree basename, lowercased);
 3. installs the pinned toolchain on first use (about a minute, once per box);
-4. runs the command there, with output streamed and the box's cores in use;
+4. runs the command there under `build2` (8 GiB RAM, no swap, 4 CPUs), with output streamed;
 5. pulls back `SHOTS_DIR` and any source files the command wrote;
 6. exits with the command's status.
 
@@ -26,15 +26,15 @@ Commands are argv, not a shell string: use `bash -c '…'` for `||`, `&&`, pipes
 
 | On xsm | On the box |
 |---|---|
-| `build2 <cmd>` (2-core slice) | `<lane>/bb/bin/build2` (from `scripts/bb/bin`): runs `<cmd>` directly and rewrites `go … -p N` to `-p $BB_JOBS` |
-| `go … -p 2` | also rewritten to `-p $BB_JOBS` (default 8); `GOFLAGS=-p=$BB_JOBS` covers commands without `-p` |
+| `scripts/bb/bin/build2 <cmd>`: an 8 GiB / 4-CPU scope inside the host's 2-core `agent-build.slice` | the whole command runs in one 8 GiB / 4-CPU scope via `<lane>/bb/bin/build2`; `build2` calls inside it share that scope |
+| `go … -p 2` | `build2 go … -p N` is rewritten to `-p $BB_JOBS` (1–4, default 4); `GOFLAGS=-p=$BB_JOBS` covers commands without `-p` |
 | Go 1.27.1 (CachyOS) | Go 1.27.1 (upstream tarball) |
 | Node 22.23.3 | Node 22.23.3 (pinned tarball; the box's own Node is not used) |
 | Playwright from the headless-browser-screenshots skill | Playwright 1.61.1 from `scripts/bb/playwright/package-lock.json`, chromium-headless-shell 1228 |
 | python3 + jsonschema 4.26.0 | a uv-built venv with the same pins, so `validate-protocol` checks the examples |
 | Inter 4.1, JetBrains Mono 2.304 (system packages) | the same font files (byte-identical upstream releases), linked into the lane HOME for fontconfig |
 
-Everything runs under `nice -n 10` with `timeout $BB_TIMEOUT` (default 7200 s). `-race` needs cgo: pass `CGO_ENABLED=1 CC=/usr/bin/gcc`; every candidate box has gcc at `/usr/bin/gcc`.
+Everything runs under `nice -n 10` with `timeout $BB_TIMEOUT` (default 7200 s) and the `build2` caps below. `-race` needs cgo: pass `CGO_ENABLED=1 CC=/usr/bin/gcc`; every candidate box has gcc at `/usr/bin/gcc`.
 
 For the full blob/hub race gate on x-p35, allow an explicit 45-minute package
 timeout. The existing hub backfill fixtures insert 100,000 unrelated events and
@@ -69,7 +69,19 @@ The wrapper copies its own `scripts/bb` to `<lane>/bb/` on the box, so it can te
 just -f /path/to/checkout-with-bb/justfile -d /path/to/other-worktree bb go test ./...
 ```
 
-Use `BB_JOBS=<n>` to change the Go `-p` cap.
+Use `BB_JOBS=<n>` (1–4) to change the Go `-p` cap.
+
+## Resource caps (`build2`)
+
+`scripts/bb/bin/build2 <command…>` runs the command in a transient systemd user scope: `MemoryMax=8G`, `MemorySwapMax=0`, `CPUQuota=400%`, `OOMPolicy=continue`. Every process the command starts is charged to the scope, including `go test` package binaries, Node workers, Chromium and demo hubs. Inside it, `nproc`, Node's `os.availableParallelism()` and Go's `GOMAXPROCS` report 4.
+
+- **Where it applies.** The justfile prepends `scripts/bb/bin` to `PATH`, so every recipe's `build2` is the shim. `remote.sh` runs each `just bb` command through `<lane>/bb/bin/build2`. A `build2` call made from inside a build2 scope (for example `scripts/ui/lib.mjs` building the demo) runs directly and shares the outer cap.
+- **xsm.** When the user manager has `agent-build.slice`, the scope is placed in it, so the host-wide 2-core / 12 GiB limit shared by every agent still holds. The bare `build2` on xsm's `PATH` is the host helper, which has only that shared limit. Call the repo shim by path outside `just`.
+- **At the cap** the kernel OOM-kills the largest process in the scope: exit 137, or `signal: killed` for a Go test binary. `OOMPolicy=continue` keeps the runner alive to report it. `build2` also moves an unset or `/dev/shm` `TMPDIR` to disk-backed `/tmp/build2-$USER`, because tmpfs pages count against the cap.
+- **No user systemd** (no `systemd-run`, or no reachable user bus): `build2` exits 69 instead of running uncapped. Under `just bb`'s `env -i`, it derives `XDG_RUNTIME_DIR` and the bus address from `/run/user/$UID`.
+- `systemd-run` runs with `--expand-environment=no`, so `$VAR` and `${x##*/}` in arguments reach the command verbatim.
+
+Verify on a host: `scripts/bb/bin/build2 bash -c 'c=$(sed -n "s/^0:://p" /proc/self/cgroup); cat /sys/fs/cgroup$c/memory.max /sys/fs/cgroup$c/memory.swap.max /sys/fs/cgroup$c/cpu.max; nproc'` prints `8589934592`, `0`, `400000 100000`, `4`. `bash scripts/bb/remote.test.sh` checks the same caps through the `just bb` remote path.
 
 ## Lanes, locking and isolation
 

@@ -2,6 +2,10 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Recipes resolve `build2` to the repo shim (8 GiB RAM, no swap, 4 CPUs per
+# command; see AGENTS.md), ahead of any host build2.
+export PATH := justfile_directory() / "scripts/bb/bin" + ":" + env_var("PATH")
+
 default:
     @just --list
 
@@ -13,7 +17,7 @@ build:
 version:
     @echo "$(date -u +%Y.%m%d.%H%M)+$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- 2>/dev/null || echo .dirty)"
 
-# Run the test suite (two threads, via build2)
+# Run the test suite (two threads, capped by build2)
 test:
     build2 go test -p 2 ./...
 
@@ -75,12 +79,12 @@ frontier:
 # against the envelope schema (the example check needs python3 + jsonschema; skipped without it)
 validate-protocol:
     diff -u docs/protocol/envelope.schema.json internal/envelope/schema.json || { echo "internal/envelope/schema.json has drifted from docs/protocol/envelope.schema.json" >&2; exit 1; }
-    if python3 -I -c 'import jsonschema' 2>/dev/null; then python3 -I scripts/validate_examples.py docs/protocol; else echo "skip: python3 jsonschema not installed (examples are also checked by go test ./internal/envelope)"; fi
+    if python3 -I -c 'import jsonschema' 2>/dev/null; then build2 python3 -I scripts/validate_examples.py docs/protocol; else echo "skip: python3 jsonschema not installed (examples are also checked by go test ./internal/envelope)"; fi
     just validate-blob-fixtures
 
 # R2 worked examples, reference schema and CLI dependency boundary (build box only).
 validate-blob-fixtures:
-    python3 -I scripts/validate_blob_examples.py
+    build2 python3 -I scripts/validate_blob_examples.py
 
 # Show every ticket with status and type
 tickets:
@@ -220,7 +224,6 @@ npm-pack: npm-build
 dogfood:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v build2 >/dev/null || export PATH="{{justfile_directory()}}/scripts/bb/bin:$PATH"
     native="$(npm prefix -g)/lib/node_modules/vecnet/native/$(node -p 'process.platform + "-" + process.arch')"
     [ -x "$native/vecnet" ] || { echo "no npm install at $native; run: just dogfood-packed" >&2; exit 1; }
     just build
@@ -233,7 +236,6 @@ dogfood:
 dogfood-packed PREFIX="":
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v build2 >/dev/null || export PATH="{{justfile_directory()}}/scripts/bb/bin:$PATH"
     prefix="{{PREFIX}}"
     [ -n "$prefix" ] || prefix="$(npm prefix -g)"
     version="$(node -p 'require("./npm/package.json").version')"

@@ -10,7 +10,9 @@ bb_test_home="$bb_test_root/fixture home"
 bb_test_volume="$bb_test_root/physical volume"
 bb_test_base="$bb_test_volume/vecnet4"
 bb_test_lane=physical-paths
-mkdir -p "$bb_test_home" "$bb_test_base/$bb_test_lane/src"
+mkdir -p "$bb_test_home" "$bb_test_base/$bb_test_lane/src" "$bb_test_base/$bb_test_lane/bb/bin"
+# remote.sh runs every command through the lane's build2, as run.sh ships it.
+cp "$(dirname "$bb_test_wrapper")/bin/build2" "$bb_test_base/$bb_test_lane/bb/bin/build2"
 ln -s "$bb_test_volume" "$bb_test_home/bb-src"
 
 bb_test_probe='
@@ -43,11 +45,26 @@ bb_test_equal PATH "$PATH" "$bb_test_rl/bb/bin:$bb_test_tc/go/bin:$bb_test_tc/no
 bb_test_equal cwd "$(pwd -P)" "$bb_test_rl/src"
 bb_test_equal BB_JOBS "$BB_JOBS" 2
 bb_test_equal GOFLAGS "$GOFLAGS" -p=2
+bb_test_cgroup=$(sed -n "s/^0:://p" /proc/self/cgroup)
+bb_test_equal scope "${bb_test_cgroup##*/}" "build2-${bb_test_cgroup##*/build2-}"
+bb_test_equal memory.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/memory.max")" 8589934592
+bb_test_equal memory.swap.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/memory.swap.max")" 0
+bb_test_equal cpu.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/cpu.max")" "400000 100000"
+bb_test_timeout=none bb_test_pid=$$
+while [[ $bb_test_pid -gt 1 ]]; do
+  bb_test_args=$(tr "\\0" " " </proc/$bb_test_pid/cmdline)
+  if [[ $bb_test_args == "timeout --kill-after=30 "* ]]; then
+    bb_test_timeout=${bb_test_args#timeout --kill-after=30 }; bb_test_timeout=${bb_test_timeout%% *}; break
+  fi
+  bb_test_pid=$(sed -n "s/^PPid:[[:space:]]*//p" /proc/$bb_test_pid/status)
+done
+bb_test_equal BB_TIMEOUT "$BB_TIMEOUT" 45m
+bb_test_equal timeout "$bb_test_timeout" 45m
 bb_test_equal argc "$#" 3
 bb_test_equal argv "$3" "literal whitespace argument"
 printf "PASS: physical lane paths and framed argv/environment (%s assertions)\n" "$bb_test_checks"
 '
-bb_test_env=$(printf '%s\0' BB_JOBS=2 | base64 -w0)
+bb_test_env=$(printf '%s\0' BB_JOBS=2 BB_TIMEOUT=45m | base64 -w0)
 bb_test_argv=$(printf '%s\0' bash -c "$bb_test_probe" bb-physical-paths \
   "$bb_test_base" "$bb_test_lane" 'literal whitespace argument' | base64 -w0)
 env HOME="$bb_test_home" bash "$bb_test_wrapper" "$bb_test_lane" "$bb_test_env" "$bb_test_argv"
