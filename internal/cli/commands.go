@@ -79,6 +79,7 @@ messaging:
   hook --release --claim NONCE
   hook install [--client claude|codex|agy] [--profile P] [--write] [--settings PATH] [--auto-ack] [--mcp]
        claude: .claude/settings.local.json (SessionStart, UserPromptSubmit, PostToolUse); SessionStart only registers the session
+       a default target that is Claude Code's own settings.local.json (<config dir>, else ~/.claude) is refused: only a session started above it loads it
        --mcp: the hooks name MCP server vecnet-P; claude registers it (claude mcp add), agy merges .agents/mcp_config.json
   hook install --client agy [--profile P] [--mcp] [--dry-run|--write]
        agy workspace hooks: .agents/hooks.json group vecnet-P (SessionStart, PreInvocation); each git worktree needs its own
@@ -235,6 +236,7 @@ func (a *app) runCommand(rest []string) error {
 		}
 	}
 	a.localStartup(rest)
+	a.auditClaudeHooks(rest)
 	return a.dispatch(rest[0], rest[1:])
 }
 

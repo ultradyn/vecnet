@@ -33,6 +33,18 @@ type user struct {
 	conf string
 }
 
+// packageCeiling is the directory above this package's. Every command
+// fixture names it in GIT_CEILING_DIRECTORIES, so the hook audit's walk up
+// from the working directory stops before the checkout the tests run in,
+// whose .claude/settings.local.json is the developer's.
+var packageCeiling = func() string {
+	dir, err := filepath.Abs("..")
+	if err != nil {
+		return ""
+	}
+	return dir
+}()
+
 // newUser returns a command fixture with no config file yet. Automatic
 // maintenance has its own fixtures; command tests do not inventory the CWD.
 func newUser(t *testing.T) *user {
@@ -45,6 +57,7 @@ func newUser(t *testing.T) *user {
 		"XDG_CACHE_HOME":           filepath.Join(dir, "cache"),
 		"XDG_CONFIG_HOME":          filepath.Join(dir, "config"),
 		"HOME":                     filepath.Join(dir, "home"),
+		"GIT_CEILING_DIRECTORIES":  packageCeiling,
 	}
 	return u
 }

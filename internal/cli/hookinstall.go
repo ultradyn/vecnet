@@ -297,6 +297,26 @@ func (a *app) cmdHookInstall(args []string) error {
 		path = filepath.Join(root, ".claude", "settings.local.json")
 		fmt.Fprintf(a.stderr, "settings target %s (%s)\n", path, reason)
 	}
+	if client == "claude" {
+		// Claude Code never loads its configuration directory's
+		// settings.local.json as user settings. Only a directory whose .claude
+		// is that configuration directory makes it project settings, read by a
+		// session started there: <home>/.claude, also through a link from it,
+		// where a session in the home directory must not land its hooks by
+		// default.
+		config, ok := claudeConfigDir(a.getenv)
+		if ok && hookSamePath(filepath.Dir(path), config) {
+			above := hookSettingsAbove(path, a.getenv)
+			if !o.has("settings") {
+				return fmt.Errorf("hook install: %s is Claude Code's own configuration directory's settings.local.json (%s). Claude Code never loads it as user settings: only a session started in %s reads it, as that directory's own project settings. For such a session rerun with --settings %s; for a session started anywhere else, run hook install from its project directory", path, hookResolvePath(config), above, path)
+			}
+			if above != "" {
+				a.warn("%s is Claude Code's own configuration directory's settings.local.json; only a session started in %s loads these hooks", path, above)
+			} else {
+				a.warn("%s is Claude Code's own configuration directory's settings.local.json; no session loads it", path)
+			}
+		}
+	}
 	if client == "codex" {
 		if o.has("write") && !o.has("settings") {
 			if codexUnknown != nil {
@@ -903,12 +923,7 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 	if m == nil || m[2] != profile || m[3] != event {
 		return false
 	}
-	word := m[1]
-	if strings.HasPrefix(word, "& '") {
-		word = strings.ReplaceAll(word[3:len(word)-1], "''", "'")
-	} else if strings.HasPrefix(word, "'") {
-		word = strings.ReplaceAll(word[1:len(word)-1], `'"'"'`, "'")
-	}
+	word := hookOwnedBinary(m)
 	// Quoting must be exactly hookCommand's: 'vecnet' is not its spelling.
 	if hookShellWord(word) != m[1] && codexHookWord(word) != m[1] {
 		return false

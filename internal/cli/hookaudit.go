@@ -1,0 +1,459 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/XertroV/vecnet/internal/platform"
+)
+
+// hookSettingsMax bounds what the audit reads of a settings file, so that one
+// far larger costs no profile-named run its time.
+const hookSettingsMax = 1 << 20
+
+// hookResolvePath follows the symlinks in path that exist: its nearest
+// existing ancestor is canonicalised and the missing remainder appended, so
+// a path that does not exist yet still compares equal to the one it names.
+func hookResolvePath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	probe, tail := abs, ""
+	for {
+		if real, err := platform.Canonical(probe); err == nil {
+			return filepath.Join(real, tail)
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return abs
+		}
+		tail = filepath.Join(filepath.Base(probe), tail)
+		probe = parent
+	}
+}
+
+// hookSamePath reports whether two paths name one file.
+func hookSamePath(a, b string) bool {
+	a, b = hookResolvePath(a), hookResolvePath(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// claudeConfigDir is Claude Code's own configuration directory:
+// CLAUDE_CONFIG_DIR, else <home>/.claude. A relative CLAUDE_CONFIG_DIR is
+// under the working directory, which is where Claude Code keeps its state
+// then. ok is false when this run names none it can locate.
+func claudeConfigDir(getenv func(string) string) (dir string, ok bool) {
+	dir = getenv("CLAUDE_CONFIG_DIR")
+	if dir == "" {
+		home := platform.Home(getenv)
+		if home == "" {
+			return "", false
+		}
+		dir = filepath.Join(home, ".claude")
+	}
+	if !filepath.IsAbs(dir) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		dir = filepath.Join(cwd, dir)
+	}
+	return dir, true
+}
+
+// hookSettingsAbove is the directory a session starts in to read settings, by
+// its path: a .claude/settings.local.json is the project settings of the
+// directory holding that .claude, through a link in either direction. The
+// home directory reads one that its .claude links to wherever it lies, as for
+// a ~/.claude-api that ~/.claude also names. "" when none does: no
+// directory's project settings.
+func hookSettingsAbove(settings string, getenv func(string) string) string {
+	abs, err := filepath.Abs(settings)
+	if err != nil {
+		abs = filepath.Clean(settings)
+	}
+	for _, path := range []string{abs, hookResolvePath(abs)} {
+		if dir := filepath.Dir(path); filepath.Base(dir) == ".claude" {
+			return filepath.Dir(dir)
+		}
+	}
+	if home := platform.Home(getenv); home != "" && hookSamePath(settings, filepath.Join(home, ".claude", "settings.local.json")) {
+		return home
+	}
+	return ""
+}
+
+// hookReadSettings is a settings file's bytes for the audit: nil when the
+// file is missing, not a regular file (nothing is waited for), unreadable,
+// or past hookSettingsMax.
+func hookReadSettings(file string) []byte {
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > hookSettingsMax {
+		return nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, hookSettingsMax+1))
+	if err != nil || len(raw) > hookSettingsMax {
+		return nil
+	}
+	return raw
+}
+
+// claudeSessionStart is the directory this run's Claude Code session started
+// in: hooks receive it as CLAUDE_PROJECT_DIR. Elsewhere it is the working
+// directory, which a session's shell moves freely.
+func claudeSessionStart(getenv func(string) string) string {
+	if dir := getenv("CLAUDE_PROJECT_DIR"); dir != "" {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// claudeSessionSettings lists the settings.local.json files a Claude Code
+// session started in dir reads hooks from, nearest first: the repository's
+// top level and, for a linked worktree, the main checkout's beside its own,
+// since a session there reads both. Outside a repository it is dir's own.
+// Only .git entries are followed: git is not run, but GIT_CEILING_DIRECTORIES
+// bounds the walk as it bounds git's own search.
+func claudeSessionSettings(getenv func(string) string, dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	ceilings := hookGitCeilings(getenv)
+	own := []string{filepath.Join(dir, ".claude", "settings.local.json")}
+	for probe := dir; ; {
+		git := filepath.Join(probe, ".git")
+		if info, err := os.Lstat(git); err == nil {
+			files := []string{filepath.Join(probe, ".claude", "settings.local.json")}
+			if !info.IsDir() {
+				if main := hookGitFileCheckout(git, info, probe); main != "" && !hookSamePath(main, probe) {
+					files = append(files, filepath.Join(main, ".claude", "settings.local.json"))
+				}
+			}
+			return files
+		}
+		// The start directory is examined; a ceiling directory is not entered.
+		parent := filepath.Dir(probe)
+		if parent == probe || slices.ContainsFunc(ceilings, func(c string) bool { return hookSamePath(c, parent) }) {
+			return own
+		}
+		probe = parent
+	}
+}
+
+// hookGitCeilings is the run's GIT_CEILING_DIRECTORIES, each cleaned and
+// resolved. Entries that are not absolute name nothing.
+func hookGitCeilings(getenv func(string) string) []string {
+	var ceilings []string
+	for _, entry := range strings.Split(getenv("GIT_CEILING_DIRECTORIES"), string(os.PathListSeparator)) {
+		if entry = filepath.Clean(entry); filepath.IsAbs(entry) {
+			ceilings = append(ceilings, hookResolvePath(entry))
+		}
+	}
+	return ceilings
+}
+
+// hookGitFileCheckout is the checkout a linked worktree's settings live in.
+// A worktree's .git file names <main>/.git/worktrees/<name>, or
+// <bare>/worktrees/<name> for a bare repository's worktree, each absolute or
+// relative to the worktree. "" when git names anything else, such as a
+// submodule, or when it is not a small regular file: nothing is waited for.
+func hookGitFileCheckout(gitFile string, info os.FileInfo, worktree string) string {
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
+		return ""
+	}
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		return ""
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir: ")
+	if !ok {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(worktree, target)
+	}
+	common := filepath.Dir(filepath.Clean(target))
+	if filepath.Base(common) != "worktrees" {
+		return ""
+	}
+	if filepath.Base(filepath.Dir(common)) == ".git" {
+		return filepath.Dir(filepath.Dir(common))
+	}
+	return filepath.Dir(common)
+}
+
+// hookInstallState is what one or more settings files hold of the handlers
+// `hook install` wrote for a profile.
+type hookInstallState struct {
+	events       []string
+	binaries     []string
+	autoAck, mcp bool
+}
+
+// absorb adds the handlers of another file to state.
+func (s *hookInstallState) absorb(o hookInstallState) {
+	for _, event := range o.events {
+		if !slices.Contains(s.events, event) {
+			s.events = append(s.events, event)
+		}
+	}
+	for _, bin := range o.binaries {
+		if !slices.Contains(s.binaries, bin) {
+			s.binaries = append(s.binaries, bin)
+		}
+	}
+	s.autoAck = s.autoAck || o.autoAck
+	s.mcp = s.mcp || o.mcp
+}
+
+// claudeSettingsInstall is what one settings file holds of the handlers
+// `hook install` wrote for profile, and whether it holds any.
+func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) {
+	var state hookInstallState
+	root, err := parseJSONNode(raw)
+	if err != nil {
+		return state, false // `hook install` reports a file it cannot merge
+	}
+	hooks := root.member("hooks")
+	if hooks == nil || hooks.kind != '{' {
+		return state, false
+	}
+	for i, key := range hooks.keys {
+		var event string
+		if json.Unmarshal(key, &event) != nil {
+			continue
+		}
+		groups := hooks.vals[i]
+		if groups.kind != '[' {
+			continue
+		}
+		for _, group := range groups.vals {
+			handlers := group.member("hooks")
+			if handlers == nil || handlers.kind != '[' {
+				continue
+			}
+			for _, handler := range handlers.vals {
+				if handler.member("type").scalarString() != "command" {
+					continue
+				}
+				m := matchOwnedHook(handler.member("command").scalarString())
+				if m == nil || m[2] != profile {
+					continue
+				}
+				state.absorb(hookInstallState{events: []string{event}, binaries: []string{hookOwnedBinary(m)}, autoAck: m[4] != "", mcp: m[5] != ""})
+			}
+		}
+	}
+	return state, len(state.events) > 0
+}
+
+// hookStaleProblem names the events none of the profile's handlers covers.
+// file is the first the session reads to hold any: `hook install` run in its
+// directory writes one the session reads.
+func hookStaleProblem(state hookInstallState, profile, file string) string {
+	var missing []string
+	for _, e := range claudeHookEvents {
+		if !slices.Contains(state.events, e.key) {
+			missing = append(missing, e.key)
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. Re-run %s", profile, file, hookEventList(missing), "`"+hookRepairCommand(profile, state.autoAck, state.mcp)+"` in "+filepath.Dir(filepath.Dir(file)))
+}
+
+// hookDeadBinaryProblems names each absolute executable of the profile's
+// handlers in file that no longer exists.
+func hookDeadBinaryProblems(state hookInstallState, profile, file string) []string {
+	// The directory is named: elsewhere the installer targets another file.
+	repair := "`" + hookRepairCommand(profile, state.autoAck, state.mcp) + "` in " + filepath.Dir(filepath.Dir(file))
+	var problems []string
+	for _, bin := range state.binaries {
+		// A bare name is vecnet from PATH, which every session resolves anew.
+		if !filepath.IsAbs(bin) {
+			continue
+		}
+		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+			// The path is the settings file's text: one safe terminal line.
+			problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s cannot run: %s does not exist. With vecnet installed, re-run %s", profile, file, unbidi(flatten(bin)), repair))
+		}
+	}
+	return problems
+}
+
+// claudeHookProblems names what keeps the Claude Code hooks installed for
+// profile from doing their job where this run's session reads them. Each
+// string is one warning. Nil means nothing to report: no handler for the
+// profile is installed where the session reads, or none is at fault. It
+// reads at most three settings files of at most 1 MiB and makes no request.
+func claudeHookProblems(getenv func(string) string, profile string) []string {
+	if profile == "" {
+		return nil
+	}
+	files := claudeSessionSettings(getenv, claudeSessionStart(getenv))
+	// A session runs every handler in every file it reads, so the files are
+	// judged together: an event one of them covers is installed.
+	var all hookInstallState
+	var dead []string
+	var first string
+	for _, file := range files {
+		raw := hookReadSettings(file)
+		if raw == nil {
+			continue
+		}
+		state, installed := claudeSettingsInstall(raw, profile)
+		if !installed {
+			continue
+		}
+		if first == "" {
+			first = file
+		}
+		all.absorb(state)
+		dead = append(dead, hookDeadBinaryProblems(state, profile, file)...)
+	}
+	var problems []string
+	if first != "" {
+		if stale := hookStaleProblem(all, profile, first); stale != "" {
+			problems = append(problems, stale)
+		}
+		problems = append(problems, dead...)
+		return problems
+	}
+	// Claude Code never loads its configuration directory's copy as user
+	// settings. Worth a warning only while the session has no handlers of
+	// its own: once it has, the copy serves a session started in the
+	// directory above, or nothing, and is no fault of this one's.
+	if dir, ok := claudeConfigDir(getenv); ok {
+		local := filepath.Join(dir, "settings.local.json")
+		if !slices.ContainsFunc(files, func(f string) bool { return hookSamePath(f, local) }) {
+			if raw := hookReadSettings(local); raw != nil {
+				if problem := claudeConfigDirProblem(raw, profile, local, getenv); problem != "" {
+					problems = append(problems, problem)
+				}
+			}
+		}
+	}
+	return problems
+}
+
+// claudeConfigDirProblem is the warning about the handlers `hook install`
+// wrote for profile in file, a settings.local.json inside Claude Code's own
+// configuration directory. Claude Code never loads it as user settings. Only
+// a directory whose .claude is that configuration directory reads it as
+// project settings, the directory above under the default name, or the home
+// directory through a ~/.claude that links there; with neither, no session
+// reads it at all. "" when the file holds none of the profile's handlers.
+func claudeConfigDirProblem(raw []byte, profile, file string, getenv func(string) string) string {
+	if _, installed := claudeSettingsInstall(raw, profile); !installed {
+		return ""
+	}
+	if above := hookSettingsAbove(file, getenv); above != "" {
+		return fmt.Sprintf("the Claude Code hooks for profile %s in %s do not run in this session: Claude Code never loads its own configuration directory's settings.local.json as user settings, and only a session started in %s reads it, as that directory's own project settings. To install the hooks for this session, run hook install from its directory; otherwise remove the profile's handlers from that file", profile, file, above)
+	}
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s never run: Claude Code never loads a settings.local.json kept inside its own configuration directory, neither as user settings nor as project settings. Remove the profile's handlers from that file to stop this warning; for the session that is to run the hooks, run hook install from that session's directory", profile, file)
+}
+
+// hookEventList is "SessionStart", "SessionStart or PostToolUse", or
+// "SessionStart, UserPromptSubmit or PostToolUse".
+func hookEventList(events []string) string {
+	last := events[len(events)-1]
+	if len(events) == 1 {
+		return last
+	}
+	return strings.Join(events[:len(events)-1], ", ") + " or " + last
+}
+
+// hookRepairCommand is the `hook install` that brings an install up to date,
+// keeping the flags its handlers already carry.
+func hookRepairCommand(profile string, autoAck, mcp bool) string {
+	command := "vecnet hook install --profile " + profile
+	if autoAck {
+		command += " --auto-ack"
+	}
+	if mcp {
+		command += " --mcp"
+	}
+	return command + " --write"
+}
+
+// hookOwnedBinary is the executable word of a handler matchOwnedHook
+// recognised, unquoted.
+func hookOwnedBinary(m []string) string {
+	word := m[1]
+	switch {
+	case strings.HasPrefix(word, "& '"):
+		return strings.ReplaceAll(word[3:len(word)-1], "''", "'")
+	case strings.HasPrefix(word, "'"):
+		return strings.ReplaceAll(word[1:len(word)-1], `'"'"'`, "'")
+	}
+	return word
+}
+
+// codexHostCommands are the `codex` subcommands the delivery host runs
+// itself; their output is the host's to read.
+var codexHostCommands = []string{"verify", "guard", "settle", "report-status"}
+
+// claudeHookAuditCommand reports whether a run of args reports problems with
+// the named profile's Claude Code hooks. It stays silent for `hook`, runs
+// and `install` alike: a hook run spends a short budget on delivery alone,
+// and its stderr is read only from Claude Code's debug log. It is silent
+// for `help`, and for the helper subcommands the delivery host runs itself,
+// whose output is the host's to read.
+func claudeHookAuditCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "help", "hook":
+		return false
+	case "codex":
+		return len(args) > 1 && !slices.Contains(codexHostCommands, args[1])
+	case "claude":
+		return len(args) > 1 && args[1] != "deliver" && args[1] != "runtime-snapshot"
+	case "mcp":
+		// The relay's stderr is Claude Code's to log, and PROTOCOL §13.7
+		// fixes what it may hold.
+		return false
+	}
+	return true
+}
+
+// auditClaudeHooks warns when the Claude Code hooks installed for the named
+// profile are at fault where this run's session reads them. It never changes
+// a command's exit code or stdout.
+func (a *app) auditClaudeHooks(args []string) {
+	// The gate reads no environment: a hook run's is held by its own budget.
+	if !claudeHookAuditCommand(args) {
+		return
+	}
+	profile := a.namedProfile()
+	if !hookInstallProfile.MatchString(profile) {
+		return
+	}
+	for _, problem := range claudeHookProblems(a.getenv, profile) {
+		a.warn("%s", problem)
+	}
+}

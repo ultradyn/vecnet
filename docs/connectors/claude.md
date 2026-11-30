@@ -56,7 +56,9 @@ silent SessionStart one performs the passive registration when a session
 starts (no hub request, no output); the first verified user prompt can also
 register or renew it before the ordinary legacy delivery path,
 byte-identically. An install made before the SessionStart hook existed
-registers on the first prompt until `hook install` is run again.
+registers on the first prompt until `hook install` is run again. Vecnet
+says so itself: a command run with the profile (other than a hook run) warns
+on stderr until the hooks are current ([Stale, broken or unloaded hooks](claude-code.md#stale-broken-or-unloaded-hooks)).
 
 ## Status
 
