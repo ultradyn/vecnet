@@ -269,10 +269,21 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 	return state, len(state.events) > 0
 }
 
-// hookStaleProblem names the events none of the profile's handlers covers.
-// file is the first the session reads to hold any: `hook install` run in its
-// directory writes one the session reads.
-func hookStaleProblem(state hookInstallState, profile, file string) string {
+// hookRepairAdvice is the `hook install` that brings file up to date, to run
+// in the directory whose .claude holds it. Where the installer refuses that
+// file as a default target, it being Claude Code's own settings.local.json,
+// the command names it with --settings instead.
+func hookRepairAdvice(profile, file string, autoAck, mcp bool, getenv func(string) string) string {
+	command := "`" + hookRepairCommand(profile, autoAck, mcp)
+	if dir, ok := claudeConfigDir(getenv); ok && hookSamePath(file, filepath.Join(dir, "settings.local.json")) {
+		return command + " --settings " + file + "`"
+	}
+	return command + "` in " + filepath.Dir(filepath.Dir(file))
+}
+
+// hookStaleProblem names the events none of the profile's handlers covers;
+// repair is what hookRepairAdvice gives for the file it names.
+func hookStaleProblem(state hookInstallState, profile, file, repair string) string {
 	var missing []string
 	for _, e := range claudeHookEvents {
 		if !slices.Contains(state.events, e.key) {
@@ -282,14 +293,13 @@ func hookStaleProblem(state hookInstallState, profile, file string) string {
 	if len(missing) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. Re-run %s", profile, file, hookEventList(missing), "`"+hookRepairCommand(profile, state.autoAck, state.mcp)+"` in "+filepath.Dir(filepath.Dir(file)))
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. Re-run %s", profile, file, hookEventList(missing), repair)
 }
 
 // hookDeadBinaryProblems names each absolute executable of the profile's
-// handlers in file that no longer exists.
-func hookDeadBinaryProblems(state hookInstallState, profile, file string) []string {
-	// The directory is named: elsewhere the installer targets another file.
-	repair := "`" + hookRepairCommand(profile, state.autoAck, state.mcp) + "` in " + filepath.Dir(filepath.Dir(file))
+// handlers in file that no longer exists; repair is what hookRepairAdvice
+// gives for file.
+func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string) []string {
 	var problems []string
 	for _, bin := range state.binaries {
 		// A bare name is vecnet from PATH, which every session resolves anew.
@@ -332,11 +342,12 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 			first = file
 		}
 		all.absorb(state)
-		dead = append(dead, hookDeadBinaryProblems(state, profile, file)...)
+		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp, getenv)
+		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
 	}
 	var problems []string
 	if first != "" {
-		if stale := hookStaleProblem(all, profile, first); stale != "" {
+		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, all.autoAck, all.mcp, getenv)); stale != "" {
 			problems = append(problems, stale)
 		}
 		problems = append(problems, dead...)

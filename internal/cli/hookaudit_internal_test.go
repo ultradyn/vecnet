@@ -113,7 +113,12 @@ func TestClaudeHookProblemsNamesMissingEvents(t *testing.T) {
 	t.Chdir(root)
 	path := hookAuditProject(t, root, hookAuditStanza("vecnet", "p", " --auto-ack --mcp vecnet-p", hookAuditDelivery))
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, "profile p", path, "no SessionStart hook", "Re-run `vecnet hook install --profile p --auto-ack --mcp --write` in "+root)
+	hookAuditWant(t, warning, "profile p", path, "no SessionStart hook")
+	// The warning ends with the directory, and nothing below it: run
+	// elsewhere, the installer targets another file.
+	if want := "Re-run `vecnet hook install --profile p --auto-ack --mcp --write` in " + root; !strings.HasSuffix(warning, want) {
+		t.Fatalf("warning does not end with %q: %q", want, warning)
+	}
 }
 
 // An install in the form hook install writes now is not a problem: every
@@ -510,6 +515,54 @@ func TestClaudeHookProblemsNamesEachFault(t *testing.T) {
 	}
 	hookAuditWant(t, got[0], "profile p", path, "no SessionStart or PostToolUse hook", "Re-run `vecnet hook install --profile p --write` in "+root)
 	hookAuditWant(t, got[1], gone, "does not exist")
+}
+
+// All three missing events are named. A handler under an event the installer
+// does not write counts as installed and covers none of them.
+func TestClaudeHookProblemsNamesThreeMissingEvents(t *testing.T) {
+	_, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	hookAuditProject(t, root, `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event stop","timeout":5}]}]}}`)
+	hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "are out of date: no SessionStart, UserPromptSubmit or PostToolUse hook.")
+}
+
+// The installer refuses Claude Code's own settings.local.json as a default
+// target, so for a stale or broken install kept there, in the one session
+// that reads it, the repair names the file with --settings. A directory to
+// run in would be refused.
+func TestClaudeHookProblemsRepairNamesSettingsForClaudesOwnFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		linked bool
+	}{
+		{"default configuration directory", false},
+		{"configuration directory reached through ~/.claude", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, getenv := hookAuditEnv(t, "p")
+			home := env["HOME"]
+			if tc.linked {
+				config := filepath.Join(home, "claude-api")
+				hookMkdir(t, config)
+				if err := os.Symlink(config, filepath.Join(home, ".claude")); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				env["CLAUDE_CONFIG_DIR"] = config
+			}
+			file := filepath.Join(home, ".claude", "settings.local.json")
+			t.Chdir(home)
+			hookAuditFile(t, file, hookAuditStanza("vecnet", "p", " --mcp vecnet-p", hookAuditDelivery))
+			hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "Re-run `vecnet hook install --profile p --mcp --write --settings "+file+"`")
+			gone := filepath.Join(t.TempDir(), "gone", "vecnet")
+			hookAuditFile(t, file, hookAuditStanza(gone, "p", "", hookAuditAll))
+			warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
+			hookAuditWant(t, warning, "re-run `vecnet hook install --profile p --write --settings "+file+"`")
+			if strings.Contains(warning, "` in ") {
+				t.Fatalf("names a directory the installer refuses: %q", warning)
+			}
+		})
+	}
 }
 
 // A quoted executable word is checked unquoted: present, it is no problem;
