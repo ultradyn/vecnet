@@ -43,7 +43,12 @@ type hookInstallEvent struct {
 	contextLimit       int
 }
 
+// claudeHookEvents are the Claude Code hooks `hook install` writes. SessionStart
+// only registers the session root (claudeRegisterHook): it prints nothing and
+// contacts no hub, so a resumed or fresh session is registered before its
+// first prompt instead of on it.
 var claudeHookEvents = []hookInstallEvent{
+	{"SessionStart", "session-start", "", 0},
 	{"UserPromptSubmit", "user-prompt", "", 0},
 	{"PostToolUse", "post-tool", "*", 0},
 }
@@ -395,7 +400,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		if err := writeHookSettings(target, merged, mode); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.stderr, "wrote %s (UserPromptSubmit, PostToolUse)\n", path)
+		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
 	}
 	if register != nil {
 		a.printMCPRegistration(register)

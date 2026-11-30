@@ -78,6 +78,7 @@ messaging:
   hook --event app-server --claim NONCE --priorities wake[,wake_idle] --expect-hub URL --expect-caller PEER_ID
   hook --release --claim NONCE
   hook install [--client claude|codex|agy] [--profile P] [--write] [--settings PATH] [--auto-ack] [--mcp]
+       claude: .claude/settings.local.json (SessionStart, UserPromptSubmit, PostToolUse); SessionStart only registers the session
        --mcp: the hooks name MCP server vecnet-P; claude registers it (claude mcp add), agy merges .agents/mcp_config.json
   hook install --client agy [--profile P] [--mcp] [--dry-run|--write]
        agy workspace hooks: .agents/hooks.json group vecnet-P (SessionStart, PreInvocation); each git worktree needs its own
