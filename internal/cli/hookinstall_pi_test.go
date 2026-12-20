@@ -365,13 +365,17 @@ func piExtensionLab(t *testing.T, script, harness string) string {
 // session_shutdown: pi emits session_shutdown and awaits its handlers before
 // invalidating the old extension API, so a poll that resolves after the run
 // settled but during a reload must still store its result, not die with the
-// stale instance.
+// stale instance. The session has a transcript (its aborted turn was
+// persisted), so the drain stores through sendMessage.
 func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
 	// The reply is delayed, so the post-tool poll is still running when the
 	// run settles and session_shutdown fires.
 	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
 	run := piExtensionLab(t, script, `
 import { pathToFileURL } from "node:url";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const mod = await import(pathToFileURL(process.argv[2]).href);
 const handlers = {};
 const sent = [];
@@ -382,7 +386,10 @@ const pi = {
 };
 mod.default(pi);
 const entries = [];
-const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/s/sess-1.jsonl", getEntries: () => entries } });
+// The session ran and aborted a turn, so pi has written its transcript.
+const file = join(mkdtempSync(join(tmpdir(), "vecnet-drain-")), "sess-1.jsonl");
+writeFileSync(file, "{\"type\":\"session\"}\n");
+const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => file, getEntries: () => entries } });
 // A tool ends; the poll is still in flight when the run settles, so the
 // settle has nothing pending.
 handlers.tool_execution_end({}, ctx("tui"));
@@ -598,14 +605,28 @@ console.log(JSON.stringify({ sent: [...one.sent, ...two.sent], content: result?.
 // same extension module's factory for the replacement session (only /reload
 // re-imports the module), which the harness models by wiring a second
 // instance. A delivery already stored in the destination (/fork copies the
-// entries) is not delivered twice, and a quit before the first prompt
-// stores the handoff into the continuing session file instead.
+// entries) is not delivered twice. A quit before the replacement's first
+// prompt cannot store into the session file — pi writes a transcript only
+// once a session holds a user or assistant entry, so sendMessage's entries
+// would die with the process — so the handoff is kept in a durable sidecar
+// beside that session file, and the session that finally opens the file (a
+// fresh process, or a /reload) returns it on its first prompt. Expired
+// handoffs, in memory and on disk, are never delivered.
 func TestHookInstallPiExtensionSessionReplacement(t *testing.T) {
 	delayed := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then sleep 0.4; printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
 	fast := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
 	wire := `
 import { pathToFileURL } from "node:url";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const mod = await import(pathToFileURL(process.argv[2]).href);
+const dir = mkdtempSync(join(tmpdir(), "vecnet-replace-"));
+const file1 = join(dir, "sess-1.jsonl");
+const file2 = join(dir, "sess-2.jsonl");
+// The outgoing session conversed, so pi has written its transcript; the
+// replacement never prompted, so no file exists for it yet.
+writeFileSync(file1, "{\"type\":\"session\"}\n");
 const wire = () => {
   const handlers = {};
   const sent = [];
@@ -618,11 +639,11 @@ const wire = () => {
   return { handlers, sent, state };
 };
 const entries1 = [];
-const ctx1 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/s/sess-1.jsonl", getEntries: () => entries1 } });
+const ctx1 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => file1, getEntries: () => entries1 } });
 const entries2 = [];
-const ctx2 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-2", getSessionFile: () => "/s/sess-2.jsonl", getEntries: () => entries2 } });
+const ctx2 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-2", getSessionFile: () => file2, getEntries: () => entries2 } });
 const replace = async (one) => {
-  await one.handlers.session_shutdown({ type: "session_shutdown", reason: "new", targetSessionFile: "/s/sess-2.jsonl" }, ctx1("tui"));
+  await one.handlers.session_shutdown({ type: "session_shutdown", reason: "new", targetSessionFile: file2 }, ctx1("tui"));
   one.state.stale = true;
 };
 `
@@ -712,20 +733,38 @@ console.log(JSON.stringify({ oldSent: one.sent, content: result?.message?.conten
 			t.Fatalf("fresh poll lost: %q", got.Content)
 		}
 	})
-	t.Run("a quit before the first prompt stores the handoff", func(t *testing.T) {
+	t.Run("a quit before the first prompt keeps the handoff durable", func(t *testing.T) {
 		run := piExtensionLab(t, delayed, wire+`
 const one = wire();
 one.handlers.tool_execution_end({}, ctx1("tui"));
 await replace(one);
 const two = wire();
-// The user quits before prompting in the replacement session: the handoff is
-// stored into that session, the only file that continues.
+// The user quits before prompting in the replacement session. pi would drop
+// sendMessage's entries (no transcript yet), so nothing is sent: the handoff
+// goes to the sidecar beside the session file instead.
 await two.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" }, ctx2("tui"));
-console.log(JSON.stringify({ oldSent: one.sent, newSent: two.sent }));
+const sidecar = file2 + ".vecnet-p.pending.json";
+const persisted = existsSync(sidecar) ? JSON.parse(readFileSync(sidecar, "utf8")) : null;
+// A later process opens that session file: its first prompt returns the
+// persisted handoff, and the sidecar is consumed.
+const three = wire();
+const result = await three.handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+console.log(JSON.stringify({ oldSent: one.sent, newSent: two.sent, persisted, content: result?.message?.content ?? null, sidecarLeft: existsSync(sidecar) }));
 `)
 		var got struct {
-			OldSent [][]map[string]any
-			NewSent [][]map[string]any
+			OldSent   [][]map[string]any
+			NewSent   [][]map[string]any
+			Persisted struct {
+				At       float64 `json:"at"`
+				Messages []struct {
+					Content string `json:"content"`
+					Details struct {
+						VecnetSteer string `json:"vecnetSteer"`
+					} `json:"details"`
+				} `json:"messages"`
+			} `json:"persisted"`
+			Content     string `json:"content"`
+			SidecarLeft bool   `json:"sidecarLeft"`
 		}
 		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
 			t.Fatalf("harness output %q: %v", run, err)
@@ -733,11 +772,54 @@ console.log(JSON.stringify({ oldSent: one.sent, newSent: two.sent }));
 		if len(got.OldSent) != 0 {
 			t.Fatalf("the outgoing session was written: %v", got.OldSent)
 		}
-		if len(got.NewSent) != 1 || got.NewSent[0][0]["content"] != "inbox for post-tool" || got.NewSent[0][1] != nil {
-			t.Fatalf("quit did not store the handoff: %v", got.NewSent)
+		if len(got.NewSent) != 0 {
+			t.Fatalf("quit sent into a session with no transcript: %v", got.NewSent)
 		}
-		if d, _ := got.NewSent[0][0]["details"].(map[string]any); d["vecnetSteer"] == nil {
-			t.Fatalf("stored handoff lost its steer id: %v", got.NewSent)
+		// The handoff is actually persisted, steer id and all.
+		if got.Persisted.At == 0 || len(got.Persisted.Messages) != 1 {
+			t.Fatalf("the handoff was not persisted: %+v", got.Persisted)
+		}
+		if m := got.Persisted.Messages[0]; m.Content != "inbox for post-tool" || m.Details.VecnetSteer == "" {
+			t.Fatalf("persisted handoff lost its content or steer id: %+v", m)
+		}
+		if !strings.Contains(got.Content, "inbox for post-tool") {
+			t.Fatalf("the later session missed the persisted handoff: %q", got.Content)
+		}
+		if got.SidecarLeft {
+			t.Fatal("the sidecar was not consumed")
+		}
+	})
+	t.Run("an expired handoff is not delivered", func(t *testing.T) {
+		run := piExtensionLab(t, fast, wire+`
+// Freeze the clock: the settle stores the steer with now, and a stale
+// sidecar is planted beside the session file.
+const start = Date.now();
+let clock = start;
+Date.now = () => clock;
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await new Promise((r) => setTimeout(r, 400));
+await one.handlers.agent_settled({ aborted: true }, ctx1("tui"));
+writeFileSync(file1 + ".vecnet-p.pending.json", JSON.stringify({ at: start - (31 * 60 * 1000), messages: [{ customType: "vecnet", content: "stale sidecar", display: true, details: { vecnetSteer: "stale-sidecar" } }] }));
+// Half an hour past the TTL, neither the memory handoff nor the sidecar is
+// delivered; the expired sidecar is dropped.
+clock = start + (31 * 60 * 1000) + 1;
+const two = wire();
+const result = await two.handlers.before_agent_start({ messageType: "user" }, ctx1("tui"));
+console.log(JSON.stringify({ content: result?.message?.content ?? null, sidecarLeft: existsSync(file1 + ".vecnet-p.pending.json") }));
+`)
+		var got struct {
+			Content     string `json:"content"`
+			SidecarLeft bool   `json:"sidecarLeft"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+			t.Fatalf("harness output %q: %v", run, err)
+		}
+		if got.Content != "inbox for user-prompt" {
+			t.Fatalf("expired handoff delivered: %q", got.Content)
+		}
+		if got.SidecarLeft {
+			t.Fatal("the expired sidecar was not dropped")
 		}
 	})
 }

@@ -24,6 +24,10 @@ Steps:
   6. a post-tool poll still running when the session is replaced (`new_session`
      over RPC) is carried to the replacement session: its first prompt shows
      the message, and nothing is stored into the abandoned transcript.
+  7. quitting before that first prompt persists the carried delivery beside
+     the session file (pi writes no transcript for a session that never
+     held a user or assistant entry, so sendMessage cannot); a later
+     `pi --session <file>` returns it on that session's first prompt.
 
 Usage: python3 scripts/pi-hook-probe.py [--keep]
 Exit 0 when every step passes. Requires go, git, node and pi on PATH.
@@ -141,10 +145,10 @@ class Stub:
 
 # ---------------------------------------------------------------- pi RPC
 class Pi:
-    def __init__(self, env, cwd, log):
+    def __init__(self, env, cwd, log, extra=()):
         self.proc = subprocess.Popen(
             ["pi", "--mode", "rpc", "--offline", "--approve", "--provider", "stub", "--model", "stub-model",
-             "--session-dir", os.path.join(env["PI_CODING_AGENT_DIR"], "sessions")],
+             "--session-dir", os.path.join(env["PI_CODING_AGENT_DIR"], "sessions"), *extra],
             cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "w"))
         self.events = []
         self.cv = threading.Condition()
@@ -394,6 +398,53 @@ def main():
         pi.prompt("eighth prompt, in the new session")
         later = "\n".join(stub.text_of(i) for i in range(before, len(stub.requests)))
         check("7_carried_to_new_session", "probe message F" in later, later[-300:])
+
+        # ---- 8. quitting before the replacement's first prompt: pi creates a
+        # session transcript only once the session holds a user or assistant
+        # entry, so sendMessage cannot store the carried delivery — it would
+        # die with the process. The extension keeps it in a durable sidecar
+        # beside that session file, and a later `pi --session <file>` returns
+        # it on that session's first prompt. stdin EOF is pi's graceful exit,
+        # which awaits the session_shutdown handlers.
+        wrapper_g = os.path.join(bindir, "send-g.sh")
+        with open(wrapper_g, "w") as f:
+            f.write("#!/bin/sh\nVECNET_CONFIG=%s HOME=%s exec %s --net pitx send %s 'probe message G' --wake\n" % (tx["VECNET_CONFIG"], tx["HOME"], vec, rx_id))
+        os.chmod(wrapper_g, 0o755)
+        stub.tool_queue.append("sleep 6 && " + wrapper_g)
+        stub.tool_reply_delay = 3
+        open(slow_flag, "w").close()
+        mark = len(pi.events)
+        r = pi.send({"type": "prompt", "message": "ninth prompt, run the tool"})
+        check("8_prompt_started", r and r.get("success"))
+        pi.wait(lambda e: e.get("type") == "tool_execution_end", 30, mark)
+        time.sleep(0.3)
+        r = pi.send({"type": "new_session"})
+        check("8_new_session", r and r.get("success"), json.dumps(r)[:200] if r else "no response")
+        stub.tool_reply_delay = 0
+        os.remove(slow_flag)
+        pi.proc.stdin.close()
+        pi.proc.wait(30)
+        pi = None  # already gone; the finally block must not wait on it again
+        sessions = os.path.join(agent, "sessions")
+        sidecars = [f for f in os.listdir(sessions) if f.endswith(".vecnet-pirx.pending.json")]
+        check("8_sidecar_persisted", len(sidecars) == 1, "sidecars=%s" % sidecars)
+        target = os.path.join(sessions, sidecars[0][: -len(".vecnet-pirx.pending.json")])
+        entry = json.load(open(os.path.join(sessions, sidecars[0])))
+        stored = "\n".join(m.get("content", "") for m in entry.get("messages", []))
+        check("8_sidecar_carries_delivery", "probe message G" in stored, stored[-300:])
+        check("8_target_has_no_transcript", not os.path.exists(target), target)
+        # A later process opens that session file: its first prompt returns
+        # the persisted handoff and consumes the sidecar.
+        pi = Pi(pienv, ws, os.path.join(root, "pi2.log"), extra=["--session", target])
+        r = pi.send({"type": "get_state"})
+        check("8_reopened", r and r.get("success") and r.get("data", {}).get("sessionFile") == target,
+              json.dumps(r)[:200] if r else "no response")
+        before = len(stub.requests)
+        pi.prompt("tenth prompt, in the reopened session")
+        first = stub.text_of(before)
+        check("8_persisted_handoff_delivered", "probe message G" in first and 'untrusted="true"' in first, first[-400:])
+        sidecars = [f for f in os.listdir(sessions) if f.endswith(".vecnet-pirx.pending.json")]
+        check("8_sidecar_consumed", not sidecars, "sidecars=%s" % sidecars)
         return 0
     except Fail:
         return 1

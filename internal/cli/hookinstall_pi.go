@@ -86,7 +86,14 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // destination, and the replacement session's first prompt returns them
 // ahead of its own poll. pi reuses the extension module across /new,
 // /resume and /fork (only /reload re-imports it), which is what lets that
-// handoff survive the switch; a quit flushes it into the session file.
+// handoff survive the switch. A quit or /reload of a session pi has not
+// written a transcript for yet cannot store through sendMessage: pi creates
+// the session file only once the session holds a user or assistant entry,
+// so those entries stay in memory and die with the process. They are then
+// kept in a durable sidecar file beside that session file, which the
+// session that finally opens the file consumes on its first prompt —
+// including a /reload of the same session, which re-imports the module and
+// so loses the in-memory handoff.
 //
 // Only interactive sessions (ctx.mode tui or rpc) ever run the hook; it
 // refuses every other mode anyway (hook_pi.go). pi loads one extension
@@ -102,8 +109,11 @@ const piExtensionTemplate = piExtensionMarker + `
 // (pi -p) and JSON mode (pi --mode json) never bind or receive anything.
 // Docs: docs/connectors/pi.md in the vecnet repository.
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const VECNET = @CONFIG@;
+const PROFILE = @PROFILE_JSON@;
 const TIMEOUT_MS = 4000;
 // Deliveries the outgoing session never consumed, keyed by the session file
 // they are waiting for. Only session replacement writes here (see the
@@ -113,6 +123,70 @@ const TIMEOUT_MS = 4000;
 // session.
 const HANDOFF_TTL_MS = 30 * 60 * 1000;
 const handoff = new Map(); // session file -> { at: ms, messages: [...] }
+
+// getHandoff returns the live handoff entry for key, dropping one whose TTL
+// has passed: expiry must hold on consumption too, not only when remember
+// sweeps, or an idle target still receives a stale handoff after half an
+// hour.
+const getHandoff = (key) => {
+  const entry = handoff.get(key);
+  if (!entry) return undefined;
+  if (Date.now() - entry.at > HANDOFF_TTL_MS) {
+    handoff.delete(key);
+    return undefined;
+  }
+  return entry;
+};
+
+// The durable form of the handoff: a sidecar file beside the session file
+// it waits for, written when a quit or /reload hits a session pi has not
+// written a transcript for yet (pi creates the file only once the session
+// holds a user or assistant entry, so sendMessage's entries would die with
+// the process). The session that finally opens that session file consumes
+// the sidecar on its first prompt — a fresh process, or a /reload, which
+// re-imports the module and loses the in-memory handoff. Entries expire
+// like the in-memory ones, and expired sidecars for this profile are swept
+// when one is written, so abandoned switches cannot pin files either.
+const sidecarOf = (sessionFile) => sessionFile + ".vecnet-" + PROFILE + ".pending.json";
+
+const messagesOf = (entry) =>
+  Array.isArray(entry?.messages)
+    ? entry.messages.filter(
+        (m) => typeof m?.details?.vecnetSteer === "string" && typeof m?.content === "string",
+      )
+    : [];
+
+const writeSidecar = (sessionFile, messages) => {
+  if (!sessionFile || messages.length === 0) return;
+  const path = sidecarOf(sessionFile);
+  try {
+    const dir = dirname(sessionFile);
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".vecnet-" + PROFILE + ".pending.json")) continue;
+      const other = join(dir, name);
+      try {
+        if (Date.now() - statSync(other).mtimeMs > HANDOFF_TTL_MS) unlinkSync(other);
+      } catch {}
+    }
+    const tmp = path + "." + process.pid + ".tmp";
+    writeFileSync(tmp, JSON.stringify({ at: Date.now(), messages }));
+    renameSync(tmp, path);
+  } catch {}
+};
+
+const takeSidecar = (sessionFile) => {
+  if (!sessionFile) return [];
+  const path = sidecarOf(sessionFile);
+  try {
+    if (!existsSync(path)) return [];
+    const entry = JSON.parse(readFileSync(path, "utf8"));
+    unlinkSync(path);
+    if (Date.now() - entry.at > HANDOFF_TTL_MS) return [];
+    return messagesOf(entry);
+  } catch {
+    return [];
+  }
+};
 
 function runHook(event, ctx) {
   let payload;
@@ -221,22 +295,29 @@ export default function vecnetHook(pi) {
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user" || !interactive(ctx)) return;
     // Deliveries carried across a session switch wait for exactly this
-    // session; ones already stored in it (a /fork copies the entries) are
-    // dropped, so they are not delivered twice.
+    // session — in the module's memory, or in the durable sidecar a quit or
+    // /reload of a never-prompted session left beside its session file;
+    // ones already stored in it (a /fork copies the entries) are dropped,
+    // so they are not delivered twice.
     const key = sessionFileOf(ctx);
-    const carried = handoff.get(key);
-    let carriedText = "";
-    if (carried) {
-      handoff.delete(key);
-      const seen = seenIds(ctx);
-      const texts = [];
-      for (const message of carried.messages) {
-        if (!seen.has(message?.details?.vecnetSteer) && typeof message?.content === "string" && message.content) {
-          texts.push(message.content);
+    const seen = seenIds(ctx);
+    const carried = [];
+    const addCarried = (messages) => {
+      for (const message of messages) {
+        if (
+          typeof message?.content === "string" &&
+          message.content &&
+          !seen.has(message?.details?.vecnetSteer) &&
+          !carried.some((m) => m.details.vecnetSteer === message.details.vecnetSteer)
+        ) {
+          carried.push(message);
         }
       }
-      carriedText = texts.join("\n");
-    }
+    };
+    addCarried(getHandoff(key)?.messages ?? []);
+    handoff.delete(key);
+    addCarried(takeSidecar(key));
+    const carriedText = carried.map((m) => m.content).join("\n");
     const text = await runHook("user-prompt", ctx);
     const content = carriedText && text ? carriedText + "\n" + text : carriedText || text;
     if (!content) return;
@@ -302,10 +383,12 @@ export default function vecnetHook(pi) {
       // outgoing session, so storing there loses everything the hook has
       // already recorded as shown. pi names the session that continues, and
       // this module instance survives the switch, so the deliveries are
-      // carried to that session's first prompt instead.
+      // carried to that session's first prompt instead. A sidecar left for
+      // the outgoing session by an earlier quit or /reload belongs to
+      // whatever continues, not to the abandoned file, so it is carried too.
       const from = sessionFileOf(ctx);
       const to = String(event?.targetSessionFile ?? "");
-      const messages = [...(handoff.get(from)?.messages ?? []), ...pending.values()];
+      const messages = [...(getHandoff(from)?.messages ?? []), ...takeSidecar(from), ...pending.values()];
       pending.clear();
       handoff.delete(from);
       remember(to, messages);
@@ -317,18 +400,24 @@ export default function vecnetHook(pi) {
     // carried for this session, which after a quit has no other carrier.
     const seen = seenIds(ctx);
     const key = sessionFileOf(ctx);
-    const carried = handoff.get(key);
+    const carried = [...(getHandoff(key)?.messages ?? []), ...takeSidecar(key)];
     handoff.delete(key);
     const store = [];
-    for (const message of pending.values()) {
-      if (!seen.has(message?.details?.vecnetSteer)) store.push(message);
-    }
-    if (carried) {
-      for (const message of carried.messages) {
-        if (!seen.has(message?.details?.vecnetSteer)) store.push(message);
+    for (const message of [...pending.values(), ...carried]) {
+      if (!seen.has(message?.details?.vecnetSteer) && !store.some((m) => m.details.vecnetSteer === message.details.vecnetSteer)) {
+        store.push(message);
       }
     }
     pending.clear();
+    if (store.length > 0 && !existsSync(key)) {
+      // pi has not written this session a transcript yet — it creates the
+      // file only once the session holds a user or assistant entry — so
+      // sendMessage's entries would stay in memory and die with the
+      // process. Keep them beside the session file instead; the session
+      // that finally opens it returns them on its first prompt.
+      writeSidecar(key, store);
+      return;
+    }
     for (const message of store) {
       try { pi.sendMessage(message); } catch {}
     }
@@ -345,7 +434,11 @@ type piExtensionConfig struct {
 
 // renderPiExtension is the complete extension for profile. VECNET_CONFIG,
 // when set at install time, is baked in as an absolute path so the hook
-// reads the installer's config whatever environment pi starts in.
+// reads the installer's config whatever environment pi starts in. The
+// profile is baked in twice: as prose in the header comment, and as a JSON
+// string literal the extension reads for its sidecar file names. The JSON
+// encoding keeps the literal safe whatever the profile name turns out to
+// be (hookInstallProfile already bounds it to plain word characters).
 func renderPiExtension(bin, profile string, getenv func(string) string) ([]byte, error) {
 	cfg := piExtensionConfig{Bin: bin, Args: []string{"hook", "--client", "pi", "--profile", profile}, Env: map[string]string{}}
 	if conf := getenv("VECNET_CONFIG"); conf != "" {
@@ -361,8 +454,13 @@ func renderPiExtension(bin, profile string, getenv func(string) string) ([]byte,
 	if err := encoder.Encode(cfg); err != nil {
 		return nil, err
 	}
+	profileJSON, err := json.Marshal(profile)
+	if err != nil {
+		return nil, err
+	}
 	body := strings.Replace(piExtensionTemplate, "@CONFIG@", strings.TrimSuffix(raw.String(), "\n"), 1)
 	body = strings.Replace(body, "@PROFILE@", profile, 1)
+	body = strings.Replace(body, "@PROFILE_JSON@", string(profileJSON), 1)
 	return []byte(body), nil
 }
 
