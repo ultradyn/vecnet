@@ -129,12 +129,16 @@ func inBuild2Scope(cgroupData string) bool {
 
 // hubLaunch builds the child hub's argv and environment additions. Outside a
 // build2 scope the hub gets its own transient systemd scope: limited measures
-// it under 1 CPU / 512 MiB, unconstrained with no limits (a documented
-// benchmark exception for running the bare binary outside the capped helpers).
-// Inside a build2 scope (just bench, just bb) the limited hub keeps that
-// dedicated stricter scope, while the unconstrained hub runs directly and
-// shares the wrapper's 8 GiB / 4-CPU cap instead of escaping it in a sibling
-// scope; an inherited GOMAXPROCS is honoured, and otherwise Go's cgroup-aware
+// it under 1 CPU / 512 MiB / no swap, unconstrained with no limits (a
+// documented benchmark exception for running the bare binary outside the
+// capped helpers). Inside a build2 scope (just bench, just bb) the limited hub
+// keeps that dedicated stricter scope — systemd scopes cannot nest, so it is a
+// sibling of the build2 scope, not inside it: the whole bench is then bounded
+// by the two scopes together (8.5 GiB / 5 CPUs without a tighter ancestor;
+// xsm's agent-build.slice bounds both), the aggregate exception documented in
+// docs/BUILDBOX.md — while the unconstrained hub runs directly and shares the
+// wrapper's 8 GiB / 4-CPU cap instead of escaping it in a sibling scope; an
+// inherited GOMAXPROCS is honoured, and otherwise Go's cgroup-aware
 // default sizes itself to the scope's CPUs.
 func hubLaunch(mode string, nested bool, exe, dir string, pid int) (argv, envAdd []string) {
 	envAdd = []string{
@@ -150,7 +154,10 @@ func hubLaunch(mode string, nested bool, exe, dir string, pid int) (argv, envAdd
 		scope := []string{"systemd-run", "--user", "--scope", "--quiet"}
 		if mode == "limited" {
 			envAdd = append(envAdd, "GOMAXPROCS=1")
-			scope = append(scope, "-p", "CPUQuota=100%", "-p", "MemoryMax=512M")
+			// MemorySwapMax=0 matches the build2 scope's no-swap policy: the
+			// sibling scope does not inherit it, so without this the limited
+			// hub could swap and avoid the very pressure it is meant to measure.
+			scope = append(scope, "-p", "CPUQuota=100%", "-p", "MemoryMax=512M", "-p", "MemorySwapMax=0")
 		} else {
 			envAdd = append(envAdd, "GOMAXPROCS="+strconv.Itoa(runtime.NumCPU()))
 		}
@@ -203,7 +210,7 @@ func startHub(mode string) (*running, error) {
 	tr := &http.Transport{MaxIdleConns: 100, MaxIdleConnsPerHost: 100, IdleConnTimeout: time.Second}
 	r := &running{&client{info.URL, info.Secret, &http.Client{Transport: tr, Timeout: 2 * time.Minute}}, cmd, dir}
 	s, e := r.snapshot()
-	if e != nil || (mode == "limited" && (s.GOMAXPROCS != "1" || s.CPUQuota != "100000 100000" || s.MemoryMax != "536870912")) {
+	if e != nil || (mode == "limited" && (s.GOMAXPROCS != "1" || s.CPUQuota != "100000 100000" || s.MemoryMax != "536870912" || s.MemorySwapMax != "0")) {
 		r.close()
 		return nil, errors.New("hub resource limits could not be verified")
 	}

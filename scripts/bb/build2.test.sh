@@ -133,4 +133,84 @@ FAKE_EXPAND=out FAKE_LOG="$bb_build2_test_root/p.log" FAKE_GO_LOG="$bb_build2_te
 bb_build2_test_member "p rewrite jobs" "$bb_build2_test_root/p-go.log" "test -p 3 ./internal/hub/"
 bb_build2_test_absent "p rewrite old value" "$bb_build2_test_root/p-go.log" "-p 9"
 
+# 7. TMPDIR handling. An unset or /dev/shm TMPDIR moves to the per-user
+#    /tmp/build2-<user>, which must be a real directory owned by the user with
+#    mode 700: a regular file, a symlink (even to a usable directory), or a
+#    foreign-owned entry at that path must be refused, not silently used or
+#    allowed to brick every later invocation. Each case runs in a private
+#    user+mount namespace with a fresh tmpfs on /tmp, so the obstruction cases
+#    cannot disturb the host's real /tmp/build2-$USER or concurrent builds.
+if unshare -rm true >/dev/null 2>&1; then
+  # Runs its argument inside the namespace: fresh tmpfs /tmp, fake systemd on
+  # PATH, build2 and the fakes addressed by absolute path.
+  bb_build2_test_ns() {
+    BB2_NS_BODY=$1 BUILD2=$bb_build2_test_self \
+      FAKE_LOG=/dev/null FAKE_EXPAND=out PATH="$bb_build2_test_bin:$PATH" \
+      unshare -rm bash -c 'set -euo pipefail; mount -t tmpfs tmpfs /tmp; eval "$BB2_NS_BODY"'
+  }
+  bb_build2_test_ns_case() {
+    if bb_build2_test_ns "$2"; then
+      bb_build2_test_checks=$((bb_build2_test_checks + 1))
+    else
+      bb_build2_test_fail "tmpdir/$1: see the diagnostics above"
+    fi
+  }
+
+  # 7a. Unset TMPDIR: the per-user directory is created, exported to the
+  #     command, a plain directory, and mode 700.
+  bb_build2_test_ns_case unset-created '
+    want="/tmp/build2-$(id -un)"
+    out=$(env -u TMPDIR "$BUILD2" printenv TMPDIR)
+    [[ $out == "$want" ]] || { echo "unset: command saw TMPDIR=<$out>, want <$want>" >&2; exit 1; }
+    [[ -d $want && ! -L $want ]] || { echo "unset: $want is not a plain directory" >&2; exit 1; }
+    [[ $(stat -c %a "$want") == 700 ]] || { echo "unset: mode is $(stat -c %a "$want"), want 700" >&2; exit 1; }
+  '
+  # 7b. A regular file already sits at the path: refuse (exit 73) without
+  #     running the command.
+  bb_build2_test_ns_case file-refused '
+    want="/tmp/build2-$(id -un)"
+    : >"$want"
+    rc=0
+    env -u TMPDIR "$BUILD2" touch /tmp/should-not-run 2>/tmp/refused.err || rc=$?
+    [[ $rc -eq 73 ]] || { echo "file: exit $rc, want 73 ($(cat /tmp/refused.err))" >&2; exit 1; }
+    [[ ! -e /tmp/should-not-run ]] || { echo "file: command ran anyway" >&2; exit 1; }
+    grep -q "refus" /tmp/refused.err || { echo "file: diagnostic missing: $(cat /tmp/refused.err)" >&2; exit 1; }
+  '
+  # 7c. A symlink to a mode-0777 usable directory sits at the path: refused
+  #     rather than accepted (mkdir -p alone accepts it).
+  bb_build2_test_ns_case symlink-refused '
+    want="/tmp/build2-$(id -un)"
+    mkdir -m 777 /tmp/elsewhere
+    ln -s /tmp/elsewhere "$want"
+    rc=0
+    env -u TMPDIR "$BUILD2" touch /tmp/should-not-run 2>/tmp/refused.err || rc=$?
+    [[ $rc -eq 73 ]] || { echo "symlink: exit $rc, want 73 ($(cat /tmp/refused.err))" >&2; exit 1; }
+    [[ ! -e /tmp/should-not-run ]] || { echo "symlink: command ran anyway" >&2; exit 1; }
+    [[ -L $want ]] || { echo "symlink: obstruction was altered" >&2; exit 1; }
+  '
+  # 7d. A pre-existing own directory with a loose mode is used and tightened
+  #     to 700.
+  bb_build2_test_ns_case mode-tightened '
+    want="/tmp/build2-$(id -un)"
+    mkdir -m 777 "$want"
+    env -u TMPDIR "$BUILD2" stat -c %a "$want" >/tmp/mode.out 2>/dev/null
+    [[ $(cat /tmp/mode.out) == 700 ]] || { echo "mode: $(cat /tmp/mode.out), want 700" >&2; exit 1; }
+  '
+  # 7e. TMPDIR pointing at /dev/shm (RAM-backed) is moved to the per-user dir.
+  bb_build2_test_ns_case shm-moved '
+    want="/tmp/build2-$(id -un)"
+    out=$(TMPDIR=/dev/shm "$BUILD2" printenv TMPDIR)
+    [[ $out == "$want" ]] || { echo "shm: command saw TMPDIR=<$out>, want <$want>" >&2; exit 1; }
+  '
+  # 7f. An explicit TMPDIR elsewhere is kept untouched, and no per-user
+  #     directory is created.
+  bb_build2_test_ns_case explicit-kept '
+    out=$(TMPDIR=/var/tmp "$BUILD2" printenv TMPDIR)
+    [[ $out == /var/tmp ]] || { echo "explicit: command saw TMPDIR=<$out>, want </var/tmp>" >&2; exit 1; }
+    [[ ! -e /tmp/build2-$(id -un) ]] || { echo "explicit: per-user dir created anyway" >&2; exit 1; }
+  '
+else
+  echo "skip: unprivileged user namespaces unavailable; TMPDIR validation cases not run" >&2
+fi
+
 printf "PASS: build2 scope launch (%s assertions)\n" "$bb_build2_test_checks"
