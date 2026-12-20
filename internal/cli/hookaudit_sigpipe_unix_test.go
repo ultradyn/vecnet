@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux || darwin || dragonfly || freebsd || netbsd || openbsd
 
 package cli
 
@@ -31,11 +31,20 @@ func TestClaudeHookAuditChild(t *testing.T) {
 // and 2 unless the program is notified of the signal, and the hook runs
 // already carry that protection; the audit needs it for its one write.
 func TestClaudeHookAuditClosedStderrKeepsTheCommand(t *testing.T) {
+	testClaudeHookAuditStderr(t, false)
+}
+
+func TestClaudeHookAuditFullStderrKeepsTheCommand(t *testing.T) {
+	testClaudeHookAuditStderr(t, true)
+}
+
+func testClaudeHookAuditStderr(t *testing.T, full bool) {
+	t.Helper()
 	home, root := t.TempDir(), t.TempDir()
 	run := func() (int, []byte, error) {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		t.Cleanup(cancel)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		// A native subprocess must not inherit the coding agent's markers:
 		// they change which settings the audit reads.
 		var env []string
@@ -57,7 +66,12 @@ func TestClaudeHookAuditClosedStderrKeepsTheCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer writer.Close()
-		_ = reader.Close() // no reader: every write to stderr gets EPIPE
+		if full {
+			defer reader.Close() // keep the reader open, without draining
+			fillPipe(t, writer)
+		} else {
+			_ = reader.Close() // no reader: every write to stderr gets EPIPE
+		}
 		var out bytes.Buffer
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeHookAuditChild$")
 		cmd.Env = env
@@ -90,7 +104,7 @@ func TestClaudeHookAuditClosedStderrKeepsTheCommand(t *testing.T) {
 	}
 	staleCode, staleOut, err := run()
 	if err != nil {
-		t.Fatalf("stale run died on the closed stderr: %v (exit=%d)", err, staleCode)
+		t.Fatalf("stale run failed with unavailable stderr: %v (exit=%d)", err, staleCode)
 	}
 	if staleCode != cleanCode {
 		t.Fatalf("exit code changed: clean=%d stale=%d", cleanCode, staleCode)

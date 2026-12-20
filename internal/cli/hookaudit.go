@@ -217,11 +217,14 @@ func hookGitFileCheckout(gitFile, worktree string) string {
 // hookInstallState is what one or more settings files hold of the handlers
 // `hook install` wrote for a profile.
 type hookInstallState struct {
-	events       []string
-	binaries     []string
-	swapped      []hookSwappedEvent
-	autoAck, mcp bool
+	events     []string
+	binaries   []string
+	swapped    []hookSwappedEvent
+	flags      hookInstallFlags
+	mixedFlags bool
 }
+
+type hookInstallFlags struct{ autoAck, mcp bool }
 
 // hookSwappedEvent is a handler sitting under one of the installer's event
 // keys whose command passes another event: key is the group Claude Code
@@ -230,6 +233,12 @@ type hookSwappedEvent struct{ key, command string }
 
 // absorb adds the handlers of another file to state.
 func (s *hookInstallState) absorb(o hookInstallState) {
+	if len(s.binaries) == 0 {
+		s.flags = o.flags
+	} else if s.flags != o.flags {
+		s.mixedFlags = true
+	}
+	s.mixedFlags = s.mixedFlags || o.mixedFlags
 	for _, event := range o.events {
 		if !slices.Contains(s.events, event) {
 			s.events = append(s.events, event)
@@ -245,8 +254,6 @@ func (s *hookInstallState) absorb(o hookInstallState) {
 			s.swapped = append(s.swapped, swap)
 		}
 	}
-	s.autoAck = s.autoAck || o.autoAck
-	s.mcp = s.mcp || o.mcp
 }
 
 // claudeHookEventWord is the --event word the installer writes under key,
@@ -294,7 +301,7 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 				if m == nil || m[2] != profile {
 					continue
 				}
-				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, autoAck: m[4] != "", mcp: m[5] != ""}
+				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, flags: hookInstallFlags{autoAck: m[4] != "", mcp: m[5] != ""}}
 				// The hook honors the command's --event over the group
 				// Claude Code fires: a handler under one of the installer's
 				// keys whose command names another event runs that event's
@@ -316,12 +323,16 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 // write lands on that file whatever the installer's default target would be
 // (its start directory follows CLAUDE_PROJECT_DIR, which a session's shell
 // keeps naming after the audit, and then the current directory), and the
-// path is quoted as one shell word, so the command runs as printed.
-func hookRepairAdvice(profile, file string, autoAck, mcp bool) string {
+// path is quoted as one shell word, so the command runs as printed. An
+// empty result means a reinstall would overwrite differing handler flags.
+func hookRepairAdvice(profile, file string, state hookInstallState) string {
+	if state.mixedFlags {
+		return ""
+	}
 	if abs, err := filepath.Abs(file); err == nil {
 		file = abs
 	}
-	return "`" + hookRepairCommand(profile, autoAck, mcp) + " --settings " + hookShellWord(file) + "`"
+	return "`" + hookRepairCommand(profile, state.flags.autoAck, state.flags.mcp) + " --settings " + hookShellWord(file) + "`"
 }
 
 // hookStaleProblem names the events none of the profile's handlers covers,
@@ -341,7 +352,11 @@ func hookStaleProblem(state hookInstallState, profile, file, repair string) stri
 	if len(missing) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. Re-run %s", profile, file, hookEventList(missing), repair)
+	advice := "Re-run " + repair
+	if repair == "" {
+		advice = "Manually edit this settings file to add the missing hooks; existing handlers have different flags, so leave them unchanged"
+	}
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. %s", profile, file, hookEventList(missing), advice)
 }
 
 // hookSwappedProblems names each handler the installer would not have
@@ -355,7 +370,11 @@ func hookSwappedProblems(state hookInstallState, profile, file, repair string) [
 	var problems []string
 	for _, s := range state.swapped {
 		word, _ := claudeHookEventWord(s.key)
-		problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s are wired to the wrong event: the %s handler passes --event %s. Correct the handler to pass --event %s, or remove it and re-run %s", profile, file, s.key, s.command, word, repair))
+		problem := fmt.Sprintf("the Claude Code hooks for profile %s in %s are wired to the wrong event: the %s handler passes --event %s. Correct the handler to pass --event %s", profile, file, s.key, unbidi(flatten(s.command)), word)
+		if repair != "" {
+			problem += ", or remove it and re-run " + repair
+		}
+		problems = append(problems, problem)
 	}
 	return problems
 }
@@ -372,7 +391,11 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 		}
 		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
 			// The path is the settings file's text: one safe terminal line.
-			problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s cannot run: %s does not exist. With vecnet installed, re-run %s", profile, file, unbidi(flatten(bin)), repair))
+			advice := "Update the executable in the affected handlers to a working vecnet path"
+			if base := filepath.Base(bin); repair != "" && (base == "vecnet" || base == "vecnet.exe") {
+				advice = "With vecnet installed, re-run " + repair
+			}
+			problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s cannot run: %s does not exist. %s", profile, file, unbidi(flatten(bin)), advice))
 		}
 	}
 	return problems
@@ -418,13 +441,13 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 			first, firstState = file, state
 		}
 		all.absorb(state)
-		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp)
+		repair := hookRepairAdvice(profile, file, state)
 		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
 		swapped = append(swapped, hookSwappedProblems(state, profile, file, repair)...)
 	}
 	var problems []string
 	if first != "" {
-		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, firstState.autoAck, firstState.mcp)); stale != "" {
+		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, firstState)); stale != "" {
 			problems = append(problems, stale)
 		}
 		problems = append(problems, dead...)
@@ -483,7 +506,7 @@ func hookRepairCommand(profile string, autoAck, mcp bool) string {
 		command += " --auto-ack"
 	}
 	if mcp {
-		command += " --mcp"
+		command += " --mcp --settings-only"
 	}
 	return command + " --write"
 }
@@ -532,10 +555,8 @@ func claudeHookAuditCommand(args []string) bool {
 
 // auditClaudeHooks warns when the Claude Code hooks installed for the named
 // profile are at fault where this run's session reads them. It never changes
-// a command's exit code or stdout, and its warning write cannot kill the
-// command either: on a stderr pipe whose reader is gone the write fails with
-// EPIPE rather than raising SIGPIPE, the disposition holding only for the
-// write, so the command's own behavior on a broken pipe is unchanged.
+// a command's exit code or stdout. Warnings are best-effort: an unavailable
+// native stderr pipe must not delay dispatch or kill the command.
 func (a *app) auditClaudeHooks(args []string) {
 	// The gate reads no environment: a hook run's is held by its own budget.
 	if !claudeHookAuditCommand(args) {
@@ -549,9 +570,9 @@ func (a *app) auditClaudeHooks(args []string) {
 	if len(problems) == 0 {
 		return
 	}
-	hookGuardSIGPIPE(func() {
-		for _, problem := range problems {
-			a.warn("%s", problem)
-		}
-	})
+	var warnings strings.Builder
+	for _, problem := range problems {
+		fmt.Fprintf(&warnings, "vecnet: warning: %s\n", problem)
+	}
+	hookAuditWrite(a.stderr, []byte(warnings.String()))
 }

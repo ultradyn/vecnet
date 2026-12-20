@@ -142,7 +142,7 @@ func defaultBin(exe string) (bin, warning string) {
 
 func (a *app) cmdHookInstall(args []string) error {
 	o, err := parseFlags("hook install", args, map[string]flagKind{
-		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "dry-run": boolFlag, "rollback": strFlag,
+		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "settings-only": boolFlag, "dry-run": boolFlag, "rollback": strFlag,
 	})
 	if err != nil {
 		return err
@@ -165,6 +165,10 @@ func (a *app) cmdHookInstall(args []string) error {
 	if client == "codex" && o.has("mcp") {
 		return usageErr("hook install: --mcp registration is supported only for --client claude")
 	}
+	if o.has("settings-only") && (client != "claude" || !o.has("settings")) {
+		return usageErr("hook install: --settings-only requires --client claude and --settings PATH")
+	}
+	registerMCP := o.has("mcp") && !o.has("settings-only")
 	if o.has("write") && o.has("dry-run") {
 		return usageErr("hook install: --write and --dry-run are mutually exclusive")
 	}
@@ -240,7 +244,7 @@ func (a *app) cmdHookInstall(args []string) error {
 			start, from, projectOK = projectDir, "CLAUDE_PROJECT_DIR", true
 		}
 	}
-	if cwdErr != nil && !projectOK && (!o.has("settings") || mcp != "") {
+	if cwdErr != nil && !projectOK && (!o.has("settings") || registerMCP) {
 		return cwdErr
 	}
 	codexRoot := ""
@@ -359,7 +363,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	}
 	a.warnNestedCheckouts(path)
 	var register []string
-	if mcp != "" {
+	if registerMCP {
 		register = []string{"mcp", "add", "--scope", "local", mcp}
 		// --env follows the name: a variadic option before it would take it.
 		if conf := a.getenv("VECNET_CONFIG"); conf != "" {

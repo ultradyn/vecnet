@@ -58,7 +58,7 @@ func TestClaudeHookAuditWarnsOnOrdinaryCommands(t *testing.T) {
 
 func hookAuditWantWarning(t *testing.T, stderr string) {
 	t.Helper()
-	for _, want := range []string{hookAuditWarning, "no SessionStart hook", "vecnet hook install --profile p --mcp --write"} {
+	for _, want := range []string{hookAuditWarning, "no SessionStart hook", "vecnet hook install --profile p --mcp --settings-only --write"} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr lacks %q: %q", want, stderr)
 		}
@@ -326,5 +326,56 @@ func TestClaudeHookAuditSwappedEventAdviceEndsTheWarning(t *testing.T) {
 	}
 	if _, _, errs := u.run("guide"); strings.Contains(errs, "vecnet: warning") {
 		t.Fatalf("warning survived removal and re-run: %q", errs)
+	}
+}
+
+func TestClaudeHookAuditMCPRepairLeavesRegistrationAlone(t *testing.T) {
+	log := fakeClaude(t, 0)
+	u := installUser(t)
+	mainFile, worktree := hookAuditWorktreeRepo(t)
+	t.Chdir(worktree)
+	for _, linked := range []bool{true, false} {
+		if err := cliFixtureWriteFile(mainFile, []byte(hookAuditStaleInstall), 0644); err != nil {
+			t.Fatal(err)
+		}
+		u.env["CLAUDE_PROJECT_DIR"] = worktree
+		_, _, stderr := u.run("guide")
+		parts := strings.Split(stderr, "`")
+		if len(parts) < 3 || !strings.Contains(stderr, "no SessionStart hook") {
+			t.Fatalf("no repair advice: %q", stderr)
+		}
+		if !linked {
+			delete(u.env, "CLAUDE_PROJECT_DIR")
+		}
+		t.Chdir(t.TempDir())
+		words := hookAuditCommandWords(parts[1])
+		if code, _, errs := u.run(words[1:]...); code != 0 {
+			t.Fatalf("repair exited %d: %s", code, errs)
+		}
+		if got := claudeRuns(t, log); len(got) != 0 {
+			t.Errorf("settings repair called claude (linked=%t): %v", linked, got)
+		}
+		if body := string(readSettings(t, mainFile)); !strings.Contains(body, "--event session-start --mcp vecnet-p") {
+			t.Errorf("repair did not add SessionStart with the existing MCP hint: %s", body)
+		}
+	}
+}
+
+func TestClaudeHookAuditMixedFlagsNeedTargetedRepair(t *testing.T) {
+	for _, flag := range []string{"--auto-ack", "--mcp vecnet-p"} {
+		t.Run(flag, func(t *testing.T) {
+			u := installUser(t)
+			stale := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt"}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event post-tool ` + flag + `"}]}]}}`
+			root := hookAuditProject(t, stale)
+			_, _, stderr := u.run("guide")
+			for _, want := range []string{"no SessionStart hook", filepath.Join(root, ".claude", "settings.local.json"), "edit"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("warning lacks %q: %s", want, stderr)
+				}
+			}
+			if strings.Contains(stderr, "vecnet hook install") {
+				t.Errorf("warning offers a repair that can overwrite per-handler flags: %s", stderr)
+			}
+		})
 	}
 }
