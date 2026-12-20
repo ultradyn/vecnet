@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,9 @@ const (
 
 // hookAuditStanza is a Claude Code settings file holding `hook install`
 // handlers for profile under the named event keys, with flags appended.
+// The executable is quoted and JSON-escaped as `hook install` writes it:
+// a Windows path's backslashes are escapes to JSON otherwise, and the
+// installer never writes a bare word there.
 func hookAuditStanza(bin, profile, flags, events string) string {
 	var b strings.Builder
 	b.WriteString(`{"hooks":{`)
@@ -33,7 +37,11 @@ func hookAuditStanza(bin, profile, flags, events string) string {
 		if event == "PostToolUse" {
 			matcher = `"matcher":"*",`
 		}
-		b.WriteString(`"` + event + `":[{` + matcher + `"hooks":[{"type":"command","command":"` + bin + ` hook --profile ` + profile + ` --event ` + hookAuditWords[event] + flags + `","timeout":5}]}]`)
+		command, err := json.Marshal(hookShellWord(bin) + " hook --profile " + profile + " --event " + hookAuditWords[event] + flags)
+		if err != nil {
+			panic(err) // never: a command marshals as one JSON string
+		}
+		b.WriteString(`"` + event + `":[{` + matcher + `"hooks":[{"type":"command","command":` + string(command) + `,"timeout":5}]}]`)
 	}
 	b.WriteString(`}}`)
 	return b.String()
@@ -507,7 +515,11 @@ func TestClaudeHookProblemsNamesEachFault(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	gone := filepath.Join(t.TempDir(), "gone", "vecnet")
-	settings := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile q --event user-prompt"},{"type":"command","command":"` + gone + ` hook --profile p --event user-prompt"}]}]}}`
+	goneCommand, err := json.Marshal(hookShellWord(gone) + " hook --profile p --event user-prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile q --event user-prompt"},{"type":"command","command":` + string(goneCommand) + `}]}]}}`
 	path := hookAuditProject(t, root, settings)
 	got := claudeHookProblems(getenv, "p")
 	if len(got) != 2 {
@@ -515,6 +527,20 @@ func TestClaudeHookProblemsNamesEachFault(t *testing.T) {
 	}
 	hookAuditWant(t, got[0], "profile p", path, "no SessionStart or PostToolUse hook", "Re-run `vecnet hook install --profile p --write` in "+root)
 	hookAuditWant(t, got[1], gone, "does not exist")
+}
+
+// A Windows-style executable in a settings file is quoted and JSON-escaped
+// as `hook install` writes it there, so the audit recognises the handler on
+// every platform such a file may be read on.
+func TestClaudeHookProblemsWindowsPathExecutable(t *testing.T) {
+	_, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	hookAuditProject(t, root, hookAuditStanza(`C:\Users\ag\AppData\Local\Temp\gone\vecnet`, "p", "", hookAuditDelivery))
+	got := claudeHookProblems(getenv, "p")
+	if len(got) == 0 || !strings.Contains(got[0], "no SessionStart hook") {
+		t.Fatalf("windows-style executable not recognised: %v", got)
+	}
 }
 
 // All three missing events are named. A handler under an event the installer
@@ -579,7 +605,7 @@ func TestClaudeHookProblemsUnquotesExecutable(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	hookAuditProject(t, root, hookAuditStanza("'"+exe+"'", "p", "", hookAuditDelivery))
+	hookAuditProject(t, root, hookAuditStanza(exe, "p", "", hookAuditDelivery))
 	hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "no SessionStart hook")
 	if err := os.Remove(exe); err != nil {
 		t.Fatal(err)
@@ -598,11 +624,10 @@ func TestClaudeHookProblemsFlattensExecutable(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	// The file holds the escapes; the handler's command holds the characters.
-	bin := "'/gone\x1b[31m\nnext line/vecnet'"
-	settings := strings.NewReplacer("\x1b", `\u001b`, "\n", `\n`).Replace(hookAuditStanza(bin, "p", "", hookAuditAll))
-	hookAuditProject(t, root, settings)
+	bin := filepath.Join(t.TempDir(), "gone\x1b[31m\nnext line", "vecnet")
+	hookAuditProject(t, root, hookAuditStanza(bin, "p", "", hookAuditAll))
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, "cannot run: /gone [31m next line/vecnet does not exist")
+	hookAuditWant(t, warning, "cannot run:", "gone [31m next line", "vecnet does not exist")
 	if strings.ContainsAny(warning, "\n\r\x1b") {
 		t.Fatalf("warning carries control characters: %q", warning)
 	}
