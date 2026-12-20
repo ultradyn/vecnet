@@ -437,6 +437,50 @@ func TestHookPiRebindWindowNotStolen(t *testing.T) {
 			}
 		})
 	}
+	// The owner is still alive in its process when another session opens a
+	// targeted window, and the owner's process then switches session ids
+	// (/new): the switch must not consume the promised handoff, and the
+	// named session must still be able to take it.
+	t.Run("live owner switching sessions", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the hook child's start time is not compared on Windows test hosts")
+		}
+		host, _ := os.Hostname()
+		env, path, polls := agyHub(t)
+		noVecnetProfile(env)
+		seedSession(t, path, func(s *hookState) {
+			boundTo("c1-root")(s)
+			s.Proc = hookProc{PID: os.Getpid(), Start: procStart(os.Getpid()), Host: host}
+		})
+		env["PI_SESSION_ID"] = "c2-target"
+		code, out, errs := runCLI(env, "hook", "rebind", "--profile", "p")
+		if code != 0 || !strings.Contains(out, "will bind to this pi session (c2-target)") {
+			t.Fatalf("rebind exit=%d out=%q errs=%q", code, out, errs)
+		}
+		pending := readHookState(t, path)
+		delete(env, "PI_SESSION_ID")
+		// The owner's /new prompt, same process: told the profile is
+		// reserved, never bound, never a poll, the handoff untouched.
+		out, errs = piRun(t, env, piStdin("user-prompt", "c1-new", "tui", os.Getpid()), "--profile p")
+		if ctx := piContextOf(t, out); !strings.Contains(ctx, "reserved for another session") || strings.Contains(ctx, "turn one") {
+			t.Fatalf("owner /new took the window: %q", ctx)
+		}
+		if !strings.Contains(errs, "reserved for another session") {
+			t.Fatalf("owner /new stderr=%q", errs)
+		}
+		after := readHookState(t, path)
+		if after.Session != pending.Session || after.SessionHow != pending.SessionHow || after.RebindFor != pending.RebindFor || !after.RebindUntil.Equal(pending.RebindUntil) || after.Proc != pending.Proc || polls.Load() != 0 {
+			t.Fatalf("owner /new changed the pending handoff:\n got %+v\nwant %+v", after.hookBinding, pending.hookBinding)
+		}
+		// The named session's own interactive run still takes the window.
+		out, errs = runPiHook(t, env, piStdin("post-tool", "c2-target", "tui", 0), "--profile", "p")
+		if ctx := piContextOf(t, out); !strings.Contains(ctx, "turn one") || !strings.Contains(errs, "rebound to this pi session") {
+			t.Fatalf("target run out=%q errs=%q", out, errs)
+		}
+		if s := readHookState(t, path); s.Session != "c2-target" || s.RebindFor != "" || !s.RebindUntil.IsZero() {
+			t.Fatalf("after taking: %+v", s)
+		}
+	})
 	t.Run("window expiry restores the first-bind", func(t *testing.T) {
 		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 		old := hookNow

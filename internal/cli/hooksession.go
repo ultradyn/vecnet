@@ -163,7 +163,9 @@ const (
 // never claim an open window. A window restricted to one session (RebindFor,
 // a pi `hook rebind`) is a promise to that session: while it is open no
 // other session binds, not even automatically, so nothing can take or clear
-// the handoff it was promised; once it expires the ordinary rules resume.
+// the handoff it was promised — not even the owner's process moving to a new
+// session id, whose new id is told the profile is reserved; once it expires
+// the ordinary rules resume.
 // Another session never unbinds or takes a bound profile unless its Claude
 // Code process has provably exited. A session releases only an automatic
 // binding of its own, for ambiguity.
@@ -181,6 +183,15 @@ func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 		}
 		return admitOwn
 	case o.prompt && s.Session != "" && s.Proc.same(o.proc):
+		// A pending, session-targeted rebind window is a promise to that
+		// session: the owner's process moving to a new session id (/new,
+		// /clear) must not consume it — the new id waits with everyone else
+		// until the target takes the window or it expires. A window that
+		// names the outgoing session id itself (a rebind run from the
+		// owner's own bash tool) promises nothing new, so the move proceeds.
+		if s.RebindFor != "" && s.RebindFor != o.session && s.RebindFor != s.Session && now.Before(s.RebindUntil) {
+			return admitPending
+		}
 		how := s.SessionHow
 		if how == bindAuto && o.ambiguous() {
 			s.release()
