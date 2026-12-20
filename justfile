@@ -23,8 +23,11 @@ test:
 
 # Isolated hub benchmark; invoke via BB_HOST=x-boss BB_JOBS=2 just bb GOMAXPROCS=2 just bench ...
 # The driver runs inside the build2 cap. Its limited-mode hub gets its own
-# stricter 1-CPU / 512 MiB scope; unconstrained hubs share the build2 scope
-# instead of escaping it in a sibling scope (see docs/BUILDBOX.md).
+# stricter 1-CPU / 512 MiB / no-swap scope (a sibling of the build2 scope —
+# systemd scopes cannot nest; it is placed in the driver's own slice, and the
+# bench is bounded by the two scopes together, the documented benchmark
+# exception); unconstrained hubs share the build2 scope instead of escaping it
+# in a sibling scope (see docs/BUILDBOX.md).
 bench *ARGS:
     CGO_ENABLED=0 build2 go build -p 2 -o bin/vecnet-bench ./bench
     build2 bin/vecnet-bench {{ARGS}}
@@ -114,7 +117,7 @@ codex-appserver-smoke: build
 ui-shots:
     #!/usr/bin/env bash
     set -euo pipefail
-    SHOTS_DIR=$(node scripts/ui/capture-generation.mjs)
+    SHOTS_DIR=$(build2 node scripts/ui/capture-generation.mjs)
     export SHOTS_DIR
     bash scripts/ui/reap-demos.sh
     build2 node --test --test-concurrency=2 scripts/ui/lib.test.mjs scripts/ui/closer.test.mjs
@@ -128,11 +131,11 @@ ui-shots:
 # Publish ignored captures and emit a verified public receipt (docs/EVIDENCE.md).
 [positional-arguments]
 evidence-publish directory *ARGS:
-    node scripts/evidence/publish.mjs "$@"
+    build2 node scripts/evidence/publish.mjs "$@"
 
 # Reject staged additions or modifications to evidence media; deletions are allowed.
 check-evidence:
-    node scripts/evidence/check.mjs
+    build2 node scripts/evidence/check.mjs
 
 # Run screen scripts N times each, run i into $SHOTS_DIR/<script>/run-<i>, to
 # check their PNGs agree. UI_CPU_THROTTLE=4 slows the browser to expose load races.
@@ -213,7 +216,7 @@ ln-install:
 
 # Check a deployed hub's MCP and OAuth contracts (bearer in VECNET_MCP_TOKEN).
 mcp-conformance ORIGIN:
-    node scripts/mcp-conformance.mjs {{quote(ORIGIN)}}
+    build2 node scripts/mcp-conformance.mjs {{quote(ORIGIN)}}
 
 # Stage the npm package with CLI + hub binaries for Linux x64/arm64.
 npm-build:
@@ -221,7 +224,7 @@ npm-build:
 
 # Pack exactly the staged release files; output: dist/vecnet-<version>.tgz.
 npm-pack: npm-build
-    npm pack ./dist/npm --pack-destination ./dist
+    build2 npm pack ./dist/npm --pack-destination ./dist
 
 # Dogfood: swap freshly built binaries into the existing npm install (restart hub/agents after).
 dogfood:

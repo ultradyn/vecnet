@@ -37,7 +37,22 @@ case "$cg" in */build2-*.scope | */build2-*.scope/*) exec "${args[@]}" ;; esac
 # charged to the scope and cannot be swapped out, so leaked temp dirs eat the
 # cap. An explicit TMPDIR elsewhere (a build-box lane's tmp) is kept.
 case "${TMPDIR:-}" in
-  "" | /dev/shm | /dev/shm/*) TMPDIR="/tmp/build2-$(id -un)"; mkdir -p -m 700 "$TMPDIR"; export TMPDIR ;;
+  "" | /dev/shm | /dev/shm/*)
+    # /tmp is world-writable, so the predictable per-user path must be checked
+    # before use: a regular file, a symlink (mkdir -p accepts one to any
+    # directory), or an entry owned by another user is refused (exit 73) rather
+    # than silently used or left to break every invocation. mkdir -p tolerates a
+    # concurrent first creation by another build2 of the same user; the sticky
+    # bit on /tmp then protects the directory from replacement by others.
+    TMPDIR="/tmp/build2-$(id -un)"
+    mkdir -p "$TMPDIR" 2>/dev/null || true
+    if [[ ! -d $TMPDIR || -L $TMPDIR || ! -O $TMPDIR ]]; then
+      echo "build2: refusing to use $TMPDIR as TMPDIR: not a directory owned by $(id -un) (remove it, or set TMPDIR elsewhere)" >&2
+      exit 73
+    fi
+    chmod 700 "$TMPDIR"
+    export TMPDIR
+    ;;
 esac
 
 # `just bb` runs commands under env -i; point systemctl at the user manager.

@@ -30,6 +30,7 @@ type snapshot struct {
 	CPUSeconds                              float64
 	ActiveSSE, ActiveLongPoll               int64
 	GOMAXPROCS, Cgroup, CPUQuota, MemoryMax string
+	MemorySwapMax                           string
 }
 type storage struct {
 	DBBytes, WALBytes, PageBytes, BlobBytes int64
@@ -66,6 +67,8 @@ func readSnapshot() snapshot {
 	s.CPUQuota = strings.TrimSpace(string(b))
 	b, _ = os.ReadFile(filepath.Join("/sys/fs/cgroup", p, "memory.max"))
 	s.MemoryMax = strings.TrimSpace(string(b))
+	b, _ = os.ReadFile(filepath.Join("/sys/fs/cgroup", p, "memory.swap.max"))
+	s.MemorySwapMax = strings.TrimSpace(string(b))
 	b, _ = os.ReadFile(filepath.Join("/sys/fs/cgroup", p, "memory.current"))
 	s.MemoryCurrent, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	return s
