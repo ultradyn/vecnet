@@ -100,7 +100,8 @@ func TestHubLaunch(t *testing.T) {
 	const exe, dir = "/bin/vecnet-bench", "/tmp/vecnet-bench-1"
 	uid := strconv.Itoa(os.Getuid())
 	serve := []string{exe, "-serve", "-data-dir", dir}
-	scopedLimited := append([]string{"systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=100%", "-p", "MemoryMax=512M", "--"}, serve...)
+	scopedLimited := append([]string{"systemd-run", "--user", "--scope", "--quiet",
+		"-p", "CPUQuota=100%", "-p", "MemoryMax=512M", "-p", "MemorySwapMax=0", "--"}, serve...)
 	scopedUnconstrained := append([]string{"systemd-run", "--user", "--scope", "--quiet", "--"}, serve...)
 	busEnv := []string{
 		"XDG_RUNTIME_DIR=/run/user/" + uid,
