@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +25,31 @@ import (
 // piExtensionMarker is the first line of every extension the installer
 // writes. A file without it is the user's, and is never replaced.
 const piExtensionMarker = "// vecnet-managed: written by `vecnet hook install --client pi`; rerun the installer to change it."
+
+// piInspectFile returns the bytes of the regular file at path, or nil when
+// the path does not exist. Anything else — a FIFO or device, whose open
+// blocks until a writer appears, a directory, an unreadable file — is an
+// error, so a non-regular file beside or at the extension target can hang
+// neither the preview nor the write. The read is bounded: a managed
+// extension is a few KiB, so anything at the cap is foreign by construction.
+func piInspectFile(path string) ([]byte, error) {
+	f, err := openPiRegular(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 1<<20 {
+		return nil, fmt.Errorf("hook install: %s exceeds 1 MiB; move it aside or pass --settings with another path", path)
+	}
+	return raw, nil
+}
 
 // piExtensionName is the owned extension's file name for profile.
 func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts" }
@@ -484,11 +510,11 @@ func (a *app) installPiHooks(o opts, bin, profile string) error {
 	if runtime.GOOS == "windows" {
 		mode = 0666
 	}
-	existing, err := os.ReadFile(target)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	existing, err := piInspectFile(target)
+	if err != nil {
 		return err
 	}
-	if err == nil {
+	if existing != nil {
 		if !bytes.HasPrefix(existing, []byte(piExtensionMarker+"\n")) {
 			return fmt.Errorf("hook install: %s exists and was not written by vecnet; move it aside or pass --settings with another path", path)
 		}
@@ -548,7 +574,8 @@ func piExtensionProfile(body []byte) (string, bool) {
 }
 
 // piOtherProfiles lists the profiles of other vecnet-managed extensions in
-// dir, inert for display.
+// dir, inert for display. Only regular files are inspected: a FIFO or
+// device named like an extension must not hang the scan.
 func piOtherProfiles(dir, profile string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -558,10 +585,10 @@ func piOtherProfiles(dir, profile string) []string {
 	for _, e := range entries {
 		name := e.Name()
 		other, ok := strings.CutPrefix(strings.TrimSuffix(name, ".ts"), "vecnet-")
-		if !ok || !strings.HasSuffix(name, ".ts") || other == profile || e.IsDir() {
+		if !ok || !strings.HasSuffix(name, ".ts") || other == profile || !e.Type().IsRegular() {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := piInspectFile(filepath.Join(dir, name))
 		if err != nil || !bytes.HasPrefix(raw, []byte(piExtensionMarker+"\n")) {
 			continue
 		}
