@@ -343,6 +343,11 @@ func (a *app) cmdHookInstall(args []string) error {
 	}
 	if client == "codex" {
 		if o.has("write") && !o.has("settings") {
+			// A redirected target is already unsafe; an index probe failure
+			// must not mask that refusal.
+			if err := defaultSettingsRedirect(path, "the project .codex/hooks.json"); err != nil {
+				return err
+			}
 			if codexUnknown != nil {
 				return fmt.Errorf("hook install: cannot tell whether %s is tracked by git (repository discovery failed: %s); pass --settings %s to write it anyway", path, hookGitReason(codexUnknown), path)
 			}
@@ -350,9 +355,6 @@ func (a *app) cmdHookInstall(args []string) error {
 				if err := a.checkCodexUntracked(codexRoot, path); err != nil {
 					return err
 				}
-			}
-			if err := defaultSettingsRedirect(path, "the project .codex/hooks.json"); err != nil {
-				return err
 			}
 		}
 		err := a.installCodexHooks(path, bin, o)
@@ -659,6 +661,10 @@ func (a *app) checkUntrackedCaseFolded(root, rel, path, advice string) error {
 	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
 	if err != nil {
+		// Windows reports a context-killed process as exit status 1.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("git timed out: %w", ctx.Err())
+		}
 		return fmt.Errorf("hook install: cannot tell whether %s is tracked by git (case-insensitive index probe failed: %s); pass --settings %s to write it anyway", path, hookGitReason(err), path)
 	}
 	for line := range strings.Lines(string(out)) {

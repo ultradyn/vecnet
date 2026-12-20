@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/XertroV/vecnet/internal/cli"
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
@@ -1305,6 +1307,46 @@ func TestHookInstallCodexRefusesSymlinkDefault(t *testing.T) {
 			}
 			if string(readSettings(t, target)) != "{}\n" {
 				t.Fatal("symlink target changed")
+			}
+		})
+	}
+}
+
+// A failed index probe must not hide a known local redirection or allow
+// a write when the target is an ordinary path.
+func TestHookInstallCodexCaseFoldedProbeFailure(t *testing.T) {
+	// This tests probe status, not fixture startup time on Windows CI.
+	cli.ExtendLocalGitProbeBudget(t, 20*time.Second)
+	for _, redirected := range []bool{true, false} {
+		t.Run(fmt.Sprint(redirected), func(t *testing.T) {
+			u := installUser(t)
+			root := t.TempDir()
+			t.Chdir(root)
+			binDir := t.TempDir()
+			// Discovery succeeds, the exact lookup reports no match, and the
+			// case-insensitive probe fails with the same status seen on Windows.
+			stub := "#!/bin/sh\ncase \"$3\" in\nrev-parse) printf '%s\\n' \"$2\";;\nls-files) exit 1;;\n*) exit 99;;\nesac\n"
+			cliFixtureProgram(t, binDir, "git", stub, cliFixtureProgramSpec{Kind: "git-tracking", Exit: 1})
+
+			dir := filepath.Join(root, ".codex")
+			want := "case-insensitive index probe failed: exit status 1"
+			if redirected {
+				if err := cliFixtureSymlink(t, t.TempDir(), dir); err != nil {
+					t.Fatal(err)
+				}
+				want = "the project .codex/hooks.json"
+			}
+			t.Setenv("PATH", binDir)
+			code, out, errs := u.run("hook", "install", "--bin", "vecnet", "--client", "codex", "--profile", "p", "--write")
+			refused := strings.Contains(errs, want)
+			if redirected && runtime.GOOS == "windows" {
+				refused = refused || strings.Contains(errs, "reparse point refused")
+			}
+			if code != 1 || out != "" || !refused {
+				t.Fatalf("exit=%d out=%q errs=%q; want %q", code, out, errs, want)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "hooks.json")); !os.IsNotExist(err) {
+				t.Fatalf("hooks target written: %v", err)
 			}
 		})
 	}

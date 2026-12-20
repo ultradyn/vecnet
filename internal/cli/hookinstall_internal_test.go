@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,18 @@ import (
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
+
+func TestHookInstallCaseFoldedProbeDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	a := &app{ctx: ctx}
+	root := t.TempDir()
+	const rel = ".codex/hooks.json"
+	err := a.checkUntrackedCaseFolded(root, rel, filepath.Join(root, rel), "")
+	if err == nil || !strings.Contains(err.Error(), "case-insensitive index probe failed: git timed out: context deadline exceeded") {
+		t.Fatalf("case-folded probe deadline: %v", err)
+	}
+}
 
 func TestParseEncodeRoundTrip(t *testing.T) {
 	files, err := filepath.Glob("testdata/settings/*.json")
