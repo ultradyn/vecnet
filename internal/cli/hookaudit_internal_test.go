@@ -17,31 +17,39 @@ const (
 )
 
 // hookAuditStanza is a Claude Code settings file holding `hook install`
-// handlers for profile under the named event keys, with flags appended.
-// The executable is quoted and JSON-escaped as `hook install` writes it:
-// a Windows path's backslashes are escapes to JSON otherwise, and the
-// installer never writes a bare word there.
+// handlers for profile under the named event keys, with flags appended. A key
+// written `Key=word` holds a handler whose command passes that word as
+// --event, so the group and the event it invokes can differ; `Key=skip` omits
+// the group. The executable is quoted and JSON-escaped as `hook install`
+// writes it: a Windows path's backslashes are escapes to JSON otherwise, and
+// the installer never writes a bare word there.
 func hookAuditStanza(bin, profile, flags, events string) string {
 	var b strings.Builder
 	b.WriteString(`{"hooks":{`)
 	first := true
-	for _, event := range strings.Split(events, ",") {
-		if event == "SessionStart=skip" {
-			continue
+	for _, spec := range strings.Split(events, ",") {
+		key, word := spec, ""
+		if k, w, ok := strings.Cut(spec, "="); ok {
+			if w == "skip" {
+				continue
+			}
+			key, word = k, w
+		} else {
+			word = hookAuditWords[spec]
 		}
 		if !first {
 			b.WriteString(",")
 		}
 		first = false
 		matcher := ``
-		if event == "PostToolUse" {
+		if key == "PostToolUse" {
 			matcher = `"matcher":"*",`
 		}
-		command, err := json.Marshal(hookShellWord(bin) + " hook --profile " + profile + " --event " + hookAuditWords[event] + flags)
+		command, err := json.Marshal(hookShellWord(bin) + " hook --profile " + profile + " --event " + word + flags)
 		if err != nil {
 			panic(err) // never: a command marshals as one JSON string
 		}
-		b.WriteString(`"` + event + `":[{` + matcher + `"hooks":[{"type":"command","command":` + string(command) + `,"timeout":5}]}]`)
+		b.WriteString(`"` + key + `":[{` + matcher + `"hooks":[{"type":"command","command":` + string(command) + `,"timeout":5}]}]`)
 	}
 	b.WriteString(`}}`)
 	return b.String()
@@ -540,6 +548,34 @@ func TestClaudeHookProblemsWindowsPathExecutable(t *testing.T) {
 	got := claudeHookProblems(getenv, "p")
 	if len(got) == 0 || !strings.Contains(got[0], "no SessionStart hook") {
 		t.Fatalf("windows-style executable not recognised: %v", got)
+	}
+}
+
+// A handler passes its own --event, which the hook honors over the group
+// Claude Code fires: one wired to another event runs that event's behavior
+// and covers nothing. The audit reports the swap and does not also name the
+// group among the missing events; an event nothing covers is still named.
+func TestClaudeHookProblemsNamesSwappedEvent(t *testing.T) {
+	_, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	hookAuditProject(t, root, hookAuditStanza("vecnet", "p", " --auto-ack", "UserPromptSubmit=session-start,SessionStart,PostToolUse"))
+	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
+	hookAuditWant(t, warning, "wired to the wrong event", "UserPromptSubmit handler passes --event session-start", "Re-run `vecnet hook install --profile p --auto-ack --write` in "+root)
+	if strings.Contains(warning, "out of date") {
+		t.Fatalf("the swapped event is also named as missing: %q", warning)
+	}
+	// A swap plus an event nothing covers: one warning each, the stale one
+	// naming only the event that is missing.
+	hookAuditProject(t, root, hookAuditStanza("vecnet", "p", "", "UserPromptSubmit=session-start,PostToolUse"))
+	got := claudeHookProblems(getenv, "p")
+	if len(got) != 2 {
+		t.Fatalf("problems=%v", got)
+	}
+	hookAuditWant(t, got[0], "no SessionStart hook")
+	hookAuditWant(t, got[1], "wired to the wrong event")
+	if strings.Contains(got[0], "UserPromptSubmit") {
+		t.Fatalf("stale warning names the swapped event: %q", got[0])
 	}
 }
 

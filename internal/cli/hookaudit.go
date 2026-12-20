@@ -209,8 +209,14 @@ func hookGitFileCheckout(gitFile string, info os.FileInfo, worktree string) stri
 type hookInstallState struct {
 	events       []string
 	binaries     []string
+	swapped      []hookSwappedEvent
 	autoAck, mcp bool
 }
+
+// hookSwappedEvent is a handler sitting under one of the installer's event
+// keys whose command passes another event: key is the group Claude Code
+// fires, command the --event the handler runs instead.
+type hookSwappedEvent struct{ key, command string }
 
 // absorb adds the handlers of another file to state.
 func (s *hookInstallState) absorb(o hookInstallState) {
@@ -224,8 +230,24 @@ func (s *hookInstallState) absorb(o hookInstallState) {
 			s.binaries = append(s.binaries, bin)
 		}
 	}
+	for _, swap := range o.swapped {
+		if !slices.ContainsFunc(s.swapped, func(x hookSwappedEvent) bool { return x == swap }) {
+			s.swapped = append(s.swapped, swap)
+		}
+	}
 	s.autoAck = s.autoAck || o.autoAck
 	s.mcp = s.mcp || o.mcp
+}
+
+// claudeHookEventWord is the --event word the installer writes under key,
+// and whether it writes under key at all.
+func claudeHookEventWord(key string) (string, bool) {
+	for _, e := range claudeHookEvents {
+		if e.key == key {
+			return e.name, true
+		}
+	}
+	return "", false
 }
 
 // claudeSettingsInstall is what one settings file holds of the handlers
@@ -262,11 +284,21 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 				if m == nil || m[2] != profile {
 					continue
 				}
-				state.absorb(hookInstallState{events: []string{event}, binaries: []string{hookOwnedBinary(m)}, autoAck: m[4] != "", mcp: m[5] != ""})
+				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, autoAck: m[4] != "", mcp: m[5] != ""}
+				// The hook honors the command's --event over the group
+				// Claude Code fires: a handler under one of the installer's
+				// keys whose command names another event runs that event's
+				// behavior instead, covering the group's for nothing.
+				if word, ok := claudeHookEventWord(event); ok && m[3] != word {
+					one.swapped = []hookSwappedEvent{{key: event, command: m[3]}}
+				} else {
+					one.events = []string{event}
+				}
+				state.absorb(one)
 			}
 		}
 	}
-	return state, len(state.events) > 0
+	return state, len(state.events) > 0 || len(state.swapped) > 0
 }
 
 // hookRepairAdvice is the `hook install` that brings file up to date, to run
@@ -281,19 +313,36 @@ func hookRepairAdvice(profile, file string, autoAck, mcp bool, getenv func(strin
 	return command + "` in " + filepath.Dir(filepath.Dir(file))
 }
 
-// hookStaleProblem names the events none of the profile's handlers covers;
-// repair is what hookRepairAdvice gives for the file it names.
+// hookStaleProblem names the events none of the profile's handlers covers,
+// except those a swapped handler already reports; repair is what
+// hookRepairAdvice gives for the file it names.
 func hookStaleProblem(state hookInstallState, profile, file, repair string) string {
 	var missing []string
 	for _, e := range claudeHookEvents {
-		if !slices.Contains(state.events, e.key) {
-			missing = append(missing, e.key)
+		if slices.Contains(state.events, e.key) {
+			continue
 		}
+		if slices.ContainsFunc(state.swapped, func(s hookSwappedEvent) bool { return s.key == e.key }) {
+			continue
+		}
+		missing = append(missing, e.key)
 	}
 	if len(missing) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("the Claude Code hooks for profile %s in %s are out of date: no %s hook. Re-run %s", profile, file, hookEventList(missing), repair)
+}
+
+// hookSwappedProblems names each handler the installer would not have
+// written: one under an event key whose command invokes another event, so it
+// never does the group's work; repair is what hookRepairAdvice gives for the
+// file the handler sits in.
+func hookSwappedProblems(state hookInstallState, profile, file, repair string) []string {
+	var problems []string
+	for _, s := range state.swapped {
+		problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s are wired to the wrong event: the %s handler passes --event %s. Re-run %s", profile, file, s.key, s.command, repair))
+	}
+	return problems
 }
 
 // hookDeadBinaryProblems names each absolute executable of the profile's
@@ -327,7 +376,7 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 	// A session runs every handler in every file it reads, so the files are
 	// judged together: an event one of them covers is installed.
 	var all hookInstallState
-	var dead []string
+	var dead, swapped []string
 	var first string
 	for _, file := range files {
 		raw := hookReadSettings(file)
@@ -344,6 +393,7 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 		all.absorb(state)
 		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp, getenv)
 		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
+		swapped = append(swapped, hookSwappedProblems(state, profile, file, repair)...)
 	}
 	var problems []string
 	if first != "" {
@@ -351,6 +401,7 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 			problems = append(problems, stale)
 		}
 		problems = append(problems, dead...)
+		problems = append(problems, swapped...)
 		return problems
 	}
 	// Claude Code never loads its configuration directory's copy as user
