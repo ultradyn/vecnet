@@ -132,7 +132,7 @@ func TestClaudeHookProblemsNamesMissingEvents(t *testing.T) {
 	hookAuditWant(t, warning, "profile p", path, "no SessionStart hook")
 	// The warning ends with the settings file, one quoted shell word: the
 	// command runs as printed from any directory.
-	if want := "Re-run `vecnet hook install --profile p --auto-ack --mcp --write --settings " + path + "`"; !strings.HasSuffix(warning, want) {
+	if want := "Re-run `vecnet hook install --profile p --auto-ack --mcp --write --settings " + hookShellWord(path) + "`"; !strings.HasSuffix(warning, want) {
 		t.Fatalf("warning does not end with %q: %q", want, warning)
 	}
 }
@@ -161,7 +161,7 @@ func TestClaudeHookProblemsNamesMissingBinary(t *testing.T) {
 	gone := filepath.Join(t.TempDir(), "removed", "vecnet")
 	path := hookAuditProject(t, root, hookAuditStanza(gone, "p", "", hookAuditAll))
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, gone, "does not exist", "re-run `vecnet hook install --profile p --write --settings "+path+"`")
+	hookAuditWant(t, warning, gone, "does not exist", "re-run `vecnet hook install --profile p --write --settings "+hookShellWord(path)+"`")
 }
 
 // Claude Code keeps its own settings in one directory and never loads that
@@ -298,7 +298,7 @@ func TestClaudeHookProblemsReadsUserSettings(t *testing.T) {
 	user := hookAuditFile(t, filepath.Join(env["HOME"], ".claude", "settings.json"), hookAuditStanza("vecnet", "p", " --auto-ack", hookAuditDelivery))
 	t.Chdir(t.TempDir())
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, user, "no SessionStart hook", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+user+"`")
+	hookAuditWant(t, warning, user, "no SessionStart hook", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+hookShellWord(user)+"`")
 	// Current user settings serve a session with no settings of its own.
 	hookAuditFile(t, user, hookAuditStanza("vecnet", "p", "", hookAuditAll))
 	if got := claudeHookProblems(getenv, "p"); got != nil {
@@ -312,7 +312,7 @@ func TestClaudeHookProblemsReadsUserSettings(t *testing.T) {
 	}
 	named := hookAuditFile(t, filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json"), hookAuditStanza("vecnet", "p", " --mcp vecnet-p", hookAuditDelivery))
 	warning = oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, named, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings "+named+"`")
+	hookAuditWant(t, warning, named, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings "+hookShellWord(named)+"`")
 }
 
 // The installer writes to the repository's top level, so a session in a
@@ -382,7 +382,7 @@ func TestClaudeHookProblemsJoinsALinkedWorktreesFiles(t *testing.T) {
 	}{
 		{"complete together", hookAuditDelivery, "SessionStart", "vecnet", "vecnet", nil},
 		{"stale only where both lack an event", "UserPromptSubmit", "PostToolUse", "vecnet", "vecnet",
-			[]string{ownFile, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings " + ownFile + "`"}},
+			[]string{ownFile, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings " + hookShellWord(ownFile) + "`"}},
 		{"installed from the worktree alone", "", hookAuditDelivery, "vecnet", "vecnet",
 			[]string{"in " + ownFile + " are out of date: no SessionStart hook"}},
 		{"a dead executable in the worktree's own file", hookAuditAll, hookAuditAll, "vecnet", filepath.Join(t.TempDir(), "gone", "vecnet"),
@@ -577,7 +577,7 @@ func TestClaudeHookProblemsNamesEachFault(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("problems=%v", got)
 	}
-	hookAuditWant(t, got[0], "profile p", path, "no SessionStart or PostToolUse hook", "Re-run `vecnet hook install --profile p --write --settings "+path+"`")
+	hookAuditWant(t, got[0], "profile p", path, "no SessionStart or PostToolUse hook", "Re-run `vecnet hook install --profile p --write --settings "+hookShellWord(path)+"`")
 	hookAuditWant(t, got[1], gone, "does not exist")
 }
 
@@ -605,7 +605,7 @@ func TestClaudeHookProblemsNamesSwappedEvent(t *testing.T) {
 	t.Chdir(root)
 	path := hookAuditProject(t, root, hookAuditStanza("vecnet", "p", " --auto-ack", "UserPromptSubmit=session-start,SessionStart,PostToolUse"))
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, path, "wired to the wrong event", "UserPromptSubmit handler passes --event session-start", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+path+"`")
+	hookAuditWant(t, warning, path, "wired to the wrong event", "UserPromptSubmit handler passes --event session-start", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+hookShellWord(path)+"`")
 	if strings.Contains(warning, "out of date") {
 		t.Fatalf("the swapped event is also named as missing: %q", warning)
 	}
@@ -659,11 +659,11 @@ func TestClaudeHookProblemsRepairNamesSettingsForClaudesOwnFile(t *testing.T) {
 			file := filepath.Join(home, ".claude", "settings.local.json")
 			t.Chdir(home)
 			hookAuditFile(t, file, hookAuditStanza("vecnet", "p", " --mcp vecnet-p", hookAuditDelivery))
-			hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "Re-run `vecnet hook install --profile p --mcp --write --settings "+file+"`")
+			hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "Re-run `vecnet hook install --profile p --mcp --write --settings "+hookShellWord(file)+"`")
 			gone := filepath.Join(t.TempDir(), "gone", "vecnet")
 			hookAuditFile(t, file, hookAuditStanza(gone, "p", "", hookAuditAll))
 			warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-			hookAuditWant(t, warning, "re-run `vecnet hook install --profile p --write --settings "+file+"`")
+			hookAuditWant(t, warning, "re-run `vecnet hook install --profile p --write --settings "+hookShellWord(file)+"`")
 			if strings.Contains(warning, "` in ") {
 				t.Fatalf("names a directory the installer refuses: %q", warning)
 			}
