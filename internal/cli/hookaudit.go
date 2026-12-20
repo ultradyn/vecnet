@@ -395,6 +395,7 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 	var all hookInstallState
 	var dead, swapped []string
 	var first string
+	var firstState hookInstallState
 	for _, file := range files {
 		raw := hookReadSettings(file)
 		if raw == nil {
@@ -405,7 +406,12 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 			continue
 		}
 		if first == "" {
-			first = file
+			// The stale repair names this file, and its own handlers' flags
+			// are the policy a re-run writes there: another file's must not
+			// reach it, since the installer replaces the handlers it finds
+			// and would, borrowing the user settings' --auto-ack, turn this
+			// file's manual acknowledgment automatic.
+			first, firstState = file, state
 		}
 		all.absorb(state)
 		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp)
@@ -414,7 +420,7 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 	}
 	var problems []string
 	if first != "" {
-		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, all.autoAck, all.mcp)); stale != "" {
+		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, firstState.autoAck, firstState.mcp)); stale != "" {
 			problems = append(problems, stale)
 		}
 		problems = append(problems, dead...)

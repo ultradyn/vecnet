@@ -224,3 +224,52 @@ func TestClaudeHookAuditRepairRunsAsPrinted(t *testing.T) {
 		t.Fatalf("warning survived the repair: %q", errs)
 	}
 }
+
+// The stale warning's repair keeps the named file's acknowledgment policy:
+// the user settings may hold an --auto-ack install, but the repair writes the
+// project's file, where the prompt hook acknowledges manually — and a re-run
+// replaces the handlers it finds, so borrowing the other layer's flag would
+// silently turn them automatic.
+func TestClaudeHookAuditStaleRepairKeepsTheFilesFlags(t *testing.T) {
+	u := installUser(t)
+	project := hookAuditProject(t, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt","timeout":5}]}]}}`)
+	if err := cliFixtureMkdirAll(filepath.Join(u.env["HOME"], ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(filepath.Join(u.env["HOME"], ".claude", "settings.json"), []byte(`{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"vecnet hook --profile p --event post-tool --auto-ack","timeout":5}]}]}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, errs := u.run("guide")
+	if !strings.Contains(errs, "no SessionStart hook") {
+		t.Fatalf("no stale warning: %q", errs)
+	}
+	backticks := strings.Split(errs, "`")
+	if len(backticks) < 3 {
+		t.Fatalf("warning names no command: %q", errs)
+	}
+	command := backticks[1]
+	if strings.Contains(command, "--auto-ack") {
+		t.Fatalf("repair borrows the user settings' --auto-ack: %q", command)
+	}
+	words := hookAuditCommandWords(command)
+	if code, out, errs := u.run(words[1:]...); code != 0 {
+		t.Fatalf("repair as printed: exit=%d stdout=%q stderr=%q", code, out, errs)
+	}
+	body := string(readSettings(t, filepath.Join(project, ".claude", "settings.local.json")))
+	for _, want := range []string{
+		`vecnet hook --profile p --event session-start`,
+		`vecnet hook --profile p --event user-prompt`,
+		`vecnet hook --profile p --event post-tool`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("repaired settings lack %s: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "--auto-ack") {
+		t.Fatalf("repair turned the project's manual acknowledgment automatic: %s", body)
+	}
+	if _, _, errs := u.run("guide"); strings.Contains(errs, "vecnet: warning") {
+		t.Fatalf("warning survived the repair: %q", errs)
+	}
+}
+

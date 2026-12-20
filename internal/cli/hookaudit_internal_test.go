@@ -381,8 +381,11 @@ func TestClaudeHookProblemsJoinsALinkedWorktreesFiles(t *testing.T) {
 		want            []string
 	}{
 		{"complete together", hookAuditDelivery, "SessionStart", "vecnet", "vecnet", nil},
+		// The worktree's own file carries no --mcp, and the repair keeps its
+		// flags: the main checkout's --mcp must not reach the file the
+		// command names.
 		{"stale only where both lack an event", "UserPromptSubmit", "PostToolUse", "vecnet", "vecnet",
-			[]string{ownFile, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings " + hookShellWord(ownFile) + "`"}},
+			[]string{ownFile, "no SessionStart hook", "Re-run `vecnet hook install --profile p --write --settings " + hookShellWord(ownFile) + "`"}},
 		{"installed from the worktree alone", "", hookAuditDelivery, "vecnet", "vecnet",
 			[]string{"in " + ownFile + " are out of date: no SessionStart hook"}},
 		{"a dead executable in the worktree's own file", hookAuditAll, hookAuditAll, "vecnet", filepath.Join(t.TempDir(), "gone", "vecnet"),
@@ -592,6 +595,25 @@ func TestClaudeHookProblemsWindowsPathExecutable(t *testing.T) {
 	got := claudeHookProblems(getenv, "p")
 	if len(got) == 0 || !strings.Contains(got[0], "no SessionStart hook") {
 		t.Fatalf("windows-style executable not recognised: %v", got)
+	}
+}
+
+// The stale warning's repair keeps the named file's own flags. Coverage is
+// judged across every file the session reads, but the repair writes one
+// file, and the flags of another file's handlers — the user settings'
+// --auto-ack, say — must not reach it: a re-run replaces that file's
+// handlers, so borrowing another layer's flag would turn its manual
+// acknowledgment automatic.
+func TestClaudeHookProblemsStaleRepairKeepsTheNamedFilesFlags(t *testing.T) {
+	env, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	project := hookAuditProject(t, root, hookAuditStanza("vecnet", "p", "", "UserPromptSubmit"))
+	hookAuditFile(t, filepath.Join(env["HOME"], ".claude", "settings.json"), hookAuditStanza("vecnet", "p", " --auto-ack", "PostToolUse"))
+	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
+	hookAuditWant(t, warning, "in "+project, "no SessionStart hook")
+	if want := "Re-run `vecnet hook install --profile p --write --settings " + hookShellWord(project) + "`"; !strings.HasSuffix(warning, want) {
+		t.Fatalf("warning does not end with %q: %q", want, warning)
 	}
 }
 
