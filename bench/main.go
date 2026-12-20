@@ -127,6 +127,35 @@ func inBuild2Scope(cgroupData string) bool {
 	return false
 }
 
+// userSlice returns the user-manager slice unit holding the process described
+// by cgroup v2 membership data (the contents of /proc/self/cgroup), or "" when
+// the process is not inside a slice of its own user manager. Only components
+// below the process's own user@<uid>.service count: user.slice and
+// user-<uid>.service are system-manager units, and a session scope outside
+// the user manager places the process in no user slice at all. systemd-run
+// resolves a passed slice name by unit name, recreating the same hierarchy the
+// driver sits in, so the deepest component is enough.
+func userSlice(cgroupData string) string {
+	wantUser := "user@" + strconv.Itoa(os.Getuid()) + ".service"
+	for _, line := range strings.Split(cgroupData, "\n") {
+		rest, ok := strings.CutPrefix(line, "0::")
+		if !ok {
+			continue
+		}
+		inUser, deepest := false, ""
+		for _, part := range strings.Split(rest, "/") {
+			switch {
+			case part == wantUser:
+				inUser, deepest = true, ""
+			case inUser && strings.HasSuffix(part, ".slice"):
+				deepest = part
+			}
+		}
+		return deepest
+	}
+	return ""
+}
+
 // hubLaunch builds the child hub's argv and environment additions. Outside a
 // build2 scope the hub gets its own transient systemd scope: limited measures
 // it under 1 CPU / 512 MiB / no swap, unconstrained with no limits (a
@@ -139,8 +168,14 @@ func inBuild2Scope(cgroupData string) bool {
 // docs/BUILDBOX.md — while the unconstrained hub runs directly and shares the
 // wrapper's 8 GiB / 4-CPU cap instead of escaping it in a sibling scope; an
 // inherited GOMAXPROCS is honoured, and otherwise Go's cgroup-aware
-// default sizes itself to the scope's CPUs.
-func hubLaunch(mode string, nested bool, exe, dir string, pid int) (argv, envAdd []string) {
+// default sizes itself to the scope's CPUs. A hub that does get its own
+// scope is placed in the driver's own user-manager slice (userSlice): without
+// an explicit --slice a user scope always lands in the default app.slice,
+// which on xsm would escape the shared agent-build.slice budget; a scope
+// started with the driver's slice name joins exactly the hierarchy that
+// bounds the driver.
+func hubLaunch(mode string, cgroupData, exe, dir string, pid int) (argv, envAdd []string) {
+	nested := inBuild2Scope(cgroupData)
 	envAdd = []string{
 		"VECNET_SQLITE_SYNCHRONOUS=full",
 		"VECNET_BENCH_PARENT_PID=" + strconv.Itoa(pid),
@@ -152,6 +187,9 @@ func hubLaunch(mode string, nested bool, exe, dir string, pid int) (argv, envAdd
 			"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+uid+"/bus",
 		)
 		scope := []string{"systemd-run", "--user", "--scope", "--quiet"}
+		if slice := userSlice(cgroupData); slice != "" {
+			scope = append(scope, "--slice="+slice)
+		}
 		if mode == "limited" {
 			envAdd = append(envAdd, "GOMAXPROCS=1")
 			// MemorySwapMax=0 matches the build2 scope's no-swap policy: the
@@ -179,7 +217,7 @@ func startHub(mode string) (*running, error) {
 	// An unreadable or cgroup-v1 file simply means "not nested": the hub then
 	// gets its own scope, exactly as it always did.
 	cgroup, _ := os.ReadFile("/proc/self/cgroup")
-	argv, envAdd := hubLaunch(mode, inBuild2Scope(string(cgroup)), exe, dir, os.Getpid())
+	argv, envAdd := hubLaunch(mode, string(cgroup), exe, dir, os.Getpid())
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = append(os.Environ(), envAdd...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -213,6 +251,13 @@ func startHub(mode string) (*running, error) {
 	if e != nil || (mode == "limited" && (s.GOMAXPROCS != "1" || s.CPUQuota != "100000 100000" || s.MemoryMax != "536870912" || s.MemorySwapMax != "0")) {
 		r.close()
 		return nil, errors.New("hub resource limits could not be verified")
+	}
+	// startHub asked for the driver's slice, so hold the hub to it: a scope
+	// that silently fell back to the default app.slice would escape the slice
+	// that bounds the driver (xsm's shared agent-build.slice).
+	if slice := userSlice(string(cgroup)); slice != "" && !strings.Contains(s.Cgroup, "/"+slice+"/") {
+		r.close()
+		return nil, errors.New("hub scope escaped the driver's slice " + slice)
 	}
 	return r, nil
 }

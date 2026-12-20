@@ -23,6 +23,7 @@ async function fixture(t) {
   await writeFile(join(root, '.scratch/evidence/ui/expected.png'), 'old capture');
   await writeFile(join(root, 'bin/build2'), `#!/usr/bin/env bash
 if [[ "$2" == --test ]]; then exit 0; fi
+if [[ "$2" == scripts/ui/capture-generation.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/shots-index.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/screen.mjs && "$EMIT" == 1 ]]; then
   mkdir -p "\${SHOTS_DIR:-.scratch/evidence/ui}"

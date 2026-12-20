@@ -24,9 +24,10 @@ test:
 # Isolated hub benchmark; invoke via BB_HOST=x-boss BB_JOBS=2 just bb GOMAXPROCS=2 just bench ...
 # The driver runs inside the build2 cap. Its limited-mode hub gets its own
 # stricter 1-CPU / 512 MiB / no-swap scope (a sibling of the build2 scope —
-# systemd scopes cannot nest; the bench is bounded by the two scopes together,
-# the documented benchmark exception); unconstrained hubs share the build2
-# scope instead of escaping it in a sibling scope (see docs/BUILDBOX.md).
+# systemd scopes cannot nest; it is placed in the driver's own slice, and the
+# bench is bounded by the two scopes together, the documented benchmark
+# exception); unconstrained hubs share the build2 scope instead of escaping it
+# in a sibling scope (see docs/BUILDBOX.md).
 bench *ARGS:
     CGO_ENABLED=0 build2 go build -p 2 -o bin/vecnet-bench ./bench
     build2 bin/vecnet-bench {{ARGS}}
