@@ -288,6 +288,33 @@ func TestClaudeHookProblemsRelativeConfigDir(t *testing.T) {
 	hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), local, "never run")
 }
 
+// Every session reads the user settings — the configuration directory's
+// settings.json, `hook install --settings`'s documented global target —
+// whatever directory it starts in, under the default name of the directory
+// and under a CLAUDE_CONFIG_DIR of another: the handlers there are judged
+// with the session's own files, and current ones alone serve a session.
+func TestClaudeHookProblemsReadsUserSettings(t *testing.T) {
+	env, getenv := hookAuditEnv(t, "p")
+	user := hookAuditFile(t, filepath.Join(env["HOME"], ".claude", "settings.json"), hookAuditStanza("vecnet", "p", " --auto-ack", hookAuditDelivery))
+	t.Chdir(t.TempDir())
+	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
+	hookAuditWant(t, warning, user, "no SessionStart hook", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+user+"`")
+	// Current user settings serve a session with no settings of its own.
+	hookAuditFile(t, user, hookAuditStanza("vecnet", "p", "", hookAuditAll))
+	if got := claudeHookProblems(getenv, "p"); got != nil {
+		t.Fatalf("served by the user settings: %v", got)
+	}
+	// The same under a CLAUDE_CONFIG_DIR of another name, where the default
+	// directory's copy is no session's user settings.
+	env["CLAUDE_CONFIG_DIR"] = filepath.Join(t.TempDir(), "claude-api")
+	if got := claudeHookProblems(getenv, "p"); got != nil {
+		t.Fatalf("the default directory's copy is not read: %v", got)
+	}
+	named := hookAuditFile(t, filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json"), hookAuditStanza("vecnet", "p", " --mcp vecnet-p", hookAuditDelivery))
+	warning = oneHookProblem(t, claudeHookProblems(getenv, "p"))
+	hookAuditWant(t, warning, named, "no SessionStart hook", "Re-run `vecnet hook install --profile p --mcp --write --settings "+named+"`")
+}
+
 // The installer writes to the repository's top level, so a session in a
 // subdirectory reads that file; CLAUDE_PROJECT_DIR names the start directory
 // when the working directory has moved.

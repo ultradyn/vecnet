@@ -378,12 +378,18 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 // profile from doing their job where this run's session reads them. Each
 // string is one warning. Nil means nothing to report: no handler for the
 // profile is installed where the session reads, or none is at fault. It
-// reads at most three settings files of at most 1 MiB and makes no request.
+// reads at most four settings files of at most 1 MiB and makes no request.
 func claudeHookProblems(getenv func(string) string, profile string) []string {
 	if profile == "" {
 		return nil
 	}
 	files := claudeSessionSettings(getenv, claudeSessionStart(getenv))
+	// Every session also reads the user settings, whatever directory it
+	// starts in: the configuration directory's settings.json, the global
+	// target `hook install --settings` documents.
+	if dir, ok := claudeConfigDir(getenv); ok {
+		files = append(files, filepath.Join(dir, "settings.json"))
+	}
 	// A session runs every handler in every file it reads, so the files are
 	// judged together: an event one of them covers is installed.
 	var all hookInstallState
