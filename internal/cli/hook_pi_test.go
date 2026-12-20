@@ -370,3 +370,97 @@ func TestHookPiRebindRestrictedToSession(t *testing.T) {
 		t.Fatalf("after taking: %+v", s)
 	}
 }
+
+// deadPID returns the pid of a process that has provably exited.
+func deadPID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.ProcessState.Pid()
+}
+
+// A session-targeted rebind window is a promise to that session: while it is
+// open, another session's prompt must not bind the profile — not even
+// automatically, which would clear the window and strand the promised
+// session with a foreign notice. Both an unbound profile and one whose
+// previous owner has exited behave that way, and once the window closes the
+// ordinary first-bind resumes.
+func TestHookPiRebindWindowNotStolen(t *testing.T) {
+	host, _ := os.Hostname()
+	for _, tc := range []struct {
+		name string
+		seed func(s *hookState)
+	}{
+		{"no previous owner", func(*hookState) {}},
+		{"owner exited", func(s *hookState) {
+			boundTo("c0-old")(s)
+			s.Proc = hookProc{PID: deadPID(t), Host: host}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, path, polls := agyHub(t)
+			noVecnetProfile(env)
+			seedSession(t, path, tc.seed)
+			env["PI_SESSION_ID"] = "c2-target"
+			code, out, errs := runCLI(env, "hook", "rebind", "--profile", "p")
+			if code != 0 || !strings.Contains(out, "will bind to this pi session (c2-target)") {
+				t.Fatalf("rebind exit=%d out=%q errs=%q", code, out, errs)
+			}
+			pending := readHookState(t, path)
+			delete(env, "PI_SESSION_ID")
+			// Another interactive session prompts inside the window: told
+			// once, never bound, never a poll, the handoff untouched.
+			out, errs = runPiHook(t, env, piStdin("user-prompt", "c9-other", "tui", 0), "--profile", "p")
+			ctx := piContextOf(t, out)
+			if !strings.Contains(ctx, "reserved for another session") || strings.Contains(ctx, "turn one") {
+				t.Fatalf("other session took the window: %q", ctx)
+			}
+			if !strings.Contains(errs, "reserved for another session") {
+				t.Fatalf("other session stderr=%q", errs)
+			}
+			after := readHookState(t, path)
+			if after.Session != pending.Session || after.SessionHow != pending.SessionHow || after.RebindFor != pending.RebindFor || !after.RebindUntil.Equal(pending.RebindUntil) || after.Proc != pending.Proc || polls.Load() != 0 {
+				t.Fatalf("other session changed the pending handoff:\n got %+v\nwant %+v", after.hookBinding, pending.hookBinding)
+			}
+			if out, _ = runPiHook(t, env, piStdin("user-prompt", "c9-other", "tui", 0), "--profile", "p"); out != "" {
+				t.Fatalf("second notice out=%q", out)
+			}
+			// The named session's own interactive run still takes the window.
+			out, errs = piRun(t, env, piStdin("post-tool", "c2-target", "tui", os.Getpid()), "--profile p")
+			if ctx := piContextOf(t, out); !strings.Contains(ctx, "turn one") || !strings.Contains(errs, "rebound to this pi session") {
+				t.Fatalf("target run out=%q errs=%q", out, errs)
+			}
+			if s := readHookState(t, path); s.Session != "c2-target" || s.RebindFor != "" || !s.RebindUntil.IsZero() || s.Proc.PID != os.Getpid() {
+				t.Fatalf("after taking: %+v", s)
+			}
+		})
+	}
+	t.Run("window expiry restores the first-bind", func(t *testing.T) {
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		old := hookNow
+		hookNow = func() time.Time { return now }
+		t.Cleanup(func() { hookNow = old })
+		env, path, polls := agyHub(t)
+		noVecnetProfile(env)
+		seedSession(t, path, func(*hookState) {})
+		env["PI_SESSION_ID"] = "c2-target"
+		code, out, _ := runCLI(env, "hook", "rebind", "--profile", "p")
+		if code != 0 || !strings.Contains(out, "will bind to this pi session (c2-target)") {
+			t.Fatalf("rebind exit=%d out=%q", code, out)
+		}
+		now = now.Add(hookRebindWindow + time.Minute)
+		delete(env, "PI_SESSION_ID")
+		_, errs := runPiHook(t, env, piStdin("user-prompt", "c9-other", "tui", 0), "--profile", "p")
+		if !strings.Contains(errs, "bound to this pi session") {
+			t.Fatalf("expired window: errs=%q", errs)
+		}
+		if s := readHookState(t, path); s.Session != "c9-other" || s.RebindFor != "" || !s.RebindUntil.IsZero() {
+			t.Fatalf("after expiry: %+v", s)
+		}
+		if polls.Load() != 0 {
+			t.Fatalf("first bind polled %d times", polls.Load())
+		}
+	})
+}

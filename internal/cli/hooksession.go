@@ -149,6 +149,7 @@ const (
 	admitAmbiguous                  // unbound, and this session runs several profiles
 	admitForeign                    // bound to another live session
 	admitUnbound                    // unbound, and not a user-prompt run: never binds
+	admitPending                    // unbound or stale, but a rebind window promised it to another session
 )
 
 // admit decides whether o may claim deliveries for s, binding or
@@ -159,9 +160,13 @@ const (
 // fire tool hooks only, sometimes with their own session id), apart from
 // taking an explicit rebind window — and an agy run takes even that only
 // with a prompt, since agy subagents share the workspace hooks and must
-// never claim an open window. Another session never unbinds or takes a
-// bound profile unless its Claude Code process has provably exited. A
-// session releases only an automatic binding of its own, for ambiguity.
+// never claim an open window. A window restricted to one session (RebindFor,
+// a pi `hook rebind`) is a promise to that session: while it is open no
+// other session binds, not even automatically, so nothing can take or clear
+// the handoff it was promised; once it expires the ordinary rules resume.
+// Another session never unbinds or takes a bound profile unless its Claude
+// Code process has provably exited. A session releases only an automatic
+// binding of its own, for ambiguity.
 func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 	switch {
 	case o.session == "":
@@ -189,6 +194,12 @@ func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 	case s.Session == "" || s.Proc.gone():
 		if !o.prompt {
 			return admitUnbound
+		}
+		// The pending handoff belongs to the session it names: an automatic
+		// bind here would bindSession, clear the window, and strand the
+		// session that was promised the profile with a foreign notice.
+		if s.RebindFor != "" && s.RebindFor != o.session && now.Before(s.RebindUntil) {
+			return admitPending
 		}
 		if o.ambiguous() {
 			return admitAmbiguous

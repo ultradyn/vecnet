@@ -21,6 +21,9 @@ Steps:
      of the same turn.
   5. the bash tool sees PI_SESSION_ID / PI_SESSION_FILE equal to the session
      the hook bound (confirms the env vars and the identity agree).
+  6. a post-tool poll still running when the session is replaced (`new_session`
+     over RPC) is carried to the replacement session: its first prompt shows
+     the message, and nothing is stored into the abandoned transcript.
 
 Usage: python3 scripts/pi-hook-probe.py [--keep]
 Exit 0 when every step passes. Requires go, git, node and pi on PATH.
@@ -359,10 +362,38 @@ def main():
         check("6_steer_was_discarded", queued and not seen_in_turn, "tool_end=%s in_aborted_turn=%s" % (bool(queued), seen_in_turn))
         check("6_abort_not_lost", "probe message D" in later, later[-300:])
 
+        # The bash tool of the turn above ran in the bound session: its env
+        # matches the binding (checked before the /new step below moves it).
         sid = open(sid_file).read().split(" ", 1) if os.path.exists(sid_file) else ["", ""]
         binding = json.load(open(binding_path))
         check("5_env_matches_binding", sid[0] and sid[0] == binding.get("session") and sid[1].endswith(".jsonl"),
               "PI_SESSION_ID=%r PI_SESSION_FILE=%r bound=%r" % (sid[0], sid[1], binding.get("session")))
+
+        # ---- /new (session replacement) while a post-tool poll is still
+        # running: the poll's delivery is carried to the replacement session
+        # and returned by its first prompt, never stored into the abandoned
+        # outgoing transcript. The hook is slowed by 1 s so the poll is
+        # in flight when the session is replaced.
+        wrapper_f = os.path.join(bindir, "send-f.sh")
+        with open(wrapper_f, "w") as f:
+            f.write("#!/bin/sh\nVECNET_CONFIG=%s HOME=%s exec %s --net pitx send %s 'probe message F' --wake\n" % (tx["VECNET_CONFIG"], tx["HOME"], vec, rx_id))
+        os.chmod(wrapper_f, 0o755)
+        stub.tool_queue.append("sleep 6 && " + wrapper_f)
+        stub.tool_reply_delay = 3
+        open(slow_flag, "w").close()
+        mark = len(pi.events)
+        r = pi.send({"type": "prompt", "message": "seventh prompt, run the tool"})
+        check("7_prompt_started", r and r.get("success"))
+        pi.wait(lambda e: e.get("type") == "tool_execution_end", 30, mark)
+        time.sleep(0.3)
+        r = pi.send({"type": "new_session"})
+        check("7_new_session", r and r.get("success"), json.dumps(r)[:200] if r else "no response")
+        stub.tool_reply_delay = 0
+        os.remove(slow_flag)
+        before = len(stub.requests)
+        pi.prompt("eighth prompt, in the new session")
+        later = "\n".join(stub.text_of(i) for i in range(before, len(stub.requests)))
+        check("7_carried_to_new_session", "probe message F" in later, later[-300:])
         return 0
     except Fail:
         return 1

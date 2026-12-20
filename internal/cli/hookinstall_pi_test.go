@@ -301,8 +301,17 @@ func TestHookInstallPiTrackedCaseVariantRefused(t *testing.T) {
 	if after, _ := os.ReadFile(odd); !bytes.Equal(before, after) {
 		t.Fatal("tracked case-variant file replaced")
 	}
-	if _, err := os.Stat(filepath.Join(root, ".pi")); !os.IsNotExist(err) {
-		t.Fatal("wrote a second extension beside the tracked one")
+	// Compare entry names exactly: on a case-insensitive filesystem (Windows,
+	// macOS) the already-created `.PI` answers for `.pi` too, and the point
+	// is that no second, differently spelled extension directory exists.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == ".pi" {
+			t.Fatal("wrote a second extension beside the tracked one")
+		}
 	}
 	// Without the tracked variant the same install proceeds.
 	gitT(t, "-C", root, "rm", "--cached", "-q", ".PI/Extensions/vecnet-p.ts")
@@ -312,12 +321,11 @@ func TestHookInstallPiTrackedCaseVariantRefused(t *testing.T) {
 	}
 }
 
-// The generated extension drains an in-flight post-tool poll on
-// session_shutdown: pi emits session_shutdown and awaits its handlers before
-// invalidating the old extension API, so a poll that resolves after the run
-// settled but during a reload or session switch must still store its result,
-// not die with the stale instance.
-func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
+// piExtensionLab installs an extension whose hook binary is script (a POSIX
+// shell script) and runs harness (JavaScript source; argv[2] is the
+// extension) with node against it, returning the harness's stdout.
+func piExtensionLab(t *testing.T, script, harness string) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake vecnet is a POSIX shell script")
 	}
@@ -334,9 +342,6 @@ func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
 	u, _ := piInstallRepo(t)
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "fake-vecnet")
-	// The reply is delayed, so the post-tool poll is still running when the
-	// run settles and session_shutdown fires.
-	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
 	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -345,8 +350,27 @@ func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("install: %d %q %q", code, out, errs)
 	}
-	harness := filepath.Join(dir, "harness.mjs")
-	if err := os.WriteFile(harness, []byte(`
+	file := filepath.Join(dir, "harness.mjs")
+	if err := os.WriteFile(file, []byte(harness), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", file, ext).CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v %s", err, run)
+	}
+	return string(run)
+}
+
+// The generated extension drains an in-flight post-tool poll on
+// session_shutdown: pi emits session_shutdown and awaits its handlers before
+// invalidating the old extension API, so a poll that resolves after the run
+// settled but during a reload must still store its result, not die with the
+// stale instance.
+func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
+	// The reply is delayed, so the post-tool poll is still running when the
+	// run settles and session_shutdown fires.
+	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
+	run := piExtensionLab(t, script, `
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[2]).href);
 const handlers = {};
@@ -371,15 +395,9 @@ await handlers.session_shutdown({ type: "session_shutdown", reason: "reload" }, 
 stale = true;
 await new Promise((r) => setTimeout(r, 700));
 console.log(JSON.stringify(sent));
-`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	run, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", harness, ext).CombinedOutput()
-	if err != nil {
-		t.Fatalf("harness: %v %s", err, run)
-	}
+`)
 	var sent [][]map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(run), &sent); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &sent); err != nil {
 		t.Fatalf("harness output %q: %v", run, err)
 	}
 	if len(sent) != 1 {
@@ -510,4 +528,216 @@ console.log(JSON.stringify(results));
 	if strings.Count(c, "--event post-tool") != 1 || strings.Count(c, "--event user-prompt") != 1 {
 		t.Fatalf("post-tool not deduplicated while in flight:\n%s", c)
 	}
+}
+
+// A post-tool poll that resolves while pi is idle (after the run settled) is
+// stored as a session entry; /reload's shutdown handler reconciles against
+// the entries before storing, so the reloaded session does not carry the
+// delivery twice. The settle's re-store is likewise an entry, so the next
+// prompt's pickup of the remembered handoff drops it.
+func TestHookInstallPiExtensionReloadNoDuplicate(t *testing.T) {
+	script := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	run := piExtensionLab(t, script, `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[2]).href);
+const wire = () => {
+  const handlers = {};
+  const sent = [];
+  const pi = { on: (ev, fn) => { handlers[ev] = fn; }, sendMessage: (m, o) => sent.push([m, o]) };
+  mod.default(pi);
+  return { handlers, sent };
+};
+const entries = [];
+const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/s/sess-1.jsonl", getEntries: () => entries } });
+const one = wire();
+// The run settled before the poll resolved, and pi stored the steer as a
+// session entry while idle.
+one.handlers.tool_execution_end({}, ctx("tui"));
+await new Promise((r) => setTimeout(r, 400));
+entries.push({ type: "custom_message", details: { vecnetSteer: one.sent[0][0].details.vecnetSteer } });
+// /reload: the drain reconciles with the entries and must not store again.
+await one.handlers.session_shutdown({ type: "session_shutdown", reason: "reload" }, ctx("tui"));
+if (one.sent.length !== 1) throw new Error("reload duplicated the stored delivery: " + JSON.stringify(one.sent));
+// pi re-imports the module on /reload: a fresh instance, same module state.
+const two = wire();
+// A discarded steer: the settle stores it again for the next prompt.
+two.handlers.tool_execution_end({}, ctx("tui"));
+await new Promise((r) => setTimeout(r, 400));
+await two.handlers.agent_settled({ aborted: true }, ctx("tui"));
+if (two.sent.length !== 2 || two.sent[0][1]?.deliverAs !== "steer" || two.sent[1][1] != null) {
+  throw new Error("settle did not re-store: " + JSON.stringify(two.sent));
+}
+entries.push({ type: "custom_message", details: { vecnetSteer: two.sent[1][0].details.vecnetSteer } });
+const result = await two.handlers.before_agent_start({ messageType: "user" }, ctx("tui"));
+console.log(JSON.stringify({ sent: [...one.sent, ...two.sent], content: result?.message?.content ?? null }));
+`)
+	var got struct {
+		Sent    [][]map[string]any
+		Content string
+	}
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+		t.Fatalf("harness output %q: %v", run, err)
+	}
+	// The original steer, the second steer and its re-store, and nothing
+	// else: neither the reload shutdown nor the next prompt duplicated the
+	// stored delivery.
+	if len(got.Sent) != 3 {
+		t.Fatalf("sent=%v", got.Sent)
+	}
+	if got.Content != "inbox for user-prompt" {
+		t.Fatalf("next prompt content=%q", got.Content)
+	}
+}
+
+// A post-tool poll that resolves while pi replaces the session (/new,
+// /resume, /fork) must not store into the outgoing transcript: pi abandons
+// it with the outgoing session, and the hook has already recorded the
+// delivery as shown. The shutdown handler carries it — and anything a settle
+// re-stored earlier — to the session pi names, and that session's first
+// prompt returns the carried text ahead of its own poll. pi re-invokes the
+// same extension module's factory for the replacement session (only /reload
+// re-imports the module), which the harness models by wiring a second
+// instance. A delivery already stored in the destination (/fork copies the
+// entries) is not delivered twice, and a quit before the first prompt
+// stores the handoff into the continuing session file instead.
+func TestHookInstallPiExtensionSessionReplacement(t *testing.T) {
+	delayed := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then sleep 0.4; printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	fast := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	wire := `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[2]).href);
+const wire = () => {
+  const handlers = {};
+  const sent = [];
+  const state = { stale: false };
+  const pi = {
+    on: (ev, fn) => { handlers[ev] = fn; },
+    sendMessage: (m, o) => { if (state.stale) throw new Error("stale after shutdown"); sent.push([m, o]); },
+  };
+  mod.default(pi);
+  return { handlers, sent, state };
+};
+const entries1 = [];
+const ctx1 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/s/sess-1.jsonl", getEntries: () => entries1 } });
+const entries2 = [];
+const ctx2 = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-2", getSessionFile: () => "/s/sess-2.jsonl", getEntries: () => entries2 } });
+const replace = async (one) => {
+  await one.handlers.session_shutdown({ type: "session_shutdown", reason: "new", targetSessionFile: "/s/sess-2.jsonl" }, ctx1("tui"));
+  one.state.stale = true;
+};
+`
+	t.Run("in-flight poll carried to the replacement session", func(t *testing.T) {
+		run := piExtensionLab(t, delayed, wire+`
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await replace(one);
+// The outgoing session was sent nothing: storing there loses the delivery.
+if (one.sent.length !== 0) throw new Error("stored into the outgoing session: " + JSON.stringify(one.sent));
+const two = wire();
+const result = await two.handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+console.log(JSON.stringify({ oldSent: one.sent, content: result?.message?.content ?? null }));
+`)
+		var got struct {
+			OldSent [][]map[string]any
+			Content string
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+			t.Fatalf("harness output %q: %v", run, err)
+		}
+		if len(got.OldSent) != 0 {
+			t.Fatalf("the outgoing session was written: %v", got.OldSent)
+		}
+		if !strings.Contains(got.Content, "inbox for post-tool") || !strings.Contains(got.Content, "inbox for user-prompt") {
+			t.Fatalf("handoff or fresh poll lost: %q", got.Content)
+		}
+		if strings.Index(got.Content, "inbox for post-tool") > strings.Index(got.Content, "inbox for user-prompt") {
+			t.Fatalf("carried delivery not ahead of the fresh poll: %q", got.Content)
+		}
+	})
+	t.Run("settle's re-stored steer carried too", func(t *testing.T) {
+		run := piExtensionLab(t, fast, wire+`
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await new Promise((r) => setTimeout(r, 400));
+// Esc discarded the steer: the settle stores it again for the next prompt.
+await one.handlers.agent_settled({ aborted: true }, ctx1("tui"));
+if (one.sent.length !== 2) throw new Error("settle did not re-store: " + JSON.stringify(one.sent));
+await replace(one);
+const two = wire();
+const result = await two.handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+console.log(JSON.stringify({ oldSent: one.sent, content: result?.message?.content ?? null }));
+`)
+		var got struct {
+			OldSent [][]map[string]any
+			Content string
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+			t.Fatalf("harness output %q: %v", run, err)
+		}
+		if len(got.OldSent) != 2 || got.OldSent[0][1] == nil || got.OldSent[1][1] != nil {
+			t.Fatalf("settle flow sent=%v", got.OldSent)
+		}
+		if !strings.Contains(got.Content, "inbox for post-tool") {
+			t.Fatalf("re-stored steer lost across the switch: %q", got.Content)
+		}
+	})
+	t.Run("a delivery already in the destination is not delivered twice", func(t *testing.T) {
+		run := piExtensionLab(t, fast, wire+`
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await new Promise((r) => setTimeout(r, 400));
+// pi stored the steer as an entry while idle, and /fork copied the entries
+// into the destination session.
+entries1.push({ type: "custom_message", details: { vecnetSteer: one.sent[0][0].details.vecnetSteer } });
+entries2.push({ type: "custom_message", details: { vecnetSteer: one.sent[0][0].details.vecnetSteer } });
+await replace(one);
+const two = wire();
+const result = await two.handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+console.log(JSON.stringify({ oldSent: one.sent, content: result?.message?.content ?? null }));
+`)
+		var got struct {
+			OldSent [][]map[string]any
+			Content string
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+			t.Fatalf("harness output %q: %v", run, err)
+		}
+		if len(got.OldSent) != 1 {
+			t.Fatalf("outgoing session sent=%v", got.OldSent)
+		}
+		if strings.Contains(got.Content, "inbox for post-tool") {
+			t.Fatalf("a copied entry was delivered again: %q", got.Content)
+		}
+		if !strings.Contains(got.Content, "inbox for user-prompt") {
+			t.Fatalf("fresh poll lost: %q", got.Content)
+		}
+	})
+	t.Run("a quit before the first prompt stores the handoff", func(t *testing.T) {
+		run := piExtensionLab(t, delayed, wire+`
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await replace(one);
+const two = wire();
+// The user quits before prompting in the replacement session: the handoff is
+// stored into that session, the only file that continues.
+await two.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" }, ctx2("tui"));
+console.log(JSON.stringify({ oldSent: one.sent, newSent: two.sent }));
+`)
+		var got struct {
+			OldSent [][]map[string]any
+			NewSent [][]map[string]any
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &got); err != nil {
+			t.Fatalf("harness output %q: %v", run, err)
+		}
+		if len(got.OldSent) != 0 {
+			t.Fatalf("the outgoing session was written: %v", got.OldSent)
+		}
+		if len(got.NewSent) != 1 || got.NewSent[0][0]["content"] != "inbox for post-tool" || got.NewSent[0][1] != nil {
+			t.Fatalf("quit did not store the handoff: %v", got.NewSent)
+		}
+		if d, _ := got.NewSent[0][0]["details"].(map[string]any); d["vecnetSteer"] == nil {
+			t.Fatalf("stored handoff lost its steer id: %v", got.NewSent)
+		}
+	})
 }

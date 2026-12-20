@@ -227,6 +227,16 @@ func hookForeignNotice(h hookHint, boundAt time.Time, o hookOwner) string {
 	return fmt.Sprintf("vecnet: profile %s's hook belongs to another %s (bound %s). If this session is profile %s, run: %s. Otherwise ignore this.%s%s", h.profile, o.noun(), boundAt.UTC().Format("2006-01-02 15:04 UTC"), h.profile, h.rebind, also, h.config)
 }
 
+// hookPendingNotice is the once-per-session line for a session whose profile
+// is promised to another one by an open, session-targeted `hook rebind`
+// window (a pi rebind). It carries no message content.
+func hookPendingNotice(h hookHint, until time.Time, o hookOwner) string {
+	if o.agy {
+		return fmt.Sprintf("vecnet: profile %s's hook is reserved for another session until %s: a `hook rebind` handoff to it is pending. If this conversation is profile %s, ask your user to run `%s` in a terminal outside agy, then send the next prompt in this conversation. Otherwise ignore this.%s", h.profile, until.UTC().Format("15:04 UTC"), h.profile, h.rebind, h.config)
+	}
+	return fmt.Sprintf("vecnet: profile %s's hook is reserved for another session until %s: a `hook rebind` handoff to it is pending. If this session is profile %s, run: %s, or wait for the window to close. Otherwise ignore this.%s", h.profile, until.UTC().Format("15:04 UTC"), h.profile, h.rebind, h.config)
+}
+
 func hookProfileList(profiles []string) string {
 	names := make([]string, len(profiles))
 	for i, p := range profiles {
@@ -566,7 +576,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		case admitUnbound:
 			stop = true
 			return errHookForeign // a tool-hook run never binds: silent, untouched
-		case admitForeign, admitAmbiguous:
+		case admitForeign, admitAmbiguous, admitPending:
 			stop = true
 			if !owner.prompt {
 				// Tool hooks also fire in subagents and workflow agents, some
@@ -580,14 +590,21 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			notice := hookForeignNotice(hint, s.SessionAt, owner)
 			if outcome == admitAmbiguous {
 				notice = hookAmbiguousNotice(hint, owner)
-				if agy {
-					fmt.Fprintf(a.stderr, "vecnet: hook: this agy conversation runs hooks for several profiles; profile %s claims nothing until its user runs %s in a terminal outside agy\n", hint.profile, hint.rebind)
-				} else {
-					fmt.Fprintf(a.stderr, "vecnet: hook: this %s runs hooks for several profiles; profile %s claims nothing until %s\n", owner.noun(), hint.profile, hint.rebind)
-				}
-			} else if agy {
+			} else if outcome == admitPending {
+				notice = hookPendingNotice(hint, s.RebindUntil, owner)
+			}
+			switch {
+			case agy && outcome == admitAmbiguous:
+				fmt.Fprintf(a.stderr, "vecnet: hook: this agy conversation runs hooks for several profiles; profile %s claims nothing until its user runs %s in a terminal outside agy\n", hint.profile, hint.rebind)
+			case agy && outcome == admitPending:
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is reserved for another session's pending rebind (until %s); claiming nothing (ask your user to run %s in a terminal outside agy)\n", hint.profile, s.RebindUntil.UTC().Format("15:04 UTC"), hint.rebind)
+			case agy:
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is bound to another agy conversation; claiming nothing (ask your user to run %s in a terminal outside agy)\n", hint.profile, hint.rebind)
-			} else {
+			case outcome == admitAmbiguous:
+				fmt.Fprintf(a.stderr, "vecnet: hook: this %s runs hooks for several profiles; profile %s claims nothing until %s\n", owner.noun(), hint.profile, hint.rebind)
+			case outcome == admitPending:
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is reserved for another session's pending rebind (until %s); claiming nothing (run %s from the right session)\n", hint.profile, s.RebindUntil.UTC().Format("15:04 UTC"), hint.rebind)
+			default:
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is bound to another %s; claiming nothing (run %s from the right session)\n", hint.profile, owner.noun(), hint.rebind)
 			}
 			if !s.notice(session) {

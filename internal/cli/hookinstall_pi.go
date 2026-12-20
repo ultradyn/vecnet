@@ -49,8 +49,18 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // invalidates the whole extension API after session_shutdown (reload,
 // session replacement, quit) — and a background poll can still be running
 // then, with its result already recorded as shown — so session_shutdown,
-// which pi emits and awaits before invalidating, drains the poll and
-// stores anything the session never saw.
+// which pi emits and awaits before invalidating, drains the poll first.
+// What happens to the drained deliveries then depends on why the session
+// ends, which pi's event says (its reason, and targetSessionFile for /new,
+// /resume and /fork): a reload or quit keeps the same session file, so
+// they are stored into it, reconciled against the entries already there
+// (a steer stored while idle must not be sent twice); a session
+// replacement abandons the outgoing transcript, so they are carried in a
+// module-scope handoff keyed by the session file pi names as the
+// destination, and the replacement session's first prompt returns them
+// ahead of its own poll. pi reuses the extension module across /new,
+// /resume and /fork (only /reload re-imports it), which is what lets that
+// handoff survive the switch; a quit flushes it into the session file.
 //
 // Only interactive sessions (ctx.mode tui or rpc) ever run the hook; it
 // refuses every other mode anyway (hook_pi.go). pi loads one extension
@@ -69,6 +79,14 @@ import { spawn } from "node:child_process";
 
 const VECNET = @CONFIG@;
 const TIMEOUT_MS = 4000;
+// Deliveries the outgoing session never consumed, keyed by the session file
+// they are waiting for. Only session replacement writes here (see the
+// session_shutdown handler); entries expire so an abandoned switch cannot
+// pin memory. Kept at module scope because pi reuses this module across
+// /new, /resume and /fork, re-invoking its factory for each replacement
+// session.
+const HANDOFF_TTL_MS = 30 * 60 * 1000;
+const handoff = new Map(); // session file -> { at: ms, messages: [...] }
 
 function runHook(event, ctx) {
   let payload;
@@ -126,12 +144,77 @@ function runHook(event, ctx) {
 
 const interactive = (ctx) => ctx.mode === "tui" || ctx.mode === "rpc";
 
+const sessionFileOf = (ctx) => {
+  try {
+    return String(ctx.sessionManager.getSessionFile() ?? "");
+  } catch {
+    return "";
+  }
+};
+
+// Steer ids already stored as session entries: a delivery that reached this
+// session (delivered in a turn, stored while idle, copied into a /fork) is
+// never sent again.
+const seenIds = (ctx) => {
+  const seen = new Set();
+  try {
+    for (const entry of ctx.sessionManager.getEntries()) {
+      const id = entry?.type === "custom_message" ? entry.details?.vecnetSteer : undefined;
+      if (typeof id === "string") seen.add(id);
+    }
+  } catch {}
+  return seen;
+};
+
+// remember records messages as waiting for the session file key, bounded and
+// deduplicated by their steer id.
+const remember = (key, messages) => {
+  if (messages.length === 0) return;
+  const now = Date.now();
+  for (const [k, entry] of handoff) {
+    if (now - entry.at > HANDOFF_TTL_MS) handoff.delete(k);
+  }
+  while (handoff.size >= 8) {
+    let oldest;
+    for (const [k, entry] of handoff) {
+      if (oldest === undefined || entry.at < handoff.get(oldest).at) oldest = k;
+    }
+    handoff.delete(oldest);
+  }
+  const entry = handoff.get(key) ?? { at: now, messages: [] };
+  for (const message of messages) {
+    if (!entry.messages.some((m) => m?.details?.vecnetSteer === message?.details?.vecnetSteer)) {
+      entry.messages.push(message);
+    }
+  }
+  entry.at = now;
+  handoff.set(key, entry);
+};
+
 export default function vecnetHook(pi) {
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user" || !interactive(ctx)) return;
+    // Deliveries carried across a session switch wait for exactly this
+    // session; ones already stored in it (a /fork copies the entries) are
+    // dropped, so they are not delivered twice.
+    const key = sessionFileOf(ctx);
+    const carried = handoff.get(key);
+    let carriedText = "";
+    if (carried) {
+      handoff.delete(key);
+      const seen = seenIds(ctx);
+      const texts = [];
+      for (const message of carried.messages) {
+        if (!seen.has(message?.details?.vecnetSteer) && typeof message?.content === "string" && message.content) {
+          texts.push(message.content);
+        }
+      }
+      carriedText = texts.join("\n");
+    }
     const text = await runHook("user-prompt", ctx);
-    if (!text) return;
-    return { message: { customType: "vecnet", content: text, display: true } };
+    const content = carriedText && text ? carriedText + "\n" + text : carriedText || text;
+    if (!content) return;
+    return { message: { customType: "vecnet", content, display: true } };
   });
 
   let inFlight = null; // the running post-tool poll (its promise), or null
@@ -139,7 +222,7 @@ export default function vecnetHook(pi) {
   let seq = 0;
   const pending = new Map(); // steer id -> message, until seen in the session
   pi.on("tool_execution_end", (_event, ctx) => {
-    if (inFlight || !interactive(ctx)) return;
+    if (inFlight || shuttingDown || !interactive(ctx)) return;
     inFlight = runHook("post-tool", ctx)
       .then((text) => {
         if (!text) return;
@@ -157,38 +240,72 @@ export default function vecnetHook(pi) {
 
   pi.on("agent_settled", (_event, ctx) => {
     // pending belongs to the interactive session alone. A subagent sharing
-    // this module settles with its own ctx: reading its entries here would
+    // this module settles with its own ctx: reading its entries would
     // never prune, and re-storing would deliver into the subagent's session.
     if (pending.size === 0 || !interactive(ctx)) return;
-    try {
-      for (const entry of ctx.sessionManager.getEntries()) {
-        const id = entry?.type === "custom_message" ? entry.details?.vecnetSteer : undefined;
-        if (id) pending.delete(id);
-      }
-    } catch {}
+    const seen = seenIds(ctx);
+    const rest = [];
+    for (const [id, message] of pending) {
+      if (!seen.has(id)) rest.push(message);
+    }
     // Idle and without triggerTurn: stored, and sent with the next prompt.
-    for (const message of pending.values()) {
+    for (const message of rest) {
       try { pi.sendMessage(message); } catch {}
     }
+    // A session switch before that prompt would leave the stored copies in
+    // the abandoned transcript, so remember them for the handoff too; a
+    // prompt in this very session drops them again (seenIds above).
+    remember(sessionFileOf(ctx), rest);
     pending.clear();
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
+  pi.on("session_shutdown", async (event, ctx) => {
     // pi emits session_shutdown — reload, /new, /resume, /fork, quit — and
     // awaits its handlers before invalidating this extension's API. A
     // post-tool poll can still be running, and the hook has already
-    // recorded its result as shown: wait for it here, then store
-    // everything the session never saw for the next prompt, while
-    // sendMessage still works.
+    // recorded its result as shown: wait for it here, while sendMessage
+    // still works.
     if (!interactive(ctx)) return;
     shuttingDown = true;
     if (inFlight !== null) {
       try { await inFlight; } catch {}
     }
+    const reason = event?.reason;
+    if (reason === "new" || reason === "resume" || reason === "fork" || (event && event.targetSessionFile !== undefined)) {
+      // Session replacement: the outgoing transcript is abandoned with the
+      // outgoing session, so storing there loses everything the hook has
+      // already recorded as shown. pi names the session that continues, and
+      // this module instance survives the switch, so the deliveries are
+      // carried to that session's first prompt instead.
+      const from = sessionFileOf(ctx);
+      const to = String(event?.targetSessionFile ?? "");
+      const messages = [...(handoff.get(from)?.messages ?? []), ...pending.values()];
+      pending.clear();
+      handoff.delete(from);
+      remember(to, messages);
+      return;
+    }
+    // Reload or quit: this session file itself continues, so store what the
+    // session never saw — reconciled with the entries already in it, so a
+    // delivery stored while idle is not sent twice — together with anything
+    // carried for this session, which after a quit has no other carrier.
+    const seen = seenIds(ctx);
+    const key = sessionFileOf(ctx);
+    const carried = handoff.get(key);
+    handoff.delete(key);
+    const store = [];
     for (const message of pending.values()) {
-      try { pi.sendMessage(message); } catch {}
+      if (!seen.has(message?.details?.vecnetSteer)) store.push(message);
+    }
+    if (carried) {
+      for (const message of carried.messages) {
+        if (!seen.has(message?.details?.vecnetSteer)) store.push(message);
+      }
     }
     pending.clear();
+    for (const message of store) {
+      try { pi.sendMessage(message); } catch {}
+    }
   });
 }
 `
