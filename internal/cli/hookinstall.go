@@ -43,7 +43,12 @@ type hookInstallEvent struct {
 	contextLimit       int
 }
 
+// claudeHookEvents are the Claude Code hooks `hook install` writes. SessionStart
+// only registers the session root (claudeRegisterHook): it prints nothing and
+// contacts no hub, so a resumed or fresh session is registered before its
+// first prompt instead of on it.
 var claudeHookEvents = []hookInstallEvent{
+	{"SessionStart", "session-start", "", 0},
 	{"UserPromptSubmit", "user-prompt", "", 0},
 	{"PostToolUse", "post-tool", "*", 0},
 }
@@ -137,7 +142,7 @@ func defaultBin(exe string) (bin, warning string) {
 
 func (a *app) cmdHookInstall(args []string) error {
 	o, err := parseFlags("hook install", args, map[string]flagKind{
-		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "dry-run": boolFlag, "rollback": strFlag, "global": boolFlag,
+		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "settings-only": boolFlag, "dry-run": boolFlag, "rollback": strFlag, "global": boolFlag,
 	})
 	if err != nil {
 		return err
@@ -175,6 +180,10 @@ func (a *app) cmdHookInstall(args []string) error {
 	if client == "codex" && o.has("mcp") {
 		return usageErr("hook install: --mcp registration is supported only for --client claude")
 	}
+	if o.has("settings-only") && (client != "claude" || !o.has("settings")) {
+		return usageErr("hook install: --settings-only requires --client claude and --settings PATH")
+	}
+	registerMCP := o.has("mcp") && !o.has("settings-only")
 	if o.has("write") && o.has("dry-run") {
 		return usageErr("hook install: --write and --dry-run are mutually exclusive")
 	}
@@ -253,7 +262,7 @@ func (a *app) cmdHookInstall(args []string) error {
 			start, from, projectOK = projectDir, "CLAUDE_PROJECT_DIR", true
 		}
 	}
-	if cwdErr != nil && !projectOK && (!o.has("settings") || mcp != "") {
+	if cwdErr != nil && !projectOK && (!o.has("settings") || registerMCP) {
 		return cwdErr
 	}
 	codexRoot := ""
@@ -310,6 +319,28 @@ func (a *app) cmdHookInstall(args []string) error {
 		path = filepath.Join(root, ".claude", "settings.local.json")
 		fmt.Fprintf(a.stderr, "settings target %s (%s)\n", path, reason)
 	}
+	if client == "claude" {
+		// Claude Code never loads its configuration directory's
+		// settings.local.json as user settings. Only a directory whose .claude
+		// is that configuration directory makes it project settings, read by a
+		// session started there: <home>/.claude, also through a link from it,
+		// where a session in the home directory must not land its hooks by
+		// default. The file is named exactly: the directory holds other
+		// settings a session does load, above all settings.json, the user
+		// settings every session reads.
+		config, ok := claudeConfigDir(a.getenv)
+		if ok && hookSamePath(path, filepath.Join(config, "settings.local.json")) {
+			above := hookSettingsAbove(path, a.getenv)
+			if !o.has("settings") {
+				return fmt.Errorf("hook install: %s is Claude Code's own configuration directory's settings.local.json (%s). Claude Code never loads it as user settings: only a session started in %s reads it, as that directory's own project settings. For such a session rerun with --settings %s; for a session started anywhere else, run hook install from its project directory", path, hookResolvePath(config), above, path)
+			}
+			if above != "" {
+				a.warn("%s is Claude Code's own configuration directory's settings.local.json; only a session started in %s loads these hooks", path, above)
+			} else {
+				a.warn("%s is Claude Code's own configuration directory's settings.local.json; no session loads it", path)
+			}
+		}
+	}
 	if client == "codex" {
 		if o.has("write") && !o.has("settings") {
 			if codexUnknown != nil {
@@ -350,7 +381,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	}
 	a.warnNestedCheckouts(path)
 	var register []string
-	if mcp != "" {
+	if registerMCP {
 		register = []string{"mcp", "add", "--scope", "local", mcp}
 		// --env follows the name: a variadic option before it would take it.
 		if conf := a.getenv("VECNET_CONFIG"); conf != "" {
@@ -413,7 +444,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		if err := writeHookSettings(target, merged, mode); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.stderr, "wrote %s (UserPromptSubmit, PostToolUse)\n", path)
+		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
 	}
 	if register != nil {
 		a.printMCPRegistration(register)
@@ -940,12 +971,7 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 	if m == nil || m[2] != profile || m[3] != event {
 		return false
 	}
-	word := m[1]
-	if strings.HasPrefix(word, "& '") {
-		word = strings.ReplaceAll(word[3:len(word)-1], "''", "'")
-	} else if strings.HasPrefix(word, "'") {
-		word = strings.ReplaceAll(word[1:len(word)-1], `'"'"'`, "'")
-	}
+	word := hookOwnedBinary(m)
 	// Quoting must be exactly hookCommand's: 'vecnet' is not its spelling.
 	if hookShellWord(word) != m[1] && codexHookWord(word) != m[1] {
 		return false

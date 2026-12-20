@@ -37,21 +37,28 @@ session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
 legacy path. `CLAUDE_CODE_VERSION` is ignored.
 
-Enrollment is the single ordinary setup action, exactly as for Codex:
+Enrollment arms registration. Unlike Codex, it installs no hooks: the hooks
+that deliver on the legacy path are a separate step, run from the session's
+own project directory ([Connecting Claude Code](claude-code.md)):
 
 ```sh
 vecnet enrol --hub https://YOUR-HUB --token - --profile P
+vecnet hook install --profile P --mcp --write
 ```
 
-Run it inside the intended Claude conversation when you want the session root
-registered. When `vecnet enrol` runs where no live Claude host identity is
-present (no `CLAUDE_PID`/`CLAUDE_CODE_SESSION_ID`), it
+Run the enrolment inside the intended Claude conversation when you want the
+session root registered. When `vecnet enrol` runs where no live Claude host
+identity is present (no `CLAUDE_PID`/`CLAUDE_CODE_SESSION_ID`), it
 prints `credentials saved; automatic setup unsupported: …` — the profile is
 enrolled, but session registration stays on the legacy hook path until a
-session hook registers the root. Inside a session, the silent SessionStart
-hook performs the passive registration (no hub request, no output); the
-first verified user prompt can also register or renew it before the ordinary
-legacy delivery path, byte-identically.
+session hook registers the root. `hook install` writes three hooks. The
+silent SessionStart one performs the passive registration when a session
+starts (no hub request, no output); the first verified user prompt can also
+register or renew it before the ordinary legacy delivery path,
+byte-identically. An install made before the SessionStart hook existed
+registers on the first prompt until `hook install` is run again. Vecnet
+says so itself: a command run with the profile (other than a hook run) warns
+on stderr until the hooks are current ([Stale, broken or unloaded hooks](claude-code.md#stale-broken-or-unloaded-hooks)).
 
 ## Status
 

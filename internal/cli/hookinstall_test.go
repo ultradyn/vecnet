@@ -131,6 +131,17 @@ func TestHookInstallPrintsStanza(t *testing.T) {
 	out, errs := installRun(t, u, "--profile", "p", "--settings", path)
 	const want = `{
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "vecnet hook --profile p --event session-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
@@ -173,7 +184,7 @@ func TestHookInstallWriteMergesPreservingHooks(t *testing.T) {
 	original := settingsFixture(t, "mixed.json")
 	path := installFile(t, original, 0640)
 	out, errs := installRun(t, u, "--profile", "p", "--write", "--settings", path)
-	if out != "" || !strings.Contains(errs, "wrote "+path+" (UserPromptSubmit, PostToolUse)") {
+	if out != "" || !strings.Contains(errs, "wrote "+path+" (SessionStart, UserPromptSubmit, PostToolUse)") {
 		t.Fatalf("output=%q, stderr=%q", out, errs)
 	}
 	merged := readSettings(t, path)
@@ -191,7 +202,7 @@ func TestHookInstallWriteMergesPreservingHooks(t *testing.T) {
 	if len(ag) != 2 || !reflect.DeepEqual(bg[0], ag[0]) {
 		t.Fatal("c2c hook changed or missing")
 	}
-	for event, suffix := range map[string]string{"UserPromptSubmit": "user-prompt", "PostToolUse": "post-tool"} {
+	for event, suffix := range claudeInstallEvents {
 		if got := settingsCommands(t, merged, event); !reflect.DeepEqual(got, []string{"vecnet hook --profile p --event " + suffix}) {
 			t.Fatalf("%s commands=%v", event, got)
 		}
@@ -251,6 +262,17 @@ func TestHookInstallPreservesOrderAndLayout(t *testing.T) {
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "vecnet hook --profile p --event session-start",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "env": {
@@ -270,6 +292,17 @@ func TestHookInstallPreservesOrderAndLayout(t *testing.T) {
 		const expected = `{
     "env": {},
     "hooks": {
+        "SessionStart": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "vecnet hook --profile p --event session-start",
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
         "UserPromptSubmit": [
             {
                 "hooks": [
@@ -325,7 +358,7 @@ func TestHookInstallIdempotent(t *testing.T) {
 	}
 	installRun(t, u, append(args, "--auto-ack")...)
 	updated := readSettings(t, path)
-	for event, suffix := range map[string]string{"UserPromptSubmit": "user-prompt", "PostToolUse": "post-tool"} {
+	for event, suffix := range claudeInstallEvents {
 		if got := settingsCommands(t, updated, event); !reflect.DeepEqual(got, []string{"vecnet hook --profile p --event " + suffix + " --auto-ack"}) {
 			t.Fatalf("%s commands=%v", event, got)
 		}
@@ -341,7 +374,7 @@ func TestHookInstallSecondProfile(t *testing.T) {
 	for _, profile := range []string{"p", "q"} {
 		installRun(t, u, "--profile", profile, "--write", "--settings", path)
 	}
-	for event, suffix := range map[string]string{"UserPromptSubmit": "user-prompt", "PostToolUse": "post-tool"} {
+	for event, suffix := range claudeInstallEvents {
 		got := settingsCommands(t, readSettings(t, path), event)
 		want := []string{"vecnet hook --profile p --event " + suffix, "vecnet hook --profile q --event " + suffix}
 		if !reflect.DeepEqual(got, want) {
