@@ -33,13 +33,16 @@ const (
 	dedupeWindow      = 1024
 	maxSSELine        = 4 << 20
 	peerNameRunes     = 32
-	// monitorTextRunes is the --for-monitor and notice-line safety cap
-	// (PROTOCOL §13.7). The hub rejects content.text over 64 KiB (§2.2
-	// step 9, hub MaxSendTextBytes), which is at most 65536 runes, and the
-	// name prefix adds at most peerNameRunes+len(": ") runes, so every
-	// protocol-valid message fits whole and is printed whole (issue #108).
-	// The cap only guards against pathological sizes, and any cut it makes
-	// ends the line with an explicit marker (cutMarked).
+	// monitorTextRunes is the delivery-text safety cap of the
+	// --for-monitor and notice lines (PROTOCOL §13.7). The hub rejects
+	// content.text over 64 KiB (§2.2 step 9, hub MaxSendTextBytes), which
+	// is at most 65536 runes, and the name prefix adds at most
+	// peerNameRunes+len(": ") runes, so every protocol-valid message fits
+	// whole and is printed whole (issue #108). The cap only guards against
+	// pathological sizes, and any cut it makes ends the line with an
+	// explicit marker (cutMarked). Non-delivery lines are never cut:
+	// nothing reliably recovers their full text, so a cut could not be
+	// honestly marked (monitorLine).
 	monitorTextRunes = 65536 + peerNameRunes + len(": ")
 )
 
@@ -185,16 +188,23 @@ func peerName(name string) string {
 // monitorLine is the `watch --for-monitor` line (PROTOCOL §13.7):
 // "<cursor> <type> <thread_id> <sender> <text>", with an optional name
 // prefix in text: a delivery's sender_info.name, else the cached directory.
-// The whole message text is carried (issue #108): text is cut only by the
-// monitorTextRunes safety cap, and a cut is always marked with how to read
-// the rest.
-func monitorLine(ev envelope.Event, names map[string]string) string {
+// The whole message text is carried (issue #108). Only a delivery is
+// subject to the monitorTextRunes safety cap, and its cut is marked with
+// the scoped command that prints the whole text: thread history is durable,
+// so that marker is always recoverable. Every other line — a hub notice
+// above all — is never cut: no command reliably recovers its full text
+// (the notice listing is active-only and the event log is transient), so a
+// cut could not be honestly marked; pathological event sizes are refused
+// by the maxSSELine monitor guard instead of being printed partially.
+func monitorLine(ev envelope.Event, names map[string]string, scope string) string {
 	f := eventFieldsOf(ev)
 	text := unbidi(flatten(f.text))
 	if name := peerName(f.nameOf(names)); name != "" {
 		text = name + ": " + text
 	}
-	text = cutMarked(text, monitorTextRunes, fullTextCommand(ev, f))
+	if ev.Type == "delivery" {
+		text = cutMarked(text, monitorTextRunes, fullTextCommand(f, scope))
+	}
 	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text), " ")
 }
 
@@ -209,21 +219,45 @@ func cutMarked(text string, limit int, full string) string {
 	return text
 }
 
-// fullTextCommand is the cut marker's "read the rest" pointer for ev: a
-// delivery's whole text is its thread history, a hub notice's is the
-// active-notice listing, anything else's is the uncut inbox line. The
-// thread id is embedded only when it parses as a thr_ id, so untrusted
-// event data can never put anything but that id in a suggested command.
-func fullTextCommand(ev envelope.Event, f eventFields) string {
-	if ev.Type == "delivery" && f.thread != "" {
+// fullTextCommand is the delivery cut marker's "read the rest" pointer: the
+// thread-history command when the thread id parses as a thr_ id, else the
+// inbox. scope is the monitor's own invocation prefix (vecnetScope), so
+// following the suggested command cannot run as another profile. The thread
+// id is embedded only when it parses, so untrusted event data can never put
+// anything but that id in a suggested command.
+func fullTextCommand(f eventFields, scope string) string {
+	if f.thread != "" {
 		if p, _, err := ids.Parse(f.thread); err == nil && p == ids.Thr {
-			return "vecnet thread " + f.thread
+			return scope + " thread " + f.thread
 		}
 	}
-	if ev.Type == "hub_notice" {
-		return "vecnet notice list"
+	return scope + " inbox"
+}
+
+// vecnetScope renders the vecnet invocation a recovery command runs with:
+// the monitor's own --net and --as, so following a cut marker cannot run as
+// another profile or be refused as a bare agent run (issue #108 review).
+// Names are embedded only as plain words (plainWord); a profile that is not
+// one — a hand-edited config — leaves the bare command, which fails loudly
+// for an agent instead of silently using another identity, and --as without
+// an embeddable profile is dropped with it.
+func vecnetScope(name, as string) string {
+	cmd := "vecnet"
+	if w := plainWord(name, 64); w != "" {
+		cmd += " --net " + w
+		if as != "" {
+			if w := plainWord(as, 80); w != "" {
+				cmd += " --as " + w
+			}
+		}
 	}
-	return "vecnet inbox"
+	return cmd
+}
+
+// recoveryScope is the invocation prefix a cut marker's command runs with:
+// this watch's profile and --as scope.
+func (w *watcher) recoveryScope() string {
+	return vecnetScope(w.name, w.a.as)
 }
 
 // inboxLine is the human line of `inbox` and plain `watch`:
@@ -749,7 +783,7 @@ func (w *watcher) systemLine(kind, text string) {
 	case w.a.json:
 		_ = w.a.emitValue(ev)
 	case w.forMonitor:
-		fmt.Fprintln(w.a.stdout, monitorLine(ev, nil))
+		fmt.Fprintln(w.a.stdout, monitorLine(ev, nil, w.recoveryScope()))
 	default:
 		fmt.Fprintln(w.a.stdout, inboxLine(ev, nil))
 	}
@@ -1380,7 +1414,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			}
 			line = append(raw, '\n')
 		case w.forMonitor:
-			line = []byte(monitorLine(ev, w.names) + "\n")
+			line = []byte(monitorLine(ev, w.names, w.recoveryScope()) + "\n")
 		default:
 			line = []byte(inboxLine(ev, w.names) + "\n")
 		}

@@ -107,6 +107,16 @@ func mcpServerName(profile, as string) string {
 
 var hookArg = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]{0,79}$`)
 
+// plainWord is s when it is one plain shell-safe word of at most n bytes
+// (hookArg), else "". Callers choose their own fallback, e.g. "-" so a
+// suggested command fails rather than running as another identity.
+func plainWord(s string, n int) string {
+	if len(s) <= n && hookArg.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
 // newHookHint builds the hints. Names that are not plain words print as "-",
 // so a command fails rather than running as another identity. Only the
 // config file's basename is shown, never a home path.
@@ -118,8 +128,8 @@ func newHookHint(profile, as, configEnv string) hookHint {
 // exactly the one registered for this profile; any other value is ignored.
 func newHookHintMCP(profile, as, configEnv, mcp string) hookHint {
 	word := func(s string, n int) string {
-		if len(s) <= n && hookArg.MatchString(s) {
-			return s
+		if w := plainWord(s, n); w != "" {
+			return w
 		}
 		return "-"
 	}

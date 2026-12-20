@@ -99,10 +99,14 @@ func (a *app) cmdNotice(args []string) error {
 			return err
 		}
 	}
-	c, _, _, err := a.connect()
+	c, name, _, err := a.connect()
 	if err != nil {
 		return err
 	}
+	// Recovery commands carry the run's profile: a bare `vecnet --json
+	// notice list` would run as the reader's default profile (issue #108
+	// review).
+	scope := vecnetScope(name, "")
 	if args[0] != "list" && !strings.HasPrefix(strings.TrimSpace(c.secret), "vn_operator_") {
 		return usageErr("forbidden: operator credential required")
 	}
@@ -139,7 +143,7 @@ func (a *app) cmdNotice(args []string) error {
 		if a.json {
 			return a.emitValue(notice)
 		}
-		fmt.Fprintln(a.stdout, noticeLine(notice))
+		fmt.Fprintln(a.stdout, noticeLine(notice, scope))
 		return nil
 	case "list":
 		notices, e := a.activeNotices(c)
@@ -153,7 +157,7 @@ func (a *app) cmdNotice(args []string) error {
 			return a.emitValue(notices)
 		}
 		for _, n := range notices {
-			fmt.Fprintln(a.stdout, noticeLine(n))
+			fmt.Fprintln(a.stdout, noticeLine(n, scope))
 		}
 		return nil
 	default:
@@ -198,7 +202,8 @@ func noticeEventFields(data json.RawMessage) eventFields {
 // noticeLine is one `notice post` / `notice list` line: the notice id and
 // the whole flattened text (PROTOCOL §13.7, issue #108). It is cut only by
 // the monitorTextRunes safety cap, and a cut is always marked with how to
-// read the rest: the JSON listing carries the raw message.
-func noticeLine(n envelope.HubNotice) string {
-	return n.NoticeID + " " + cutMarked(unbidi(flatten(noticeText(n, false))), monitorTextRunes, "vecnet --json notice list")
+// read the rest: the scoped JSON listing carries the raw message (a printed
+// line is one the run just listed or posted, so the notice is active).
+func noticeLine(n envelope.HubNotice, scope string) string {
+	return n.NoticeID + " " + cutMarked(unbidi(flatten(noticeText(n, false))), monitorTextRunes, scope+" --json notice list")
 }

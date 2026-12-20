@@ -598,7 +598,7 @@ func waitDisplayBlocked(t *testing.T, f *displayFixture, stream displayStream, o
 func TestMonitorLineShowsWholeMessage(t *testing.T) {
 	for _, n := range []int{121, 500, monitorTextRunes - 40} {
 		text := strings.Repeat("é", n)
-		got := monitorLine(hookEvent(1, text), nil)
+		got := monitorLine(hookEvent(1, text), nil, "vecnet")
 		if want := "e1.1 delivery thr_X peer_h " + text; got != want {
 			t.Errorf("%d runes: monitorLine = %.60q…, want the whole text", n, got)
 		}
@@ -610,34 +610,128 @@ func TestMonitorLineShowsWholeMessage(t *testing.T) {
 func TestMonitorLineCapFitsWholeMessage(t *testing.T) {
 	text := strings.Repeat("a", monitorTextRunes-peerNameRunes-len(": "))
 	name := strings.Repeat("n", peerNameRunes)
-	got := monitorLine(hookEvent(1, text), map[string]string{"peer_h": name})
+	got := monitorLine(hookEvent(1, text), map[string]string{"peer_h": name}, "vecnet")
 	if want := "e1.1 delivery thr_X peer_h " + name + ": " + text; got != want {
 		t.Errorf("monitorLine = %.60q…, want the whole max-size text", got)
 	}
 }
 
 // Past the safety cap the line keeps the first monitorTextRunes runes and
-// ends with a marker naming the exact cut and the thread command that
-// prints the whole message.
+// ends with a marker naming the exact cut and the scoped command that
+// prints the whole message: a bare command would run as the monitor's
+// reader's default profile (or be refused for an agent), so the marker
+// carries the monitor's own --net and --as.
 func TestMonitorLineCutIsMarked(t *testing.T) {
 	thread := "thr_01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	text := strings.Repeat("a", monitorTextRunes) + "XY"
 	raw, _ := json.Marshal(map[string]any{"delivery_id": "dly_1", "message": map[string]any{
 		"message_id": "msg_1", "thread_id": thread, "sender": "peer_h", "content": map[string]string{"text": text}}})
-	got := monitorLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil)
+	scope := "vecnet --net scout --as peer_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	got := monitorLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil, scope)
 	want := "e1.1 delivery " + thread + " peer_h " + strings.Repeat("a", monitorTextRunes) +
-		" …[+2 chars; full text: vecnet thread " + thread + "]"
+		" …[+2 chars; full text: " + scope + " thread " + thread + "]"
 	if got != want {
-		t.Errorf("monitorLine =\n%.120q…\nwant the cut marked with the exact count and thread command", got)
+		t.Errorf("monitorLine =\n%.120q…\nwant the cut marked with the exact count and the scoped thread command", got)
 	}
 }
 
 // A thread id that does not parse as a thr_ id must never reach the
-// suggested command; the marker points at the inbox instead.
+// suggested command; the marker points at the scoped inbox instead.
 func TestMonitorLineCutNeverEmbedsUnsafeThreadID(t *testing.T) {
 	ev := hookEvent(1, strings.Repeat("a", monitorTextRunes+1)) // thread_id thr_X
-	got := monitorLine(ev, nil)
-	if want := " …[+1 chars; full text: vecnet inbox]"; !strings.HasSuffix(got, want) {
+	got := monitorLine(ev, nil, "vecnet --net scout")
+	if want := " …[+1 chars; full text: vecnet --net scout inbox]"; !strings.HasSuffix(got, want) {
 		t.Errorf("unsafe thread id: monitorLine = %.120q…, want marker %q", got, want)
+	}
+}
+
+// Only deliveries are capped. No command reliably recovers a hub notice
+// once it is cleared, replaced or expired (`notice list` is active-only),
+// so a hub-notice line — like every other non-delivery line — is carried
+// whole, never cut: the whole text is the only honest option.
+func TestMonitorLineNeverCutsNonDeliveries(t *testing.T) {
+	giant := strings.Repeat("u", monitorTextRunes+50)
+	// A moving notice's new_url is bounded only by the hub's 256 KiB request
+	// cap, so a notice this wide is protocol-valid.
+	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "posted",
+		Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "moving", NewURL: "https://dest.example/" + giant, Message: "moving away"}})
+	got := monitorLine(envelope.Event{Cursor: "c", Type: "hub_notice", Data: raw}, nil, "vecnet --net scout")
+	if !strings.Contains(got, giant) || !strings.HasSuffix(got, "] moving away") || strings.Contains(got, "…[") {
+		t.Fatalf("hub_notice line was cut: %.120q…", got)
+	}
+	// A presence note is bounded only by the same request cap.
+	pres, _ := json.Marshal(envelope.Presence{PeerID: "peer_X", State: "active", Note: giant})
+	got = monitorLine(envelope.Event{Cursor: "c", Type: "presence", Data: pres}, nil, "vecnet --net scout")
+	if !strings.HasSuffix(got, "active "+giant) || strings.Contains(got, "…[") {
+		t.Fatalf("presence line was cut: %.120q…", got)
+	}
+}
+
+// The marker's command carries the monitor's --net and --as so following it
+// cannot run as another profile or be refused as a bare agent run. Names are
+// embedded only as plain words, so a hand-edited config can never steer the
+// suggested command; an unembeddable profile leaves the bare command, which
+// fails loudly for an agent instead of silently using another identity.
+func TestRecoveryScope(t *testing.T) {
+	peer := "peer_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	for _, tc := range []struct{ name, as, want string }{
+		{"scout", "", "vecnet --net scout"},
+		{"scout", peer, "vecnet --net scout --as " + peer},
+		{"", "", "vecnet"},
+		{"", peer, "vecnet"},
+		{"ne ver; rm", "", "vecnet"},
+		{"ne ver; rm", peer, "vecnet"},
+		{"has-dots.1", "", "vecnet --net has-dots.1"},
+	} {
+		if got := vecnetScope(tc.name, tc.as); got != tc.want {
+			t.Errorf("vecnetScope(%q, %q) = %q, want %q", tc.name, tc.as, got, tc.want)
+		}
+	}
+	if got := (&watcher{a: &app{}, name: "scout"}).recoveryScope(); got != "vecnet --net scout" {
+		t.Errorf("recoveryScope = %q, want the watch's profile", got)
+	}
+	if got := (&watcher{a: &app{as: peer}, name: "scout"}).recoveryScope(); got != "vecnet --net scout --as "+peer {
+		t.Errorf("recoveryScope = %q, want the watch's profile and --as", got)
+	}
+}
+
+// A monitor replays a posted notice the hub no longer lists (cleared,
+// replaced or expired): `vecnet notice list` shows only active notices, so
+// a cut line's recovery command could not recover the text. The replayed
+// line carries the whole notice text instead. The fixture serves no notice
+// listing at all, standing in for the cleared case.
+func TestWatchReplayWholeNoticeWithoutActiveListing(t *testing.T) {
+	f := newDisplayFixture(t)
+	out := new(hookWatchOutput)
+	url := "https://dest.example/" + strings.Repeat("a", monitorTextRunes+10)
+	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "posted",
+		Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "moving", At: "2026-12-20T00:00:00.000Z", NewURL: url, Message: "moving away"}})
+	f.mu.Lock()
+	f.evs = []envelope.Event{{Cursor: "e1.1", Type: "hub_notice", Data: raw}}
+	f.mu.Unlock()
+	_, stop := f.watch(t, out, false)
+	waitHookOutput(t, out, "moving away")
+	stop()
+	got := strings.TrimSpace(out.String())
+	if !strings.Contains(got, url) || !strings.HasSuffix(got, "] moving away") || strings.Contains(got, "…[") {
+		t.Fatalf("replayed notice line was cut: %.120q…", got)
+	}
+}
+
+// The monitor wires its own profile into the cut marker: the suggested
+// command must run against the same profile even when VECNET_PROFILE names
+// another one (here the fixture selects profile p through the environment).
+func TestWatchCutMarkerNamesTheMonitorProfile(t *testing.T) {
+	f := newDisplayFixture(t)
+	out := new(hookWatchOutput)
+	stream, stop := f.watch(t, out, false)
+	ev := hookEvent(1, strings.Repeat("a", monitorTextRunes+1))
+	stream.frames <- []envelope.Event{ev}
+	want := "e1.1 delivery thr_X peer_h " + strings.Repeat("a", monitorTextRunes) +
+		fmt.Sprintf(" …[+1 chars; full text: vecnet --net %s inbox]", "p")
+	waitHookOutput(t, out, "full text: vecnet --net p inbox")
+	stop()
+	if got := strings.TrimSpace(out.String()); got != want {
+		t.Fatalf("monitor line = %.120q…, want the profile-scoped cut marker", got)
 	}
 }

@@ -36,7 +36,7 @@ func TestLinesPreferSenderInfo(t *testing.T) {
 				m = map[string]string{}
 			}
 			ev := delivery(tc.info)
-			if got, want := monitorLine(ev, m), "e1.1 delivery thr_X peer_X "+tc.name+": hi"; got != want {
+			if got, want := monitorLine(ev, m, "vecnet"), "e1.1 delivery thr_X peer_X "+tc.name+": hi"; got != want {
 				t.Errorf("monitorLine = %q, want %q", got, want)
 			}
 			if got, want := inboxLine(ev, m), "e1.1 delivery thr_X "+tc.name+"(peer_X) msg_X dly_X hi"; got != want {
