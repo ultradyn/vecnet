@@ -95,20 +95,31 @@ func hookSettingsAbove(settings string, getenv func(string) string) string {
 }
 
 // hookReadSettings is a settings file's bytes for the audit: nil when the
-// file is missing, not a regular file (nothing is waited for), unreadable,
-// or past hookSettingsMax.
+// file is missing, unreadable, or past hookSettingsMax.
 func hookReadSettings(file string) []byte {
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > hookSettingsMax {
-		return nil
-	}
-	f, err := os.Open(file)
+	return hookAuditRead(file, hookSettingsMax)
+}
+
+// hookAuditRead is file's bytes, nil when they cannot be read whole within
+// limit: the file is missing, or the handle the open returns is not a
+// regular file of at most limit bytes. The handle, not a name checked
+// before it, is what is validated — a name can change between a check and
+// the open that follows it — and the open itself never waits: a FIFO or
+// device at the path is opened without blocking and then set aside for not
+// being a regular file. A symlink is followed: an install made through
+// --settings may point a settings path at the file it wrote.
+func hookAuditRead(file string, limit int64) []byte {
+	f, err := hookAuditOpen(file)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, hookSettingsMax+1))
-	if err != nil || len(raw) > hookSettingsMax {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(raw)) > limit {
 		return nil
 	}
 	return raw
@@ -147,7 +158,7 @@ func claudeSessionSettings(getenv func(string) string, dir string) []string {
 		if info, err := os.Lstat(git); err == nil {
 			files := []string{filepath.Join(probe, ".claude", "settings.local.json")}
 			if !info.IsDir() {
-				if main := hookGitFileCheckout(git, info, probe); main != "" && !hookSamePath(main, probe) {
+				if main := hookGitFileCheckout(git, probe); main != "" && !hookSamePath(main, probe) {
 					files = append(files, filepath.Join(main, ".claude", "settings.local.json"))
 				}
 			}
@@ -178,13 +189,12 @@ func hookGitCeilings(getenv func(string) string) []string {
 // A worktree's .git file names <main>/.git/worktrees/<name>, or
 // <bare>/worktrees/<name> for a bare repository's worktree, each absolute or
 // relative to the worktree. "" when git names anything else, such as a
-// submodule, or when it is not a small regular file: nothing is waited for.
-func hookGitFileCheckout(gitFile string, info os.FileInfo, worktree string) string {
-	if !info.Mode().IsRegular() || info.Size() > 4096 {
-		return ""
-	}
-	raw, err := os.ReadFile(gitFile)
-	if err != nil {
+// submodule, or when the .git entry is not a small regular file: nothing is
+// waited for, and the handle the open returns, not a name checked before
+// it, is what is read.
+func hookGitFileCheckout(gitFile, worktree string) string {
+	raw := hookAuditRead(gitFile, 4096)
+	if raw == nil {
 		return ""
 	}
 	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir: ")

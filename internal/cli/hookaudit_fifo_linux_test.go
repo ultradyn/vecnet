@@ -39,3 +39,32 @@ func TestClaudeHookProblemsDoesNotWaitOnAFifo(t *testing.T) {
 		}
 	}
 }
+
+// The audit's own open never waits, even when the name it is handed became
+// a FIFO after any check of the name: the open itself is non-blocking, and
+// the handle it returns is then set aside for not being a regular file. A
+// plain open would block here until a writer came.
+func TestHookAuditOpenDoesNotWaitOnAFifo(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "settings.local.json")
+	if err := unix.Mkfifo(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *os.File, 1)
+	go func() {
+		f, err := hookAuditOpen(fifo)
+		if err != nil {
+			t.Errorf("open: %v", err)
+			return
+		}
+		done <- f
+	}()
+	select {
+	case f := <-done:
+		if info, err := f.Stat(); err != nil || info.Mode().IsRegular() {
+			t.Fatalf("a FIFO passed as a regular settings file: %v %v", info, err)
+		}
+		f.Close()
+	case <-time.After(10 * time.Second):
+		t.Fatal("waited on a FIFO at the open")
+	}
+}

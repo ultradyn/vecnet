@@ -256,6 +256,27 @@ func TestClaudeHookProblemsSkipsOversizedSettings(t *testing.T) {
 	}
 }
 
+// An install may point a settings path at the file it wrote through a
+// symlink (--settings writes through one deliberately): the audit reads
+// through the link, judging the file it names. (Unloaded-symlink skips:
+// Windows may refuse to make one.)
+func TestClaudeHookProblemsReadsThroughASymlink(t *testing.T) {
+	_, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	elsewhere := hookAuditFile(t, filepath.Join(t.TempDir(), "state", "settings.local.json"), hookAuditStanza("vecnet", "p", "", hookAuditDelivery))
+	hookMkdir(t, filepath.Join(root, ".claude"))
+	if err := os.Symlink(elsewhere, filepath.Join(root, ".claude", "settings.local.json")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	hookAuditWant(t, oneHookProblem(t, claudeHookProblems(getenv, "p")), "no SessionStart hook")
+	// A link to a regular file that is current is no problem.
+	hookAuditFile(t, elsewhere, hookAuditStanza("vecnet", "p", "", hookAuditAll))
+	if got := claudeHookProblems(getenv, "p"); got != nil {
+		t.Fatalf("problems=%v", got)
+	}
+}
+
 // Claude Code keeps its state in a relative CLAUDE_CONFIG_DIR under its
 // working directory. The audit locates the same directory.
 func TestClaudeHookProblemsRelativeConfigDir(t *testing.T) {
@@ -428,11 +449,7 @@ func TestHookGitFileCheckout(t *testing.T) {
 		if err := os.WriteFile(file, []byte(tc.text), 0644); err != nil {
 			t.Fatal(err)
 		}
-		info, err := os.Lstat(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := hookGitFileCheckout(file, info, worktree); got != tc.want {
+		if got := hookGitFileCheckout(file, worktree); got != tc.want {
 			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
