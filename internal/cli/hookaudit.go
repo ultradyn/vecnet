@@ -532,7 +532,10 @@ func claudeHookAuditCommand(args []string) bool {
 
 // auditClaudeHooks warns when the Claude Code hooks installed for the named
 // profile are at fault where this run's session reads them. It never changes
-// a command's exit code or stdout.
+// a command's exit code or stdout, and its warning write cannot kill the
+// command either: on a stderr pipe whose reader is gone the write fails with
+// EPIPE rather than raising SIGPIPE, the disposition holding only for the
+// write, so the command's own behavior on a broken pipe is unchanged.
 func (a *app) auditClaudeHooks(args []string) {
 	// The gate reads no environment: a hook run's is held by its own budget.
 	if !claudeHookAuditCommand(args) {
@@ -542,7 +545,13 @@ func (a *app) auditClaudeHooks(args []string) {
 	if !hookInstallProfile.MatchString(profile) {
 		return
 	}
-	for _, problem := range claudeHookProblems(a.getenv, profile) {
-		a.warn("%s", problem)
+	problems := claudeHookProblems(a.getenv, profile)
+	if len(problems) == 0 {
+		return
 	}
+	hookGuardSIGPIPE(func() {
+		for _, problem := range problems {
+			a.warn("%s", problem)
+		}
+	})
 }

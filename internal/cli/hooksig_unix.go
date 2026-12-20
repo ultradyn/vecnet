@@ -21,3 +21,16 @@ func hookCatchSIGPIPE() {
 		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	})
 }
+
+// hookGuardSIGPIPE runs f with a write to a closed stdout or stderr failing
+// with EPIPE instead of killing the process: Go raises SIGPIPE for fds 1 and
+// 2 unless the program is notified of the signal. The default disposition is
+// restored when f returns, so the code that follows keeps its own behavior on
+// a broken pipe; hookCatchSIGPIPE's registration, which the hook keeps for
+// its lifetime, is independent and survives.
+func hookGuardSIGPIPE(f func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGPIPE)
+	defer signal.Stop(ch)
+	f()
+}
