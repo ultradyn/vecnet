@@ -17,12 +17,33 @@ func (a *app) cmdHookRebind(args []string) error {
 	if isCodexEnvironment(a.getenv) {
 		return usageErr("Codex does not use next-hook rebind; use vecnet codex bind with an exact thread and --expect-generation for an ownership handoff")
 	}
-	o, err := parseFlags("hook rebind", args, map[string]flagKind{"profile": strFlag})
+	o, err := parseFlags("hook rebind", args, map[string]flagKind{"profile": strFlag, "client": strFlag})
 	if err != nil {
 		return err
 	}
 	if len(o.pos) != 0 {
-		return usageErr("usage: vecnet hook rebind [--profile P]")
+		return usageErr("usage: vecnet hook rebind [--profile P] [--client pi|claude]")
+	}
+	// pi exports PI_SESSION_ID to its tool, which may also inherit a
+	// Claude session ID. Select the host before connecting or changing state.
+	// Pi never binds directly: only the named session's interactive hook can
+	// take the window and record its process identity.
+	session := hookSession(a.getenv("CLAUDE_CODE_SESSION_ID"))
+	piSession := hookSession(a.getenv("PI_SESSION_ID"))
+	switch o.str("client") {
+	case "pi":
+		if piSession == "" {
+			return usageErr("hook rebind --client pi: PI_SESSION_ID is not set; run from the pi agent's tool")
+		}
+		session = ""
+	case "claude":
+		piSession = ""
+	case "":
+		if session != "" && piSession != "" {
+			return usageErr("hook rebind: both PI_SESSION_ID and CLAUDE_CODE_SESSION_ID are set; choose --client pi or --client claude")
+		}
+	default:
+		return usageErr("hook rebind: --client must be pi or claude")
 	}
 	if o.has("profile") {
 		a.net = o.str("profile")
@@ -59,7 +80,6 @@ func (a *app) cmdHookRebind(args []string) error {
 	if err != nil {
 		return err
 	}
-	session := hookSession(a.getenv("CLAUDE_CODE_SESSION_ID"))
 	now := hookNow()
 	var prev string
 	var prevAt time.Time
@@ -70,7 +90,7 @@ func (a *app) cmdHookRebind(args []string) error {
 		if session != "" {
 			s.bindSession(hookOwner{session: session, proc: currentProc(a.getenv)}, bindRebind, now)
 		} else {
-			s.RebindUntil = now.Add(hookRebindWindow).UTC()
+			s.RebindUntil, s.RebindFor = now.Add(hookRebindWindow).UTC(), piSession
 		}
 		return nil
 	})
@@ -88,6 +108,14 @@ func (a *app) cmdHookRebind(args []string) error {
 			return err
 		}
 		_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook is now bound to this Claude Code session (%s); %s.\n", p, session, was)
+		return err
+	}
+	if piSession != "" {
+		if prev == piSession {
+			_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook is already bound to this pi session (%s).\n", p, piSession)
+			return err
+		}
+		_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook will bind to this pi session (%s) at its next hook run before %s (%s): this session's next tool call or prompt, if it is an interactive session; %s.\n", p, piSession, now.Add(hookRebindWindow).UTC().Format("15:04 UTC"), hookRebindWindow, was)
 		return err
 	}
 	_, err = fmt.Fprintf(a.stdout, "vecnet: CLAUDE_CODE_SESSION_ID is not set here, so profile %s's hook will bind to the next Claude Code session whose hook runs before %s (%s); %s. From a session's Bash tool, that session's own PostToolUse hook runs next.\n", p, now.Add(hookRebindWindow).UTC().Format("15:04 UTC"), hookRebindWindow, was)

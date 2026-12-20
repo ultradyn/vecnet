@@ -137,7 +137,7 @@ func defaultBin(exe string) (bin, warning string) {
 
 func (a *app) cmdHookInstall(args []string) error {
 	o, err := parseFlags("hook install", args, map[string]flagKind{
-		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "dry-run": boolFlag, "rollback": strFlag,
+		"client": strFlag, "profile": strFlag, "write": boolFlag, "settings": strFlag, "auto-ack": boolFlag, "bin": strFlag, "mcp": boolFlag, "dry-run": boolFlag, "rollback": strFlag, "global": boolFlag,
 	})
 	if err != nil {
 		return err
@@ -149,8 +149,23 @@ func (a *app) cmdHookInstall(args []string) error {
 	if o.has("client") {
 		client = o.str("client")
 	}
-	if client != "claude" && client != "codex" && client != "agy" {
-		return usageErr("hook install: --client must be claude or codex, or agy")
+	if client != "claude" && client != "codex" && client != "agy" && client != "pi" {
+		return usageErr("hook install: --client must be claude or codex, agy or pi")
+	}
+	if o.has("global") && client != "pi" {
+		return usageErr("hook install: --global requires --client pi")
+	}
+	if client == "pi" {
+		switch {
+		case o.has("mcp"):
+			return usageErr("hook install: --mcp is not supported for --client pi; the hints name the vecnet CLI")
+		case o.has("auto-ack"):
+			return usageErr("hook install: pi hooks never acknowledge messages; omit --auto-ack")
+		case o.has("rollback"):
+			return usageErr("hook install: --rollback requires --client codex")
+		case o.has("global") && o.has("settings"):
+			return usageErr("hook install: --global and --settings are mutually exclusive")
+		}
 	}
 	if client == "agy" && agyInstallOS == "windows" {
 		// agy runs hook commands under cmd /c, where the installer's POSIX
@@ -166,7 +181,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	if client == "agy" && o.has("rollback") {
 		return usageErr("hook install: --rollback requires --client codex")
 	}
-	if client != "codex" && client != "agy" && (o.has("rollback") || o.has("dry-run")) {
+	if client != "codex" && client != "agy" && client != "pi" && (o.has("rollback") || o.has("dry-run")) {
 		// Claude's exact pre-agy wording (git show 68e5aeb8).
 		return usageErr("hook install: --rollback and --dry-run require --client codex")
 	}
@@ -220,6 +235,9 @@ func (a *app) cmdHookInstall(args []string) error {
 		if warning != "" {
 			a.warn("%s", warning)
 		}
+	}
+	if client == "pi" {
+		return a.installPiHooks(o, bin, profile)
 	}
 	path := o.str("settings")
 	// The start directory picks the default target, and is where `claude
@@ -582,7 +600,10 @@ func (a *app) checkCodexUntracked(root, path string) error {
 // checkUntracked allows only git's explicit untracked result for rel
 // (relative to root). Discovery succeeded, so a failed status probe must
 // not share a personal profile. advice, when not empty, extends the refusal
-// with client-specific guidance.
+// with client-specific guidance. A path git tracks in a different letter
+// case is refused as well: git's literal index lookup does not see it, but
+// on a case-insensitive filesystem (Windows, macOS default) both spellings
+// are one file.
 func (a *app) checkUntracked(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
@@ -591,9 +612,30 @@ func (a *app) checkUntracked(root, rel, path, advice string) error {
 	err := cmd.Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
-		return nil
+		return a.checkUntrackedCaseFolded(root, rel, path, advice)
 	}
 	return fmt.Errorf("hook install: %s is tracked by git (or its status is unknown); writing it would share your profile with everyone; pass --settings %s to write it anyway%s", path, path, advice)
+}
+
+// checkUntrackedCaseFolded refuses rel when git's index holds the same path
+// in a different letter case, reporting the tracked spelling: a checkout on
+// a case-insensitive filesystem would resolve the installer's target to
+// that tracked file.
+func (a *app) checkUntrackedCaseFolded(root, rel, path, advice string) error {
+	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--", ":(icase)"+rel)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("hook install: cannot tell whether %s is tracked by git (case-insensitive index probe failed: %s); pass --settings %s to write it anyway", path, hookGitReason(err), path)
+	}
+	for line := range strings.Lines(string(out)) {
+		if tracked := strings.TrimSpace(line); tracked != "" && tracked != rel {
+			return fmt.Errorf("hook install: %s is tracked by git as %s: the names differ only in case, and a case-insensitive filesystem (Windows, macOS) makes them one file; writing it would share your profile with everyone; pass --settings %s to write it anyway%s", path, tracked, path, advice)
+		}
+	}
+	return nil
 }
 
 // hookMainCheckout returns the main checkout's root when dir is in a

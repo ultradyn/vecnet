@@ -107,7 +107,11 @@ type hookBinding struct {
 	SessionHow  string    `json:"session_how,omitempty"`
 	Proc        hookProc  `json:"claude_proc,omitzero"`
 	RebindUntil time.Time `json:"rebind_until,omitzero"`
-	Noticed     []string  `json:"noticed,omitempty"`
+	// RebindFor, when set, restricts the pending window to that one session
+	// id: a pi agent's own `hook rebind` names its PI_SESSION_ID, and only
+	// that session's admitted (interactive) hook run may take it.
+	RebindFor string   `json:"rebind_for,omitempty"`
+	Noticed   []string `json:"noticed,omitempty"`
 }
 
 // hookOwner is the session a hook run speaks for.
@@ -118,9 +122,21 @@ type hookOwner struct {
 	prompt   bool     // a UserPromptSubmit run: only the top-level session fires it
 	profiles []string // every profile this session's hooks run (registry)
 	agy      bool     // an agy hook run: notices delegate rebind to the user, and only a prompt may take a rebind window
+	pi       bool     // a pi hook run (hook_pi.go): Claude semantics, pi wording
 }
 
 func (o hookOwner) ambiguous() bool { return !o.declared && len(o.profiles) > 1 }
+
+// hostName names the agent host a non-agy run speaks for, in prose.
+func (o hookOwner) hostName() string {
+	if o.pi {
+		return "pi"
+	}
+	return "Claude Code"
+}
+
+// noun is "<host> session", as stderr and notices say it.
+func (o hookOwner) noun() string { return o.hostName() + " session" }
 
 type hookAdmit int
 
@@ -133,6 +149,7 @@ const (
 	admitAmbiguous                  // unbound, and this session runs several profiles
 	admitForeign                    // bound to another live session
 	admitUnbound                    // unbound, and not a user-prompt run: never binds
+	admitPending                    // unbound or stale, but a rebind window promised it to another session
 )
 
 // admit decides whether o may claim deliveries for s, binding or
@@ -143,9 +160,15 @@ const (
 // fire tool hooks only, sometimes with their own session id), apart from
 // taking an explicit rebind window — and an agy run takes even that only
 // with a prompt, since agy subagents share the workspace hooks and must
-// never claim an open window. Another session never unbinds or takes a
-// bound profile unless its Claude Code process has provably exited. A
-// session releases only an automatic binding of its own, for ambiguity.
+// never claim an open window. A window restricted to one session (RebindFor,
+// a pi `hook rebind`) is a promise to that session: while it is open no
+// other session binds, not even automatically, so nothing can take or clear
+// the handoff it was promised — not even the owner's process moving to a new
+// session id, whose new id is told the profile is reserved; once it expires
+// the ordinary rules resume.
+// Another session never unbinds or takes a bound profile unless its Claude
+// Code process has provably exited. A session releases only an automatic
+// binding of its own, for ambiguity.
 func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 	switch {
 	case o.session == "":
@@ -160,6 +183,15 @@ func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 		}
 		return admitOwn
 	case o.prompt && s.Session != "" && s.Proc.same(o.proc):
+		// A pending, session-targeted rebind window is a promise to that
+		// session: the owner's process moving to a new session id (/new,
+		// /clear) must not consume it — the new id waits with everyone else
+		// until the target takes the window or it expires. A window that
+		// names the outgoing session id itself (a rebind run from the
+		// owner's own bash tool) promises nothing new, so the move proceeds.
+		if s.RebindFor != "" && s.RebindFor != o.session && s.RebindFor != s.Session && now.Before(s.RebindUntil) {
+			return admitPending
+		}
 		how := s.SessionHow
 		if how == bindAuto && o.ambiguous() {
 			s.release()
@@ -167,12 +199,18 @@ func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 		}
 		s.bindSession(o, how, now)
 		return admitCleared
-	case (!o.agy || o.prompt) && now.Before(s.RebindUntil):
+	case (!o.agy || o.prompt) && now.Before(s.RebindUntil) && (s.RebindFor == "" || s.RebindFor == o.session):
 		s.bindSession(o, bindRebind, now)
 		return admitRebound
 	case s.Session == "" || s.Proc.gone():
 		if !o.prompt {
 			return admitUnbound
+		}
+		// The pending handoff belongs to the session it names: an automatic
+		// bind here would bindSession, clear the window, and strand the
+		// session that was promised the profile with a foreign notice.
+		if s.RebindFor != "" && s.RebindFor != o.session && now.Before(s.RebindUntil) {
+			return admitPending
 		}
 		if o.ambiguous() {
 			return admitAmbiguous
@@ -189,7 +227,7 @@ func (s *hookState) admit(o hookOwner, now time.Time) hookAdmit {
 
 // bindSession gives the profile to o and closes any rebind window.
 func (s *hookState) bindSession(o hookOwner, how string, now time.Time) {
-	s.Session, s.SessionAt, s.SessionHow, s.Proc, s.RebindUntil = o.session, now.UTC(), how, o.proc, time.Time{}
+	s.Session, s.SessionAt, s.SessionHow, s.Proc, s.RebindUntil, s.RebindFor = o.session, now.UTC(), how, o.proc, time.Time{}, ""
 	s.Noticed = slices.DeleteFunc(s.Noticed, func(id string) bool { return id == o.session })
 }
 
