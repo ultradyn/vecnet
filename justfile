@@ -2,6 +2,10 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Recipes resolve `build2` to the repo shim (8 GiB RAM, no swap, 4 CPUs per
+# command; see AGENTS.md), ahead of any host build2.
+export PATH := justfile_directory() / "scripts/bb/bin" + ":" + env_var("PATH")
+
 default:
     @just --list
 
@@ -13,14 +17,17 @@ build:
 version:
     @echo "$(date -u +%Y.%m%d.%H%M)+$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- 2>/dev/null || echo .dirty)"
 
-# Run the test suite (two threads, via build2)
+# Run the test suite (two threads, capped by build2)
 test:
     build2 go test -p 2 ./...
 
 # Isolated hub benchmark; invoke via BB_HOST=x-boss BB_JOBS=2 just bb GOMAXPROCS=2 just bench ...
+# The driver runs inside the build2 cap. Its limited-mode hub gets its own
+# stricter 1-CPU / 512 MiB scope; unconstrained hubs share the build2 scope
+# instead of escaping it in a sibling scope (see docs/BUILDBOX.md).
 bench *ARGS:
     CGO_ENABLED=0 build2 go build -p 2 -o bin/vecnet-bench ./bench
-    bin/vecnet-bench {{ARGS}}
+    build2 bin/vecnet-bench {{ARGS}}
 
 # Run the dev hub on the generated port; extra flags pass through
 # (e.g. `just run --dev-ui-dir internal/ui/static` serves the operator UI from disk)
@@ -75,12 +82,12 @@ frontier:
 # against the envelope schema (the example check needs python3 + jsonschema; skipped without it)
 validate-protocol:
     diff -u docs/protocol/envelope.schema.json internal/envelope/schema.json || { echo "internal/envelope/schema.json has drifted from docs/protocol/envelope.schema.json" >&2; exit 1; }
-    if python3 -I -c 'import jsonschema' 2>/dev/null; then python3 -I scripts/validate_examples.py docs/protocol; else echo "skip: python3 jsonschema not installed (examples are also checked by go test ./internal/envelope)"; fi
+    if python3 -I -c 'import jsonschema' 2>/dev/null; then build2 python3 -I scripts/validate_examples.py docs/protocol; else echo "skip: python3 jsonschema not installed (examples are also checked by go test ./internal/envelope)"; fi
     just validate-blob-fixtures
 
 # R2 worked examples, reference schema and CLI dependency boundary (build box only).
 validate-blob-fixtures:
-    python3 -I scripts/validate_blob_examples.py
+    build2 python3 -I scripts/validate_blob_examples.py
 
 # Show every ticket with status and type
 tickets:
@@ -220,7 +227,6 @@ npm-pack: npm-build
 dogfood:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v build2 >/dev/null || export PATH="{{justfile_directory()}}/scripts/bb/bin:$PATH"
     native="$(npm prefix -g)/lib/node_modules/vecnet/native/$(node -p 'process.platform + "-" + process.arch')"
     [ -x "$native/vecnet" ] || { echo "no npm install at $native; run: just dogfood-packed" >&2; exit 1; }
     just build
@@ -233,7 +239,6 @@ dogfood:
 dogfood-packed PREFIX="":
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v build2 >/dev/null || export PATH="{{justfile_directory()}}/scripts/bb/bin:$PATH"
     prefix="{{PREFIX}}"
     [ -n "$prefix" ] || prefix="$(npm prefix -g)"
     version="$(node -p 'require("./npm/package.json").version')"
