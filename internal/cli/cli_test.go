@@ -413,10 +413,10 @@ func TestWatchForMonitor(t *testing.T) {
 	re := regexp.MustCompile(`^e\d+\.\d+ delivery ` + regexp.QuoteMeta(sent.ThreadID) + ` ` + regexp.QuoteMeta(bID) + ` B: hello watcher$`)
 	waitLine(t, &out, re, watchLineDeadline)
 
-	// Text is cut to its first 120 characters and kept on one line.
+	// The whole text is kept on one line (issue #108: no silent cut).
 	long := strings.Repeat("é", 100) + "\n" + strings.Repeat("x", 100)
 	sent2 := b.send(aID, long, "--wake")
-	want := "B: " + strings.Repeat("é", 100) + " " + strings.Repeat("x", 16)
+	want := "B: " + strings.Repeat("é", 100) + " " + strings.Repeat("x", 100)
 	re2 := regexp.MustCompile(`^e\d+\.\d+ delivery ` + regexp.QuoteMeta(sent2.ThreadID) + ` ` + regexp.QuoteMeta(bID) + ` ` + regexp.QuoteMeta(want) + `$`)
 	waitLine(t, &out, re2, watchLineDeadline)
 

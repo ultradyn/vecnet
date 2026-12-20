@@ -2,6 +2,8 @@ package cli_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,7 +17,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/cli"
 	"github.com/XertroV/vecnet/internal/testhub"
@@ -124,18 +125,19 @@ func TestMonitorLineNamePrefix(t *testing.T) {
 	}
 }
 
-func TestMonitorLineStaysOneLineAndCapped(t *testing.T) {
-	text := "hi\r\n\x1b[2K\t\u2028\u2029\x7f\u009b" + strings.Repeat("é", 150)
+func TestMonitorLineStaysOneLineWholeText(t *testing.T) {
+	text := "hi\r\n\x1b[2K\t\u2028\u2029\x7f\u009b" + strings.Repeat("é", 500)
 	got := monitorOutput(t, "Max", text)
 	const columns = "e1.1 delivery thr_X peer_X "
 	if !strings.HasPrefix(got, columns) {
 		t.Fatalf("monitor columns changed: %q", got)
 	}
 	excerpt := strings.TrimPrefix(got, columns)
-	if n := utf8.RuneCountInString(excerpt); n > 120 {
-		t.Fatalf("text including name has %d runes, want <= 120: %q", n, excerpt)
+	if strings.ContainsAny(excerpt, "\r\n\x1b\u2028\u2029\x7f\u009b") {
+		t.Fatalf("unsafe monitor text: %q", excerpt)
 	}
-	want := "Max: hi  [2K     " + strings.Repeat("é", 103)
+	// Issue #108: the whole message is printed; nothing is silently cut.
+	want := "Max: hi  [2K     " + strings.Repeat("é", 500)
 	if excerpt != want {
 		t.Fatalf("monitor text = %q, want %q", excerpt, want)
 	}
@@ -463,5 +465,40 @@ func TestWatchMismatchedStateDefersUntilRepair(t *testing.T) {
 	proof, ok := got["displayed"].([]any)
 	if !ok || len(proof) != 1 || proof[0] != "dly_X" {
 		t.Fatal("trusted repair lost exact successful display proof")
+	}
+}
+
+// A real hub spills a send above 4096 UTF-8 bytes (§2.2 step 6): the
+// delivery's content.text is a preview with truncated true and the whole
+// text is the spill blob. The monitor line marks the cut and names that
+// blob, and the named blob is exactly the message's full text, fetchable
+// with the watcher's own profile through `blob get` (issue #108 review).
+func TestWatchMarksSpilledDelivery(t *testing.T) {
+	env := testhub.Start(t)
+	aID, aSec := env.NewPeer("session", "Watcher")
+	_, bSec := env.NewPeer("session", "Spiller")
+	a := profileUser(t, env.URL, aSec)
+	b := profileUser(t, env.URL, bSec)
+	out, stop := startWatch(t, a, "watch", "--for-monitor")
+	full := strings.Repeat("a", 5000)
+	sent := b.send(aID, full, "--hold")
+	sum := sha256.Sum256([]byte(full))
+	sha := hex.EncodeToString(sum[:])
+	marker := fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", len(full)-4096, sha)
+	line := waitLine(t, out, regexp.MustCompile(regexp.QuoteMeta(marker)+`$`), watchLineDeadline)
+	stop()
+	if !strings.Contains(line, sent.ThreadID) || !strings.Contains(line, full[:4096]) {
+		t.Fatalf("spilled monitor line lacks the thread or the whole preview: %.120q…", line)
+	}
+	// The reference the marker names is the full text, readable with the
+	// same profile that runs the monitor.
+	path := filepath.Join(t.TempDir(), "full.md")
+	a.mustRun("blob", "get", sha, "--out", path)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != full {
+		t.Fatalf("blob %s holds %d bytes, want the message's %d-byte full text", sha, len(got), len(full))
 	}
 }
