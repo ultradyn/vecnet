@@ -31,35 +31,30 @@ cleanenv=(
   "npm_config_cache=$BASE/.cache/npm" "npm_config_update_notifier=false"
   "VECNET_BB=1" "VECNET_BB_LANE=$lane"
 )
-jobs=8 goflags=""
+jobs=4 goflags="" run_timeout=7200
 for kv in "${envs[@]}"; do
   case "$kv" in
     BB_JOBS=*) jobs=${kv#BB_JOBS=} ;;
     GOFLAGS=*) goflags=${kv#GOFLAGS=} ;;
+    # Forwarded in the env blob, not this shell's environment: read it here so
+    # the outer timeout honours it.
+    BB_TIMEOUT=*) run_timeout=${kv#BB_TIMEOUT=}; cleanenv+=("$kv") ;;
     *) cleanenv+=("$kv") ;;
   esac
 done
-[[ $jobs =~ ^[1-9][0-9]?$ ]] || { echo "bb: BB_JOBS must be 1-99" >&2; exit 64; }
+[[ $jobs =~ ^[1-4]$ ]] || { echo "bb: BB_JOBS must be 1-4 (build2 caps every run at 4 CPUs)" >&2; exit 64; }
+[[ $run_timeout =~ ^[1-9][0-9]*[smhd]?$ ]] || { echo "bb: BB_TIMEOUT must look like 7200, 45m or 2h" >&2; exit 64; }
 cleanenv+=("BB_JOBS=$jobs" "GOFLAGS=-p=$jobs${goflags:+ $goflags}")
-
-# `go … -p N` (the xsm two-thread habit) becomes -p $BB_JOBS on the box.
-# bin/build2 (shipped beside this script) applies the same rule to `build2 go …`.
-if [[ ${argv[0]} == go ]]; then
-  for ((i=1; i<${#argv[@]}; i++)); do
-    case "${argv[i]}" in
-      -p) ((i+1 < ${#argv[@]})) && argv[i+1]=$jobs ;;
-      -p=*) argv[i]="-p=$jobs" ;;
-    esac
-  done
-fi
 
 cd "$RL/src"
 rm -f -- "$RL/changed.list"
 : >"$RL/.runstamp"
 sleep 0.01
 # setsid: the command leads its own process group, so the watchdog can stop
-# all of it. nice: the box is shared with other agents' lanes.
-setsid env -i "${cleanenv[@]}" nice -n 10 timeout --kill-after=30 "${BB_TIMEOUT:-7200}" "${argv[@]}" </dev/null &
+# all of it. nice: the box is shared with other agents' lanes. build2 holds the
+# whole command in one 8 GiB / 4-CPU scope and rewrites `go … -p N` to
+# -p $BB_JOBS; build2 calls inside the command share that scope.
+setsid env -i "${cleanenv[@]}" nice -n 10 timeout --kill-after=30 "$run_timeout" "$RL/bb/bin/build2" "${argv[@]}" </dev/null &
 pid=$!
 
 # If the ssh session goes away (Ctrl-C, dropped link), this shell is

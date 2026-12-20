@@ -5,7 +5,7 @@ Run tests and gates on a LAN build box instead of xsm. `just bb <command…>`, f
 1. picks a box (see Box choice below);
 2. rsyncs the worktree to `~/bb-src/vecnet4/<lane>/src/` on the box (lane = worktree basename, lowercased);
 3. installs the pinned toolchain on first use (about a minute, once per box);
-4. runs the command there, with output streamed and the box's cores in use;
+4. runs the command there under `build2` (8 GiB RAM, no swap, 4 CPUs), with output streamed;
 5. pulls back `SHOTS_DIR` and any source files the command wrote;
 6. exits with the command's status.
 
@@ -26,15 +26,15 @@ Commands are argv, not a shell string: use `bash -c '…'` for `||`, `&&`, pipes
 
 | On xsm | On the box |
 |---|---|
-| `build2 <cmd>` (2-core slice) | `<lane>/bb/bin/build2` (from `scripts/bb/bin`): runs `<cmd>` directly and rewrites `go … -p N` to `-p $BB_JOBS` |
-| `go … -p 2` | also rewritten to `-p $BB_JOBS` (default 8); `GOFLAGS=-p=$BB_JOBS` covers commands without `-p` |
+| `scripts/bb/bin/build2 <cmd>`: an 8 GiB / 4-CPU scope inside the host's 2-core `agent-build.slice` | the whole command runs in one 8 GiB / 4-CPU scope via `<lane>/bb/bin/build2`; `build2` calls inside it share that scope |
+| `go … -p 2` | `build2 go … -p N` is rewritten to `-p $BB_JOBS` (1–4, default 4); `GOFLAGS=-p=$BB_JOBS` covers commands without `-p` |
 | Go 1.27.1 (CachyOS) | Go 1.27.1 (upstream tarball) |
 | Node 22.23.3 | Node 22.23.3 (pinned tarball; the box's own Node is not used) |
 | Playwright from the headless-browser-screenshots skill | Playwright 1.61.1 from `scripts/bb/playwright/package-lock.json`, chromium-headless-shell 1228 |
 | python3 + jsonschema 4.26.0 | a uv-built venv with the same pins, so `validate-protocol` checks the examples |
 | Inter 4.1, JetBrains Mono 2.304 (system packages) | the same font files (byte-identical upstream releases), linked into the lane HOME for fontconfig |
 
-Everything runs under `nice -n 10` with `timeout $BB_TIMEOUT` (default 7200 s). `-race` needs cgo: pass `CGO_ENABLED=1 CC=/usr/bin/gcc`; every candidate box has gcc at `/usr/bin/gcc`.
+Everything runs under `nice -n 10` with `timeout $BB_TIMEOUT` (default 7200 s) and the `build2` caps below. `-race` needs cgo: pass `CGO_ENABLED=1 CC=/usr/bin/gcc`; every candidate box has gcc at `/usr/bin/gcc`.
 
 For the full blob/hub race gate on x-p35, allow an explicit 45-minute package
 timeout. The existing hub backfill fixtures insert 100,000 unrelated events and
@@ -69,7 +69,19 @@ The wrapper copies its own `scripts/bb` to `<lane>/bb/` on the box, so it can te
 just -f /path/to/checkout-with-bb/justfile -d /path/to/other-worktree bb go test ./...
 ```
 
-Use `BB_JOBS=<n>` to change the Go `-p` cap.
+Use `BB_JOBS=<n>` (1–4) to change the Go `-p` cap.
+
+## Resource caps (`build2`)
+
+`scripts/bb/bin/build2 <command…>` runs the command in a transient systemd user scope: `MemoryMax=8G`, `MemorySwapMax=0`, `CPUQuota=400%`, `OOMPolicy=continue`. Every process the command starts is charged to the scope, including `go test` package binaries, Node workers, Chromium and demo hubs (the one exception, `just bench`'s limited-mode hub, gets its own stricter scope — see below). The 4 CPUs are a ceiling on CPU *time*, not a visible CPU count: `nproc`, Node's `os.availableParallelism()` and Go's default `GOMAXPROCS` report 4 on x-boss/xsm (cgroup-aware tools with nothing else restricting them), but an affinity-pinned run still reports the pin — a one-CPU pin reports 1 — a cgroup-unaware tool reports the host's CPUs, and an explicit `GOMAXPROCS` always wins.
+
+- **Where it applies.** The justfile prepends `scripts/bb/bin` to `PATH`, so every recipe's `build2` is the shim, and every local build, test, lint, screen, packaging, publish and conformance step in the justfile is wrapped (`build`, `test`, `bench`, `validate-protocol`, `validate-blob-fixtures`, `test-ui`, `ui-shots`, `ui-repeat`, `codex-smoke`, `codex-appserver-smoke`, `check-evidence`, `evidence-publish`, `mcp-conformance`, `npm-build`, `npm-pack`, `npm-check`, `ln-setup`, `ln-typecheck`, `ln-test`, `ln-e2e`). The named exceptions are operator and interactive actions, not checks: `fly-deploy`/`fly-init`/`fly-backup`, `release`, `dogfood`, `dogfood-packed`, `ln-install`, `ln-run`, plus trivial one-shot probes inside otherwise capped recipes (`diff`, `readelf`, `command -v`, version reads, the jsonschema availability probe). `remote.sh` runs each `just bb` command through `<lane>/bb/bin/build2`. A `build2` call made from inside a build2 scope (for example `scripts/ui/lib.mjs` building the demo) runs directly and shares the outer cap. `just bench` is covered too: its driver runs in the scope, its unconstrained hub runs directly in the scope instead of escaping it in a sibling scope, and its limited-mode hub keeps its own stricter 512 MiB / no-swap / 1-CPU scope — the constraint that mode measures. systemd scopes cannot nest, so that scope is a sibling of the build2 scope, not a child, and it is started with `--slice` set to the driver's own user-manager slice (derived from the driver's cgroup; a user scope without `--slice` always lands in the default `app.slice`, which on xsm would escape the shared `agent-build.slice` budget): the bench is bounded by the two scopes together (at most 8.5 GiB and 5 CPUs' time where nothing tighter applies; on xsm `agent-build.slice` bounds both scopes, and the bench verifies at start-up that the hub's scope really sits in the driver's slice). That aggregate is the documented benchmark exception. Running `bin/vecnet-bench` directly, outside the capped helpers, leaves the hub in its own uncapped scope — not the path agents should use.
+- **xsm.** When the user manager has `agent-build.slice`, the scope is placed in it, so the host-wide 2-core / 12 GiB limit shared by every agent still holds. The bare `build2` on xsm's `PATH` is the host helper, which has only that shared limit. Call the repo shim by path outside `just`.
+- **At the cap** the kernel OOM-kills the largest process in the scope, which surfaces as exit 137 or a Go package reported `signal: killed`. That is a symptom, not proof — a plain `exit 137` and an externally SIGKILLed process look identical. Confirm with a kernel OOM line naming the `build2-*.scope` (`journalctl -k`), or the scope's `memory.events` `oom_kill` counter while the scope still exists. `OOMPolicy=continue` keeps the runner alive to report it. `build2` also moves an unset or `/dev/shm` `TMPDIR` to disk-backed `/tmp/build2-$USER`, because tmpfs pages count against the cap. That directory is created mode 700 and validated on every use: a regular file, a symlink, or an entry owned by another user at that path is refused with exit 73 (a pre-created attacker or leftover entry cannot redirect or brick temp files); an explicit `TMPDIR` elsewhere is kept as-is.
+- **No user systemd** (no `systemd-run`, or no reachable user bus): `build2` exits 69 instead of running uncapped. Under `just bb`'s `env -i`, it derives `XDG_RUNTIME_DIR` and the bus address from `/run/user/$UID`. GitHub Actions is unaffected: the release workflow's sparse checkouts exclude the justfile and `scripts/bb` (they take only `cmd`, `internal`, `connectors`, `scripts/ci` and `scripts/npm`), and the evidence workflow runs `node scripts/evidence/check.mjs` directly on its full checkout — so CI never invokes `build2` or the justfile.
+- `systemd-run` runs with `--expand-environment=no` where the host's binary supports it (systemd 254+), so `$VAR` and `${x##*/}` in arguments reach the command verbatim. Older `systemd-run` would reject the flag outright — every wrapped command would die — and never expanded arguments anyway, so `build2` probes `--help` and passes the flag only when it is advertised. A reachable user manager says nothing about the version.
+
+Verify on a host: `scripts/bb/bin/build2 bash -c 'c=$(sed -n "s/^0:://p" /proc/self/cgroup); cat /sys/fs/cgroup$c/memory.max /sys/fs/cgroup$c/memory.swap.max /sys/fs/cgroup$c/cpu.max; nproc'` prints `8589934592`, `0`, `400000 100000`, `4` on x-boss (the `nproc` reading depends on the host, as above). `bash scripts/bb/remote.test.sh` checks the same caps plus nested-scope sharing through the `just bb` remote path; `bash scripts/bb/build2.test.sh` checks the launch itself (flag probing, caps, slice nesting, exit 69, `TMPDIR` validation in a private mount namespace) against PATH-shadowed systemd fakes.
 
 ## Lanes, locking and isolation
 

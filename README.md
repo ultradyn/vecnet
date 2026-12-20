@@ -18,7 +18,7 @@ Specified, with the Phase 1 core hub and CLI built (see Running) and the Grok Bo
 
 Install the prebuilt CLI and hub with `npm install -g vecnet` (Node.js 20+, Linux or Windows on x64/ARM64), then run `vecnet help`. See the [Windows client guide](docs/WINDOWS.md) and [npm guide](npm/README.md) for connecting an agent or starting a local hub.
 
-Go 1.26+, no cgo. On xsm, builds and tests go through `build2` (two threads).
+Go 1.26+, no cgo. Builds and tests go through `build2` (`scripts/bb/bin/build2`), which caps each command at 8 GiB RAM and 4 CPUs; see [AGENTS.md](AGENTS.md).
 
 ```sh
 just build                 # bin/vecnet-hub and bin/vecnet (CGO_ENABLED=0)

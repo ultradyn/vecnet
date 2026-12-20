@@ -25,15 +25,16 @@ test('ui-shots propagates screen failure even when the last glob entry is a help
     }
     for (const name of ['shot-paths.mjs', 'capture-generation.mjs']) await copyFile(new URL(name, import.meta.url), join(dir, 'scripts/ui', name));
     // The recipe's leading `node --test …` unit step is logged as "unit" and passes; screens get CHECK_STATUS.
-    await writeFile(join(dir, 'bin/build2'), '#!/usr/bin/env bash\nif [[ "$2" == --test ]]; then echo unit >> "$CALL_LOG"; exit 0; fi\nprintf "%s\\n" "$2" >> "$CALL_LOG"\nexit "$CHECK_STATUS"\n', { mode: 0o700 });
+    // The capture-generation call runs the real script via the fixture's node, so the recipe owns a fresh directory.
+    await writeFile(join(dir, 'bin/build2'), '#!/usr/bin/env bash\nif [[ "$2" == --test ]]; then echo unit >> "$CALL_LOG"; exit 0; fi\nprintf "%s\\n" "$2" >> "$CALL_LOG"\nif [[ "$2" == scripts/ui/capture-generation.mjs ]]; then exec "$NODE" "$2"; fi\nexit "$CHECK_STATUS"\n', { mode: 0o700 });
     for (const status of [23, 0]) {
       const log = join(dir, `calls-${status}`);
       const result = spawnSync('bash', ['-c', script], {
         cwd: dir, encoding: 'utf8',
-        env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CALL_LOG: log, CHECK_STATUS: String(status) },
+        env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, NODE: process.execPath, CALL_LOG: log, CHECK_STATUS: String(status) },
       });
       assert.equal(result.status, status, `screen exit ${status}: ${result.stderr}`);
-      assert.equal(await readFile(log, 'utf8'), 'reap\nunit\nscripts/ui/smoke.mjs\n' + (status === 0 ? 'scripts/ui/shots-index.mjs\n' : ''));
+      assert.equal(await readFile(log, 'utf8'), 'scripts/ui/capture-generation.mjs\nreap\nunit\nscripts/ui/smoke.mjs\n' + (status === 0 ? 'scripts/ui/shots-index.mjs\n' : ''));
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -59,6 +60,7 @@ test('ui-shots checks the completed configured output for extra and missing PNGs
     await copyFile(new URL('capture-generation.mjs', import.meta.url), join(dir, 'scripts/ui/capture-generation.mjs'));
     await writeFile(join(dir, 'bin/build2'), `#!/usr/bin/env bash
 printf '%s\\n' "$2" >> "$CALL_LOG"
+if [[ "$2" == scripts/ui/capture-generation.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/shots-index.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/shell.mjs ]]; then
   if [[ "$SCENARIO" != missing ]]; then touch "$SHOTS_DIR/expected.png"; fi
@@ -73,7 +75,7 @@ fi
         cwd: dir, encoding: 'utf8',
         env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CALL_LOG: join(dir, 'calls'), NODE: process.execPath, SHOTS_DIR: join(dir, 'output'), SCENARIO: scenario },
       });
-      assert.ok((await readFile(join(dir, 'calls'), 'utf8')).startsWith('reap\n'), 'reaper runs before screens');
+      assert.ok((await readFile(join(dir, 'calls'), 'utf8')).startsWith('scripts/ui/capture-generation.mjs\nreap\n'), 'capture generation runs before the reaper');
       assert.ok((await readFile(join(dir, 'calls'), 'utf8')).includes('scripts/ui/smoke.mjs\n'), 'smoke runs after the reaper');
       if (scenario === 'complete') assert.equal(result.status, 0, result.stderr);
       else {
@@ -103,6 +105,7 @@ test('ui-shots validates ignored default captures after all screens and skips th
     await writeFile(join(dir, 'bin/build2'), `#!/usr/bin/env bash
 if [[ "$2" == --test ]]; then echo unit >> "$CALL_LOG"; exit 0; fi
 printf '%s\\n' "$2" >> "$CALL_LOG"
+if [[ "$2" == scripts/ui/capture-generation.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/shots-index.mjs ]]; then exec "$NODE" "$2"; fi
 if [[ "$2" == scripts/ui/shell.mjs ]]; then
   "$NODE" --input-type=module -e 'import { shotPath } from "./scripts/ui/lib.mjs"; import { writeFile } from "node:fs/promises"; await writeFile(await shotPath("expected"), "generated image");'
@@ -114,7 +117,7 @@ if [[ "$2" == scripts/ui/smoke.mjs && "$SCENARIO" == extra ]]; then touch "$SHOT
       const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CALL_LOG: join(dir, 'calls'), NODE: process.execPath, SCENARIO: scenario };
       delete env.SHOTS_DIR;
       const result = spawnSync('bash', ['-c', body.replace(/^ {4}/gm, '')], { cwd: dir, encoding: 'utf8', env });
-      assert.equal(await readFile(join(dir, 'calls'), 'utf8'), 'reap\nunit\nscripts/ui/shell.mjs\nscripts/ui/smoke.mjs\nscripts/ui/shots-index.mjs\n');
+      assert.equal(await readFile(join(dir, 'calls'), 'utf8'), 'scripts/ui/capture-generation.mjs\nreap\nunit\nscripts/ui/shell.mjs\nscripts/ui/smoke.mjs\nscripts/ui/shots-index.mjs\n');
       if (scenario === 'complete') assert.equal(result.status, 0, result.stderr);
       else { assert.notEqual(result.status, 0); assert.match(result.stderr, /late\.png/); }
       assert.equal(await readFile(join(dir, 'docs/plans/shots/oui/expected.png'), 'utf8'), 'historical image');
@@ -127,6 +130,12 @@ test('evidence recipes forward paths and publisher arguments without shell expan
   try {
     await copyFile(new URL('../../justfile', import.meta.url), join(dir, 'justfile'));
     await mkdir(join(dir, 'bin'));
+    // The recipes wrap the publisher in build2; forward its argv untouched so
+    // the fixture works without an ambient build2 on PATH (the stub's argv[0]
+    // is `node`, which resolves to the fixture's node stub).
+    await writeFile(join(dir, 'bin/build2'), `#!/usr/bin/env bash
+exec "$@"
+`, { mode: 0o700 });
     await writeFile(join(dir, 'bin/node'), `#!/usr/bin/env bash
 exec "$NODE" -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' -- "$@"
 `, { mode: 0o700 });
