@@ -99,14 +99,10 @@ func (a *app) cmdNotice(args []string) error {
 			return err
 		}
 	}
-	c, name, _, err := a.connect()
+	c, _, _, err := a.connect()
 	if err != nil {
 		return err
 	}
-	// Recovery commands carry the run's profile: a bare `vecnet --json
-	// notice list` would run as the reader's default profile (issue #108
-	// review).
-	scope := vecnetScope(name, "")
 	if args[0] != "list" && !strings.HasPrefix(strings.TrimSpace(c.secret), "vn_operator_") {
 		return usageErr("forbidden: operator credential required")
 	}
@@ -143,7 +139,7 @@ func (a *app) cmdNotice(args []string) error {
 		if a.json {
 			return a.emitValue(notice)
 		}
-		fmt.Fprintln(a.stdout, noticeLine(notice, scope))
+		fmt.Fprintln(a.stdout, noticeLine(notice))
 		return nil
 	case "list":
 		notices, e := a.activeNotices(c)
@@ -157,7 +153,7 @@ func (a *app) cmdNotice(args []string) error {
 			return a.emitValue(notices)
 		}
 		for _, n := range notices {
-			fmt.Fprintln(a.stdout, noticeLine(n, scope))
+			fmt.Fprintln(a.stdout, noticeLine(n))
 		}
 		return nil
 	default:
@@ -200,10 +196,13 @@ func noticeEventFields(data json.RawMessage) eventFields {
 }
 
 // noticeLine is one `notice post` / `notice list` line: the notice id and
-// the whole flattened text (PROTOCOL §13.7, issue #108). It is cut only by
-// the monitorTextRunes safety cap, and a cut is always marked with how to
-// read the rest: the scoped JSON listing carries the raw message (a printed
-// line is one the run just listed or posted, so the notice is active).
-func noticeLine(n envelope.HubNotice, scope string) string {
-	return n.NoticeID + " " + cutMarked(unbidi(flatten(noticeText(n, false))), monitorTextRunes, scope+" --json notice list")
+// the whole flattened text (PROTOCOL §13.7, issue #108), never cut. The
+// notice message is bounded by the hub's 1024-byte message cap, but a
+// moving notice's new_url is bounded only by the 256 KiB request cap, so a
+// protocol-valid notice can be wider than any delivery-sized line — and
+// once the notice is cleared, replaced or expired, the active-only listing
+// cannot recover its text. No honest recovery command exists, so the whole
+// notice is printed.
+func noticeLine(n envelope.HubNotice) string {
+	return n.NoticeID + " " + unbidi(flatten(noticeText(n, false)))
 }

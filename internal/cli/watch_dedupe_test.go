@@ -253,7 +253,7 @@ func TestMonitorLineStripsBidi(t *testing.T) {
 	const hostile = "a\u202eb\u2066c\u200bd\u2028e"
 	ev := hookDelivery("dly_X")
 	ev.Data = json.RawMessage(fmt.Sprintf(`{"delivery_id":"dly_X","message":{"sender":"peer_X","content":{"text":%q}}}`, hostile))
-	for _, got := range []string{monitorLine(ev, map[string]string{"peer_X": hostile}, "vecnet"), inboxLine(ev, map[string]string{"peer_X": hostile}), peerName(hostile)} {
+	for _, got := range []string{monitorLine(ev, map[string]string{"peer_X": hostile}), inboxLine(ev, map[string]string{"peer_X": hostile}), peerName(hostile)} {
 		if strings.ContainsAny(got, "\u202e\u2066\u200b\u2028") {
 			t.Errorf("unsafe text: %q", got)
 		}
