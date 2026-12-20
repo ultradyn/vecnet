@@ -303,9 +303,11 @@ func (a *app) cmdHookInstall(args []string) error {
 		// is that configuration directory makes it project settings, read by a
 		// session started there: <home>/.claude, also through a link from it,
 		// where a session in the home directory must not land its hooks by
-		// default.
+		// default. The file is named exactly: the directory holds other
+		// settings a session does load, above all settings.json, the user
+		// settings every session reads.
 		config, ok := claudeConfigDir(a.getenv)
-		if ok && hookSamePath(filepath.Dir(path), config) {
+		if ok && hookSamePath(path, filepath.Join(config, "settings.local.json")) {
 			above := hookSettingsAbove(path, a.getenv)
 			if !o.has("settings") {
 				return fmt.Errorf("hook install: %s is Claude Code's own configuration directory's settings.local.json (%s). Claude Code never loads it as user settings: only a session started in %s reads it, as that directory's own project settings. For such a session rerun with --settings %s; for a session started anywhere else, run hook install from its project directory", path, hookResolvePath(config), above, path)

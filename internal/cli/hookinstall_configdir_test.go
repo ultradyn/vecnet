@@ -176,3 +176,20 @@ func TestHookInstallConfigDirLinkedFromHome(t *testing.T) {
 		t.Fatal("explicit target not written")
 	}
 }
+
+// Only the configuration directory's settings.local.json is warned about and
+// refused. Another file in that directory, above all the user settings file
+// settings.json, is an ordinary --settings target: Claude Code loads it in
+// every session, so the settings.local.json warning would be false there.
+func TestHookInstallExplicitUserSettingsFileIsOrdinary(t *testing.T) {
+	u := installUser(t)
+	home := homeProject(t, u)
+	user := filepath.Join(home, ".claude", "settings.json")
+	_, errs := installRun(t, u, "--profile", "p", "--write", "--settings", user)
+	if strings.Contains(errs, configDirRefusal) || strings.Contains(errs, "loads these hooks") {
+		t.Fatalf("user settings file reported as the configuration directory's settings.local.json: %q", errs)
+	}
+	if len(settingsCommands(t, readSettings(t, user), "SessionStart")) != 1 {
+		t.Fatal("explicit target not written")
+	}
+}
