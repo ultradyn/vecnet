@@ -22,9 +22,12 @@ test:
     build2 go test -p 2 ./...
 
 # Isolated hub benchmark; invoke via BB_HOST=x-boss BB_JOBS=2 just bb GOMAXPROCS=2 just bench ...
+# The driver runs inside the build2 cap. Its limited-mode hub gets its own
+# stricter 1-CPU / 512 MiB scope; unconstrained hubs share the build2 scope
+# instead of escaping it in a sibling scope (see docs/BUILDBOX.md).
 bench *ARGS:
     CGO_ENABLED=0 build2 go build -p 2 -o bin/vecnet-bench ./bench
-    bin/vecnet-bench {{ARGS}}
+    build2 bin/vecnet-bench {{ARGS}}
 
 # Run the dev hub on the generated port; extra flags pass through
 # (e.g. `just run --dev-ui-dir internal/ui/static` serves the operator UI from disk)

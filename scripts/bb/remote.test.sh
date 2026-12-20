@@ -50,6 +50,10 @@ bb_test_equal scope "${bb_test_cgroup##*/}" "build2-${bb_test_cgroup##*/build2-}
 bb_test_equal memory.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/memory.max")" 8589934592
 bb_test_equal memory.swap.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/memory.swap.max")" 0
 bb_test_equal cpu.max "$(cat "/sys/fs/cgroup$bb_test_cgroup/cpu.max")" "400000 100000"
+# A nested build2 (recipes and scripts call it by name) must run directly and
+# share this scope rather than start a second one.
+bb_test_nested="nested:$(build2 cat /proc/self/cgroup | sed -n "s/^0:://p")"
+bb_test_equal "nested scope shared" "$bb_test_nested" "nested:$bb_test_cgroup"
 bb_test_timeout=none bb_test_pid=$$
 while [[ $bb_test_pid -gt 1 ]]; do
   bb_test_args=$(tr "\\0" " " </proc/$bb_test_pid/cmdline)

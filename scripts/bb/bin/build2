@@ -8,9 +8,10 @@
 # - On xsm the scope sits inside the host's agent-build.slice, so the host-wide
 #   2-core / 12 GiB limit shared by every agent still applies on top.
 # - On a build box (`just bb`), `go … -p N` is rewritten to -p $BB_JOBS.
-# - At the memory cap the kernel OOM-kills the largest process (exit 137, or a
-#   Go package reported as `signal: killed`); OOMPolicy=continue keeps the rest
-#   running so the test runner reports which one died.
+# - At the memory cap the kernel OOM-kills the largest process, which usually
+#   surfaces as exit 137 or a Go package reported `signal: killed` (a symptom,
+#   not proof — see docs/BUILDBOX.md for how to confirm); OOMPolicy=continue
+#   keeps the rest running so the test runner reports which one died.
 # - With no reachable user systemd it exits 69 instead of running uncapped.
 set -euo pipefail
 (($#)) || { echo "usage: build2 <command> [args...]" >&2; exit 64; }
@@ -55,6 +56,14 @@ slice=()
 if grep -Eq '^FragmentPath=.|^MemoryMax=[0-9]|^CPUQuotaPerSecUSec=[0-9]' <<<"$host"; then
   slice=(--slice=agent-build.slice)
 fi
-exec systemd-run --user --scope --quiet --collect --expand-environment=no "${slice[@]}" --unit="build2-$$-$RANDOM" \
+# --expand-environment=no needs systemd 254+; older systemd-run rejects the
+# flag outright, and never expanded $VAR in arguments anyway (expansion became
+# the default only when the flag was added), so the flag is passed only where
+# it exists. A reachable user manager says nothing about the version.
+expand=()
+if systemd-run --help 2>/dev/null | grep -q -- '--expand-environment'; then
+  expand=(--expand-environment=no)
+fi
+exec systemd-run --user --scope --quiet --collect "${expand[@]}" "${slice[@]}" --unit="build2-$$-$RANDOM" \
   -p MemoryMax="$MEMORY_MAX" -p MemorySwapMax=0 -p CPUQuota="$((CPUS * 100))%" -p OOMPolicy=continue \
   -- "${args[@]}"

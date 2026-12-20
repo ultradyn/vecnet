@@ -108,6 +108,57 @@ type running struct {
 	dir string
 }
 
+// inBuild2Scope reports whether cgroup v2 membership data (the contents of
+// /proc/self/cgroup) places the process inside one of the build2 wrapper's
+// transient scopes. build2 itself treats any descent of a build2-*.scope as
+// already capped and runs nested commands directly.
+func inBuild2Scope(cgroupData string) bool {
+	for _, line := range strings.Split(cgroupData, "\n") {
+		rest, ok := strings.CutPrefix(line, "0::")
+		if !ok {
+			continue
+		}
+		for _, part := range strings.Split(rest, "/") {
+			if strings.HasPrefix(part, "build2-") && strings.HasSuffix(part, ".scope") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hubLaunch builds the child hub's argv and environment additions. Outside a
+// build2 scope the hub gets its own transient systemd scope: limited measures
+// it under 1 CPU / 512 MiB, unconstrained with no limits (a documented
+// benchmark exception for running the bare binary outside the capped helpers).
+// Inside a build2 scope (just bench, just bb) the limited hub keeps that
+// dedicated stricter scope, while the unconstrained hub runs directly and
+// shares the wrapper's 8 GiB / 4-CPU cap instead of escaping it in a sibling
+// scope; an inherited GOMAXPROCS is honoured, and otherwise Go's cgroup-aware
+// default sizes itself to the scope's CPUs.
+func hubLaunch(mode string, nested bool, exe, dir string, pid int) (argv, envAdd []string) {
+	envAdd = []string{
+		"VECNET_SQLITE_SYNCHRONOUS=full",
+		"VECNET_BENCH_PARENT_PID=" + strconv.Itoa(pid),
+	}
+	if mode == "limited" || !nested {
+		uid := strconv.Itoa(os.Getuid())
+		envAdd = append(envAdd,
+			"XDG_RUNTIME_DIR=/run/user/"+uid,
+			"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+uid+"/bus",
+		)
+		scope := []string{"systemd-run", "--user", "--scope", "--quiet"}
+		if mode == "limited" {
+			envAdd = append(envAdd, "GOMAXPROCS=1")
+			scope = append(scope, "-p", "CPUQuota=100%", "-p", "MemoryMax=512M")
+		} else {
+			envAdd = append(envAdd, "GOMAXPROCS="+strconv.Itoa(runtime.NumCPU()))
+		}
+		return append(scope, "--", exe, "-serve", "-data-dir", dir), envAdd
+	}
+	return []string{exe, "-serve", "-data-dir", dir}, envAdd
+}
+
 func startHub(mode string) (*running, error) {
 	dir, e := os.MkdirTemp("", "vecnet-bench-")
 	if e != nil {
@@ -118,20 +169,12 @@ func startHub(mode string) (*running, error) {
 		os.RemoveAll(dir)
 		return nil, e
 	}
-	args := []string{exe, "-serve", "-data-dir", dir}
-	env := append(os.Environ(), "VECNET_SQLITE_SYNCHRONOUS=full", "VECNET_BENCH_PARENT_PID="+strconv.Itoa(os.Getpid()))
-	uid := strconv.Itoa(os.Getuid())
-	env = append(env, "XDG_RUNTIME_DIR=/run/user/"+uid, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+uid+"/bus")
-	scope := []string{"systemd-run", "--user", "--scope", "--quiet"}
-	if mode == "limited" {
-		env = append(env, "GOMAXPROCS=1")
-		scope = append(scope, "-p", "CPUQuota=100%", "-p", "MemoryMax=512M")
-	} else {
-		env = append(env, "GOMAXPROCS="+strconv.Itoa(runtime.NumCPU()))
-	}
-	args = append(append(scope, "--"), args...)
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Env = env
+	// An unreadable or cgroup-v1 file simply means "not nested": the hub then
+	// gets its own scope, exactly as it always did.
+	cgroup, _ := os.ReadFile("/proc/self/cgroup")
+	argv, envAdd := hubLaunch(mode, inBuild2Scope(string(cgroup)), exe, dir, os.Getpid())
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), envAdd...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stderr = os.Stderr
 	pipe, e := cmd.StdoutPipe()
