@@ -829,7 +829,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	if e != nil {
 		return hookResult{}
 	}
-	if o.has("auto-ack") && ackSafe {
+	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
+	// installer refuses --auto-ack for pi). A hand-written pi integration
+	// passing the flag gets delivery without the ack.
+	if o.has("auto-ack") && !pi && ackSafe {
 		if processed != "" && ctx.Err() == nil {
 			_ = a.ack(c, processed)
 		}

@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/envelope"
 )
 
 // piStdin is the installed pi extension's payload (hook_pi.go). pid
@@ -368,6 +372,29 @@ func TestHookPiRebindRestrictedToSession(t *testing.T) {
 	}
 	if s := readHookState(t, path); s.Session != "c2-target" || s.RebindFor != "" || !s.RebindUntil.IsZero() || s.Proc.PID != os.Getpid() {
 		t.Fatalf("after taking: %+v", s)
+	}
+}
+
+// The pi runtime ignores --auto-ack: the installer refuses it, and the pi
+// hook never acknowledges anything (docs/connectors/pi.md). A hand-written
+// pi integration passing the flag still gets delivery, but no ack.
+func TestHookPiAutoAckIgnored(t *testing.T) {
+	var acks atomic.Int32
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ack" {
+			acks.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		hookPage(w, []envelope.Event{hookEvent(1, "turn one")}, "e1.1")
+	})
+	seedSession(t, path, boundTo(piSess))
+	out, _ := runPiHook(t, env, piStdin("user-prompt", piSess, "tui", 0), "--profile", "p", "--auto-ack")
+	if ctx := piContextOf(t, out); !strings.Contains(ctx, "turn one") {
+		t.Fatalf("delivery missed: %q", ctx)
+	}
+	if acks.Load() != 0 {
+		t.Fatalf("pi run acknowledged %d delivery/ack pairs", acks.Load())
 	}
 }
 
