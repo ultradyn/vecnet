@@ -273,3 +273,58 @@ func TestClaudeHookAuditStaleRepairKeepsTheFilesFlags(t *testing.T) {
 	}
 }
 
+// The wired-to-the-wrong-event warning's advice ends the warning when
+// followed. The installer does not remove the mismatched handler — it is not
+// of the form it writes for the group, and it keeps what it did not write —
+// so correcting the handler's --event, or removing it and re-running the
+// repair, is what fixes it; a bare re-run is not.
+func TestClaudeHookAuditSwappedEventAdviceEndsTheWarning(t *testing.T) {
+	u := installUser(t)
+	project := hookAuditProject(t, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event session-start","timeout":5}]}]}}`)
+	_, _, errs := u.run("guide")
+	if !strings.Contains(errs, "wired to the wrong event") {
+		t.Fatalf("no swapped warning: %q", errs)
+	}
+	if !strings.Contains(errs, "Correct the handler to pass --event user-prompt") {
+		t.Fatalf("warning names no remedy that works: %q", errs)
+	}
+	backticks := strings.Split(errs, "`")
+	if len(backticks) < 3 {
+		t.Fatalf("warning names no command: %q", errs)
+	}
+	command := backticks[1]
+	settings := filepath.Join(project, ".claude", "settings.local.json")
+
+	// A bare re-run adds the group's handler but keeps the mismatched one:
+	// the warning stays, as the installer keeps what it did not write.
+	words := hookAuditCommandWords(command)
+	if code, out, errs := u.run(words[1:]...); code != 0 {
+		t.Fatalf("re-run as printed: exit=%d stdout=%q stderr=%q", code, out, errs)
+	}
+	if body := readSettings(t, settings); !strings.Contains(string(body), "--event session-start") {
+		t.Fatalf("re-run removed the mismatched handler: %s", body)
+	}
+	if _, _, errs := u.run("guide"); !strings.Contains(errs, "wired to the wrong event") {
+		t.Fatalf("re-run ended the warning it cannot end: %q", errs)
+	}
+
+	// Remedy one: correct the handler's --event. The swap is gone (the file
+	// may still be stale, which is that warning's to report).
+	if err := cliFixtureWriteFile(settings, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt","timeout":5}]}]}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, errs := u.run("guide"); strings.Contains(errs, "wired to the wrong event") {
+		t.Fatalf("corrected handler still reported: %q", errs)
+	}
+
+	// Remedy two: remove the handler and re-run the repair as printed.
+	if err := cliFixtureWriteFile(settings, []byte(`{}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errs := u.run(words[1:]...); code != 0 {
+		t.Fatalf("repair after removal: exit=%d stdout=%q stderr=%q", code, out, errs)
+	}
+	if _, _, errs := u.run("guide"); strings.Contains(errs, "vecnet: warning") {
+		t.Fatalf("warning survived removal and re-run: %q", errs)
+	}
+}

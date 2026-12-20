@@ -346,12 +346,16 @@ func hookStaleProblem(state hookInstallState, profile, file, repair string) stri
 
 // hookSwappedProblems names each handler the installer would not have
 // written: one under an event key whose command invokes another event, so it
-// never does the group's work; repair is what hookRepairAdvice gives for the
-// file the handler sits in.
+// never does the group's work. The installer keeps such a handler — it is
+// not of the form it writes for the group, and it keeps what it did not
+// write — so the warning's remedy is to correct the handler's --event, or
+// remove it and re-run the repair, which then writes the group's handler;
+// repair is what hookRepairAdvice gives for the file the handler sits in.
 func hookSwappedProblems(state hookInstallState, profile, file, repair string) []string {
 	var problems []string
 	for _, s := range state.swapped {
-		problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s are wired to the wrong event: the %s handler passes --event %s. Re-run %s", profile, file, s.key, s.command, repair))
+		word, _ := claudeHookEventWord(s.key)
+		problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s are wired to the wrong event: the %s handler passes --event %s. Correct the handler to pass --event %s, or remove it and re-run %s", profile, file, s.key, s.command, word, repair))
 	}
 	return problems
 }

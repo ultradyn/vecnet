@@ -619,15 +619,19 @@ func TestClaudeHookProblemsStaleRepairKeepsTheNamedFilesFlags(t *testing.T) {
 
 // A handler passes its own --event, which the hook honors over the group
 // Claude Code fires: one wired to another event runs that event's behavior
-// and covers nothing. The audit reports the swap and does not also name the
-// group among the missing events; an event nothing covers is still named.
+// and covers nothing. The warning says what ends it — correcting the
+// handler's --event, or removing it and re-running the repair, since the
+// installer keeps a handler that is not of the form it writes for the
+// group — and does not also name the group among the missing events; an
+// event nothing covers is still named.
 func TestClaudeHookProblemsNamesSwappedEvent(t *testing.T) {
 	_, getenv := hookAuditEnv(t, "p")
 	root := t.TempDir()
 	t.Chdir(root)
 	path := hookAuditProject(t, root, hookAuditStanza("vecnet", "p", " --auto-ack", "UserPromptSubmit=session-start,SessionStart,PostToolUse"))
 	warning := oneHookProblem(t, claudeHookProblems(getenv, "p"))
-	hookAuditWant(t, warning, path, "wired to the wrong event", "UserPromptSubmit handler passes --event session-start", "Re-run `vecnet hook install --profile p --auto-ack --write --settings "+hookShellWord(path)+"`")
+	hookAuditWant(t, warning, path, "wired to the wrong event", "UserPromptSubmit handler passes --event session-start",
+		"Correct the handler to pass --event user-prompt, or remove it and re-run `vecnet hook install --profile p --auto-ack --write --settings "+hookShellWord(path)+"`")
 	if strings.Contains(warning, "out of date") {
 		t.Fatalf("the swapped event is also named as missing: %q", warning)
 	}
