@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -589,5 +591,170 @@ func waitDisplayBlocked(t *testing.T, f *displayFixture, stream displayStream, o
 	case cur := <-f.acks:
 		t.Fatalf("blocked monitor acknowledged %q", cur)
 	default:
+	}
+}
+
+// Issue #108: a monitor line carries the whole message. The 120-rune
+// silent cut is gone, and so is every later cut: no command reliably
+// recovers the rest of a clipped line (thread history pages from the
+// oldest message, `inbox` reads from the acked cursor, `notice list` is
+// active-only), so a cut could not be honestly marked and none is made.
+// Pathological event sizes are refused outright by the 4 MiB monitor
+// event-size guard (maxSSELine) instead of being printed partially.
+func TestMonitorLineShowsWholeMessage(t *testing.T) {
+	for _, n := range []int{121, 500, 65536, 65576, 200000} {
+		text := strings.Repeat("é", n)
+		got := monitorLine(hookEvent(1, text), nil)
+		if want := "e1.1 delivery thr_X peer_h " + text; got != want {
+			t.Errorf("%d runes: monitorLine = %.60q…, want the whole text", n, got)
+		}
+	}
+}
+
+// The largest protocol-valid mail (the hub's 64 KiB content.text byte cap,
+// §2.2 step 9, as runes, plus the 32-rune name prefix) is carried whole.
+func TestMonitorLineMaxValidMailWhole(t *testing.T) {
+	text := strings.Repeat("a", 65536)
+	name := strings.Repeat("n", peerNameRunes)
+	got := monitorLine(hookEvent(1, text), map[string]string{"peer_h": name})
+	if want := "e1.1 delivery thr_X peer_h " + name + ": " + text; got != want {
+		t.Errorf("monitorLine = %.60q…, want the whole max-size text", got)
+	}
+}
+
+// A delivery wider than any protocol-valid mail — only a misbehaving hub
+// sends one — is still printed whole: no cut, no `…[+N chars]` marker and
+// no suggested command. A marker's command could not honestly promise the
+// text back (the message may be beyond the first history page, replayed
+// before the acked cursor, or not exist at all), and a wrong or bare
+// command would silently run as another profile (issue #108 review).
+func TestMonitorLineNeverCutsDeliveries(t *testing.T) {
+	text := strings.Repeat("a", 65536+34+1) // past the old delivery cap
+	got := monitorLine(hookEvent(1, text), nil)
+	if want := "e1.1 delivery thr_X peer_h " + text; got != want || strings.Contains(got, "…[") || strings.Contains(got, "full text:") {
+		t.Errorf("monitorLine = %.120q…, want the whole text with no cut marker", got)
+	}
+}
+
+// A hub-spilled delivery (§2.2 step 6) is the one case where content.text
+// is not the whole message: above 4096 UTF-8 bytes the hub stores the full
+// text as the spill attachment it appends last (message.md) and leaves a
+// ~4 KiB preview with truncated true. The monitor line must not pass that
+// preview off as the whole message: it ends with a marker naming the bytes
+// cut and the spill blob, which the reader fetches with the same profile
+// via `blob get` (issue #108 review). A peer's own attachment may share the
+// spill's name, so the last message.md is the spill; a delivery that was
+// not spilled never gains a marker, and a truncated event with no usable
+// reference still says the text was cut.
+func TestMonitorLineMarksSpilledPreview(t *testing.T) {
+	full := strings.Repeat("a", 5000)
+	preview := full[:4096]
+	sum := sha256.Sum256([]byte(full))
+	sha := hex.EncodeToString(sum[:])
+	spillAtt := map[string]any{"sha256": sha, "size": len(full), "media_type": "text/markdown", "name": "message.md"}
+	ownAtt := map[string]any{"sha256": strings.Repeat("b", 64), "size": 3, "media_type": "text/plain", "name": "message.md"}
+	spilled := func(atts ...map[string]any) envelope.Event {
+		raw, _ := json.Marshal(map[string]any{
+			"delivery_id": "dly_spill",
+			"message": map[string]any{
+				"message_id": "msg_spill", "thread_id": "thr_X", "sender": "peer_h",
+				"content":     map[string]any{"text": preview, "truncated": true},
+				"metadata":    map[string]any{"vecnet.spilled": true},
+				"attachments": atts,
+			},
+		})
+		return envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}
+	}
+	marker := fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", len(full)-len(preview), sha)
+	if got := monitorLine(spilled(spillAtt), nil); got != "e1.1 delivery thr_X peer_h "+preview+marker {
+		t.Fatalf("monitorLine = %.120q…, want the whole preview plus the spill marker %.60q…", got, marker)
+	}
+	// The hub appends the spill last: a sender's same-named attachment is
+	// not it, and only the spill's reference is named.
+	if got := monitorLine(spilled(ownAtt, spillAtt), nil); !strings.HasSuffix(got, marker) || strings.Contains(got, strings.Repeat("b", 64)) {
+		t.Fatalf("marker named the sender's attachment: %.120q…", got)
+	}
+	// A non-spilled delivery with a same-named attachment gains no marker.
+	raw, _ := json.Marshal(map[string]any{
+		"delivery_id": "dly_own",
+		"message": map[string]any{"message_id": "msg_own", "thread_id": "thr_X", "sender": "peer_h",
+			"content": map[string]any{"text": "hello"}, "attachments": []any{ownAtt}},
+	})
+	if got := monitorLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil); got != "e1.1 delivery thr_X peer_h hello" {
+		t.Fatalf("non-spilled delivery gained a marker: %q", got)
+	}
+	// A truncated event whose reference is unusable (only a non-conforming
+	// hub sends one) still marks the cut instead of embedding the hostile
+	// hash, as does one with no spill attachment at all.
+	for _, atts := range [][]map[string]any{
+		{{"sha256": "not hex; rm -rf", "size": len(full), "media_type": "text/markdown", "name": "message.md"}},
+		nil,
+	} {
+		if got := monitorLine(spilled(atts...), nil); !strings.HasSuffix(got, preview+" …[truncated by the hub]") {
+			t.Fatalf("unusable spill reference was embedded or the cut went unmarked: %.120q…", got)
+		}
+	}
+}
+
+// No line type is cut. A hub notice's full text is unrecoverable once it is
+// cleared, replaced or expired (`notice list` is active-only) and a
+// presence note rides only the transient event, so the whole line is the
+// only honest option for them, exactly as for deliveries.
+func TestMonitorLineNeverCutsNonDeliveries(t *testing.T) {
+	giant := strings.Repeat("u", 70000)
+	// A moving notice's new_url is bounded only by the hub's 256 KiB request
+	// cap, so a notice this wide is protocol-valid.
+	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "posted",
+		Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "moving", NewURL: "https://dest.example/" + giant, Message: "moving away"}})
+	got := monitorLine(envelope.Event{Cursor: "c", Type: "hub_notice", Data: raw}, nil)
+	if !strings.Contains(got, giant) || !strings.HasSuffix(got, "] moving away") || strings.Contains(got, "…[") {
+		t.Fatalf("hub_notice line was cut: %.120q…", got)
+	}
+	// A presence note is bounded only by the same request cap.
+	pres, _ := json.Marshal(envelope.Presence{PeerID: "peer_X", State: "active", Note: giant})
+	got = monitorLine(envelope.Event{Cursor: "c", Type: "presence", Data: pres}, nil)
+	if !strings.HasSuffix(got, "active "+giant) || strings.Contains(got, "…[") {
+		t.Fatalf("presence line was cut: %.120q…", got)
+	}
+}
+
+// A monitor replays a posted notice the hub no longer lists (cleared,
+// replaced or expired): `vecnet notice list` shows only active notices, so
+// a cut line's recovery command could not recover the text. The replayed
+// line carries the whole notice text instead. The fixture serves no notice
+// listing at all, standing in for the cleared case.
+func TestWatchReplayWholeNoticeWithoutActiveListing(t *testing.T) {
+	f := newDisplayFixture(t)
+	out := new(hookWatchOutput)
+	url := "https://dest.example/" + strings.Repeat("a", 70000)
+	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "posted",
+		Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "moving", At: "2026-12-20T00:00:00.000Z", NewURL: url, Message: "moving away"}})
+	f.mu.Lock()
+	f.evs = []envelope.Event{{Cursor: "e1.1", Type: "hub_notice", Data: raw}}
+	f.mu.Unlock()
+	_, stop := f.watch(t, out, false)
+	waitHookOutput(t, out, "moving away")
+	stop()
+	got := strings.TrimSpace(out.String())
+	if !strings.Contains(got, url) || !strings.HasSuffix(got, "] moving away") || strings.Contains(got, "…[") {
+		t.Fatalf("replayed notice line was cut: %.120q…", got)
+	}
+}
+
+// A delivery wider than any protocol-valid mail still prints whole through
+// the running watch: no cut marker is emitted, so there is no suggested
+// command that could run as another profile (issue #108 review). VECNET_PROFILE
+// here names the fixture's profile p, standing in for a different profile.
+func TestWatchPrintsWholeDeliveryPastOldCap(t *testing.T) {
+	f := newDisplayFixture(t)
+	out := new(hookWatchOutput)
+	stream, stop := f.watch(t, out, false)
+	text := strings.Repeat("a", 65536+34+1)
+	stream.frames <- []envelope.Event{hookEvent(1, text)}
+	want := "e1.1 delivery thr_X peer_h " + text
+	waitHookOutput(t, out, "delivery")
+	stop()
+	if got := strings.TrimSpace(out.String()); got != want || strings.Contains(got, "…[") {
+		t.Fatalf("monitor line = %.120q…, want the whole oversized text with no cut marker", got)
 	}
 }

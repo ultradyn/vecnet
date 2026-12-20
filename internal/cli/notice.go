@@ -139,7 +139,7 @@ func (a *app) cmdNotice(args []string) error {
 		if a.json {
 			return a.emitValue(notice)
 		}
-		fmt.Fprintf(a.stdout, "%s %s\n", notice.NoticeID, firstRunes(unbidi(flatten(noticeText(notice, false))), monitorTextRunes))
+		fmt.Fprintln(a.stdout, noticeLine(notice))
 		return nil
 	case "list":
 		notices, e := a.activeNotices(c)
@@ -153,7 +153,7 @@ func (a *app) cmdNotice(args []string) error {
 			return a.emitValue(notices)
 		}
 		for _, n := range notices {
-			fmt.Fprintf(a.stdout, "%s %s\n", n.NoticeID, firstRunes(unbidi(flatten(noticeText(n, false))), monitorTextRunes))
+			fmt.Fprintln(a.stdout, noticeLine(n))
 		}
 		return nil
 	default:
@@ -193,4 +193,16 @@ func noticeEventFields(data json.RawMessage) eventFields {
 		return eventFields{}
 	}
 	return eventFields{sender: "hub", senderName: "hub", text: noticeText(n.Notice, n.Change == "cleared")}
+}
+
+// noticeLine is one `notice post` / `notice list` line: the notice id and
+// the whole flattened text (PROTOCOL §13.7, issue #108), never cut. The
+// notice message is bounded by the hub's 1024-byte message cap, but a
+// moving notice's new_url is bounded only by the 256 KiB request cap, so a
+// protocol-valid notice can be wider than any delivery-sized line — and
+// once the notice is cleared, replaced or expired, the active-only listing
+// cannot recover its text. No honest recovery command exists, so the whole
+// notice is printed.
+func noticeLine(n envelope.HubNotice) string {
+	return n.NoticeID + " " + unbidi(flatten(noticeText(n, false)))
 }
