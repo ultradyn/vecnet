@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/cli"
 	"github.com/XertroV/vecnet/internal/testhub"
@@ -124,18 +123,19 @@ func TestMonitorLineNamePrefix(t *testing.T) {
 	}
 }
 
-func TestMonitorLineStaysOneLineAndCapped(t *testing.T) {
-	text := "hi\r\n\x1b[2K\t\u2028\u2029\x7f\u009b" + strings.Repeat("é", 150)
+func TestMonitorLineStaysOneLineWholeText(t *testing.T) {
+	text := "hi\r\n\x1b[2K\t\u2028\u2029\x7f\u009b" + strings.Repeat("é", 500)
 	got := monitorOutput(t, "Max", text)
 	const columns = "e1.1 delivery thr_X peer_X "
 	if !strings.HasPrefix(got, columns) {
 		t.Fatalf("monitor columns changed: %q", got)
 	}
 	excerpt := strings.TrimPrefix(got, columns)
-	if n := utf8.RuneCountInString(excerpt); n > 120 {
-		t.Fatalf("text including name has %d runes, want <= 120: %q", n, excerpt)
+	if strings.ContainsAny(excerpt, "\r\n\x1b\u2028\u2029\x7f\u009b") {
+		t.Fatalf("unsafe monitor text: %q", excerpt)
 	}
-	want := "Max: hi  [2K     " + strings.Repeat("é", 103)
+	// Issue #108: the whole message is printed; nothing is silently cut.
+	want := "Max: hi  [2K     " + strings.Repeat("é", 500)
 	if excerpt != want {
 		t.Fatalf("monitor text = %q, want %q", excerpt, want)
 	}

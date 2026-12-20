@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -44,8 +45,9 @@ func TestMonitorLineHubNotice(t *testing.T) {
 		t.Fatal(got)
 	}
 	got := monitorLine(noticeEvent("a\r\nb\n\x1b\u202e"+strings.Repeat("界", 150)), nil)
-	if strings.ContainsAny(got, "\r\n\x1b\u202e") || utf8.RuneCountInString(strings.TrimPrefix(got, "c hub_notice - hub ")) > 120 {
-		t.Fatalf("unsafe or oversized: %q", got)
+	// Issue #108: the whole notice text is carried, still one safe line.
+	if strings.ContainsAny(got, "\r\n\x1b\u202e") || strings.Count(got, "界") != 150 || strings.Contains(got, "…[") {
+		t.Fatalf("unsafe or cut: %q", got)
 	}
 	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "cleared", Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "maintenance", Message: "done"}})
 	if got := monitorLine(envelope.Event{Cursor: "c", Type: "hub_notice", Data: raw}, nil); got != "c hub_notice - hub hub: [cleared maintenance] done" {
@@ -57,5 +59,39 @@ func TestInboxLineHubNotice(t *testing.T) {
 	fields := strings.Fields(got)
 	if len(fields) < 7 || fields[3] != "hub" || fields[4] != "-" || fields[5] != "-" || !strings.Contains(got, "Moving tonight") {
 		t.Fatal(got)
+	}
+}
+
+// Issue #108: notice text is carried whole, and a cut past the safety cap
+// is marked with the command that prints the rest.
+func TestMonitorLineHubNoticeWholeTextAndCutMarker(t *testing.T) {
+	if got := monitorLine(noticeEvent(strings.Repeat("m", 500)), nil); strings.Count(got, "m") < 500 || strings.Contains(got, "…[") {
+		t.Fatalf("notice monitor line cut a 500-rune message: %.80q", got)
+	}
+	message := strings.Repeat("m", monitorTextRunes)
+	raw, _ := json.Marshal(envelope.HubNoticeEvent{Change: "posted", Notice: envelope.HubNotice{Hub: "https://source.example", Kind: "maintenance", Message: message}})
+	got := monitorLine(envelope.Event{Cursor: "c", Type: "hub_notice", Data: raw}, nil)
+	whole := "hub: [maintenance] " + message
+	want := "c hub_notice - hub " + firstRunes(whole, monitorTextRunes) +
+		fmt.Sprintf(" …[+%d chars; full text: vecnet notice list]", utf8.RuneCountInString(whole)-monitorTextRunes)
+	if got != want {
+		t.Fatalf("monitorLine = %.120q…, want the cut marked with the notice-listing command", got)
+	}
+}
+
+func TestNoticeLineWholeTextAndCutMarker(t *testing.T) {
+	n := envelope.HubNotice{NoticeID: "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAV", Hub: "https://source.example", Kind: "maintenance", Message: strings.Repeat("m", 1024)}
+	if got, want := noticeLine(n), n.NoticeID+" [maintenance] "+strings.Repeat("m", 1024); got != want {
+		t.Fatalf("noticeLine = %.80q…, want the whole 1024-byte-capped message", got)
+	}
+	// Only pathological sizes cut, pointing at the JSON listing that
+	// carries the raw message.
+	n.Message = strings.Repeat("m", monitorTextRunes)
+	got := noticeLine(n)
+	whole := "[maintenance] " + n.Message
+	want := n.NoticeID + " " + firstRunes(whole, monitorTextRunes) +
+		fmt.Sprintf(" …[+%d chars; full text: vecnet --json notice list]", utf8.RuneCountInString(whole)-monitorTextRunes)
+	if got != want {
+		t.Fatalf("noticeLine = %.120q…, want the cut marked with the JSON-listing command", got)
 	}
 }

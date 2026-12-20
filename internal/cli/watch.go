@@ -16,10 +16,12 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/hubnotice"
+	"github.com/XertroV/vecnet/internal/ids"
 )
 
 // Watch timing (PROTOCOL §13.1).
@@ -30,8 +32,15 @@ const (
 	watchSSEFailures  = 3  // consecutive SSE failures before alternating with long-poll
 	dedupeWindow      = 1024
 	maxSSELine        = 4 << 20
-	monitorTextRunes  = 120
 	peerNameRunes     = 32
+	// monitorTextRunes is the --for-monitor and notice-line safety cap
+	// (PROTOCOL §13.7). The hub rejects content.text over 64 KiB (§2.2
+	// step 9, hub MaxSendTextBytes), which is at most 65536 runes, and the
+	// name prefix adds at most peerNameRunes+len(": ") runes, so every
+	// protocol-valid message fits whole and is printed whole (issue #108).
+	// The cap only guards against pathological sizes, and any cut it makes
+	// ends the line with an explicit marker (cutMarked).
+	monitorTextRunes = 65536 + peerNameRunes + len(": ")
 )
 
 const inboxHeader = "CURSOR TYPE THREAD FROM MSG DELIVERY TEXT"
@@ -175,15 +184,46 @@ func peerName(name string) string {
 
 // monitorLine is the `watch --for-monitor` line (PROTOCOL §13.7):
 // "<cursor> <type> <thread_id> <sender> <text>", with an optional name
-// prefix in text: a delivery's sender_info.name, else the cached directory. The prefix and text together are capped at 120 runes.
+// prefix in text: a delivery's sender_info.name, else the cached directory.
+// The whole message text is carried (issue #108): text is cut only by the
+// monitorTextRunes safety cap, and a cut is always marked with how to read
+// the rest.
 func monitorLine(ev envelope.Event, names map[string]string) string {
 	f := eventFieldsOf(ev)
 	text := unbidi(flatten(f.text))
 	if name := peerName(f.nameOf(names)); name != "" {
 		text = name + ": " + text
 	}
-	text = firstRunes(text, monitorTextRunes)
+	text = cutMarked(text, monitorTextRunes, fullTextCommand(ev, f))
 	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text), " ")
+}
+
+// cutMarked returns text whole when it fits limit runes; otherwise it keeps
+// the first limit runes and appends a marker saying how many runes were cut
+// and full, the command that prints the whole text. A cut line is never
+// silent (PROTOCOL §13.7, issue #108).
+func cutMarked(text string, limit int, full string) string {
+	if n := utf8.RuneCountInString(text); n > limit {
+		return firstRunes(text, limit) + fmt.Sprintf(" …[+%d chars; full text: %s]", n-limit, full)
+	}
+	return text
+}
+
+// fullTextCommand is the cut marker's "read the rest" pointer for ev: a
+// delivery's whole text is its thread history, a hub notice's is the
+// active-notice listing, anything else's is the uncut inbox line. The
+// thread id is embedded only when it parses as a thr_ id, so untrusted
+// event data can never put anything but that id in a suggested command.
+func fullTextCommand(ev envelope.Event, f eventFields) string {
+	if ev.Type == "delivery" && f.thread != "" {
+		if p, _, err := ids.Parse(f.thread); err == nil && p == ids.Thr {
+			return "vecnet thread " + f.thread
+		}
+	}
+	if ev.Type == "hub_notice" {
+		return "vecnet notice list"
+	}
+	return "vecnet inbox"
 }
 
 // inboxLine is the human line of `inbox` and plain `watch`:

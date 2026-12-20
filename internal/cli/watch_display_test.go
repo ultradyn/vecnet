@@ -591,3 +591,53 @@ func waitDisplayBlocked(t *testing.T, f *displayFixture, stream displayStream, o
 	default:
 	}
 }
+
+// Issue #108: a monitor line carries the whole message. The 120-rune
+// silent cut is gone; only the pathological safety cap may cut, and a cut
+// is always marked with the count and the command that prints the rest.
+func TestMonitorLineShowsWholeMessage(t *testing.T) {
+	for _, n := range []int{121, 500, monitorTextRunes - 40} {
+		text := strings.Repeat("é", n)
+		got := monitorLine(hookEvent(1, text), nil)
+		if want := "e1.1 delivery thr_X peer_h " + text; got != want {
+			t.Errorf("%d runes: monitorLine = %.60q…, want the whole text", n, got)
+		}
+	}
+}
+
+// The largest protocol-valid line (64 KiB of text plus the 32-rune name
+// cap) still fits whole: the safety cap never cuts real mail.
+func TestMonitorLineCapFitsWholeMessage(t *testing.T) {
+	text := strings.Repeat("a", monitorTextRunes-peerNameRunes-len(": "))
+	name := strings.Repeat("n", peerNameRunes)
+	got := monitorLine(hookEvent(1, text), map[string]string{"peer_h": name})
+	if want := "e1.1 delivery thr_X peer_h " + name + ": " + text; got != want {
+		t.Errorf("monitorLine = %.60q…, want the whole max-size text", got)
+	}
+}
+
+// Past the safety cap the line keeps the first monitorTextRunes runes and
+// ends with a marker naming the exact cut and the thread command that
+// prints the whole message.
+func TestMonitorLineCutIsMarked(t *testing.T) {
+	thread := "thr_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	text := strings.Repeat("a", monitorTextRunes) + "XY"
+	raw, _ := json.Marshal(map[string]any{"delivery_id": "dly_1", "message": map[string]any{
+		"message_id": "msg_1", "thread_id": thread, "sender": "peer_h", "content": map[string]string{"text": text}}})
+	got := monitorLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil)
+	want := "e1.1 delivery " + thread + " peer_h " + strings.Repeat("a", monitorTextRunes) +
+		" …[+2 chars; full text: vecnet thread " + thread + "]"
+	if got != want {
+		t.Errorf("monitorLine =\n%.120q…\nwant the cut marked with the exact count and thread command", got)
+	}
+}
+
+// A thread id that does not parse as a thr_ id must never reach the
+// suggested command; the marker points at the inbox instead.
+func TestMonitorLineCutNeverEmbedsUnsafeThreadID(t *testing.T) {
+	ev := hookEvent(1, strings.Repeat("a", monitorTextRunes+1)) // thread_id thr_X
+	got := monitorLine(ev, nil)
+	if want := " …[+1 chars; full text: vecnet inbox]"; !strings.HasSuffix(got, want) {
+		t.Errorf("unsafe thread id: monitorLine = %.120q…, want marker %q", got, want)
+	}
+}
