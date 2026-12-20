@@ -136,3 +136,91 @@ func TestClaudeHookAuditSilentWhereItShouldBe(t *testing.T) {
 		t.Fatalf("bare run warned: %q", errs)
 	}
 }
+
+// hookAuditWorktreeRepo is a repository whose top-level directory holds a
+// space, with a linked worktree named by a .git pointer, as git writes it.
+// It returns the main checkout's settings file and the worktree root.
+func hookAuditWorktreeRepo(t *testing.T) (mainFile, worktree string) {
+	t.Helper()
+	isolateGitEnv(t)
+	main := filepath.Join(t.TempDir(), "vec net")
+	worktree = filepath.Join(t.TempDir(), "lane")
+	for _, dir := range []string{filepath.Join(main, ".git", "worktrees", "lane"), filepath.Join(main, ".claude"), worktree} {
+		if err := cliFixtureMkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pointer := "gitdir: " + filepath.Join(main, ".git", "worktrees", "lane") + "\n"
+	if err := cliFixtureWriteFile(filepath.Join(worktree, ".git"), []byte(pointer), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(main, ".claude", "settings.local.json"), worktree
+}
+
+// hookAuditCommandWords splits the repair command as the shell reading it
+// would: whitespace outside single quotes separates words, and a quoted
+// word's quotes are dropped, so the path the command names is one argument.
+func hookAuditCommandWords(command string) []string {
+	var words []string
+	var b strings.Builder
+	quoted := false
+	flush := func() {
+		if b.Len() > 0 {
+			words = append(words, b.String())
+			b.Reset()
+		}
+	}
+	for _, c := range command {
+		switch {
+		case c == '\'':
+			quoted = !quoted
+		case (c == ' ' || c == '\t') && !quoted:
+			flush()
+		default:
+			b.WriteRune(c)
+		}
+	}
+	flush()
+	return words
+}
+
+// The repair command the warning prints runs as printed: it names the file
+// with --settings, quoted as one shell word, so a path containing a space is
+// one argument and not positional arguments the installer refuses — and it
+// writes the file it names even while CLAUDE_PROJECT_DIR still names the
+// worktree, which the installer would otherwise follow for its default
+// target, from any working directory. After running it, the warning is gone.
+func TestClaudeHookAuditRepairRunsAsPrinted(t *testing.T) {
+	u := installUser(t)
+	mainFile, worktree := hookAuditWorktreeRepo(t)
+	stale := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt --auto-ack","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"vecnet hook --profile p --event post-tool --auto-ack","timeout":5}]}]}}`
+	if err := cliFixtureWriteFile(mainFile, []byte(stale), 0644); err != nil {
+		t.Fatal(err)
+	}
+	u.env["CLAUDE_PROJECT_DIR"] = worktree
+	t.Chdir(worktree)
+	_, _, errs := u.run("guide")
+	if !strings.Contains(errs, "no SessionStart hook") {
+		t.Fatalf("no stale warning: %q", errs)
+	}
+	backticks := strings.Split(errs, "`")
+	if len(backticks) < 3 {
+		t.Fatalf("warning names no command: %q", errs)
+	}
+	command := backticks[1]
+	// The settings path is quoted: it contains a space.
+	want := "vecnet hook install --profile p --auto-ack --write --settings " + "'" + mainFile + "'"
+	if command != want {
+		t.Fatalf("repair command %q, want %q", command, want)
+	}
+	// Run it exactly as printed, from an unrelated directory, the session's
+	// environment unchanged: the write lands on the named file.
+	t.Chdir(t.TempDir())
+	words := hookAuditCommandWords(command)
+	if code, out, errs := u.run(words[1:]...); code != 0 {
+		t.Fatalf("repair as printed: exit=%d stdout=%q stderr=%q", code, out, errs)
+	}
+	if _, _, errs := u.run("guide"); strings.Contains(errs, "vecnet: warning") {
+		t.Fatalf("warning survived the repair: %q", errs)
+	}
+}

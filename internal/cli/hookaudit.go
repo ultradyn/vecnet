@@ -302,15 +302,16 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 }
 
 // hookRepairAdvice is the `hook install` that brings file up to date, to run
-// in the directory whose .claude holds it. Where the installer refuses that
-// file as a default target, it being Claude Code's own settings.local.json,
-// the command names it with --settings instead.
-func hookRepairAdvice(profile, file string, autoAck, mcp bool, getenv func(string) string) string {
-	command := "`" + hookRepairCommand(profile, autoAck, mcp)
-	if dir, ok := claudeConfigDir(getenv); ok && hookSamePath(file, filepath.Join(dir, "settings.local.json")) {
-		return command + " --settings " + file + "`"
+// from any directory: the command names the file with --settings, so the
+// write lands on that file whatever the installer's default target would be
+// (its start directory follows CLAUDE_PROJECT_DIR, which a session's shell
+// keeps naming after the audit, and then the current directory), and the
+// path is quoted as one shell word, so the command runs as printed.
+func hookRepairAdvice(profile, file string, autoAck, mcp bool) string {
+	if abs, err := filepath.Abs(file); err == nil {
+		file = abs
 	}
-	return command + "` in " + filepath.Dir(filepath.Dir(file))
+	return "`" + hookRepairCommand(profile, autoAck, mcp) + " --settings " + hookShellWord(file) + "`"
 }
 
 // hookStaleProblem names the events none of the profile's handlers covers,
@@ -391,13 +392,13 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 			first = file
 		}
 		all.absorb(state)
-		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp, getenv)
+		repair := hookRepairAdvice(profile, file, state.autoAck, state.mcp)
 		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
 		swapped = append(swapped, hookSwappedProblems(state, profile, file, repair)...)
 	}
 	var problems []string
 	if first != "" {
-		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, all.autoAck, all.mcp, getenv)); stale != "" {
+		if stale := hookStaleProblem(all, profile, first, hookRepairAdvice(profile, first, all.autoAck, all.mcp)); stale != "" {
 			problems = append(problems, stale)
 		}
 		problems = append(problems, dead...)
