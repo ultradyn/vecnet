@@ -234,7 +234,17 @@ func hookForeignNotice(h hookHint, boundAt time.Time, o hookOwner) string {
 	if o.ambiguous() {
 		also = " This session also runs vecnet hooks for several profiles (" + hookProfileList(o.profiles) + "); launching each session with VECNET_PROFILE=<its profile> avoids this."
 	}
-	return fmt.Sprintf("vecnet: profile %s's hook belongs to another Claude Code session (bound %s). If this session is profile %s, run: %s. Otherwise ignore this.%s%s", h.profile, boundAt.UTC().Format("2006-01-02 15:04 UTC"), h.profile, h.rebind, also, h.config)
+	return fmt.Sprintf("vecnet: profile %s's hook belongs to another %s (bound %s). If this session is profile %s, run: %s. Otherwise ignore this.%s%s", h.profile, o.noun(), boundAt.UTC().Format("2006-01-02 15:04 UTC"), h.profile, h.rebind, also, h.config)
+}
+
+// hookPendingNotice is the once-per-session line for a session whose profile
+// is promised to another one by an open, session-targeted `hook rebind`
+// window (a pi rebind). It carries no message content.
+func hookPendingNotice(h hookHint, until time.Time, o hookOwner) string {
+	if o.agy {
+		return fmt.Sprintf("vecnet: profile %s's hook is reserved for another session until %s: a `hook rebind` handoff to it is pending. If this conversation is profile %s, ask your user to run `%s` in a terminal outside agy, then send the next prompt in this conversation. Otherwise ignore this.%s", h.profile, until.UTC().Format("15:04 UTC"), h.profile, h.rebind, h.config)
+	}
+	return fmt.Sprintf("vecnet: profile %s's hook is reserved for another session until %s: a `hook rebind` handoff to it is pending. If this session is profile %s, run: %s, or wait for the window to close. Otherwise ignore this.%s", h.profile, until.UTC().Format("15:04 UTC"), h.profile, h.rebind, h.config)
 }
 
 func hookProfileList(profiles []string) string {
@@ -252,7 +262,7 @@ func hookAmbiguousNotice(h hookHint, o hookOwner) string {
 	if o.agy {
 		return fmt.Sprintf("vecnet: profile %s's hook is not bound to this agy conversation: the conversation runs vecnet hooks for several profiles (%s), so the hook cannot tell which one it is. If this conversation is profile %s, ask your user to run `%s` in a terminal outside agy, then send the next prompt in this conversation. Otherwise ignore this. Launching each conversation with VECNET_PROFILE=<its profile> avoids this.%s", h.profile, hookProfileList(o.profiles), h.profile, h.rebind, h.config)
 	}
-	return fmt.Sprintf("vecnet: profile %s's hook is not bound to this Claude Code session: the session runs vecnet hooks for several profiles (%s), so the hook cannot tell which one it is. If this session is profile %s, run: %s. Otherwise ignore this. Launching each session with VECNET_PROFILE=<its profile> avoids this.%s", h.profile, hookProfileList(o.profiles), h.profile, h.rebind, h.config)
+	return fmt.Sprintf("vecnet: profile %s's hook is not bound to this %s: the session runs vecnet hooks for several profiles (%s), so the hook cannot tell which one it is. If this session is profile %s, run: %s. Otherwise ignore this. Launching each session with VECNET_PROFILE=<its profile> avoids this.%s", h.profile, o.noun(), hookProfileList(o.profiles), h.profile, h.rebind, h.config)
 }
 func hookOutput(event, context string) []byte {
 	name := "UserPromptSubmit"
@@ -411,19 +421,33 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		return hookResult{}
 	}
 	agy := o.str("client") == "agy"
-	if o.has("client") && !agy && o.str("client") != "claude" {
+	pi := o.str("client") == "pi"
+	if o.has("client") && !agy && !pi && o.str("client") != "claude" {
 		return hookResult{}
 	}
 	event := o.str("event")
 	// Every publish is encoded for the host that runs the hook: the Claude
-	// envelope, or agy's single systemMessage step (hook_agy.go).
+	// envelope, agy's single systemMessage step (hook_agy.go), or the pi
+	// extension's additionalContext object (hook_pi.go).
 	encode := func(event, context string) []byte { return hookOutput(event, context) }
 	if agy {
 		encode = func(_, context string) []byte { return agyHookOutput(context) }
+	} else if pi {
+		encode = func(_, context string) []byte { return piHookOutput(context, true) }
 	}
 	raw, e := hookStdin(a.stdin)
 	var session string
-	if agy {
+	piPID := 0
+	if pi {
+		// The extension's payload names the pi session and process; a
+		// subagent, a print-mode run or unusable input claims nothing and
+		// touches nothing.
+		ev, sess, pid, ok := piEvent(o, raw, e)
+		if !ok || ctx.Err() != nil {
+			return hookResult{}
+		}
+		event, session, piPID = ev, sess, pid
+	} else if agy {
 		// The agy payload's conversationId binds the profile to one
 		// conversation; unusable input carried an identity this run cannot
 		// see, so it claims nothing and touches nothing.
@@ -492,17 +516,17 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		// SessionStart routes to passive registration only: bounded local
 		// work, no hub lookup, no context output. The delivery path stays
 		// with user-prompt and post-tool, whose behavior is unchanged. agy
-		// has no Claude root to register.
-		if !agy {
+		// and pi have no Claude root to register.
+		if !agy && !pi {
 			_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw)
 		}
 		return hookResult{}
 	}
 	// A verified first user prompt may update registration before the
 	// ordinary legacy path. Registration is silent and passive, so the
-	// hook's output is byte-identical with or without it. agy has no
-	// Claude root to register.
-	if !agy {
+	// hook's output is byte-identical with or without it. agy and pi have
+	// no Claude root to register.
+	if !agy && !pi {
 		_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw)
 	}
 	c, name, ch, e := a.connect()
@@ -525,6 +549,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		mcp = m
 	}
 	hint := newHookHintMCP(name, a.as, a.getenv("VECNET_CONFIG"), mcp)
+	if pi {
+		hint.rebind += " --client pi"
+	}
 	path, e := statePath(a.getenv, name, a.as)
 	if e != nil {
 		return hookResult{}
@@ -533,8 +560,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	proc := currentProc(a.getenv)
 	if agy {
 		proc = agyHookProc() // CLAUDE_PID never names the agy process
+	} else if pi {
+		proc = piHookProc(piPID) // nor the pi process
 	}
-	owner := hookOwner{session: session, proc: proc, declared: strings.TrimSpace(a.getenv("VECNET_PROFILE")) == name, prompt: event == "user-prompt", agy: agy}
+	owner := hookOwner{session: session, proc: proc, declared: strings.TrimSpace(a.getenv("VECNET_PROFILE")) == name, prompt: event == "user-prompt", agy: agy, pi: pi}
 	if session != "" {
 		// Unable to tell whether this session runs other profiles' hooks
 		// too, claim nothing rather than guess.
@@ -555,11 +584,12 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		now := nowTime()
 		prev := s.Session
-		switch outcome := s.admit(owner, now); outcome {
+		outcome := s.admit(owner, now)
+		switch outcome {
 		case admitUnbound:
 			stop = true
 			return errHookForeign // a tool-hook run never binds: silent, untouched
-		case admitForeign, admitAmbiguous:
+		case admitForeign, admitAmbiguous, admitPending:
 			stop = true
 			if !owner.prompt {
 				// Tool hooks also fire in subagents and workflow agents, some
@@ -573,15 +603,22 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			notice := hookForeignNotice(hint, s.SessionAt, owner)
 			if outcome == admitAmbiguous {
 				notice = hookAmbiguousNotice(hint, owner)
-				if agy {
-					fmt.Fprintf(a.stderr, "vecnet: hook: this agy conversation runs hooks for several profiles; profile %s claims nothing until its user runs %s in a terminal outside agy\n", hint.profile, hint.rebind)
-				} else {
-					fmt.Fprintf(a.stderr, "vecnet: hook: this Claude Code session runs hooks for several profiles; profile %s claims nothing until %s\n", hint.profile, hint.rebind)
-				}
-			} else if agy {
+			} else if outcome == admitPending {
+				notice = hookPendingNotice(hint, s.RebindUntil, owner)
+			}
+			switch {
+			case agy && outcome == admitAmbiguous:
+				fmt.Fprintf(a.stderr, "vecnet: hook: this agy conversation runs hooks for several profiles; profile %s claims nothing until its user runs %s in a terminal outside agy\n", hint.profile, hint.rebind)
+			case agy && outcome == admitPending:
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is reserved for another session's pending rebind (until %s); claiming nothing (ask your user to run %s in a terminal outside agy)\n", hint.profile, s.RebindUntil.UTC().Format("15:04 UTC"), hint.rebind)
+			case agy:
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is bound to another agy conversation; claiming nothing (ask your user to run %s in a terminal outside agy)\n", hint.profile, hint.rebind)
-			} else {
-				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is bound to another Claude Code session; claiming nothing (run %s from the right session)\n", hint.profile, hint.rebind)
+			case outcome == admitAmbiguous:
+				fmt.Fprintf(a.stderr, "vecnet: hook: this %s runs hooks for several profiles; profile %s claims nothing until %s\n", owner.noun(), hint.profile, hint.rebind)
+			case outcome == admitPending:
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is reserved for another session's pending rebind (until %s); claiming nothing (run %s from the right session)\n", hint.profile, s.RebindUntil.UTC().Format("15:04 UTC"), hint.rebind)
+			default:
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is bound to another %s; claiming nothing (run %s from the right session)\n", hint.profile, owner.noun(), hint.rebind)
 			}
 			if !s.notice(session) {
 				if s.Session != prev {
@@ -590,12 +627,15 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				return errHookForeign // already told: leave the state untouched
 			}
 			// The notice record commits only if the notice was written.
+			if pi {
+				return publish(piHookOutput(notice, false))
+			}
 			return publish(encode(event, notice))
 		case admitBound:
 			if agy {
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s bound to this agy conversation\n", hint.profile)
 			} else {
-				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s bound to this Claude Code session\n", hint.profile)
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s bound to this %s\n", hint.profile, owner.noun())
 			}
 			// An automatic binding claims nothing on its own run, so the
 			// session's other hooks for this event can register first and
@@ -608,16 +648,23 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if agy {
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s follows this agy process to its new conversation id\n", hint.profile)
 			} else {
-				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s follows this Claude Code process to its new session id\n", hint.profile)
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s follows this %s process to its new session id\n", hint.profile, owner.hostName())
 			}
 		case admitRebound:
 			if agy {
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this agy conversation\n", hint.profile)
 			} else {
-				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this Claude Code session\n", hint.profile)
+				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this %s\n", hint.profile, owner.noun())
 			}
 		}
 		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPostToolEvery {
+			if outcome == admitRebound {
+				// The run answered an explicit rebind window with a success
+				// diagnostic: keep the new owner even though this run's poll
+				// is rate limited. The next event delivers.
+				stop = true
+				return nil
+			}
 			return errHookRateLimited
 		}
 		s.LastPostToolPoll = now
@@ -635,7 +682,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// Publish the complete output before the transaction commits. An error
 	// (including expiry) aborts the commit, so the next run shows it again.
 	finish := func(s *hookState) error {
-		if output != "" {
+		if output != "" || (pi && owner.prompt) {
 			if err := publish(encode(event, output)); err != nil {
 				return err
 			}
@@ -798,7 +845,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	if e != nil {
 		return hookResult{}
 	}
-	if o.has("auto-ack") && ackSafe {
+	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
+	// installer refuses --auto-ack for pi). A hand-written pi integration
+	// passing the flag gets delivery without the ack.
+	if o.has("auto-ack") && !pi && ackSafe {
 		if processed != "" && ctx.Err() == nil {
 			_ = a.ack(c, processed)
 		}
