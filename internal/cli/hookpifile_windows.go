@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
-	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // openPiRegular opens the regular file at path. Windows has no FIFOs, but
 // the type is checked before the open and again on the handle, so a swapped
-// path or a reserved device name is never read blindly.
+// path or a reserved device name is never read blindly. The extension file
+// is shared, not private state, so this deliberately does not use
+// platform.OpenFile: that enforces the private-state owner and ACL checks,
+// which an extension pi itself must load can legitimately fail.
 func openPiRegular(path string) (*os.File, error) {
 	if info, err := os.Stat(path); err == nil {
 		if !info.Mode().IsRegular() {
@@ -21,7 +22,7 @@ func openPiRegular(path string) (*os.File, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	f, err := platform.OpenFile(path, os.O_RDONLY, 0)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
