@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -631,6 +633,66 @@ func TestMonitorLineNeverCutsDeliveries(t *testing.T) {
 	got := monitorLine(hookEvent(1, text), nil)
 	if want := "e1.1 delivery thr_X peer_h " + text; got != want || strings.Contains(got, "…[") || strings.Contains(got, "full text:") {
 		t.Errorf("monitorLine = %.120q…, want the whole text with no cut marker", got)
+	}
+}
+
+// A hub-spilled delivery (§2.2 step 6) is the one case where content.text
+// is not the whole message: above 4096 UTF-8 bytes the hub stores the full
+// text as the spill attachment it appends last (message.md) and leaves a
+// ~4 KiB preview with truncated true. The monitor line must not pass that
+// preview off as the whole message: it ends with a marker naming the bytes
+// cut and the spill blob, which the reader fetches with the same profile
+// via `blob get` (issue #108 review). A peer's own attachment may share the
+// spill's name, so the last message.md is the spill; a delivery that was
+// not spilled never gains a marker, and a truncated event with no usable
+// reference still says the text was cut.
+func TestMonitorLineMarksSpilledPreview(t *testing.T) {
+	full := strings.Repeat("a", 5000)
+	preview := full[:4096]
+	sum := sha256.Sum256([]byte(full))
+	sha := hex.EncodeToString(sum[:])
+	spillAtt := map[string]any{"sha256": sha, "size": len(full), "media_type": "text/markdown", "name": "message.md"}
+	ownAtt := map[string]any{"sha256": strings.Repeat("b", 64), "size": 3, "media_type": "text/plain", "name": "message.md"}
+	spilled := func(atts ...map[string]any) envelope.Event {
+		raw, _ := json.Marshal(map[string]any{
+			"delivery_id": "dly_spill",
+			"message": map[string]any{
+				"message_id": "msg_spill", "thread_id": "thr_X", "sender": "peer_h",
+				"content":     map[string]any{"text": preview, "truncated": true},
+				"metadata":    map[string]any{"vecnet.spilled": true},
+				"attachments": atts,
+			},
+		})
+		return envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}
+	}
+	marker := fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", len(full)-len(preview), sha)
+	if got := monitorLine(spilled(spillAtt), nil); got != "e1.1 delivery thr_X peer_h "+preview+marker {
+		t.Fatalf("monitorLine = %.120q…, want the whole preview plus the spill marker %.60q…", got, marker)
+	}
+	// The hub appends the spill last: a sender's same-named attachment is
+	// not it, and only the spill's reference is named.
+	if got := monitorLine(spilled(ownAtt, spillAtt), nil); !strings.HasSuffix(got, marker) || strings.Contains(got, strings.Repeat("b", 64)) {
+		t.Fatalf("marker named the sender's attachment: %.120q…", got)
+	}
+	// A non-spilled delivery with a same-named attachment gains no marker.
+	raw, _ := json.Marshal(map[string]any{
+		"delivery_id": "dly_own",
+		"message": map[string]any{"message_id": "msg_own", "thread_id": "thr_X", "sender": "peer_h",
+			"content": map[string]any{"text": "hello"}, "attachments": []any{ownAtt}},
+	})
+	if got := monitorLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil); got != "e1.1 delivery thr_X peer_h hello" {
+		t.Fatalf("non-spilled delivery gained a marker: %q", got)
+	}
+	// A truncated event whose reference is unusable (only a non-conforming
+	// hub sends one) still marks the cut instead of embedding the hostile
+	// hash, as does one with no spill attachment at all.
+	for _, atts := range [][]map[string]any{
+		{{"sha256": "not hex; rm -rf", "size": len(full), "media_type": "text/markdown", "name": "message.md"}},
+		nil,
+	} {
+		if got := monitorLine(spilled(atts...), nil); !strings.HasSuffix(got, preview+" …[truncated by the hub]") {
+			t.Fatalf("unusable spill reference was embedded or the cut went unmarked: %.120q…", got)
+		}
 	}
 }
 
