@@ -600,7 +600,10 @@ func (a *app) checkCodexUntracked(root, path string) error {
 // checkUntracked allows only git's explicit untracked result for rel
 // (relative to root). Discovery succeeded, so a failed status probe must
 // not share a personal profile. advice, when not empty, extends the refusal
-// with client-specific guidance.
+// with client-specific guidance. A path git tracks in a different letter
+// case is refused as well: git's literal index lookup does not see it, but
+// on a case-insensitive filesystem (Windows, macOS default) both spellings
+// are one file.
 func (a *app) checkUntracked(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
@@ -609,9 +612,30 @@ func (a *app) checkUntracked(root, rel, path, advice string) error {
 	err := cmd.Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
-		return nil
+		return a.checkUntrackedCaseFolded(root, rel, path, advice)
 	}
 	return fmt.Errorf("hook install: %s is tracked by git (or its status is unknown); writing it would share your profile with everyone; pass --settings %s to write it anyway%s", path, path, advice)
+}
+
+// checkUntrackedCaseFolded refuses rel when git's index holds the same path
+// in a different letter case, reporting the tracked spelling: a checkout on
+// a case-insensitive filesystem would resolve the installer's target to
+// that tracked file.
+func (a *app) checkUntrackedCaseFolded(root, rel, path, advice string) error {
+	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--", ":(icase)"+rel)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("hook install: cannot tell whether %s is tracked by git (case-insensitive index probe failed: %s); pass --settings %s to write it anyway", path, hookGitReason(err), path)
+	}
+	for line := range strings.Lines(string(out)) {
+		if tracked := strings.TrimSpace(line); tracked != "" && tracked != rel {
+			return fmt.Errorf("hook install: %s is tracked by git as %s: the names differ only in case, and a case-insensitive filesystem (Windows, macOS) makes them one file; writing it would share your profile with everyone; pass --settings %s to write it anyway%s", path, tracked, path, advice)
+		}
+	}
+	return nil
 }
 
 // hookMainCheckout returns the main checkout's root when dir is in a

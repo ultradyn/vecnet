@@ -300,6 +300,44 @@ func TestHookPiOutputShape(t *testing.T) {
 // directly: it opens a window only that session's interactive hook run may
 // take, so a subagent's or print session's rebind cannot strand the
 // profile, and the taking run records pi's process.
+// A rate-limited post-tool run that takes a rebind window still commits the
+// handoff: the run answered the window with a success diagnostic, so the old
+// owner must not survive it. The next eligible event polls and delivers.
+func TestHookPiRebindSurvivesRateLimit(t *testing.T) {
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	old := hookNow
+	hookNow = func() time.Time { return now }
+	t.Cleanup(func() { hookNow = old })
+	env, path, polls := agyHub(t)
+	noVecnetProfile(env)
+	seedSession(t, path, func(s *hookState) {
+		boundTo("c1-root")(s)
+		s.LastPostToolPoll = now.Add(-1 * time.Second) // the old owner polled 1 s ago
+	})
+	env["PI_SESSION_ID"] = "c2-target"
+	code, out, errs := runCLI(env, "hook", "rebind", "--profile", "p")
+	if code != 0 || !strings.Contains(out, "will bind to this pi session (c2-target)") {
+		t.Fatalf("rebind exit=%d out=%q errs=%q", code, out, errs)
+	}
+	// The target's post-tool run takes the window inside the rate-limit
+	// window: no poll, but the binding must move.
+	_, errs = runPiHook(t, env, piStdin("post-tool", "c2-target", "tui", 0), "--profile", "p")
+	if !strings.Contains(errs, "rebound to this pi session") {
+		t.Fatalf("rebind take stderr=%q", errs)
+	}
+	if s := readHookState(t, path); s.Session != "c2-target" || s.RebindFor != "" || !s.RebindUntil.IsZero() {
+		t.Fatalf("rate limit rolled the rebind back: %+v", s)
+	}
+	if polls.Load() != 0 {
+		t.Fatalf("rate-limited run polled %d times", polls.Load())
+	}
+	now = now.Add(6 * time.Second)
+	out, _ = runPiHook(t, env, piStdin("post-tool", "c2-target", "tui", 0), "--profile", "p")
+	if ctx := piContextOf(t, out); !strings.Contains(ctx, "turn one") {
+		t.Fatalf("new owner missed delivery: %q", ctx)
+	}
+}
+
 func TestHookPiRebindRestrictedToSession(t *testing.T) {
 	env, path, polls := agyHub(t)
 	noVecnetProfile(env)

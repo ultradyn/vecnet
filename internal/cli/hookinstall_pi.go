@@ -45,7 +45,12 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // the next prompt. The hook has already recorded the deliveries as shown,
 // so a steer the user discards (Esc clears pi's queue) must not be lost:
 // each steer carries an id in details, and when the run settles any steer
-// that never reached the session is stored again while idle.
+// that never reached the session is stored again while idle. pi also
+// invalidates the whole extension API after session_shutdown (reload,
+// session replacement, quit) — and a background poll can still be running
+// then, with its result already recorded as shown — so session_shutdown,
+// which pi emits and awaits before invalidating, drains the poll and
+// stores anything the session never saw.
 //
 // Only interactive sessions (ctx.mode tui or rpc) ever run the hook; it
 // refuses every other mode anyway (hook_pi.go). pi loads one extension
@@ -129,22 +134,25 @@ export default function vecnetHook(pi) {
     return { message: { customType: "vecnet", content: text, display: true } };
   });
 
-  let inFlight = false;
+  let inFlight = null; // the running post-tool poll (its promise), or null
+  let shuttingDown = false; // session_shutdown is draining: store, never steer
   let seq = 0;
   const pending = new Map(); // steer id -> message, until seen in the session
   pi.on("tool_execution_end", (_event, ctx) => {
     if (inFlight || !interactive(ctx)) return;
-    inFlight = true;
-    runHook("post-tool", ctx)
+    inFlight = runHook("post-tool", ctx)
       .then((text) => {
         if (!text) return;
         const id = process.pid + "-" + Date.now() + "-" + (++seq);
         const message = { customType: "vecnet", content: text, display: true, details: { vecnetSteer: id } };
         pending.set(id, message);
-        pi.sendMessage(message, { deliverAs: "steer" });
+        // A poll resolving during session_shutdown is stored by the shutdown
+        // handler instead: after it pi invalidates this API, and a steer
+        // would be lost with the old instance.
+        if (!shuttingDown) pi.sendMessage(message, { deliverAs: "steer" });
       })
       .catch(() => {})
-      .finally(() => { inFlight = false; });
+      .finally(() => { inFlight = null; });
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -159,6 +167,24 @@ export default function vecnetHook(pi) {
       }
     } catch {}
     // Idle and without triggerTurn: stored, and sent with the next prompt.
+    for (const message of pending.values()) {
+      try { pi.sendMessage(message); } catch {}
+    }
+    pending.clear();
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    // pi emits session_shutdown — reload, /new, /resume, /fork, quit — and
+    // awaits its handlers before invalidating this extension's API. A
+    // post-tool poll can still be running, and the hook has already
+    // recorded its result as shown: wait for it here, then store
+    // everything the session never saw for the next prompt, while
+    // sendMessage still works.
+    if (!interactive(ctx)) return;
+    shuttingDown = true;
+    if (inFlight !== null) {
+      try { await inFlight; } catch {}
+    }
     for (const message of pending.values()) {
       try { pi.sendMessage(message); } catch {}
     }
@@ -201,13 +227,38 @@ func renderPiExtension(bin, profile string, getenv func(string) string) ([]byte,
 // ~/.pi/agent (pi docs/environment-variables.md).
 func piAgentDir(getenv func(string) string) (string, error) {
 	if dir := getenv("PI_CODING_AGENT_DIR"); dir != "" {
-		return dir, nil
+		return piAgentDirOverride(dir)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, ".pi", "agent"), nil
+}
+
+// piAgentDirOverride normalises PI_CODING_AGENT_DIR the way pi does
+// (config.js getAgentDir → utils/paths.js normalizePath, whose tilde
+// expansion defaults on): "~" and "~/" name the home directory. A value that
+// is still relative afterwards is one pi resolves against the directory it
+// starts in, which this installer cannot know, so it is refused rather than
+// written somewhere pi never loads.
+func piAgentDirOverride(dir string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case dir == "~":
+		return home, nil
+	case strings.HasPrefix(dir, "~/"):
+		return filepath.Join(home, dir[2:]), nil
+	case runtime.GOOS == "windows" && strings.HasPrefix(dir, `~\`):
+		return filepath.Join(home, dir[2:]), nil
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("hook install: PI_CODING_AGENT_DIR=%s is not an absolute path: pi resolves a relative agent directory against the directory pi starts in, which this installer cannot know. Use an absolute path (a leading ~ names the home directory)", dir)
+	}
+	return dir, nil
 }
 
 // piTarget resolves the extension path: --settings PATH (a .ts/.js file, or

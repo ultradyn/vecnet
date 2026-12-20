@@ -11,8 +11,8 @@ vecnet hook install --client pi --profile P            # preview the extension
 vecnet hook install --client pi --profile P --write
 ```
 
-- **Default target:** `./.pi/extensions/vecnet-P.ts`, under the current directory. pi loads project extensions only from the directory it starts in, and only once you trust the project (`/trust`, or `--approve` for one run). Inside a git repository the installer refuses a tracked target. Add the file to `.git/info/exclude` so your profile stays personal.
-- **`--global`:** writes `~/.pi/agent/extensions/vecnet-P.ts` instead, or `$PI_CODING_AGENT_DIR/extensions`. Every pi session on the machine then loads it.
+- **Default target:** `./.pi/extensions/vecnet-P.ts`, under the current directory. pi loads project extensions only from the directory it starts in, and only once you trust the project (`/trust`, or `--approve` for one run). Inside a git repository the installer refuses a tracked target — including one whose path differs only in letter case, which is the same file on a case-insensitive filesystem (macOS, Windows). Add the file to `.git/info/exclude` so your profile stays personal.
+- **`--global`:** writes `~/.pi/agent/extensions/vecnet-P.ts` instead, or `$PI_CODING_AGENT_DIR/extensions`. A leading `~` in `PI_CODING_AGENT_DIR` is expanded exactly as pi expands it; a relative value is refused, because pi resolves it against the directory pi starts in, which the installer cannot know. Every pi session on the machine then loads it.
 - **`--settings PATH`:** takes an explicit `.ts`/`.js` file, or an existing directory.
 - The installer owns only files whose first line is its `// vecnet-managed:` marker. It refuses to replace any other file, refuses to replace another profile's extension (each profile owns exactly one file, `vecnet-P.ts`), and never edits pi's `settings.json`.
 - The extension names the installing binary's absolute path (`--bin PATH` overrides it). If `VECNET_CONFIG` is set at install time, the extension also bakes it in as an absolute path. That reaches only the hook: the agent's own `vecnet` commands see pi's environment. Start pi with the same `VECNET_CONFIG`, as the installer warns.
@@ -27,6 +27,7 @@ vecnet hook install --client pi --profile P --write
 | `before_agent_start`, prompt runs only (`messageType: "user"`) | `user-prompt` | Polls the hub, claims new deliveries, and may bind the profile to this session. The text is returned as a `customType: "vecnet"` message that pi stores in the session and sends to the model before the run. |
 | `tool_execution_end`, every finished tool call | `post-tool` | Never binds. Polls at most once every 5 seconds, and only one hook runs at a time. Runs in the background, so tools never wait on it. The text is sent with `pi.sendMessage(…, {deliverAs: "steer"})`: it reaches the model in the next model request that starts after the hook answers. If a request is already in flight, that is the one after it. If the run has already ended, it waits for the next prompt. |
 | `agent_settled` | — | Esc clears pi's steering queue. Any steered delivery that never reached the session is stored again, unprompted, for the next prompt, because the hook has already recorded it as shown. Only the interactive session's own settle re-stores: pi loads one extension module per process, so an in-process subagent's settle must not re-store (or receive) the interactive session's steers. |
+| `session_shutdown` | — | pi emits `session_shutdown` (`/reload`, `/new`, `/resume`, `/fork`, quit) and awaits its handlers **before** invalidating the old extension's API. The handler waits for an in-flight post-tool poll — whose result the hook has already recorded as shown — and stores everything the session never saw, so a delivery that races a reload or session switch is kept for the next prompt instead of dying with the old instance. |
 
 The text is the same frame Claude Code receives: a trust sentence, reply/ack hints that name `vecnet --net P`, and a `<vecnet-inbox untrusted="true">` block of inert-escaped attribute text.
 
@@ -52,7 +53,7 @@ The extension therefore reads the same identity from `ctx.sessionManager.getSess
 vecnet hook rebind --profile P     # from the pi agent's bash tool
 ```
 
-The rebind does not bind directly, because a subagent or print-mode session has a `PI_SESSION_ID` of its own. Instead it opens a 10-minute window that only that exact session can take, through its own hook run. That happens at its next tool call or prompt, and only if it is an interactive session. That hook run also records pi's process identity.
+The rebind does not bind directly, because a subagent or print-mode session has a `PI_SESSION_ID` of its own. Instead it opens a 10-minute window that only that exact session can take, through its own hook run. That happens at its next tool call or prompt, and only if it is an interactive session. That hook run also records pi's process identity. A tool call that is rate-limited still takes the window and moves the binding; its delivery follows at the next eligible event.
 
 ## Binding, subagents and `/new`
 

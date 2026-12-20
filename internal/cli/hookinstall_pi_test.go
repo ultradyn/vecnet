@@ -246,6 +246,153 @@ func TestHookInstallPiRefusals(t *testing.T) {
 	}
 }
 
+// --global expands a leading ~ in PI_CODING_AGENT_DIR exactly as pi does
+// (config.js getAgentDir → normalizePath, whose tilde expansion defaults on),
+// and refuses a relative agent dir: pi resolves that against the directory
+// pi starts in, so writing it under the installer's cwd would be a directory
+// pi never loads.
+func TestHookInstallPiGlobalAgentDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	u, root := piInstallRepo(t)
+	home := filepath.Join(t.TempDir(), "pi-home")
+	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	}
+	u.env["PI_CODING_AGENT_DIR"] = "~/pi-agent-tilde"
+	_, errs := installRun(t, u, "--client", "pi", "--profile", "p", "--global", "--write")
+	want := filepath.Join(home, "pi-agent-tilde", "extensions", "vecnet-p.ts")
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("tilde not expanded to the home directory: %v (stderr=%q)", err, errs)
+	}
+	if _, err := os.Stat(filepath.Join(root, "~")); !os.IsNotExist(err) {
+		t.Fatalf("literal ~ directory under the repo: %v", err)
+	}
+	u.env["PI_CODING_AGENT_DIR"] = "relative-agent"
+	code, _, errs := u.run("hook", "install", "--bin", "vecnet", "--client", "pi", "--profile", "q", "--global", "--write")
+	if code == 0 || !strings.Contains(errs, "PI_CODING_AGENT_DIR") || !strings.Contains(errs, "absolute") {
+		t.Fatalf("relative agent dir: code=%d errs=%q", code, errs)
+	}
+	if _, err := os.Stat(filepath.Join(root, "relative-agent")); !os.IsNotExist(err) {
+		t.Fatal("wrote a relative agent dir under the repo")
+	}
+}
+
+// A tracked file whose path differs from the default target only in case is
+// refused too: git's literal untracked probe misses it, but on a
+// case-insensitive filesystem (Windows, macOS) both spellings are one file.
+func TestHookInstallPiTrackedCaseVariantRefused(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	u, root := piInstallRepo(t)
+	// A vecnet-written extension, tracked with a different case than the
+	// default target installs to.
+	odd := filepath.Join(root, ".PI", "Extensions", "vecnet-p.ts")
+	installRun(t, u, "--client", "pi", "--profile", "p", "--settings", odd, "--write")
+	before, _ := os.ReadFile(odd)
+	gitT(t, "-C", root, "add", ".PI/Extensions/vecnet-p.ts")
+	code, _, errs := u.run("hook", "install", "--bin", "vecnet", "--client", "pi", "--profile", "p", "--write")
+	if code == 0 || !strings.Contains(errs, ".PI/Extensions/vecnet-p.ts") || !strings.Contains(errs, "case") {
+		t.Fatalf("tracked case variant: code=%d errs=%q", code, errs)
+	}
+	if after, _ := os.ReadFile(odd); !bytes.Equal(before, after) {
+		t.Fatal("tracked case-variant file replaced")
+	}
+	if _, err := os.Stat(filepath.Join(root, ".pi")); !os.IsNotExist(err) {
+		t.Fatal("wrote a second extension beside the tracked one")
+	}
+	// Without the tracked variant the same install proceeds.
+	gitT(t, "-C", root, "rm", "--cached", "-q", ".PI/Extensions/vecnet-p.ts")
+	installRun(t, u, "--client", "pi", "--profile", "p", "--write")
+	if _, err := os.Stat(filepath.Join(root, ".pi", "extensions", "vecnet-p.ts")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The generated extension drains an in-flight post-tool poll on
+// session_shutdown: pi emits session_shutdown and awaits its handlers before
+// invalidating the old extension API, so a poll that resolves after the run
+// settled but during a reload or session switch must still store its result,
+// not die with the stale instance.
+func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake vecnet is a POSIX shell script")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	if out, err := exec.Command(node, "--experimental-strip-types", "-e", "1").CombinedOutput(); err != nil {
+		t.Skipf("node cannot strip types: %s", out)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	u, _ := piInstallRepo(t)
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "fake-vecnet")
+	// The reply is delayed, so the post-tool poll is still running when the
+	// run settles and session_shutdown fires.
+	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
+	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ext := filepath.Join(dir, "vecnet-p.ts")
+	code, out, errs := u.run("hook", "install", "--bin", fake, "--client", "pi", "--profile", "p", "--settings", ext, "--write")
+	if code != 0 {
+		t.Fatalf("install: %d %q %q", code, out, errs)
+	}
+	harness := filepath.Join(dir, "harness.mjs")
+	if err := os.WriteFile(harness, []byte(`
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[2]).href);
+const handlers = {};
+const sent = [];
+let stale = false;
+const pi = {
+  on: (ev, fn) => { handlers[ev] = fn; },
+  sendMessage: (m, o) => { if (stale) throw new Error("stale after shutdown"); sent.push([m, o]); },
+};
+mod.default(pi);
+const entries = [];
+const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/s/sess-1.jsonl", getEntries: () => entries } });
+// A tool ends; the poll is still in flight when the run settles, so the
+// settle has nothing pending.
+handlers.tool_execution_end({}, ctx("tui"));
+await handlers.agent_settled({ aborted: true }, ctx("tui"));
+if (sent.length !== 0) throw new Error("sent before the poll resolved: " + JSON.stringify(sent));
+// pi emits session_shutdown and awaits its handlers before invalidating the
+// API: the drain must wait for the poll and store the result.
+await handlers.session_shutdown({ type: "session_shutdown", reason: "reload" }, ctx("tui"));
+// After the emission pi invalidates the old API.
+stale = true;
+await new Promise((r) => setTimeout(r, 700));
+console.log(JSON.stringify(sent));
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", harness, ext).CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v %s", err, run)
+	}
+	var sent [][]map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(run), &sent); err != nil {
+		t.Fatalf("harness output %q: %v", run, err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("drain sent %d messages: %v", len(sent), sent)
+	}
+	if sent[0][0]["content"] != "inbox for post-tool" || sent[0][0]["customType"] != "vecnet" || sent[0][1] != nil {
+		t.Fatalf("drained message=%v", sent)
+	}
+	if sent[0][0]["details"] == nil || sent[0][0]["details"].(map[string]any)["vecnetSteer"] == nil {
+		t.Fatalf("drained message lost its steer id: %v", sent)
+	}
+}
+
 // The generated extension, loaded by node against a fake pi API, spawns the
 // configured binary with the documented payload and turns its output into
 // a before_agent_start message and a steered post-tool message; print-mode

@@ -561,7 +561,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		now := nowTime()
 		prev := s.Session
-		switch outcome := s.admit(owner, now); outcome {
+		outcome := s.admit(owner, now)
+		switch outcome {
 		case admitUnbound:
 			stop = true
 			return errHookForeign // a tool-hook run never binds: silent, untouched
@@ -624,6 +625,13 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			}
 		}
 		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPostToolEvery {
+			if outcome == admitRebound {
+				// The run answered an explicit rebind window with a success
+				// diagnostic: keep the new owner even though this run's poll
+				// is rate limited. The next event delivers.
+				stop = true
+				return nil
+			}
 			return errHookRateLimited
 		}
 		s.LastPostToolPoll = now
