@@ -42,7 +42,7 @@ done
 for name in "${!env[@]}"; do
   [[ ${name^^} =~ $secretish ]] && die "refusing to forward $name to a build box"
 done
-env[BB_JOBS]=${env[BB_JOBS]:-8}
+env[BB_JOBS]=${env[BB_JOBS]:-4}
 
 # --- host: BB_HOST pins one; otherwise the first reachable in BB_HOSTS ---
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -a -x)

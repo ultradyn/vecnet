@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-# Build-box stand-in for xsm's build2 (which runs a command inside a shared
-# 2-core systemd slice). On the box there is no slice: run the command
-# directly, already niced by remote.sh, and widen `go … -p N` to $BB_JOBS so
-# recipes and workflow commands written for xsm use the box's cores.
+# build2 <command> [args...]: run a build or test command capped at 8 GiB of
+# RAM (no swap) and 4 CPUs' worth of time. The outermost call starts one
+# transient systemd user scope that holds every process the command starts;
+# calls already inside a build2 scope (nested build2, recipes under `just bb`)
+# run directly and share that cap.
+#
+# - On xsm the scope sits inside the host's agent-build.slice, so the host-wide
+#   2-core / 12 GiB limit shared by every agent still applies on top.
+# - On a build box (`just bb`), `go … -p N` is rewritten to -p $BB_JOBS.
+# - At the memory cap the kernel OOM-kills the largest process, which usually
+#   surfaces as exit 137 or a Go package reported `signal: killed` (a symptom,
+#   not proof — see docs/BUILDBOX.md for how to confirm); OOMPolicy=continue
+#   keeps the rest running so the test runner reports which one died.
+# - With no reachable user systemd it exits 69 instead of running uncapped.
 set -euo pipefail
 (($#)) || { echo "usage: build2 <command> [args...]" >&2; exit 64; }
+readonly MEMORY_MAX=8G CPUS=4
 args=("$@")
 if [[ ${args[0]} == go && -n ${BB_JOBS:-} ]]; then
   for ((i=1; i<${#args[@]}; i++)); do
@@ -14,4 +25,45 @@ if [[ ${args[0]} == go && -n ${BB_JOBS:-} ]]; then
     esac
   done
 fi
-exec "${args[@]}"
+# Scripts the command runs (scripts/ui/lib.mjs, leak.test.mjs) call `build2` by
+# name; make it resolve to this shim, which then runs them inside this scope.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+case ":$PATH:" in *":$here:"*) ;; *) export PATH="$here:$PATH" ;; esac
+
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true)
+case "$cg" in */build2-*.scope | */build2-*.scope/*) exec "${args[@]}" ;; esac
+
+# Temp files go to disk-backed /tmp, never RAM-backed /dev/shm: tmpfs pages are
+# charged to the scope and cannot be swapped out, so leaked temp dirs eat the
+# cap. An explicit TMPDIR elsewhere (a build-box lane's tmp) is kept.
+case "${TMPDIR:-}" in
+  "" | /dev/shm | /dev/shm/*) TMPDIR="/tmp/build2-$(id -un)"; mkdir -p -m 700 "$TMPDIR"; export TMPDIR ;;
+esac
+
+# `just bb` runs commands under env -i; point systemctl at the user manager.
+uid=$(id -u)
+[[ -n ${XDG_RUNTIME_DIR:-} || ! -d /run/user/$uid ]] || export XDG_RUNTIME_DIR=/run/user/$uid
+[[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || ! -S ${XDG_RUNTIME_DIR:-/nonexistent}/bus ]] \
+  || export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+if ! command -v systemd-run >/dev/null 2>&1 \
+  || ! host=$(systemctl --user show -p FragmentPath -p MemoryMax -p CPUQuotaPerSecUSec agent-build.slice 2>/dev/null); then
+  echo "build2: no user systemd, so the ${MEMORY_MAX}/${CPUS}-CPU cap cannot be applied; refusing to run uncapped" >&2
+  exit 69
+fi
+# Every slice name reports LoadState=loaded, so detect the host's shared slice by
+# a unit file or a limit set on it (set-property leaves FragmentPath empty).
+slice=()
+if grep -Eq '^FragmentPath=.|^MemoryMax=[0-9]|^CPUQuotaPerSecUSec=[0-9]' <<<"$host"; then
+  slice=(--slice=agent-build.slice)
+fi
+# --expand-environment=no needs systemd 254+; older systemd-run rejects the
+# flag outright, and never expanded $VAR in arguments anyway (expansion became
+# the default only when the flag was added), so the flag is passed only where
+# it exists. A reachable user manager says nothing about the version.
+expand=()
+if systemd-run --help 2>/dev/null | grep -q -- '--expand-environment'; then
+  expand=(--expand-environment=no)
+fi
+exec systemd-run --user --scope --quiet --collect "${expand[@]}" "${slice[@]}" --unit="build2-$$-$RANDOM" \
+  -p MemoryMax="$MEMORY_MAX" -p MemorySwapMax=0 -p CPUQuota="$((CPUS * 100))%" -p OOMPolicy=continue \
+  -- "${args[@]}"
