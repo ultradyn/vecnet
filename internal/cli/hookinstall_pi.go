@@ -109,7 +109,7 @@ const piExtensionTemplate = piExtensionMarker + `
 // (pi -p) and JSON mode (pi --mode json) never bind or receive anything.
 // Docs: docs/connectors/pi.md in the vecnet repository.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const VECNET = @CONFIG@;
@@ -147,6 +147,7 @@ const getHandoff = (key) => {
 // re-imports the module and loses the in-memory handoff. Entries expire
 // like the in-memory ones, and expired sidecars for this profile are swept
 // when one is written, so abandoned switches cannot pin files either.
+const SIDECAR_MAX_BYTES = 1024 * 1024;
 const sidecarOf = (sessionFile) => sessionFile + ".vecnet-" + PROFILE + ".pending.json";
 
 const messagesOf = (entry) =>
@@ -159,32 +160,67 @@ const messagesOf = (entry) =>
 const writeSidecar = (sessionFile, messages) => {
   if (!sessionFile || messages.length === 0) return;
   const path = sidecarOf(sessionFile);
+  let tmp, fd;
   try {
+    const data = JSON.stringify({ at: Date.now(), messages });
+    if (Buffer.byteLength(data) > SIDECAR_MAX_BYTES) return;
     const dir = dirname(sessionFile);
     for (const name of readdirSync(dir)) {
       if (!name.endsWith(".vecnet-" + PROFILE + ".pending.json")) continue;
       const other = join(dir, name);
       try {
-        if (Date.now() - statSync(other).mtimeMs > HANDOFF_TTL_MS) unlinkSync(other);
+        const st = lstatSync(other);
+        if (st.isFile() && Date.now() - st.mtimeMs > HANDOFF_TTL_MS) unlinkSync(other);
       } catch {}
     }
-    const tmp = path + "." + process.pid + ".tmp";
-    writeFileSync(tmp, JSON.stringify({ at: Date.now(), messages }));
+    const candidate = path + "." + process.pid + ".tmp";
+    fd = openSync(candidate, "wx", 0o600);
+    tmp = candidate;
+    writeFileSync(fd, data);
+    closeSync(fd);
+    fd = undefined;
     renameSync(tmp, path);
-  } catch {}
+    tmp = undefined;
+  } catch {
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    if (tmp !== undefined) { try { unlinkSync(tmp); } catch {} }
+  }
 };
 
-const takeSidecar = (sessionFile) => {
+const readSidecar = (sessionFile, consume = true) => {
   if (!sessionFile) return [];
   const path = sidecarOf(sessionFile);
+  let fd;
   try {
-    if (!existsSync(path)) return [];
-    const entry = JSON.parse(readFileSync(path, "utf8"));
-    unlinkSync(path);
-    if (Date.now() - entry.at > HANDOFF_TTL_MS) return [];
+    // Check the path before opening (also on Windows, where Node does not
+    // expose O_NOFOLLOW), then verify the opened file before reading it.
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isFile()) return [];
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.ino !== before.ino || st.dev !== before.dev || st.size > SIDECAR_MAX_BYTES) return [];
+    // Cap reads even if the file grows beyond the size reported by fstat.
+    const buf = Buffer.alloc(Number(st.size) + 1);
+    let size = 0;
+    while (size < buf.length) {
+      const n = readSync(fd, buf, size, buf.length - size, null);
+      if (n === 0) break;
+      size += n;
+    }
+    if (size !== Number(st.size)) return [];
+    closeSync(fd);
+    fd = undefined;
+    const after = lstatSync(path, { bigint: true });
+    if (!after.isFile() || after.ino !== st.ino || after.dev !== st.dev) return [];
+    if (consume) unlinkSync(path);
+    const entry = JSON.parse(buf.toString("utf8", 0, size));
+    if (!Number.isFinite(entry?.at) || Date.now() - entry.at > HANDOFF_TTL_MS) return [];
     return messagesOf(entry);
   } catch {
     return [];
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
   }
 };
 
@@ -199,17 +235,17 @@ function runHook(event, ctx) {
       mode: String(ctx.mode ?? ""),
     }) + "\n";
   } catch {
-    return Promise.resolve("");
+    return Promise.resolve({});
   }
   return new Promise((resolve) => {
     let out = "";
     let settled = false;
     let timer;
-    const finish = (text) => {
+    const finish = (result = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(text);
+      resolve(result);
     };
     let child;
     try {
@@ -219,22 +255,26 @@ function runHook(event, ctx) {
         windowsHide: true,
       });
     } catch {
-      finish("");
+      finish();
       return;
     }
     timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      finish("");
+      finish();
     }, TIMEOUT_MS);
-    child.on("error", () => finish(""));
+    child.on("error", () => finish());
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { out += chunk; });
-    child.on("close", () => {
+    child.on("close", (code) => {
+      if (code !== 0) { finish(); return; }
       try {
         const parsed = JSON.parse(out);
-        finish(typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "");
+        finish({
+          text: typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "",
+          admitted: parsed?.admitted === true,
+        });
       } catch {
-        finish("");
+        finish();
       }
     });
     child.stdin.on("error", () => {});
@@ -294,6 +334,11 @@ const remember = (key, messages) => {
 export default function vecnetHook(pi) {
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user" || !interactive(ctx)) return;
+    const { text = "", admitted } = await runHook("user-prompt", ctx);
+    if (!admitted) {
+      if (text) return { message: { customType: "vecnet", content: text, display: true } };
+      return;
+    }
     // Deliveries carried across a session switch wait for exactly this
     // session — in the module's memory, or in the durable sidecar a quit or
     // /reload of a never-prompted session left beside its session file;
@@ -316,9 +361,8 @@ export default function vecnetHook(pi) {
     };
     addCarried(getHandoff(key)?.messages ?? []);
     handoff.delete(key);
-    addCarried(takeSidecar(key));
+    addCarried(readSidecar(key));
     const carriedText = carried.map((m) => m.content).join("\n");
-    const text = await runHook("user-prompt", ctx);
     const content = carriedText && text ? carriedText + "\n" + text : carriedText || text;
     if (!content) return;
     return { message: { customType: "vecnet", content, display: true } };
@@ -331,7 +375,7 @@ export default function vecnetHook(pi) {
   pi.on("tool_execution_end", (_event, ctx) => {
     if (inFlight || shuttingDown || !interactive(ctx)) return;
     inFlight = runHook("post-tool", ctx)
-      .then((text) => {
+      .then(({ text }) => {
         if (!text) return;
         const id = process.pid + "-" + Date.now() + "-" + (++seq);
         const message = { customType: "vecnet", content: text, display: true, details: { vecnetSteer: id } };
@@ -388,36 +432,34 @@ export default function vecnetHook(pi) {
       // whatever continues, not to the abandoned file, so it is carried too.
       const from = sessionFileOf(ctx);
       const to = String(event?.targetSessionFile ?? "");
-      const messages = [...(getHandoff(from)?.messages ?? []), ...takeSidecar(from), ...pending.values()];
+      const messages = [...(getHandoff(from)?.messages ?? []), ...readSidecar(from), ...pending.values()];
       pending.clear();
       handoff.delete(from);
       remember(to, messages);
       return;
     }
-    // Reload or quit: this session file itself continues, so store what the
-    // session never saw — reconciled with the entries already in it, so a
-    // delivery stored while idle is not sent twice — together with anything
-    // carried for this session, which after a quit has no other carrier.
+    // Only this session's own post-tool deliveries can go directly into its
+    // transcript. Carried text must still pass the prompt admission check,
+    // even if a refused prompt has since created the transcript.
     const seen = seenIds(ctx);
     const key = sessionFileOf(ctx);
-    const carried = [...(getHandoff(key)?.messages ?? []), ...takeSidecar(key)];
-    handoff.delete(key);
-    const store = [];
-    for (const message of [...pending.values(), ...carried]) {
-      if (!seen.has(message?.details?.vecnetSteer) && !store.some((m) => m.details.vecnetSteer === message.details.vecnetSteer)) {
-        store.push(message);
-      }
-    }
+    const store = [...pending.values()].filter((m) => !seen.has(m.details.vecnetSteer));
     pending.clear();
-    if (store.length > 0 && !existsSync(key)) {
-      // pi has not written this session a transcript yet — it creates the
-      // file only once the session holds a user or assistant entry — so
-      // sendMessage's entries would stay in memory and die with the
-      // process. Keep them beside the session file instead; the session
-      // that finally opens it returns them on its first prompt.
-      writeSidecar(key, store);
-      return;
+    if (key) {
+      const durable = !existsSync(key);
+      const carried = getHandoff(key)?.messages ?? [];
+      const toPersist = [...carried, ...(durable ? store : [])];
+      if (toPersist.length > 0) {
+        const merged = new Map();
+        for (const message of [...toPersist, ...readSidecar(key, false)]) {
+          if (!seen.has(message.details.vecnetSteer)) merged.set(message.details.vecnetSteer, message);
+        }
+        writeSidecar(key, [...merged.values()]);
+      }
+      handoff.delete(key);
+      if (durable) return;
     }
+    // Fileless sessions retain their in-memory SessionManager on reload.
     for (const message of store) {
       try { pi.sendMessage(message); } catch {}
     }
@@ -587,7 +629,7 @@ func (a *app) installPiHooks(o opts, bin, profile string) error {
 		}
 	}
 	if others := piOtherProfiles(filepath.Dir(path), profile); len(others) > 0 {
-		a.warn("%s already has vecnet extensions for profile(s) %s; every pi session that loads them runs all of them. Session binding keeps each profile's deliveries in one session, and a session that runs several profiles' hooks binds none of them until its agent runs `vecnet hook rebind --profile P`. Launch each session with its own profile, e.g. VECNET_PROFILE=%s pi, so the other profiles' hooks stay silent there", filepath.Dir(path), strings.Join(others, ", "), profile)
+		a.warn("%s already has vecnet extensions for profile(s) %s; every pi session that loads them runs all of them. Session binding keeps each profile's deliveries in one session, and a session that runs several profiles' hooks binds none of them until its agent runs `vecnet hook rebind --client pi --profile P`. Launch each session with its own profile, e.g. VECNET_PROFILE=%s pi, so the other profiles' hooks stay silent there", filepath.Dir(path), strings.Join(others, ", "), profile)
 	}
 	body, err := renderPiExtension(bin, profile, a.getenv)
 	if err != nil {

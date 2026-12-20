@@ -423,7 +423,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	if agy {
 		encode = func(_, context string) []byte { return agyHookOutput(context) }
 	} else if pi {
-		encode = func(_, context string) []byte { return piHookOutput(context) }
+		encode = func(_, context string) []byte { return piHookOutput(context, true) }
 	}
 	raw, e := hookStdin(a.stdin)
 	var session string
@@ -539,6 +539,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		mcp = m
 	}
 	hint := newHookHintMCP(name, a.as, a.getenv("VECNET_CONFIG"), mcp)
+	if pi {
+		hint.rebind += " --client pi"
+	}
 	path, e := statePath(a.getenv, name, a.as)
 	if e != nil {
 		return hookResult{}
@@ -614,6 +617,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				return errHookForeign // already told: leave the state untouched
 			}
 			// The notice record commits only if the notice was written.
+			if pi {
+				return publish(piHookOutput(notice, false))
+			}
 			return publish(encode(event, notice))
 		case admitBound:
 			if agy {
@@ -666,7 +672,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// Publish the complete output before the transaction commits. An error
 	// (including expiry) aborts the commit, so the next run shows it again.
 	finish := func(s *hookState) error {
-		if output != "" {
+		if output != "" || (pi && owner.prompt) {
 			if err := publish(encode(event, output)); err != nil {
 				return err
 			}

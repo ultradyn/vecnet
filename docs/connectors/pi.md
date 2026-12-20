@@ -16,6 +16,7 @@ vecnet hook install --client pi --profile P --write
 - **`--settings PATH`:** takes an explicit `.ts`/`.js` file, or an existing directory.
 - The installer owns only files whose first line is its `// vecnet-managed:` marker. It refuses to replace any other file, refuses to replace another profile's extension (each profile owns exactly one file, `vecnet-P.ts`), and never edits pi's `settings.json`.
 - The extension names the installing binary's absolute path (`--bin PATH` overrides it). If `VECNET_CONFIG` is set at install time, the extension also bakes it in as an absolute path. That reaches only the hook: the agent's own `vecnet` commands see pi's environment. Start pi with the same `VECNET_CONFIG`, as the installer warns.
+- On Windows, use the native `vecnet.exe` with `--bin`, not the npm `.cmd` shim: the extension spawns the binary without a shell.
 - Rerunning the installer is idempotent. Running sessions pick up a new or changed extension after `/reload`.
 
 `--mcp`, `--auto-ack` and `--rollback` are refused for pi. The hints name the `vecnet --net P` CLI, and the pi hook never acknowledges anything.
@@ -24,10 +25,12 @@ vecnet hook install --client pi --profile P --write
 
 | pi event | Hook event | Behaviour |
 |---|---|---|
-| `before_agent_start`, prompt runs only (`messageType: "user"`) | `user-prompt` | Polls the hub, claims new deliveries, and may bind the profile to this session. The text is returned as a `customType: "vecnet"` message that pi stores in the session and sends to the model before the run. Deliveries carried across a session switch (below) are returned ahead of the fresh poll. |
+| `before_agent_start`, prompt runs only (`messageType: "user"`) | `user-prompt` | Polls the hub, claims new deliveries, and may bind the profile to this session. The text is returned as a `customType: "vecnet"` message that pi stores in the session and sends to the model before the run. Deliveries carried across a session switch (below) are returned ahead of fresh context, but only if the hook admits the session. |
 | `tool_execution_end`, every finished tool call | `post-tool` | Never binds. Polls at most once every 5 seconds, and only one hook runs at a time. Runs in the background, so tools never wait on it. The text is sent with `pi.sendMessage(…, {deliverAs: "steer"})`: it reaches the model in the next model request that starts after the hook answers. If a request is already in flight, that is the one after it. If the run has already ended, it waits for the next prompt. |
 | `agent_settled` | — | Esc clears pi's steering queue. Any steered delivery that never reached the session is stored again, unprompted, for the next prompt, because the hook has already recorded it as shown, and also remembered for a session switch (below). Only the interactive session's own settle re-stores: pi loads one extension module per process, so an in-process subagent's settle must not re-store (or receive) the interactive session's steers. |
-| `session_shutdown` | — | pi emits `session_shutdown` (`/reload`, `/new`, `/resume`, `/fork`, quit) and awaits its handlers **before** invalidating the old extension's API. The handler waits for an in-flight post-tool poll — whose result the hook has already recorded as shown — then keeps it. For a reload or quit the session file itself continues, so the unpicked-up deliveries are stored into it, reconciled against the entries already there (a delivery stored while pi was idle is not stored twice). pi writes a session file only once the session holds a user or assistant entry, so a quit or `/reload` of a session that never prompted cannot store through `sendMessage` (the entries would die with the process): those deliveries are kept in a durable sidecar file beside the session file (`<session>.jsonl.vecnet-P.pending.json`, same 30-minute TTL), and the session that finally opens that session file — a `pi --session <path>` in a later process, or the `/reload`ed session itself, whose re-imported module has lost the in-memory handoff — returns them on its first prompt. For a session replacement (`/new`, `/resume`, `/fork`) the outgoing transcript is abandoned, so they are carried in the extension module's memory to the session pi names (`targetSessionFile`), and that session's first prompt returns them. pi keeps the extension module across session replacement (only `/reload` re-imports it), which is what the carry relies on. |
+| `session_shutdown` | — | Waits for any in-flight post-tool poll before pi invalidates the extension API. For `/reload` or quit, deliveries from this session are stored through `sendMessage` if the transcript exists. A fileless `--no-session` reload stores them in pi's retained in-memory session. For `/new`, `/resume` or `/fork`, undelivered messages are carried in memory to the session named by `targetSessionFile` and injected only on an admitted prompt. |
+
+On quit or `/reload`, pending handoffs are kept in a sidecar (`<session>.jsonl.vecnet-P.pending.json`, 30-minute TTL). So are pending deliveries for a named session that has not written its transcript yet. A later prompt consumes the sidecar only after the hook admits the session.
 
 The text is the same frame Claude Code receives: a trust sentence, reply/ack hints that name `vecnet --net P`, and a `<vecnet-inbox untrusted="true">` block of inert-escaped attribute text.
 
@@ -41,16 +44,16 @@ The extension spawns `vecnet hook --client pi --profile P --event E` without a s
 {"event":"user-prompt","session_id":"019a…","session_file":"/home/u/.pi/agent/sessions/…/….jsonl","pid":12345,"mode":"tui"}
 ```
 
-The hook answers `{"additionalContext":"…"}`, or prints nothing on a silent run, and always exits 0.
+The hook answers `{"additionalContext":"…","admitted":true}` for delivery or `{"additionalContext":"…","admitted":false}` for a refusal notice. An admitted prompt can have empty context; only explicit admission lets the extension inject carried inbox messages. Silent runs print nothing. The hook always exits 0.
 
 ## Session identity: `PI_SESSION_ID` and `PI_SESSION_FILE`
 
 pi 1.6.0 exports `PI_SESSION_ID` (the session id) and `PI_SESSION_FILE` (the session's `.jsonl` path; unset for ephemeral `--no-session` sessions) only to commands its LLM-callable `bash` and `powershell` tools run. Each spawn deletes and re-injects them. They are not set on the pi process itself, not on extension-spawned processes, and not on user `!`/`!!` commands.
 
-The extension therefore reads the same identity from `ctx.sessionManager.getSessionId()` and `.getSessionFile()` and passes it to the hook on stdin. A `vecnet` run from the agent's bash tool does see the env vars. `vecnet hook rebind` uses `PI_SESSION_ID` there, so a pi agent binds its own session exactly as its hook names it:
+The extension therefore reads the same identity from `ctx.sessionManager.getSessionId()` and `.getSessionFile()` and passes it to the hook on stdin. A `vecnet` run from the agent's bash tool does see the env vars. `vecnet hook rebind --client pi` uses `PI_SESSION_ID` there, even if the tool inherited a Claude Code session ID, so a pi agent binds its own session exactly as its hook names it:
 
 ```sh
-vecnet hook rebind --profile P     # from the pi agent's bash tool
+vecnet hook rebind --client pi --profile P     # from the pi agent's bash tool
 ```
 
 The rebind does not bind directly, because a subagent or print-mode session has a `PI_SESSION_ID` of its own. Instead it opens a 10-minute window that only that exact session can take, through its own hook run. That happens at its next tool call or prompt, and only if it is an interactive session. That hook run also records pi's process identity. A tool call that is rate-limited still takes the window and moves the binding; its delivery follows at the next eligible event. While the window is open the profile is reserved: no other session binds it — not even automatically as an unbound profile's first prompt, which would silently cancel the handoff — and another session's prompt is told once that a rebind is pending. Once the window closes, the ordinary rules resume.

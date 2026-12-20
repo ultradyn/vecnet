@@ -100,8 +100,8 @@ messaging:
        private local installation inventory; forgetting leaves hooks and ownership intact
   repair [--status] [--json]
        reconcile all registered managed files/runtime and retry pending enrollment; --status reads the last result
-  hook rebind [--profile P]
-       bind the profile's hook to this Claude Code session (run from its Bash tool)
+  hook rebind [--profile P] [--client pi|claude]
+       hand off the profile's hook to this agent session (run from its tool)
   codex bind [--thread UUID] [--codex-home DIR] [--ttl DUR] [--idle-dormant DUR] [--attended] [--renew]
        [--expect-generation GENERATION]; thread defaults to CODEX_THREAD_ID; handoff requires expected generation
        opt in to app-server delivery; ttl defaults to 24h (1h–168h); unattended needs -a never or auto reviewer

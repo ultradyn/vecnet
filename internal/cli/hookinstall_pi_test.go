@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -354,7 +356,9 @@ func piExtensionLab(t *testing.T, script, harness string) string {
 	if err := os.WriteFile(file, []byte(harness), 0644); err != nil {
 		t.Fatal(err)
 	}
-	run, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", file, ext).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	run, err := exec.CommandContext(ctx, node, "--experimental-strip-types", "--no-warnings", file, ext).CombinedOutput()
 	if err != nil {
 		t.Fatalf("harness: %v %s", err, run)
 	}
@@ -370,8 +374,11 @@ func piExtensionLab(t *testing.T, script, harness string) string {
 func TestHookInstallPiExtensionShutdownDrain(t *testing.T) {
 	// The reply is delayed, so the post-tool poll is still running when the
 	// run settles and session_shutdown fires.
-	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
-	run := piExtensionLab(t, script, `
+	script := "#!/bin/sh\nsleep 0.4\nprintf '{\"admitted\":true,\"additionalContext\":\"inbox for post-tool\"}\\n'\n"
+	for _, tc := range []struct{ name, sessionFile string }{{"persisted", "file"}, {"fileless", "undefined"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionFile := tc.sessionFile
+			run := piExtensionLab(t, script, `
 import { pathToFileURL } from "node:url";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -389,7 +396,7 @@ const entries = [];
 // The session ran and aborted a turn, so pi has written its transcript.
 const file = join(mkdtempSync(join(tmpdir(), "vecnet-drain-")), "sess-1.jsonl");
 writeFileSync(file, "{\"type\":\"session\"}\n");
-const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => file, getEntries: () => entries } });
+const ctx = (mode) => ({ mode, sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => `+sessionFile+`, getEntries: () => entries } });
 // A tool ends; the poll is still in flight when the run settles, so the
 // settle has nothing pending.
 handlers.tool_execution_end({}, ctx("tui"));
@@ -403,18 +410,20 @@ stale = true;
 await new Promise((r) => setTimeout(r, 700));
 console.log(JSON.stringify(sent));
 `)
-	var sent [][]map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &sent); err != nil {
-		t.Fatalf("harness output %q: %v", run, err)
-	}
-	if len(sent) != 1 {
-		t.Fatalf("drain sent %d messages: %v", len(sent), sent)
-	}
-	if sent[0][0]["content"] != "inbox for post-tool" || sent[0][0]["customType"] != "vecnet" || sent[0][1] != nil {
-		t.Fatalf("drained message=%v", sent)
-	}
-	if sent[0][0]["details"] == nil || sent[0][0]["details"].(map[string]any)["vecnetSteer"] == nil {
-		t.Fatalf("drained message lost its steer id: %v", sent)
+			var sent [][]map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace([]byte(run)), &sent); err != nil {
+				t.Fatalf("harness output %q: %v", run, err)
+			}
+			if len(sent) != 1 {
+				t.Fatalf("drain sent %d messages: %v", len(sent), sent)
+			}
+			if sent[0][0]["content"] != "inbox for post-tool" || sent[0][0]["customType"] != "vecnet" || sent[0][1] != nil {
+				t.Fatalf("drained message=%v", sent)
+			}
+			if sent[0][0]["details"] == nil || sent[0][0]["details"].(map[string]any)["vecnetSteer"] == nil {
+				t.Fatalf("drained message lost its steer id: %v", sent)
+			}
+		})
 	}
 }
 
@@ -440,7 +449,7 @@ func TestHookInstallPiExtensionRuns(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls.log")
 	fake := filepath.Join(dir, "fake-vecnet")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\nprintf 'ENV %s\\n' \"$VECNET_CONFIG\" >> " + log + "\ncat >> " + log + "\nprintf '{\"additionalContext\":\"inbox for %s\"}\\n' \"$7\"\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\nprintf 'ENV %s\\n' \"$VECNET_CONFIG\" >> " + log + "\ncat >> " + log + "\nprintf '{\"admitted\":true,\"additionalContext\":\"inbox for %s\"}\\n' \"$7\"\n"
 	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +552,7 @@ console.log(JSON.stringify(results));
 // delivery twice. The settle's re-store is likewise an entry, so the next
 // prompt's pickup of the remembered handoff drops it.
 func TestHookInstallPiExtensionReloadNoDuplicate(t *testing.T) {
-	script := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	script := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"admitted\":true,\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"admitted\":true,\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
 	run := piExtensionLab(t, script, `
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[2]).href);
@@ -613,8 +622,8 @@ console.log(JSON.stringify({ sent: [...one.sent, ...two.sent], content: result?.
 // fresh process, or a /reload) returns it on its first prompt. Expired
 // handoffs, in memory and on disk, are never delivered.
 func TestHookInstallPiExtensionSessionReplacement(t *testing.T) {
-	delayed := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then sleep 0.4; printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
-	fast := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	delayed := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then sleep 0.4; printf '{\"admitted\":true,\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"admitted\":true,\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
+	fast := "#!/bin/sh\nif [ \"$7\" = \"post-tool\" ]; then printf '{\"admitted\":true,\"additionalContext\":\"inbox for post-tool\"}\\n'; else printf '{\"admitted\":true,\"additionalContext\":\"inbox for user-prompt\"}\\n'; fi\n"
 	wire := `
 import { pathToFileURL } from "node:url";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -788,6 +797,74 @@ console.log(JSON.stringify({ oldSent: one.sent, newSent: two.sent, persisted, co
 		if got.SidecarLeft {
 			t.Fatal("the sidecar was not consumed")
 		}
+	})
+	t.Run("carry waits for explicit admission", func(t *testing.T) {
+		script := `#!/bin/sh
+case "$7:$VECNET_TEST_PHASE" in
+post-tool:*) printf '{"additionalContext":"carried inbox","admitted":true}\n';;
+user-prompt:denied) printf '{"additionalContext":"reserved for another session","admitted":false}\n';;
+user-prompt:legacy) printf '{"additionalContext":"legacy response"}\n';;
+user-prompt:admitted) printf '{"additionalContext":"","admitted":true}\n';;
+esac
+`
+		piExtensionLab(t, script, wire+`
+const one = wire();
+one.handlers.tool_execution_end({}, ctx1("tui"));
+await replace(one);
+const sidecar = file2 + ".vecnet-p.pending.json";
+writeFileSync(sidecar, JSON.stringify({ at: Date.now(), messages: [{ customType: "vecnet", content: "durable inbox", display: true, details: { vecnetSteer: "durable" } }] }));
+const two = wire();
+const prompt = async (phase, want, instance = two) => {
+  process.env.VECNET_TEST_PHASE = phase;
+  const response = await instance.handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+  const got = response?.message?.content;
+  if (got !== want) throw new Error(phase + ": unexpected context: " + JSON.stringify(got));
+};
+await prompt("denied", "reserved for another session");
+await prompt("silent", undefined);
+await prompt("legacy", "legacy response");
+if (!existsSync(sidecar)) throw new Error("denied prompt consumed sidecar");
+// A denied prompt can have created the transcript. Reload must not stash
+// unauthorized carry there, where pi would include it in the next prompt.
+writeFileSync(file2, "{}");
+await two.handlers.session_shutdown({ reason: "reload" }, ctx2("tui"));
+if (two.sent.length) throw new Error("reload stored unadmitted carry");
+const three = wire();
+await prompt("admitted", "carried inbox\ndurable inbox", three);
+await prompt("admitted", undefined, three);
+if (existsSync(sidecar)) throw new Error("admitted prompt did not consume sidecar");
+`)
+	})
+	t.Run("rejects malformed sidecars without reading their contents", func(t *testing.T) {
+		piExtensionLab(t, fast, wire+`
+import { symlinkSync, unlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+const sidecar = file2 + ".vecnet-p.pending.json";
+const entry = JSON.stringify({ at: Date.now(), messages: [{ customType: "vecnet", content: "must not deliver", details: { vecnetSteer: "malformed" } }] });
+const target = join(dir, "other.json");
+const prompt = async () => {
+  const result = await wire().handlers.before_agent_start({ messageType: "user" }, ctx2("tui"));
+  if (result?.message?.content !== "inbox for user-prompt") throw new Error("malformed sidecar delivered: " + result?.message?.content);
+};
+execFileSync("mkfifo", [sidecar]);
+try {
+  await prompt();
+  await wire().handlers.session_shutdown({ reason: "quit" }, ctx2("tui"));
+  await wire().handlers.session_shutdown({ reason: "new", targetSessionFile: file1 }, ctx2("tui"));
+} finally {
+  if (existsSync(sidecar)) unlinkSync(sidecar);
+}
+writeFileSync(target, entry);
+symlinkSync(target, sidecar);
+await prompt();
+if (readFileSync(target, "utf8") !== entry) throw new Error("symlink target changed");
+if (existsSync(sidecar)) unlinkSync(sidecar);
+writeFileSync(sidecar, entry);
+// Sparse oversized file that is still valid JSON (trailing spaces).
+import { appendFileSync } from "node:fs";
+appendFileSync(sidecar, " ".repeat(2 * 1024 * 1024));
+await prompt();
+`)
 	})
 	t.Run("an expired handoff is not delivered", func(t *testing.T) {
 		run := piExtensionLab(t, fast, wire+`

@@ -17,12 +17,33 @@ func (a *app) cmdHookRebind(args []string) error {
 	if isCodexEnvironment(a.getenv) {
 		return usageErr("Codex does not use next-hook rebind; use vecnet codex bind with an exact thread and --expect-generation for an ownership handoff")
 	}
-	o, err := parseFlags("hook rebind", args, map[string]flagKind{"profile": strFlag})
+	o, err := parseFlags("hook rebind", args, map[string]flagKind{"profile": strFlag, "client": strFlag})
 	if err != nil {
 		return err
 	}
 	if len(o.pos) != 0 {
-		return usageErr("usage: vecnet hook rebind [--profile P]")
+		return usageErr("usage: vecnet hook rebind [--profile P] [--client pi|claude]")
+	}
+	// pi exports PI_SESSION_ID to its tool, which may also inherit a
+	// Claude session ID. Select the host before connecting or changing state.
+	// Pi never binds directly: only the named session's interactive hook can
+	// take the window and record its process identity.
+	session := hookSession(a.getenv("CLAUDE_CODE_SESSION_ID"))
+	piSession := hookSession(a.getenv("PI_SESSION_ID"))
+	switch o.str("client") {
+	case "pi":
+		if piSession == "" {
+			return usageErr("hook rebind --client pi: PI_SESSION_ID is not set; run from the pi agent's tool")
+		}
+		session = ""
+	case "claude":
+		piSession = ""
+	case "":
+		if session != "" && piSession != "" {
+			return usageErr("hook rebind: both PI_SESSION_ID and CLAUDE_CODE_SESSION_ID are set; choose --client pi or --client claude")
+		}
+	default:
+		return usageErr("hook rebind: --client must be pi or claude")
 	}
 	if o.has("profile") {
 		a.net = o.str("profile")
@@ -58,16 +79,6 @@ func (a *app) cmdHookRebind(args []string) error {
 	sp, err := statePath(a.getenv, name, a.as)
 	if err != nil {
 		return err
-	}
-	// pi exports PI_SESSION_ID to its bash tool only. A pi subagent or
-	// print-mode session has a PI_SESSION_ID of its own that can never
-	// claim, so a pi rebind never binds directly: it opens a window only
-	// that session's admitted hook run may take (hook_pi.go admits only
-	// interactive sessions), and that run also carries pi's process.
-	session := hookSession(a.getenv("CLAUDE_CODE_SESSION_ID"))
-	piSession := ""
-	if session == "" {
-		piSession = hookSession(a.getenv("PI_SESSION_ID"))
 	}
 	now := hookNow()
 	var prev string

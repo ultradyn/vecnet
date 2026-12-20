@@ -37,11 +37,11 @@ func runPiHook(t *testing.T, env map[string]string, stdin string, args ...string
 }
 
 // piContextOf parses the hook's output: exactly one JSON object with exactly
-// one additionalContext string, on one line.
+// one additionalContext string and an admission boolean, on one line.
 func piContextOf(t *testing.T, out string) string {
 	t.Helper()
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(out), &top); err != nil || len(top) != 1 || top["additionalContext"] == nil || strings.Count(out, "\n") != 1 {
+	if err := json.Unmarshal([]byte(out), &top); err != nil || len(top) != 2 || (string(top["admitted"]) != "true" && string(top["admitted"]) != "false") || top["additionalContext"] == nil || strings.Count(out, "\n") != 1 {
 		t.Fatalf("pi output shape=%q err=%v", out, err)
 	}
 	var s string
@@ -98,7 +98,7 @@ func TestHookPiPostToolRateLimited(t *testing.T) {
 		t.Fatalf("rate-limited post-tool out=%q errs=%q polls=%d", out, errs, polls.Load())
 	}
 	out, _ = runPiHook(t, env, piStdin("user-prompt", piSess, "tui", 0), "--profile", "p")
-	if out != "" || polls.Load() != 3 {
+	if out != `{"additionalContext":"","admitted":true}`+"\n" || polls.Load() != 3 {
 		t.Fatalf("prompt after rate limit: out=%q polls=%d", out, polls.Load())
 	}
 }
@@ -294,8 +294,8 @@ func TestHookPiUnrelatedPIDNoTakeover(t *testing.T) {
 
 // pi's output encoder keeps inert's escapes as-is.
 func TestHookPiOutputShape(t *testing.T) {
-	got := string(piHookOutput(`a &lt;b&gt; "c"`))
-	if got != `{"additionalContext":"a &lt;b&gt; \"c\""}`+"\n" {
+	got := string(piHookOutput(`a &lt;b&gt; "c"`, true))
+	if got != `{"additionalContext":"a &lt;b&gt; \"c\"","admitted":true}`+"\n" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -347,7 +347,14 @@ func TestHookPiRebindRestrictedToSession(t *testing.T) {
 	noVecnetProfile(env)
 	seedSession(t, path, func(s *hookState) { boundTo("c1-root")(s); s.PollCursor = "e1.0" })
 	env["PI_SESSION_ID"] = "c2-target"
-	code, out, errs := runCLI(env, "hook", "rebind", "--profile", "p")
+	env["CLAUDE_CODE_SESSION_ID"] = "outer-claude"
+	if code, _, errs := runCLI(env, "hook", "rebind", "--profile", "p"); code == 0 || !strings.Contains(errs, "choose --client pi or --client claude") {
+		t.Fatalf("ambiguous rebind exit=%d errs=%q", code, errs)
+	}
+	if s := readHookState(t, path); s.Session != "c1-root" || s.RebindFor != "" {
+		t.Fatalf("ambiguous rebind changed the binding: %+v", s)
+	}
+	code, out, errs := runCLI(env, "hook", "rebind", "--client", "pi", "--profile", "p")
 	if code != 0 || !strings.Contains(out, "will bind to this pi session (c2-target) at its next hook run") {
 		t.Fatalf("exit=%d out=%q errs=%q", code, out, errs)
 	}
@@ -489,7 +496,7 @@ func TestHookPiRebindWindowNotStolen(t *testing.T) {
 		// The owner's /new prompt, same process: told the profile is
 		// reserved, never bound, never a poll, the handoff untouched.
 		out, errs = piRun(t, env, piStdin("user-prompt", "c1-new", "tui", os.Getpid()), "--profile p")
-		if ctx := piContextOf(t, out); !strings.Contains(ctx, "reserved for another session") || strings.Contains(ctx, "turn one") {
+		if ctx := piContextOf(t, out); !strings.Contains(ctx, "reserved for another session") || strings.Contains(ctx, "turn one") || !strings.Contains(ctx, "--client pi") || !strings.Contains(out, `"admitted":false`) {
 			t.Fatalf("owner /new took the window: %q", ctx)
 		}
 		if !strings.Contains(errs, "reserved for another session") {

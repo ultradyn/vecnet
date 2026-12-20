@@ -26,9 +26,9 @@ import (
 // children) and "print" (`pi -p`, and in-process pi-subagents sessions,
 // which pi binds with no mode and so defaults to print) are not.
 //
-// The output is {"additionalContext": TEXT}, or nothing on a silent run; the
-// extension injects TEXT as a custom message before the turn, or appends it
-// to the finished tool's result.
+// The output is {"additionalContext": TEXT, "admitted": BOOL}, or nothing
+// on a silent run. An admitted prompt can have no fresh text; the extension
+// may still inject messages it carried across a session switch.
 
 // piInput is the payload the installed extension writes on stdin.
 type piInput struct {
@@ -40,14 +40,15 @@ type piInput struct {
 }
 
 // piHookOutput encodes context for the installed pi extension.
-func piHookOutput(context string) []byte {
+func piHookOutput(context string, admitted bool) []byte {
 	var raw bytes.Buffer
 	encoder := json.NewEncoder(&raw)
 	// The context is already HTML-escaped by inert; keep those bytes.
 	encoder.SetEscapeHTML(false)
 	_ = encoder.Encode(struct {
 		AdditionalContext string `json:"additionalContext"`
-	}{context})
+		Admitted          bool   `json:"admitted"`
+	}{context, admitted})
 	return raw.Bytes()
 }
 
