@@ -48,7 +48,10 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // that never reached the session is stored again while idle.
 //
 // Only interactive sessions (ctx.mode tui or rpc) ever run the hook; it
-// refuses every other mode anyway (hook_pi.go).
+// refuses every other mode anyway (hook_pi.go). pi loads one extension
+// module per process, so an in-process subagent's session runs these same
+// handlers with its own ctx: the pending steers belong to the interactive
+// session alone, and only its own settle may re-store them.
 const piExtensionTemplate = piExtensionMarker + `
 //
 // vecnet inbox delivery for pi, profile @PROFILE@. New vecnet messages for the
@@ -145,7 +148,10 @@ export default function vecnetHook(pi) {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
-    if (pending.size === 0) return;
+    // pending belongs to the interactive session alone. A subagent sharing
+    // this module settles with its own ctx: reading its entries here would
+    // never prune, and re-storing would deliver into the subagent's session.
+    if (pending.size === 0 || !interactive(ctx)) return;
     try {
       for (const entry of ctx.sessionManager.getEntries()) {
         const id = entry?.type === "custom_message" ? entry.details?.vecnetSteer : undefined;
@@ -318,6 +324,11 @@ func (a *app) installPiHooks(o opts, bin, profile string) error {
 		if !bytes.HasPrefix(existing, []byte(piExtensionMarker+"\n")) {
 			return fmt.Errorf("hook install: %s exists and was not written by vecnet; move it aside or pass --settings with another path", path)
 		}
+		// The file is vecnet's, but for another profile: replacing it would
+		// silently end that profile's delivery. Each profile owns one file.
+		if other, ok := piExtensionProfile(existing); ok && other != profile {
+			return fmt.Errorf("hook install: %s is vecnet's extension for profile %s; profile %s's extension is %s; pass --settings with that file to write it", path, other, profile, piExtensionName(profile))
+		}
 		info, err := os.Stat(target)
 		if err != nil {
 			return err
@@ -346,6 +357,26 @@ func (a *app) installPiHooks(o opts, bin, profile string) error {
 	}
 	a.piAdvice(project)
 	return nil
+}
+
+// piExtensionProfile reports the profile a rendered extension belongs to:
+// the --profile value of its VECNET args. ok is false for a body that does
+// not positively name one, which is never refused as cross-profile.
+func piExtensionProfile(body []byte) (string, bool) {
+	i := bytes.Index(body, []byte("const VECNET = "))
+	if i < 0 {
+		return "", false
+	}
+	var cfg piExtensionConfig
+	if json.NewDecoder(bytes.NewReader(body[i+len("const VECNET = "):])).Decode(&cfg) != nil {
+		return "", false
+	}
+	for j := 0; j+1 < len(cfg.Args); j++ {
+		if cfg.Args[j] == "--profile" {
+			return cfg.Args[j+1], true
+		}
+	}
+	return "", false
 }
 
 // piOtherProfiles lists the profiles of other vecnet-managed extensions in

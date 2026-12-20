@@ -14,7 +14,7 @@ vecnet hook install --client pi --profile P --write
 - **Default target:** `./.pi/extensions/vecnet-P.ts`, under the current directory. pi loads project extensions only from the directory it starts in, and only once you trust the project (`/trust`, or `--approve` for one run). Inside a git repository the installer refuses a tracked target. Add the file to `.git/info/exclude` so your profile stays personal.
 - **`--global`:** writes `~/.pi/agent/extensions/vecnet-P.ts` instead, or `$PI_CODING_AGENT_DIR/extensions`. Every pi session on the machine then loads it.
 - **`--settings PATH`:** takes an explicit `.ts`/`.js` file, or an existing directory.
-- The installer owns only files whose first line is its `// vecnet-managed:` marker. It refuses to replace any other file and never edits pi's `settings.json`.
+- The installer owns only files whose first line is its `// vecnet-managed:` marker. It refuses to replace any other file, refuses to replace another profile's extension (each profile owns exactly one file, `vecnet-P.ts`), and never edits pi's `settings.json`.
 - The extension names the installing binary's absolute path (`--bin PATH` overrides it). If `VECNET_CONFIG` is set at install time, the extension also bakes it in as an absolute path. That reaches only the hook: the agent's own `vecnet` commands see pi's environment. Start pi with the same `VECNET_CONFIG`, as the installer warns.
 - Rerunning the installer is idempotent. Running sessions pick up a new or changed extension after `/reload`.
 
@@ -26,7 +26,7 @@ vecnet hook install --client pi --profile P --write
 |---|---|---|
 | `before_agent_start`, prompt runs only (`messageType: "user"`) | `user-prompt` | Polls the hub, claims new deliveries, and may bind the profile to this session. The text is returned as a `customType: "vecnet"` message that pi stores in the session and sends to the model before the run. |
 | `tool_execution_end`, every finished tool call | `post-tool` | Never binds. Polls at most once every 5 seconds, and only one hook runs at a time. Runs in the background, so tools never wait on it. The text is sent with `pi.sendMessage(…, {deliverAs: "steer"})`: it reaches the model in the next model request that starts after the hook answers. If a request is already in flight, that is the one after it. If the run has already ended, it waits for the next prompt. |
-| `agent_settled` | — | Esc clears pi's steering queue. Any steered delivery that never reached the session is stored again, unprompted, for the next prompt, because the hook has already recorded it as shown. |
+| `agent_settled` | — | Esc clears pi's steering queue. Any steered delivery that never reached the session is stored again, unprompted, for the next prompt, because the hook has already recorded it as shown. Only the interactive session's own settle re-stores: pi loads one extension module per process, so an in-process subagent's settle must not re-store (or receive) the interactive session's steers. |
 
 The text is the same frame Claude Code receives: a trust sentence, reply/ack hints that name `vecnet --net P`, and a `<vecnet-inbox untrusted="true">` block of inert-escaped attribute text.
 
@@ -71,6 +71,7 @@ Binding follows [PROTOCOL §13.9](../PROTOCOL.md#139-claude-code-hook-vecnet-hoo
 ## Not covered
 
 - **Waking an idle session** is not the hook's job. Use `vecnet watch --for-monitor` through your Monitor extension, as today.
+- **rpc-mode abort can double one delivery.** Esc in the TUI clears pi's steering queue, so the re-store is the only copy. An rpc abort does not clear it: a steer queued just before the abort is still delivered at the next prompt, and the re-store adds a second copy. The extension API cannot see pi's queue, so the hook always prefers duplicating a delivery over losing one.
 - **Windows:** the extension spawns the binary directly, so no shell quoting is involved. However, the end-to-end run and the parent-pid check were qualified on Linux only. On macOS and Windows, process identity relies on the direct parent alone.
 
 ## Qualification

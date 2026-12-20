@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -177,6 +178,31 @@ func TestHookInstallPiGlobalAndSettings(t *testing.T) {
 	}
 }
 
+// --settings pointing at another profile's extension never replaces it:
+// the marker makes it vecnet's file, but profile q would silently take over
+// profile p's delivery. Rerunning for the same profile stays idempotent.
+func TestHookInstallPiSettingsOtherProfileRefused(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	u, _ := piInstallRepo(t)
+	owned := filepath.Join(t.TempDir(), "vecnet-p.ts")
+	installRun(t, u, "--client", "pi", "--profile", "p", "--settings", owned, "--write")
+	before, _ := os.ReadFile(owned)
+	code, _, errs := u.run("hook", "install", "--bin", "vecnet", "--client", "pi", "--profile", "q", "--settings", owned, "--write")
+	if code == 0 || !strings.Contains(errs, "extension for profile p") || !strings.Contains(errs, "vecnet-q.ts") {
+		t.Fatalf("other profile: code=%d errs=%q", code, errs)
+	}
+	if after, _ := os.ReadFile(owned); !bytes.Equal(before, after) {
+		t.Fatal("other profile's extension replaced")
+	}
+	// Same profile through an explicit name stays idempotent.
+	_, errs = installRun(t, u, "--client", "pi", "--profile", "p", "--settings", owned, "--write")
+	if !strings.Contains(errs, "unchanged "+owned) {
+		t.Fatalf("rerun errs=%q", errs)
+	}
+}
+
 // A file the installer did not write is never replaced, and a tracked
 // project target is refused without --settings.
 func TestHookInstallPiRefusals(t *testing.T) {
@@ -267,8 +293,16 @@ results.custom = await handlers.before_agent_start({ messageType: "custom" }, ct
 handlers.tool_execution_end({}, ctx("tui"));
 handlers.tool_execution_end({}, ctx("tui")); // in flight: skipped
 await new Promise((r) => setTimeout(r, 1500));
+// An in-process subagent shares this module instance (pi loads one
+// extension module per process), so its settle runs the same handler with
+// its own ctx. A non-interactive settle must not re-store the interactive
+// session's pending steer into the subagent's session.
+handlers.agent_settled({}, ctx("print"));
+handlers.agent_settled({}, ctx("json"));
+results.afterSubagentSettles = sent.length;
 // The steer was discarded (Esc): it never became a session entry, so the
-// settle handler stores it again, without a delivery mode.
+// interactive session's settle handler stores it again, without a delivery
+// mode.
 handlers.agent_settled({ aborted: true }, ctx("tui"));
 // A second settle has nothing pending.
 handlers.agent_settled({}, ctx("tui"));
@@ -292,15 +326,19 @@ console.log(JSON.stringify(results));
 				Display             bool
 			}
 		}
-		Custom any
-		Print  any
-		Sent   [][]map[string]any
+		Custom               any
+		Print                any
+		AfterSubagentSettles int
+		Sent                 [][]map[string]any
 	}
 	if err := json.Unmarshal(run, &got); err != nil {
 		t.Fatalf("harness output %q: %v", run, err)
 	}
 	if got.Prompt.Message.CustomType != "vecnet" || got.Prompt.Message.Content != "inbox for user-prompt" || !got.Prompt.Message.Display || got.Custom != nil {
 		t.Fatalf("prompt=%+v custom=%v", got.Prompt, got.Custom)
+	}
+	if got.AfterSubagentSettles != 1 {
+		t.Fatalf("a non-interactive settle re-stored the steer: sent=%v", got.Sent)
 	}
 	if len(got.Sent) != 2 || got.Sent[0][0]["content"] != "inbox for post-tool" || got.Sent[0][1]["deliverAs"] != "steer" {
 		t.Fatalf("sent=%v", got.Sent)
