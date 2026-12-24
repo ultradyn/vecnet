@@ -2,6 +2,7 @@ package push_test
 
 import (
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -268,6 +269,115 @@ func TestMoveGivesRoutelessDeliveriesARoute(t *testing.T) {
 	hits := rcv.Hits()
 	if len(hits) != 1 || hits[0].Header.Get("webhook-id") != queued {
 		t.Errorf("the new principal's receiver got %d pushes, want only %s", len(hits), queued)
+	}
+}
+
+// A claim can lose its route and get another one while its push is still out.
+// If the push fails, or its worker died, the delivery goes out once more, on the
+// route its recipient has by then; if it was accepted, never again.
+func TestClaimWithoutARouteGetsTheNextOne(t *testing.T) {
+	ok := always(http.StatusOK)
+	// Each takes the recipient, a peer of p1 with p1's route, through a time
+	// without a route, and returns the route it ends with.
+	changes := map[string]func(f *fixture, p1, route string, rcv *receiver) (string, *receiver){
+		"moved away and back": func(f *fixture, p1, route string, rcv *receiver) (string, *receiver) {
+			p2, _ := f.env.NewPrincipal("p2")
+			f.move(f.b, p2)
+			f.move(f.b, p1)
+			return route, rcv
+		},
+		"moved on to a third principal": func(f *fixture, _, _ string, _ *receiver) (string, *receiver) {
+			p2, _ := f.env.NewPrincipal("p2")
+			p3, _ := f.env.NewPrincipal("p3")
+			next, rcv := f.routeTo("principal", p3, ok)
+			f.move(f.b, p2)
+			f.move(f.b, p3)
+			return next, rcv
+		},
+		"route removed, then moved": func(f *fixture, _, route string, _ *receiver) (string, *receiver) {
+			p2, _ := f.env.NewPrincipal("p2")
+			next, rcv := f.routeTo("principal", p2, ok)
+			f.removeRoute(route)
+			f.move(f.b, p2)
+			return next, rcv
+		},
+		"moved to a principal that gets a route later": func(f *fixture, _, _ string, _ *receiver) (string, *receiver) {
+			p2, _ := f.env.NewPrincipal("p2")
+			f.move(f.b, p2)
+			return f.routeTo("principal", p2, ok)
+		},
+		"archived while its route was replaced, then restored": func(f *fixture, p1, route string, _ *receiver) (string, *receiver) {
+			archive := func(archived bool) {
+				if err := f.env.Hub.SetPeerArchived(f.ctx, f.b, archived); err != nil {
+					f.t.Fatal(err)
+				}
+			}
+			archive(true)
+			f.removeRoute(route)
+			next, rcv := f.routeTo("principal", p1, ok)
+			archive(false)
+			if err := f.env.Hub.SetPeerDisabled(f.ctx, f.b, false); err != nil {
+				f.t.Fatal(err)
+			}
+			return next, rcv
+		},
+	}
+	ends := map[string]struct {
+		status int // 0: the worker died
+		pushes int // after the change
+	}{
+		"then refused":             {http.StatusServiceUnavailable, 1},
+		"then accepted":            {http.StatusOK, 0},
+		"claimed by a dead worker": {0, 1},
+	}
+	for changeName, change := range changes {
+		for endName, end := range ends {
+			t.Run(changeName+"/"+endName, func(t *testing.T) {
+				f := setup(t, nil)
+				p1, _ := f.env.NewPrincipal("p1")
+				f.peerOf(p1)
+				route, rcv := f.routeTo("principal", p1, ok)
+				dly := f.wake()
+				d := f.claim(dly)
+				claimed := f.row(dly)
+				// What EndDispatch leaves of a wake that a notification carried.
+				sent := f.wake()
+				f.exec(`UPDATE deliveries SET state = 'pushed', route_id = NULL WHERE dly_id = ?`, sent)
+
+				want, wantRcv := change(f, p1, route, rcv)
+				if got := f.routeOf(dly); got != want {
+					t.Errorf("the claim's route = %q, want %q", got, want)
+				}
+				if got := f.row(dly); !reflect.DeepEqual(got, claimed) {
+					t.Errorf("the claim changed from %+v to %+v, want its lease and attempt kept", claimed, got)
+				}
+				if end.status != 0 {
+					f.result(d, end.status)
+				}
+				for range 3 {
+					f.env.Now.Advance(time.Hour)
+					f.step()
+				}
+				if r := f.row(dly); r.State != "accepted" || r.Attempt != 1+end.pushes {
+					t.Errorf("delivery = %+v, want it accepted at attempt %d", r, 1+end.pushes)
+				}
+				if n := len(rcv.Hits()); rcv != wantRcv && n != 0 {
+					t.Errorf("the first route's receiver got %d pushes", n)
+				}
+				hits := wantRcv.Hits()
+				if len(hits) != end.pushes {
+					t.Errorf("the current receiver got %d pushes, want %d", len(hits), end.pushes)
+				}
+				for _, h := range hits {
+					if id := h.Header.Get("webhook-id"); id != dly {
+						t.Errorf("pushed %s, want only %s", id, dly)
+					}
+				}
+				if got := f.routeOf(sent); got != "" {
+					t.Errorf("a wake that was already sent got the route %q", got)
+				}
+			})
+		}
 	}
 }
 

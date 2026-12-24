@@ -464,7 +464,8 @@ func (s *server) adminListRoutes(w http.ResponseWriter, r *http.Request) {
 }
 
 // adminRemoveRoute is DELETE /v1/admin/routes/{id}: 204, or 404 for an
-// unknown route. Pending deliveries remain available through pull.
+// unknown route. Pending deliveries move to the route their recipient has
+// left; with none they remain available through pull.
 func (s *server) adminRemoveRoute(w http.ResponseWriter, r *http.Request) {
 	if err := readNoBody(r); err != nil {
 		writeError(w, err)

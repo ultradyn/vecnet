@@ -137,7 +137,7 @@ func (h *Hub) movePeer(ctx context.Context, tx *sql.Tx, peerID, prnID, actor str
 		`route_id IN (SELECT route_id FROM routes WHERE owner_kind = 'principal' AND owner_id = ?)`, oldPrn); err != nil {
 		return err
 	}
-	if err := routeQueuedWithout(ctx, tx, peerID, now); err != nil {
+	if err := routeWaiting(ctx, tx, peerID, now); err != nil {
 		return err
 	}
 	return audit.Record(ctx, tx, actor, "peer_move", []string{peerID, oldPrn, prnID}, nil)

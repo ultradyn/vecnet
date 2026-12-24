@@ -79,8 +79,9 @@ type newRoute struct {
 
 // insertRoute inserts r for an existing owner, makes it its peer's route (a
 // principal route: of every peer of the principal that has none), and hands
-// it the queued deliveries of those peers that have no route yet. An unknown
-// owner is 422 invalid_value. It returns the new id and its creation time.
+// it the queued and claimed deliveries of those peers that have no route yet.
+// An unknown owner is 422 invalid_value. It returns the new id and its creation
+// time.
 func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID, now string, err error) {
 	var one int
 	q := `SELECT 1 FROM peers WHERE peer_id = ?`
@@ -119,15 +120,11 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 	if err != nil {
 		return "", "", fmt.Errorf("hub: assign route: %w", err)
 	}
-	// Backfill: queued deliveries resolved at send time to no route
-	// (pull only) now push through the peer's route. So does a claim whose
-	// route was removed under it, if its push fails: it holds a lease. A
-	// pushed one without a lease is a reaction wake a notification has
-	// already carried (EndDispatch), and is not sent again.
+	// Backfill: deliveries resolved at send time to no route (pull only) now
+	// push through the peer's route.
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE deliveries SET route_id = (SELECT p.route_id FROM peers p WHERE p.peer_id = deliveries.recipient), updated_at = ?
-		 WHERE route_id IS NULL AND (state = 'queued' OR (state = 'pushed' AND next_attempt_at IS NOT NULL))
-		   AND recipient IN (SELECT peer_id FROM peers WHERE route_id = ?)`, now, routeID); err != nil {
+		 WHERE `+waitsForRoute+` AND recipient IN (SELECT peer_id FROM peers WHERE route_id = ?)`, now, routeID); err != nil {
 		return "", "", fmt.Errorf("hub: backfill route: %w", err)
 	}
 	if err := audit.Record(ctx, tx, "operator", "route_add", []string{routeID, r.ownerID},
@@ -181,20 +178,21 @@ func rerouteDeliveries(ctx context.Context, tx *sql.Tx, recipient, now, onRoute 
 	return nil
 }
 
-// routeQueuedWithout gives recipient's queued deliveries that have no route the
-// one recipient has now, if any. Pushed ones without a route are reaction wakes
-// that a notification has already carried (EndDispatch): they are not sent again.
-func routeQueuedWithout(ctx context.Context, tx *sql.Tx, recipient, now string) error {
+// waitsForRoute matches the deliveries without a route that take the next one
+// their recipient gets: those queued, and claims whose route went away, in case
+// their push fails. A claim holds a lease; a pushed delivery without one is a
+// reaction wake that a notification has already carried (EndDispatch), and is
+// not sent again.
+const waitsForRoute = `route_id IS NULL AND (state = 'queued' OR (state = 'pushed' AND next_attempt_at IS NOT NULL))`
+
+// routeWaiting gives recipient's deliveries that wait for a route the one it has
+// now, if any.
+func routeWaiting(ctx context.Context, tx *sql.Tx, recipient, now string) error {
 	route, _, err := routeFor(ctx, tx, recipient)
 	if err != nil || route == nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE deliveries SET route_id = ?, next_attempt_at = NULL, updated_at = ?
-		 WHERE recipient = ? AND state = 'queued' AND route_id IS NULL`, route, now, recipient); err != nil {
-		return fmt.Errorf("hub: route waiting deliveries: %w", err)
-	}
-	return nil
+	return rerouteDeliveries(ctx, tx, recipient, now, waitsForRoute)
 }
 
 // RouteInfo is one route as the operator sees it (GET /v1/admin/routes). It
