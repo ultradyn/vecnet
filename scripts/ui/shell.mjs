@@ -41,6 +41,28 @@ try {
       await p.locator('#login-form button').click();
       await p.locator('#conn.live').waitFor();
     };
+    await regression('a finished toast leaves the page, however long its text', true, async p => {
+      await p.setViewportSize({ width: 390, height: 844 });
+      await p.locator('#conn.live').waitFor();
+      for (const text of ['Downloaded ' + 'quarterly report '.repeat(12) + '.pdf', 'Downloaded ' + 'x'.repeat(189), 'Sent']) {
+        // One step in the page: a toast is up for 2.5 s, less than a slow box
+        // may take between two calls from here.
+        const { on, shown, gone } = await p.evaluate(async text => {
+          const { toast } = await import('./dom.js'), el = document.getElementById('toast');
+          const settled = () => Promise.all(el.getAnimations().map(a => a.finished));
+          const box = () => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, over: el.scrollWidth - el.clientWidth }; };
+          toast(text);
+          await settled();
+          const on = el.classList.contains('on'), shown = box();
+          while (el.classList.contains('on')) await new Promise(r => setTimeout(r, 50));
+          await settled();
+          return { on, shown, gone: box() };
+        }, text);
+        assert(on && shown.top === 18 && shown.left >= 0 && shown.right <= 390 && shown.over <= 0, `a ${text.length}-character toast does not fit: ${JSON.stringify(shown)}`);
+        // Its shadow reaches 40 px below it.
+        assert(gone.bottom <= -40, `a finished ${text.length}-character toast still ends at ${gone.bottom} px`);
+      }
+    });
     await regression('sign-out forgets drafts after unmount', true, async (p, q) => {
       await p.locator('#conn.live').waitFor();
       await p.evaluate(id => { location.hash = '#thread/' + id; }, demo.threads.hark);

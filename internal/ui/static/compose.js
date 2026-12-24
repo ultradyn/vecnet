@@ -12,10 +12,13 @@ import { markPriority, prioritySeg } from './prio.js';
 import { anyGrokbot, buildSend, canSend, composePriority, counter, draftOf, eligible, errorText, GROK_QUOTA_DETAIL, grokQuotaNote, INITIAL_PRIORITY, keepKey, keyFor, matches, priorityLocked, sendRefusal, shouldKeepDraft } from './compose-model.js';
 
 // A peer-page handoff is one-shot and replaces any draft kept on navigation.
-// Both live only in this module, never in browser storage.
-let handoff = null, kept = null;
+// failed holds sends refused after their form was left, oldest first. All of
+// them live only in this module, never in browser storage.
+let handoff = null, kept = null, failed = [];
+let era = 0; // changes at sign-out, so a late failure is not kept for the next sign-in
+let takeFailed = () => {}; // the open form's: fills it from failed while it is untouched
 export function prefill(draft) { handoff = draftOf(draft); }
-export function forgetDrafts() { handoff = kept = null; }
+export function forgetDrafts() { handoff = kept = null; failed = []; era++; }
 
 function randKey() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -24,14 +27,13 @@ function randKey() {
 
 export function mount(root, ctx) {
   const { api, store, me, nameOf, kindOf, peers, toast, nav } = ctx;
-  const prefilled = !!handoff, draft = handoff || kept;
+  const prefilled = !!handoff, draft = handoff || kept || failed.shift(), mountEra = era;
   handoff = kept = null;
-  const allowed = new Set(eligible(peers.get(), me).map(p => p.peer_id));
   const S = {
-    recipients: draft ? draft.recipients.filter(id => prefilled || allowed.has(id)) : [],
-    priority: draft ? draft.priority : INITIAL_PRIORITY,
-    priorityManual: prefilled || !!(draft && draft.priorityManual),
-    pending: draft && draft.pending || null, // unchanged retries keep their key across navigation too
+    recipients: [],
+    priority: INITIAL_PRIORITY,
+    priorityManual: false,
+    pending: null,
     sending: false,
     sent: false,
     error: '',
@@ -51,12 +53,24 @@ export function mount(root, ctx) {
     h('option', { value: 'from_join', text: 'from_join: people added later see only what follows' }),
     h('option', { value: 'full', text: 'full: people added later see the whole thread' }));
   const locked = h('input', { type: 'checkbox', id: 'c-locked' });
-  if (draft) {
-    titleIn.value = draft.title || '';
-    text.value = draft.text || '';
-    history.value = draft.historyAccess || 'from_join';
-    locked.checked = !!draft.locked;
+  const draftNow = () => ({
+    recipients: [...S.recipients], title: titleIn.value, text: text.value,
+    priority: S.priority, priorityManual: S.priorityManual, pending: S.pending,
+    historyAccess: history.value, locked: locked.checked,
+  });
+  function fill(d) {
+    const allowed = new Set(eligible(peers.get(), me).map(p => p.peer_id));
+    S.recipients = d.recipients.filter(id => prefilled || allowed.has(id));
+    S.priority = d.priority;
+    S.priorityManual = prefilled || !!d.priorityManual;
+    S.pending = d.pending || null; // unchanged retries keep their key across navigation too
+    titleIn.value = d.title || '';
+    text.value = d.text || '';
+    history.value = d.historyAccess || 'from_join';
+    locked.checked = !!d.locked;
   }
+  const untouched = JSON.stringify(draftNow());
+  if (draft) fill(draft);
   // The Grok Bot note: one line under the Priority row whose space is kept
   // while it is empty (.off), so picking or removing a Grok Bot moves
   // nothing. The timing and second-run detail are its title and a hidden
@@ -199,7 +213,12 @@ export function mount(root, ctx) {
       if (!keepKey(e)) S.pending = null;
       S.error = errorText(e, nameOf);
       if (e.code === 'scope_denied') S.denied = (e.details || {}).recipient || '';
-      if (gone) toast(S.error, true);
+      if (gone) {
+        toast(S.error, true);
+        // Its fields still hold what was sent; unmount kept nothing (in flight).
+        const d = draftNow();
+        if (era === mountEra && shouldKeepDraft(d)) { failed.push(d); takeFailed(); }
+      }
     } finally {
       S.sending = false;
       render();
@@ -236,14 +255,17 @@ export function mount(root, ctx) {
   // A draft has picked the recipient, so the message is next.
   (draft ? text : search).focus();
   const off = peers.subscribe(render);
+  takeFailed = () => {
+    if (search.value || att.items().length || JSON.stringify(draftNow()) !== untouched) return;
+    fill(failed.shift());
+    render();
+  };
   return () => {
-    kept = shouldKeepDraft({ ...S, title: titleIn.value, text: text.value }) ? {
-      recipients: [...S.recipients], title: titleIn.value, text: text.value,
-      priority: S.priority, priorityManual: S.priorityManual, pending: S.pending,
-      historyAccess: history.value, locked: locked.checked,
-    } : null;
+    const d = draftNow();
+    kept = shouldKeepDraft({ ...S, ...d }) ? d : null;
     // Attachment chips are not kept; their uploads belong to this mount.
     gone = true;
+    takeFailed = () => {};
     off();
     att.destroy();
   };

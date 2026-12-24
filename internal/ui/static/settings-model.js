@@ -98,7 +98,8 @@ const INT_UNIT = {
   'rates.sends_per_minute': 'per minute', 'rates.threads_per_hour': 'per hour', 'rates.avatar_changes_per_hour': 'per hour',
   'rates.anonymous_burst': 'requests', 'provisioning.creates_per_hour': 'per hour', 'provisioning.max_peers': 'peers',
 };
-// What zero means, for the keys whose registry declares zero a disabled value.
+// What zero means where the registry declares it a disabled value, when 'Off'
+// does not say it.
 const ZERO = { 'retention.ack_events': 'Never pruned', 'retention.history': 'Forever', 'provisioning.max_peers': 'No peers' };
 
 export const unitOf = row => (row.type === 'duration' ? 'e.g. 30m, 2h, 1d' : INT_UNIT[row.key] || '');
@@ -107,7 +108,7 @@ export function formatValue(row, value) {
   if (value === null || value === undefined) return '—';
   if (row.type === 'bool') return value ? 'On' : 'Off';
   if (row.type === 'enum') return ENUM_LABEL[value] || String(value);
-  if (value === 0 && ZERO[row.key]) return ZERO[row.key];
+  if (value === 0 && row.disabled_value === 0) return ZERO[row.key] || 'Off';
   if (row.type === 'duration') return formatDuration(value);
   const u = INT_UNIT[row.key];
   return u ? value + ' ' + u : String(value);
@@ -519,11 +520,15 @@ export function createSettingsStore({ api, appearance, storage }) {
     const generation = ++requestGeneration;
     try { r = await api.prefs({ etag: st.etag, signal: ctl.signal }); } catch (e) {
       if (!live() || aborted(e) || quiet) return;
-      st.saveError = { code: 'reload', text: 'Could not reload settings: ' + describeLoad(e).text };
+      st.saveError = { code: 'reload', generation, text: 'Could not reload settings: ' + describeLoad(e).text };
       emit();
       return;
     }
     if (!live()) return;
+    // This read answers a failed one sent before it, not a newer failure or a
+    // save that went unanswered.
+    const recovered = !!st.saveError && st.saveError.code === 'reload' && generation > st.saveError.generation;
+    if (recovered) st.saveError = null;
     // A confirmation/save may have begun while this read was in flight.
     // Discard only the new report/barrier, preserving row and meter behavior.
     let runtimeChanged = false;
@@ -549,7 +554,7 @@ export function createSettingsStore({ api, appearance, storage }) {
     const before = storageSig(st.storage);
     await refreshMeter();
     if (!live()) return;
-    if (!unchanged || runtimeChanged) emit();
+    if (!unchanged || runtimeChanged || recovered) emit();
     else if (storageSig(st.storage) !== before) emit('storage');
   }
 

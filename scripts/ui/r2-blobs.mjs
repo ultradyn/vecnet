@@ -433,6 +433,22 @@ try {
     assert((await full.innerText()).includes('Durable full text stays readable'), 'durable full text still expands');
     assert(await fileBtn.isDisabled(), 'the expired attachment stays disabled while the text is open');
 
+    // ---------- New message sends the whole R2 reference ----------
+    await go('#new');
+    await page.locator('.compose .opts .opt').first().click();
+    await page.locator('.compose input[type=file]').setInputFiles([fileOf('plan.md', 'text/markdown', '# Plan\n')]);
+    await page.locator('.compose .up-chip.up-done', { hasText: 'plan.md' }).waitFor();
+    let posted = null;
+    await page.route(u => new URL(u).pathname === '/v1/messages', route => {
+      posted = JSON.parse(route.request().postData());
+      return json(route, 202, { message_id: MSG, thread_id: demo.threads.hark });
+    });
+    await page.locator('.compose button[type=submit]').click();
+    await page.waitForFunction(thread => location.hash === '#thread/' + thread, demo.threads.hark);
+    await quiet();
+    const plan = [...grants.values()].at(-1);
+    assert(JSON.stringify(posted.attachments) === JSON.stringify([{ blob_id: plan.id, sha256: plan.sha256, size: plan.size, media_type: 'text/markdown', name: 'plan.md', retention_class: plan.cls, expires_at: plan.expires }]), 'New message sent ' + JSON.stringify(posted.attachments));
+
     // ---------- Settings: retention selector, off confirmation, quota full ----------
     await go('#settings');
     const row = '[data-row="blobs.expiry"]';

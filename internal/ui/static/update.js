@@ -71,6 +71,8 @@ export function createUpdate({ api, root, toast = () => {}, setTimer = setTimeou
   load();
   return {
     reload: load,
-    close() { closed = true; clearTimer(timer); root.replaceChildren(); root.hidden = true; },
+    // root outlives the session: with __upd kept, the next sign-in would skip
+    // drawing the same view, or reuse a button bound to this session's api.
+    close() { closed = true; clearTimer(timer); delete root.__upd; root.replaceChildren(); root.hidden = true; },
   };
 }

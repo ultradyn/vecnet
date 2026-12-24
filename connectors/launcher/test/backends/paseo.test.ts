@@ -7,7 +7,7 @@ import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { nodeCommand, symlink } from '../fixtures/platform.ts';
+import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
 import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
@@ -21,7 +21,7 @@ async function run(argv: string[], env?: Record<string, string>, signal?: AbortS
   });
 }
 async function harness(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
   const repo = join(root, 'repo'), ws = join(root, 'ws'); await mkdir(repo); await mkdir(ws);
   async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   await git('init', '-b', 'main'); await git('config', 'user.name', 'Test'); await git('config', 'user.email', 'test@example.invalid');

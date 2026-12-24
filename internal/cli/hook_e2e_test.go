@@ -203,6 +203,102 @@ func TestHookAndWatchShowOnce(t *testing.T) {
 	}
 }
 
+// The first run only counts the backlog. --auto-ack must not acknowledge it
+// on a later run either, until the agent has read it: acks are cumulative.
+func TestHookAutoAckKeepsCountedBacklog(t *testing.T) {
+	env := testhub.Start(t)
+	aID, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	a, b := hookUser(t, env.URL, aSec), hookUser(t, env.URL, bSec)
+	b.send(aID, "backlog one", "--wake")
+	b.send(aID, "backlog two", "--wake")
+	hook := func() string { return a.mustRun("hook", "--event", "user-prompt", "--auto-ack") }
+	// --no-display-proof: counting must not stand in for reading.
+	unacked := func() int {
+		n := 0
+		for _, ev := range a.inboxJSON("--no-display-proof") {
+			if ev.Type == "delivery" {
+				n++
+			}
+		}
+		return n
+	}
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "2 unacked deliveries waiting") {
+		t.Fatalf("first run summary=%q", ctx)
+	}
+	if out := hook(); out != "" || unacked() != 2 {
+		t.Fatalf("second run out=%q unacked=%d, want the counted backlog kept", out, unacked())
+	}
+	b.send(aID, "after the backlog", "--wake")
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "after the backlog") || unacked() != 3 {
+		t.Fatalf("new message context=%q unacked=%d", ctx, unacked())
+	}
+	if out := a.mustRun("inbox"); !strings.Contains(out, "backlog one") || !strings.Contains(out, "backlog two") {
+		t.Fatalf("inbox lost the backlog: %q", out)
+	}
+	if out := hook(); out != "" || unacked() != 0 {
+		t.Fatalf("after reading the inbox: out=%q unacked=%d, want everything acknowledged", out, unacked())
+	}
+	// Once proved, a later message is acknowledged on the run that shows it.
+	b.send(aID, "steady state", "--wake")
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "steady state") || unacked() != 0 {
+		t.Fatalf("steady state context=%q unacked=%d", ctx, unacked())
+	}
+}
+
+// The recovery a paused hook names starts at e1.0. A real hub must accept
+// that as the start of the log, and a hub that dropped its oldest events must
+// name the cursor to use instead, as the Claude Code guide says.
+func TestHookRecoveryStartsBeforeEveryDelivery(t *testing.T) {
+	env := testhub.Start(t)
+	aID, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	a, b := hookUser(t, env.URL, aSec), hookUser(t, env.URL, bSec)
+	b.send(aID, "very first", "--wake")
+	b.send(aID, "second", "--wake")
+	a.mustRun("inbox", "--ack")
+	if out := a.mustRun("inbox"); strings.Contains(out, "very first") {
+		t.Fatalf("not acked: %q", out)
+	}
+	if out := a.mustRun("inbox", "--since", "e1.0"); !strings.Contains(out, "very first") {
+		t.Fatalf("e1.0 is not the start of the log: %q", out)
+	}
+	if _, err := env.Hub.DB.ExecContext(t.Context(), `INSERT INTO event_retention(owner, purged_through_seq, updated_at) VALUES (?, 1, '2026-12-01T00:00:00.000Z') ON CONFLICT(owner) DO UPDATE SET purged_through_seq = 1`, aID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := a.run("inbox", "--since", "e1.0"); code == 0 || !strings.Contains(errs, "cursor_purged") {
+		t.Fatalf("purged start: exit=%d stderr=%q", code, errs)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var out, errs bytes.Buffer
+	code := cli.RunContext(ctx, []string{"watch", "--once", "--since", "e1.0"}, strings.NewReader(""), &out, &errs, a.getenv)
+	if code != 0 || !strings.Contains(errs.String(), "cursor_purged: resuming from e1.1;") {
+		t.Fatalf("watch exit=%d out=%q stderr=%q, want the oldest cursor named", code, out.String(), errs.String())
+	}
+}
+
+// The hub names the operator by role, not by id. An operator profile's hook
+// must keep delivering, and a delivery its inbox printed counts as displayed.
+func TestHookOperatorProfileKeepsDelivering(t *testing.T) {
+	env := testhub.Start(t)
+	_, bSec := env.NewPeer("session", "B")
+	op, b := hookUser(t, env.URL, env.OperatorSecret), hookUser(t, env.URL, bSec)
+	op.mustRun("hook", "--event", "user-prompt")
+	for _, text := range []string{"op one", "op two", "op three"} {
+		b.send(env.OperatorPeer, text, "--wake")
+		out := op.mustRun("hook", "--event", "user-prompt")
+		if out == "" || !strings.Contains(hookE2EContext(t, out, "UserPromptSubmit"), text) {
+			t.Fatalf("operator hook out=%q, want %q", out, text)
+		}
+	}
+	b.send(env.OperatorPeer, "op read in the inbox", "--wake")
+	op.mustRun("inbox")
+	if out := op.mustRun("hook", "--event", "user-prompt"); out != "" {
+		t.Fatalf("hook repeated what the inbox printed: %q", out)
+	}
+}
+
 func TestHookCodexStdinShapes(t *testing.T) {
 	env := testhub.Start(t)
 	aID, aSec := env.NewPeer("session", "A")

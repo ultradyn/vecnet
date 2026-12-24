@@ -2,14 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { cliEnvironment, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
 
-function directory(t: { after(fn: () => void): void }) {
+function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Windows can keep the directory locked for a moment after a child in it exits.
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
 test('HOME/USERPROFILE match the native platform and Windows env lookup is case insensitive', () => {

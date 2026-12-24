@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { buildLaunch, createLaunchRecovery, launcherChoices, launcherHostRecovery, launcherSetupCommands, launcherSetupIssue } from '../static/launcher-model.js';
 import { inviteBlock, submitBody } from '../static/invite-model.js';
 import { launcherSection } from '../static/launcher.js';
+import { createStore } from '../static/store.js';
 import { validateSchema } from '../../../connectors/launcher/src/contract/metadata.ts';
 
 const now = Date.parse('2026-11-08T00:00:00Z');
@@ -22,6 +23,8 @@ class FormEl {
   append(...xs) { this.kids.push(...xs); }
   replaceChildren(...xs) { this.kids = xs; }
 }
+// The real store's resources (the form reads the hub identity through one) on the test's clock.
+const launchStore = hubNow => ({ ...createStore({ api: {} }), hubNow });
 const formNodes = el => [el, ...(el.kids || []).flatMap(x => typeof x === 'object' ? formNodes(x) : [])];
 
 // Exact ed88 launch-input.v1.schema.json, frozen before workspace_mode existed.
@@ -125,7 +128,7 @@ for (const accepted of [false, true]) {
       api: { hubIdentity: async () => ({ pubkey: scope.pubkey }), send(body) {
         sends.push(JSON.stringify(body));
         return new Promise((resolve, reject) => requests.push({ resolve, reject }));
-      } }, store: { hubNow: () => now, invalidate() {} }, setLeaveGuard() {}, nav() {} };
+      } }, store: launchStore(() => now), setLeaveGuard() {}, nav() {} };
     let first, second, original, retry;
     const result = { thread_id: 'thr_ordering', message_id: 'msg_ordering', job_id: 'job_ordering' };
     const stored = () => [...records.entries()].find(([k]) => k.includes('.recovery.'))?.[1];
@@ -214,7 +217,7 @@ test('fix2 legacy recovery reload renders worktree and retries byte-identical bo
     section = launcherSection({ peerId: peer, me: scope.caller, recoveryStorage: storage, recoveryOrigin: scope.origin,
       api: { hubIdentity: async () => ({ pubkey: scope.pubkey }), async send(value) {
         sent.push(JSON.stringify(value)); throw Object.assign(new Error('response lost'), { status: 503 });
-      } }, store: { hubNow: () => now }, setLeaveGuard() {} });
+      } }, store: launchStore(() => now), setLeaveGuard() {} });
     await section.ready; section.draw(legacy);
     const nodes = formNodes(section.el);
     assert.equal(nodes.find(x => x.id === 'launch-workspace').value, 'worktree');
@@ -235,7 +238,7 @@ test('I1 unresolved launch survives component replacement with its exact body/ke
   const recoveryStorage = { getItem: k => records.get(k) || null, setItem: (k, v) => records.set(k, v), removeItem: k => records.delete(k) };
   const ctx = { peerId: peer, me: 'peer_operator', recoveryStorage, recoveryOrigin: 'https://hub.example',
     api: { hubIdentity: async () => ({ pubkey: 'public-hub-key' }), async send(body) { sent.push(structuredClone(body)); throw Object.assign(new Error('response lost'), { status: 503 }); } },
-    store: { hubNow: () => now }, setLeaveGuard() {} };
+    store: launchStore(() => now), setLeaveGuard() {} };
   try {
     let section = launcherSection(ctx);
     await section.ready;
@@ -255,6 +258,68 @@ test('I1 unresolved launch survives component replacement with its exact body/ke
     assert.ok([...records.values()].some(v => v.includes(sent[0].idempotency_key)), 'recovery must survive a reload too');
     section.unmount();
   } finally { globalThis.document = previous; }
+});
+
+// The real store and its event loop: polls are answered one at a time.
+async function identityForm(t, { origin, read, me = 'operator-identity' }) {
+  const previous = globalThis.document, stop = new AbortController();
+  globalThis.document = { createElement: tag => new FormEl(tag) };
+  const f = { reads: 0 };
+  let answer;
+  const api = { hubIdentity: async () => read(++f.reads), events: () => new Promise(r => { answer = r; }) };
+  const store = createStore({ api, sleep: async () => {} });
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+  const section = launcherSection({ peerId: peer, me, recoveryStorage: null, recoveryOrigin: origin, api, store, setLeaveGuard() {} });
+  t.after(() => { stop.abort(); answer?.({ events: [] }); section.unmount(); globalThis.document = previous; });
+  await section.ready;
+  section.draw(mixedRow());
+  store.pump(stop.signal);
+  await settle();
+  const nodes = formNodes(section.el);
+  return Object.assign(f, {
+    section, store,
+    poll: async (page = {}) => { answer({ events: [], ...page }); await settle(); },
+    note: () => nodes.find(x => x.id === 'launch-recovery').textContent,
+    disabled: () => [nodes.find(x => x.tag === 'fieldset').disabled, nodes.find(x => x.attrs.type === 'submit').disabled],
+  });
+}
+
+test('a hub identity read that fails while the hub restarts is asked again, and the form opens', async t => {
+  const f = await identityForm(t, { origin: 'https://restarting.example', read: n => {
+    if (n < 3) throw Object.assign(new Error('hub unreachable'), { status: 0 });
+    return { pubkey: 'restarted-public-key' };
+  } });
+  assert.match(f.note(), /hub unreachable/);
+  assert.deepEqual(f.disabled(), [true, true]);
+  // An announced restart: the connection stays live, so no change of state reports it.
+  const conn = [];
+  await f.poll({ hub_restarting: { retry_after_ms: 1 } });
+  f.store.onConn(c => conn.push(c));
+  assert.deepEqual(f.disabled(), [true, true], 'the second read failed too');
+  await f.poll();
+  assert.deepEqual(conn, []);
+  assert.equal(f.note(), '');
+  assert.deepEqual(f.disabled(), [false, false]);
+  await f.poll();
+  assert.equal(f.reads, 3, 'one good answer is enough');
+});
+
+test('a changed hub identity stays an error and is not asked again', async t => {
+  const origin = 'https://changed.example';
+  createLaunchRecovery({ origin, pubkey: 'first-public-key', caller: 'operator-identity', launcher: peer });
+  const f = await identityForm(t, { origin, read: () => ({ pubkey: 'second-public-key' }) });
+  await f.poll(); await f.poll();
+  assert.match(f.note(), /hub identity changed/);
+  assert.deepEqual(f.disabled(), [true, true]);
+  assert.equal(f.reads, 1);
+});
+
+test('a form that is gone stops asking for the hub identity', async t => {
+  const f = await identityForm(t, { origin: 'https://gone.example', read: () => { throw Object.assign(new Error('hub unreachable'), { status: 0 }); } });
+  f.section.unmount();
+  const before = f.reads;
+  await f.poll(); await f.poll();
+  assert.equal(f.reads, before);
 });
 
 test('I4 unavailable launcher explains explicit supported Codex daemon start and host diagnostics', () => {
@@ -299,7 +364,7 @@ test('I1 navigation during held response retains the request and a late success 
   const held = new Promise(resolve => { finish = resolve; });
   const ctx = { peerId: peer, me: 'operator-held', recoveryStorage: null, recoveryOrigin: 'https://held.example',
     api: { hubIdentity: async () => ({ pubkey: 'held-public-key' }), send: () => held },
-    store: { hubNow: () => now, invalidate() {} }, setLeaveGuard() {}, nav() { throw new Error('unmounted request navigated'); } };
+    store: launchStore(() => now), setLeaveGuard() {}, nav() { throw new Error('unmounted request navigated'); } };
   try {
     const first = launcherSection(ctx); await first.ready; first.draw(mixedRow());
     const nodes = formNodes(first.el);
@@ -323,7 +388,7 @@ test('I1 storage denial guards leaving/reload and discard warns that it cannot c
     recoveryStorage: { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } },
     recoveryWindow: { addEventListener: (k, f) => events[k] = f, removeEventListener: k => delete events[k], confirm: msg => { confirms.push(msg); return accept; } },
     api: { hubIdentity: async () => ({ pubkey: 'private-public-key' }), async send() { throw Object.assign(new Error('lost'), { status: 503 }); } },
-    store: { hubNow: () => now }, setLeaveGuard: f => { guard = f; } };
+    store: launchStore(() => now), setLeaveGuard: f => { guard = f; } };
   try {
     const section = launcherSection(ctx); await section.ready; section.draw(mixedRow());
     const nodes = formNodes(section.el);
@@ -365,7 +430,7 @@ test('I1 expired retry window never resubmits and a rejected recovery retry keep
   let clock = now, sends = 0;
   const ctx = { peerId: peer, me: 'operator-expired', recoveryStorage: null, recoveryOrigin: 'https://expired.example',
     api: { hubIdentity: async () => ({ pubkey: 'expired-public-key' }), async send() { sends++; throw Object.assign(new Error('request failed'), { status: sends === 1 ? 503 : 422 }); } },
-    store: { hubNow: () => clock }, setLeaveGuard() {} };
+    store: launchStore(() => clock), setLeaveGuard() {} };
   try {
     const section = launcherSection(ctx); await section.ready; section.draw(mixedRow());
     const nodes = formNodes(section.el), submit = () => nodes.find(x => x.tag === 'form').on.submit({ preventDefault() {} });
@@ -385,7 +450,7 @@ test('rendered default deadline gives native launch at least its 2 h 10 min admi
   globalThis.document = { createElement: tag => new FormEl(tag) };
   try {
     const hubNow = now + 45_000; // include minute rounding in datetime-local
-    const section = launcherSection({ store: { hubNow: () => hubNow } });
+    const section = launcherSection({ store: launchStore(() => hubNow) });
     section.draw(mixedRow());
     const deadline = formNodes(section.el).find(x => x.id === 'launch-deadline').value;
     const body = buildLaunch(mixedRow(), { ...values(), deadline }, 'launch-default-deadline', hubNow);
@@ -445,7 +510,7 @@ test('changing native to T3 refreshes rendered permissions and replaces read-onl
   const previous = globalThis.document;
   globalThis.document = { createElement: tag => new FormEl(tag) };
   try {
-    const section = launcherSection({ store: { hubNow: () => now } });
+    const section = launcherSection({ store: launchStore(() => now) });
     const r = mixedRow();
     section.draw(r);
     const nodes = formNodes(section.el), backend = nodes.find(x => x.id === 'launch-backend'), mode = nodes.find(x => x.id === 'launch-mode');
@@ -545,7 +610,7 @@ test('rendered workspace controls default to worktree, map No project to temp, a
   const previous = globalThis.document;
   globalThis.document = { createElement: tag => new FormEl(tag) };
   try {
-    const section = launcherSection({ store: { hubNow: () => now } });
+    const section = launcherSection({ store: launchStore(() => now) });
     section.draw(workspaceRow());
     const nodes = formNodes(section.el), field = id => nodes.find(x => x.id === id);
     const project = field('launch-project'), workspace = field('launch-workspace'), backend = field('launch-backend');
