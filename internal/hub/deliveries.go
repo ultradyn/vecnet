@@ -185,6 +185,28 @@ func (h *Hub) DeferPush(ctx context.Context, d DueDelivery, next time.Time) erro
 	})
 }
 
+// RequeueCutShort makes d, a webhook push the hub itself broke off, due again at
+// now. Unlike DeferPush it keeps attempt: the receiver may have seen that number,
+// so the retry must carry the next one. attempts_left is unchanged, since the
+// receiver did not fail. A delivery that moved on meanwhile is left alone.
+func (h *Hub) RequeueCutShort(ctx context.Context, d DueDelivery, now time.Time) error {
+	at := envelope.FormatTime(now)
+	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE deliveries SET state = 'queued', next_attempt_at = ?1, updated_at = ?1
+		 WHERE dly_id = ?2 AND state = 'pushed' AND attempt = ?3`, at, d.DeliveryID, d.Attempt)
+		if err != nil {
+			return fmt.Errorf("hub: requeue cut-short push: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("hub: requeue cut-short push: %w", err)
+		} else if n == 0 {
+			return nil
+		}
+		return supersedeRequeuedReaction(ctx, tx, d.DeliveryID, at)
+	})
+}
+
 // pushOutcome classifies a push result (§3.3).
 type pushOutcome int
 

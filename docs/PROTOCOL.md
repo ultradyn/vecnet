@@ -701,6 +701,8 @@ Before a route goes live the hub sends `{"type":"verification","challenge":"<43-
 
 Retries resend identical bytes and the same `webhook-id`; only `webhook-timestamp`, `webhook-signature` and `X-Vecnet-Attempt` change [EX07]. The hub ignores a response body over 4 KiB; its status still counts [R11].
 
+A webhook push cut short because the hub is stopping is sent again as soon as the hub is back. It carries the next `X-Vecnet-Attempt`, since the receiver may already have the first one, and does not count towards the 8 attempts. After a crash the retry can take up to 10 minutes.
+
 Completed payload client calls contribute best-effort [route statistics](#route-statistics-2026-11-09); verification challenges do not. Telemetry outcomes and request counts are separate from this state/retry contract.
 
 ### 3.4 Serialisation
