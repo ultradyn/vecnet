@@ -125,7 +125,7 @@ func (a *app) localStartup(args []string) {
 			_ = worker.registerLocalArtifactForProject(p.Root, path, "codex-hooks", "legacy", time.Now())
 		}
 	}
-	last, lastErr := worker.lastLocalRepair()
+	last, _ := worker.lastLocalRepair()
 	if localRepairRefused(platform.Home(a.getenv), last) {
 		return
 	}
@@ -134,12 +134,25 @@ func (a *app) localStartup(args []string) {
 		return
 	}
 	version, temporary := localSoftwareVersion(), localTemporary() != ""
-	age := time.Since(last.AttemptedAt)
-	fresh := lastErr == nil && age >= 0 && age <= 10*time.Minute
+	attempts := []localRepairAttempt{{last.Version, last.BinarySHA256, last.AttemptedAt}}
+	if temporary && last.Temporary != nil {
+		attempts = append(attempts, *last.Temporary)
+	}
 	// This copy's last attempt covers all that was installed before it, even if
-	// it failed: a lasting failure waits for the periodic check. A temporary
-	// copy leaves its version out of the report.
-	attempted := fresh && (last.Version == version && last.BinarySHA256 == localBinarySHA256 || temporary && last.Version == "")
+	// it failed: a lasting failure waits for the periodic check.
+	var attempted time.Time
+	checked := false
+	for _, attempt := range attempts {
+		if age := time.Since(attempt.AttemptedAt); age < 0 || age > 10*time.Minute {
+			continue
+		}
+		if attempt.Version == version && attempt.BinarySHA256 == localBinarySHA256 {
+			attempted = attempt.AttemptedAt
+		}
+		// A fresh attempt by a build that cannot be ordered against this one is
+		// not taken over at once: two such copies would keep replacing it.
+		checked = checked || !selfupdate.Newer(version, attempt.Version)
+	}
 	pending, managed := false, false
 	files := localHookFiles(projects)
 	for _, p := range projects {
@@ -156,7 +169,7 @@ func (a *app) localStartup(args []string) {
 				continue
 			}
 			managed = true
-			if art.Version != version && (!attempted || !art.InstalledAt.Before(last.AttemptedAt)) {
+			if art.Version != version && !art.InstalledAt.Before(attempted) {
 				pending = true
 			}
 		}
@@ -181,9 +194,7 @@ func (a *app) localStartup(args []string) {
 	}
 	// The foreground reads bounded local metadata only. Complete file integrity
 	// checks run in repair; a periodic durable checkpoint catches same-version drift.
-	// A fresh report by a build that cannot be ordered against this one is not
-	// taken over at once: two such copies would keep replacing it.
-	if managed && (!fresh || selfupdate.Newer(version, last.Version) || last.Version == "" && !temporary) {
+	if managed && !checked {
 		pending = true
 	}
 
@@ -423,7 +434,8 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // reportKeptRuntime records the build that keeps the runtime. Its version and
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
-	report := localRepairReport{localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	last, _ := a.lastLocalRepair()
+	report := localRepairReport{Temporary: last.Temporary, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -723,13 +735,16 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if err := a.retryClaudeEnrollments(); err != nil {
 		failures = append(failures, err)
 	}
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: attempted, Deferred: deferred}
+	last, _ := a.lastLocalRepair()
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
 	if temporary != "" {
-		// A copy that will disappear must not hold off the installed one.
-		result.Version, result.BinarySHA256 = "", ""
+		// A copy that will disappear must neither hold off the installed one nor
+		// make it repeat its attempt.
+		result.Temporary = &localRepairAttempt{result.Version, result.BinarySHA256, result.AttemptedAt}
+		result.Version, result.BinarySHA256, result.AttemptedAt = last.Version, last.BinarySHA256, last.AttemptedAt
 		result.Reason = "registered hooks were left alone, because the running " + temporary
 	}
 	if len(failures) > 0 {
@@ -937,6 +952,14 @@ type localRepairReport struct {
 	Runtime      *localRepairRuntime `json:"runtime,omitempty"`
 	// Deferred work waits for a directory that is gone. It is not a failure.
 	Deferred []localRepairDeferred `json:"deferred,omitempty"`
+	// Temporary is the last attempt by a copy that will disappear. The fields
+	// above stay those of the installed copy's last attempt.
+	Temporary *localRepairAttempt `json:"temporary,omitempty"`
+}
+type localRepairAttempt struct {
+	Version      string    `json:"version"`
+	BinarySHA256 string    `json:"binary_sha256"`
+	AttemptedAt  time.Time `json:"attempted_at"`
 }
 type localRepairDeferred struct {
 	Root   string `json:"root"`

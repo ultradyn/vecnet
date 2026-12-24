@@ -455,6 +455,10 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 	localPolicyVersion(t, "0.2.9")
 	kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.2.9", BinarySHA256: hookDigest([]byte("installed"))}, Running: "0.2.9", Active: true}
 	a.localRuntime = func(context.Context) error { return kept }
+	temporary := localRepairAttempt{Version: "0.3.0", AttemptedAt: time.Now().UTC()}
+	if err := a.writeLocalState("repair-status.json", mustLocalJSON(localRepairReport{Temporary: &temporary})); err != nil {
+		t.Fatal(err)
+	}
 	starts := 0
 	a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
 	startup := func() {
@@ -479,6 +483,9 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 	report := localPolicyReport(t, a)
 	if report.State != "ready" || report.Version != "0.2.9" || report.BinarySHA256 != hookDigest([]byte("installed")) || !strings.Contains(report.Reason, "vecnet repair") {
 		t.Fatalf("report does not name the build that is kept: %#v", report)
+	}
+	if report.Temporary == nil || *report.Temporary != temporary {
+		t.Fatalf("refused copy cleared a temporary copy's attempt: %#v", report.Temporary)
 	}
 	state := filepath.Dir(localRegistryInventory(home))
 	if err := os.Remove(filepath.Join(state, "repair-requested.json")); err != nil {
@@ -605,7 +612,7 @@ func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
 				t.Fatalf("report does not say why hooks were left: %#v", report)
 			}
 			// Nothing of this copy was installed, so it must not hold off others.
-			if report.Version != "" || report.BinarySHA256 != "" {
+			if report.Version != "" || report.BinarySHA256 != "" || !report.AttemptedAt.IsZero() {
 				t.Fatalf("temporary copy claimed the installation: %#v", report)
 			}
 		})
@@ -652,6 +659,66 @@ func TestRepairFromSharedTemporaryDirectoryLeavesHooks(t *testing.T) {
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != hooks {
 		t.Fatalf("hooks moved off the installed copy: %s %v", raw, err)
 	}
+}
+
+// A copy that will disappear and the installed CLI, used in turn, each repair
+// once and not on every command.
+func TestTemporaryCopyKeepsInstalledAttempt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("launcher unit is a systemd file here")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		a, _, home := localRegistryFixture(t)
+		unit := filepath.Join(home, ".config/systemd/user/vecnet-launcher-p-0123456789abcdef.service")
+		if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		starts := 0
+		a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+		installed := localExecutable
+		localPolicyVersion(t, "0.2.9")
+		use := func(temporary bool) int {
+			t.Helper()
+			// Past the 30 s that hold off any repair, within the ten-minute check.
+			time.Sleep(40 * time.Second)
+			localVersion, localExecutable = "0.2.9", installed
+			if temporary {
+				localVersion = "0.3.0"
+				localPolicyWorktree(t)
+			}
+			before := starts
+			a.localStartup([]string{"peers"})
+			if starts > before {
+				// The launcher is not registered, so the attempt fails each time.
+				if err := localPolicyBackground(t, a); err == nil {
+					t.Fatal("unregistered launcher repaired")
+				}
+			}
+			return starts - before
+		}
+		var got []int
+		for range 3 {
+			got = append(got, use(true), use(false))
+		}
+		if !slices.Equal(got, []int{1, 1, 0, 0, 0, 0}) {
+			t.Fatalf("repairs per command, temporary and installed copy in turn: %v", got)
+		}
+		before := localPolicyReport(t, a)
+		time.Sleep(11 * time.Minute)
+		if use(true) != 1 {
+			t.Fatal("temporary copy skipped the periodic check")
+		}
+		after := localPolicyReport(t, a)
+		if after.Temporary == nil || after.Temporary.Version != "0.3.0" || !after.Temporary.AttemptedAt.After(before.Temporary.AttemptedAt) {
+			t.Fatalf("temporary copy's own attempt not recorded: %#v", after.Temporary)
+		}
+		if before.Version != "0.2.9" || after.Version != before.Version || after.BinarySHA256 != before.BinarySHA256 || !after.AttemptedAt.Equal(before.AttemptedAt) {
+			t.Fatalf("temporary copy changed the installed copy's attempt:\n%#v\n%#v", before, after)
+		}
+	})
 }
 
 func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
