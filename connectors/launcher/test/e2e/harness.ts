@@ -36,7 +36,8 @@ const PERMISSION_SCHEMA = JSON.parse(readFileSync(new URL('../../schema/launch-p
 /**
  * A real-time Clock whose reading can be moved. Timers are kept by their
  * target reading, so `shift` fires every timer it passes and re-times the rest.
- * Only the deadline and reattach scenarios move it; elsewhere it is real time.
+ * Only the deadline, reattach and approval expiry scenarios move it; elsewhere
+ * it is real time.
  */
 interface ShiftClock extends Clock { shift(ms: number): void }
 function shiftClock(offsetMs = 0): ShiftClock {
@@ -132,8 +133,9 @@ async function setup(t: TestContext, o: { idle?: Record<string, string>; clockOf
     backends: [{ id: 'fake', module: PLUGIN, config: { stateFile, clock } }],
     projects: { demo: { repo_root: repo, base_ref: 'master' } },
     policies: { default: { backends: ['fake'], projects: ['demo'], permission_modes: ['read-only', 'ask', 'auto'] } },
-    approvals: { parent_expires: '2s' },
-    questions: { blocking_timeout: '2s' },
+    // Longer than WAIT: a slow answer must not expire. Move the clock to expire one.
+    approvals: { parent_expires: '60s' },
+    questions: { blocking_timeout: '60s' },
     idle: { park_after: '2s', settle_opaque: '4s', settle_observable: '4s', check_every: '250ms', deadline_margin: '1s', ...o.idle },
   });
   const log = memoryLog();
