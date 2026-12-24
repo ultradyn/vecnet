@@ -345,6 +345,9 @@ type watcher struct {
 	ch    cache
 	names map[string]string
 
+	namesStale  bool // a directory event may have changed a name since the last fetch
+	namesFailed bool // the last fetch failed: any directory event asks for another
+
 	forMonitor, autoAck, deliveriesOnly bool
 
 	// once ends the watch (exit 0) right after the first printed delivery
@@ -817,6 +820,7 @@ func (w *watcher) switchHub(hub string) {
 	w.stopMoveTimer()
 	w.move = nil
 	w.initialized = false
+	w.namesStale = false
 	w.announceMove = true
 }
 
@@ -1044,6 +1048,7 @@ func (w *watcher) followError(err error) (bool, error) {
 // refreshNames keeps the previous directory if fetching or decoding fails.
 // Display names are optional: a directory outage must never end the watch.
 func (w *watcher) refreshNames() {
+	w.namesStale, w.namesFailed = false, true
 	var body struct {
 		Peers []struct {
 			PeerID string `json:"peer_id"`
@@ -1053,6 +1058,7 @@ func (w *watcher) refreshNames() {
 	if err := w.c.do(w.a.ctx, http.MethodGet, "/v1/peers", nil, nil, &body); err != nil {
 		return
 	}
+	w.namesFailed = false
 	names := make(map[string]string, len(body.Peers))
 	for _, p := range body.Peers {
 		if p.PeerID != "" {
@@ -1065,6 +1071,24 @@ func (w *watcher) refreshNames() {
 			w.a.warn("could not cache peer names: %v", err)
 		}
 	}
+}
+
+// flushNames fetches the directory once for a batch of events that may have
+// changed names.
+func (w *watcher) flushNames() {
+	if w.namesStale {
+		w.refreshNames()
+	}
+}
+
+// changesNames reports whether a directory_updated event can change a display
+// name. Most report runtime status, presence fields or avatars.
+func changesNames(data json.RawMessage) bool {
+	var d struct {
+		Change string   `json:"change"`
+		Fields []string `json:"fields"`
+	}
+	return json.Unmarshal(data, &d) != nil || d.Change != "updated" || slices.Contains(d.Fields, "name")
 }
 
 // backoff uses the same short restart policy for EOF and transport failures;
@@ -1202,6 +1226,7 @@ func (w *watcher) stream() error {
 				dataBytes = 0
 				if len(lines) == 0 {
 					w.flushAck()
+					w.flushNames()
 				}
 				continue
 			}
@@ -1302,6 +1327,7 @@ func (w *watcher) longPoll() error {
 		}
 		w.cursor = ev.Cursor
 	}
+	w.flushNames()
 	if body.NextCursor != "" {
 		w.cursor = body.NextCursor
 	}
@@ -1333,6 +1359,7 @@ func (w *watcher) replay() error {
 			}
 			w.cursor = ev.Cursor
 		}
+		w.flushNames()
 		w.cursor = body.NextCursor
 		if body.HubRestarting != nil {
 			w.restarting(*body.HubRestarting)
@@ -1584,8 +1611,14 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			w.refreshMoving()
 		}
 	}
-	if ev.Type == "directory_updated" {
-		w.refreshNames()
+	if ev.Type == "directory_updated" && (w.namesFailed || changesNames(ev.Data)) {
+		w.namesStale = true
+	}
+	if w.namesStale && !w.a.json && (ev.Type == "delivery" || !w.deliveriesOnly) {
+		// This line may name a peer that enrolled earlier in the same batch.
+		if f := eventFieldsOf(ev); f.sender != "" && f.senderName == "" {
+			w.flushNames()
+		}
 	}
 	queueAck := func() {
 		if w.autoAck && ev.Cursor != "" {
