@@ -802,7 +802,8 @@ func TestClaudeProcessAbsentNeedsTheWholeProc(t *testing.T) {
 	cmd := exec.Command("bwrap", append(hide, os.Args[0], "-test.run=^TestClaudeHelperProcess$")...)
 	cmd.Env = append(os.Environ(), "VECNET_CLAUDE_HELPER_ROLE=absent",
 		"VECNET_CLAUDE_PID="+strconv.Itoa(os.Getpid()), "VECNET_CLAUDE_START="+procStart(os.Getpid()))
-	out, err := cmd.CombinedOutput()
+	// Only stdout: without /proc the race runtime warns on stderr.
+	out, err := cmd.Output()
 	if got := strings.TrimSpace(string(out)); err != nil || got != "absent=false" {
 		t.Fatalf("a live process that /proc does not list: %q %v", got, err)
 	}
