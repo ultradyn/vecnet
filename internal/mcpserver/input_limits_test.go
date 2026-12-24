@@ -54,6 +54,26 @@ func TestToolArgumentsOutsideLimits(t *testing.T) {
 	}
 }
 
+func TestPresenceToolQuotaByteCap(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	res := callTool(t, env, secret, "vecnet_presence", map[string]any{
+		"state": "idle", "at": "2026-01-01T00:00:00.000Z", "quota": map[string]any{"x": strings.Repeat("q", 4096)},
+	})
+	var body struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(res.StructuredContent, &body); err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || body.Error.Code != "payload_too_large" || body.Error.Details["field"] != "quota" || body.Error.Details["limit"] != 4096.0 {
+		t.Fatalf("result = %s", res.StructuredContent)
+	}
+}
+
 // The schema library panics while hashing more than 20 unique items when one
 // is a number math/big refuses; the client then saw a dropped connection.
 func TestSubscribeTypesHugeExponent(t *testing.T) {

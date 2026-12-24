@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
@@ -34,6 +35,13 @@ func wantRefusal(t *testing.T, resp *http.Response, raw []byte, status int, code
 		t.Fatalf("got %d %.200s, want %d %s at %q", resp.StatusCode, raw, status, code, where)
 	}
 	return body.Error.Details
+}
+
+func wantCode(t *testing.T, resp *http.Response, raw []byte, status int, code string) {
+	t.Helper()
+	if got, _ := apiError(t, raw); resp.StatusCode != status || got != code {
+		t.Fatalf("got %d %.200s, want %d %s", resp.StatusCode, raw, status, code)
+	}
 }
 
 // presenceBody is a report at the hub's now; extra is spliced in as written.
@@ -203,6 +211,101 @@ func TestPresenceRefusesNumbersOutsideLimits(t *testing.T) {
 	}
 }
 
+// quotaOf is a quota object whose stored text is n bytes long.
+func quotaOf(n int) string { return `{"x":"` + strings.Repeat("q", n-len(`{"x":""}`)) + `"}` }
+
+func TestPresenceQuotaByteCap(t *testing.T) {
+	env := testhub.Start(t)
+	a, secret := env.NewPeer("session", "a1")
+	b, _ := env.NewPeer("session", "b1")
+	mustPresence(t, env, secret, `,"quota":`+quotaOf(4096))
+	for _, quota := range []string{
+		quotaOf(4097),
+		quotaOf(200_000),
+		`{"x":"` + strings.Repeat("<", 700) + `"}`, // stored as six bytes each
+	} {
+		resp, raw := postPresence(t, env, secret, `,"quota":`+quota)
+		details := wantRefusal(t, resp, raw, http.StatusRequestEntityTooLarge, "payload_too_large", "quota")
+		if details["limit"] != 4096.0 {
+			t.Fatalf("details = %v", details)
+		}
+	}
+	// The largest accepted quota survives reports without one, unchanged.
+	before := directoryUpdates(t, env, b)
+	mustPresence(t, env, secret, "")
+	mustPresence(t, env, secret, `,"quota":`+quotaOf(4096))
+	if q := storedQuota(t, env, a); q != quotaOf(4096) {
+		t.Fatalf("stored quota is %d bytes", len(q))
+	}
+	if n := directoryUpdates(t, env, b) - before; n != 0 {
+		t.Fatalf("%d directory_updated Events for an unchanged quota", n)
+	}
+}
+
+func TestUnchangedQuotaIsNoDirectoryChange(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	b, _ := env.NewPeer("session", "b1")
+	for _, tc := range []struct {
+		quota string
+		want  int
+	}{
+		{`{"n":9007199254740993,"f":1.0,"e":1e308}`, 1},
+		{`{"e":1e308,"f":1,"n":9007199254740993}`, 0}, // another spelling
+		{`{"e":1e308,"f":2,"n":9007199254740993}`, 1},
+	} {
+		before := directoryUpdates(t, env, b)
+		for range 3 {
+			mustPresence(t, env, secret, `,"quota":`+tc.quota)
+		}
+		if n := directoryUpdates(t, env, b) - before; n != tc.want {
+			t.Errorf("%s three times: %d directory_updated Events, want %d", tc.quota, n, tc.want)
+		}
+	}
+}
+
+// The report is checked before the write transaction, but the answers that
+// come first are still given first.
+func TestPresenceRefusalOrder(t *testing.T) {
+	env := testhub.Start(t)
+	other, peerSecret := env.NewPeer("session", "a1")
+	_, principal := env.NewPrincipal("owner")
+	bad := map[string]string{
+		"number": `,"quota":{"x":1e400}`,
+		"deep":   `,"quota":{"x":` + nested(1100) + `}`,
+		"large":  `,"quota":` + quotaOf(5000),
+		"range":  `,"quota":{"weekly_remaining_pct":101}`,
+		"note":   `,"note":"` + strings.Repeat("n", 513) + `"`,
+	}
+	for name, extra := range bad {
+		t.Run(name, func(t *testing.T) {
+			body := presenceBody(env, extra)
+			resp, raw := env.Do(principal, "POST", "/v1/presence", body)
+			wantCode(t, resp, raw, http.StatusUnprocessableEntity, "as_required")
+			resp, raw = env.Do(principal, "POST", "/v1/presence?as="+other, body)
+			wantCode(t, resp, raw, http.StatusForbidden, "forbidden")
+
+			// A report the operator's other client overtook changes nothing,
+			// whatever it holds.
+			mustPresence(t, env, env.OperatorSecret, "")
+			stale := strings.Replace(body, envelope.FormatTime(env.Now.Now()), envelope.FormatTime(env.Now.Now().Add(-time.Minute)), 1)
+			if resp, raw = env.Do(env.OperatorSecret, "POST", "/v1/presence", stale); resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("stale operator report = %d; %s", resp.StatusCode, raw)
+			}
+
+			status, code := http.StatusBadRequest, "invalid_body"
+			if name == "large" {
+				status, code = http.StatusRequestEntityTooLarge, "payload_too_large"
+			}
+			resp, raw = env.Do(peerSecret, "POST", "/v1/presence", body)
+			wantCode(t, resp, raw, status, code)
+		})
+	}
+	if got := directoryPresence(t, env, other); got != "unknown" {
+		t.Fatalf("a refused report was stored: presence %q", got)
+	}
+}
+
 // A quota stored before the limits must not have every later report refused,
 // nor count as a change each time.
 func TestHeartbeatClearsStoredQuotaOutsideLimits(t *testing.T) {
@@ -212,6 +315,7 @@ func TestHeartbeatClearsStoredQuotaOutsideLimits(t *testing.T) {
 	for name, quota := range map[string]string{
 		"number": `{"weekly_remaining_pct":40,"x":1e400}`,
 		"deep":   `{"weekly_remaining_pct":40,"x":` + nested(envelope.MaxNesting-1) + `}`,
+		"large":  quotaOf(200_000),
 	} {
 		t.Run(name, func(t *testing.T) {
 			mustPresence(t, env, secret, `,"quota":{}`)
