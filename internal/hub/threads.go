@@ -149,12 +149,16 @@ func loadMessage(ctx context.Context, tx *sql.Tx, msgID string) (msg *envelope.M
 	if err != nil {
 		return nil, "", false, fmt.Errorf("hub: load message: %w", err)
 	}
-	var m envelope.Message
-	if err := json.Unmarshal([]byte(body), &m); err != nil {
-		return nil, "", false, fmt.Errorf("hub: decode stored message %s: %w", msgID, err)
+	m, err := decodeStoredMessage(body)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("hub: message %s: %w", msgID, err)
 	}
 	return &m, thr, true, nil
 }
+
+// StoredMessage decodes a messages.body column. Unlike plain json.Unmarshal it
+// accepts metadata numbers outside float64 range, which older hubs stored.
+func StoredMessage(body string) (envelope.Message, error) { return decodeStoredMessage(body) }
 
 // ReplyThread returns the thread of message msgID, for a reply by caller c
 // acting as `as` (the vecnet_reply lookup, PROTOCOL §4.3). The sender is
