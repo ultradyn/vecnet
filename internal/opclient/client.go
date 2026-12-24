@@ -54,6 +54,7 @@ func (c *Client) gate() error {
 // Client may be shared by callers. Its credential is sent only as a bearer.
 type Client struct {
 	base, secret string
+	// uploadHC has no total time limit; blob transfers in both directions use it.
 	hc, uploadHC *http.Client
 	// sleep is a clock seam for backoff tests; nil uses a context-aware timer.
 	sleep func(context.Context, time.Duration) error
@@ -478,27 +479,82 @@ func (c *Client) UploadWithProgress(ctx context.Context, r io.Reader, size int64
 	return envelope.Attachment{SHA256: uploaded.SHA256, Size: uploaded.Size, MediaType: mediaType, Name: name}, nil
 }
 
+// downloadIdle ends a download that has stopped. There is no limit on the whole
+// transfer: the hub allows a blob 10 minutes (PROTOCOL §20.3).
+const downloadIdle = 35 * time.Second
+
+var errDownloadStalled = fmt.Errorf("the download stalled: nothing arrived for %d seconds; try again", downloadIdle/time.Second)
+
+// idleLimit cancels a download when nothing arrives for downloadIdle. It is a
+// Writer so that a copy of the received bytes can feed it.
+type idleLimit struct {
+	ctx   context.Context
+	timer *time.Timer
+}
+
+// newIdleLimit starts the limit. Downloads use its ctx, and call stop when done.
+func newIdleLimit(ctx context.Context) (l *idleLimit, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	l = &idleLimit{ctx: ctx, timer: time.AfterFunc(downloadIdle, func() { cancel(errDownloadStalled) })}
+	return l, func() { l.timer.Stop(); cancel(nil) }
+}
+
+func (l *idleLimit) Write(p []byte) (int, error) {
+	l.timer.Reset(downloadIdle)
+	return len(p), nil
+}
+
+// outcome names a stall, which a request reports as a plain cancellation.
+func (l *idleLimit) outcome(err error) error {
+	if err != nil && context.Cause(l.ctx) == errDownloadStalled {
+		return errDownloadStalled
+	}
+	return err
+}
+
 // Blob enforces max even when the server sends a chunked response or lies
 // about Content-Length. It never returns partial bytes as a successful blob.
 func (c *Client) Blob(ctx context.Context, sha string, max int64) ([]byte, string, error) {
 	if max < 0 {
 		return nil, "", fmt.Errorf("blob limit must be nonnegative")
 	}
-	resp, err := c.request(ctx, "GET", "/v1/blobs/"+url.PathEscape(sha), nil)
+	if err := c.gate(); err != nil {
+		return nil, "", err
+	}
+	idle, stop := newIdleLimit(ctx)
+	defer stop()
+	data, media, err := c.blob(idle, sha, max)
+	return data, media, idle.outcome(err)
+}
+
+func (c *Client) blob(idle *idleLimit, sha string, max int64) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(idle.ctx, http.MethodGet, c.base+"/v1/blobs/"+url.PathEscape(sha), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.uploadHC.Do(req)
+	if err != nil {
+		return nil, "", httpdiag.TransportError(err)
+	}
+	idle.Write(nil) // the headers arrived
+	resp, err = checkedResponse(resp)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	body := io.TeeReader(resp.Body, idle)
 	tooLarge := func() ([]byte, string, error) { return nil, "", fmt.Errorf("blob exceeds %d bytes", max) }
 	if resp.ContentLength > max {
 		return tooLarge()
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, max))
+	data, err := io.ReadAll(io.LimitReader(body, max))
 	if err != nil {
 		return nil, "", err
 	}
 	var extra [1]byte
-	n, err := io.ReadFull(resp.Body, extra[:])
+	n, err := io.ReadFull(body, extra[:])
 	if n != 0 {
 		return tooLarge()
 	}
@@ -518,9 +574,16 @@ func (c *Client) BlobWithOptions(ctx context.Context, sha string, max int64, opt
 	if opts.BlobID == "" {
 		return c.Blob(ctx, sha, max)
 	}
+	idle, stop := newIdleLimit(ctx)
+	defer stop()
 	bc, transport := c.blobs()
-	b, g, err := bc.Download(ctx, sha, opts.BlobID, max)
-	return b, g.MediaType, transport.outcome(err)
+	transport.idle = idle
+	var b bytes.Buffer
+	g, err := bc.DownloadTo(idle.ctx, io.MultiWriter(&b, idle), sha, opts.BlobID, max)
+	if err != nil {
+		return nil, "", idle.outcome(transport.outcome(err))
+	}
+	return b.Bytes(), g.MediaType, nil
 }
 
 // A transport belongs to one transfer operation. It retains only checked hub
@@ -530,6 +593,7 @@ type blobTransport struct {
 	c          *Client
 	failure    error
 	relocation *relocationBody
+	idle       *idleLimit // set for a download
 }
 
 func (t *blobTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -541,6 +605,9 @@ func (t *blobTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.c.uploadHC.Do(r)
 	t.failure = httpdiag.TransportError(err)
 	t.relocation = nil
+	if err == nil && t.idle != nil {
+		t.idle.Write(nil) // discovery and the grant answered
+	}
 	if err == nil && resp.StatusCode == http.StatusGone {
 		// Retain the bounded raw response as the blob client consumes it. Its
 		// typed moving notice erases null/type admission and other follow fields.
