@@ -159,6 +159,18 @@ Unsent claims return to the replay queue; accepted claims remain shown. Never
 remove state files to hide duplicates. `hook rebind`'s next-hook window is not a
 Codex recovery mechanism.
 
+A send that Codex accepted stays claimed until the connector records its
+exact-thread receipt, and only the binding that made the claim can record it. If
+that binding ends first, through `codex unbind` or a handoff, nothing releases the
+claim: not a new binding, `codex status` or reading the inbox. A profile that then
+moves to Claude Code, agy or pi stays paused, and its hook says on stderr that
+`profile P is paused: delivery dly_… is still claimed for Codex`. To end the pause,
+check with `vecnet codex bindings` that the profile is no longer bound, then move
+`state/P.json` (`state/P@PEER_ID.json` under `--as`) out of the directory that holds
+the CLI config file. The next hook run starts afresh with the first-run summary.
+Nothing is acked, so `vecnet --net P inbox` still lists every unacked delivery,
+including the one Codex received.
+
 Acknowledgements remain explicit. A claim, successful stdout write, or accepted
 RPC is not proof the model processed a message. The connector reconciles exact
 thread receipts; agents record processing and ack only after handling the work.
