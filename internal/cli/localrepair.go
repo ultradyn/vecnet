@@ -182,6 +182,9 @@ func (a *app) scheduleLocalRepair() {
 		}
 	}
 	cmd := exec.Command(exe, "repair", "--background")
+	// Repair works from absolute paths and outlives this command. On Windows the
+	// caller could not delete its own directory while the child ran there.
+	cmd.Dir = string(filepath.Separator)
 	for _, k := range []string{"HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PATH", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "VECNET_NODE", "CODEX_HOME"} {
 		if v := a.getenv(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
