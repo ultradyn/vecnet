@@ -37,6 +37,10 @@ test('5. approval: allow once, escalate to an operator thread, expiry denies', a
   assert.equal(opCard.metadata['launch.job_id'], l.jobId);
   assert.deepEqual(opCard.metadata['launch.permission'], card2.metadata['launch.permission']);
   assert.deepEqual(opCard.approval_request!.options, ['allow once', 'deny']);
+  // The card can arrive before the launcher has read the hub's reply to its own
+  // post. Until then it does not know the thread, and would drop the answer.
+  const opId = opCard.approval_request!.approval_id;
+  await until(() => env.inspect(ledger => ledger.approval(opId)?.threadId === opCard.thread_id), 'the launcher to record the escalation thread');
   await env.operator.respond(opCard, 'allow once');
   assert.deepEqual(await second, { optionId: 'opt-allow', decidedBy: env.operator.peerId });
   const jobThread = await env.requester.history(l.thread);
@@ -111,7 +115,8 @@ test('8. deadline: a launch that just passes the gate is settled at its deadline
     const state = typeof init?.body === 'string' ? JSON.parse(init.body).job_status?.state : undefined;
     if (state === 'succeeded') postedAt ??= env.clock.now();
     const response = await fetch(input, init);
-    if (state === 'succeeded') answer = response.status;
+    // The launcher posts again after 408, 429 and 5xx, so those are no answer yet.
+    if (state === 'succeeded' && response.status < 500 && response.status !== 408 && response.status !== 429) answer = response.status;
     if (state === 'running') {
       runningSignal = init!.signal ?? undefined;
       await responseGate;
