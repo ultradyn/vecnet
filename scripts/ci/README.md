@@ -319,6 +319,11 @@ in setup-node, versus 1s in the preceding PR run. Source restoration uses the
 hosted runner's existing Node for plain JavaScript, as on Windows. Tagged
 publication still pins npm 12.0.1 explicitly. Native timing remains required.
 
+A run must not queue behind another commit, because the audit counts that wait.
+A new push to a pull request cancels the run it replaces, so the old commit ends
+with a failed budget status. Pushes to `master` and tags get a concurrency group
+per ref and commit and are never cancelled by a newer commit.
+
 The audit includes setup/post/action and queue time, fails on any
 missing/failed/incomplete evidence, reserves8s
 after non-tag preflight (R5 audit4s/posts0s; verification unmeasured) or61s for tags
