@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -65,6 +67,13 @@ type ThreadState struct {
 	// more is set while the hub has messages after the last load's: it stopped
 	// at maxPages, and the load that goes on from there has not finished.
 	more bool
+	// fresh holds the messages whose receipts were fetched since the last
+	// change that did not say whose receipts it touched. Such a change
+	// replaces the map, so a load from before it cannot call its rows fresh.
+	fresh map[string]bool
+	// ask holds the messages whose receipts the next load must fetch. A load
+	// takes it into asked when it starts, and gives it back if it fails.
+	ask, asked map[string]bool
 }
 
 // TagAll asks Reload for every resource and the current thread. Another opened
@@ -79,9 +88,12 @@ const (
 	// event waits for it: it is one request per hosted attachment.
 	blobsPrefix = "blobs:"
 	blobWorkers = 8
-	maxEvents   = 200
-	pageLimit   = 200 // the hub's cap on limit
-	auditLimit  = 50
+	// rowsPrefix is a tag, not a key: the thread's load, for the receipts in
+	// ask, where thread:<id> also counts every other row as stale.
+	rowsPrefix = "rows:"
+	maxEvents  = 200
+	pageLimit  = 200 // the hub's cap on limit
+	auditLimit = 50
 	// maxPages bounds one thread load, so a long history shows as it comes in.
 	// Another load goes on from there at once.
 	maxPages = 10
@@ -190,6 +202,10 @@ func (m *Model) expand(tags []string) []string {
 			if m.Data.Thread[strings.TrimPrefix(tag, threadPrefix)] != nil {
 				add(tag)
 			}
+		case strings.HasPrefix(tag, rowsPrefix):
+			if id := strings.TrimPrefix(tag, rowsPrefix); m.Data.Thread[id] != nil {
+				add(threadPrefix + id)
+			}
 		default:
 			add(tag)
 			// Your Threads and Other Threads ride with the unfiltered page once
@@ -206,6 +222,14 @@ func (m *Model) expand(tags []string) []string {
 
 func (m *Model) startLoads(tags []string, ack chan<- error) tea.Cmd {
 	keys := m.expand(tags)
+	for _, tag := range tags {
+		if tag == TagAll {
+			tag = threadPrefix + m.CurrentThread
+		}
+		if id, ok := strings.CutPrefix(tag, threadPrefix); ok && m.Data.Thread[id] != nil {
+			m.Data.Thread[id].fresh = nil
+		}
+	}
 	if m.stopped() {
 		// A stop can land before the first reload runs; the suppressed keys
 		// will never load, so the first load must not wait on them, nor a
@@ -284,6 +308,7 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 			st := m.Data.Thread[id]
 			st.Loading = false
 			st.rewindFrom(st.taken)
+			st.askRows(slices.Collect(maps.Keys(st.asked))...)
 		}
 	}
 	first := m.first[msg.key]
@@ -620,8 +645,10 @@ func (m *Model) fetchBlobs(key, id string) tea.Cmd {
 
 // fetchThread loads a thread in one step, so a screen never sees its detail,
 // messages and matrix from different moments. Messages continue after the last
-// one held; the matrix is refetched whole, because receipts change old rows.
-// Calling it starts the load: it takes what the thread has waiting.
+// one held. Receipts change old rows, so besides the new messages' rows it
+// fetches those asked for and the stale ones on screen; the rest wait until
+// they are shown (loadShownRows). Calling it starts the load: it takes what the
+// thread has waiting.
 func (m *Model) fetchThread(key, id string) tea.Cmd {
 	st := m.Data.Thread[id]
 	if st == nil {
@@ -634,6 +661,21 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 		from = st.rewind - 1
 	}
 	st.taken, st.rewind = st.rewind, 0
+	st.asked, st.ask = st.ask, nil
+	if st.fresh == nil {
+		st.fresh = map[string]bool{}
+	}
+	fresh, ids, want := st.fresh, make([]string, len(st.Messages)), map[string]bool{}
+	for id := range st.asked {
+		want[id] = true
+	}
+	shownFrom, shownTo := m.shownRows(id)
+	for i, msg := range st.Messages {
+		ids[i] = msg.MessageID
+		if i >= shownFrom && i <= shownTo && !fresh[msg.MessageID] {
+			want[msg.MessageID] = true
+		}
+	}
 	after := ""
 	if from > 0 {
 		after = st.Messages[from-1].MessageID
@@ -663,23 +705,23 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 				cursor = *h.NextAfter
 			}
 		}
-		var matrix opapi.Matrix
-		for cursor, page := "", 0; page < maxPages; page++ {
-			mx, err := api.Matrix(ctx, id, cursor, pageLimit)
-			if err != nil {
-				return loadMsg{key: key, err: err}
+		held := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			held[id] = true
+		}
+		for _, msg := range messages {
+			if !held[msg.MessageID] {
+				held[msg.MessageID], want[msg.MessageID] = true, true
+				ids = append(ids, msg.MessageID)
 			}
-			matrix.Recipients = mx.Recipients
-			matrix.Rows = append(matrix.Rows, mx.Rows...)
-			matrix.NextAfter = mx.NextAfter
-			if mx.NextAfter == nil || *mx.NextAfter == "" {
-				break
-			}
-			cursor = *mx.NextAfter
+		}
+		matrix, err := fetchRows(ctx, api, id, ids, want)
+		if err != nil {
+			return loadMsg{key: key, err: err}
 		}
 		return loadMsg{key: key, hubNow: detail.Now, at: now(), apply: func(m *Model) {
 			st := m.Data.Thread[id]
-			st.Detail, st.Matrix, st.Loading = detail, matrix, false
+			st.Detail, st.Loading = detail, false
 			if st.BlobStates == nil {
 				st.BlobStates = map[string]blobwire.State{}
 			}
@@ -697,6 +739,10 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 				}
 				held[msg.MessageID] = len(st.Messages)
 				st.Messages = append(st.Messages, msg)
+			}
+			st.mergeRows(matrix)
+			for id := range want { // also one the hub has no row for
+				fresh[id] = true
 			}
 			if st.more = more; !more {
 				return
@@ -716,6 +762,113 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 			m.dirty[key] = true
 		}}
 	}
+}
+
+// fetchRows fetches the matrix rows of the messages in want. ids is the whole
+// thread in order: a page is the rows after a message, so rows close together
+// share one. A thread with no messages is asked for its first page.
+func fetchRows(ctx context.Context, api API, thread string, ids []string, want map[string]bool) (opapi.Matrix, error) {
+	if len(ids) == 0 {
+		return api.Matrix(ctx, thread, "", pageLimit)
+	}
+	var out opapi.Matrix
+	for i := 0; i < len(ids); i++ {
+		if !want[ids[i]] {
+			continue
+		}
+		last := i
+		for j := i; j < min(i+pageLimit, len(ids)); j++ {
+			if want[ids[j]] {
+				last = j
+			}
+		}
+		after := ""
+		if i > 0 {
+			after = ids[i-1]
+		}
+		page, err := api.Matrix(ctx, thread, after, last-i+1)
+		if err != nil {
+			return out, err
+		}
+		out.Recipients = page.Recipients // every page has the full list
+		out.Rows = append(out.Rows, page.Rows...)
+		i = last
+	}
+	return out, nil
+}
+
+// mergeRows puts fetched rows in place of the held ones, in message order. A
+// row whose message has not loaded yet stays at the end.
+func (st *ThreadState) mergeRows(got opapi.Matrix) {
+	if got.Recipients != nil {
+		st.Matrix.Recipients = got.Recipients
+	}
+	if len(got.Rows) == 0 {
+		return
+	}
+	at := make(map[string]int, len(st.Messages))
+	for i, msg := range st.Messages {
+		at[msg.MessageID] = i
+	}
+	place := func(row opapi.MatrixRow) int {
+		if i, ok := at[row.MessageID]; ok {
+			return i
+		}
+		return len(st.Messages)
+	}
+	newer := make(map[string]bool, len(got.Rows))
+	for _, row := range got.Rows {
+		newer[row.MessageID] = true
+	}
+	rows := slices.DeleteFunc(slices.Clone(st.Matrix.Rows), func(row opapi.MatrixRow) bool { return newer[row.MessageID] })
+	rows = append(rows, got.Rows...)
+	slices.SortStableFunc(rows, func(a, b opapi.MatrixRow) int { return cmp.Compare(place(a), place(b)) })
+	st.Matrix.Rows = rows
+}
+
+func (st *ThreadState) askRows(ids ...string) {
+	if st.ask == nil {
+		st.ask = map[string]bool{}
+	}
+	for _, id := range ids {
+		st.ask[id] = true
+	}
+}
+
+// shownRows is the span of an opened thread's messages, by index, that may be
+// on screen. For a thread the chat screen does not show it is the newest ones.
+func (m *Model) shownRows(id string) (from, to int) {
+	st := m.Data.Thread[id]
+	for _, screen := range m.screens {
+		if s, ok := screen.(*chatScreen); ok && s.thread == id {
+			return s.shownRows(st, m.H)
+		}
+	}
+	return len(st.Messages) - 1 - m.H, len(st.Messages) - 1
+}
+
+// loadShownRows fetches the receipts that went stale off screen and are on it
+// now, with their neighbours, so that scrolling on does not ask for each row.
+func (m *Model) loadShownRows() tea.Cmd {
+	id := m.CurrentThread
+	if s, ok := m.active().(*chatScreen); !ok || s.thread != id || m.Help || !m.upToDate(id) {
+		return nil
+	}
+	st := m.Data.Thread[id]
+	stale := func(from, to int) (ids []string) {
+		for i := max(from, 0); i <= min(to, len(st.Messages)-1); i++ {
+			if msg := st.Messages[i].MessageID; !st.fresh[msg] {
+				ids = append(ids, msg)
+			}
+		}
+		return ids
+	}
+	from, to := m.shownRows(id)
+	if len(stale(from, to)) == 0 {
+		return nil
+	}
+	st.askRows(stale(from-pageLimit/2, to+pageLimit/2)...)
+	return m.startLoads([]string{rowsPrefix + id}, nil)
 }
 
 // startTail runs the event tail for the life of the program. Its callbacks hand
@@ -805,6 +958,20 @@ func (m *Model) onTailBatch(msg tailBatchMsg) tea.Cmd {
 	tags := []string{}
 	for _, ev := range msg.batch.Events {
 		eventTags := opapi.Tags(ev)
+		if ev.Type == "receipt" {
+			// It names its message, so only that row is out of date.
+			var r envelope.Receipt
+			if json.Unmarshal(ev.Data, &r) == nil && r.MessageID != "" {
+				if st := m.Data.Thread[r.ThreadID]; st != nil {
+					st.askRows(r.MessageID)
+				}
+				for i, tag := range eventTags {
+					if id, ok := strings.CutPrefix(tag, threadPrefix); ok {
+						eventTags[i] = rowsPrefix + id
+					}
+				}
+			}
+		}
 		tags = append(tags, eventTags...)
 		if ev.Type == "delivery" {
 			for _, tag := range eventTags {

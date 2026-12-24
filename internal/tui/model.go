@@ -214,7 +214,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.shown() != before {
 		cmd = tea.Batch(cmd, m.broadcast(chatWakeMsg{}))
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, m.loadShownRows())
 }
 
 // route handles one message. Shell messages stop here; anything else reaches

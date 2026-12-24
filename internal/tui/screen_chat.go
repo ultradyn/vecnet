@@ -420,6 +420,19 @@ func (s *chatScreen) index(st *ThreadState) int {
 	return last
 }
 
+// shownRows is the span of st's messages that a screen h rows high may show:
+// each message takes a row or more, so h either side of the selection covers it.
+func (s *chatScreen) shownRows(st *ThreadState, h int) (from, to int) {
+	if s.overlay == chatMatrix && len(st.Matrix.Rows) > 0 {
+		top := min(max(s.matrixY, 0), max(len(st.Matrix.Rows)-h, 0))
+		id := st.Matrix.Rows[top].MessageID
+		i := slices.IndexFunc(st.Messages, func(msg envelope.Message) bool { return msg.MessageID == id })
+		return i, i + h
+	}
+	i := s.index(st)
+	return i - h, i + h
+}
+
 func (s *chatScreen) selected(st *ThreadState) *envelope.Message {
 	if i := s.index(st); i >= 0 {
 		return &st.Messages[i]
@@ -519,6 +532,12 @@ func (s *chatScreen) onKey(msg tea.KeyPressMsg, m *Model) tea.Cmd {
 	case "m":
 		if st != nil {
 			s.overlay, s.matrixX, s.matrixY = chatMatrix, 0, 1<<30
+			// Not every change of a receipt is told to this client, so the
+			// matrix opens on rows fetched whole.
+			for i := range st.Messages {
+				st.askRows(st.Messages[i].MessageID)
+			}
+			return m.startLoads([]string{threadPrefix + m.CurrentThread}, nil)
 		}
 	case "f":
 		if picked := s.selected(st); picked != nil && len(picked.Attachments) > 0 {
