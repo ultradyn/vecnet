@@ -230,11 +230,13 @@ func cleanupGrokbotWakes(ctx context.Context, tx *sql.Tx, now string) error {
 }
 
 // claimLegacyPushCandidates retains the pre-capability query/index path for
-// hubs with no opted-in routes or retained coordinator gates.
+// hubs with no opted-in routes or retained coordinator gates. The join already
+// drops deliveries without a route; the explicit filter drops them before the
+// ordering subquery, which otherwise reads a pull-only peer's whole thread.
 func claimLegacyPushCandidates(ctx context.Context, tx *sql.Tx, now string, limit int) ([]DueDelivery, []eventpayload.StoredPayload, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT d.dly_id,d.recipient,d.thr_id,d.route_id,r.url,r.kind,d.attempt,e.data,e.payload_format,coalesce(e.msg_id,''),coalesce(e.snapshot_id,''),d.body_sha256
  FROM deliveries d JOIN routes r ON r.route_id=d.route_id JOIN events e ON e.seq=d.event_seq
- WHERE d.state IN ('queued','pushed') AND d.priority!='hold' AND d.held=0 AND r.verified_at IS NOT NULL
+ WHERE d.route_id IS NOT NULL AND d.state IN ('queued','pushed') AND d.priority!='hold' AND d.held=0 AND r.verified_at IS NOT NULL
  AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1) AND d.expires_at>?1
  AND NOT EXISTS(SELECT 1 FROM deliveries p WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
  AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)
