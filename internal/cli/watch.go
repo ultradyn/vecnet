@@ -382,7 +382,8 @@ type watcher struct {
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission
 	prepareDisplayPending bool
-	stateDenied           error // why display proof cannot be written, as of the latest connection
+	stateDenied           error     // why display proof cannot be written, as of stateProbed
+	stateProbed           time.Time // when probeState last ran
 	stateDeniedTold       bool
 	heldPin               heldPin
 	heldPinTold           bool
@@ -449,8 +450,10 @@ var moveJitter = func() time.Duration { return rand.N(30*time.Second + 1) }
 
 // watchStartRetry is the retry before the hub names one; watchMinBackoff is
 // where the reconnect backoff and the retries of a held-back delivery start,
-// and the floor of a restart-grace retry. Tests shorten both.
+// and the floor of a restart-grace retry; stateReprobe is how long a delivery
+// state that cannot be written is taken to stay so. Tests shorten all three.
 var (
+	stateReprobe    = 5 * time.Second
 	watchStartRetry = watchDefaultRetry
 	watchMinBackoff = time.Second
 )
@@ -506,7 +509,6 @@ func (w *watcher) run() error {
 		}
 		verified := err == nil
 		if verified {
-			w.probeState()
 			if w.announceMove {
 				w.announceMove = false
 				fp, _ := hubid.Fingerprint(w.pin)
@@ -518,15 +520,7 @@ func (w *watcher) run() error {
 			}
 			if !w.initialized {
 				if w.shown != nil {
-					id := w.resolveDisplayIdentity()
-					w.identity = &id
-					if !w.displayStarted {
-						_, stateErr := os.Stat(w.shown.path)
-						w.bootstrapDisplay = errors.Is(stateErr, os.ErrNotExist)
-						w.displayStarted = true
-					}
-					w.prepareDisplayPending = true
-					w.prepareDisplayState()
+					w.startDisplay()
 				}
 				w.refreshNames()
 				if !w.identityOff {
@@ -534,6 +528,7 @@ func (w *watcher) run() error {
 				}
 				w.initialized = true
 			}
+			w.probeState()
 			if w.forMonitor && !w.a.json && !w.replayed {
 				err = w.replay()
 				if err == nil {
@@ -1441,6 +1436,19 @@ func (w *watcher) resolveDisplayIdentity() hookIdentity {
 	return id
 }
 
+// startDisplay takes the identity the current hub confirms; probeState then
+// binds the shared state to it.
+func (w *watcher) startDisplay() {
+	id := w.resolveDisplayIdentity()
+	w.identity = &id
+	if !w.displayStarted {
+		_, stateErr := os.Stat(w.shown.path)
+		w.bootstrapDisplay = errors.Is(stateErr, os.ErrNotExist)
+		w.displayStarted = true
+	}
+	w.prepareDisplayPending = true
+}
+
 func (w *watcher) prepareDisplayState() {
 	if !w.prepareDisplayPending || w.shown == nil {
 		return
@@ -1453,21 +1461,36 @@ func (w *watcher) prepareDisplayState() {
 }
 
 // probeState notes whether display proof can be written, before any output
-// depends on it.
+// depends on it, and finishes the preparation of a state that can.
 func (w *watcher) probeState() {
+	w.stateProbed = w.clock()
 	if w.shown == nil {
-		return
+		if w.stateDenied == nil {
+			return // no shared state in this mode
+		}
+		// Not even the path could be resolved when the watch started.
+		path, err := statePath(w.a.getenv, w.name, w.a.as)
+		if err != nil {
+			return
+		}
+		w.shown = &stateFile{path: path}
+		w.startDisplay()
 	}
 	w.stateDenied = nil
 	if err := w.shown.probe(); unwritable(err) {
 		w.stateDenied = err
+		return
 	}
+	w.prepareDisplayState()
 }
 
 // displayShared prints a delivery under the state shared with the hook, or
 // without a record of it where that state cannot be written.
 func (w *watcher) displayShared(deliveryID string, replay bool, display func() error) error {
-	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error) error {
+	if w.stateDenied != nil && w.clock().Sub(w.stateProbed) >= stateReprobe {
+		w.probeState()
+	}
+	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error, display func() error) error {
 		ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
 		defer cancel()
 		return show(ctx, w.identity, deliveryID, replay, display)
@@ -1477,21 +1500,26 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 		if w.shown == nil {
 			return errDisplayDeferred
 		}
-		err := try(w.shown.displayFor)
+		err := try(w.shown.displayFor, display)
 		if !errors.Is(err, errDisplayDeferred) || !unwritable(err) {
 			return err
 		}
 		denied = err
 	}
-	if !w.stateDeniedTold {
-		w.stateDeniedTold = true
-		fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; make the config directory writable to end that",
-			strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": ")))))
-	}
-	if w.shown == nil {
+	// Told only with a line that is printed: a readable claim or a damaged file
+	// holds the delivery back instead, for a reason of its own.
+	unrecorded := func() error {
+		if !w.stateDeniedTold {
+			w.stateDeniedTold = true
+			fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; make the config directory writable to end that",
+				strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": ")))))
+		}
 		return display()
 	}
-	return try(w.shown.displayUnrecorded)
+	if w.shown == nil {
+		return unrecorded()
+	}
+	return try(w.shown.displayUnrecorded, unrecorded)
 }
 
 func (w *watcher) sharedDisplay() bool {
@@ -1533,7 +1561,6 @@ func (w *watcher) retryDeferred() error {
 			w.identity = &id
 		}
 		w.probeState()
-		w.prepareDisplayState()
 		if err := w.handle(d.kind, d.data, false); err != nil {
 			if errors.Is(err, errDisplayDeferred) {
 				if cause := deferralCause(err); w.a.ctx.Err() == nil && !slices.Contains(told, cause) {

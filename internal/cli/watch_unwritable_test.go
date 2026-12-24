@@ -3,12 +3,15 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -126,8 +129,8 @@ func TestWatchHonoursReadOnlyState(t *testing.T) {
 			waitDisplayBlocked(t, f, stream, out)
 			waitHookOutput(t, errs, tc.want)
 			stop()
-			if out.String() != "" {
-				t.Fatalf("output = %q", out.String())
+			if out.String() != "" || strings.Contains(errs.String(), "messages are shown") {
+				t.Fatalf("output = %q, stderr = %q", out.String(), errs.String())
 			}
 		})
 	}
@@ -147,10 +150,144 @@ func TestWatchHonoursReadOnlyState(t *testing.T) {
 	})
 }
 
+// Making the directory writable ends the unrecorded printing, as the warning
+// says, while the same stream stays open.
+func TestWatchRecordsAgainOnceStateIsWritable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		deny func(*testing.T, *displayFixture) string // returns the directory to open again
+	}{
+		{"state directory", func(t *testing.T, f *displayFixture) string {
+			readOnlyDir(t, filepath.Dir(f.path))
+			return filepath.Dir(f.path)
+		}},
+		{"no state directory", func(t *testing.T, f *displayFixture) string {
+			if err := os.RemoveAll(filepath.Dir(f.path)); err != nil {
+				t.Fatal(err)
+			}
+			readOnlyDir(t, filepath.Dir(f.env["VECNET_CONFIG"]))
+			return filepath.Dir(f.env["VECNET_CONFIG"])
+		}},
+		{"closed state directory", func(t *testing.T, f *displayFixture) string {
+			if runtime.GOOS == "windows" {
+				t.Skip("the fixture ACL denies only writes")
+			}
+			readOnlyDir(t, filepath.Dir(f.path))
+			if err := os.Chmod(filepath.Dir(f.path), 0); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Dir(f.path)
+		}},
+		{"closed state directory without a state", func(t *testing.T, f *displayFixture) string {
+			if runtime.GOOS == "windows" {
+				t.Skip("the fixture ACL denies only writes")
+			}
+			if err := os.Remove(f.path); err != nil {
+				t.Fatal(err)
+			}
+			readOnlyDir(t, filepath.Dir(f.path))
+			if err := os.Chmod(filepath.Dir(f.path), 0); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Dir(f.path)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := stateReprobe
+			stateReprobe = 0
+			t.Cleanup(func() { stateReprobe = saved })
+			f := newDisplayFixture(t)
+			f.pin(t)
+			first := f.delivery()
+			dir := tc.deny(t, f)
+			out, errs := new(hookWatchOutput), new(hookWatchOutput)
+			stream, stop := f.watchErr(t, out, errs, true)
+			stream.frames <- []envelope.Event{first}
+			waitHookOutput(t, errs, "not writable")
+			if err := cliFixtureChmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			stream.frames <- []envelope.Event{hookEvent(2, "second delivery")}
+			for got := f.ack(t); got != "e1.2"; got = f.ack(t) {
+			}
+			select {
+			case <-stream.closed:
+				t.Fatalf("the delivery was held back: %q", errs.String())
+			default:
+			}
+			if code := stop(); code != 0 {
+				t.Fatalf("watch exit = %d: %s", code, errs.String())
+			}
+			if strings.Count(out.String(), "live delivery") != 1 || strings.Count(out.String(), "second delivery") != 1 || strings.Count(errs.String(), "\n") != 1 {
+				t.Fatalf("output = %q, stderr = %q", out.String(), errs.String())
+			}
+			if s := readHookState(t, f.path); !slices.Equal(s.Displayed, []string{"dly_2"}) {
+				t.Fatalf("recorded deliveries = %q, want only the second", s.Displayed)
+			}
+		})
+	}
+}
+
+// The check costs a file, so a burst of deliveries does not repeat it.
+func TestWatchProbesUnwritableStateNowAndThen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "p.json")
+	id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+	if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred})
+	readOnlyDir(t, filepath.Dir(path))
+	now := time.Unix(1000, 0)
+	w := &watcher{a: &app{ctx: t.Context(), stderr: io.Discard}, forMonitor: true, shown: &stateFile{path}, identity: &id, now: func() time.Time { return now }}
+	w.probeState()
+	if err := cliFixtureChmod(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		after    time.Duration
+		recorded bool
+	}{{0, false}, {stateReprobe - time.Millisecond, false}, {time.Millisecond, true}} {
+		now = now.Add(step.after)
+		if err := w.displayShared("dly_1", true, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(readHookState(t, path).Displayed) == 1; got != step.recorded {
+			t.Fatalf("after %s: recorded = %t, want %t", now.Sub(time.Unix(1000, 0)), got, step.recorded)
+		}
+	}
+}
+
+// Output whose record fails stops the watch, and the error names the cause and
+// the next step.
+func TestDisplayCommitFailureNamesItsCause(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "p.json")
+	id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+	f := stateFile{path}
+	if err := f.prepareDisplay(t.Context(), &id, true); err != nil {
+		t.Fatal(err)
+	}
+	err := f.displayFor(t.Context(), &id, "dly_1", false, func() error {
+		readOnlyDir(t, filepath.Dir(path))
+		return nil
+	})
+	if !errors.Is(err, errWatchOutput) || errors.Is(err, errDisplayDeferred) {
+		t.Fatalf("error = %v", err)
+	}
+	for _, want := range []string{"denied", "make " + filepath.Dir(path) + " writable", "start the watch again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q in it", err, want)
+		}
+	}
+}
+
 func TestUnwritableErrors(t *testing.T) {
+	readOnlyVolume := error(syscall.EROFS)
+	if runtime.GOOS == "windows" {
+		readOnlyVolume = syscall.Errno(19) // ERROR_WRITE_PROTECT
+	}
 	for err, want := range map[error]bool{
 		&os.PathError{Op: "open", Path: "x", Err: syscall.EACCES}: true,
-		&os.PathError{Op: "open", Path: "x", Err: syscall.EROFS}:  true,
+		&os.PathError{Op: "open", Path: "x", Err: readOnlyVolume}: true,
 		&os.PathError{Op: "open", Path: "x", Err: syscall.ENOSPC}: false,
 		errStateBusy:   false,
 		os.ErrNotExist: false,

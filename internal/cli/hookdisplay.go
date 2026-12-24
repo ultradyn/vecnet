@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"syscall"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -129,17 +128,21 @@ func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID 
 		if attempted {
 			// Stdout cannot be rolled back. Stop before ack or a retry that
 			// could print again after an unsuccessful proof publication.
-			return fmt.Errorf("%w: display state commit failed", errWatchOutput)
+			next := "start the watch again"
+			if unwritable(err) {
+				next = fmt.Sprintf("make %s writable and %s", filepath.Dir(f.path), next)
+			}
+			return fmt.Errorf("%w: display state commit failed: %v; %s", errWatchOutput, err, next)
 		}
 		return fmt.Errorf("%w: %w", errDisplayDeferred, err)
 	}
 	return nil
 }
 
-// unwritable reports a failure that waiting does not end. A read-only mount
-// answers EROFS, which is not an fs.ErrPermission.
+// unwritable reports a failure that waiting does not end. The answer of a
+// read-only file system is not an fs.ErrPermission.
 func unwritable(err error) bool {
-	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, errReadOnlyFS)
 }
 
 // probe creates and removes a file beside the state. In a read-only directory
