@@ -63,7 +63,8 @@ func (h *Hub) PeerPrincipal(ctx context.Context, peerID string) (string, error) 
 // MovePeer reassigns peerID to principal prnID (PROTOCOL §2.12 "peer
 // move", R10): from now on the new principal's credential acts for it and
 // its stream carries the peer's events. A peer served by its old
-// principal's route switches to the new principal's route, or to none.
+// principal's route switches to the new principal's route, or to none, and so
+// do its unfinished deliveries; those on the peer's own route stay there.
 // The operator peer cannot move; an unknown principal is 422
 // invalid_value; an unknown peer 404 not_found.
 func (h *Hub) MovePeer(ctx context.Context, peerID, prnID string) error {
@@ -129,11 +130,15 @@ func (h *Hub) movePeer(ctx context.Context, tx *sql.Tx, peerID, prnID, actor str
 		if _, err := tx.ExecContext(ctx, `UPDATE peers SET route_id = ? WHERE peer_id = ?`, newRoute, peerID); err != nil {
 			return fmt.Errorf("hub: move peer route: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE deliveries SET route_id = ?, updated_at = ? WHERE recipient = ? AND state = 'queued'`,
-			newRoute, now, peerID); err != nil {
-			return fmt.Errorf("hub: move peer deliveries: %w", err)
-		}
+	}
+	// Not only when viaOld: a peer enrolled after its principal's route has no
+	// route of its own recorded, and a delivery can predate the peer's route.
+	if err := rerouteDeliveries(ctx, tx, peerID, now,
+		`route_id IN (SELECT route_id FROM routes WHERE owner_kind = 'principal' AND owner_id = ?)`, oldPrn); err != nil {
+		return err
+	}
+	if err := routeQueuedWithout(ctx, tx, peerID, now); err != nil {
+		return err
 	}
 	return audit.Record(ctx, tx, actor, "peer_move", []string{peerID, oldPrn, prnID}, nil)
 }

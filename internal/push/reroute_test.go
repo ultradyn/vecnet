@@ -1,0 +1,272 @@
+package push_test
+
+import (
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hub"
+)
+
+// routeTo gives an owner a verified route to a fresh receiver answering with
+// respond.
+func (f *fixture) routeTo(ownerKind, ownerID string, respond func(int, hit) reply) (string, *receiver) {
+	f.t.Helper()
+	rcv := newReceiver(f.t, respond)
+	id, _, err := f.env.Hub.AddRoute(f.ctx, ownerKind, ownerID, rcv.srv.URL)
+	if err != nil {
+		f.t.Fatalf("AddRoute: %v", err)
+	}
+	if err := f.w.Verify(f.ctx, id); err != nil {
+		f.t.Fatalf("Verify: %v", err)
+	}
+	return id, rcv
+}
+
+// peerOf enrols a peer under principal prn and makes it the recipient of msg.
+func (f *fixture) peerOf(prn string) {
+	f.t.Helper()
+	id, _, err := f.env.Hub.AddPeer(f.ctx, "session", "recipient", prn)
+	if err != nil {
+		f.t.Fatalf("AddPeer: %v", err)
+	}
+	f.b = id
+}
+
+// wake sends one wake to the recipient and returns its delivery id.
+func (f *fixture) wake() string {
+	f.t.Helper()
+	return f.send(f.aSec, f.msg("wake")).Deliveries[0].DeliveryID
+}
+
+// claim claims dly, the only delivery due, without pushing it.
+func (f *fixture) claim(dly string) hub.DueDelivery {
+	f.t.Helper()
+	due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+	if err != nil || len(due) != 1 || due[0].DeliveryID != dly {
+		f.t.Fatalf("claimed %+v, err %v, want only %s", due, err, dly)
+	}
+	return due[0]
+}
+
+// result records status as the answer to a claimed push.
+func (f *fixture) result(d hub.DueDelivery, status int) {
+	f.t.Helper()
+	if err := f.env.Hub.PushResult(f.ctx, d, status, 0, nil, f.env.Now.Now()); err != nil {
+		f.t.Fatalf("PushResult: %v", err)
+	}
+}
+
+func (f *fixture) move(peer, prn string) {
+	f.t.Helper()
+	if err := f.env.Hub.MovePeer(f.ctx, peer, prn); err != nil {
+		f.t.Fatalf("MovePeer: %v", err)
+	}
+}
+
+func (f *fixture) exec(q string, args ...any) {
+	f.t.Helper()
+	if _, err := f.env.Hub.DB.Exec(q, args...); err != nil {
+		f.t.Fatalf("%s: %v", q, err)
+	}
+}
+
+// routeOf is dly's route, "" when it has none.
+func (f *fixture) routeOf(dly string) string {
+	f.t.Helper()
+	var r string
+	if err := f.env.Hub.DB.QueryRow(`SELECT coalesce(route_id, '') FROM deliveries WHERE dly_id = ?`, dly).Scan(&r); err != nil {
+		f.t.Fatal(err)
+	}
+	return r
+}
+
+// openDelivery puts a delivery that is not finished in one of the states a
+// route change can find it in. before runs ahead of the change, after once it
+// is made; a push is due within an hour of after.
+type openDelivery struct {
+	before func(f *fixture, dly string) hub.DueDelivery
+	after  func(f *fixture, dly string, d hub.DueDelivery)
+}
+
+var openDeliveries = map[string]openDelivery{
+	"queued": {},
+	"held": {
+		before: func(f *fixture, dly string) hub.DueDelivery {
+			f.exec(`UPDATE deliveries SET held = 1 WHERE dly_id = ?`, dly)
+			return hub.DueDelivery{}
+		},
+		after: func(f *fixture, dly string, _ hub.DueDelivery) {
+			f.exec(`UPDATE deliveries SET held = 0 WHERE dly_id = ?`, dly)
+		},
+	},
+	"backing off": {
+		before: func(f *fixture, dly string) hub.DueDelivery {
+			f.exec(`UPDATE deliveries SET attempt = 9 WHERE dly_id = ?`, dly)
+			d := f.claim(dly)
+			f.result(d, http.StatusServiceUnavailable)
+			return d
+		},
+		after: func(f *fixture, dly string, _ hub.DueDelivery) {
+			if r := f.row(dly); r.Next != nil {
+				f.t.Errorf("still waits until %s for the failures of the route it left", *r.Next)
+			}
+		},
+	},
+	"in flight, then refused": {
+		before: func(f *fixture, dly string) hub.DueDelivery { return f.claim(dly) },
+		after: func(f *fixture, _ string, d hub.DueDelivery) {
+			f.result(d, http.StatusServiceUnavailable)
+		},
+	},
+	"claimed by a worker that died": {
+		before: func(f *fixture, dly string) hub.DueDelivery { return f.claim(dly) },
+		after: func(f *fixture, dly string, _ hub.DueDelivery) {
+			if r := f.row(dly); r.State != "pushed" || r.Next == nil {
+				f.t.Errorf("claim = %+v, want its lease kept", r)
+			}
+		},
+	},
+}
+
+// After a move, no delivery the peer already had goes to the principal it
+// left, in whatever state the move finds it; it follows the peer instead.
+func TestMovedPeerTakesItsDeliveriesAlong(t *testing.T) {
+	states := map[string]openDelivery{
+		"dead letter, then retried": {
+			before: func(f *fixture, dly string) hub.DueDelivery {
+				d := f.claim(dly)
+				f.result(d, http.StatusNotFound)
+				return d
+			},
+			after: func(f *fixture, dly string, _ hub.DueDelivery) {
+				dead, err := f.env.Hub.DeadLetters(f.ctx)
+				if err != nil || len(dead) != 1 || dead[0].UpdatedAt != envelope.FormatTime(f.env.Now.Now().Add(-time.Minute)) {
+					f.t.Errorf("dead letters = %+v, %v; want one, still dated when it failed", dead, err)
+				}
+				if err := f.env.Hub.RetryDeadLetter(f.ctx, dly); err != nil {
+					f.t.Fatal(err)
+				}
+			},
+		},
+	}
+	for name, s := range openDeliveries {
+		states[name] = s
+	}
+	for name, s := range states {
+		for _, recorded := range []bool{true, false} {
+			for _, newRoute := range []bool{true, false} {
+				t.Run(name+map[bool]string{true: "/route recorded", false: "/route by fallback"}[recorded]+
+					map[bool]string{true: "/to a route", false: "/to no route"}[newRoute], func(t *testing.T) {
+					f := setup(t, nil)
+					oldPrn, _ := f.env.NewPrincipal("old")
+					newPrn, _ := f.env.NewPrincipal("new")
+					var oldRcv, newRcv *receiver
+					// A route is recorded on the peers its principal has when it
+					// is added; a peer enrolled later uses it by fallback.
+					if recorded {
+						f.peerOf(oldPrn)
+						_, oldRcv = f.routeTo("principal", oldPrn, always(http.StatusOK))
+					} else {
+						_, oldRcv = f.routeTo("principal", oldPrn, always(http.StatusOK))
+						f.peerOf(oldPrn)
+					}
+					want := ""
+					if newRoute {
+						want, newRcv = f.routeTo("principal", newPrn, always(http.StatusOK))
+					}
+					dly := f.wake()
+					var d hub.DueDelivery
+					if s.before != nil {
+						d = s.before(f, dly)
+					}
+					f.env.Now.Advance(time.Minute)
+
+					f.move(f.b, newPrn)
+					if got := f.routeOf(dly); got != want {
+						t.Errorf("route after the move = %q, want %q", got, want)
+					}
+					if s.after != nil {
+						s.after(f, dly, d)
+					}
+					f.env.Now.Advance(time.Hour)
+					f.step()
+					if n := len(oldRcv.Hits()); n != 0 {
+						t.Errorf("the old principal's receiver got %d pushes after the move", n)
+					}
+					if !newRoute {
+						return
+					}
+					if n := len(newRcv.Hits()); n != 1 || f.row(dly).State != "accepted" {
+						t.Errorf("the new principal's receiver got %d pushes, delivery %+v; want 1, accepted", n, f.row(dly))
+					}
+				})
+			}
+		}
+	}
+}
+
+// A route the peer owns moves with it, so what waits on that route stays there.
+// A delivery stamped with the principal's route before the peer had its own
+// moves to the peer's.
+func TestMovedPeerKeepsItsOwnRoute(t *testing.T) {
+	f := setup(t, nil)
+	oldPrn, _ := f.env.NewPrincipal("old")
+	newPrn, _ := f.env.NewPrincipal("new")
+	f.peerOf(oldPrn)
+	f.routeTo("principal", oldPrn, always(http.StatusOK))
+	f.routeTo("principal", newPrn, always(http.StatusOK))
+	early := f.wake()
+	own, ownRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+	late := f.wake()
+	const backoff = "2099-01-01T00:00:00.000Z"
+	f.exec(`UPDATE deliveries SET next_attempt_at = ? WHERE dly_id = ?`, backoff, late)
+
+	f.move(f.b, newPrn)
+	for _, dly := range []string{early, late} {
+		if got := f.routeOf(dly); got != own {
+			t.Errorf("route of %s = %q, want the peer's own %q", dly, got, own)
+		}
+	}
+	if r := f.row(late); r.Next == nil || *r.Next != backoff {
+		t.Errorf("the move ended a backoff against the peer's own route: %+v", r)
+	}
+	f.step()
+	if n := len(ownRcv.Hits()); n != 1 {
+		t.Errorf("the peer's own receiver got %d pushes, want 1", n)
+	}
+}
+
+// Queued deliveries of a peer that had no route are pushed once it moves to a
+// principal that has one. A reaction wake that a notification already carried
+// (pushed, no route) is not sent again, and other peers are left alone.
+func TestMoveGivesRoutelessDeliveriesARoute(t *testing.T) {
+	f := setup(t, nil)
+	oldPrn, _ := f.env.NewPrincipal("old")
+	newPrn, _ := f.env.NewPrincipal("new")
+	f.peerOf(oldPrn)
+	bystander := f.b
+	other := f.wake()
+	f.peerOf(oldPrn)
+	queued, sent := f.wake(), f.wake()
+	f.exec(`UPDATE deliveries SET state = 'pushed' WHERE dly_id = ?`, sent)
+	route, rcv := f.routeTo("principal", newPrn, always(http.StatusOK))
+
+	f.move(f.b, newPrn)
+	if got := f.routeOf(queued); got != route {
+		t.Errorf("queued delivery's route = %q, want %q", got, route)
+	}
+	if got := f.routeOf(sent); got != "" {
+		t.Errorf("the move gave a wake that was already sent the route %q", got)
+	}
+	if got := f.routeOf(other); got != "" {
+		t.Errorf("the move gave another peer's delivery (%s) the route %q", bystander, got)
+	}
+	f.env.Now.Advance(time.Hour)
+	f.step()
+	hits := rcv.Hits()
+	if len(hits) != 1 || hits[0].Header.Get("webhook-id") != queued {
+		t.Errorf("the new principal's receiver got %d pushes, want only %s", len(hits), queued)
+	}
+}

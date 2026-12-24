@@ -134,6 +134,44 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 	return routeID, now, nil
 }
 
+// rerouteDeliveries gives recipient's unfinished deliveries that match onRoute,
+// a condition on their current route, the route recipient has now, which may be
+// none. Call it after the change that takes the current route away. A backoff
+// earned on that route ends with it; a claim keeps its lease and attempt, so the
+// push in flight still settles it. A dead letter keeps updated_at, which is
+// shown as when it failed.
+func rerouteDeliveries(ctx context.Context, tx *sql.Tx, recipient, now, onRoute string, args ...any) error {
+	route, _, err := routeFor(ctx, tx, recipient)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE deliveries SET route_id = ?,
+		        next_attempt_at = CASE state WHEN 'queued' THEN NULL ELSE next_attempt_at END,
+		        updated_at = CASE state WHEN 'dead_letter' THEN updated_at ELSE ? END
+		 WHERE recipient = ? AND state IN ('queued', 'pushed', 'dead_letter') AND `+onRoute,
+		append([]any{route, now, recipient}, args...)...); err != nil {
+		return fmt.Errorf("hub: reroute deliveries: %w", err)
+	}
+	return nil
+}
+
+// routeQueuedWithout gives recipient's queued deliveries that have no route the
+// one recipient has now, if any. Pushed ones without a route are reaction wakes
+// that a notification has already carried (EndDispatch): they are not sent again.
+func routeQueuedWithout(ctx context.Context, tx *sql.Tx, recipient, now string) error {
+	route, _, err := routeFor(ctx, tx, recipient)
+	if err != nil || route == nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE deliveries SET route_id = ?, next_attempt_at = NULL, updated_at = ?
+		 WHERE recipient = ? AND state = 'queued' AND route_id IS NULL`, route, now, recipient); err != nil {
+		return fmt.Errorf("hub: route waiting deliveries: %w", err)
+	}
+	return nil
+}
+
 // RouteInfo is one route as the operator sees it (GET /v1/admin/routes). It
 // never carries a key: not a whsec_, not a routine key, sealed or otherwise.
 // Nor the URL's path or query, which can hold a callback credential: only its
