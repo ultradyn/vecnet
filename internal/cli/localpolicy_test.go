@@ -18,6 +18,20 @@ import (
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
+// The forms an explicit `vecnet repair` uses.
+func (a *app) repairLocalProjects() error { return a.repairLocalProjectsAfterRuntime(nil) }
+func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
+	_, err := a.repairRegisteredProjects(runtimeErr, false)
+	return err
+}
+func (a *app) retryLocalEnrollments() error {
+	_, err := a.retrySavedEnrollments(false)
+	return err
+}
+func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact) (localArtifact, error) {
+	return a.repairLauncherArtifactFor(projectRoot, artifact, false)
+}
+
 const localPolicyHooks = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/other/vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
 
 // localPolicyVersion runs the test as a CLI of the given version.
@@ -40,6 +54,21 @@ func localPolicyHook(t *testing.T, a *app, root, version string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// localPolicyBudget keeps a slow disk from looking like a repair in progress,
+// which makes background work return without doing anything.
+func localPolicyBudget(t *testing.T) {
+	t.Helper()
+	previous := localScheduleBudgetOverride
+	localScheduleBudgetOverride = 10 * time.Second
+	t.Cleanup(func() { localScheduleBudgetOverride = previous })
+}
+
+func localPolicyBackground(t *testing.T, a *app) error {
+	t.Helper()
+	localPolicyBudget(t)
+	return a.cmdLocalRepair([]string{"--background"})
 }
 
 func localPolicyReport(t *testing.T, a *app) localRepairReport {
@@ -74,7 +103,7 @@ func TestBackgroundRepairOnlyMovesHooksToNewerRelease(t *testing.T) {
 				t.Fatal(err)
 			}
 			localPolicyVersion(t, tc.running)
-			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+			if err := localPolicyBackground(t, a); err != nil {
 				t.Fatal(err)
 			}
 			raw, err := os.ReadFile(path)
@@ -125,7 +154,7 @@ func TestBackgroundRepairLeavesHooksOfAnotherCopyOfThisVersion(t *testing.T) {
 	if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != hooks {
@@ -135,7 +164,7 @@ func TestBackgroundRepairLeavesHooksOfAnotherCopyOfThisVersion(t *testing.T) {
 	if err := os.Remove(other); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(path); err != nil || string(raw) == hooks {
@@ -242,7 +271,7 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 	if starts != 1 {
 		t.Fatalf("started %d repairs before the runtime was asked, want 1", starts)
 	}
-	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
@@ -264,7 +293,7 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	kept.Active = false
-	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
 	if report := localPolicyReport(t, a); report.State != "pending" {
@@ -363,6 +392,7 @@ func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
 			}
 			localPolicyVersion(t, "0.2.9")
 			localPolicyWorktree(t)
+			localPolicyBudget(t)
 			err := a.cmdLocalRepair(tc.args)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("repair error=%v, want %q", err, tc.wantErr)
@@ -418,7 +448,7 @@ func TestBackgroundRepairFromWorktreeLeavesSavedSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	localPolicyWorktree(t)
-	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
 	if records, err := a.localEnrollments(); err != nil || len(records) != 1 || records[0].State != "pending" || records[0].Reason != "waiting" {
@@ -429,9 +459,7 @@ func TestBackgroundRepairFromWorktreeLeavesSavedSetup(t *testing.T) {
 func TestRepairChildSharesTemporaryDirectory(t *testing.T) {
 	a, _, home := localRegistryFixture(t)
 	a.getenv = func(k string) string { return map[string]string{"HOME": home, "TMPDIR": "/private/tmp"}[k] }
-	previous := localScheduleBudgetOverride
-	localScheduleBudgetOverride = 10 * time.Second
-	t.Cleanup(func() { localScheduleBudgetOverride = previous })
+	localPolicyBudget(t)
 	var env []string
 	a.localRepairStart = func(cmd *exec.Cmd) error { env = cmd.Env; return nil }
 	a.scheduleLocalRepair()
@@ -440,6 +468,207 @@ func TestRepairChildSharesTemporaryDirectory(t *testing.T) {
 	}
 	if !slices.Contains(env, "TMPDIR=/private/tmp") {
 		t.Fatalf("child judges temporary executables by another directory: %v", env)
+	}
+}
+
+func TestRepairDropsDeletedProjectWithoutArtifacts(t *testing.T) {
+	a, _, home := localRegistryFixture(t)
+	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(filepath.Dir(home), "gone")
+	if err := cliFixtureMkdir(gone, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a.localProjectRoot = gone
+	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a.localProjectRoot = ""
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatalf("a deleted project with nothing installed failed the repair: %v", err)
+	}
+	if report := localPolicyReport(t, a); report.State != "ready" || len(report.Deferred) != 0 {
+		t.Fatalf("%#v", report)
+	}
+	projects, err := a.localProjects()
+	if err != nil || len(projects) != 1 || projects[0].Root == gone {
+		t.Fatalf("deleted project was not dropped: %#v %v", projects, err)
+	}
+}
+
+// Only a directory that is certainly gone is dropped.
+func TestRepairKeepsUnreadableProjectWithoutArtifacts(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions that apply to this user")
+	}
+	a, _, home := localRegistryFixture(t)
+	parent := filepath.Join(filepath.Dir(home), "parent")
+	root := filepath.Join(parent, "project")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a.localProjectRoot = root
+	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a.localProjectRoot = ""
+	if err := os.Chmod(parent, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatalf("an unreadable project with nothing installed failed the repair: %v", err)
+	}
+	if projects, err := a.localProjects(); err != nil || len(projects) != 1 {
+		t.Fatalf("unreadable project was dropped: %#v %v", projects, err)
+	}
+}
+
+func TestRepairListsMissingProjectWithoutFailing(t *testing.T) {
+	a, root, home := localRegistryFixture(t)
+	missing := filepath.Join(filepath.Dir(home), "missing")
+	if err := cliFixtureMkdir(missing, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a.localProjectRoot = missing
+	path := localPolicyHook(t, a, missing, localSoftwareVersion())
+	a.localProjectRoot = ""
+	for _, name := range []string{path, missing} {
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	a.stdout, a.json = &out, true
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatalf("a missing project failed the repair: %v", err)
+	}
+	report := localPolicyReport(t, a)
+	if report.State != "ready" || len(report.Deferred) != 1 || report.Deferred[0].Root != missing || !strings.Contains(out.String(), "deferred") {
+		t.Fatalf("missing project not listed separately: %#v %s", report, out.String())
+	}
+	projects, err := a.localProjects()
+	if err != nil || len(projects) != 1 || projects[0].Status != "deferred" {
+		t.Fatalf("missing project not kept for its return: %#v %v", projects, err)
+	}
+	// A failure in a project that exists still fails the repair.
+	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyHook(t, a, root, localSoftwareVersion())
+	if err := os.Remove(filepath.Join(root, "hooks.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cmdLocalRepair(nil); err == nil || strings.Contains(err.Error(), missing) {
+		t.Fatalf("failure in an existing project: %v", err)
+	}
+}
+
+func TestLocalStartupLeavesLastingFailuresToPeriodicCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		change      func(*localRepairReport)
+		starts      int
+	}{
+		{"failed a minute ago", "pending", func(*localRepairReport) {}, 0},
+		{"failed eleven minutes ago", "pending", func(r *localRepairReport) { r.AttemptedAt = r.AttemptedAt.Add(-10 * time.Minute) }, 1},
+		{"failed for an older release", "pending", func(r *localRepairReport) { r.Version = "0.2.8" }, 1},
+		{"ready a minute ago", "ready", func(*localRepairReport) {}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				localPolicyVersion(t, "0.2.9")
+				localPolicyHook(t, a, root, "0.2.9")
+				if err := a.updateLocalProject(root, func(p *localProject) error { p.Status = "deferred"; return nil }); err != nil {
+					t.Fatal(err)
+				}
+				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().Add(-time.Minute)}
+				tc.change(&report)
+				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+					t.Fatal(err)
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				a.localStartup([]string{"peers"})
+				if starts != tc.starts {
+					t.Fatalf("started %d repairs, want %d", starts, tc.starts)
+				}
+			})
+		})
+	}
+}
+
+func TestEnrollmentForMissingDirectoryWaitsForExplicitRepair(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.now = time.Now().UTC()
+	base, err := canonicalCodexPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, elsewhere := filepath.Join(base, "project"), filepath.Join(base, "elsewhere")
+	for _, dir := range []string{project, elsewhere} {
+		if err := cliFixtureMkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cliFixtureChdir(t, project)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	runs := 0
+	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localLauncherTasks: func(context.Context) ([]string, error) { return nil, nil }, localRuntime: func(context.Context) error { runs++; return nil }}
+	intent, err := a.prepareLocalEnrollment("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitEnrollmentFixture(t, a, intent, "peer_A")
+	if err := os.Chdir(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(project); err != nil {
+		t.Fatal(err)
+	}
+	state := func() string {
+		t.Helper()
+		records, err := a.localEnrollments()
+		if err != nil || len(records) != 1 {
+			t.Fatalf("saved setup lost: %#v %v", records, err)
+		}
+		return records[0].State
+	}
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatalf("setup for a missing directory failed the repair: %v", err)
+	}
+	if got := state(); got != "unavailable" || localEnrollmentRetryable(got) {
+		t.Fatalf("state=%q", got)
+	}
+	if report := localPolicyReport(t, a); report.State != "ready" || len(report.Deferred) != 1 || report.Deferred[0].Root != project {
+		t.Fatalf("missing setup directory not listed: %#v", report)
+	}
+	// The directory may return, for example on a disk that was not mounted.
+	if err := cliFixtureMkdir(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != "unavailable" || runs != 0 {
+		t.Fatalf("unattended repair retried: state=%q runs=%d", got, runs)
+	}
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != "ready" {
+		t.Fatalf("explicit repair did not resume setup: %q", got)
 	}
 }
 
@@ -542,7 +771,7 @@ func TestBackgroundRepairLeavesLauncherOfAnotherBuild(t *testing.T) {
 				localPolicyVersion(t, tc.running)
 			}
 			a.localLauncherTasks = nil
-			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+			if err := localPolicyBackground(t, a); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(launcherTestRead(t, art.Path), raw) {

@@ -564,15 +564,11 @@ func launcherPublishCAS(root *launcherRoot, name string, old, new []byte) error 
 	return launcherDurableWrite(root, name, new, 0o600)
 }
 
-// repairLauncherArtifact never writes the registry. MAIN owns the per-project
-// registry CAS and only receives a refreshed artifact after verification.
-func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact) (localArtifact, error) {
-	return a.repairLauncherArtifactFor(projectRoot, artifact, false)
-}
-
-// errLauncherKept means automatic repair left the launcher of another build alone.
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
 
+// repairLauncherArtifactFor never writes the registry. MAIN owns the per-project
+// registry CAS and only receives a refreshed artifact after verification.
+// An automatic call returns errLauncherKept for the launcher of another build.
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {

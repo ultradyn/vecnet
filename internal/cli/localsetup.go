@@ -239,7 +239,9 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 		}
 		return fail(err)
 	}
-	if st, err := os.Stat(r.Directory); err != nil || !st.IsDir() {
+	if st, err := os.Stat(r.Directory); errors.Is(err, os.ErrNotExist) {
+		return stop(localEnrollmentUnavailable, usageErr("enrollment project is missing; restore it, then run `vecnet repair` to finish setup of profile "+r.Profile))
+	} else if err != nil || !st.IsDir() {
 		return fail(usageErr("enrollment project is unavailable"))
 	}
 	worker := *a
@@ -331,21 +333,28 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	}
 	return result
 }
-func (a *app) retryLocalEnrollments() error {
+
+// retrySavedEnrollments returns setup that waits for a missing directory apart
+// from the failures. Only an explicit repair looks for that directory again.
+func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, error) {
 	records, err := a.localEnrollments()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var failures []error
+	var deferred []localRepairDeferred
 	for _, r := range records {
-		if !localEnrollmentRetryable(r.State) {
-			continue
+		result := localSetupResult{State: r.State, Reason: r.Reason}
+		if localEnrollmentRetryable(r.State) || r.State == localEnrollmentUnavailable && !automatic {
+			result = a.reconcileLocalEnrollment(r)
 		}
-		if result := a.reconcileLocalEnrollment(r); localEnrollmentRetryable(result.State) {
+		if result.State == localEnrollmentUnavailable {
+			deferred = append(deferred, localRepairDeferred{Root: r.Directory, Reason: result.Reason})
+		} else if localEnrollmentRetryable(result.State) {
 			failures = append(failures, fmt.Errorf("%s: %s", r.Profile, result.Reason))
 		}
 	}
-	return errors.Join(failures...)
+	return deferred, errors.Join(failures...)
 }
 
 // Resolve the existing prefix for a config that is about to be created.
@@ -373,5 +382,8 @@ func canonicalLocalSetupPath(path string) (string, error) {
 		path = filepath.Dir(path)
 	}
 }
+
+// localEnrollmentUnavailable is saved setup whose project directory is gone.
+const localEnrollmentUnavailable = "unavailable"
 
 func localEnrollmentRetryable(state string) bool { return state == "prepared" || state == "pending" }

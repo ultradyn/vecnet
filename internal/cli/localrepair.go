@@ -129,14 +129,19 @@ func (a *app) localStartup(args []string) {
 	if err != nil {
 		return
 	}
-	temporary := localTemporary() != ""
+	version, temporary := localSoftwareVersion(), localTemporary() != ""
+	age := time.Since(last.AttemptedAt)
+	fresh := lastErr == nil && age >= 0 && age <= 10*time.Minute
+	// This copy's last attempt covers all that was installed before it, even if
+	// it failed: a lasting failure waits for the periodic check. A temporary
+	// copy leaves its version out of the report.
+	attempted := fresh && (last.Version == version && last.BinarySHA256 == localBinarySHA256 || temporary && last.Version == "")
 	pending, managed := false, false
 	for _, p := range projects {
 		if ctx.Err() != nil {
 			pending = true
 			break
 		}
-		mine := len(p.Artifacts) == 0
 		for _, art := range p.Artifacts {
 			if ctx.Err() != nil {
 				pending = true
@@ -145,13 +150,10 @@ func (a *app) localStartup(args []string) {
 			if !localBuildReplaceable(art.Version) || temporary && art.Kind == "codex-hooks" {
 				continue
 			}
-			mine, managed = true, true
-			if art.Version != localSoftwareVersion() {
+			managed = true
+			if art.Version != version && (!attempted || art.InstalledAt.After(last.AttemptedAt)) {
 				pending = true
 			}
-		}
-		if mine && (p.Status == "pending" || p.Status == "deferred") {
-			pending = true
 		}
 	}
 	records, _ := worker.localEnrollments()
@@ -174,13 +176,10 @@ func (a *app) localStartup(args []string) {
 	}
 	// The foreground reads bounded local metadata only. Complete file integrity
 	// checks run in repair; a periodic durable checkpoint catches same-version drift.
-	if managed {
-		age := time.Since(last.AttemptedAt)
-		// A fresh report by a build that cannot be ordered against this one is
-		// not taken over at once: two such copies would keep replacing it.
-		if lastErr != nil || last.State != "ready" || selfupdate.Newer(localSoftwareVersion(), last.Version) || age > 10*time.Minute || age < 0 {
-			pending = true
-		}
+	// A fresh report by a build that cannot be ordered against this one is not
+	// taken over at once: two such copies would keep replacing it.
+	if managed && (!fresh || selfupdate.Newer(version, last.Version) || last.Version == "" && !temporary) {
+		pending = true
 	}
 
 	if pending {
@@ -382,39 +381,71 @@ func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	}
 	return a.writeLocalState("repair-status.json", mustLocalJSON(report))
 }
-func (a *app) repairLocalProjects() error { return a.repairLocalProjectsAfterRuntime(nil) }
-func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
-	return a.repairRegisteredProjects(runtimeErr, false)
+
+// dropLocalProjects forgets the given projects unless something was installed
+// there meanwhile. The next use of a directory that returns adds it again.
+func (a *app) dropLocalProjects(roots []string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	return a.mutateLocalRegistry(false, func(doc *localRegistryDocument) error {
+		doc.Projects = slices.DeleteFunc(doc.Projects, func(p localProject) bool {
+			return len(p.Artifacts) == 0 && slices.Contains(roots, p.Root)
+		})
+		return nil
+	})
 }
 
-// An automatic pass leaves artifacts of a build it may not replace, and their
-// project records, exactly as they are.
-func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
+// repairRegisteredProjects returns the projects that are missing apart from the
+// failures. An automatic pass leaves artifacts of a build it may not replace,
+// and their project records, exactly as they are.
+func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]localRepairDeferred, error) {
 	projects, err := a.localProjects()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	temporary := localTemporary()
 	leave := func(art localArtifact) bool {
 		return automatic && (!localBuildReplaceable(art.Version) || temporary != "" && art.Kind == "codex-hooks")
 	}
 	var failures []error
+	var gone []string
+	var deferred []localRepairDeferred
 	for _, p := range projects {
-		if len(p.Artifacts) > 0 && !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return !leave(art) }) {
+		st, e := os.Stat(p.Root)
+		missing := errors.Is(e, os.ErrNotExist)
+		if len(p.Artifacts) == 0 {
+			if missing {
+				gone = append(gone, p.Root)
+				continue
+			}
+			// Nothing to repair. Older versions could leave a failure here.
+			if p.Status == "" || p.Status == "ready" {
+				continue
+			}
+			if _, err := a.finishLocalProjectRepair(p.Root, nil, "ready", "", nil); err != nil {
+				return deferred, err
+			}
+			continue
+		}
+		if !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return !leave(art) }) {
 			continue
 		}
 		status, why := "ready", ""
 		completed := map[string]localArtifactRepair{}
-		if st, e := os.Stat(p.Root); e != nil || !st.IsDir() {
+		if missing {
 			status = "deferred"
-			why = "project is missing or inaccessible"
+			why = "project is missing; restore it, or run `vecnet projects forget` with its path"
+		} else if e != nil || !st.IsDir() {
+			status = "deferred"
+			why = "project is inaccessible"
 		} else if resolved, err := filepath.EvalSymlinks(p.Root); err != nil || resolved != p.Root {
 			status = "deferred"
 			why = "project path moved or became a symlink; inspect or forget the registered root"
 		} else {
 			for _, art := range p.Artifacts {
 				if a.ctx.Err() != nil {
-					return a.ctx.Err()
+					return deferred, a.ctx.Err()
 				}
 				if leave(art) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
@@ -493,13 +524,15 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
 		}
 		why, err = a.finishLocalProjectRepair(p.Root, completed, status, why, runtimeErr)
 		if err != nil {
-			return err
+			return deferred, err
 		}
-		if why != "" {
+		if missing {
+			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
+		} else if why != "" {
 			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
 		}
 	}
-	return errors.Join(failures...)
+	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
 }
 func (a *app) cmdLocalRepair(args []string) error {
 	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag})
@@ -529,11 +562,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if a.json {
 			return a.emitValue(report)
 		}
-		fmt.Fprintf(a.stdout, "local repair %s", report.State)
-		if report.Reason != "" {
-			fmt.Fprintf(a.stdout, ": %s", report.Reason)
-		}
-		fmt.Fprintln(a.stdout)
+		a.printLocalRepair(report)
 		return nil
 	}
 	// Background workers never queue behind an in-flight repair. All work has
@@ -547,7 +576,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	lockCtx := worker.ctx
 	var cancelLock context.CancelFunc
 	if o.has("background") {
-		lockCtx, cancelLock = context.WithTimeout(lockCtx, 10*time.Millisecond)
+		lockCtx, cancelLock = context.WithTimeout(lockCtx, localScheduleBudget())
 		defer cancelLock()
 	}
 	unlock, err := worker.lockLocalState(lockCtx, "repair")
@@ -567,6 +596,8 @@ func (a *app) cmdLocalRepair(args []string) error {
 			return nil
 		}
 	}
+	// Taken first: what is installed from here on is not covered by this attempt.
+	attempted := time.Now().UTC()
 	var failures []error
 	var runtimeErr error
 	// A stopped legacy launcher may coexist with an installed standalone runtime.
@@ -598,20 +629,23 @@ func (a *app) cmdLocalRepair(args []string) error {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
 	}
-	if err := a.repairRegisteredProjects(runtimeErr, automatic); err != nil {
+	deferred, err := a.repairRegisteredProjects(runtimeErr, automatic)
+	if err != nil {
 		failures = append(failures, err)
 	}
 	temporary := localTemporary()
 	// Setup installs hooks, so an unattended retry waits for an installed copy.
 	if !automatic || temporary == "" {
-		if err := a.retryLocalEnrollments(); err != nil {
+		waiting, err := a.retrySavedEnrollments(automatic)
+		deferred = append(deferred, waiting...)
+		if err != nil {
 			failures = append(failures, err)
 		}
 	}
 	if err := a.retryClaudeEnrollments(); err != nil {
 		failures = append(failures, err)
 	}
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().UTC()}
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: attempted, Deferred: deferred}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
@@ -636,13 +670,19 @@ func (a *app) cmdLocalRepair(args []string) error {
 			}
 			return errors.Join(failures...)
 		}
-		fmt.Fprintf(a.stdout, "local repair %s", result.State)
-		if result.Reason != "" {
-			fmt.Fprintf(a.stdout, ": %s", result.Reason)
-		}
-		fmt.Fprintln(a.stdout)
+		a.printLocalRepair(result)
 	}
 	return errors.Join(failures...)
+}
+func (a *app) printLocalRepair(report localRepairReport) {
+	fmt.Fprintf(a.stdout, "local repair %s", report.State)
+	if report.Reason != "" {
+		fmt.Fprintf(a.stdout, ": %s", report.Reason)
+	}
+	fmt.Fprintln(a.stdout)
+	for _, d := range report.Deferred {
+		fmt.Fprintf(a.stdout, "deferred: %s: %s\n", d.Root, d.Reason)
+	}
 }
 func mustLocalJSON(v any) []byte { raw, _ := json.Marshal(v); return raw }
 
@@ -810,6 +850,12 @@ type localRepairReport struct {
 	BinarySHA256 string              `json:"binary_sha256,omitempty"`
 	AttemptedAt  time.Time           `json:"attempted_at,omitempty"`
 	Runtime      *localRepairRuntime `json:"runtime,omitempty"`
+	// Deferred work waits for a directory that is gone. It is not a failure.
+	Deferred []localRepairDeferred `json:"deferred,omitempty"`
+}
+type localRepairDeferred struct {
+	Root   string `json:"root"`
+	Reason string `json:"reason"`
 }
 
 type localArtifactRepair struct {

@@ -104,9 +104,15 @@ Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update
 command finishing does not prove all installations or sessions are ready.
 
-Missing/inaccessible directories and changed managed paths are deferred for
-review; maintenance does not recreate deleted projects. Restore access or resolve
-the reported conflict, then retry repair. Forgetting removes only the inventory
+Maintenance does not recreate deleted projects. One with nothing installed is
+dropped from the inventory. One with managed files stays, and the repair report lists
+it under `deferred` without failing: restore the directory or forget it. A saved
+enrollment whose directory is gone becomes `unavailable` and is listed the same way;
+restore the directory and run `vecnet repair` to finish it. Inaccessible directories
+and changed managed paths in projects that exist still make repair fail. Restore
+access or resolve the reported conflict, then retry repair. Automatic maintenance
+retries such failures after ten minutes of use, or at once after an update to a
+newer release. Forgetting removes only the inventory
 entry: it does not uninstall files, revoke credentials, unbind sessions, erase
 recovery state or cancel separately saved enrollment intent. Ordinary use may
 register that directory again. Repair and upgrades never hand off ownership or
