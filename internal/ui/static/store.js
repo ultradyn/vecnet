@@ -4,6 +4,10 @@ import { isNoticeEvent, validNotice } from './notice-model.js';
 
 const WAIT = 25, BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
 const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
+const RECEIPT_GAP = 250; // receipts for one message come one by one
+
+// The causes that change only delivery state, for a resource that shows none.
+export const DELIVERY_STATE = ['receipt', 'ack'];
 
 const THREAD_TAGS = {
   delivery: ['inbox', 'threads'],
@@ -79,8 +83,15 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   // was invalidated meanwhile. It stops being reachable when its last
   // subscriber leaves, and catches up when one returns, so a screen that
   // unmounts stops costing requests.
-  function resource(tag, loader) {
+  //
+  // The loader is given the causes since its last good load: the types of the
+  // events that named its tag, 'ack' (see pump), 'reconnect' after an outage,
+  // and 'reload' for anything else. ignore lists event types, or 'ack', that
+  // cannot change what it loads. afterAck: a batch that delivers into its tag
+  // reloads it once, after the ack, not before it as well.
+  function resource(tag, loader, { ignore = [], afterAck = false } = {}) {
     const subs = new Set();
+    let causes = new Set();
     let value, err = null, dirty = false, running = null, stale = true;
 
     const notify = () => {
@@ -92,14 +103,19 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
       await null; // so a loader that throws at once still runs after start()
       do {
         dirty = false;
+        const told = causes;
+        causes = new Set();
         try {
-          value = await loader();
+          value = await loader(told);
           err = null;
           // Invalidations do not reach a resource nobody is listening to, so a
           // load that ends then may already be behind.
           if (live.has(self)) stale = false;
           if (isObject(value) && typeof value.now === 'string') setHubNow(value.now);
-        } catch (e) { err = e; }
+        } catch (e) {
+          err = e;
+          for (const c of told) causes.add(c);
+        }
         notify();
       } while (dirty);
       // Same tick as the check above, so no invalidate can fall between them.
@@ -115,9 +131,11 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
       return running;
     }
     const self = {
-      tag,
+      tag, ignore, afterAck,
       start,
-      mark() { dirty = true; queueFlush(); },
+      mark(cause) { causes.add(cause); dirty = true; queueFlush(); },
+      // note tells the next load without asking for one.
+      note(cause) { causes.add(cause); },
       get: () => value,
       error: () => err,
       loading: () => dirty || running !== null,
@@ -126,7 +144,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         subs.add(fn);
         if (first) {
           live.add(self);
-          if (stale) self.mark();
+          if (stale) self.mark('reload');
         }
         return () => {
           if (!subs.delete(fn) || subs.size) return;
@@ -136,6 +154,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         };
       },
       async reload() {
+        causes.add('reload');
         dirty = true;
         await null;
         await (running || start());
@@ -156,21 +175,17 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
     };
   }
 
-  // Returns the resources it marked, so the pump can tell whether what a
-  // batch invalidated has been shown.
   function invalidate(...tags) {
-    const marked = [];
-    for (const r of live) if (tags.includes(r.tag)) { r.mark(); marked.push(r); }
-    return marked;
+    for (const r of live) if (tags.includes(r.tag)) r.mark('reload');
   }
   function invalidateAll() {
-    for (const r of live) r.mark();
+    for (const r of live) r.mark('reload');
   }
   // A hub that answers can serve what it could not before. Nothing else would
   // ask again for a load no batch is waiting on: a first load that failed had
   // no event behind it at all.
   function retryFailed() {
-    for (const r of live) if (r.error()) r.mark();
+    for (const r of live) if (r.error()) r.mark('reload');
   }
   // Resolves once nothing is queued or loading. A failed load counts: its
   // error sits on the resource, and the pump decides whether to retry it.
@@ -202,7 +217,12 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   // deliveries in it as they were before the ack moved them to accepted (one
   // already read still displays queued, not read), and the hub logs no event
   // to the operator for its own ack. So a paid ack reloads the threads of the
-  // delivery events it covered; nothing else would ever correct them.
+  // delivery events it covered; nothing else would ever correct them. An
+  // afterAck resource waits for that reload; if the hub refuses the ack, it
+  // loads then instead.
+  //
+  // After a batch of receipts alone the next poll waits RECEIPT_GAP, so the
+  // rest of a burst arrives as one batch.
   async function pump(signal) {
     const aborted = () => !!signal && signal.aborted;
     // Each wait owns its abort listener. Completed waits must not accumulate
@@ -222,13 +242,13 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         );
       });
     };
-    let after, first = true, owed, backoff = BACKOFF_FIRST, quietUntil = 0;
+    let after, first = true, owed, backoff = BACKOFF_FIRST, quietUntil = 0, gap = 0;
     let unshown; // { cursor, rs }: a batch whose snapshots have not all loaded
     const accepting = new Set(); // thread tags of delivery events no paid ack covers yet
     while (!aborted()) {
       try {
         if (unshown) {
-          for (const r of unshown.rs) if (r.error()) r.mark();
+          for (const r of unshown.rs) if (r.error()) r.mark('reload');
           await resync();
           if (aborted()) break;
           const e = unshownError(unshown.rs);
@@ -239,14 +259,20 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (owed) {
           await api.ack(owed);
           owed = undefined;
-          invalidate(...accepting);
+          for (const r of live) if (accepting.has(r.tag) && !r.ignore.includes('ack')) r.mark('ack');
           accepting.clear();
+        }
+        if (gap) {
+          await sleep(gap, signal);
+          gap = 0;
+          if (aborted()) break;
         }
         const page = await api.events(first ? { wait: 0, signal } : { after, wait: WAIT, signal });
         if (aborted()) break;
         if (page === null) break; // 204: peer disabled
         first = false;
         backoff = BACKOFF_FIRST;
+        if (conn === 'reconnecting') for (const r of live) r.note('reconnect');
         setConn('live');
         retryFailed();
         // A drain answers the parked poll with hub_restarting (PROTOCOL §21).
@@ -262,12 +288,21 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           }
           continue;
         }
-        const rs = invalidate(...events.flatMap(tagsFor));
+        const arrived = new Set(events.filter(ev => ev && ev.type === 'delivery').flatMap(tagsFor).filter(t => t.startsWith('thread:')));
+        // The resources this batch marks: it is acked once they have loaded.
+        const rs = new Set();
+        for (const ev of events) {
+          const tags = tagsFor(ev);
+          for (const r of live) {
+            if (!tags.includes(r.tag) || r.ignore.includes(ev.type) || (r.afterAck && arrived.has(r.tag))) continue;
+            r.mark(ev.type);
+            rs.add(r);
+          }
+        }
         // A refused or skipped ack leaves these for the next one: an ack
         // accepts every delivery at or before its cursor.
-        for (const ev of events) {
-          if (ev && ev.type === 'delivery') for (const t of tagsFor(ev)) if (t.startsWith('thread:')) accepting.add(t);
-        }
+        for (const t of arrived) accepting.add(t);
+        gap = events.every(ev => ev && ev.type === 'receipt') ? RECEIPT_GAP : 0;
         await resync();
         if (aborted()) break;
         const e = unshownError(rs);
@@ -285,7 +320,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           continue;
         }
         // A plain refusal of the ack will not change on retry.
-        if (e.status >= 400 && e.status < 500 && e.status !== 429) owed = undefined;
+        if (e.status >= 400 && e.status < 500 && e.status !== 429) {
+          if (owed) for (const r of live) if (r.afterAck && accepting.has(r.tag)) r.mark('delivery');
+          owed = undefined;
+        }
         // A snapshot that failed while the hub answers events is not the
         // stream going offline: the resource shows its own error. It backs
         // off all the same.

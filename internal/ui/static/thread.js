@@ -10,6 +10,7 @@ import { ago, bytes, clean, deltaLabel, deltaTitle, fullWhen, kindShort, kindTit
 import { markdown } from './md.js';
 import { markPriority, prioritySeg } from './prio.js';
 import { createReactions } from './react.js';
+import { DELIVERY_STATE } from './store.js';
 import { budgetBanner, budgetOut, canShowFull, clientLabel, clientSuspect, excerpt, FULL_TEXT_CAP, GROK_QUOTA_DETAIL, INITIAL_PRIORITY, items, nextDivider, opening, replyKey, replyPriority, replyPriorityLocked, replyQuotaNote, replySig, sendError, SPILL_BYTES, TEXT_CAP, unreadOf } from './thread-model.js';
 import { createReader, enough } from './thread-read.js';
 import { createThumbs } from './thumbs.js';
@@ -33,9 +34,10 @@ function randKey() {
 // it; hosted is null when a page did not say, so thumbnails keep the
 // declared-only rule. states is every page's blob_states (R2 blob id ->
 // available/expired/purged/unavailable), the hub's projection on its clock.
-async function loadMessages(api, id) {
-  const messages = [], states = new Map();
-  let after, hosted = new Map();
+// Given an earlier result it fetches only what follows and adds that to it.
+async function loadMessages(api, id, had) {
+  const messages = had ? [...had.messages] : [], states = new Map(had && had.states);
+  let after = had && had.messages[had.messages.length - 1].message_id, hosted = had ? had.hosted && new Map(had.hosted) : new Map();
   for (let i = 0; i < MAX_PAGES; i++) {
     const page = await api.messages(id, { limit: PAGE, after });
     messages.push(...(page.messages || []));
@@ -50,7 +52,7 @@ async function loadMessages(api, id) {
     if (!page.next_after || !(page.messages || []).length) break;
     after = page.next_after;
   }
-  return { messages, hosted, states };
+  return had && messages.length === had.messages.length ? had : { messages, hosted, states };
 }
 
 // r2Chip: an R2 attachment in a message. Never a thumbnail (its bytes are
@@ -88,10 +90,19 @@ function jobBox(m) {
 export function mount(root, ctx) {
   const { api, store, me, nameOf, kindOf, toast, threadId } = ctx;
   const tag = 'thread:' + threadId;
-  // Three views share the thread's tag, so one event reloads all of them.
-  const history = store.resource(tag, () => loadMessages(api, threadId));
-  const detail = store.resource(tag, () => api.thread(threadId));
-  const matrix = store.resource(tag, () => loadMatrix(api, threadId));
+  // Three views share the thread's tag; each says which events it can skip.
+  // A new message only adds to the history. Anything else (a reaction, an
+  // expired file, an outage) can change old messages, so it is read again.
+  const history = store.resource(tag, async causes => {
+    const had = history.get();
+    if (had && had.messages.length && [...causes].every(c => c === 'delivery')) {
+      try { return await loadMessages(api, threadId, had); } catch (e) { if (e.code !== 'not_in_thread') throw e; }
+    }
+    return loadMessages(api, threadId);
+  }, { ignore: DELIVERY_STATE });
+  // The shell loads the detail for the tab's title and shares it.
+  const detail = ctx.threadDetail || store.resource(tag, () => api.thread(threadId), { ignore: DELIVERY_STATE });
+  const matrix = store.resource(tag, () => loadMatrix(api, threadId), { afterAck: true });
   const scroller = root.closest('main') || root;
   const S = {
     replyTo: null,          // null picks a default; '' is an explicit thread-level reply

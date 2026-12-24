@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createStore } from '../static/store.js';
+import { createStore, DELIVERY_STATE } from '../static/store.js';
+import { mountAside } from '../static/thread-aside.js';
 import { mount } from '../static/thread.js';
 import { El, installDom } from './thread-dom-fixture.mjs';
 
@@ -454,4 +455,129 @@ test('a header that says the same is not redrawn, so its text stays selected', a
   await reload(v, 'peers', 'threads', TAG);
   assert.ok(h1.isConnected);
   assert.equal(h1.moves, 0);
+});
+
+// ---------- What one event costs ----------
+
+// live runs the real pump over a queue of batches: say() is one batch, and
+// costs() the thread's requests since the last call.
+async function live(t, opts = {}) {
+  const queue = [];
+  let wake = () => {}, n = 0;
+  const stop = new AbortController();
+  const v = await view(t, {
+    ...opts,
+    extra: {
+      events: async () => {
+        while (!queue.length && !stop.signal.aborted) await new Promise(resolve => { wake = resolve; });
+        return stop.signal.aborted ? null : { events: queue.shift(), next_cursor: 'e1.' + (++n) };
+      },
+      ack: async () => {},
+      ...opts.extra,
+    },
+  });
+  const done = v.store.pump(stop.signal);
+  t.after(async () => { stop.abort(); wake(); await done; });
+  const c = v.hub.calls;
+  v.costs = () => { const out = { messages: c.messages, matrix: c.matrix, thread: c.thread }; Object.assign(c, { messages: [], matrix: 0, thread: 0 }); return out; };
+  v.say = async (...events) => {
+    queue.push(events);
+    wake();
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+    await v.settled();
+  };
+  v.costs();
+  return v;
+}
+const arrival = m => ({ type: 'delivery', data: { message: m } });
+const on = (type, data = {}) => ({ type, data: { thread_id: THREAD, ...data } });
+
+test('a new message costs one detail, one matrix and only the messages after the last', async t => {
+  const v = await live(t);
+  v.hub.messages.push(msg(4));
+  await v.say(arrival(msg(4)));
+  assert.deepEqual(v.costs(), { messages: ['msg_3'], matrix: 1, thread: 1 });
+  assert.deepEqual(nodes(v).map(el => el.id), ['m-msg_1', 'm-msg_2', 'm-msg_3', 'm-msg_4']);
+  // One the operator got no event for comes along with the next.
+  v.hub.messages.push(msg(5, { recipients: [B] }), msg(6));
+  await v.say(arrival(msg(6)));
+  assert.deepEqual(v.costs(), { messages: ['msg_4'], matrix: 1, thread: 1 });
+  assert.equal(nodes(v).length, 6);
+});
+
+test('a receipt costs one matrix request and nothing else', async t => {
+  const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A] })] });
+  v.hub.deliveries.set('msg_1 ' + A, { display: 'processed', state: 'processed' });
+  await v.say(on('receipt'), on('receipt'));
+  assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
+  assert.equal(v.node(1).querySelector('.st-processed').textContent, 'ann processed');
+});
+
+test('what can change an old message reloads them all: a reaction, an update, the operator view', async t => {
+  const v = await live(t);
+  for (const [i, ev] of [on('reaction'), on('thread_updated'), on('operator_view', { reason: 'reaction' })].entries()) {
+    v.hub.messages[0].reactions = [{ emoji: '👍', peers: [A, B].slice(0, 1 + i % 2) }];
+    // A message in the same batch does not hide the change behind it.
+    v.hub.messages.push(msg(10 + i));
+    await v.say(arrival(msg(10 + i)), ev);
+    const cost = v.costs();
+    assert.deepEqual(cost.messages, [''], ev.type);
+    assert.equal(cost.thread, 1, ev.type);
+    assert.equal(cost.matrix, 1, ev.type);
+    assert.equal(v.node(1).querySelector('.rx-chip b').textContent, String(1 + i % 2), ev.type);
+  }
+});
+
+test('added messages bring their hosted files and blob states, and keep the old ones', async t => {
+  const pic = (n, sha) => msg(n, { attachments: [{ sha256: sha.repeat(64), name: n + '.png', media_type: 'image/png', size: 10, origin_url: 'https://files.example/x.png' }] });
+  const r2 = (n, id) => msg(n, { attachments: [{ sha256: 'f'.repeat(64), blob_id: id, name: 'x.log', media_type: 'text/plain', size: 1, retention_class: 'keep' }] });
+  const page = (messages, hosted_blobs, blob_states) => ({ messages, next_after: null, hosted_blobs, blob_states });
+  const v = await live(t, {
+    extra: {
+      blob: () => new Promise(() => {}),
+      messages: async (id, { after }) => (after
+        ? page([pic(3, 'b'), r2(4, 'blo_2')], { msg_3: ['b'.repeat(64)] }, { blo_2: { state: 'unavailable' } })
+        : page([pic(1, 'a'), r2(2, 'blo_1')], { msg_1: ['a'.repeat(64)] }, { blo_1: { state: 'purged' } })),
+    },
+  });
+  await v.say(arrival(msg(4)));
+  assert.ok(v.node(1).querySelector('.thumb.wait') && v.node(3).querySelector('.thumb.wait'));
+  assert.ok(v.node(2).querySelector('.att.s-purged') && v.node(4).querySelector('.att.s-unavailable'));
+});
+
+test('when the hub no longer knows the last message, the history is read again from the start', async t => {
+  const asked = [];
+  let gone = false;
+  const v = await live(t, {
+    extra: {
+      messages: async (id, { after }) => {
+        asked.push(after || '');
+        if (after) throw Object.assign(new Error('not in thread'), { status: 422, code: 'not_in_thread' });
+        return { messages: gone ? [msg(4)] : [msg(1), msg(2)], next_after: null, hosted_blobs: {}, blob_states: {} };
+      },
+    },
+  });
+  gone = true;
+  await v.say(arrival(msg(4)));
+  assert.deepEqual(asked, ['', 'msg_2', '']);
+  assert.deepEqual(nodes(v).map(el => el.id), ['m-msg_4']);
+});
+
+test('the shell, the thread and the side panel share one detail', async t => {
+  const calls = [];
+  const v = await live(t);
+  const detail = v.store.resource(TAG, async () => { calls.push(1); return v.ctx.api.thread(THREAD); }, { ignore: DELIVERY_STATE });
+  const root = new El('div'), aside = new El('div');
+  v.main.append(root);
+  v.dom.body.append(aside);
+  const ctx = { ...v.ctx, threadDetail: detail, nav() {}, api: { ...v.ctx.api, thread: async () => { throw new Error('asked for its own detail'); }, adminPeers: async () => ({ peers: [] }) } };
+  const offs = [mount(root, ctx), mountAside(aside, ctx)];
+  try {
+    await v.settled();
+    assert.match(root.querySelector('h1').textContent, /A thread/);
+    assert.match(aside.textContent, /Participants/);
+    assert.equal(calls.length, 1);
+    await v.say(arrival(msg(3)));
+    assert.equal(calls.length, 2);
+  } finally { offs.forEach(off => off()); }
 });

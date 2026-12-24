@@ -436,6 +436,11 @@ try {
     await page.evaluate(id => { location.hash = `#thread/${id}`; }, side.thread_id);
     await page.locator('.msg .txt', { hasText: 'a quick side question' }).waitFor();
     await page.locator('.composer .join', { hasText: 'Sending adds you' }).waitFor();
+    // The tab title, the thread and the side panel share one detail request.
+    await quiet();
+    const gets = path => countRequests(req => req.method() === 'GET' && new URL(req.url()).pathname === path);
+    const opened = [`/v1/admin/threads/${side.thread_id}`, `/v1/threads/${side.thread_id}/messages`, `/v1/admin/threads/${side.thread_id}/deliveries`].map(gets);
+    assert(opened.join() === '1,1,1', `opening a thread asked for its detail, history and matrix ${opened} times`);
     assert(await selected() === 'wake', 'the side channel, with no grokbot, preselected wake_idle');
     await page.locator('#toast.on').waitFor({ state: 'hidden' });
 
