@@ -140,6 +140,13 @@ func ExtendHookBudget(t *testing.T) {
 	}
 }
 
+// UseProductHookBudget is setHookBudget(t, hookBudgetProduct) for the tests in
+// package cli_test.
+func UseProductHookBudget(t *testing.T) {
+	t.Helper()
+	setHookBudget(t, hookBudgetProduct)
+}
+
 // A hook child starts with the product budget, so its parent passes its own.
 const hookBudgetEnv = "HH_HOOK_BUDGET"
 

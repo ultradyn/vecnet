@@ -286,6 +286,25 @@ func TestHookBlockedStdoutReturnsWithinBudget(t *testing.T) {
 	}
 }
 
+// The diagnostics are written after the worker ends, so the stdout test does not
+// cover them.
+func TestHookBlockedStderrReturnsWithinBudget(t *testing.T) {
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(409)
+		fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{}}}`)
+	})
+	seedHook(t, path, "e1.0")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var out bytes.Buffer
+	setHookBudget(t, hookBudgetProduct)
+	start := time.Now()
+	code := RunContext(context.Background(), []string{"hook", "--event", "user-prompt"}, strings.NewReader(""), &out, hookBlockedWriter{release}, func(k string) string { return env[k] })
+	if elapsed := time.Since(start); code != 0 || elapsed > hookBudget+500*time.Millisecond {
+		t.Fatalf("blocked stderr: exit=%d elapsed=%s", code, elapsed)
+	}
+}
+
 func TestHookNativePipePrintsDelivery(t *testing.T) {
 	var polls atomic.Int32
 	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1134,10 +1153,14 @@ func TestHookBlockedMessageCacheKeepsDelivery(t *testing.T) {
 	}
 	budget := hookBudget
 	setHookBudget(t, hookBudgetProduct)
-	cmd := hookProcess(t, env)
-	raw, err := cmd.Output()
+	start := time.Now()
+	raw, err := hookProcess(t, env).Output()
 	if err != nil || len(raw) != 0 {
 		t.Fatalf("cache timeout: output=%q err=%v", raw, err)
+	}
+	// As in TestHookBlockedOutputBudget, the rest is for starting the child.
+	if elapsed := time.Since(start); elapsed > hookBudget+10*time.Second {
+		t.Fatalf("blocked message cache escaped hook budget: %s", elapsed)
 	}
 	s := readHookState(t, path)
 	if s.PollCursor != "e1.0" || len(s.Shown) != 0 {
