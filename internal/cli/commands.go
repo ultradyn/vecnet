@@ -1175,11 +1175,34 @@ func (a *app) readText(text string) (string, error) {
 		return text, nil
 	}
 	a.stdinConsumed = true
-	b, err := io.ReadAll(a.stdin)
-	if err != nil {
-		return "", fmt.Errorf("read stdin: %w", err)
+	return a.awaitInput(func() (string, error) {
+		b, err := io.ReadAll(a.stdin)
+		if err != nil {
+			return "", fmt.Errorf("read stdin: %w", err)
+		}
+		return string(b), nil
+	})
+}
+
+// awaitInput returns what read takes from stdin, or the context's error as
+// soon as the command is interrupted. A blocked read cannot be stopped, so it
+// is left behind until the process exits.
+func (a *app) awaitInput(read func() (string, error)) (string, error) {
+	type input struct {
+		text string
+		err  error
 	}
-	return string(b), nil
+	done := make(chan input, 1)
+	go func() {
+		text, err := read()
+		done <- input{text, err}
+	}()
+	select {
+	case <-a.ctx.Done():
+		return "", a.ctx.Err()
+	case in := <-done:
+		return in.text, in.err
+	}
 }
 
 func (a *app) cmdSend(args []string) error {

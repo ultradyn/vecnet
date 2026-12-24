@@ -374,7 +374,7 @@ func (a *app) authorizeRisks(accepted, required []string, preview prefs.Preview)
 		return err
 	}
 	fmt.Fprintf(a.stderr, "type %s to confirm\n", phrase)
-	line, err := bufio.NewReader(a.stdin).ReadString('\n')
+	line, err := a.awaitInput(func() (string, error) { return bufio.NewReader(a.stdin).ReadString('\n') })
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
