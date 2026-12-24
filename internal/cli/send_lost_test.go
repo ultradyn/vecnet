@@ -274,51 +274,96 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 			t.Fatalf("exit %d %q", code, errs)
 		}
 	})
-	for name, interrupt := range map[string]bool{"refused, then no connection": false, "refused, then interrupted while dialling": true} {
-		t.Run(name, func(t *testing.T) {
-			var posts, lateDials atomic.Int32
+	// The hub's own 503 is repeated. No repeat below gets a request out.
+	for _, tc := range []struct {
+		name      string
+		early     bool // Ctrl-C before the repeat looks for a connection
+		interrupt bool // Ctrl-C while the repeat dials
+		reuse     bool // the repeat first takes the kept connection, which is dead
+	}{
+		{name: "refused, then no connection"},
+		{name: "refused, then interrupted at once", early: true},
+		{name: "refused, then interrupted while dialling", interrupt: true},
+		{name: "refused, then a dead connection and no other", reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, lateDials, deadWrites atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/messages" {
 					http.NotFound(w, r)
 					return
 				}
+				// The body arrives in a write of its own, before the connection dies.
+				_, _ = io.Copy(io.Discard, r.Body)
 				posts.Add(1)
 				writeHubProblem(w, 503, "blob_unavailable", "refused")
 			}))
 			defer srv.Close()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			// Every request dials, and no dial succeeds after the refusal.
-			transport := &http.Transport{DisableKeepAlives: true, DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			transport := &http.Transport{DisableKeepAlives: !tc.reuse, DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 				if posts.Load() == 0 {
-					return new(net.Dialer).DialContext(dialCtx, network, addr)
+					conn, err := new(net.Dialer).DialContext(dialCtx, network, addr)
+					return &deadAfter{Conn: conn, posts: &posts, writes: &deadWrites}, err
 				}
 				lateDials.Add(1)
-				if interrupt {
+				if tc.interrupt {
 					cancel()
 					<-dialCtx.Done()
 					return nil, dialCtx.Err()
 				}
 				return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("connection refused")}
 			}}
+			defer transport.CloseIdleConnections()
 			old := http.DefaultTransport
-			http.DefaultTransport = transport
+			http.DefaultTransport = beforeRequest{transport, func() {
+				if tc.early && posts.Load() > 0 {
+					cancel()
+				}
+			}}
 			defer func() { http.DefaultTransport = old }()
 
-			want, message := 3, "vecnet: network"
-			if interrupt {
+			want, message, dials := 3, "vecnet: network", int32(1)
+			if tc.interrupt || tc.early {
 				want, message = 1, "vecnet: interrupted"
+			}
+			if tc.early {
+				dials = 0
 			}
 			var out, errs bytes.Buffer
 			code := cli.RunContext(ctx, []string{"send", peer, "text", "--hold"}, strings.NewReader(""), &out, &errs, profileUser(t, srv.URL, "synthetic-secret").getenv)
-			if code != want || !strings.Contains(errs.String(), message) || posts.Load() != 1 || lateDials.Load() != 1 {
-				t.Fatalf("exit %d, %d posts, %d dials after the refusal: %q", code, posts.Load(), lateDials.Load(), errs.String())
+			if code != want || !strings.Contains(errs.String(), message) || posts.Load() != 1 || lateDials.Load() != dials || (deadWrites.Load() > 0) != tc.reuse {
+				t.Fatalf("exit %d, %d posts, %d dials and %d dead writes after the refusal: %q", code, posts.Load(), lateDials.Load(), deadWrites.Load(), errs.String())
 			}
 			if strings.Contains(errs.String(), mayBeCommitted) || hintedKey.MatchString(errs.String()) {
 				t.Fatalf("a refused send is called committed: %q", errs.String())
 			}
 		})
 	}
+}
+
+type beforeRequest struct {
+	http.RoundTripper
+	do func()
+}
+
+func (b beforeRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	b.do()
+	return b.RoundTripper.RoundTrip(r)
+}
+
+// deadAfter is a connection that sends nothing more once a post was answered.
+type deadAfter struct {
+	net.Conn
+	posts, writes *atomic.Int32
+}
+
+func (c *deadAfter) Write(p []byte) (int, error) {
+	if c.posts.Load() > 0 {
+		c.writes.Add(1)
+		return 0, errors.New("broken pipe")
+	}
+	return c.Conn.Write(p)
 }
 
 // A hub that moves between the lost answer and the repeat holds the message
