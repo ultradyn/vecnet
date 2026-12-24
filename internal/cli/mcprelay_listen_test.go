@@ -612,16 +612,132 @@ func TestMCPRelayOutageWithWorkingCalls(t *testing.T) {
 		if errs := s.errs.String(); strings.Count(errs, "hub unreachable for") != 1 || strings.Contains(errs, "reconnected") {
 			t.Fatalf("stderr = %s", errs)
 		}
-		// Once the subscription is gone, the next answer ends the outage.
+		// The hub answered the last call, so the outage ends with the
+		// subscription.
 		if _, err := io.WriteString(s.stdin, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n"); err != nil {
 			t.Fatal(err)
 		}
-		s.send(32, "ping", `{}`)
 		synctest.Wait()
 		if n := strings.Count(s.errs.String(), "reconnected after"); n != 1 {
 			t.Fatalf("stderr = %s", s.errs.String())
 		}
 	})
+}
+
+// One subscription is back and the other ends while it still retries. That
+// ends the outage: the next one must not be counted from this one's start.
+func TestMCPRelayOutageEndsWithLastFailingListen(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		down      time.Duration // until subscription 2 ends
+		refused   bool          // by the hub, else cancelled by the client
+		announced int
+	}{
+		{name: "short", down: 4 * time.Second},
+		{name: "cancelled", down: time.Minute, announced: 1},
+		{name: "refused", down: time.Minute, refused: true, announced: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				var first context.CancelFunc // ends the stream of subscription 1
+				var firstDown bool
+				second := http.StatusServiceUnavailable
+				s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if string(msg.ID) == "2" {
+						return &http.Response{StatusCode: second, Header: http.Header{"Content-Type": {"text/event-stream"}},
+							Body: io.NopCloser(strings.NewReader(bubbleAck(msg)))}, nil
+					}
+					if firstDown {
+						return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+					}
+					ctx, first = context.WithCancel(ctx)
+					return bubbleStream(ctx, bubbleAck(msg)), nil
+				})
+				// blip takes subscription 1 down for half a second.
+				blip := func() {
+					mu.Lock()
+					firstDown = true
+					first()
+					mu.Unlock()
+					time.Sleep(500 * time.Millisecond)
+					mu.Lock()
+					firstDown = false
+					mu.Unlock()
+				}
+				s.send(1, "subscriptions/listen", `{}`)
+				synctest.Wait()
+				s.send(2, "subscriptions/listen", `{}`)
+				blip()
+				time.Sleep(tc.down - 500*time.Millisecond)
+				if tc.refused {
+					mu.Lock()
+					second = http.StatusForbidden
+					mu.Unlock()
+					time.Sleep(time.Minute)
+				} else if _, err := io.WriteString(s.stdin, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`+"\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				before := s.errs.String()
+				if strings.Count(before, "hub unreachable for") != tc.announced || strings.Count(before, "reconnected after") != tc.announced {
+					t.Errorf("stderr = %s", before)
+				}
+				time.Sleep(time.Hour)
+				blip()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if after := strings.TrimPrefix(s.errs.String(), before); after != "" {
+					t.Errorf("half a second an hour later was reported: %s", after)
+				}
+			})
+		})
+	}
+}
+
+// The end of a subscription says nothing about the hub by itself: an outage
+// goes on until the hub answers something.
+func TestMCPRelayOutageOutlivesCancelledListen(t *testing.T) {
+	for name, streaming := range map[string]bool{"subscription down": false, "requests down": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var up atomic.Bool
+				s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+					if msg.Method == "subscriptions/listen" && streaming {
+						return bubbleStream(ctx, bubbleAck(msg)), nil
+					}
+					if !up.Load() {
+						return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+					}
+					return bubbleAnswer(msg), nil
+				})
+				s.send(1, "subscriptions/listen", `{}`)
+				if streaming {
+					s.send(2, "subscriptions/listen", `{}`)
+				}
+				synctest.Wait()
+				for id := 3; id <= 8; id++ {
+					s.send(id, "ping", `{}`)
+				}
+				time.Sleep(time.Minute)
+				if _, err := io.WriteString(s.stdin, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if errs := s.errs.String(); strings.Count(errs, "hub unreachable for") != 1 || strings.Contains(errs, "reconnected") {
+					t.Fatalf("stderr = %s", errs)
+				}
+				up.Store(true)
+				s.send(9, "ping", `{}`)
+				synctest.Wait()
+				if n := strings.Count(s.errs.String(), "reconnected after"); n != 1 {
+					t.Fatalf("stderr = %s", s.errs.String())
+				}
+			})
+		})
+	}
 }
 
 // A proxy takes the event stream request and never answers it: the wait must

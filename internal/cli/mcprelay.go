@@ -537,10 +537,23 @@ const mcpDetailPause = 16 * time.Second
 
 // mcpOutage is the relay's one outage report, shared by its subscriptions.
 type mcpOutage struct {
-	mu       sync.Mutex
-	status   reconnectStatus
-	failing  map[*mcpRelay]bool // subscriptions without a stream
+	mu     sync.Mutex
+	status reconnectStatus
+	// streams says of each subscription whether it has one. answered: the hub
+	// answered something since the last failure.
+	streams  map[*mcpRelay]bool
+	answered bool
 	detailed time.Time
+}
+
+// over ends the outage unless some subscription is still without a stream.
+func (o *mcpOutage) over() {
+	for _, up := range o.streams {
+		if !up {
+			return
+		}
+	}
+	o.status.live()
 }
 
 // sharedOutage returns the relay's report locked; the caller unlocks it.
@@ -551,6 +564,7 @@ func (r *mcpRelay) sharedOutage() *mcpOutage {
 	r.outage.mu.Lock()
 	if r.outage.status.out == nil {
 		r.outage.status = reconnectStatus{out: r.a.stderr, name: "mcp", now: r.now}
+		r.outage.streams = map[*mcpRelay]bool{}
 	}
 	return &r.outage
 }
@@ -559,11 +573,9 @@ func (r *mcpRelay) failed(detail string) {
 	o := r.sharedOutage()
 	defer o.mu.Unlock()
 	if r.parent != nil {
-		if o.failing == nil {
-			o.failing = map[*mcpRelay]bool{}
-		}
-		o.failing[r] = true
+		o.streams[r] = false
 	}
+	o.answered = false
 	if now := o.status.clock(); o.status.active && now.Sub(o.status.since) >= time.Minute {
 		if now.Sub(o.detailed) < mcpDetailPause {
 			detail = ""
@@ -580,18 +592,24 @@ func (r *mcpRelay) failed(detail string) {
 func (r *mcpRelay) live() {
 	o := r.sharedOutage()
 	defer o.mu.Unlock()
-	delete(o.failing, r)
-	if len(o.failing) == 0 {
-		o.status.live()
+	if r.parent != nil {
+		o.streams[r] = true
 	}
+	o.answered = true
+	o.over()
 }
 
-// leaveOutage drops an ended subscription from the report. It says nothing
-// about the hub, so an outage already printed waits for the next success.
+// leaveOutage drops an ended subscription from the report. It may have been
+// the last one still down; but with no other stream and no answer since the
+// last failure, the outage waits for the next success.
 func (r *mcpRelay) leaveOutage() {
 	o := r.sharedOutage()
 	defer o.mu.Unlock()
-	delete(o.failing, r)
+	up, known := o.streams[r]
+	delete(o.streams, r)
+	if known && !up && (o.answered || len(o.streams) > 0) {
+		o.over()
+	}
 }
 
 type mcpExchange struct {
