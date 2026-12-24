@@ -1,0 +1,140 @@
+name: Extended checks
+
+# Checks that do not fit in the Release run and its 300 seconds. Release does not
+# wait for them and its audit does not cover them, so look at this run before a
+# merge. See scripts/ci/README.md.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    # The race job needs its runners for a long time; Release runs are rarest here.
+    - cron: '17 14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the old run; nothing else is cancelled.
+concurrency:
+  group: extended-checks-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scripts:
+    name: connector types and script tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      - name: Type-check the connectors
+        working-directory: connectors/launcher
+        run: |
+          corepack pnpm@10.25.0 install --frozen-lockfile
+          corepack pnpm@10.25.0 exec tsc -p tsconfig.json
+      - name: Install the pinned Go
+        run: |
+          node scripts/ci/toolchain.mjs download
+          node scripts/ci/toolchain.mjs extract
+      # The runner is the limit here, so build2 only has to run its command.
+      - name: Install just, tmux and a build2 without caps
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/just.tar.gz" https://github.com/casey/just/releases/download/1.45.0/just-1.45.0-x86_64-unknown-linux-musl.tar.gz
+          echo "dc3f958aaf8c6506dd90426e9b03f86dd15e74a6467ee0e54929f750af3d9e49  $RUNNER_TEMP/just.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/just.tar.gz" -C "$RUNNER_TEMP/bin" just
+          printf '#!/bin/sh\nexec "$@"\n' > "$RUNNER_TEMP/bin/build2"
+          chmod +x "$RUNNER_TEMP/bin/build2"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends tmux
+      - name: Install the pinned Playwright and its headless Chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/playwright"
+          cp scripts/bb/playwright/package.json scripts/bb/playwright/package-lock.json "$RUNNER_TEMP/playwright/"
+          npm ci --prefix "$RUNNER_TEMP/playwright" --ignore-scripts --no-audit --no-fund
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          node "$RUNNER_TEMP/playwright/node_modules/playwright/cli.js" install --only-shell chromium
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/playwright/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+      # scripts/ci/coverage.test.mjs fails when a test file is missing from every
+      # workflow, so the files are named here one by one.
+      - name: Test the build box, evidence and smoke scripts
+        run: |
+          node --test --test-concurrency=2 \
+            scripts/ci/coverage.test.mjs \
+            scripts/agy-acp-smoke.test.mjs \
+            scripts/automatic-session-smoke.test.mjs \
+            scripts/bb/clean.test.mjs \
+            scripts/bb/pull-back.test.mjs \
+            scripts/bb/recipes.test.mjs \
+            scripts/bb/shots-handoff.test.mjs \
+            scripts/codex/hook-smoke.test.mjs \
+            scripts/evidence/check.test.mjs \
+            scripts/evidence/publish.test.mjs \
+            scripts/launcher-disposable-smoke.test.mjs \
+            scripts/native-launcher-cleanup.test.mjs \
+            scripts/native-launcher-fly-smoke.test.mjs \
+            scripts/native-launcher-smoke-support.test.mjs \
+            scripts/wf/plan-build.test.mjs \
+            scripts/wf/runner.test.mjs
+      - name: Test the screen scripts and MCP conformance
+        run: |
+          node --test --test-concurrency=2 \
+            scripts/mcp-conformance.test.mjs \
+            scripts/ui/ansi.test.mjs \
+            scripts/ui/capture-generation.test.mjs \
+            scripts/ui/closer.test.mjs \
+            scripts/ui/leak.test.mjs \
+            scripts/ui/lib.test.mjs \
+            scripts/ui/reap.test.mjs \
+            scripts/ui/recipes.test.mjs \
+            scripts/ui/shot-paths.test.mjs \
+            scripts/ui/stable.test.mjs
+      - name: Test the shell and Python scripts
+        run: |
+          bash scripts/bb/build2.test.sh
+          python3 -m unittest scripts/test_install_codex_delivery.py
+          python3 -m unittest scripts/e2e/test_claude_delivery_e2e.py
+
+  race:
+    name: race detector (${{ matrix.group }})
+    # Never for a pull request or a push: it would hold the runners that Release needs.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: hub
+            packages: ./internal/hub
+          - group: cli
+            packages: ./internal/cli
+          - group: api and storage
+            packages: ./internal/store ./internal/oauth ./internal/httpapi ./internal/mcpserver ./internal/blob
+    env:
+      CGO_ENABLED: '1'
+      PACKAGES: ${{ matrix.packages }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      - name: Install the pinned Go
+        run: |
+          node scripts/ci/toolchain.mjs download
+          node scripts/ci/toolchain.mjs extract
+      # The timeout is for one package. The default of 10 minutes is too short here.
+      - name: Test with the race detector
+        run: go test -race -p 2 -count=1 -timeout 40m $PACKAGES

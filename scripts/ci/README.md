@@ -401,6 +401,34 @@ After "Re-run failed jobs" GitHub takes some seconds to list the jobs carried
 into the new attempt. The audit reads a list that is still short again, for at
 most 10s, which counts against the run. It refuses a list that stays short.
 
+## Extended checks
+
+`.github/workflows/extended-checks.yml` runs what does not fit in the Release run.
+**It is not part of `accept`, and the 300s audit does not cover it.** A green
+Release run says nothing about it, so look at it before a merge like at every
+other check.
+
+The `scripts` job runs for every pull request and every push to master, on Linux:
+the connector type check and every test file under `scripts/` that no other workflow
+runs. `coverage.test.mjs` fails when a test file under `scripts/` is in no workflow.
+Name a new file in a workflow, or add it to the exceptions in that test with a
+reason. Its other tests keep the workflow read-only: no secret, no cache, actions
+pinned to a commit.
+
+A hosted runner has no `just` and no `tmux`, so the job installs both, and the
+Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2` only
+runs the command: the runner is the limit there.
+
+The `race` job runs the Go race detector once a day and when started by hand, never
+for a pull request or a push, because it would hold runners that Release needs. A
+scheduled run tests master, so a data race is found up to a day after its merge. To
+check a branch first, start the workflow by hand on it. It covers `hub`, `cli`,
+`store`, `oauth`, `httpapi`, `mcpserver` and `blob` under `internal/`: the packages
+with the most shared state, and those that serve requests. Every other package is
+left out to save time, among them `tui`, `push`, `events`, `opview` and
+`cmd/vecnet-hub`; run `go test -race` for those by hand after a change to their
+concurrency.
+
 ## npm publication recovery
 
 Immediately after a successful upload, before any visibility request, the
