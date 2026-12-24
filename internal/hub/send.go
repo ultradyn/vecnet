@@ -1115,11 +1115,12 @@ func (p *bodyPlace) pointer() string {
 }
 
 // checkRepeatedNames refuses a body that repeats a member name in any
-// object, or is nested deeper than envelope.MaxNesting. The byte caps, the schema and the idempotency hash see a repeated
+// object. The byte caps, the schema and the idempotency hash see a repeated
 // name's last value, but encoding/json's struct decoder merges an earlier
 // object's map entries and fields into the result, so oversized or extra
 // metadata could pass the checks and still be stored. A body that is not
-// JSON is left to the checks that follow.
+// JSON is left to the checks that follow. Nesting past envelope.MaxNesting is
+// refused here too: this walk is the first to recurse into the body.
 func checkRepeatedNames(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()

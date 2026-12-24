@@ -32,7 +32,7 @@ func TestProjectEventBlobStatesSkipsPlainDeliveries(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if allocs > 10 {
+	if allocs > float64(len(events)) {
 		t.Fatalf("%.0f allocations for %d deliveries without a remote blob", allocs, len(events))
 	}
 }

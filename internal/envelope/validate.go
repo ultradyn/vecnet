@@ -155,9 +155,10 @@ func WithinLimits(v any, inside int) bool {
 	return msg == ""
 }
 
-// overLimit finds the first limit v breaks, taking object members in key order.
-// msg is "" when there is none. depth counts v itself. loc leads to the violation, innermost token
-// first: it is only built on the way out, so a deep document costs no paths.
+// overLimit finds the first limit v breaks, taking object members in key order;
+// msg is "" when there is none. depth counts v itself. loc leads to the
+// violation, innermost token first: it is only built on the way out, so a deep
+// document costs no paths.
 func overLimit(schemas []*jsonschema.Schema, v any, depth int) (loc []string, msg string) {
 	switch v := v.(type) {
 	case json.Number:
