@@ -228,7 +228,8 @@ func (h *Hub) sendAs(ctx context.Context, act actor, ingress string, req *envelo
 // so a caller that validates a SendRequest itself reaches the same reason
 // codes in the same order: a display name in recipients is
 // name_not_an_address and an oversize field is payload_too_large, not a
-// schema violation (PROTOCOL §2.2).
+// schema violation (PROTOCOL §2.2). Repeated names and nesting past
+// envelope.MaxNesting are not part of it: Send refuses them before these checks.
 func PrecheckSend(raw []byte) error {
 	if err := checkRecipientNames(raw); err != nil {
 		return err

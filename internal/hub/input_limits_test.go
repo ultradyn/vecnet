@@ -3,7 +3,9 @@ package hub_test
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -19,6 +21,7 @@ import (
 	"github.com/XertroV/vecnet/internal/mcpserver"
 	"github.com/XertroV/vecnet/internal/opapi"
 	"github.com/XertroV/vecnet/internal/opclient"
+	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -269,6 +272,56 @@ func TestUnchangedQuotaIsNoDirectoryChange(t *testing.T) {
 		if n := directoryUpdates(t, env, b) - before; n != tc.want {
 			t.Errorf("%s three times: %d directory_updated Events, want %d", tc.quota, n, tc.want)
 		}
+	}
+}
+
+// A stored text that the decoder refuses still equals itself.
+func TestJSONEqual(t *testing.T) {
+	for _, tc := range []struct {
+		stored, fresh string
+		want          bool
+	}{
+		{`{"x":1e400}`, `{"x":1e400}`, true},
+		{`{"x":1e400}`, `{"x":1e401}`, false},
+		{`{"a":1.0,"b":2}`, `{"b":2,"a":1}`, true},
+		{`{"a":1}`, `{"a":2}`, false},
+	} {
+		if got := hub.JSONEqual(tc.stored, []byte(tc.fresh)); got != tc.want {
+			t.Errorf("%s and %s: equal = %v, want %v", tc.stored, tc.fresh, got, tc.want)
+		}
+	}
+}
+
+// writeProbe opens a write transaction whenever it is encoded.
+type writeProbe struct {
+	db   *store.DB
+	errs *[]error
+}
+
+func (p writeProbe) MarshalJSON() ([]byte, error) {
+	*p.errs = append(*p.errs, p.db.Tx(context.Background(), func(*sql.Tx) error { return nil }))
+	return []byte("1"), nil
+}
+
+// The hub has one write lock. A report that takes long to refuse must not hold
+// it, or every other peer's request waits.
+func TestPresenceIsCheckedOutsideTheWriteLock(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	var errs []error
+	err := env.Hub.SetPresence(context.Background(), provisionCaller(t, env, secret), "", hub.PresenceReport{
+		State: "idle", At: env.Now.Now(),
+		Quota: map[string]any{"weekly_remaining_pct": 101, "probe": writeProbe{env.Hub.DB, &errs}},
+	})
+	var bad *envelope.SchemaError
+	if !errors.As(err, &bad) {
+		t.Fatalf("SetPresence = %v, want a schema violation", err)
+	}
+	if len(errs) == 0 {
+		t.Fatal("the quota was not checked")
+	}
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("another writer was locked out during the check: %v", err)
 	}
 }
 

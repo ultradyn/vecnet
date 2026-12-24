@@ -20,3 +20,6 @@ func (h *Hub) SendUnchecked(ctx context.Context, c auth.Caller, raw []byte) (*Se
 	resp, _, err := h.sendAs(ctx, actor{caller: &c}, "http_send", req, sha)
 	return resp, err
 }
+
+// JSONEqual is jsonEqual.
+var JSONEqual = jsonEqual

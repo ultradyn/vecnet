@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -80,13 +81,38 @@ func TestSubscribeTypesHugeExponent(t *testing.T) {
 	env := testhub.Start(t)
 	_, secret := env.NewPeer("session", "d")
 	cb := testhub.NewCallback(t)
-	for _, n := range []int{20, 21} {
+	for n, path := range map[int]string{4: "/types/0", 21: "/types"} {
 		for _, method := range []string{"events/subscribe", "events/unsubscribe"} {
 			t.Run(fmt.Sprint(method, n), func(t *testing.T) {
 				r := rpc2026(t, env, secret, method, subParams(cb.URL, webhook.NewSecret(),
 					map[string]any{"arguments": map[string]any{"types": json.RawMessage(repeatJSON("1e9999999", n))}}))
-				wantInvalidAt(t, http.StatusOK, r, "/types/0")
+				wantInvalidAt(t, http.StatusOK, r, path)
 			})
 		}
+	}
+}
+
+// Comparing the items of a long list with each other took seconds and over
+// 1 GB, so the list has a limit that is checked first.
+func TestSubscribeTypesArrayCap(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "d")
+	cb := testhub.NewCallback(t)
+	subscribe := func(types string) rpcResp {
+		return rpc2026(t, env, secret, "events/subscribe", subParams(cb.URL, webhook.NewSecret(),
+			map[string]any{"arguments": map[string]any{"types": json.RawMessage(types)}}))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	wantInvalidAt(t, http.StatusOK, subscribe(repeatJSON("0", 100_000)), "/types")
+	runtime.ReadMemStats(&after)
+	if n := (after.TotalAlloc - before.TotalAlloc) >> 20; n > 128 {
+		t.Errorf("refusing 100,000 types allocated %d MB", n)
+	}
+	if r := subscribe(`["delivery","receipt","thread_updated","approval_expired"]`); r.Error != nil {
+		t.Fatalf("all four types: %+v", r.Error)
+	}
+	if r := rpc2026(t, env, secret, "events/list", nil); !strings.Contains(string(r.Result), `"maxItems":4`) {
+		t.Fatalf("events/list does not publish the limit: %s", r.Result)
 	}
 }

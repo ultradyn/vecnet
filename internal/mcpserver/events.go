@@ -49,7 +49,7 @@ func buildEventCatalogue() *eventCatalogue {
 		"peer_id":   schema{"$ref": "#/$defs/peerId", "description": "Which of your peers to watch; defaults to your own."},
 		"thread_id": schema{"$ref": "#/$defs/threadId", "description": "Only events of this thread."},
 		"types": schema{
-			"type": "array", "minItems": 1, "uniqueItems": true,
+			"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
 			"description": "Event types to receive; default [\"delivery\"].",
 			"items":       schema{"type": "string", "enum": []string{"delivery", "receipt", "thread_updated", "approval_expired"}},
 		},
