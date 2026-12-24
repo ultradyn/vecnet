@@ -1592,6 +1592,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			w.pendingAck = ev.Cursor
 		}
 	}
+	printed := false
 	printEvent := func() error {
 		var line []byte
 		switch {
@@ -1613,6 +1614,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", errWatchOutput, err)
 		}
+		printed = true
 		return nil
 	}
 	if ev.Type == "delivery" {
@@ -1636,10 +1638,9 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			w.seen.add(f.deliveryID)
 		}
 		w.a.rememberEvents(w.ch, []envelope.Event{ev})
-		if w.once && wakePriority(ev.Data) {
-			// The first printed wake delivery ends a one-shot waiter.
-			// Deduped and display-deferred deliveries returned before this
-			// point without printing, so they never end it.
+		if w.once && printed && wakePriority(ev.Data) {
+			// The first printed wake delivery ends a one-shot waiter. One that
+			// another consumer displayed was not printed here and does not.
 			return errOnceDone
 		}
 	} else if !w.deliveriesOnly {

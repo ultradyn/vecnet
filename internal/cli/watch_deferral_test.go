@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,5 +239,49 @@ func TestCodexUnbindAfterWatchMovedTheState(t *testing.T) {
 	s = readHookState(t, path)
 	if len(f.entries()) != 0 || len(s.Claims) != 0 || len(s.Replay) != 1 || s.Hub != moved.Hub {
 		t.Fatalf("unbind left the claim: %+v", s)
+	}
+}
+
+// A wake that another consumer already displayed does not end a one-shot
+// waiter: its caller would see a wake with no content. The next one does.
+func TestWatchOnceWaitsPastAWakeShownElsewhere(t *testing.T) {
+	wake := func(n int, text string) envelope.Event {
+		ev := hookEvent(n, text)
+		var body map[string]any
+		_ = json.Unmarshal(ev.Data, &body)
+		body["message"].(map[string]any)["priority"] = "wake"
+		ev.Data, _ = json.Marshal(body)
+		return ev
+	}
+	f := newDisplayFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	done := make(chan int, 1)
+	go func() {
+		done <- RunContext(ctx, []string{"watch", "--once", "--for-monitor", "--since", "e1.0"}, strings.NewReader(""), out, errs, func(k string) string { return f.env[k] })
+	}()
+	stream := <-f.open
+	first := wake(1, "shown by the hook")
+	f.mu.Lock()
+	f.evs = []envelope.Event{first}
+	f.mu.Unlock()
+	if got, _ := runHook(t, f.env, "--event", "user-prompt"); !strings.Contains(got, "shown by the hook") {
+		t.Fatalf("hook did not display the delivery: %s", got)
+	}
+	stream.frames <- []envelope.Event{first}
+	select {
+	case code := <-done:
+		t.Fatalf("one-shot watch ended without printing: exit %d, stdout %q", code, out.String())
+	case <-time.After(300 * time.Millisecond):
+	}
+	stream.frames <- []envelope.Event{wake(2, "still unseen")}
+	select {
+	case code := <-done:
+		if code != 0 || strings.Count(out.String(), "\n") != 1 || !strings.Contains(out.String(), "still unseen") {
+			t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("one-shot watch did not end at the wake it printed")
 	}
 }
