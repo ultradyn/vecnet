@@ -153,6 +153,8 @@ func TestJPEGBytesMatchesDecoder(t *testing.T) {
 		"jfif beats adobe":  {ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: append(jfif(), adobe(0)...)},
 		"adobe at the end":  {ids: ycc, hv: []byte{0x11, 0x11, 0x11}, end: adobe(0)},
 		"adobe then ycbcr":  {ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: adobe(0), end: adobe(1)},
+		"fill bytes":        {ids: ycc, hv: []byte{0x22, 0x11, 0x11}, before: []byte("\xff\xff\xff"), after: []byte("\xff")},
+		"stray bytes":       {ids: ycc, hv: []byte{0x22, 0x11, 0x11}, before: append(segment(0xfe, 'x'), "\x01\x02\xff\x00stray\xff\xd3"...)},
 		"short app markers": {ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: append(segment(0xe0, []byte("JFIF")...), segment(0xee, []byte("Adobe\x00\x00\x00\x00\x00\x00")...)...)},
 	} {
 		for _, sof := range []byte{0xc0, 0xc1, 0xc2} {
