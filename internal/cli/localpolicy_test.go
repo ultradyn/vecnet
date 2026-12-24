@@ -32,7 +32,7 @@ func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact)
 	return a.repairLauncherArtifactFor(projectRoot, artifact, false)
 }
 
-const localPolicyHooks = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/other/vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
+const localPolicyHooks = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
 
 // localPolicyVersion runs the test as a CLI of the given version.
 func localPolicyVersion(t *testing.T, version string) {
@@ -582,7 +582,7 @@ func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
 		{name: "automatic", hooks: working, args: []string{"--background"}},
 		{name: "automatic with outdated hooks", hooks: outdated, args: []string{"--background"}},
 		{name: "explicit", hooks: working},
-		{name: "explicit with outdated hooks", hooks: outdated, wantErr: "installed CLI"},
+		{name: "explicit with outdated hooks", hooks: outdated, wantErr: "vecnet hook install --client codex --settings "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, root, _ := localRegistryFixture(t)
@@ -795,6 +795,61 @@ func TestRepairChildSharesTemporaryDirectory(t *testing.T) {
 	}
 	if !slices.Contains(env, "TMPDIR=/private/tmp") {
 		t.Fatalf("child judges temporary executables by another directory: %v", env)
+	}
+}
+
+// Repair must not say ready while registered hooks cannot run.
+func TestRepairReportsHooksThatCallMissingExecutable(t *testing.T) {
+	const missing = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/gone/vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks call a Unix path")
+	}
+	for _, tc := range []struct {
+		name, installed string
+		args            []string
+		change          func(*testing.T, *app, string)
+	}{
+		{name: "runtime kept", installed: "0.2.8", args: []string{"--background"}, change: func(t *testing.T, a *app, home string) {
+			localPolicyRuntime(t, home, "0.2.9")
+			a.localRuntime = func(context.Context) error {
+				return &localruntime.KeptError{Installed: localruntime.Result{Version: "0.2.9", BinarySHA256: hookDigest([]byte("installed"))}, Running: "0.2.9", Active: true}
+			}
+		}},
+		{name: "hooks of another build", installed: "0.3.0", args: []string{"--background"}},
+		{name: "worktree build", installed: "0.2.8", args: []string{"--background"}, change: func(t *testing.T, _ *app, _ string) { localPolicyWorktree(t) }},
+		{name: "explicit from worktree build", installed: "0.2.8", change: func(t *testing.T, _ *app, _ string) { localPolicyWorktree(t) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, home := localRegistryFixture(t)
+			path := filepath.Join(root, "hooks.json")
+			if err := cliFixtureWriteFile(path, []byte(missing), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.registerLocalArtifact(path, "codex-hooks", tc.installed, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			localPolicyVersion(t, "0.2.9")
+			localPolicyBudget(t)
+			if tc.change != nil {
+				tc.change(t, a, home)
+			}
+			_ = a.cmdLocalRepair(tc.args)
+			report := localPolicyReport(t, a)
+			if report.State != "pending" || strings.Count(report.Reason, root+": ") != 1 {
+				t.Fatalf("report does not name the project with broken hooks once: %#v", report)
+			}
+			// The command it names works whatever copy this is.
+			args := []string{"hook", "install", "--client", "codex", "--settings", path, "--write"}
+			if !strings.Contains(report.Reason, "`vecnet "+strings.Join(args, " ")+"`") {
+				t.Fatalf("report does not name a command that fixes the hooks: %s", report.Reason)
+			}
+			if err := a.cmdHookInstall(args[2:]); err != nil {
+				t.Fatal(err)
+			}
+			if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "/opt/gone/vecnet") {
+				t.Fatalf("hooks still call the missing executable: %s %v", raw, err)
+			}
+		})
 	}
 }
 

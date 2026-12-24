@@ -102,7 +102,10 @@ worktree (and in a submodule). Ordinary use of such a build leaves hooks and sav
 alone. An explicit repair with it still updates the managed runtime, which keeps a
 private copy, and reports hooks and saved enrollments that need the installed CLI. If hooks call a
 development build that you have since deleted, run `vecnet repair` with the installed
-CLI.
+CLI. The report is `pending` and names the project while registered hooks call a missing
+executable. If the installed CLI is itself below a `.git` file, its repairs leave hooks
+alone too; run the command that the report names with it:
+`vecnet hook install --client codex --settings PATH/hooks.json --write`.
 
 Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update

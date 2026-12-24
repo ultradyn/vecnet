@@ -443,7 +443,43 @@ func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	if _, err := localruntime.Read(platform.Home(a.getenv)); err != nil && kept.Active {
 		report.State, report.Reason = "pending", report.Reason+"; the installed runtime cannot be verified: "+err.Error()
 	}
+	projects, err := a.localProjects()
+	if err != nil {
+		return err
+	}
+	if broken := brokenLocalHooks(projects, map[string]bool{}); broken != nil {
+		report.State, report.Reason = "pending", report.Reason+"\n"+broken.Error()
+	}
 	return a.writeLocalState("repair-status.json", mustLocalJSON(report))
+}
+
+// brokenLocalHooks names the projects whose registered hooks call an executable
+// that is gone. It checks each hook file once, and none of those in checked.
+func brokenLocalHooks(projects []localProject, checked map[string]bool) error {
+	var broken []error
+	for _, p := range projects {
+		for _, art := range p.Artifacts {
+			if art.Kind != "codex-hooks" || checked[art.Path] {
+				continue
+			}
+			checked[art.Path] = true
+			raw, err := readLocalHooks(art.Path)
+			if err != nil {
+				continue
+			}
+			owners := codexHookOwners(raw, localBinary())
+			if i := slices.IndexFunc(owners, codexHookOwner.gone); i >= 0 {
+				broken = append(broken, fmt.Errorf("%s: managed hooks call %s, which is missing; run `%s` with the installed CLI", p.Root, owners[i].binary, codexHookInstallCommand(art.Path)))
+			}
+		}
+	}
+	return errors.Join(broken...)
+}
+
+// codexHookInstallCommand moves the hooks at path to the CLI that runs it, also
+// where repair leaves hooks alone.
+func codexHookInstallCommand(path string) string {
+	return "vecnet hook install --client codex --settings " + hookShellWord(path) + " --write"
 }
 
 // dropLocalProjects forgets the given projects unless something was installed
@@ -474,6 +510,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		return automatic && (!localArtifactReplaceable(files, art) || temporary != "" && art.Kind == "codex-hooks")
 	}
 	installed := map[string]string{}
+	reported := map[string]bool{}
 	var failures []error
 	var gone []string
 	var deferred []localRepairDeferred
@@ -555,7 +592,8 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 				}
 				if temporary != "" && !codexHooksWork(raw, localBinary()) {
 					status = "deferred"
-					why = "managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI"
+					why = "managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI, or `" + codexHookInstallCommand(art.Path) + "` if this is the installed one"
+					reported[art.Path] = true
 					continue
 				}
 				if temporary != "" || automatic && files[art.Path].own && codexHooksOfOtherCopy(raw, localBinary()) {
@@ -603,6 +641,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 			failures = append(failures, a.claimLocalHooks(path, hash))
 		}
 	}
+	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
 }
 
