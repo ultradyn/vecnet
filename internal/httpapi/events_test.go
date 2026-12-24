@@ -1353,28 +1353,59 @@ func TestSSEReplayEndsWithItsCredential(t *testing.T) {
 	}
 }
 
-// A parked long-poll answers empty once its credential is gone, and the next
-// poll meets the 401.
+// A parked long-poll answers an empty array once its credential or its peer set
+// has changed, and the next poll meets the new state.
 func TestLongPollEndsOnRotation(t *testing.T) {
-	env := testhub.Start(t)
-	b, bSec := env.NewPeer("session", "b")
-	done := make(chan []byte, 1)
-	go func() {
-		_, body, _ := getEvents(t, env, bSec, "?after=head&wait=25", nil)
-		done <- body
-	}()
-	time.Sleep(100 * time.Millisecond) // parked in its hold
-	if _, err := env.Hub.RotatePeer(context.Background(), b); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case body := <-done:
-		var p pollResp
-		if err := json.Unmarshal(body, &p); err != nil || len(p.Events) != 0 {
-			t.Fatalf("poll = %s, %v", body, err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("long-poll still parked")
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		change func(env *testhub.Env, b string) error
+		next   int // status of the next poll with the same credential
+	}{
+		{"rotated", func(env *testhub.Env, b string) error { _, err := env.Hub.RotatePeer(ctx, b); return err }, http.StatusUnauthorized},
+		{"disabled", func(env *testhub.Env, b string) error { return env.Hub.SetPeerDisabled(ctx, b, true) }, http.StatusNoContent},
+		{"moved", func(env *testhub.Env, b string) error {
+			prn, _ := env.NewPrincipal("new")
+			return env.Hub.MovePeer(ctx, b, prn)
+		}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testhub.Start(t)
+			var b, secret string
+			if tc.name == "moved" { // the old principal polls, and carries on afterwards
+				var prn string
+				prn, secret = env.NewPrincipal("old")
+				b = adminAddPeer(t, env, map[string]any{"kind": "session", "name": "b", "principal_id": prn}).PeerID
+			} else {
+				b, secret = env.NewPeer("session", "b")
+			}
+			done := make(chan []byte, 1)
+			go func() {
+				_, body, _ := getEvents(t, env, secret, "?after=head&wait=25", nil)
+				done <- body
+			}()
+			for deadline := time.Now().Add(10 * time.Second); env.Hub.Log.Waiters(b) == 0; {
+				if time.Now().After(deadline) {
+					t.Fatal("long-poll never parked")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if err := tc.change(env, b); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case body := <-done:
+				// Decoding into a slice would hide a null.
+				if want := `{"events":[],"next_cursor":"` + zeroCursor(env) + `"}`; strings.TrimSpace(string(body)) != want {
+					t.Fatalf("poll = %s, want %s", body, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("long-poll still parked")
+			}
+			if resp, body, _ := getEvents(t, env, secret, "?after=head&wait=0", nil); resp.StatusCode != tc.next {
+				t.Fatalf("next poll = %d %s, want %d", resp.StatusCode, body, tc.next)
+			}
+		})
 	}
 }
 

@@ -209,7 +209,7 @@ func (s *server) longPoll(w http.ResponseWriter, r *http.Request, prn string, ow
 			woke := s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
 			if !alive(ctx) {
 				cancel()
-				evs = nil
+				evs = []envelope.Event{} // nil would encode as null
 				break hold
 			}
 			// Re-read after registering, so an append that landed between
