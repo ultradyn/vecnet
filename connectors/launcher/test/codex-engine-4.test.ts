@@ -588,6 +588,46 @@ for (const stage of ['claiming:', 'inflight:']) test(`a wake released because th
   assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+// Enrolling another profile rewrites the config file. This binding's identity stays the same.
+for (const during of ['the send gap', 'the gap after a rejection', 'the wait after a load', 'the wait for a history retry', 'the turn list read before a claim', 'the turn list read for a held batch'] as const) test(`a wake is sent although the config changed during ${during}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let fail = false, rewrite = false;
+  const h: RecoveryHarness = await harness(t, { status: during === 'the wait after a load' ? { type: 'notLoaded' } : during.endsWith('held batch') ? active : { type: 'idle' },
+    wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      const list = method === 'thread/turns/list' && (params as any).limit === 1;
+      if (list && fail) { fail = false; throw new CodexRpcError(-1, 'response_timeout', true); }
+      const result = await rpc.call<T>(method, params, ms);
+      if (list && rewrite) { rewrite = false; h.save(); }
+      return result;
+    } }) });
+  const idle = async () => { h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); };
+  if (during === 'the send gap') {
+    h.deps.minGapMs = 5000; await h.wake(); await idle();
+    await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 1); h.save();
+  } else if (during === 'the gap after a rejection') {
+    h.deps.minGapMs = 5000; h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+    await h.wake(); await h.tick(1000); assert.equal(h.sends().length, 1); h.save();
+  } else if (during === 'the wait after a load') { await h.wake(); await idle(); await h.tick(1); assert.equal(h.engine.subscribed(), true); h.save(); }
+  else if (during === 'the wait for a history retry') {
+    fail = true; h.plan.items.push({ id: 'w1', priority: 'wake' }); await idle(); await h.tick(1); assert.equal(fail, false); h.save();
+  } else if (during === 'the turn list read before a claim') { rewrite = true; await h.wake(); assert.equal(rewrite, false); }
+  else {
+    // An approval prompt during the claim defers the steer and keeps its batch.
+    const kvSet = h.kv.set; let armed = true;
+    h.kv.set = (key, value) => {
+      kvSet(key, value);
+      if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' }); }
+    };
+    await h.wake(); assert.equal(h.rows().length, 1); await h.tick(2000); // The deferral's own retry has run.
+    rewrite = true; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync(); await h.tick(1); assert.equal(rewrite, false);
+  }
+  const sent = () => h.sends().filter(r => Object.keys((r.params as any).additionalContext).includes(during === 'the send gap' ? 'vecnet_w2' : 'vecnet_w1')).length;
+  const before = sent(), want = during === 'the gap after a rejection' ? 2 : 1; assert.ok(before < want);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.equal(sent(), want, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(sent(), want);
+});
+
 for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let left = 0;
   const h = await harness(t, { status: { type: 'notLoaded' }, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {

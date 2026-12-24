@@ -364,7 +364,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function scheduleHistoryRetry() {
     if (!running || historyRetry) return;
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(historyRetryIndex++, 4)];
-    historyRetry = clock.timer(ms, () => { historyRetry = undefined; enqueue(push); });
+    historyRetry = clock.timer(ms, () => { historyRetry = undefined; arm(0); });
   }
   /** History that cannot be read, or whose turn still runs, proves nothing, so
    * the row stays unresolved. The notice that ends the turn can be missed, and
@@ -833,7 +833,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (connectionState !== 'ready' || !liveness().live || proofBlocksDelivery()) return;
     const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
     if (wait > 0) {
-      if (!gap) gap = clock.timer(wait, () => { gap = undefined; enqueue(push); });
+      if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
       return;
     }
     for (const r of rows()) {
@@ -850,7 +850,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           scheduleHistoryRetry(); return;
         }
         historyRetry?.cancel(); historyRetry = undefined;
-        if (!liveness().live || proofBlocksDelivery()) return;
+        if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
         // The list can still end at the previous turn. A long turn may bring no
         // other event, so read it again.
         if (state === 'turn_running' && turn?.status !== 'inProgress') { scheduleHistoryRetry(); return; }
@@ -874,7 +874,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       scheduleHistoryRetry(); return;
     }
     historyRetry?.cancel(); historyRetry = undefined;
-    if (!liveness().live || proofBlocksDelivery()) return;
+    // The config can change or the binding expire during that read. Once this is
+    // over, no other event may bring a push.
+    if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
     if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
     historyRetryIndex = 0;
     if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
