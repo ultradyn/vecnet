@@ -11,7 +11,7 @@ const msg = (n, extra = {}) => ({ message_id: 'msg_' + n, thread_id: THREAD, sen
 
 // view mounts the real thread view over the real store and a fake hub. hub is
 // what the hub holds: a test changes it and calls invalidate.
-async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focused = true, extra = {}, shell = {} } = {}) {
+async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focused = true, extra = {}, shell = {}, sleep } = {}) {
   const dom = installDom({ focused });
   const hub = {
     messages, hosted: {}, states: {}, deliveries: new Map(), approvals: [], archived: null, title: 'A thread', unread: 0,
@@ -38,7 +38,7 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
     receipt: async (id, state) => { hub.receipts.push([id, state]); },
     ...extra,
   };
-  const store = createStore({ api });
+  const store = createStore({ api, sleep });
   const peers = store.resource('peers', () => api.peers());
   const byId = id => ((peers.get() || {}).peers || []).find(p => p.peer_id === id);
   const main = new El('main'), root = new El('div');
@@ -489,6 +489,7 @@ async function live(t, opts = {}) {
   v.costs();
   return v;
 }
+const turn = () => new Promise(resolve => setImmediate(resolve));
 const arrival = m => ({ type: 'delivery', data: { message: m } });
 const on = (type, data = {}) => ({ type, data: { thread_id: THREAD, ...data } });
 
@@ -512,6 +513,21 @@ test('a receipt costs one matrix request and nothing else', async t => {
   assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
   assert.equal(v.node(1).querySelector('.st-processed').textContent, 'ann processed');
 });
+
+for (const [what, times] of [['matrix', 1], ['ack', Infinity]]) {
+  test('a new message gets its unread mark, New and receipts though the ' + what + ' request fails', async t => {
+    const v = await live(t, { messages: [msg(1)], focused: false, sleep: turn });
+    const { api } = v.ctx, real = api[what];
+    let bad = times;
+    api[what] = async (...a) => { if (bad-- > 0) throw Object.assign(new Error('busy'), { status: 503 }); return real(...a); };
+    v.hub.messages.push(msg(2));
+    v.hub.deliveries.set('msg_2 ' + ME, { read_at: null });
+    await v.say(arrival(msg(2))); // and no event after it
+    assert.ok(v.node(2).classList.contains('unread'));
+    assert.ok(v.node(2).querySelector('.rc'));
+    assert.ok(v.list.querySelector('.newdiv'));
+  });
+}
 
 test('what can change an old message reloads them all: a reaction, an update, the operator view', async t => {
   const v = await live(t);

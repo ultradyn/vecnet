@@ -218,8 +218,9 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   // already read still displays queued, not read), and the hub logs no event
   // to the operator for its own ack. So a paid ack reloads the threads of the
   // delivery events it covered; nothing else would ever correct them. An
-  // afterAck resource waits for that reload; if the hub refuses the ack, it
-  // loads then instead.
+  // afterAck resource waits for that reload, which holds the next poll and is
+  // retried like a batch's own snapshots. When the ack or a snapshot it waits
+  // for fails, the resource also loads right then, once.
   //
   // After a batch of receipts alone the next poll waits RECEIPT_GAP, so the
   // rest of a burst arrives as one batch.
@@ -243,8 +244,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
       });
     };
     let after, first = true, owed, backoff = BACKOFF_FIRST, quietUntil = 0, gap = 0;
-    let unshown; // { cursor, rs }: a batch whose snapshots have not all loaded
+    let unshown; // { cursor, rs }: snapshots not all loaded, and the ack they hold, if any
     const accepting = new Set(); // thread tags of delivery events no paid ack covers yet
+    const waiting = () => [...live].filter(r => r.afterAck && accepting.has(r.tag));
+    let skipped = false; // a batch left waiting() out and nothing has loaded them since
     while (!aborted()) {
       try {
         if (unshown) {
@@ -259,8 +262,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (owed) {
           await api.ack(owed);
           owed = undefined;
+          const late = waiting();
           for (const r of live) if (accepting.has(r.tag) && !r.ignore.includes('ack')) r.mark('ack');
           accepting.clear();
+          if (late.length) { unshown = { rs: late }; continue; }
         }
         if (gap) {
           await sleep(gap, signal);
@@ -302,6 +307,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         // A refused or skipped ack leaves these for the next one: an ack
         // accepts every delivery at or before its cursor.
         for (const t of arrived) accepting.add(t);
+        skipped = arrived.size > 0;
         gap = events.every(ev => ev && ev.type === 'receipt') ? RECEIPT_GAP : 0;
         await resync();
         if (aborted()) break;
@@ -310,6 +316,8 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         owed = after;
       } catch (e) {
         if (aborted() || e.status === 401 || e.status === 403) break;
+        if (skipped) for (const r of waiting()) r.mark('delivery');
+        skipped = false;
         const oldest = e.status === 409 && e.details && e.details.oldest_cursor;
         if (oldest) {
           first = false;
@@ -319,15 +327,15 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           await resync();
           continue;
         }
-        // A plain refusal of the ack will not change on retry.
-        if (e.status >= 400 && e.status < 500 && e.status !== 429) {
-          if (owed) for (const r of live) if (r.afterAck && accepting.has(r.tag)) r.mark('delivery');
-          owed = undefined;
-        }
         // A snapshot that failed while the hub answers events is not the
         // stream going offline: the resource shows its own error. It backs
         // off all the same.
         if (!unshown) setConn('reconnecting');
+        // A plain refusal of the ack will not change on retry.
+        if (e.status >= 400 && e.status < 500 && e.status !== 429) {
+          if (owed) unshown = { rs: waiting() };
+          owed = undefined;
+        }
         await sleep(retryDelay(backoff, random), signal);
         // Inside a restart's grace, failures do not grow the backoff.
         backoff = now() < quietUntil ? BACKOFF_FIRST : Math.min(backoff * 2, BACKOFF_MAX);

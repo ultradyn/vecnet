@@ -776,6 +776,59 @@ test('an afterAck resource does not wait for an ack the hub refuses', async () =
   assert.deepEqual(h.acks, ['e1.2']);
 });
 
+// lateLoads runs one delivery into thr_1 and lists, in order, the acks, the
+// loads of an afterAck resource and the polls. acks and loads name the errors
+// the first few of each get; other is a second resource in the batch.
+async function lateLoads({ acks = [], loads = [], other = async () => {} }) {
+  const order = [];
+  const step = (what, errs) => { const e = errs.shift(); order.push(what + (e ? ' ' + e.status : '')); if (e) throw e; };
+  const h = hub([{ events: [delivery('thr_1')], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], {
+    // The fake sleep takes no time; a real backoff outlasts the load before it.
+    onAck: async () => { await h.store.settled(); step('ack', acks); },
+  });
+  const conns = [];
+  h.store.onConn(c => conns.push(c));
+  h.store.resource('inbox', other);
+  h.store.resource('thread:thr_1', async () => step('load', loads), { afterAck: true });
+  await h.run();
+  await h.store.settled();
+  return { order, conns, sleeps: h.sleeps };
+}
+const e503 = () => new APIError(503, 'unavailable', 'busy');
+
+// The batch is acked by then and the next poll may park for WAIT seconds, so
+// nothing but the pump itself would ask again.
+test('a load after the ack that fails is retried before the next poll, and the stream stays live', async () => {
+  const { order, conns, sleeps } = await lateLoads({ loads: [e503(), e503()] });
+  assert.deepEqual(order, ['ack', 'load 503', 'load 503', 'load', 'poll']);
+  assert.deepEqual(sleeps, [1000, 2000]);
+  assert.deepEqual(conns, ['live', 'stopped']);
+});
+
+test('a load after the ack that the hub refuses does not hold the next poll', async () => {
+  const { order, sleeps } = await lateLoads({ loads: [new APIError(404, 'not_found', 'gone')] });
+  assert.deepEqual(order.slice(0, 3), ['ack', 'load 404', 'poll']);
+  assert.deepEqual(sleeps, []);
+});
+
+test('while an ack keeps failing an afterAck resource loads without it, once, and again when it is paid', async () => {
+  const { order, sleeps } = await lateLoads({ acks: [e503(), e503(), e503()] });
+  assert.deepEqual(order, ['ack 503', 'load', 'ack 503', 'ack 503', 'ack', 'load', 'poll']);
+  assert.deepEqual(sleeps, [1000, 2000, 4000]);
+});
+
+test('an ack the hub refuses does not leave the load that failed after it unretried', async () => {
+  const { order } = await lateLoads({ acks: [new APIError(422, 'invalid_value', 'no')], loads: [e503()] });
+  assert.deepEqual(order, ['ack 422', 'load 503', 'load', 'poll']);
+});
+
+test('a batch that waits for another snapshot shows its afterAck resource meanwhile', async () => {
+  let fails = 3;
+  const { order, conns } = await lateLoads({ other: async () => { if (fails-- > 0) throw e503(); } });
+  assert.deepEqual(order, ['load', 'ack', 'load', 'poll']);
+  assert.deepEqual(conns, ['live', 'stopped']);
+});
+
 test('a load is told everything since the last good one, failures and outages included', async () => {
   const h = hub([
     { events: [reaction('thr_1')], next_cursor: 'e1.1' },
