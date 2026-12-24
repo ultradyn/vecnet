@@ -83,30 +83,35 @@ enrollments.
 Automatic maintenance only moves to a newer release. The managed runtime, hooks and
 launchers stay as they are when the CLI in use is an older release, a development
 build, another build of the installed version, or a release after a development build.
-A hook file that several projects registered, such as the user-level one, stays if any
-of them records such an installation. Hooks with no recorded version are taken over by a
-release only, which can be an older one: nothing says which version wrote them.
-Such a copy schedules no maintenance for them, and enrollment through it uses the installed
-runtime if that is running. If that enrollment stays pending, this copy does not retry it.
-Use the newer CLI, whose ordinary use or `vecnet repair` retries it: `vecnet repair` with
-the older one finishes the enrollment, but also replaces the newer runtime. `vecnet repair` installs the version you run it with,
-whatever is installed. Run it after a deliberate rollback, for example
+Such a copy schedules no maintenance for them. `vecnet repair` installs the version you
+run it with, whatever is installed. Run it after a deliberate rollback, for example
 `npm install -g vecnet@OLDER_VERSION`, and when you change between development
 builds and releases. `vecnet repair --status` says when the CLI in use may not replace
 the installed runtime. CLI versions from before this rule do not follow it: one ordinary
 command with such a copy can still replace a newer runtime and hooks, so remove old
 copies.
 
+A hook file that several projects registered, such as the user-level one, stays if any
+of them records an installation that the CLI in use may not replace. Hooks with no
+recorded version are taken over by releases only. That can be an older release, because
+nothing says which version wrote them.
+
+Enrollment through an older CLI uses the newer installed runtime if that is running. If
+the enrollment stays pending, the older CLI does not retry it. Use the newer CLI, which
+retries it on ordinary use or with `vecnet repair`. Running `vecnet repair` with the older
+CLI finishes the enrollment too, but replaces the newer runtime with the older one.
+
 Repair never points registered hooks at a build that will disappear: one under the
 temporary directory or `/tmp`, in npm's cache for `npx`, under `.worktrees/` or
 `.claude/worktrees/`, or below a directory with a `.git` file, as in any linked git
-worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved enrollments
-alone. An explicit repair with it still updates the managed runtime, which keeps a
-private copy, and reports hooks and saved enrollments that need the installed CLI. If hooks call a
-development build that you have since deleted, run `vecnet repair` with the installed
-CLI. The report is `pending` and names the project while registered hooks call a missing
-executable. If the installed CLI is itself below a `.git` file, its repairs leave hooks
-alone too; run the command that the report names with it:
+worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved
+enrollments alone. An explicit repair with it still updates the managed runtime, which
+keeps a private copy, and reports hooks and saved enrollments that need the installed CLI.
+
+While registered hooks call a missing executable, for example a development build that
+you have since deleted, the report is `pending` and names the project. Run
+`vecnet repair` with the installed CLI. If that CLI is itself below a `.git` file, its
+repairs leave hooks alone too, so run the command that the report names with it:
 `vecnet hook install --client codex --settings PATH/hooks.json --write`.
 
 Seeing a newer executable is distinct from successfully applying
