@@ -168,8 +168,8 @@ func TestJPEGBytesMatchesDecoder(t *testing.T) {
 					t.Fatal(err)
 				}
 				// The slack is the decoder's own tables and page rounding.
-				if want := jpegBytes(data, j.w, j.h); got < want || got > want+128<<10 {
-					t.Fatalf("decoding allocated %d bytes, charged %d", got, want)
+				if want, err := jpegBytes(data, j.w, j.h); err != nil || got < want || got > want+128<<10 {
+					t.Fatalf("decoding allocated %d bytes, charged %d, err %v", got, want, err)
 				}
 			})
 		}
@@ -180,8 +180,8 @@ func TestJPEGBytesMatchesDecoder(t *testing.T) {
 // read stops at the frame, before the broken segment.
 func TestJPEGBytesUnreadableHeader(t *testing.T) {
 	j := testJPEG{sof: 0xc0, w: 800, h: 800, ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: jfif()}
-	if got := jpegBytes(j.stub(), 800, 800); got != 3*800*800 {
-		t.Fatalf("a readable header is charged %d bytes, want 3 a pixel", got)
+	if got, err := jpegBytes(j.stub(), 800, 800); err != nil || got != 3*800*800 {
+		t.Fatalf("a readable header is charged %d bytes, err %v; want 3 a pixel", got, err)
 	}
 	for name, after := range map[string][]byte{
 		"short length":    {0xff, 0xdb, 0x00, 0x01},
@@ -190,8 +190,8 @@ func TestJPEGBytesUnreadableHeader(t *testing.T) {
 		"end before scan": {0xff, 0xd9},
 	} {
 		j.after = after
-		if got := jpegBytes(j.stub(), 800, 800); got != 24*800*800 {
-			t.Errorf("%s: charged %d bytes, want 24 a pixel", name, got)
+		if got, err := jpegBytes(j.stub(), 800, 800); err != nil || got != 24*800*800 {
+			t.Errorf("%s: charged %d bytes, err %v; want 24 a pixel", name, got, err)
 		}
 		j.w, j.h = 3000, 3000
 		if _, err := Normalize(j.stub()); !errors.Is(err, ErrDecodedBytes) || !errors.Is(err, ErrDimensions) {
@@ -201,6 +201,19 @@ func TestJPEGBytesUnreadableHeader(t *testing.T) {
 		if _, err := Normalize(j.stub()); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s at 800x800: err = %v; want ErrInvalid", name, err)
 		}
+	}
+}
+
+// Security: a scan of a few bytes can still walk every block, so a small file
+// with thousands of them would hold the decoder for a long time.
+func TestDecodeBytesLimitsJPEGScans(t *testing.T) {
+	j := testJPEG{sof: 0xc2, w: 3648, h: 3648, ids: "\x01", hv: []byte{0x11}, before: jfif()}
+	scans := func(n int) []byte { return append(j.frame(), bytes.Repeat(j.scanHeader(j.ids), n)...) }
+	if _, err := DecodeBytes(scans(maxScans)); err != nil {
+		t.Errorf("%d scans: %v", maxScans, err)
+	}
+	if _, err := DecodeBytes(scans(maxScans + 1)); !errors.Is(err, ErrInvalid) {
+		t.Errorf("%d scans: err = %v; want ErrInvalid", maxScans+1, err)
 	}
 }
 

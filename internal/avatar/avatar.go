@@ -153,7 +153,7 @@ func inspect(data []byte) (*decoder, int64, error) {
 	need, trees := px*bytesPerPixel(cfg.ColorModel), int64(0)
 	switch dec.name {
 	case "jpeg":
-		need = jpegBytes(data, cfg.Width, cfg.Height)
+		need, err = jpegBytes(data, cfg.Width, cfg.Height)
 	case "webp":
 		trees, err = webpTreeBytes(data)
 	}
