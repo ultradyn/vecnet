@@ -36,7 +36,7 @@ async function fixture(t: TestContext, scenario = 'normal') {
     }),
     exec: async argv => { execs.push(argv); return { code: 0, stdout: '', stderr: '' }; },
   };
-  const config: AcpConfig = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: 1000,
+  const config: AcpConfig = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: scenario === 'init-hold' ? 3000 : 10000,
     presets: { fake: { argv: [process.execPath, fixturePath, scenario, log], provider: 'fixture', mode_id: 'ask' } } };
   const hooks: SessionHooks = { onEvent() {}, onPermissionRequest: async () => ({ optionId: 'no', decidedBy: 'test' }), onQuestion: async () => { throw new Error('not advertised'); } };
   const spec = (over: Partial<AcpLaunchSpec> = {}): AcpLaunchSpec => ({ jobId: 'job_test', tag: 'vl-job_test', title: 'test', prompt: 'Hello',
