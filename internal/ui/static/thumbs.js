@@ -84,8 +84,10 @@ export async function shrink(blob) {
 }
 
 // scroller is the element that scrolls the thread, unless its CSS leaves that
-// to the page. onGrow follows an image that took the place of a chip; any
-// other has the size of its placeholder.
+// to the page. onGrow(above) follows an image that took the place of a chip; any
+// other has the size of its placeholder. above is how far one over the top of
+// the view pushed down what is read there. Chromium makes up for that itself
+// where the column scrolls (above is then 0), but not where the page does.
 export function createThumbs({ api, scroller, onGrow = () => {} }) {
   let dead = false, viewer = null, io = null;
   const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, shrink, onReady: swap });
@@ -128,16 +130,19 @@ export function createThumbs({ api, scroller, onGrow = () => {} }) {
 
   function swap(sha) {
     if (dead) return;
-    let grew = false;
+    let grew = false, above = 0;
     for (const [n, at] of [...drawn]) {
       if (at[0].sha256 !== sha) continue;
       forget(n);
-      const now = render(...at);
-      grew ||= n.matches('.att') && now.matches('.thumb');
-      if (n.isConnected) n.replaceWith(now);
+      if (!n.isConnected) continue;
+      const now = render(...at), row = n.parentNode, end = () => row.getBoundingClientRect().bottom;
+      const taller = n.matches('.att') && now.matches('.thumb'), was = taller && end();
+      n.replaceWith(now);
+      grew ||= taller;
+      if (taller && was <= Math.max(0, scroller.getBoundingClientRect().top)) above += end() - was;
     }
     sync();
-    if (grew) onGrow();
+    if (grew) onGrow(above);
   }
 
   // A decode error is the last check: bytes typed as an image that are not one.

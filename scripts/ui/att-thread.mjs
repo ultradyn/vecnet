@@ -469,7 +469,8 @@ try {
   });
   // A long thread of pictures: only those within about a screen of the view are
   // fetched, four at a time, and one that arrives changes nothing around it.
-  await withDemo({}, async ({ page, shot, demo, asPeer, quiet, ignore }) => {
+  await withDemo({}, async ({ page, shot, demo, asPeer, quiet, ignore, allowConsole }) => {
+    allowConsole(/status of 503/);
     const N = 40, live = new Set(), asked = [];
     let peak = 0, thread, last;
     const isBlob = req => req.method() === 'GET' && new URL(req.url()).pathname.startsWith('/v1/blobs/');
@@ -493,7 +494,12 @@ try {
     // Every picture waits here until the test lets it through.
     let gate = Promise.resolve(), open = () => {};
     const close = () => { gate = new Promise(resolve => { open = resolve; }); };
-    await page.route('**/v1/blobs/*', async route => { await gate; await route.continue(); });
+    const refused = new Set();
+    await page.route('**/v1/blobs/*', async route => {
+      await gate;
+      if (refused.has(new URL(route.request().url()).pathname.slice(10))) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
+      else await route.continue();
+    });
     const unheld = ignore(isBlob);
     const go = async hash => { await page.evaluate(h => { location.hash = h; }, hash); };
     const wants = async n => { const end = Date.now() + 30000; while (asked.length < n) { assert(Date.now() < end, `only ${asked.length} of ${n} pictures were asked for`); await new Promise(r => setTimeout(r, 20)); } };
@@ -555,6 +561,27 @@ try {
       await page.waitForFunction(n => document.querySelectorAll('button.thumb img').length === n, N);
       assert(asked.length === N && new Set(asked).size === N, `${width} px: ${asked.length} fetches for ${N} pictures`);
       assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
+    }
+    // A picture that comes late, in place of its chip above what is being read,
+    // is taller than the chip: the text in view stays where it is.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      refused.add(shas[N - 4]);
+      await go('#thread/' + thread);
+      const late = page.locator(`[id="m-${ids[N - 4]}"]`);
+      await late.locator('.att', { hasText: `p${N - 4}.png` }).waitFor();
+      await settled();
+      const place = () => page.evaluate(([above, read]) => ({ above: document.getElementById('m-' + above).getBoundingClientRect().bottom, top: Math.round(document.getElementById('m-' + read).getBoundingClientRect().top) }), [ids[N - 4], ids[N - 2]]);
+      await page.evaluate(id => { document.getElementById('m-' + id).scrollIntoView({ block: 'start' }); }, ids[N - 3]);
+      await page.waitForTimeout(200);
+      const before = await place();
+      assert(before.above <= 1 && before.top > 0 && before.top < 900, `${width} px: the chip is not just above the view: ${JSON.stringify(before)}`);
+      refused.clear();
+      await late.locator('button.thumb img').waitFor({ timeout: 45000 });
+      const after = await place();
+      assert(Math.abs(after.top - before.top) <= 1, `${width} px: a late picture moved the text being read: ${JSON.stringify({ before, after })}`);
     }
     // The window narrows with the thread open: the page scrolls now, not the column.
     await page.setViewportSize({ width: 1440, height: 900 });

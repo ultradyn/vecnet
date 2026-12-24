@@ -155,7 +155,7 @@ export function mount(root, ctx) {
   // Reply attachments: an upload's change draws again.
   const atts = createAttachments({ api, onChange: () => render(), now: () => store.hubNow() });
   // An image that arrives changes its own node (thumbs.js), no message's key.
-  const thumbs = createThumbs({ api, scroller, onGrow: () => { if (S.pinned) toBottom(); } });
+  const thumbs = createThumbs({ api, scroller, onGrow: above => { if (S.pinned) toBottom(); else if (above) scrolls().scrollTop += above; } });
   // R2 references for the Files panel beside this thread (thread-aside.js):
   // blob id -> { att, state } from the loaded history. Messages carry the
   // recorded class, deadline and trust; the hub's projection says the rest.
@@ -345,9 +345,10 @@ export function mount(root, ctx) {
 
   // keptReply is what stays of a reply without its box. One that may have landed
   // keeps its key, target and priority, so sending it again unchanged is the
-  // same send. Without its files it is another reply, and its banner says so.
+  // same send. Without its files it is another reply, and its banner says so
+  // (once: lost) until it is sent.
   function keptReply({ text, files, replyTo, prio }, pending, banner) {
-    if (files.length) return { text, banner: banner && { ...banner, text: sentence(banner.text) + FILES_GONE } };
+    if (files.length) return { text, banner: banner && !banner.lost ? { ...banner, text: sentence(banner.text) + FILES_GONE, lost: true } : banner };
     return { text, banner, ...(pending && { pending, replyTo, prio, prioManual: S.prioManual }) };
   }
 
@@ -883,14 +884,13 @@ export function mount(root, ctx) {
     else if (S.pinned) toBottom();
   }
 
-  function toBottom() {
-    const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
-    el.scrollTop = el.scrollHeight;
-  }
+  // scrolls is what scrolls the thread: the column, or the page at phone width.
+  const scrolls = () => (scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement);
+  function toBottom() { const el = scrolls(); el.scrollTop = el.scrollHeight; }
 
-  // pinned: at the bottom of the column (of the page at phone width).
+  // pinned: at the bottom of it.
   function onScroll() {
-    const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
+    const el = scrolls();
     S.pinned = el.scrollHeight - el.scrollTop - el.clientHeight < PIN_SLACK;
   }
 
@@ -933,7 +933,7 @@ export function mount(root, ctx) {
     // A reply in flight is no draft: failedLate keeps it if it fails.
     if ((text.trim() || (files.length && S.banner)) && !(S.sending && text === S.sent)) {
       const pending = S.sending ? null : S.pending;
-      drafts.set(threadId, keptReply({ ...S, text, files }, pending, pending || files.length ? S.banner : null));
+      drafts.set(threadId, keptReply({ ...S, text, files }, pending, pending || files.length || S.banner?.lost ? S.banner : null));
     }
     if (takeFailed === take) takeFailed = () => {};
     gone = true;

@@ -1100,6 +1100,32 @@ for (const late of [false, true]) {
   });
 }
 
+test('the word about lost files stays with the text until it is sent, and is said once', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('The log is attached.');
+  first.attach('run.log');
+  await settle();
+  first.send();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  first.leave();
+  const seen = await open(), said = seen.banner();
+  seen.leave();
+  const again = async file => { const back = await open(); if (file) { back.attach(file); await settle(); } back.leave(); };
+  await again();
+  await again('run.log');
+  const back = await open();
+  assert.equal(back.text(), 'The log is attached.');
+  assert.equal(back.banner(), said);
+  assert.equal(said.match(/not kept/g).length, 1);
+  back.send();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.banner(), '');
+  back.leave();
+  assert.equal((await open()).banner(), '');
+});
+
 test('a reply of files only that failed says on return that they must be attached again', async t => {
   const { sends, first, open, settle } = await replies(t);
   first.attach('run.log');
