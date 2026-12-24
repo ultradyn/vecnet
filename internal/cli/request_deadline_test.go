@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"testing"
@@ -123,6 +124,30 @@ func TestCanceledRequestIsNotANetworkError(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A send that used up its deadline is not repeated, and may be stored.
+func TestSendDeadlineGivesTheKey(t *testing.T) {
+	for _, connected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("connected=%v", connected), func(t *testing.T) {
+			_, env := pinTestEnv(t, "[profiles.p]\nhub=\"https://hub.example\"\nsecret=\"vn_peer_synthetic\"\nhub_pubkey=\"ed25519:test\"\n")
+			synctest.Test(t, func(t *testing.T) {
+				calls := stalledHub(t, false)
+				stalled := http.DefaultTransport
+				http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if trace := httptrace.ContextClientTrace(r.Context()); connected && trace != nil {
+						trace.GotConn(httptrace.GotConnInfo{})
+					}
+					return stalled.RoundTrip(r)
+				})
+				var stdout, stderr bytes.Buffer
+				code := RunContext(t.Context(), []string{"send", "peer_00000000000000000000000002", "text", "--hold", "--idempotency-key", "my-key"}, strings.NewReader(""), &stdout, &stderr, env)
+				if code != exitNetwork || len(*calls) != 1 || strings.Contains(stderr.String(), "--idempotency-key 'my-key'") != connected {
+					t.Fatalf("exit %d after %v: %q", code, *calls, stderr.String())
+				}
+			})
+		})
 	}
 }
 

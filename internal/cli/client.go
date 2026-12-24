@@ -54,6 +54,10 @@ type hubError struct {
 
 func (e *hubError) Error() string { return e.format("") }
 
+// fromGateway reports an answer without the hub's error envelope, which
+// readHubError names http_<status>.
+func (e *hubError) fromGateway() bool { return e.Code == fmt.Sprintf("http_%d", e.Status) }
+
 // format projects only fixed public schema prose and recognized field paths.
 // Validator messages, rejected values and arbitrary Details properties may
 // carry credentials, URLs or terminal controls and are never presentation data.

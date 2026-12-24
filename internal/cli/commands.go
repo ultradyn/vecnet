@@ -16,6 +16,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -241,7 +243,9 @@ func (a *app) runCommand(rest []string) error {
 	}
 	a.localStartup(rest)
 	a.auditClaudeHooks(rest)
-	return a.dispatch(rest[0], rest[1:])
+	err := a.dispatch(rest[0], rest[1:])
+	a.noteLostSend()
+	return err
 }
 
 // app is one invocation.
@@ -261,8 +265,11 @@ type app struct {
 	// retainedRequestID is the agent-add id for this process, generated or
 	// explicit, so a verified hub follow redispatches the same submission.
 	retainedRequestID string
-	prefsCmd          bool // preferences exit codes and JSON errors
-	claudeDeliverCmd  bool // claude deliver's private 0/2/3/4/5 exit contract
+	// lostSend is the request of a send that may be stored although no answer
+	// says so. A verified hub follow posts it again unchanged.
+	lostSend         *envelope.SendRequest
+	prefsCmd         bool // preferences exit codes and JSON errors
+	claudeDeliverCmd bool // claude deliver's private 0/2/3/4/5 exit contract
 	// claudeDeliverParsed marks claude deliver's flags parsed: a later usage
 	// error is a pre-write refusal (5), not a flag-parse failure (2).
 	claudeDeliverParsed bool
@@ -1306,18 +1313,23 @@ func (a *app) cmdReact(args []string) error {
 // send fills the idempotency key, text, sender and attachments of req,
 // posts it and prints the response.
 func (a *app) send(req envelope.SendRequest, text string, o opts) error {
-	text, err := a.readText(text)
-	if err != nil {
-		return err
-	}
-	req.Content = envelope.SendContent{Text: text}
-	req.As = a.as
-	req.IdempotencyKey = o.str("idempotency-key")
-	if req.IdempotencyKey == "" {
-		req.IdempotencyKey = ulid.Make().String()
+	paths := o.all("attach")
+	if a.lostSend != nil {
+		// Another upload could get another blob id, and so another body.
+		req, paths = *a.lostSend, nil
+	} else {
+		text, err := a.readText(text)
+		if err != nil {
+			return err
+		}
+		req.Content = envelope.SendContent{Text: text}
+		req.As = a.as
+		req.IdempotencyKey = o.str("idempotency-key")
+		if req.IdempotencyKey == "" {
+			req.IdempotencyKey = ulid.Make().String()
+		}
 	}
 	// Check every file before connecting, so a typo sends nothing.
-	paths := o.all("attach")
 	for _, p := range paths {
 		st, err := os.Stat(p)
 		if err != nil {
@@ -1339,19 +1351,9 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 		// Send only immutable reference fields; verification belongs to the hub.
 		req.Attachments = append(req.Attachments, envelope.Attachment{BlobID: att.BlobID, SHA256: att.SHA256, Size: att.Size, MediaType: att.MediaType, Name: att.Name, ExpiresAt: att.ExpiresAt, RetentionClass: att.RetentionClass})
 	}
-	var raw json.RawMessage
-	if err := c.do(a.ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err != nil {
+	raw, resp, err := a.postSend(c, req)
+	if err != nil {
 		return err
-	}
-	var resp struct {
-		MessageID  string            `json:"message_id"`
-		ThreadID   string            `json:"thread_id"`
-		Deliveries []json.RawMessage `json:"deliveries"`
-		JobID      string            `json:"job_id"`
-		Spilled    bool              `json:"spilled"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return &hubError{Code: "bad_response", Message: err.Error()}
 	}
 	if err := ch.rememberMessages(map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
 		a.warn("message cache: %v", err)
@@ -1377,6 +1379,95 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	fmt.Fprintln(a.stdout)
 	a.sendWarnings(raw)
 	return nil
+}
+
+// sendReceipt is what the CLI prints of the hub's answer to a send.
+type sendReceipt struct {
+	MessageID  string            `json:"message_id"`
+	ThreadID   string            `json:"thread_id"`
+	Deliveries []json.RawMessage `json:"deliveries"`
+	JobID      string            `json:"job_id"`
+	Spilled    bool              `json:"spilled"`
+}
+
+// postSend posts req, and once more when its answer was lost: the hub answers
+// a stored key with the first response and sends nothing (PROTOCOL §2.2). It
+// keeps req in lostSend while the outcome is unknown.
+func (a *app) postSend(c *client, req envelope.SendRequest) (raw json.RawMessage, resp sendReceipt, err error) {
+	// Without a connection nothing was sent, whatever the error says.
+	var connected atomic.Bool
+	ctx := httptrace.WithClientTrace(a.ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
+	for attempt := 0; attempt < 2; attempt++ {
+		if err = c.do(ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err == nil {
+			if e := json.Unmarshal(raw, &resp); e != nil {
+				err = &hubError{Code: "bad_response", Message: e.Error()}
+			}
+		}
+		switch {
+		case connected.Load() && unansweredSend(err):
+			a.lostSend = &req
+		case err == nil, sendRefused(err):
+			a.lostSend = nil
+		}
+		if !retrySend(err) {
+			break
+		}
+	}
+	return raw, resp, err
+}
+
+// retrySend reports a send worth one repeat: a transport failure or a gateway
+// status. After a full request timeout the caller decides.
+func retrySend(err error) bool {
+	var ne *netError
+	if errors.As(err, &ne) {
+		return !ne.deadline
+	}
+	return retryAgent(err)
+}
+
+// unansweredSend reports a send that the hub may have stored. The hub's own
+// error is a refusal, whatever its status; readHubError names a gateway's
+// http_<status>.
+func unansweredSend(err error) bool {
+	var he *hubError
+	if errors.As(err, &he) && he.Code != "bad_response" {
+		return he.Status >= 500 && he.fromGateway()
+	}
+	return ambiguousAgentSubmit(err)
+}
+
+// sendRefused reports a refusal that also settles an earlier attempt of the
+// same request: the hub looks the key up first. The codes below can come
+// before that lookup.
+func sendRefused(err error) bool {
+	var he *hubError
+	if !errors.As(err, &he) || he.fromGateway() {
+		return false
+	}
+	switch he.Code {
+	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal":
+		return false
+	}
+	return true
+}
+
+// noteLostSend says how to repeat a send of unknown outcome without sending
+// it twice.
+func (a *app) noteLostSend() {
+	if a.lostSend == nil {
+		return
+	}
+	key, ok := shellQuote(a.lostSend.IdempotencyKey)
+	if !ok {
+		return // the hub accepts no such key
+	}
+	selection, missing := a.commandSelection()
+	attached := ""
+	if len(a.lostSend.Attachments) > 0 {
+		attached = "; with --attach, a 409 idempotency_conflict then means that the first send went through"
+	}
+	fmt.Fprintf(a.stderr, "the send was not answered and may already be committed; to repeat it safely within 24 hours, run the same command with%s --idempotency-key %s%s%s\n", selection, key, missing, attached)
 }
 
 // sendDestination uses only receipt metadata; name discovery must never add
