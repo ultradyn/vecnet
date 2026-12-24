@@ -723,18 +723,15 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if err != nil {
 		failures = append(failures, err)
 	}
-	temporary := localTemporary()
-	// Setup installs hooks, so an unattended retry waits for an installed copy.
-	if !automatic || temporary == "" {
-		waiting, err := a.retrySavedEnrollments(automatic)
-		deferred = append(deferred, waiting...)
-		if err != nil {
-			failures = append(failures, err)
-		}
+	waiting, err := a.retrySavedEnrollments(automatic)
+	deferred = append(deferred, waiting...)
+	if err != nil {
+		failures = append(failures, err)
 	}
 	if err := a.retryClaudeEnrollments(); err != nil {
 		failures = append(failures, err)
 	}
+	temporary := localTemporary()
 	last, _ := a.lastLocalRepair()
 	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {

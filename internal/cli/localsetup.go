@@ -354,7 +354,12 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 
 // retrySavedEnrollments returns setup that waits for a missing directory apart
 // from the failures. Only an explicit repair looks for that directory again.
+// Setup installs hooks, so a copy that will disappear leaves it to the installed one.
 func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, error) {
+	temporary := localTemporary()
+	if automatic && temporary != "" {
+		return nil, nil
+	}
 	records, err := a.localEnrollments()
 	if err != nil {
 		return nil, err
@@ -363,7 +368,9 @@ func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, erro
 	var deferred []localRepairDeferred
 	for _, r := range records {
 		result := localSetupResult{State: r.State, Reason: r.Reason}
-		if localEnrollmentRetryable(r.State) || r.State == localEnrollmentUnavailable && !automatic {
+		if temporary != "" {
+			result.Reason = "saved setup was not run, because the running " + temporary + "; run `vecnet repair` with the installed CLI"
+		} else if localEnrollmentRetryable(r.State) || r.State == localEnrollmentUnavailable && !automatic {
 			result = a.reconcileLocalEnrollment(r)
 		}
 		if result.State == localEnrollmentUnavailable {

@@ -746,18 +746,40 @@ func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
 	})
 }
 
-func TestBackgroundRepairFromWorktreeLeavesSavedSetup(t *testing.T) {
+// Setup writes hooks, so a copy that will disappear must not run it for repair.
+func TestRepairFromWorktreeLeavesSavedSetup(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
 	record := localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: "pending", Reason: "waiting", UpdatedAt: time.Now().UTC()}
 	if err := a.saveLocalEnrollment(record); err != nil {
 		t.Fatal(err)
 	}
+	unavailable := record
+	unavailable.Profile, unavailable.State = "q", localEnrollmentUnavailable
+	if err := a.saveLocalEnrollment(unavailable); err != nil {
+		t.Fatal(err)
+	}
+	before, err := a.localEnrollments()
+	if err != nil {
+		t.Fatal(err)
+	}
 	localPolicyWorktree(t)
+	unchanged := func() {
+		t.Helper()
+		if after, err := a.localEnrollments(); err != nil || string(mustLocalJSON(after)) != string(mustLocalJSON(before)) {
+			t.Fatalf("temporary copy ran saved setup: %#v %v", after, err)
+		}
+	}
 	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
-	if records, err := a.localEnrollments(); err != nil || len(records) != 1 || records[0].State != "pending" || records[0].Reason != "waiting" {
-		t.Fatalf("temporary copy ran saved setup: %#v %v", records, err)
+	unchanged()
+	err = a.cmdLocalRepair(nil)
+	unchanged()
+	if err == nil || !strings.Contains(err.Error(), "p: saved setup was not run") || !strings.Contains(err.Error(), "run `vecnet repair` with the installed CLI") {
+		t.Fatalf("explicit repair does not name the next step: %v", err)
+	}
+	if report := localPolicyReport(t, a); report.State != "pending" || len(report.Deferred) != 1 {
+		t.Fatalf("%#v", report)
 	}
 }
 
