@@ -1,11 +1,11 @@
-import { symlinkSync, writePrivate, makePrivateDirectory } from './fixtures/platform.ts';
+import { symlinkSync, writePrivate, makePrivateDirectory, removeTree } from './fixtures/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdtempSync, rmSync, readFileSync, existsSync, renameSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, renameSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStatusPublisher } from '../src/codex/connector-status.ts';
@@ -13,7 +13,7 @@ import { openStatusPublisher } from '../src/codex/connector-status.ts';
 const moduleUrl = new URL('../src/codex/connector-status.ts', import.meta.url).href;
 test('readiness lock excludes another process and releases on process death', async t => {
   const root = mkdtempSync(join(tmpdir(), 'vn-cs-')), dir = join(root, 'private'), path = join(dir, 'bindings');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   makePrivateDirectory(dir);
   writePrivate(path, '{}');
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `
@@ -45,7 +45,7 @@ test('readiness lock excludes another process and releases on process death', as
 
 test('stop never deletes a replacement status file owned by someone else', async t => {
   const root = mkdtempSync(join(tmpdir(), 'vn-cs-')), dir = join(root, 'private'), path = join(dir, 'bindings');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   makePrivateDirectory(dir);
   writePrivate(path, '{}');
   const publisher = await openStatusPublisher(path, (process.geteuid?.() ?? -1)); assert.ok(publisher);
@@ -63,7 +63,7 @@ test('stop never deletes a replacement status file owned by someone else', async
 
 test('stop preserves a replacement whose 64-bit file ID rounds to the old owner ID', async t => {
   const root = mkdtempSync(join(tmpdir(), 'vn-cs-')), dir = join(root, 'private'), path = join(dir, 'bindings');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   makePrivateDirectory(dir); writePrivate(path, '{}');
   // NTFS file IDs are uint64. Keep real files, locks, publication and rename;
   // model only IDs that cannot be represented exactly by number-valued Stats.
@@ -91,7 +91,7 @@ test('stop preserves a replacement whose 64-bit file ID rounds to the old owner 
 
 test('startup publishes empty readiness before the authority directory exists', async t => {
   const root = mkdtempSync(join(tmpdir(), 'vn-cs-')), dir = join(root, 'private');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   makePrivateDirectory(dir);
   const path = join(dir, 'state', 'codex', 'bindings.json');
   const publisher = await openStatusPublisher(path, (process.geteuid?.() ?? -1));
