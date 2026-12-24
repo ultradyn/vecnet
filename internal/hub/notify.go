@@ -295,8 +295,15 @@ func (h *Hub) postNotifyOnce(ctx context.Context, client *http.Client, r NotifyR
 // priority wake is class "wake"; one of an approval_request is
 // "approvals".
 func (h *Hub) notifyOperatorDeliveries(ctx context.Context, msgID string) {
+	// The sender may disconnect now that its message is stored, and its retry
+	// is a replay, which notifies nobody.
+	ctx = context.WithoutCancel(ctx)
 	var has bool
-	if err := h.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM notify_routes)`).Scan(&has); err != nil || !has {
+	if err := h.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM notify_routes)`).Scan(&has); err != nil {
+		slog.Error("hub: operator notifications", "msg_id", msgID, "reason", "routes_read_failed")
+		return
+	}
+	if !has {
 		return
 	}
 	type pending struct {

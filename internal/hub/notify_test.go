@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -215,5 +216,101 @@ func TestDefaultNotifyClientRefusesLoopback(t *testing.T) {
 	env.Hub.WaitNotifies()
 	if n := len(rcv.Hits()); n != 0 {
 		t.Fatalf("strict hub's default notify client reached a loopback receiver: %d hits", n)
+	}
+}
+
+// goneCaller is the context of a caller that disconnects at the moment its
+// send commits: done closes when the commit wakes the operator's log readers.
+type goneCaller struct {
+	context.Context
+	done <-chan struct{}
+}
+
+func (c goneCaller) Done() <-chan struct{} { return c.done }
+
+func (c goneCaller) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func goneAtCommit(env *testhub.Env) context.Context {
+	return goneCaller{context.Background(), env.Hub.Log.Wait(context.Background(), []string{env.OperatorPeer})}
+}
+
+// A sender that disconnects as its send commits must not cost the operator
+// the alert: its retry is a replay, which notifies nobody.
+func TestNotifySurvivesSenderDisconnect(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "a")
+	env.SetLimits(a, 1000, 1000)
+	rcv := newNotifyReceiver(t)
+	putNotify(t, env, map[string]string{"url": rcv.srv.URL, "filter": "wake"})
+	caller, err := env.Hub.Auth.Resolve(context.Background(), aSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := json.Marshal(req("gone-1", env.OperatorPeer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := goneAtCommit(env)
+	sent, _, err := env.Hub.Send(ctx, caller, raw, "http_send")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the send returned with its caller still connected; the test no longer covers a disconnect")
+	}
+	env.Hub.WaitNotifies()
+	if n := len(rcv.Hits()); n != 1 {
+		t.Errorf("notifications after a send whose caller disconnected = %d, want 1", n)
+	}
+	if _, replayed, err := env.Hub.Send(context.Background(), caller, raw, "http_send"); err != nil || !replayed {
+		t.Fatalf("retry replayed = %v, %v; want a replay", replayed, err)
+	}
+	env.Hub.WaitNotifies()
+	if n := len(rcv.Hits()); n != 1 {
+		t.Errorf("notifications after the retry = %d, want 1", n)
+	}
+
+	// A waking reaction to one of the operator's messages takes the same path.
+	target := mustSend(t, env, env.OperatorSecret, map[string]any{
+		"idempotency_key": "gone-2", "priority": "hold", "recipients": []string{a},
+		"content": map[string]any{"text": "x"}, "thread_id": sent.ThreadID,
+	})
+	ctx = goneAtCommit(env)
+	if _, err := env.Hub.React(ctx, caller, envelope.ReactionRequest{MessageID: target.MessageID, Emoji: "✅", Op: "add", Priority: "wake"}, "http_send"); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the reaction returned with its caller still connected; the test no longer covers a disconnect")
+	}
+	env.Hub.WaitNotifies()
+	if n := len(rcv.Hits()); n != 2 {
+		t.Errorf("notifications after a reaction whose caller disconnected = %d, want 2", n)
+	}
+}
+
+// A failure to read the notification routes is logged: it is the only trace
+// of the lost alert.
+func TestNotifyRouteReadFailureIsLogged(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "a")
+	env.SetLimits(a, 1000, 1000)
+	if _, err := env.Hub.DB.Exec(`DROP TABLE notify_routes`); err != nil {
+		t.Fatal(err)
+	}
+	var logs t1HubLog
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	sent := mustSend(t, env, aSec, req("n-1", env.OperatorPeer))
+	if got := logs.String(); !strings.Contains(got, "hub: operator notifications") || !strings.Contains(got, sent.MessageID) {
+		t.Fatalf("the failed read of the notification routes left no log line for %s:\n%s", sent.MessageID, got)
 	}
 }
