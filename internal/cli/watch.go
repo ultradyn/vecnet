@@ -23,6 +23,7 @@ import (
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/hubnotice"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Watch timing (PROTOCOL §13.1).
@@ -1705,7 +1706,7 @@ func (w *watcher) heldBack(d *monitorDeferred, cause, err error) string {
 // damaged: the hook binding beside it when that does not parse, else path.
 func damagedStateFile(path string) string {
 	var b hookBinding
-	raw, err := os.ReadFile(bindingPath(path))
+	raw, err := platform.ReadFile(bindingPath(path))
 	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &b) != nil) {
 		return bindingPath(path)
 	}

@@ -201,7 +201,7 @@ func (f stateFile) displayUnrecorded(ctx context.Context, id *hookIdentity, deli
 		return hold(err)
 	}
 	var s hookState
-	raw, err := os.ReadFile(f.path)
+	raw, err := platform.ReadFile(f.path)
 	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &s) != nil) {
 		return hold(errStateDamaged)
 	} else if err != nil && !unavailable(err) {
