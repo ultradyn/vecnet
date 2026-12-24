@@ -20,9 +20,17 @@ const PAGE = 200, MAX_PAGES = 50, PIN_SLACK = 80;
 // views tall reports once it fills 60% of the view.
 const STEPS = [0, ...Array.from({ length: 13 }, (_, i) => 0.002 * 1.5 ** i), ...Array.from({ length: 20 }, (_, i) => (i + 1) / 20)];
 const enc = new TextEncoder();
-// Text only: attachment chips, reply targets and priorities are not kept.
+// drafts: thread id -> what its reply box held when the view closed: the text,
+// and for a reply that failed to send what a retry under its key needs. failed
+// holds replies refused after their view closed, oldest first. Files are never
+// kept. All of it lives only in this module, never in browser storage.
 const drafts = new Map();
-export function forgetDrafts() { drafts.clear(); }
+let failed = [];
+let era = 0; // changes at sign-out, so a late failure is not kept for the next sign-in
+let takeFailed = () => {}; // the open view's: fills its box from failed while it is empty
+export function forgetDrafts() { drafts.clear(); failed = []; era++; }
+const sentence = s => s.replace(/\.?$/, '.');
+const FILES_GONE = ' Its files were not kept: attach them again.';
 
 function randKey() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -89,7 +97,7 @@ function jobBox(m) {
 
 export function mount(root, ctx) {
   const { api, store, me, nameOf, kindOf, toast, threadId } = ctx;
-  const tag = 'thread:' + threadId;
+  const tag = 'thread:' + threadId, mountEra = era;
   // Three views share the thread's tag; each says which events it can skip.
   // A new message only adds to the history. Anything else (a reaction, an
   // expired file, an outage) can change old messages, so it is read again.
@@ -121,6 +129,7 @@ export function mount(root, ctx) {
     prioManual: false,      // a click on the control; directory updates must not overwrite it
     pending: null,          // unsent reply: keeps its idempotency_key across retries
     sending: false,
+    sent: '',               // the box as the reply in flight left it; other text is the next draft
     banner: null,           // { kind, text } from the last failed send
     answering: new Set(),   // approval ids with a response in flight
     answered: new Map(),    // approval id -> decision this client sent
@@ -302,20 +311,19 @@ export function mount(root, ctx) {
     }
     // Choose again before minting. An unchanged draft keeps the captured
     // priority and key; an edit after a 503 does not.
-    const submitted = ta.value, saved = drafts.get(threadId), draft = syncPriority();
+    const submitted = ta.value, draft = syncPriority();
     S.pending = replyKey(S.pending, draft, randKey);
     const body = { idempotency_key: S.pending.key, thread_id: threadId, priority: draft.prio, content: { text: draft.text } };
     if (draft.replyTo) body.in_reply_to = draft.replyTo;
     if (draft.files.length) body.attachments = draft.files;
     S.sending = true;
+    S.sent = submitted;
     S.banner = null;
     btn.disabled = true;
     render();
     try {
       const r = await api.send(body);
       S.pending = null;
-      // A late success must not erase a newer mount's saved draft.
-      if (drafts.get(threadId) === saved) drafts.delete(threadId);
       // The editable composer may already hold the next message.
       if (ta.value === submitted) ta.value = '';
       atts.clear(carried);
@@ -330,11 +338,44 @@ export function mount(root, ctx) {
       if (!err.keepKey) S.pending = null;
       S.banner = err; // the text and the chips stay on every failure
       if (err.kind === 'budget') store.invalidate(tag, 'threads'); // refresh the stale budget
+      if (gone) failedLate(draft, err);
     } finally {
       S.sending = false;
       btn.disabled = false;
+      takeOldest();
       render();
     }
+  }
+
+  // keptReply is what stays of a reply without its box. One that may have landed
+  // keeps its key, target and priority, so sending it again unchanged is the
+  // same send. Without its files it is another reply, and its banner says so.
+  function keptReply({ text, files, replyTo, prio }, pending, banner) {
+    if (files.length) return { text, banner: banner && { ...banner, text: sentence(banner.text) + FILES_GONE } };
+    return { text, banner, ...(pending && { pending, replyTo, prio, prioManual: S.prioManual }) };
+  }
+
+  // failedLate: the view closed while this reply was in flight, so its text is
+  // in no box. It waits for this thread's next empty one.
+  function failedLate(draft, err) {
+    const keep = era === mountEra && !!draft.text;
+    toast('Reply not sent: ' + sentence(err.text) + (draft.files.length ? FILES_GONE : '') + (keep ? ' Its text is kept in its thread.' : ''), true);
+    if (!keep) return;
+    failed.push({ threadId, ...keptReply(draft, S.pending, { ...err, text: 'This reply was not sent. ' + err.text }) });
+    takeFailed();
+  }
+
+  function restore({ text, banner = null, pending = null, replyTo, prio, prioManual }) {
+    const ta = comp.querySelector('textarea');
+    ta.value = text;
+    Object.assign(S, { banner, pending }, pending && { replyTo, prio, prioManual });
+    syncPriority(); counter(ta); gate();
+  }
+
+  function takeOldest() {
+    const i = failed.findIndex(d => d.threadId === threadId);
+    if (i < 0 || gone || S.sending || comp.querySelector('textarea').value.trim() || atts.items().length) return;
+    restore(failed.splice(i, 1)[0]);
   }
 
   async function answer(a, index) {
@@ -422,7 +463,7 @@ export function mount(root, ctx) {
     requestAnimationFrame(() => {
       fitQueued = false;
       const bar = comp && comp.querySelector('.composer .bar'), hint = bar && bar.querySelector('.hint');
-      if (!hint) return;
+      if (gone || !hint) return;
       bar.classList.remove('tight');
       const cs = getComputedStyle(hint), lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.35;
       const box = hint.getBoundingClientRect();
@@ -624,11 +665,9 @@ export function mount(root, ctx) {
   const head = h('div', { class: 'thead' }), list = h('div', { class: 'msgs' }), comp = composer();
   root.replaceChildren(head, list, comp, R.picker);
   const saved = drafts.get(threadId);
-  if (saved) {
-    const ta = comp.querySelector('textarea');
-    ta.value = saved.text;
-    syncPriority(); counter(ta); gate();
-  }
+  drafts.delete(threadId);
+  if (saved) restore(saved); else takeOldest();
+  const take = takeFailed = () => { takeOldest(); render(); };
   const cover = new ResizeObserver(coverChanged);
   cover.observe(comp);
 
@@ -881,9 +920,13 @@ export function mount(root, ctx) {
     if (now !== readShown) { readShown = now; render(); }
   }));
   return () => {
-    const ta = comp.querySelector('textarea');
-    if (!S.pending && !S.sending && ta.value.trim()) drafts.set(threadId, { text: ta.value });
-    else drafts.delete(threadId);
+    const text = comp.querySelector('textarea').value, files = atts.items();
+    // A reply in flight is no draft: failedLate keeps it if it fails.
+    if ((text.trim() || (files.length && S.banner)) && !(S.sending && text === S.sent)) {
+      const pending = S.sending ? null : S.pending;
+      drafts.set(threadId, keptReply({ ...S, text, files }, pending, pending || files.length ? S.banner : null));
+    }
+    if (takeFailed === take) takeFailed = () => {};
     gone = true;
     clearInterval(timer);
     clearTimeout(expiryTimer);

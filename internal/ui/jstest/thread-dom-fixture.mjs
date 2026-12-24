@@ -90,7 +90,7 @@ export class El {
   set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
   get title() { return this.getAttribute('title') || ''; }
   set title(v) { this.setAttribute('title', v); }
-  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'value') this.value = String(v); }
   getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
   hasAttribute(k) { return this.attrs.has(k); }
   removeAttribute(k) { this.attrs.delete(k); }
