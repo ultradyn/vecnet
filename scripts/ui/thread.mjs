@@ -27,7 +27,7 @@ try {
         window.__directoryRefresh.forEach(fn => fn());
       });
       await quiet();
-      assert(await page.evaluate(() => !window.__beforeRefresh.isConnected), 'directory refresh did not rebuild messages');
+      assert(await page.evaluate(() => window.__beforeRefresh.isConnected), 'directory refresh replaced a message it did not change');
       assert(await control.evaluate(el => document.activeElement === el), 'directory refresh lost focus on ' + await control.textContent());
     };
     // Chromium logs every non-2xx fetch and every aborted request as a console
@@ -95,9 +95,9 @@ try {
       if (hint) assert(m.hint, `${what}: the keyboard hint is hidden while the note shows`);
       return m;
     };
-    // Every resource notify replaces the .msg nodes, so measure the live node
-    // by id, and only once two frames apart agree: a detached node measures as
-    // all zeros and would read as on screen.
+    // A message whose content changes gets a new .msg node, so measure the live
+    // node by id, and only once two frames apart agree: a detached node measures
+    // as all zeros and would read as on screen.
     const inView = async id => {
       const seen = await page.evaluate(async id => {
         const at = () => {
