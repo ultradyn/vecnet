@@ -26,6 +26,7 @@ type launcherFixture struct {
 
 func newLauncherFixture(t *testing.T, kind string) launcherFixture {
 	t.Helper()
+	extendLocalInventoryBudget(t)
 	dir, err := os.MkdirTemp(launcherTestTempBase(), "vecnet-launcher-test-")
 	if err != nil {
 		t.Fatal(err)

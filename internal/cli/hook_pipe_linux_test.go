@@ -56,8 +56,8 @@ func TestHookPartialPipeAtomicOutput(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("hook: %v stderr=%q", err, stderr.String())
 	}
-	if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
-		t.Fatalf("hook escaped budget: %s", elapsed)
+	if elapsed := time.Since(start); elapsed >= hookBudget {
+		t.Fatalf("hook waited out its budget: %s", elapsed)
 	}
 	_ = writer.Close()
 	raw, err := io.ReadAll(reader)

@@ -102,6 +102,10 @@ func (a *app) localRegistryDirectory(create bool) (*os.File, error) {
 // cold fixture process on a slow runner; product code never changes it.
 var localGitProbeBudget = 2 * time.Second
 
+// localInventoryBudget bounds one inventory update, including its wait for the
+// lock. A variable for the same reason as localGitProbeBudget.
+var localInventoryBudget = 2 * time.Second
+
 func (a *app) localRegistryContext() context.Context {
 	if a.ctx != nil {
 		return a.ctx
@@ -288,7 +292,7 @@ func (a *app) localProjects() ([]localProject, error) {
 // Every mutation reads and validates under one stable inode lock, writes a
 // fresh owner-only inode, syncs it, renames it, then syncs its directory.
 func (a *app) mutateLocalRegistry(create bool, fn func(*localRegistryDocument) error) error {
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localInventoryBudget)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("local inventory update: %w", err)

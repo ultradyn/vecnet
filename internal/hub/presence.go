@@ -1,13 +1,14 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
@@ -23,6 +24,10 @@ const (
 	DefaultSessionPresenceTTL  = 15 * time.Minute
 	DefaultLauncherPresenceTTL = 15 * time.Minute
 )
+
+// MaxQuotaBytes caps a reported quota as the hub stores it (PROTOCOL §2.6). It
+// is copied into every presence Event and every read of the directory.
+const MaxQuotaBytes = 4096
 
 // PresenceReport is one self-reported presence (PROTOCOL §2.6). A nil
 // Capabilities or Quota, or an empty Location, keeps the stored value;
@@ -72,13 +77,18 @@ func EffectivePresenceSnapshot(s prefs.Snapshot, p PresenceRow, now time.Time) s
 // teammates subscribed with "teams"; never to the peer itself (PROTOCOL
 // §2.6, §8). A change to capabilities, quota or location also emits
 // directory_updated "updated". The report is validated against
-// $defs/presence (400 invalid_body). After commit, an idle report calls
+// $defs/presence (400 invalid_body) and a quota it supplies against
+// MaxQuotaBytes (413 payload_too_large). After commit, an idle report calls
 // IdleHook when one is set (by default OnIdle, the held wake_idle release); the hook is
 // best-effort, and its error is logged, not returned.
 func (h *Hub) SetPresence(ctx context.Context, c auth.Caller, asPeer string, p PresenceReport) error {
 	var notify []string
 	var peer string
 	dirChanged, stale := false, false
+	// Checked before the transaction, which holds the hub's only write lock,
+	// but reported inside it: a caller that may not report at all, or whose
+	// report is stale, gets that answer first.
+	invalid := checkPresenceReport(p)
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		notify, dirChanged, stale = nil, false, false
 		snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
@@ -105,11 +115,7 @@ func (h *Hub) SetPresence(ctx context.Context, c auth.Caller, asPeer string, p P
 		}
 		quota := p.Quota
 		if quota == nil {
-			dec := json.NewDecoder(bytes.NewReader([]byte(quotaRaw)))
-			dec.UseNumber()
-			if err := dec.Decode(&quota); err != nil {
-				return fmt.Errorf("hub: stored quota: %w", err)
-			}
+			quota = StoredQuota(quotaRaw)
 		}
 		location := p.Location
 		if location == "" && loc.Valid && !p.ClearLocation {
@@ -130,6 +136,9 @@ func (h *Hub) SetPresence(ctx context.Context, c auth.Caller, asPeer string, p P
 				return nil
 			}
 		}
+		if invalid != nil {
+			return invalid
+		}
 		pres := envelope.Presence{
 			PeerID: peer, State: p.State, At: envelope.FormatTime(at),
 			Capabilities: caps, Quota: quota, Location: location, Note: p.Note,
@@ -137,9 +146,6 @@ func (h *Hub) SetPresence(ctx context.Context, c auth.Caller, asPeer string, p P
 		data, err := json.Marshal(pres)
 		if err != nil {
 			return fmt.Errorf("hub: encode presence: %w", err)
-		}
-		if err := envelope.Validate("presence", data); err != nil {
-			return err
 		}
 		if caps == nil {
 			caps = []string{}
@@ -251,8 +257,55 @@ func presenceSubscribers(ctx context.Context, tx *sql.Tx, peer string) ([]string
 	return out, nil
 }
 
+// checkPresenceReport validates what p itself supplies. The stored values that
+// fill its gaps passed the same check when they were reported, or are cleaned
+// by StoredQuota.
+func checkPresenceReport(p PresenceReport) error {
+	data, err := json.Marshal(envelope.Presence{
+		PeerID: "peer_00000000000000000000000000", // the schema needs one; the sender is not resolved yet
+		State:  p.State, At: envelope.FormatTime(p.At),
+		Capabilities: p.Capabilities, Quota: p.Quota, Location: p.Location, Note: p.Note,
+	})
+	if err != nil {
+		return fmt.Errorf("hub: encode presence: %w", err)
+	}
+	if err := envelope.Validate("presence", data); err != nil {
+		return err
+	}
+	quota, err := json.Marshal(p.Quota)
+	if err != nil {
+		return fmt.Errorf("hub: encode quota: %w", err)
+	}
+	if len(quota) > MaxQuotaBytes {
+		e := E(http.StatusRequestEntityTooLarge, "payload_too_large", "quota exceeds its byte cap")
+		e.Details["field"] = "quota"
+		e.Details["limit"] = MaxQuotaBytes
+		return e
+	}
+	return nil
+}
+
+// StoredQuota decodes a peers.quota column. A value the hub would refuse today
+// (PROTOCOL §2.6) reads as empty: kept, it would fail every later report of the
+// peer, and Go clients cannot decode a peer list that holds it.
+func StoredQuota(raw string) map[string]any {
+	if len(raw) > MaxQuotaBytes {
+		return map[string]any{}
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var quota map[string]any
+	if dec.Decode(&quota) != nil || quota == nil || !envelope.WithinLimits(quota, 1) {
+		return map[string]any{}
+	}
+	return quota
+}
+
 // jsonEqual compares a stored JSON text with freshly encoded JSON by value.
 func jsonEqual(stored string, fresh []byte) bool {
+	if stored == string(fresh) {
+		return true
+	}
 	var a, b any
 	if json.Unmarshal([]byte(stored), &a) != nil || json.Unmarshal(fresh, &b) != nil {
 		return false

@@ -344,6 +344,7 @@ func (c *Client) UploadUsing(ctx context.Context, caps Capabilities, r io.ReadSe
 		if size == 0 {
 			req.Body = http.NoBody
 		}
+		LimitBodyReads(req)
 		req.Header.Set("Content-Type", media)
 		req.Header.Set("Accept", "application/json")
 		resp, err := c.hub.Do(req)
@@ -413,6 +414,7 @@ func (c *Client) UploadUsing(ctx context.Context, caps Capabilities, r io.ReadSe
 	}
 	req.Header = headers
 	req.ContentLength = size
+	LimitBodyReads(req)
 	resp, err := c.transfer.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -571,6 +573,35 @@ func (r *bodyReader) Read(b []byte) (int, error) {
 		r.err = err
 	}
 	return n, err
+}
+
+// maxBodyRead is the largest frame that every HTTP/2 server accepts.
+const maxBodyRead = 16 << 10
+
+// LimitBodyReads makes net/http take an upload body in small pieces. It sends
+// each read as one HTTP/2 DATA frame, up to 512 KiB when the server allows that,
+// and the PING that checks the connection cannot go out until the frame has.
+// Call it once the request's body is set.
+func LimitBodyReads(req *http.Request) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return
+	}
+	req.Body = smallReads{req.Body}
+	if again := req.GetBody; again != nil {
+		req.GetBody = func() (io.ReadCloser, error) {
+			body, err := again()
+			if err != nil {
+				return nil, err
+			}
+			return smallReads{body}, nil
+		}
+	}
+}
+
+type smallReads struct{ io.ReadCloser }
+
+func (r smallReads) Read(p []byte) (int, error) {
+	return r.ReadCloser.Read(p[:min(len(p), maxBodyRead)])
 }
 
 type progressReader struct {

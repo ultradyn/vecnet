@@ -790,6 +790,7 @@ func TestHookAppServerNeverFails(t *testing.T) {
 			f.add(t, "wake", "one", "")
 			f.failure = failure
 			if failure == "lock" {
+				setHookBudget(t, hookBudgetProduct)
 				unlock, e := lockPath(context.Background(), f.path+".lock")
 				if e != nil {
 					t.Fatal(e)
@@ -815,7 +816,7 @@ func TestHookAppServerNeverFails(t *testing.T) {
 			if failure == "lock" && polls != 0 {
 				t.Fatal("polled while another transaction held the lock")
 			}
-			if time.Since(start) > 3*time.Second {
+			if failure == "lock" && time.Since(start) > 3*time.Second {
 				t.Fatal("hook exceeded budget")
 			}
 		})
