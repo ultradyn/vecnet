@@ -214,7 +214,7 @@ test('private executable fixture preserves bytes and identity through native val
 
 test('owned fixture cleanup reverses acquisition and still drains after a failure', async () => {
   const after: (() => void | Promise<void>)[] = [], order: string[] = [];
-  const context: CleanupContext = { after: close => { after.push(() => close(undefined as unknown as TestContext)); } };
+  const context: CleanupContext = { after: close => { after.push(() => close!(undefined as unknown as TestContext, () => {})); } };
   const dir = sandbox(context);
   onCleanup(context, () => { order.push('root'); });
   try {
@@ -591,7 +591,7 @@ test('Windows embedded live helper loss stops the launcher nonzero, then a fresh
     for (const close of daemonCleanup) { try { await close(); } catch (error) { errors.push(error); } }
     if (errors.length) throw new AggregateError(errors, 'daemon fixture cleanup failed');
   });
-  const h = await harness({ after: close => { daemonCleanup.push(() => close(t)); } }, { env: s.env });
+  const h = await harness({ after: close => { daemonCleanup.push(() => close!(t, () => {})); } }, { env: s.env });
   await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'embedded live binding');
   h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'embedded readiness');
   helpers[0].kill(); await h.daemon.stopped; // no signal and no explicit stop
