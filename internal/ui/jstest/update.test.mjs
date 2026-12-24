@@ -149,6 +149,35 @@ test('createUpdate polls, posts no version, and hides on errors', async t => {
   assert.equal(root.hidden, true);
 });
 
+test('the card returns after signing out and in, and its button acts for the new session', async t => {
+  const prev = globalThis.document;
+  globalThis.document = { createElement: tag => new El(tag) };
+  t.after(() => { globalThis.document = prev; });
+  const root = new El('div'), started = [], open = [];
+  t.after(() => open.forEach(u => u.close()));
+  const signIn = async name => {
+    const api = { updateStatus: async () => base, startUpdate: async () => { started.push(name); return {}; } };
+    const u = createUpdate({ api, root, setTimer: () => 0, clearTimer: () => {} });
+    open.push(u);
+    await new Promise(r => setImmediate(r));
+    return u;
+  };
+  const button = () => find(root, e => e.tag === 'button')[0];
+  const first = await signIn('first');
+  button().on.click(); // armed, not confirmed
+  first.close();
+  assert.equal(root.hidden, true);
+  assert.equal(root.kids.length, 0);
+  await signIn('second');
+  assert.equal(root.hidden, false);
+  assert.match(root.textContent, /Update available: 0\.2\.7/);
+  button().on.click();
+  assert.deepEqual(started, [], 'the first session armed its own button only');
+  button().on.click();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(started, ['second']);
+});
+
 test('createUpdate keeps one poll timer when loads overlap', async () => {
   const prev = globalThis.document;
   globalThis.document = { createElement: tag => new El(tag) };

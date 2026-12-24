@@ -81,14 +81,20 @@ export function ready(items, nowMs = Date.now()) {
   return (items || []).every(it => isDone(it, nowMs));
 }
 
-// toAttachments: the send's references. An R2 one names its grant, recorded
-// class and deadline (null for keep); the verification fields stay out,
-// since a send reference may not assert them (envelope attachmentReference).
-// An expired ref is left out, so Send cannot carry it.
+// reference is one attachment as a send names it. An R2 one names its grant,
+// recorded class and deadline (null for keep); the verification fields stay
+// out, since a send reference may not assert them (envelope attachmentReference).
+export function reference(it) {
+  const { blob_id, sha256, size, media_type, name, retention_class, expires_at } = it;
+  return blob_id
+    ? { blob_id, sha256, size, media_type, name, retention_class, expires_at: expires_at ?? null }
+    : { sha256, size, media_type, name };
+}
+
+// toAttachments: the send's references. An expired ref is left out, so Send
+// cannot carry it.
 export function toAttachments(items, nowMs = Date.now()) {
-  return (items || []).filter(it => isDone(it, nowMs)).map(it => (it.blob_id
-    ? { blob_id: it.blob_id, sha256: it.sha256, size: it.size, media_type: it.media_type, name: it.name, retention_class: it.retention_class, expires_at: it.expires_at ?? null }
-    : { sha256: it.sha256, size: it.size, media_type: it.media_type, name: it.name }));
+  return (items || []).filter(it => isDone(it, nowMs)).map(reference);
 }
 
 // signature is the attachments' part of a send's idempotency signature: the

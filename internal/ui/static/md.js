@@ -27,9 +27,16 @@ function blocksOf(text) {
   return b;
 }
 
-// markdown returns a div.md holding the rendered body.
+// markdown returns a div.md holding the rendered body. A body that throws,
+// while parsing or drawing, shows as plain text: a thread draws all its
+// messages in one pass, so one bad body would otherwise leave none of them.
 export function markdown(text) {
-  return h('div', { class: 'md' }, blocksOf(text).map(block));
+  try {
+    return h('div', { class: 'md' }, blocksOf(text).map(block));
+  } catch (e) {
+    console.error(e);
+    return h('div', { class: 'md' }, block({ t: 'rest', v: String(text == null ? '' : text) }));
+  }
 }
 
 function block(b) {
