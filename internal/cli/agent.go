@@ -298,7 +298,7 @@ func (a *app) postAgent(body, out any) error {
 func retryAgent(err error) bool {
 	var ne *netError
 	if errors.As(err, &ne) {
-		return true
+		return !ne.deadline
 	}
 	var he *hubError
 	if errors.As(err, &he) {

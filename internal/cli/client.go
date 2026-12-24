@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -153,7 +154,18 @@ func diagnosticArrayIndex(s string) bool {
 }
 
 // netError is a transport failure talking to the hub: exit 3.
-type netError struct{ err error }
+type netError struct {
+	err error
+	// deadline is set when the request's own time limit ended it. The hub may
+	// have acted on it already, unlike after a connect timeout, which also
+	// matches context.DeadlineExceeded.
+	deadline bool
+}
+
+// requestExpired reports whether err is ctx's own deadline.
+func requestExpired(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+}
 
 func (e *netError) Error() string {
 	if e == nil || e.err == nil {
@@ -164,7 +176,12 @@ func (e *netError) Error() string {
 		return "network: blob_unavailable"
 	}
 	// Keep typed causes for classification, but never print their received prose.
-	return "network: " + httpdiag.TransportError(e.err).Error()
+	msg := "network: " + httpdiag.TransportError(e.err).Error()
+	var ne net.Error
+	if errors.As(e.err, &ne) && ne.Timeout() {
+		msg += " (timed out)"
+	}
+	return msg
 }
 func (e *netError) Unwrap() error { return e.err }
 
@@ -235,15 +252,17 @@ func (c *client) newRequest(ctx context.Context, method, path string, q url.Valu
 	return req, nil
 }
 
-// send performs req: a transport failure is a netError, a non-2xx status a
-// hubError (with the body already read and closed).
+// send performs req: a transport failure or an expired deadline is a netError,
+// a non-2xx status a hubError (with the body already read and closed).
+// Cancellation returns the bare context error.
 func (c *client) send(req *http.Request) (*http.Response, error) {
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		if ctxErr := req.Context().Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-			return nil, ctxErr
+		ctx := req.Context()
+		if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+			return nil, context.Canceled
 		}
-		return nil, &netError{err: err}
+		return nil, &netError{err: err, deadline: requestExpired(ctx, err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		defer resp.Body.Close()
@@ -292,7 +311,7 @@ func (c *client) doNoTimeout(ctx context.Context, method, path string, q url.Val
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return &netError{err: &url.Error{Op: "read", URL: req.URL.String(), Err: err}}
+		return &netError{err: &url.Error{Op: "read", URL: req.URL.String(), Err: err}, deadline: requestExpired(ctx, err)}
 	}
 	if out == nil {
 		return nil

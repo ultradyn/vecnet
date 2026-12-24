@@ -762,7 +762,7 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 		if len(got) != 1 || got[0] != "req-deadline-1" {
 			t.Fatalf("posts = %v, want one attempt with the exposed id", got)
 		}
-		if code == 0 || out.Len() != 0 {
+		if code != 3 || out.Len() != 0 {
 			t.Fatalf("deadline submit: exit %d stdout %q", code, out.String())
 		}
 		errs := errb.String()
