@@ -270,3 +270,135 @@ func TestMoveGivesRoutelessDeliveriesARoute(t *testing.T) {
 		t.Errorf("the new principal's receiver got %d pushes, want only %s", len(hits), queued)
 	}
 }
+
+func (f *fixture) removeRoute(id string) {
+	f.t.Helper()
+	if err := f.env.Hub.RemoveRoute(f.ctx, id); err != nil {
+		f.t.Fatalf("RemoveRoute: %v", err)
+	}
+}
+
+// Removing a route sends what waits on it through the route its peer has left:
+// a replacement added first, or the principal's. The order of add and remove
+// makes no difference.
+func TestRemovedRouteHandsItsDeliveriesOn(t *testing.T) {
+	// setup gives the recipient the route to be removed, and returns that and
+	// a func that removes it, leaving the route returned with its receiver.
+	type swap func(f *fixture, prn string) (old string, oldRcv *receiver, remove func() (string, *receiver))
+	swaps := map[string]swap{
+		"replacement added first": func(f *fixture, _ string) (string, *receiver, func() (string, *receiver)) {
+			old, oldRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+			return old, oldRcv, func() (string, *receiver) {
+				next, rcv := f.routeTo("peer", f.b, always(http.StatusOK))
+				f.removeRoute(old)
+				return next, rcv
+			}
+		},
+		"replacement added after": func(f *fixture, _ string) (string, *receiver, func() (string, *receiver)) {
+			old, oldRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+			return old, oldRcv, func() (string, *receiver) {
+				f.removeRoute(old)
+				return f.routeTo("peer", f.b, always(http.StatusOK))
+			}
+		},
+		"the principal has a route": func(f *fixture, prn string) (string, *receiver, func() (string, *receiver)) {
+			next, rcv := f.routeTo("principal", prn, always(http.StatusOK))
+			old, oldRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+			return old, oldRcv, func() (string, *receiver) {
+				f.removeRoute(old)
+				return next, rcv
+			}
+		},
+		"a principal's route replaced": func(f *fixture, prn string) (string, *receiver, func() (string, *receiver)) {
+			old, oldRcv := f.routeTo("principal", prn, always(http.StatusOK))
+			return old, oldRcv, func() (string, *receiver) {
+				next, rcv := f.routeTo("principal", prn, always(http.StatusOK))
+				f.removeRoute(old)
+				return next, rcv
+			}
+		},
+	}
+	for swapName, swap := range swaps {
+		for name, s := range openDeliveries {
+			t.Run(swapName+"/"+name, func(t *testing.T) {
+				f := setup(t, nil)
+				prn, _ := f.env.NewPrincipal("owner")
+				f.peerOf(prn)
+				old, oldRcv, remove := swap(f, prn)
+				dly := f.wake()
+				if got := f.routeOf(dly); got != old {
+					t.Fatalf("sent on route %q, want %q", got, old)
+				}
+				var d hub.DueDelivery
+				if s.before != nil {
+					d = s.before(f, dly)
+				}
+
+				next, rcv := remove()
+				if got := f.routeOf(dly); got != next {
+					t.Errorf("route after the removal = %q, want %q", got, next)
+				}
+				if s.after != nil {
+					s.after(f, dly, d)
+				}
+				f.env.Now.Advance(time.Hour)
+				f.step()
+				if n := len(oldRcv.Hits()); n != 0 {
+					t.Errorf("the removed route's receiver got %d pushes", n)
+				}
+				if n := len(rcv.Hits()); n != 1 || f.row(dly).State != "accepted" {
+					t.Errorf("the remaining receiver got %d pushes, delivery %+v; want 1, accepted", n, f.row(dly))
+				}
+			})
+		}
+	}
+}
+
+// A principal's route serves many peers. When it goes, each delivery follows
+// its own recipient, and one that is finished keeps no trace of the route.
+func TestRemovedRouteFollowsEachRecipient(t *testing.T) {
+	f := setup(t, nil)
+	prn, _ := f.env.NewPrincipal("owner")
+	f.peerOf(prn)
+	f.routeTo("principal", prn, always(http.StatusOK))
+	shared, _ := f.routeTo("principal", prn, always(http.StatusOK))
+	f.exec(`UPDATE peers SET route_id = ? WHERE peer_id = ?`, shared, f.b)
+	owner := f.b
+	withOwn, done := f.wake(), f.wake()
+	f.exec(`UPDATE deliveries SET state = 'accepted' WHERE dly_id = ?`, done)
+	own, _ := f.routeTo("peer", owner, always(http.StatusOK))
+	f.peerOf(prn)
+	f.exec(`UPDATE peers SET route_id = ? WHERE peer_id = ?`, shared, f.b)
+	fallback := f.wake()
+	var first string
+	if err := f.env.Hub.DB.QueryRow(`SELECT route_id FROM routes WHERE owner_id = ? AND route_id != ?`, prn, shared).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+
+	f.removeRoute(shared)
+	for dly, want := range map[string]string{withOwn: own, fallback: first, done: ""} {
+		if got := f.routeOf(dly); got != want {
+			t.Errorf("route of %s = %q, want %q", dly, got, want)
+		}
+	}
+}
+
+// A new route picks up what waits without one, except a reaction wake that a
+// notification has already carried: that is pushed without a route or a lease.
+func TestAddRouteLeavesSentWakesAlone(t *testing.T) {
+	f := setup(t, nil)
+	waiting, sent := f.wake(), f.wake()
+	f.exec(`UPDATE deliveries SET state = 'pushed' WHERE dly_id = ?`, sent)
+	route, rcv := f.routeTo("peer", f.b, always(http.StatusOK))
+	if got := f.routeOf(waiting); got != route {
+		t.Errorf("waiting delivery's route = %q, want %q", got, route)
+	}
+	if got := f.routeOf(sent); got != "" {
+		t.Errorf("a wake that was already sent got the route %q", got)
+	}
+	f.env.Now.Advance(time.Hour)
+	f.step()
+	if hits := rcv.Hits(); len(hits) != 1 || hits[0].Header.Get("webhook-id") != waiting {
+		t.Errorf("the new receiver got %d pushes, want only %s", len(hits), waiting)
+	}
+}

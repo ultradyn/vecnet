@@ -120,10 +120,13 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 		return "", "", fmt.Errorf("hub: assign route: %w", err)
 	}
 	// Backfill: queued deliveries resolved at send time to no route
-	// (pull only) now push through the peer's route.
+	// (pull only) now push through the peer's route. So does a claim whose
+	// route was removed under it, if its push fails: it holds a lease. A
+	// pushed one without a lease is a reaction wake a notification has
+	// already carried (EndDispatch), and is not sent again.
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE deliveries SET route_id = (SELECT p.route_id FROM peers p WHERE p.peer_id = deliveries.recipient), updated_at = ?
-		 WHERE route_id IS NULL AND state = 'queued'
+		 WHERE route_id IS NULL AND (state = 'queued' OR (state = 'pushed' AND next_attempt_at IS NOT NULL))
 		   AND recipient IN (SELECT peer_id FROM peers WHERE route_id = ?)`, now, routeID); err != nil {
 		return "", "", fmt.Errorf("hub: backfill route: %w", err)
 	}
@@ -132,6 +135,28 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 		return "", "", err
 	}
 	return routeID, now, nil
+}
+
+// routeRecipients lists the peers with unfinished deliveries on routeID.
+func routeRecipients(ctx context.Context, tx *sql.Tx, routeID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT recipient FROM deliveries WHERE route_id = ? AND state IN ('queued', 'pushed', 'dead_letter')`, routeID)
+	if err != nil {
+		return nil, fmt.Errorf("hub: route recipients: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var peer string
+		if err := rows.Scan(&peer); err != nil {
+			return nil, fmt.Errorf("hub: route recipients: %w", err)
+		}
+		out = append(out, peer)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("hub: route recipients: %w", err)
+	}
+	return out, nil
 }
 
 // rerouteDeliveries gives recipient's unfinished deliveries that match onRoute,
@@ -217,8 +242,9 @@ func (h *Hub) ListRoutes(ctx context.Context) ([]RouteInfo, error) {
 }
 
 // RemoveRoute removes a push route and its keys. Deliveries keep their
-// state, attempts and inbox events, but lose the route, just as for a
-// pull-only owner. An already claimed network request may still finish.
+// state, attempts and inbox events. Unfinished ones move to the route their
+// recipient has left, or to none, just as for a pull-only owner. An already
+// claimed network request may still finish.
 // Run reservations remain until their normal expiry so removal cannot
 // evade the account-wide rolling-hour Grok budget.
 func (h *Hub) RemoveRoute(ctx context.Context, routeID string) error {
@@ -229,15 +255,35 @@ func (h *Hub) RemoveRoute(ctx context.Context, routeID string) error {
 		if err := invalidateGrokbotWakes(ctx, tx, routeID, "", h.nowStr(), false); err != nil {
 			return err
 		}
-		for _, query := range []string{
+		remove := func(queries ...string) error {
+			for _, query := range queries {
+				if _, err := tx.ExecContext(ctx, query, routeID); err != nil {
+					return fmt.Errorf("hub: remove route: %w", err)
+				}
+			}
+			return nil
+		}
+		if err := remove(
 			`UPDATE peers SET route_id = NULL WHERE route_id = ?`,
-			`UPDATE deliveries SET route_id = NULL WHERE route_id = ?`,
 			`DELETE FROM route_keys WHERE route_id = ?`,
 			`DELETE FROM routes WHERE route_id = ?`,
-		} {
-			if _, err := tx.ExecContext(ctx, query, routeID); err != nil {
-				return fmt.Errorf("hub: remove route: %w", err)
+		); err != nil {
+			return err
+		}
+		// With the route gone routeFor finds what is left, while the
+		// deliveries still name the route and can be told apart.
+		recipients, err := routeRecipients(ctx, tx, routeID)
+		if err != nil {
+			return err
+		}
+		now := h.nowStr()
+		for _, peer := range recipients {
+			if err := rerouteDeliveries(ctx, tx, peer, now, `route_id = ?`, routeID); err != nil {
+				return err
 			}
+		}
+		if err := remove(`UPDATE deliveries SET route_id = NULL WHERE route_id = ?`); err != nil { // the finished ones
+			return err
 		}
 		return audit.Record(ctx, tx, "operator", "route_remove", []string{routeID}, nil)
 	})

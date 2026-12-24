@@ -344,7 +344,7 @@ func (h *Hub) endNotifyDispatch(attempt context.Context, deliveryID string, push
 			return err // not a claimed reaction wake
 		}
 		if pushed {
-			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='pushed',updated_at=? WHERE dly_id=? AND state='queued' AND route_id IS NULL`, at, deliveryID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='pushed',next_attempt_at=NULL,updated_at=? WHERE dly_id=? AND state='queued' AND route_id IS NULL`, at, deliveryID); err != nil {
 				return fmt.Errorf("hub: end notification dispatch: %w", err)
 			}
 		}
