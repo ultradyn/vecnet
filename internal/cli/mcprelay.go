@@ -68,6 +68,12 @@ type mcpRelay struct {
 	// emitMu serializes every JSON-RPC write: the stdin loop and vecnet_wait
 	// goroutines share stdout, and each message must be one locked write.
 	emitMu sync.Mutex
+	// open is done once the relay is stopping: no write starts after that.
+	// Nil never stops.
+	open context.Context
+	// inputErr is why stdin ended early; the reader sets it before it closes
+	// the line channel.
+	inputErr error
 	// waitMu guards waitCursor, the cursor of the last wake a wait returned.
 	waitMu     sync.Mutex
 	waitCursor string
@@ -97,30 +103,100 @@ func (a *app) cmdMCP(args []string) error {
 		return &mcpStartupError{fmt.Sprintf("this session is profile %s; relay for profile %s refuses", v, profile)}
 	}
 	a.ensureRelayPin(profile, c)
-	relay := mcpRelay{a: a, c: c, profile: profile, agy: a.getenv("VECNET_MCP_CLIENT") == "agy"}
-	relay.waitCtx, relay.waitCancel = context.WithCancel(a.ctx)
-	defer relay.stopWaits()
-	scanner := bufio.NewScanner(a.stdin)
+	relay := &mcpRelay{a: a, c: c, profile: profile, agy: a.getenv("VECNET_MCP_CLIENT") == "agy"}
+	return relay.run()
+}
+
+// mcpStopLimit is how long a stopping relay waits for its goroutines. They
+// all follow the context, so only a client that no longer reads stdout can
+// use it up.
+const mcpStopLimit = 2 * time.Second
+
+// run serves stdin until it ends (exit 0) or a signal cancels the app's
+// context (also exit 0: the client or its supervisor asked for it).
+func (r *mcpRelay) run() error {
+	open, closeOutput := context.WithCancel(r.a.ctx)
+	defer closeOutput()
+	r.open = open
+	r.waitCtx, r.waitCancel = context.WithCancel(r.a.ctx)
+	lines := make(chan []byte)
+	// A read of stdin cannot be cancelled, so after a signal this goroutine
+	// stays blocked until the process exits.
+	go r.readInput(lines)
+	served := make(chan error, 1)
+	go func() {
+		err := r.serve(lines)
+		r.stopWaits()
+		served <- err
+	}()
+	var err error
+	select {
+	case err = <-served:
+	case <-r.a.ctx.Done():
+		limit := time.NewTimer(mcpStopLimit)
+		defer limit.Stop()
+		select {
+		case <-served:
+		case <-limit.C:
+		}
+	}
+	if r.a.ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// readInput sends each stdin line to serve, and closes lines at the end.
+func (r *mcpRelay) readInput(lines chan<- []byte) {
+	defer close(lines)
+	scanner := bufio.NewScanner(r.a.stdin)
 	// Match the hub's 256 KiB request cap, with room for the line delimiter.
 	scanner.Buffer(make([]byte, 4096), mcpRelayMaxBodyBytes+2)
 	for scanner.Scan() {
-		raw := append([]byte(nil), scanner.Bytes()...)
+		select {
+		case lines <- append([]byte(nil), scanner.Bytes()...):
+		case <-r.open.Done():
+			return
+		}
+	}
+	if scanner.Err() != nil {
+		r.inputErr = usageErr("mcp: cannot read input")
+	}
+}
+
+// serve answers each line in turn.
+func (r *mcpRelay) serve(lines <-chan []byte) error {
+	for {
+		var raw []byte
+		select {
+		case <-r.a.ctx.Done():
+			return nil
+		case line, ok := <-lines:
+			if !ok {
+				return r.inputErr
+			}
+			raw = line
+		}
+		// The select may take a ready line although a signal came first.
+		if r.a.ctx.Err() != nil {
+			return nil
+		}
 		var msg mcpRelayMessage
 		if !json.Valid(raw) {
-			if err := relay.rpcError(nil, -32700, "Parse error"); err != nil {
+			if err := r.rpcError(nil, -32700, "Parse error"); err != nil {
 				return err
 			}
 			continue
 		}
 		if err := json.Unmarshal(raw, &msg); err != nil || msg.JSONRPC != "2.0" {
-			if err := relay.rpcError(nil, -32600, "Invalid Request"); err != nil {
+			if err := r.rpcError(nil, -32600, "Invalid Request"); err != nil {
 				return err
 			}
 			continue
 		}
 		fields, err := mcpRelayFields(raw, "jsonrpc", "id", "method", "params", "result", "error")
 		if err != nil {
-			if err := relay.replyError(msg.ID, err); err != nil {
+			if err := r.replyError(msg.ID, err); err != nil {
 				return err
 			}
 			continue
@@ -130,7 +206,7 @@ func (a *app) cmdMCP(args []string) error {
 		// unchanged, without replying to a response (even on HTTP failure).
 		response := fields["method"] == nil && len(msg.ID) > 0 && (len(msg.Result) > 0 || len(msg.Error) > 0)
 		if msg.Method == "" && !response {
-			if err := relay.rpcError(nil, -32600, "Invalid Request"); err != nil {
+			if err := r.rpcError(nil, -32600, "Invalid Request"); err != nil {
 				return err
 			}
 			continue
@@ -138,25 +214,21 @@ func (a *app) cmdMCP(args []string) error {
 		// vecnet_wait is answered by the relay itself, in the background:
 		// agy returns from the call at once and starts a new turn when the
 		// notice arrives, so the stdin loop must keep serving meanwhile.
-		if handled, err := relay.waitRequest(msg); handled {
+		if handled, err := r.waitRequest(msg); handled {
 			if err != nil {
-				if err := relay.replyError(msg.ID, err); err != nil {
+				if err := r.replyError(msg.ID, err); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		err = relay.exchange(raw, msg, !response)
+		err = r.exchange(raw, msg, !response)
 		if err != nil && !response {
-			if err := relay.replyError(msg.ID, err); err != nil {
+			if err := r.replyError(msg.ID, err); err != nil {
 				return err
 			}
 		}
 	}
-	if scanner.Err() != nil {
-		return usageErr("mcp: cannot read input")
-	}
-	return nil
 }
 
 func (r *mcpRelay) rpcError(id json.RawMessage, code int, message string) error {
@@ -186,6 +258,9 @@ func (r *mcpRelay) emitJSON(raw []byte) error {
 	b.WriteByte('\n')
 	r.emitMu.Lock()
 	defer r.emitMu.Unlock()
+	if r.open != nil && r.open.Err() != nil {
+		return r.open.Err()
+	}
 	_, err := r.a.stdout.Write(b.Bytes())
 	return err
 }
