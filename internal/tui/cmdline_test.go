@@ -313,6 +313,58 @@ func TestPeerLifecycleForbidden(t *testing.T) {
 	}
 }
 
+// A failed :peer names itself in every connection state, as :presence does.
+func TestPeerLifecycleResults(t *testing.T) {
+	conflict := &opclient.Error{Status: 409, Code: "conflict", Message: "nope"}
+	for _, tc := range []struct {
+		name, conn string
+		err        error
+	}{
+		{"live", ConnLive, conflict},
+		{"reconnecting", ConnOffline, conflict},
+		{"restarting, no answer", ConnRestarting, errors.New("dial tcp: refused")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p, api := cmdModel(t, newClock())
+			m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI, err: tc.err}
+			m.Conn = tc.conn
+			submit(p, "peer archive peer_target")
+			p.until("the error", func() bool { return m.toast.text != "" })
+			if want := "peer archive: " + Clean(tc.err.Error()); m.toast.text != want || !m.toast.bad {
+				t.Fatalf("toast %q bad %v, want %q", m.toast.text, m.toast.bad, want)
+			}
+			if err := m.Data.Errs[lifecycleKey]; err != nil {
+				t.Fatalf("a command's error was kept as a resource's: %v", err)
+			}
+		})
+	}
+	t.Run("a refused credential stops the client", func(t *testing.T) {
+		m, p, api := cmdModel(t, newClock())
+		m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI, err: &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"}}
+		submit(p, "peer archive peer_target")
+		p.until("the rejection", func() bool { return m.Conn == ConnRejected })
+	})
+	t.Run("a stopped client sends nothing", func(t *testing.T) {
+		m, _, _ := cmdModel(t, newClock())
+		m.Conn = ConnRejected
+		if cmd := runPeerLifecycle(m, []string{"archive", "peer_target"}); cmd != nil {
+			t.Fatal("a stopped client started a request")
+		}
+		if want := ConnRejected + ": restart with a valid profile"; m.toast.text != want {
+			t.Fatalf("toast %q, want %q", m.toast.text, want)
+		}
+	})
+	t.Run("success reloads the peers", func(t *testing.T) {
+		m, p, api := cmdModel(t, newClock())
+		m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI}
+		m.Conn = ConnOffline
+		api.reset()
+		submit(p, "peer archive peer_target")
+		p.until("the result", func() bool { return m.toast.text == "peer archive complete" && !m.toast.bad })
+		p.until("the reload", func() bool { return api.count("Peers") == 1 })
+	})
+}
+
 type lifecycleFailAPI struct {
 	*fakeAPI
 	err error
@@ -464,6 +516,57 @@ func TestUnknownCommand(t *testing.T) {
 		keyEnter(p)
 		if strings.ContainsAny(m.toast.text, "\x1b\x07\u202e") || !strings.HasPrefix(m.toast.text, "unknown command: ") {
 			t.Fatalf("toast = %q", m.toast.text)
+		}
+	})
+}
+
+func TestCommandPasteKeepsWordsApart(t *testing.T) {
+	m, p, _ := cmdModel(t, newClock())
+	p.press(":")
+	// tmux sends a bare CR for each pasted newline.
+	p.send(tea.PasteMsg{Content: "msg peer_x one\rtwo\r\nthree\nfour"})
+	if want := "msg peer_x one two three four"; m.Input != want {
+		t.Fatalf("Input = %q, want %q", m.Input, want)
+	}
+}
+
+// The end of a long line stays in view: it is what the operator is typing.
+func TestCommandLineShowsItsEnd(t *testing.T) {
+	last := func(t *testing.T, m *Model, w, h int) string {
+		t.Helper()
+		frame := plainAt(t, m, w, h)
+		assertFrame(t, frame, w, h)
+		lines := strings.Split(frame, "\n")
+		return strings.TrimRight(lines[len(lines)-1], " ")
+	}
+	for _, tc := range []struct{ name, text string }{
+		{"ASCII", "msg codex " + strings.Repeat("alpha beta ", 17) + "ZEBRA"},
+		{"wide", "msg codex " + strings.Repeat("字", 120) + "END"},
+		{"wide, one cell on", "msg codex x" + strings.Repeat("字", 120) + "END"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p, _ := cmdModel(t, newClock())
+			p.press(":")
+			typeText(p, tc.text)
+			for _, size := range [][2]int{{80, 24}, {140, 42}} {
+				line := last(t, m, size[0], size[1])
+				if !strings.HasPrefix(line, ":…") || !strings.HasSuffix(line, tc.text[len(tc.text)-5:]) {
+					t.Errorf("at %d columns the line is %q", size[0], line)
+				}
+			}
+			// One more key shows.
+			p.press("Q")
+			if line := last(t, m, 80, 24); !strings.HasSuffix(line, "Q") {
+				t.Errorf("the key typed last is not shown: %q", line)
+			}
+		})
+	}
+	t.Run("a line that just fits is whole", func(t *testing.T) {
+		m, p, _ := cmdModel(t, newClock())
+		p.press(":")
+		typeText(p, strings.Repeat("x", 79))
+		if line := last(t, m, 80, 24); line != ":"+strings.Repeat("x", 79) {
+			t.Errorf("line %q", line)
 		}
 	})
 }

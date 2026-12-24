@@ -12,9 +12,10 @@ import (
 	"github.com/XertroV/vecnet/internal/tui/theme"
 )
 
-// chatListLine is one visual line of the chat thread list.
+// chatListLine is one visual line of the chat thread list. Every line is
+// listed, for scrolling, but only those in the window are drawn.
 type chatListLine struct {
-	text string
+	draw func() string
 	id   string // thread id when the line opens that thread
 	btn  string // button id when the line is not a thread
 }
@@ -22,7 +23,7 @@ type chatListLine struct {
 func (s *chatScreen) groups(m *Model) (yours, others sideList) {
 	me := m.Data.Inbox.Me.PeerID
 	now := m.HubNow().UnixMilli()
-	nameOf := func(id string) string { return m.sideName(id) }
+	nameOf := m.sideNames()
 	unread := sideAnyUnread(m.Data.Inbox.UnreadByThread)
 	var page *sidePage
 	switch {
@@ -69,15 +70,30 @@ func (s *chatScreen) groups(m *Model) (yours, others sideList) {
 	return yours, others
 }
 
-func (m *Model) sideName(id string) string {
-	for _, row := range m.Data.Peers {
-		if row.Peer.PeerID == id {
-			if name := cleanSideName(row.Peer.Name); name != "" {
-				return name
-			}
+// sideNames is the peers' names by id, for one frame. A name is cleaned only
+// when a row asks for it: most peers are on no row.
+func (m *Model) sideNames() func(id string) string {
+	at := make(map[string]int, len(m.Data.Peers))
+	for i, row := range m.Data.Peers {
+		if _, ok := at[row.Peer.PeerID]; !ok {
+			at[row.Peer.PeerID] = i
 		}
 	}
-	return sideShort(id)
+	names := map[string]string{}
+	return func(id string) string {
+		name, ok := names[id]
+		if ok {
+			return name
+		}
+		if i, known := at[id]; known {
+			name = cleanSideName(m.Data.Peers[i].Peer.Name)
+		}
+		if name == "" {
+			name = sideShort(id)
+		}
+		names[id] = name
+		return name
+	}
 }
 
 func sideAnyUnread(by map[string]int) map[string]any {
@@ -154,20 +170,22 @@ func (s *chatScreen) listLines(m *Model, w int) []chatListLine {
 	yours, others := s.groups(m)
 	var lines []chatListLine
 	note := func(text string) {
-		lines = append(lines, chatListLine{text: th.Fg(theme.Muted).Render(fit(text, w))})
+		lines = append(lines, chatListLine{draw: func() string { return th.Fg(theme.Muted).Render(fit(text, w)) }})
 	}
 	rowLines := func(rows []sideRow) {
 		for _, r := range rows {
 			on := r.ID == m.CurrentThread
-			lines = append(lines, chatListLine{text: sideTitleLine(th, r, w, on), id: r.ID})
-			lines = append(lines, chatListLine{text: sideMetaLine(th, r, w, on), id: r.ID})
+			lines = append(lines,
+				chatListLine{draw: func() string { return sideTitleLine(th, r, w, on) }, id: r.ID},
+				chatListLine{draw: func() string { return sideMetaLine(th, r, w, on) }, id: r.ID},
+			)
 		}
 	}
 	section := func(label, mark, btn string, n int) {
 		lines = append(lines,
-			chatListLine{text: fit("", w)},
-			chatListLine{text: sectionHead(th, label, mark, n, w), btn: btn},
-			chatListLine{text: sectionRule(th, w), btn: btn},
+			chatListLine{draw: func() string { return fit("", w) }},
+			chatListLine{draw: func() string { return sectionHead(th, label, mark, n, w) }, btn: btn},
+			chatListLine{draw: func() string { return sectionRule(th, w) }, btn: btn},
 		)
 	}
 	section("Your Threads", "", "", len(yours.Rows))
@@ -189,9 +207,9 @@ func (s *chatScreen) listLines(m *Model, w int) []chatListLine {
 		}
 		switch others.More {
 		case "show":
-			lines = append(lines, chatListLine{text: th.Fg(theme.Action).Render(fit("Show more", w)), btn: "other-more"})
+			lines = append(lines, chatListLine{draw: func() string { return th.Fg(theme.Action).Render(fit("Show more", w)) }, btn: "other-more"})
 		case "dash":
-			lines = append(lines, chatListLine{text: th.Fg(theme.Muted).Render(fit("All threads on the dashboard", w)), btn: "other-dash"})
+			lines = append(lines, chatListLine{draw: func() string { return th.Fg(theme.Muted).Render(fit("All threads on the dashboard", w)) }, btn: "other-dash"})
 		}
 	}
 	return lines
@@ -318,7 +336,7 @@ func (s *chatScreen) renderList(m *Model, listW, paneH int) string {
 	shown := lines[s.listTop:min(s.listTop+h, len(lines))]
 	out := make([]string, len(shown))
 	for i, ln := range shown {
-		out[i] = ln.text
+		out[i] = ln.draw()
 		switch {
 		case ln.btn != "":
 			m.addHit(m.hitX+1, m.hitY+1+i, w, 1, hitButton, ln.btn)
@@ -385,20 +403,22 @@ func (s *chatScreen) openDashboard(m *Model) {
 	if !ok {
 		return
 	}
-	d.narrow = nil
+	d.widen(m)
 	d.pageGen++
 	d.generationSnap = ""
 	d.extra = nil
 	d.extraNext = nil
 	d.extraBase = ""
 	d.focus = dashOnThreads
+	d.holdThread(m)
 }
 
 func (s *chatScreen) Click(id string, m *Model) tea.Cmd {
 	switch id {
 	case "other-toggle":
 		s.toggleOthers()
-		return nil
+		// A click skips Update, which opens the first listed thread if none is.
+		return s.sync(m)
 	case "other-more", "other-dash":
 		return s.moreOthers(m)
 	}
