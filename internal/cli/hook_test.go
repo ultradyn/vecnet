@@ -722,14 +722,79 @@ func TestHookAutoAckChecksUnprovedBacklog(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+			out, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack")
 			if !strings.Contains(contextOf(t, out), "new message") {
 				t.Fatalf("the check withheld the message: %q", out)
+			}
+			// Only the limit has no other sign, so only it is reported.
+			if limit := tc.name == "incomplete page"; strings.Contains(errs, "--auto-ack") != limit {
+				t.Fatalf("stderr=%q, want the limit named: %t", errs, limit)
 			}
 			if (len(acks) == 1) != tc.ack || readHookState(t, path).BacklogClear != tc.ack {
 				t.Fatalf("acks=%q state=%+v, want ack=%t", acks, readHookState(t, path), tc.ack)
 			}
 		})
+	}
+}
+
+// With 500 or more events after the acked cursor the check cannot finish, even
+// when every delivery was displayed. The hook says so, and the commands it
+// names get --auto-ack going again.
+func TestHookAutoAckNamesTheEventLimit(t *testing.T) {
+	const events = 1100
+	var acked atomic.Int32
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ack" {
+			var b struct {
+				Cursor string `json:"cursor"`
+			}
+			var n int32
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				t.Error(err)
+			}
+			if _, err := fmt.Sscanf(b.Cursor, "e1.%d", &n); err != nil {
+				t.Error(err)
+			}
+			acked.Store(n)
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		after := int(acked.Load())
+		if raw := r.URL.Query().Get("after"); raw != "" {
+			if _, err := fmt.Sscanf(raw, "e1.%d", &after); err != nil {
+				t.Error(err)
+			}
+		}
+		var page []envelope.Event
+		for n := after + 1; n <= events && len(page) < hookPageLimit; n++ {
+			page = append(page, envelope.Event{Cursor: fmt.Sprintf("e1.%d", n), Type: "presence", Data: []byte(`{}`)})
+		}
+		hookPage(w, page, fmt.Sprintf("e1.%d", after+len(page)))
+	})
+	seedHook(t, path, fmt.Sprintf("e1.%d", events))
+	for _, want := range []int32{500, 1000} {
+		before := acked.Load()
+		_, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if acked.Load() != before || strings.Count(errs, "\n") != 1 {
+			t.Fatalf("acked=%d stderr=%q, want one line and no ack", acked.Load(), errs)
+		}
+		for _, part := range []string{"--auto-ack", "500 or more events", "`vecnet --net p inbox`", "`vecnet --net p ack <the last cursor printed>`"} {
+			if !strings.Contains(errs, part) {
+				t.Fatalf("stderr=%q lacks %q", errs, part)
+			}
+		}
+		var inbox bytes.Buffer
+		if code, errs := runDisplayInbox(t, env, &inbox, "inbox"); code != 0 {
+			t.Fatalf("inbox exit=%d stderr=%q", code, errs)
+		}
+		lines := strings.Split(strings.TrimSpace(inbox.String()), "\n")
+		last, _, _ := strings.Cut(lines[len(lines)-1], " ")
+		if code, errs := runDisplayInbox(t, env, io.Discard, "ack", last); code != 0 || acked.Load() != want {
+			t.Fatalf("ack %s exit=%d stderr=%q acked=%d, want %d", last, code, errs, acked.Load(), want)
+		}
+	}
+	if _, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack"); errs != "" || acked.Load() != events {
+		t.Fatalf("acked=%d stderr=%q, want everything acked", acked.Load(), errs)
 	}
 }
 
