@@ -111,8 +111,8 @@ func (r *Reader) Inbox(ctx context.Context, c auth.Caller, q opapi.InboxQuery) (
 			&d.Sender, &d.Kind, &d.Priority, &d.State, &d.CreatedAt, &d.ReadAt, &raw); err != nil {
 			return out, fmt.Errorf("opview: inbox delivery: %w", err)
 		}
-		var m envelope.Message
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		m, err := hub.StoredMessage(raw)
+		if err != nil {
 			return out, fmt.Errorf("opview: inbox message: %w", err)
 		}
 		messages = append(messages, m)
@@ -160,8 +160,8 @@ func (r *Reader) Inbox(ctx context.Context, c auth.Caller, q opapi.InboxQuery) (
 			Scan(&enriched.MessageID, &enriched.Sender, &raw); err != nil {
 			return out, fmt.Errorf("opview: inbox dead letter: %w", err)
 		}
-		var m envelope.Message
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		m, err := hub.StoredMessage(raw)
+		if err != nil {
 			return out, fmt.Errorf("opview: dead letter message: %w", err)
 		}
 		enriched.Excerpt = opapi.Excerpt(m)
@@ -202,8 +202,8 @@ func (r *Reader) inboxApprovals(ctx context.Context, peer, now string) ([]opapi.
 			&a.Requester, &a.ExpiresAt, &opts, &raw); err != nil {
 			return nil, fmt.Errorf("opview: inbox approval: %w", err)
 		}
-		var m envelope.Message
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		m, err := hub.StoredMessage(raw)
+		if err != nil {
 			return nil, fmt.Errorf("opview: approval message: %w", err)
 		}
 		if err := json.Unmarshal([]byte(opts), &a.Options); err != nil {

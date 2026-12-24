@@ -58,20 +58,30 @@ costs lowers the modeled worst Windows group from 36.2s to 26.1s on x64 and from
 40.7s to 27.9s on ARM64. Slow hosted runners can still exceed the 53s owner.
 Three Claude CLI hints predate fixtures that no longer wait on the disk or on
 PowerShell; reset them only from a native run of the new fixtures.
-The latest refresh is for Windows only, from run 51540743027, attempt 1, source
+The refresh after that is for Windows only, from run 51540743027, attempt 1, source
 `cf80a40b`: it adds 52 roots, raises 729 and drops one removed test. Replaying
 that run's costs lowers the modeled latest ARM64 lane end from 281s to 259s and
 its worst group from 47.8s to 34.7s (measured: 287s and 50s); x64 stays near
 230s. The six roots that shared the slowest group now have six groups, but their
 hints include the disk stall described below: reset them from a run of the
 cheaper fixtures.
+The newest refresh is also for Windows only, from three runs, attempt 1 of each:
+51600770011 (`05ec5eef`), 51601782536 (`97019e64`) and 51611271430 (`efa4ec0d`).
+It adds 62 roots and raises 874. It also lowers 55 hints, the first refresh to do
+so: a hint is replaced by the slowest of the six passes (three runs, two
+platforms) when all six were below half of it less one second. Those tests had
+become cheaper, or had stalled once, and their old hints kept space free that the
+slower tests needed. Attempt 2 of the last run was not used for the refresh.
+Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
+from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
 Lane 0 group 1 of each platform prints how many discovered roots have no hint,
 and raises a workflow warning, not a failure, from 5%. To refresh, import a
 complete recent run into a separate file as below, then keep the larger of the
-old and new value for each root. Never replace `go-timings.json` with the raw
+old and new value for each root. Lower a hint only when several runs on both
+platforms stay far below it, as above. Never replace `go-timings.json` with the raw
 output: that drops the retained maxima and `rootHintAdjustments`.
 
 Replay with `node scripts/ci/go-profile.mjs DIRECTORY OUTPUT SOURCE_SHA RUN_ID

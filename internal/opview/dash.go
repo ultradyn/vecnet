@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -126,11 +125,7 @@ func (r *Reader) Peers(ctx context.Context) ([]opapi.PeerRow, error) {
 		if err := json.Unmarshal([]byte(caps), &p.Capabilities); err != nil || p.Capabilities == nil {
 			p.Capabilities = []string{}
 		}
-		dec := json.NewDecoder(strings.NewReader(quota))
-		dec.UseNumber()
-		if err := dec.Decode(&p.Quota); err != nil || p.Quota == nil {
-			p.Quota = map[string]any{}
-		}
+		p.Quota = hub.StoredQuota(quota)
 		p.Presence = hub.EffectivePresenceSnapshot(snapshot, hub.PresenceRow{Kind: p.Kind, State: state, At: row.PresenceAt}, now)
 		p.Reachability = hub.EffectiveReachability(reach, row.ReachVia, p.LastSeen, now)
 		p.Teams = teams[p.PeerID]
