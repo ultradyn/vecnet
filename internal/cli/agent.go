@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -229,8 +230,8 @@ func (a *app) exposeAgentRequestID(id string) error {
 
 // noteLostAgentSubmit tells the operator how to recover one id when the
 // submit's outcome is ambiguous. Retry eligibility is separate: a malformed
-// success or a deadline is not redriven, but either can follow a commit.
-// A definite hub rejection is unchanged.
+// success, a deadline or a lost connection is not redriven, but each can follow
+// a commit. A definite hub rejection is unchanged.
 func (a *app) noteLostAgentSubmit(id string, err error) error {
 	if err == nil || !ambiguousAgentSubmit(err) {
 		return err
@@ -267,14 +268,15 @@ func shellQuote(s string) (string, bool) {
 }
 
 // ambiguousAgentSubmit reports an outcome that may already be committed.
-// It is wider than retryAgent: bad_response, a request deadline and
-// cancellation are not redriven, and they still need the same-id recovery
-// instructions.
+// It is wider than retryAgent: bad_response, a request deadline, a lost
+// connection and cancellation are not redriven, and they still need the same-id
+// recovery instructions.
 func ambiguousAgentSubmit(err error) bool {
 	if err == nil {
 		return false
 	}
-	if retryAgent(err) {
+	var ne *netError
+	if retryAgent(err) || errors.As(err, &ne) {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -295,10 +297,14 @@ func (a *app) postAgent(body, out any) error {
 	return last
 }
 
+// retryAgent reports a submit that is sent again: a failed dial, which sent
+// nothing, or a gateway status. After any other transport failure the hub may
+// have acted, and a replay succeeds without the one-time invitation.
 func retryAgent(err error) bool {
 	var ne *netError
 	if errors.As(err, &ne) {
-		return !ne.deadline
+		var op *net.OpError
+		return !ne.deadline && errors.As(err, &op) && op.Op == "dial"
 	}
 	var he *hubError
 	if errors.As(err, &he) {

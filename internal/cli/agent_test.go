@@ -780,6 +780,49 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 		}
 	})
 
+	// A replay never repeats the one-time invitation, so a submit whose answer
+	// was lost with its connection is left to the operator.
+	t.Run("a connection lost after the submit prints recovery and is not retried", func(t *testing.T) {
+		h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+		var mu sync.Mutex
+		var posted []string
+		h.onAny = func(r *http.Request, w http.ResponseWriter, body []byte) bool {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/agents" {
+				return false
+			}
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			id, _ := payload["request_id"].(string)
+			mu.Lock()
+			posted = append(posted, id)
+			attempt := len(posted)
+			mu.Unlock()
+			if attempt == 1 {
+				panic(http.ErrAbortHandler) // drops the connection without an answer
+			}
+			res := createdResult(payload, "peer_committed", "")
+			res["status"] = "replayed"
+			writeAgentResult(w, http.StatusOK, res)
+			return true
+		}
+		u := agentOperator(t, h.srv.URL)
+		code, out, errs := u.run("agent", "add", "--kind", "session", "--name", "Cut", "--request-id", "req-cut-1")
+		mu.Lock()
+		got := append([]string(nil), posted...)
+		mu.Unlock()
+		if len(got) != 1 || got[0] != "req-cut-1" {
+			t.Fatalf("posts = %v, want one attempt with the exposed id", got)
+		}
+		if code != 3 || out != "" {
+			t.Fatalf("cut submit: exit %d stdout %q", code, out)
+		}
+		for _, want := range []string{"was not answered", "may already be committed", "agent status", "--request-id 'req-cut-1'"} {
+			if !strings.Contains(errs, want) {
+				t.Fatalf("recovery instructions missing %q\n%s", want, errs)
+			}
+		}
+	})
+
 	// Cancellation after the hub has accepted the POST is not retried, and it
 	// can still follow a commit, so the same-id instructions have to be printed.
 	t.Run("(t5 I1 r3 canceled) canceling an accepted submit still prints recovery", func(t *testing.T) {
