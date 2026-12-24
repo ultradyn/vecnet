@@ -3,6 +3,8 @@ package hub_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,8 +81,8 @@ func TestEndLinkWritesWaitsForAuditRows(t *testing.T) {
 	}
 }
 
-// Rows that wait for the write lock share one connection. With one each, three
-// guesses during a long write used up the pool, and every read of the hub
+// Rows that wait for the write lock use one connection at most. With one each,
+// three guesses during a long write used up the pool, and every read of the hub
 // waited with them.
 func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 	env := testhub.Start(t)
@@ -98,7 +100,68 @@ func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 	}
 }
 
-// A held write lock cannot keep a stopping hub: the busy timeout is 5 s.
+// The hub's own workers can wait for the same write lock with all but one of
+// the pool's 4 connections. Refused codes leave that one to reads, also the
+// code that spends the budget and waits for its write.
+func TestRefusedLinkCodesLeaveTheLastConnection(t *testing.T) {
+	for _, guesses := range []int{1, hub.DotLinkFailureBudget} {
+		t.Run(fmt.Sprint(guesses), func(t *testing.T) {
+			env := testhub.Start(t)
+			ctx := context.Background()
+			conns := make([]*sql.Conn, 4)
+			for i := range 2 {
+				var err error
+				if conns[i], err = env.Hub.DB.Conn(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer conns[i].Close()
+			}
+			release := sync.OnceFunc(holdWriter(t, env))
+			answered := make(chan struct{})
+			defer func() { release(); <-answered }()
+			go func() {
+				defer close(answered)
+				for range guesses {
+					env.Hub.DotLinkFailed()
+				}
+			}()
+			for start := time.Now(); time.Since(start) < 500*time.Millisecond; time.Sleep(time.Millisecond) {
+				read, cancel := context.WithTimeout(ctx, 2*time.Second)
+				_, err := env.Hub.DB.ExecContext(read, `SELECT 1`)
+				cancel()
+				if err != nil {
+					t.Fatalf("a read got no connection: %v", err)
+				}
+			}
+			release()
+			<-answered
+			env.Hub.EndLinkWrites(ctx)
+			if n := refusedLinkRows(t, env); n != guesses {
+				t.Fatalf("%d rows, want %d", n, guesses)
+			}
+
+			// Whoever gets the connection next waits for the lock as before.
+			for i := range conns {
+				if conns[i] == nil {
+					var err error
+					if conns[i], err = env.Hub.DB.Conn(ctx); err != nil {
+						t.Fatal(err)
+					}
+					defer conns[i].Close()
+				}
+				var ms int
+				if err := conns[i].QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&ms); err != nil {
+					t.Fatal(err)
+				}
+				if ms != 5000 {
+					t.Errorf("a connection was left with a busy timeout of %d ms", ms)
+				}
+			}
+		})
+	}
+}
+
+// A held write lock cannot keep a stopping hub: a row waits for it for 5 s.
 func TestEndLinkWritesEndsAtItsDeadline(t *testing.T) {
 	env := testhub.Start(t)
 	defer holdWriter(t, env)()
