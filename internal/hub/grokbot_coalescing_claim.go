@@ -29,8 +29,16 @@ func coverGrokbotFollowers(ctx context.Context, tx *sql.Tx, route, recipient, re
 	return err
 }
 
+// earlierPushPending is true while an earlier pushable delivery to d's recipient
+// in d's thread is still open, on any route (PROTOCOL §3.4).
+const earlierPushPending = `EXISTS(SELECT 1 FROM deliveries p WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
+ AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)`
+
 // Candidate discovery includes held opted-in arrivals for attachment, but only
 // actual representatives pass the original cross-route thread-order predicate.
+// Ordinary routes are checked in full here: a row that is out of order or behind
+// a live lease must not cost queries of its own. That lease can outlast the
+// route's drain mode.
 // The anti-join prevents repeatedly materializing annotated active followers.
 // A missing coordinator is inactive; historical coverage alone cannot gate work.
 const grokCandidateQuery = `SELECT d.dly_id,d.recipient,d.thr_id,d.route_id,r.url,r.kind,d.attempt,
@@ -44,7 +52,10 @@ const grokCandidateQuery = `SELECT d.dly_id,d.recipient,d.thr_id,d.route_id,r.ur
        AND NOT ((coalesce(w.lease_until>?1 OR w.retry_at>?1 OR w.cover_until>?1,0)
                  OR EXISTS(SELECT 1 FROM grokbot_legacy_claims l WHERE l.route_id=d.route_id AND l.recipient=d.recipient AND l.lease_until>?1))
                 AND EXISTS(SELECT 1 FROM grokbot_covers c WHERE c.route_id=d.route_id AND c.delivery_id=d.dly_id)))
-      OR ((r.kind!='grokbot' OR r.grokbot_transport!='recipient_drain_v1') AND d.held=0 AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1)))
+      OR ((r.kind!='grokbot' OR r.grokbot_transport!='recipient_drain_v1') AND d.held=0 AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1)
+       AND NOT coalesce(w.lease_until>?1,0)
+       AND NOT EXISTS(SELECT 1 FROM grokbot_legacy_claims l WHERE l.route_id=d.route_id AND l.recipient=d.recipient AND l.lease_until>?1)
+       AND NOT ` + earlierPushPending + `))
  ORDER BY d.event_seq,d.dly_id LIMIT ?4`
 
 type grokCandidate struct {
@@ -107,23 +118,6 @@ func (h *Hub) claimPushCandidates(ctx context.Context, tx *sql.Tx, now time.Time
 				if !elected {
 					continue
 				}
-			} else {
-				// An armed lease survives transport revocation. Lifecycle invalidation
-				// hooks in T2 clear cover rights without withdrawing this exclusion.
-				var gated bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM grokbot_wakes WHERE route_id=?1 AND recipient=?2 AND lease_until>?3) OR EXISTS(SELECT 1 FROM grokbot_legacy_claims WHERE route_id=?1 AND recipient=?2 AND lease_until>?3)`, c.d.RouteID, c.d.Recipient, nowS).Scan(&gated); err != nil {
-					return nil, nil, err
-				}
-				if gated {
-					continue
-				}
-				ordered, err := grokCandidateOrdered(ctx, tx, c.d)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !ordered {
-					continue
-				}
 			}
 			var p eventpayload.StoredPayload
 			if err := tx.QueryRowContext(ctx, `SELECT e.data,e.payload_format,coalesce(e.msg_id,''),coalesce(e.snapshot_id,''),d.body_sha256 FROM deliveries d JOIN events e ON e.seq=d.event_seq WHERE d.dly_id=?`, c.d.DeliveryID).Scan(&p.Data, &p.Format, &p.MsgID, &p.SnapshotID, &p.BodySHA256); err != nil {
@@ -145,9 +139,7 @@ func (h *Hub) claimPushCandidates(ctx context.Context, tx *sql.Tx, now time.Time
 
 func grokCandidateOrdered(ctx context.Context, tx *sql.Tx, d DueDelivery) (bool, error) {
 	var blocked bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deliveries p JOIN deliveries d ON d.dly_id=?
- WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
- AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)`, d.DeliveryID).Scan(&blocked)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deliveries d WHERE d.dly_id=? AND `+earlierPushPending+`)`, d.DeliveryID).Scan(&blocked)
 	return !blocked, err
 }
 
@@ -238,8 +230,7 @@ func claimLegacyPushCandidates(ctx context.Context, tx *sql.Tx, now string, limi
  FROM deliveries d JOIN routes r ON r.route_id=d.route_id JOIN events e ON e.seq=d.event_seq
  WHERE d.route_id IS NOT NULL AND d.state IN ('queued','pushed') AND d.priority!='hold' AND d.held=0 AND r.verified_at IS NOT NULL
  AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1) AND d.expires_at>?1
- AND NOT EXISTS(SELECT 1 FROM deliveries p WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
- AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)
+ AND NOT `+earlierPushPending+`
  ORDER BY d.event_seq LIMIT ?2`, now, limit)
 	if err != nil {
 		return nil, nil, err
