@@ -1,0 +1,98 @@
+package hub
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/store"
+)
+
+// expiredKeysHub is a hub on a stopped clock holding n expired send keys and
+// one that is still live.
+func expiredKeysHub(t *testing.T, n int) (*Hub, func() int) {
+	t.Helper()
+	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "keys.db"), "normal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	now := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	h, err := New(db, Config{DataDir: t.TempDir()}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+ INSERT INTO idempotency SELECT 'peer_old','key-'||i,'synthetic-hash','{}',?2 FROM n`, n, envelope.FormatTime(now.Add(-25*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO idempotency VALUES ('peer_old','live','synthetic-hash','{}',?)`, envelope.FormatTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	return h, func() int {
+		t.Helper()
+		var left int
+		if err := db.QueryRow(`SELECT count(*)-1 FROM idempotency WHERE EXISTS(SELECT 1 FROM idempotency WHERE key='live')`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		return left
+	}
+}
+
+func TestSlowTickExpiresIdempotencyBacklog(t *testing.T) {
+	h, left := expiredKeysHub(t, 3*idempotencySlice)
+	h.Tick(context.Background(), false)
+	if n := left(); n != 3*idempotencySlice {
+		t.Fatalf("a fast tick left %d expired keys, want all %d", n, 3*idempotencySlice)
+	}
+	h.Tick(context.Background(), true)
+	// A loaded host can spend the time budget on one slice.
+	if n := left(); n > 2*idempotencySlice {
+		t.Fatalf("a slow tick left %d of %d expired keys", n, 3*idempotencySlice)
+	}
+}
+
+func TestExpireIdempotencyBacklogBounds(t *testing.T) {
+	const keys = 2*idempotencySlice + 10
+	t.Run("drains and keeps live keys", func(t *testing.T) {
+		h, left := expiredKeysHub(t, keys)
+		if err := h.expireIdempotencyBacklog(context.Background(), time.Hour, time.Millisecond); err != nil || left() != 0 {
+			t.Fatalf("left %d expired keys, err %v", left(), err)
+		}
+	})
+	// The hub's own clock is stopped here, so only a real one can end the job.
+	t.Run("budget", func(t *testing.T) {
+		h, left := expiredKeysHub(t, keys)
+		if err := h.expireIdempotencyBacklog(context.Background(), 0, time.Hour); err != nil || left() != keys-idempotencySlice {
+			t.Fatalf("left %d of %d expired keys with no time to spend, err %v", left(), keys, err)
+		}
+	})
+	t.Run("cancelled during a pause", func(t *testing.T) {
+		h, left := expiredKeysHub(t, keys)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- h.expireIdempotencyBacklog(ctx, 2*time.Hour, time.Hour) }()
+		for deadline := time.Now().Add(30 * time.Second); left() == keys && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil || left() != keys-idempotencySlice {
+				t.Fatalf("left %d of %d expired keys, err %v", left(), keys, err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("the pause ignored its context")
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		h, _ := expiredKeysHub(t, keys)
+		h.DB.Close()
+		if err := h.expireIdempotencyBacklog(context.Background(), time.Hour, time.Hour); err == nil {
+			t.Fatal("a failed slice reported success")
+		}
+	})
+}
