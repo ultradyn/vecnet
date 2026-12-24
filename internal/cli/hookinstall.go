@@ -1196,6 +1196,10 @@ func hookDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)
 // The backup carries the exact preimage and the expected postimage hash. A
 // rollback never overwrites changes made since installation, including modes.
 func (a *app) installCodexHooks(path, bin string, o opts) error {
+	if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
+		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+		return nil
+	}
 	return a.installCodexHooksExpected(path, bin, o, "")
 }
 

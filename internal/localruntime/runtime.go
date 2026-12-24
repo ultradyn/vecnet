@@ -21,6 +21,7 @@ import (
 
 	"github.com/XertroV/vecnet/connectors"
 	"github.com/XertroV/vecnet/internal/platform"
+	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
 // Options permits isolated installation and capability checks. A nil Getenv uses
@@ -32,6 +33,10 @@ type Options struct {
 	Run                         func(context.Context, string, ...string) ([]byte, error)
 	// Preview performs capability, ownership and conflict checks without writes or activation.
 	Preview bool
+	// Automatic marks a call the user did not ask for by name. It may replace an
+	// installed release only with a newer one, and otherwise returns a *KeptError.
+	// Preview ignores it.
+	Automatic bool
 }
 
 // Result describes successfully activated software, not delivery readiness.
@@ -46,6 +51,27 @@ type Result struct {
 // ErrPending means installation metadata exists but activation has not completed.
 // Read returns the previous applied result alongside this error, when available.
 var ErrPending = errors.New("managed delivery activation pending; retry repair")
+
+// KeptError reports that an Automatic call left the installed runtime alone.
+type KeptError struct {
+	// Installed is the recorded release that is not older than the running CLI.
+	// It has no version for a unit installed without a manifest.
+	Installed Result
+	Running   string
+	// Active is false when the service is not running or an activation is unfinished.
+	Active bool
+}
+
+func (e *KeptError) Error() string {
+	installed, running := e.Installed.Version, "this CLI is "+e.Running
+	switch installed {
+	case "":
+		installed = "a build with no recorded version"
+	case e.Running:
+		running = "this CLI is another build of " + e.Running
+	}
+	return "managed delivery runtime stays at " + installed + ": automatic maintenance only moves to a newer release, and " + running + "; to install this CLI's runtime, run `vecnet repair` with it"
+}
 
 const unitName = "vecnet-codex-delivery.service"
 const manifestName = "manifest.json"
@@ -177,6 +203,59 @@ func Installed(home string) bool {
 	return false
 }
 
+// kept describes m to a caller that must leave it alone. The digest is best
+// effort: it lets that caller recognize another build of its own version.
+func (m manifest) kept() Result {
+	r := m.result(false)
+	if b, e := os.ReadFile(filepath.Join(m.Release, platform.Exe("vecnet"))); e == nil {
+		r.BinarySHA256 = sum(b)
+	}
+	return r
+}
+
+// automaticKeeps returns the recorded release that an Automatic call must leave
+// alone, or nil. own recognizes the caller's release: it may always finish its
+// own pending activation, which an explicit move to an older release can leave.
+func automaticKeeps(version string, own func(*manifest) bool, old, pending *manifest) *manifest {
+	if pending != nil && own(pending) {
+		return nil
+	}
+	for _, m := range []*manifest{pending, old} {
+		if m != nil && !own(m) && !selfupdate.Newer(version, m.Version) {
+			return m
+		}
+	}
+	return nil
+}
+
+// AutomaticRefused reports, from recorded versions alone, that an Automatic
+// Ensure of this version would return a *KeptError. It runs and hashes nothing,
+// so it cannot tell two builds of one version apart. Unreadable metadata is not
+// a refusal: maintenance must run to report it. Always false on Windows, where
+// an open manifest makes another process's replacement of it fail.
+func AutomaticRefused(home, version string) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	h, e := homePath(home)
+	if e != nil {
+		return false
+	}
+	old, e := optionalManifest(h, manifestName)
+	if e != nil {
+		return false
+	}
+	pending, e := optionalManifest(h, pendingName)
+	if e != nil {
+		return false
+	}
+	if old == nil && pending == nil {
+		unit, e := readUnit(h)
+		return e == nil && legacyUnit(h, unit)
+	}
+	return automaticKeeps(version, func(m *manifest) bool { return m.Version == version }, old, pending) != nil
+}
+
 // Ensure stages immutable content-addressed software and reconciles its user
 // systemd unit or Windows per-user logon task. Capability and conflict checks
 // precede every installation write.
@@ -293,6 +372,17 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		return Result{}, e
 	}
 	release := filepath.Join(root(home), releaseDigest(o.Version, files))
+	if o.Automatic {
+		kept := &KeptError{Running: o.Version, Active: state["ActiveState"] == "active" && pending == nil}
+		if old == nil && pending == nil && len(current) > 0 {
+			kept.Installed.Unit = unitPath(home)
+			return Result{}, kept
+		}
+		if m := automaticKeeps(o.Version, func(m *manifest) bool { return m.Release == release }, old, pending); m != nil {
+			kept.Installed = m.kept()
+			return Result{}, kept
+		}
+	}
 	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(home), Node: o.Node}
 	unit := makeUnit(home, o.Node, release, true)
 	desired.UnitHash = sum(unit)

@@ -168,7 +168,9 @@ func (a *app) automaticEnrollment(profile string) localSetupResult {
 	return localSetupResult{State: "pending", Reason: "no saved enrollment intent; use explicit codex setup with the intended exact thread"}
 }
 
-func (a *app) ensureLocalRuntime(ctx context.Context) error {
+// ensureLocalRuntime installs this CLI's delivery runtime. An automatic call
+// never replaces a build that is not older; it returns *localruntime.KeptError.
+func (a *app) ensureLocalRuntime(ctx context.Context, automatic bool) error {
 	if a.localRuntime != nil {
 		return a.localRuntime(ctx)
 	}
@@ -179,7 +181,17 @@ func (a *app) ensureLocalRuntime(ctx context.Context) error {
 	if strings.HasSuffix(bin, ".test") || strings.HasSuffix(bin, ".test.exe") {
 		return usageErr("delivery runtime unavailable in test executable")
 	}
-	_, err = localruntime.Ensure(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv})
+	_, err = localruntime.Ensure(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv, Automatic: automatic})
+	return err
+}
+
+// Enrollment needs a running delivery runtime, not this copy's.
+func (a *app) ensureEnrollmentRuntime(ctx context.Context) error {
+	err := a.ensureLocalRuntime(ctx, true)
+	var kept *localruntime.KeptError
+	if errors.As(err, &kept) && kept.Active {
+		return nil
+	}
 	return err
 }
 func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
@@ -265,7 +277,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	worker.stderr = io.Discard
 	// Saved setup is addressed to this original root. It never follows the
 	// conversation that happens to run repair, and never passes --renew.
-	if err := worker.ensureLocalRuntime(ctx); err != nil {
+	if err := worker.ensureEnrollmentRuntime(ctx); err != nil {
 		return fail(err)
 	}
 	if err := worker.retireEmptyLegacySources(); err != nil {

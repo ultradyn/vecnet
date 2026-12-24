@@ -566,10 +566,17 @@ func launcherPublishCAS(root *launcherRoot, name string, old, new []byte) error 
 
 // repairLauncherArtifact never writes the registry. MAIN owns the per-project
 // registry CAS and only receives a refreshed artifact after verification.
-func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact) (done localArtifact, err error) {
+func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact) (localArtifact, error) {
+	return a.repairLauncherArtifactFor(projectRoot, artifact, false)
+}
+
+// errLauncherKept means automatic repair left the launcher of another build alone.
+var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
+
+func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
-		if err != nil {
+		if err != nil && err != errLauncherKept {
 			err = fmt.Errorf("managed launcher upgrade pending: %w", err)
 		}
 	}()
@@ -663,6 +670,11 @@ func (a *app) repairLauncherArtifact(projectRoot string, artifact localArtifact)
 	}
 	if err = launcherValidateMetadata(meta, artifact.Path); err != nil {
 		return done, err
+	}
+	if automatic {
+		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && meta.BinarySHA256 != localBinarySHA256 {
+			return done, errLauncherKept
+		}
 	}
 	if !launcherHasProject(meta.ProjectRoots, projectRoot) {
 		return done, errors.New("project root is not enrolled in this managed launcher")

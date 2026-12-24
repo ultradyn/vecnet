@@ -1,0 +1,431 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/XertroV/vecnet/internal/localruntime"
+)
+
+const localPolicyHooks = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/other/vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
+
+// localPolicyVersion runs the test as a CLI of the given version.
+func localPolicyVersion(t *testing.T, version string) {
+	t.Helper()
+	localSoftwareVersion()
+	previous := localVersion
+	localVersion = version
+	t.Cleanup(func() { localVersion = previous })
+}
+
+// localPolicyHook registers a hook file as another copy's installation.
+func localPolicyHook(t *testing.T, a *app, root, version string) string {
+	t.Helper()
+	path := filepath.Join(root, "hooks.json")
+	if err := cliFixtureWriteFile(path, []byte(localPolicyHooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifact(path, "codex-hooks", version, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func localPolicyReport(t *testing.T, a *app) localRepairReport {
+	t.Helper()
+	raw, err := a.readLocalState("repair-status.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report localRepairReport
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func TestBackgroundRepairOnlyMovesHooksToNewerRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, installed, running string
+		replaced                 bool
+	}{
+		{"newer release", "0.2.8", "0.2.9", true},
+		{"adopted hooks", "legacy", "0.2.9", true},
+		{"older release", "0.2.9", "0.2.3", false},
+		{"development build over a release", "0.2.9", "dev+0123456789abcdef", false},
+		{"release over a stamped build", "2026.1224.1405+7d14ca2f", "0.2.9", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			path := localPolicyHook(t, a, root, tc.installed)
+			before, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			localPolicyVersion(t, tc.running)
+			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.replaced {
+				if string(raw) == localPolicyHooks || after[0].AppliedVersion != tc.running {
+					t.Fatalf("newer release did not take over the hooks: %s %#v", raw, after)
+				}
+				return
+			}
+			if string(raw) != localPolicyHooks {
+				t.Fatalf("automatic repair replaced hooks of %s with %s: %s", tc.installed, tc.running, raw)
+			}
+			if string(mustLocalJSON(after)) != string(mustLocalJSON(before)) {
+				t.Fatalf("automatic repair changed the record of another build:\n%#v\n%#v", before, after)
+			}
+			if err := a.cmdLocalRepair(nil); err != nil {
+				t.Fatal(err)
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) == localPolicyHooks {
+				t.Fatalf("explicit repair did not take over the hooks: %s %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestBackgroundRepairLeavesHooksOfAnotherCopyOfThisVersion(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	other := filepath.Join(t.TempDir(), "vecnet")
+	if err := cliFixtureWriteFile(other, []byte("other copy"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	command, err := json.Marshal(codexHookWord(other) + " hook --client codex --event user-prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":` + string(command) + `,"timeout":5}]}]}}`
+	path := filepath.Join(root, "hooks.json")
+	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != hooks {
+		t.Fatalf("hooks moved between two copies of one version: %s %v", raw, err)
+	}
+	// A copy that is gone cannot run them.
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) == hooks {
+		t.Fatalf("hooks still call a deleted copy: %s %v", raw, err)
+	}
+}
+
+func TestLocalStartupDoesNotScheduleForRefusedCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name, reported, running string
+		otherBytes              bool
+		setup                   bool
+		starts                  int
+	}{
+		{"newer release", "0.2.8", "0.2.9", false, false, 1},
+		{"older release", "0.2.9", "0.2.3", false, true, 0},
+		{"same version with other bytes", "0.2.9", "0.2.9", true, true, 0},
+		{"development build", "0.2.9", "dev+0123456789abcdef", false, false, 0},
+		{"release after a stamped build", "2026.1224.1405+7d14ca2f", "0.2.9", false, false, 0},
+		// Nothing here belongs to another build's runtime, so saved setup proceeds.
+		{"development build with saved setup", "0.2.9", "dev+0123456789abcdef", false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Logical time: disk speed must not use up the 200ms startup budget.
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				localPolicyHook(t, a, root, tc.reported)
+				localPolicyVersion(t, tc.running)
+				digest := localBinarySHA256
+				if tc.otherBytes {
+					digest = strings.Repeat("a", 64)
+				}
+				// Old enough for the periodic check.
+				report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: tc.reported, BinarySHA256: digest, AttemptedAt: time.Now().Add(-time.Hour)}
+				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+					t.Fatal(err)
+				}
+				if tc.setup {
+					if err := a.saveLocalEnrollment(localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: "pending", UpdatedAt: time.Now()}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				a.localStartup([]string{"peers"})
+				if starts != tc.starts {
+					t.Fatalf("%s with an installation kept by %s started %d repairs, want %d", tc.running, tc.reported, starts, tc.starts)
+				}
+			})
+		})
+	}
+}
+
+// localPolicyRuntime installs a managed runtime of the given version without a
+// service manager.
+func localPolicyRuntime(t *testing.T, home, version string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("managed systemd runtime")
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(t.TempDir(), "vecnet")
+	if err := cliFixtureWriteFile(binary, []byte("installed"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch command := strings.Join(args, " "); {
+		case strings.Contains(command, "--version"):
+			return []byte("v22.18.0"), nil
+		case strings.Contains(command, " show "):
+			return []byte("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"), nil
+		}
+		return nil, nil
+	}
+	if _, err := localruntime.Ensure(t.Context(), localruntime.Options{Home: home, Binary: binary, Node: "/opt/node/bin/node", Version: version, Getenv: func(string) string { return "" }, Run: run}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Recorded versions cannot tell two builds of one version apart, so the runtime
+// decides under its own lock. The report it leaves is what stops the refused
+// copy from scheduling the same repair again.
+func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
+	a, root, home := localRegistryFixture(t)
+	path := localPolicyHook(t, a, root, "legacy")
+	localPolicyRuntime(t, home, "0.2.9")
+	localPolicyVersion(t, "0.2.9")
+	kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.2.9", BinarySHA256: hookDigest([]byte("installed"))}, Running: "0.2.9", Active: true}
+	a.localRuntime = func(context.Context) error { return kept }
+	starts := 0
+	a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+	startup := func() {
+		t.Helper()
+		// Logical time: disk speed must not use up the 200ms startup budget.
+		synctest.Test(t, func(t *testing.T) {
+			worker := *a
+			worker.ctx = t.Context()
+			worker.localStartup([]string{"peers"})
+		})
+	}
+	startup()
+	if starts != 1 {
+		t.Fatalf("started %d repairs before the runtime was asked, want 1", starts)
+	}
+	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+		t.Fatalf("refused copy went on to change hooks: %s %v", raw, err)
+	}
+	report := localPolicyReport(t, a)
+	if report.State != "ready" || report.Version != "0.2.9" || report.BinarySHA256 != hookDigest([]byte("installed")) || !strings.Contains(report.Reason, "vecnet repair") {
+		t.Fatalf("report does not name the build that is kept: %#v", report)
+	}
+	state := filepath.Dir(localRegistryInventory(home))
+	if err := os.Remove(filepath.Join(state, "repair-requested.json")); err != nil {
+		t.Fatal(err)
+	}
+	startup()
+	if starts != 1 {
+		t.Fatal("refused copy scheduled the same repair again")
+	}
+	if err := os.Remove(filepath.Join(state, "repair-status.json")); err != nil {
+		t.Fatal(err)
+	}
+	kept.Active = false
+	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	if report := localPolicyReport(t, a); report.State != "pending" {
+		t.Fatalf("a runtime that is not running was reported ready: %#v", report)
+	}
+	startup()
+	if starts != 1 {
+		t.Fatal("refused copy keeps retrying another build's unfinished activation")
+	}
+}
+
+func TestLocalStartupReadsInstalledRuntimeVersion(t *testing.T) {
+	a, _, home := localRegistryFixture(t)
+	localPolicyRuntime(t, home, "0.2.9")
+	synctest.Test(t, func(t *testing.T) {
+		starts := 0
+		a := *a
+		a.ctx = t.Context()
+		a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+		// No report exists yet, so only the runtime's own record can refuse.
+		localPolicyVersion(t, "0.2.3")
+		a.localStartup([]string{"peers"})
+		if starts != 0 {
+			t.Fatal("older copy scheduled a repair of a newer runtime")
+		}
+		localPolicyVersion(t, "0.3.0")
+		a.localStartup([]string{"peers"})
+		if starts != 1 {
+			t.Fatalf("newer copy started %d repairs of an older runtime", starts)
+		}
+	})
+}
+
+func TestEnrollmentAcceptsActiveRuntimeOfAnotherBuild(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	for _, active := range []bool{true, false} {
+		t.Run(map[bool]string{true: "active", false: "stopped"}[active], func(t *testing.T) {
+			f := newBindFixture(t)
+			if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.now = time.Now().UTC()
+			t.Chdir(t.TempDir())
+			f.env["CODEX_THREAD_ID"] = bindT1
+			f.bind("p", bindT1)
+			writeSetupStatus(t, f)
+			kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.3.0"}, Running: "0.2.9", Active: active}
+			a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return kept }}
+			intent, err := a.prepareLocalEnrollment("p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitEnrollmentFixture(t, a, intent, "peer_A")
+			got := a.reconcileLocalEnrollment(*intent)
+			if active && got.State != "ready" {
+				t.Fatalf("enrollment refused a running newer runtime: %#v", got)
+			}
+			if !active && (got.State != "pending" || got.Reason != kept.Error()) {
+				t.Fatalf("enrollment accepted a stopped runtime: %#v", got)
+			}
+		})
+	}
+}
+
+// Enrollment installs hooks as a side effect, so it follows the same rule.
+func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.now = time.Now().UTC()
+	project, err := canonicalCodexPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
+	newer := filepath.Join(t.TempDir(), "vecnet")
+	if err := cliFixtureWriteFile(newer, []byte("newer copy"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(project, ".codex/hooks.json")
+	if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.installCodexHooks(path, newer, opts{vals: map[string][]string{"write": {}}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifact(path, "codex-hooks", "0.3.0", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	enroll := func() []byte {
+		t.Helper()
+		intent, err := a.prepareLocalEnrollment("p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitEnrollmentFixture(t, a, intent, "peer_A")
+		if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" {
+			t.Fatalf("%#v", got)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if raw := enroll(); !bytes.Equal(raw, before) {
+		t.Fatalf("enrollment replaced hooks of a newer build: %s", raw)
+	}
+	if err := os.Remove(newer); err != nil {
+		t.Fatal(err)
+	}
+	if raw := enroll(); bytes.Equal(raw, before) {
+		t.Fatal("enrollment kept hooks that call a deleted copy")
+	}
+}
+
+func TestBackgroundRepairLeavesLauncherOfAnotherBuild(t *testing.T) {
+	for _, tc := range []struct {
+		name, running string
+		sameVersion   bool
+	}{{name: "older release", running: "0.0.1"}, {name: "same version with other bytes", sameVersion: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, a, root, art, state := launcherRepairFixture(t, true)
+			raw := launcherTestRead(t, art.Path)
+			var meta launcherManaged
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				t.Fatal(err)
+			}
+			if tc.sameVersion {
+				meta.BinarySHA256 = strings.Repeat("a", 64)
+			} else {
+				meta.Version = "0.2.9"
+			}
+			raw = launcherManagedJSON(meta)
+			if err := os.WriteFile(art.Path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.registerLocalArtifactForProject(root, art.Path, "launcher-profile", meta.Version, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.sameVersion {
+				localPolicyVersion(t, tc.running)
+			}
+			a.localLauncherTasks = nil
+			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(launcherTestRead(t, art.Path), raw) {
+				t.Fatal("automatic repair replaced the launcher of another build")
+			}
+			if commands := launcherTestRead(t, filepath.Join(state, "commands")); len(commands) != 0 {
+				t.Fatalf("automatic repair touched the launcher service: %s", commands)
+			}
+		})
+	}
+}

@@ -78,7 +78,21 @@ Help, inventory inspection and delivery internals do not recursively run setup.
 repair or changing files; `not_run` means no saved attempt exists.
 `repair` explicitly reconciles registered managed artifacts across projects and
 user-level targets, updates the managed runtime/private CLI and retries pending
-enrollments. Seeing a newer executable is distinct from successfully applying
+enrollments.
+
+Automatic maintenance only moves to a newer release. The managed runtime, hooks and
+launchers stay as they are when the CLI in use is an older release, a development
+build, another build of the installed version, or a release after a development build.
+Such a copy schedules no maintenance, and enrollment through it uses the installed
+runtime if that is running. `vecnet repair` installs the version you run it with,
+whatever is installed. Run it after a deliberate rollback, for example
+`npm install -g vecnet@OLDER_VERSION`, and when you change between development
+builds and releases. `vecnet repair --status` says when the CLI in use is not the one
+being maintained. CLI versions from before this rule do not follow it: one ordinary
+command with such a copy can still replace a newer runtime and hooks, so remove old
+copies.
+
+Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update
 command finishing does not prove all installations or sessions are ready.
 

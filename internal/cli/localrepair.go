@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/XertroV/vecnet/internal/buildinfo"
 	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/platform"
+	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
 var localVersionOnce sync.Once
@@ -96,11 +98,16 @@ func (a *app) localStartup(args []string) {
 		if known {
 			continue
 		}
-		if raw, err := readLocalHooks(path); err == nil && hasOwnedCodexHooks(raw, localBinary()) {
+		// Hooks that another copy keeps up to date are that copy's to register.
+		if raw, err := readLocalHooks(path); err == nil && hasOwnedCodexHooks(raw, localBinary()) && !codexHooksOfOtherCopy(raw, localBinary()) {
 			// Adoption belongs to the identity just observed. Rediscovering it
 			// runs Git twice inside the bounded foreground startup budget.
 			_ = worker.registerLocalArtifactForProject(p.Root, path, "codex-hooks", "legacy", time.Now())
 		}
+	}
+	last, lastErr := worker.lastLocalRepair()
+	if localRepairRefused(platform.Home(a.getenv), last) {
+		return
 	}
 	projects, err := worker.localProjects()
 	if err != nil {
@@ -112,20 +119,21 @@ func (a *app) localStartup(args []string) {
 			pending = true
 			break
 		}
-		if len(p.Artifacts) > 0 {
-			managed = true
-		}
+		mine := len(p.Artifacts) == 0
 		for _, art := range p.Artifacts {
 			if ctx.Err() != nil {
 				pending = true
 				break
 			}
+			if !localBuildReplaceable(art.Version) {
+				continue
+			}
+			mine, managed = true, true
 			if art.Version != localSoftwareVersion() {
 				pending = true
 			}
-
 		}
-		if p.Status == "pending" || p.Status == "deferred" {
+		if mine && (p.Status == "pending" || p.Status == "deferred") {
 			pending = true
 		}
 	}
@@ -150,9 +158,10 @@ func (a *app) localStartup(args []string) {
 	// The foreground reads bounded local metadata only. Complete file integrity
 	// checks run in repair; a periodic durable checkpoint catches same-version drift.
 	if managed {
-		raw, err := worker.readLocalState("repair-status.json")
-		var last localRepairReport
-		if err != nil || json.Unmarshal(raw, &last) != nil || last.State != "ready" || last.Version != localSoftwareVersion() || last.BinarySHA256 != localBinarySHA256 || time.Since(last.AttemptedAt) > 10*time.Minute || time.Since(last.AttemptedAt) < 0 {
+		age := time.Since(last.AttemptedAt)
+		// A fresh report by a build that cannot be ordered against this one is
+		// not taken over at once: two such copies would keep replacing it.
+		if lastErr != nil || last.State != "ready" || selfupdate.Newer(localSoftwareVersion(), last.Version) || age > 10*time.Minute || age < 0 {
 			pending = true
 		}
 	}
@@ -206,15 +215,23 @@ func (a *app) scheduleLocalRepair() {
 		}
 	}
 }
-func hasOwnedCodexHooks(raw []byte, bin string) bool {
+
+// codexHookOwner is one vecnet handler of a Codex hook file.
+type codexHookOwner struct {
+	binary  string
+	current bool // the shared, profile-free format
+}
+
+func codexHookOwners(raw []byte, bin string) []codexHookOwner {
 	root, err := parseJSONNode(raw)
 	if err != nil || root == nil || root.kind != '{' {
-		return false
+		return nil
 	}
 	hooks := root.member("hooks")
 	if hooks == nil || hooks.kind != '{' {
-		return false
+		return nil
 	}
+	var owners []codexHookOwner
 	for _, event := range codexHookEvents {
 		groups := hooks.member(event.key)
 		if groups == nil || groups.kind != '[' {
@@ -226,22 +243,135 @@ func hasOwnedCodexHooks(raw []byte, bin string) bool {
 				continue
 			}
 			for _, handler := range handlers.vals {
-				if codexOwnedHandler(handler, bin, event.name) {
-					return true
+				if !codexOwnedHandler(handler, bin, event.name) {
+					continue
 				}
+				command := handler.member("command").scalarString()
+				owner := codexHookOwner{current: strings.Contains(command, " hook --client codex --event ")}
+				command = strings.Replace(command, " hook --client codex --event ", " hook --profile generic --event ", 1)
+				if m := matchOwnedHook(command); m != nil {
+					owner.binary = hookOwnedBinary(m)
+				}
+				owners = append(owners, owner)
 			}
 		}
 	}
-	return false
+	return owners
+}
+func hasOwnedCodexHooks(raw []byte, bin string) bool { return len(codexHookOwners(raw, bin)) > 0 }
+
+// gone reports that the handler names an executable that no longer exists.
+func (o codexHookOwner) gone() bool {
+	if !filepath.IsAbs(o.binary) {
+		return false
+	}
+	st, err := os.Stat(o.binary)
+	return err != nil || !st.Mode().IsRegular()
+}
+
+// codexHooksOfOtherCopy reports that raw's vecnet handlers are up to date and
+// all run an existing vecnet other than bin.
+func codexHooksOfOtherCopy(raw []byte, bin string) bool {
+	owners := codexHookOwners(raw, bin)
+	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool {
+		return !o.current || o.binary == bin || !filepath.IsAbs(o.binary) || o.gone()
+	})
+}
+
+// enrollmentKeepsHooks reports that the hooks at path already work for an
+// enrollment and belong to a copy that this one must not replace unasked.
+func (a *app) enrollmentKeepsHooks(path, bin string) bool {
+	raw, err := readLocalHooks(path)
+	if err != nil {
+		return false
+	}
+	if path, err = platform.Canonical(path); err != nil {
+		return false
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		return false
+	}
+	for _, p := range projects {
+		for _, art := range p.Artifacts {
+			if art.Path != path {
+				continue
+			}
+			if !localBuildReplaceable(art.Version) {
+				owners := codexHookOwners(raw, bin)
+				return len(owners) > 0 && !slices.ContainsFunc(owners, codexHookOwner.gone)
+			}
+			if selfupdate.Newer(localSoftwareVersion(), art.Version) {
+				return false
+			}
+		}
+	}
+	return codexHooksOfOtherCopy(raw, bin)
+}
+
+// localBuildReplaceable reports whether automatic maintenance by this CLI may
+// maintain something that a build of this version installed: its own version, an
+// older release, or hooks adopted without a known version.
+func localBuildReplaceable(version string) bool {
+	return version == "legacy" || version == localSoftwareVersion() || selfupdate.Newer(localSoftwareVersion(), version)
+}
+
+// localRepairRefused reports that the installed software belongs to a build
+// that automatic maintenance by this CLI must leave alone. last is the zero
+// report when none is saved.
+func localRepairRefused(home string, last localRepairReport) bool {
+	version := localSoftwareVersion()
+	// Without a digest the report may be this copy's own.
+	if last.Version == version && last.BinarySHA256 != "" && last.BinarySHA256 != localBinarySHA256 || selfupdate.Newer(last.Version, version) {
+		return true
+	}
+	if !localRuntimePresent(home) {
+		return false
+	}
+	return last.Runtime != nil && !localBuildReplaceable(last.Runtime.Version) || localruntime.AutomaticRefused(home, version)
+}
+func (a *app) lastLocalRepair() (localRepairReport, error) {
+	var last localRepairReport
+	raw, err := a.readLocalState("repair-status.json")
+	if err == nil {
+		err = json.Unmarshal(raw, &last)
+	}
+	if err != nil {
+		return localRepairReport{}, err
+	}
+	return last, nil
+}
+
+// reportKeptRuntime records the build that keeps the runtime. Its version and
+// digest stop this copy from scheduling the same repair again.
+func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
+	report := localRepairReport{localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
+	if !kept.Active {
+		report.State = "pending"
+	}
+	if _, err := localruntime.Read(platform.Home(a.getenv)); err != nil && kept.Active {
+		report.State, report.Reason = "pending", report.Reason+"; the installed runtime cannot be verified: "+err.Error()
+	}
+	return a.writeLocalState("repair-status.json", mustLocalJSON(report))
 }
 func (a *app) repairLocalProjects() error { return a.repairLocalProjectsAfterRuntime(nil) }
 func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
+	return a.repairRegisteredProjects(runtimeErr, false)
+}
+
+// An automatic pass leaves artifacts of a build it may not replace, and their
+// project records, exactly as they are.
+func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
 	projects, err := a.localProjects()
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, p := range projects {
+		if automatic && len(p.Artifacts) > 0 && !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return localBuildReplaceable(art.Version) }) {
+			continue
+		}
 		status, why := "ready", ""
 		completed := map[string]localArtifactRepair{}
 		if st, e := os.Stat(p.Root); e != nil || !st.IsDir() {
@@ -255,12 +385,16 @@ func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
 				if a.ctx.Err() != nil {
 					return a.ctx.Err()
 				}
+				if automatic && !localBuildReplaceable(art.Version) {
+					completed[art.Path] = localArtifactRepair{Before: art, After: art}
+					continue
+				}
 				if art.Kind == "launcher-profile" {
 					worker := *a
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
-					done, e := worker.repairLauncherArtifact(p.Root, art)
-					if e != nil {
+					done, e := worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					if e != nil && e != errLauncherKept {
 						status, why = "pending", e.Error()
 					} else {
 						completed[art.Path] = localArtifactRepair{Before: art, After: done}
@@ -289,6 +423,10 @@ func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
 				if e != nil || filepath.Clean(resolved) != filepath.Clean(art.Path) {
 					status = "deferred"
 					why = "managed hook path changed or is a symlink"
+					continue
+				}
+				if automatic && art.Version == localSoftwareVersion() && codexHooksOfOtherCopy(raw, localBinary()) {
+					completed[art.Path] = localArtifactRepair{Before: art, After: art}
 					continue
 				}
 				worker := *a
@@ -349,6 +487,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if err := json.Unmarshal(raw, &report); err != nil {
 			return err
 		}
+		if localRepairRefused(platform.Home(a.getenv), report) {
+			fmt.Fprintf(a.stderr, "vecnet: this CLI (%s) is not known to be newer than the installed software, so automatic maintenance leaves that alone; run `vecnet repair` to install this CLI's version\n", localSoftwareVersion())
+		}
 		if a.json {
 			return a.emitValue(report)
 		}
@@ -382,12 +523,24 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	defer unlock()
 	a = &worker
+	automatic := o.has("background")
+	if automatic {
+		// An explicit repair, or one by a newer copy, may have run since this
+		// one was scheduled.
+		if last, _ := a.lastLocalRepair(); localRepairRefused(platform.Home(a.getenv), last) {
+			return nil
+		}
+	}
 	var failures []error
 	var runtimeErr error
 	// A stopped legacy launcher may coexist with an installed standalone runtime.
 	// Ensure checks live service conflicts before upgrading the actual managed runtime.
 	if localRuntimePresent(platform.Home(a.getenv)) {
-		runtimeErr = a.ensureLocalRuntime(a.ctx)
+		runtimeErr = a.ensureLocalRuntime(a.ctx, automatic)
+		var kept *localruntime.KeptError
+		if errors.As(runtimeErr, &kept) {
+			return a.reportKeptRuntime(kept)
+		}
 		if runtimeErr == nil {
 			if config, err := configPath(a.getenv); err == nil {
 				if _, err := os.Stat(config); err == nil {
@@ -409,7 +562,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
 	}
-	if err := a.repairLocalProjectsAfterRuntime(runtimeErr); err != nil {
+	if err := a.repairRegisteredProjects(runtimeErr, automatic); err != nil {
 		failures = append(failures, err)
 	}
 	if err := a.retryLocalEnrollments(); err != nil {
@@ -651,7 +804,8 @@ func (a *app) finishLocalProjectRepair(root string, completed map[string]localAr
 		}
 		current.Status = status
 		current.Error = why
-		if status == "ready" && len(current.Artifacts) > 0 {
+		// An artifact left to another build keeps the project's applied version too.
+		if status == "ready" && len(current.Artifacts) > 0 && !slices.ContainsFunc(current.Artifacts, func(artifact localArtifact) bool { return artifact.Version != localSoftwareVersion() }) {
 			current.LastMigration = localSoftwareVersion()
 			current.AppliedVersion = localSoftwareVersion()
 			var digests strings.Builder

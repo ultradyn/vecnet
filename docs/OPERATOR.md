@@ -401,7 +401,7 @@ Only after that does the hub restart. It drains the same way as for a signal: it
 
 The card reports progress (checking, installing, verifying, restarting). It then watches for up to 2 minutes: **Restarting into 0.2.7…** while the hub is away, **Updated to 0.2.7** once the new process answers, or **Update not confirmed** if the new version has not answered by then. If npm fails or times out, or the result fails verification, the job ends **failed** and nothing restarts. The hub keeps running the old version, and the message says how to reinstall. Details are in the hub log.
 
-**No fallback copy.** npm replaces the package in place, and the hub keeps no copy of the previous binary. If verification fails after npm has already replaced the files, the running hub is unaffected, but its next start runs whatever npm left. Reinstall the version named in the message (`npm install -g vecnet@<version>`), or the previous one, before restarting.
+**No fallback copy.** npm replaces the package in place, and the hub keeps no copy of the previous binary. If verification fails after npm has already replaced the files, the running hub is unaffected, but its next start runs whatever npm left. Reinstall the version named in the message (`npm install -g vecnet@<version>`), or the previous one, before restarting. If this machine also runs vecnet's managed delivery runtime, going back to an older version needs `vecnet repair` as well: automatic maintenance only moves to newer releases.
 
 ## Hub notices
 
