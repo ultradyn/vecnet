@@ -612,6 +612,48 @@ func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
 	}
 }
 
+// localPolicyTemporary runs the test as a CLI in the shared temporary directory,
+// in a process that has a TMPDIR of its own.
+func localPolicyTemporary(t *testing.T) {
+	t.Helper()
+	t.Setenv("TMPDIR", "/opt/agent-1")
+	previous := localExecutable
+	localExecutable = func() (string, error) { return "/tmp/x1/vecnet", nil }
+	t.Cleanup(func() { localExecutable = previous })
+}
+
+func TestRepairFromSharedTemporaryDirectoryLeavesHooks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no shared temporary directory")
+	}
+	a, root, _ := localRegistryFixture(t)
+	hooks := localPolicyCopyHooks(t)
+	path := filepath.Join(root, "hooks.json")
+	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifact(path, "codex-hooks", "0.2.9", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.3.0")
+	localPolicyTemporary(t)
+	synctest.Test(t, func(t *testing.T) {
+		worker := *a
+		worker.ctx = t.Context()
+		worker.localRepairStart = func(*exec.Cmd) error {
+			t.Error("scheduled a repair that must leave the hooks alone")
+			return nil
+		}
+		worker.localStartup([]string{"peers"})
+	})
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != hooks {
+		t.Fatalf("hooks moved off the installed copy: %s %v", raw, err)
+	}
+}
+
 func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, root, _ := localRegistryFixture(t)

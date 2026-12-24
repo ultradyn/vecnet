@@ -130,14 +130,36 @@ func defaultBin(exe string) (bin, warning string) {
 	if err != nil {
 		return "vecnet", "cannot resolve executable; using vecnet from PATH"
 	}
-	rel, err := filepath.Rel(os.TempDir(), absolute)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if inTemporary(absolute) {
 		return "vecnet", "executable is temporary; using vecnet from PATH"
 	}
 	if inWorktree(absolute) {
 		return absolute, worktreeBinWarning
 	}
 	return absolute, ""
+}
+
+// inTemporary recognizes places that are emptied without notice: temporary
+// directories and npm's cache of packages that npx runs. The shared /tmp counts
+// for a process with its own TMPDIR too; macOS keeps it in /private/tmp.
+func inTemporary(path string) bool {
+	if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "_npx") {
+		return true
+	}
+	dirs := []string{os.TempDir()}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, "/tmp", "/private/tmp")
+	}
+	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })
+}
+
+// hookPathBelow reports whether path is in dir, as written or with symlinks resolved.
+func hookPathBelow(path, dir string) bool {
+	below := func(path, dir string) bool {
+		rel, err := filepath.Rel(dir, path)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return below(path, dir) || below(hookResolvePath(path), hookResolvePath(dir))
 }
 
 const worktreeBinWarning = "executable is in a worktree; the path will disappear when the worktree is cleaned up"
@@ -256,7 +278,7 @@ func (a *app) cmdHookInstall(args []string) error {
 			a.warn("%s", worktreeBinWarning)
 		}
 	} else {
-		exe, err := os.Executable()
+		exe, err := localExecutable()
 		if err != nil {
 			return err
 		}

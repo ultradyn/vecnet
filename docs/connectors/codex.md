@@ -96,8 +96,9 @@ command with such a copy can still replace a newer runtime and hooks, so remove 
 copies.
 
 Repair never points registered hooks at a build that will disappear: one under the
-temporary directory, under `.worktrees/` or `.claude/worktrees/`, or below a directory
-with a `.git` file, as in any linked git worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved enrollments
+temporary directory or `/tmp`, in npm's cache for `npx`, under `.worktrees/` or
+`.claude/worktrees/`, or below a directory with a `.git` file, as in any linked git
+worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved enrollments
 alone. An explicit repair with it still updates the managed runtime, which keeps a
 private copy, and reports hooks that need the installed CLI. If hooks call a
 development build that you have since deleted, run `vecnet repair` with the installed
