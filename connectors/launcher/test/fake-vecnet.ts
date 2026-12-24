@@ -7,7 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 // Every path comes from the test's private environment; no home defaults.
 const file = process.env.FAKE_VECNET_PLAN;
 if (!file) throw new Error('fake vecnet requires a plan');
-const read = () => JSON.parse(readFileSync(file, 'utf8'));
+// Faults and wakes kept beside the plan leave the engine's config signature alone.
+const read = () => {
+  const p = JSON.parse(readFileSync(file, 'utf8')), beside = p.trace + '.beside';
+  return existsSync(beside) ? { ...p, ...JSON.parse(readFileSync(beside, 'utf8')) } : p;
+};
 const plan = read(), argv = process.argv.slice(2);
 const acknowledge = (data: object) => appendFileSync(plan.trace, JSON.stringify({ ...data, ack: true }) + '\n');
 appendFileSync(plan.trace, JSON.stringify({ argv, env: process.env }) + '\n');
@@ -81,8 +85,9 @@ if (argv.includes('codex') && argv.includes('verify')) {
       process.stdout.write(JSON.stringify({ type: 'watch_stopped', cursor: '', at: '', data: { text: 'not reconnecting: hub answered HTTP ' + p.watchStop, status: p.watchStop } }) + '\n', () => process.exit(2));
       return;
     }
-    for (const e of (p.events ?? []).slice(seen)) process.stdout.write(JSON.stringify(e) + '\n');
-    seen = (p.events ?? []).length;
+    for (const e of p.events.slice(seen)) process.stdout.write(JSON.stringify(e) + '\n');
+    if (p.events.length > seen) acknowledge({ watchSeen: p.events.length });
+    seen = p.events.length;
     if (revision !== p.revision) {
       revision = p.revision;
       const published = revision;

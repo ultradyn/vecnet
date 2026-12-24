@@ -40,7 +40,7 @@ function checkRequests(requests: typeof allRequests) {
     if (r.method === 'thread/resume') assert.deepEqual(r.params, { threadId: threadId, excludeTurns: true });
   }
 }
-type TraceRecord = { argv: string[]; env: Record<string, string>; ack?: boolean; watchRevision?: number; hookClaimed?: string; guardReady?: string; guardFinished?: string };
+type TraceRecord = { argv: string[]; env: Record<string, string>; ack?: boolean; watchRevision?: number; hookClaimed?: string; watchSeen?: number; guardReady?: string; guardFinished?: string };
 function parseTraceRecords(text: string): TraceRecord[] {
   // A concurrent append may expose an incomplete suffix. Retry that suffix on
   // the next full-file read; malformed newline-terminated records must throw.
@@ -74,12 +74,15 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   writeFileSync(trace, ''); writeFileSync(claims, '{}');
   const authorityPath = join(dir, '.local', 'state', 'vecnet', 'codex', 'bindings.json');
   mkdirSync(dirname(authorityPath), { recursive: true });
-  const save = () => {
+  const saveAuthority = () => {
     if (plan.owner) writeFileSync(authorityPath, JSON.stringify({ version: 1, bindings: [{
       profile: plan.owner.profile, as: plan.owner.as, hub: plan.owner.hub, caller: plan.owner.caller,
       config_path: plan.owner.configPath, codex_home: plan.owner.codexHome, thread_id: plan.owner.threadId, generation: plan.owner.generation,
       created_at: new Date(binding.createdAt).toISOString(), expires_at: new Date(binding.expiresAt).toISOString(),
     }] }), { mode: 0o600 });
+  };
+  const save = () => {
+    saveAuthority();
     plan.revision++; writeFileSync(config + '.next', JSON.stringify(plan)); renameSync(config + '.next', config); }; save();
   const bin = join(dir, 'vecnet');
   writeFileSync(bin, `#!/bin/sh\nexport FAKE_VECNET_PLAN=\"$VECNET_CONFIG\"\nexec '${process.execPath}' '${fileURLToPath(new URL('./fake-vecnet.ts', import.meta.url))}' "$@"\n`, { mode: 0o700 });
@@ -166,8 +169,9 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   if (options.refusedVersion) await eventually(() => engine.state() === 'refused_version');
   else if (options.unreachable) await eventually(() => engine.state() === 'unreachable');
   else await loaded();
-  return { fake, clock, log, kv, plan, save, binding, deps, records, hooks, releases, sends, rows, tick, wake, loaded, sync,
+  return { fake, clock, log, kv, plan, save, saveAuthority, binding, deps, records, hooks, releases, sends, rows, tick, wake, loaded, sync,
     get engine() { return engine; }, get opens() { return opens; }, disconnect() { current!.close(); },
+    async relaunch() { await engine.stop(); engine = makeEngine(); watching = true; engine.start(); },
     async restart() { await engine.stop(); save(); engine = makeEngine(); watching = true; engine.start(); await loaded(); } };
 }
 const active = { type: 'active', activeFlags: [] };
