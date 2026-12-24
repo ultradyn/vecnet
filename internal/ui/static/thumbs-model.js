@@ -3,7 +3,8 @@
 // Attachments are untrusted (PROTOCOL §14.2): a thumbnail is fetched only for
 // a declared raster type of at most 10 MiB or SVG of at most 2 MiB with hosted
 // bytes. Served types/sizes are checked too; SVG is rasterized off-DOM first.
-// Only raster object URLs may be handed to the view.
+// Only raster object URLs may be handed to the view: a small copy for the
+// thread, since a decoded original takes megabytes, and the original for the viewer.
 
 import { mayWork, retryIn } from './avatar-model.js';
 
@@ -37,14 +38,18 @@ export function eligible(att, hosted) {
 // after a failure that may pass (mayWork). It calls onReady when a settled
 // fetch changed what state() says, so the view can draw again. broken(sha256)
 // marks an image that failed to decode; release() revokes every URL it made.
-export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
-  const entries = new Map(); // sha256 -> { state: loading|ok|chip, url, tries, timer }
+// rasterize turns an SVG and shrink any raster image into PNG bytes. full() is
+// a URL of the image as it came (an SVG's raster), until drop() revokes it.
+export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => {} }) {
+  const entries = new Map(); // sha256 -> { state: loading|ok|chip, url, blob, tries, timer }
+  const fulls = new Set();
   const stats = { fetches: 0, created: 0, revoked: 0 };
   const controller = new AbortController();
   let dead = false;
 
   const revoke = e => {
-    if (!e || !e.url) return;
+    e.blob = null;
+    if (!e.url) return;
     URL.revokeObjectURL(e.url);
     e.url = null;
     stats.revoked++;
@@ -65,13 +70,14 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
         // never escape through this cache, even on a failed conversion.
         if (!blob || essence(blob.type) !== 'image/png') throw new Error('not PNG');
       }
-      if (blob && rasterType(blob.type) && fits(blob.size)) {
-        e.url = URL.createObjectURL(blob);
-        stats.created++;
-        e.state = 'ok';
-      } else {
-        e.state = 'chip';
-      }
+      if (!blob || !rasterType(blob.type) || !fits(blob.size)) throw new Error('not an image');
+      const small = await shrink(blob);
+      if (dead) return;
+      if (!small || essence(small.type) !== 'image/png') throw new Error('not PNG');
+      e.url = URL.createObjectURL(small);
+      stats.created++;
+      e.blob = blob;
+      e.state = 'ok';
     }).catch(err => {
       if (dead) return;
       e.state = 'chip';
@@ -83,11 +89,26 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
     if (dead || !eligible(att, hosted)) return NONE;
     let e = entries.get(att.sha256);
     if (!e) {
-      e = { state: 'loading', url: null, tries: 0, timer: 0 };
+      e = { state: 'loading', url: null, blob: null, tries: 0, timer: 0 };
       entries.set(att.sha256, e);
       fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, e);
     }
     return { state: e.state, url: e.state === 'ok' ? e.url : null };
+  }
+
+  function full(sha) {
+    const e = entries.get(sha);
+    if (dead || !e || !e.blob) return null;
+    const url = URL.createObjectURL(e.blob);
+    stats.created++;
+    fulls.add(url);
+    return url;
+  }
+
+  function drop(url) {
+    if (!fulls.delete(url)) return;
+    URL.revokeObjectURL(url);
+    stats.revoked++;
   }
 
   function broken(sha) {
@@ -102,8 +123,9 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
     dead = true;
     controller.abort();
     for (const e of entries.values()) { clearTimeout(e.timer); revoke(e); }
+    fulls.forEach(drop);
     entries.clear();
   }
 
-  return { eligible, state, broken, release, stats };
+  return { eligible, state, full, drop, broken, release, stats };
 }

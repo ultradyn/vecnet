@@ -63,9 +63,28 @@ export async function rasterizeSVG(blob, timeoutMs = 5000) {
   }
 }
 
+// shrink draws the image to fit twice the 240 by 180 box of a thumbnail (for
+// dense screens), never larger than it is. An animated GIF becomes its first frame.
+export async function shrink(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scale = Math.min(1, 480 / bitmap.width, 360 / bitmap.height);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no canvas');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+  } finally {
+    bitmap.close();
+  }
+}
+
 export function createThumbs({ api, onReady = () => {} }) {
   let dead = false, viewer = null;
-  const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, onReady: () => { if (!dead) onReady(); } });
+  const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, shrink, onReady: () => { if (!dead) onReady(); } });
 
   // A decode error is the last check: bytes typed as an image that are not one.
   function broken(sha) {
@@ -96,12 +115,12 @@ export function createThumbs({ api, onReady = () => {} }) {
   // outside the image close it; focus goes back to the thumbnail, or to the
   // same image's thumbnail when a redraw has replaced it meanwhile.
   function open(att, opener, hosted) {
-    const st = cache.state(att, hosted);
-    if (dead || st.state !== 'ok') return;
+    const url = cache.state(att, hosted).state === 'ok' && cache.full(att.sha256);
+    if (!url) return;
     close();
     const host = opener && opener.closest && opener.closest('[id]'), msgId = host ? host.id : '';
     const label = clean(att.name || 'image');
-    const img = h('img', { src: st.url, alt: label, draggable: 'false' });
+    const img = h('img', { src: url, alt: label, draggable: 'false' });
     img.addEventListener('error', () => { close(); broken(att.sha256); }, { once: true });
     const dlg = h('dialog', { class: 'viewer', 'aria-label': label },
       h('figure', {}, img, h('figcaption', {}, h('span', { class: 'nm', text: label }), h('span', { class: 'sz', text: bytes(att.size) }))),
@@ -111,6 +130,7 @@ export function createThumbs({ api, onReady = () => {} }) {
     dlg.addEventListener('click', e => { if (e.target === dlg || e.target === dlg.firstElementChild) close(); });
     dlg.addEventListener('close', () => {
       dlg.remove();
+      cache.drop(url);
       if (viewer && viewer.dlg === dlg) viewer = null;
       if (dead) return;
       let back = opener && opener.isConnected ? opener : null;

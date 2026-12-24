@@ -126,13 +126,16 @@ export class El {
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
   focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
   scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; }
+  // A canvas: enough for a thumbnail's small copy.
+  getContext() { return { drawImage() {} }; }
+  toBlob(fn, type) { fn(new Blob(['small'], { type })); }
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
 }
 
 // installDom puts the globals the view needs in place and returns what a test
 // drives: the observers made so far, and restore().
 export function installDom({ focused = true } = {}) {
-  const names = ['document', 'window', 'innerHeight', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame', 'getComputedStyle'];
+  const names = ['document', 'window', 'innerHeight', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame', 'getComputedStyle', 'createImageBitmap'];
   const before = names.map(n => [n, Object.getOwnPropertyDescriptor(globalThis, n)]);
   const observers = [];
   const listeners = new Map();
@@ -158,6 +161,7 @@ export function installDom({ focused = true } = {}) {
     unobserve(el) { this.targets.delete(el); }
     disconnect() { this.targets.clear(); }
   });
+  set('createImageBitmap', async () => ({ width: 1920, height: 1200, close() {} }));
   set('requestAnimationFrame', fn => setTimeout(() => fn(Date.now()), 0));
   set('getComputedStyle', () => ({ lineHeight: '16', fontSize: '12', display: 'block' }));
   return {

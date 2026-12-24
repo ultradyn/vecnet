@@ -111,7 +111,6 @@ try {
     await page.evaluate(id => { location.hash = `#thread/${id}`; }, thr);
     const peer = msgEl(peerMsg.message_id);
     await peer.locator('.txt', { hasText: peerText }).waitFor();
-    // The fake PNG is briefly an <img> too, until its decode error: pick the real one by hash.
     const thumb = peer.locator(`button.thumb[data-sha="${pngUp.sha256}"] img`);
     await thumb.waitFor();
     assert(await imgLoaded(thumb), 'the peer PNG did not decode inline');
@@ -125,7 +124,7 @@ try {
       assert(await imgLoaded(img), 'SVG thumbnail did not decode');
       const info = await img.evaluate(async el => ({ src: el.src, type: window.__urlBlobs.get(el.src)?.type, w: el.naturalWidth, h: el.naturalHeight }));
       assert(info.src.startsWith('blob:') && info.type === 'image/png', 'SVG reached the DOM without rasterization: ' + JSON.stringify(info));
-      assert(info.w > 0 && info.h > 0 && Math.max(info.w, info.h) >= 480 && Math.max(info.w, info.h) <= 2048, 'SVG raster dimensions not bounded: ' + JSON.stringify(info));
+      assert(info.w > 0 && info.h > 0 && (info.w === 480 || info.h === 360) && info.w <= 480 && info.h <= 360, 'the SVG thumbnail is not drawn for its box: ' + JSON.stringify(info));
       assert(blobGets(up.sha256) === 1, 'SVG was not fetched exactly once');
     }
     const svgThumb = peer.locator(`button.thumb[data-sha="${svgUp.sha256}"]`);
@@ -134,12 +133,13 @@ try {
     await svgViewer.waitFor();
     assert(await imgLoaded(svgViewer.locator('img')), 'SVG viewer did not decode');
     assert(await svgViewer.locator('img').evaluate(async el => window.__urlBlobs.get(el.src)?.type) === 'image/png', 'viewer exposed SVG bytes');
+    assert(await svgViewer.locator('img').evaluate(el => el.naturalWidth) === 480, 'the SVG viewer shows the thumbnail, not the full raster');
     await shot('att04-svg-viewer');
     await page.keyboard.press('Escape');
     await svgViewer.waitFor({ state: 'detached' });
     // HTML typed as PNG still fails decoding and falls back.
     await peer.locator('.att', { hasText: 'preview.png' }).waitFor();
-    await peer.locator(`button.thumb[data-sha="${fakeUp.sha256}"]`).waitFor({ state: 'detached' });
+    assert(await peer.locator(`button.thumb[data-sha="${fakeUp.sha256}"]`).count() === 0, 'HTML typed as PNG became an image');
     const named = peer.locator('.att', { hasText: 'gnp.exe' });
     await named.waitFor();
     assert(await peer.locator('button.thumb').count() === 3, 'PNG and both SVGs should be thumbnails');
@@ -156,7 +156,8 @@ try {
     assert(nm.bidi === 'isolate', `the attachment name is not bidi-isolated: ${nm.bidi}`);
     assert(await page.locator('iframe, object, embed, a[href^="blob:"]').count() === 0, 'an attachment became a frame, an object or a blob link');
     // Transient SVG URLs are private to detached Images and already revoked.
-    // All DOM image sources are raster URLs; fake PNG is revoked on decode error.
+    // All DOM image sources are raster URLs; the fake PNG never gets one, and
+    // the viewer's went when it closed.
     await page.waitForFunction(n => window.__urls.revoked.length >= n, 3);
     let u = await urls();
     assert(u.made.filter(m => m.type === 'image/svg+xml').length === 2, 'expected two transient SVG URLs');
@@ -195,6 +196,32 @@ try {
     assert(await page.evaluate(() => window.__noReload === true), 'the page reloaded');
     assert(await ta.inputValue() === draft, 'the near-miss drop lost the draft');
     assert(await page.locator('.composer .up-chip').count() === 0, 'a near-miss drop attached the file');
+
+    // A large picture: the thread draws a copy sized for its box, the viewer the
+    // original, whose URL goes when it closes. An animated GIF is a still copy.
+    const wide = await upload(png(1600, 900, (x, y) => (x < 800) === (y < 450) ? hex('#4f46e5') : hex('#0b1020')), 'image/png');
+    const tall = await upload(png(300, 1500, (x, y) => (y % 100 < 50 ? hex('#fbbf24') : hex('#151c33'))), 'image/png');
+    const gifUp = await upload(Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'), 'image/gif');
+    const bigMsg = await api('POST', '/v1/messages', { idempotency_key: 'att-thread-big', thread_id: thr, priority: 'hold', content: { text: 'Large pictures.' },
+      attachments: [[wide, 'image/png', 'wide.png'], [tall, 'image/png', 'tall.png'], [gifUp, 'image/gif', 'dot.gif']].map(([up, media_type, name]) => ({ sha256: up.sha256, size: up.size, media_type, name })) }, 'codex');
+    const big = up => msgEl(bigMsg.message_id).locator(`button.thumb[data-sha="${up.sha256}"]`);
+    for (const [up, w, h] of [[wide, 480, 270], [tall, 72, 360], [gifUp, 1, 1]]) {
+      await big(up).locator('img').waitFor();
+      assert(await imgLoaded(big(up).locator('img')), 'a large picture did not decode');
+      const got = await big(up).locator('img').evaluate(el => [el.naturalWidth, el.naturalHeight]);
+      assert(got.join() === [w, h].join(), `a thumbnail is ${got}, not ${[w, h]}`);
+    }
+    await shot('att04-thread-large');
+    await big(wide).click();
+    const bigViewer = page.locator('dialog.viewer[open] img');
+    assert(await imgLoaded(bigViewer), 'the large picture did not open');
+    const opened = await bigViewer.evaluate(el => ({ url: el.src, w: el.naturalWidth, h: el.naturalHeight, size: window.__urlBlobs.get(el.src).size }));
+    assert(opened.w === 1600 && opened.h === 900 && opened.size === wide.size, 'the viewer does not show the original: ' + JSON.stringify(opened));
+    await shot('att04-large-viewer');
+    await page.keyboard.press('Escape');
+    await bigViewer.waitFor({ state: 'detached' });
+    await page.waitForFunction(u => window.__urls.revoked.includes(u), opened.url);
+    assert(blobGets(wide.sha256) === 1, 'opening a picture fetched it again');
 
     // Leaving the thread revokes its URLs; returning fetches again.
     await page.evaluate(() => { location.hash = '#inbox'; });
@@ -440,5 +467,5 @@ try {
     assert(dialogs === 0, 'an attachment ran script');
     assert(await page.evaluate(() => window.__domImageSources.length > 0 && window.__domImageSources.every(src => window.__urlBlobs.get(src)?.type !== 'image/svg+xml')), 'an SVG object URL ever entered the DOM');
   });
-  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
+  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
 } finally { await cleanBuild(); }

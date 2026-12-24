@@ -35,11 +35,12 @@ function fakeURL() {
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-function setup(rasterize) {
-  const api = fakeApi(), URL = fakeURL();
+const small = () => new Blob(['small'], { type: 'image/png' });
+function setup(rasterize, shrink = async () => small()) {
+  const api = fakeApi(), URL = fakeURL(), shrunk = [];
   let ready = 0;
-  const cache = createThumbCache({ api, URL, rasterize, onReady: () => { ready++; } });
-  return { api, URL, cache, ready: () => ready };
+  const cache = createThumbCache({ api, URL, rasterize, shrink: blob => { shrunk.push(blob); return shrink(blob); }, onReady: () => { ready++; } });
+  return { api, URL, cache, shrunk, ready: () => ready };
 }
 
 test('unsupported declared types → not eligible, no fetch', async () => {
@@ -225,7 +226,7 @@ test('a fetch that settles after two state() calls ends ok and calls onReady onc
   const st = cache.state(a);
   assert.equal(st.state, 'ok');
   assert.equal(st.url, URL.created[0].url);
-  assert.equal(URL.created[0].type, 'image/webp; q=1');
+  assert.equal(URL.created[0].type, 'image/png');
   assert.equal(ready(), 1);
   cache.state(a);
   await tick();
@@ -263,12 +264,64 @@ test('release revokes every URL created', async () => {
   assert.equal(URL.revoked.length, 3, 'a second release revoked again');
 });
 
+test('the thumbnail is the small copy, and the viewer gets the bytes as they came', async () => {
+  const { api, URL, cache, shrunk } = setup();
+  const original = new Blob(['a large original'], { type: 'image/gif' });
+  assert.equal(cache.full(sha('a')), null, 'nothing to show yet');
+  cache.state(att('a', { media_type: 'image/gif' }));
+  assert.equal(cache.full(sha('a')), null, 'still loading');
+  api.settle(sha('a'), original);
+  await tick();
+  assert.deepEqual(shrunk, [original]);
+  const { url } = cache.state(att('a', { media_type: 'image/gif' }));
+  assert.deepEqual(URL.created, [{ url, type: 'image/png', size: 5 }]);
+  const full = cache.full(sha('a'));
+  assert.deepEqual(URL.created[1], { url: full, type: 'image/gif', size: original.size });
+  assert.equal(api.calls.length, 1, 'opening it asked the hub again');
+  // Closing the viewer lets the original go; the thumbnail stays.
+  cache.drop(full);
+  cache.drop(full);
+  assert.deepEqual(URL.revoked, [full]);
+  assert.equal(cache.state(att('a', { media_type: 'image/gif' })).url, url);
+  const again = cache.full(sha('a'));
+  assert.notEqual(again, full);
+  cache.release();
+  assert.deepEqual([...URL.revoked].sort(), [full, url, again].sort(), 'a viewer open at release left its URL');
+  assert.equal(cache.full(sha('a')), null);
+});
+
+test('an image that cannot be decoded or drawn small is a chip, with no URL made', async () => {
+  for (const shrink of [async () => { throw new Error('cannot decode'); }, async () => null, async () => new Blob(['x'], { type: 'image/gif' })]) {
+    const { api, URL, cache, ready } = setup(undefined, shrink);
+    cache.state(att('a'));
+    api.settle(sha('a'), new Blob(['<html>'], { type: 'image/png' }));
+    await tick();
+    assert.deepEqual(cache.state(att('a')), { state: 'chip', url: null });
+    assert.equal(cache.full(sha('a')), null);
+    assert.deepEqual(URL.created, []);
+    assert.equal(ready(), 1);
+  }
+});
+
+test('release while the small copy is drawn makes no URL and wakes nobody', async () => {
+  let finish;
+  const { api, URL, cache, ready } = setup(undefined, () => new Promise(resolve => { finish = resolve; }));
+  cache.state(att('a'));
+  api.settle(sha('a'), new Blob(['png'], { type: 'image/png' }));
+  await tick();
+  cache.release();
+  finish(small());
+  await tick();
+  assert.deepEqual(URL.created, []);
+  assert.equal(ready(), 0);
+});
+
 const svgAtt = (c, extra = {}) => att(c, { media_type: 'image/svg+xml', name: 'diagram.svg', ...extra });
 const svgBlob = () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], { type: 'image/svg+xml; charset=utf-8' });
 
 test('SVG declared → eligible and fetched, only rasterized PNG handed out and revoked', async () => {
   const input = svgBlob(), png = new Blob(['png'], { type: 'image/png' });
-  const { api, URL, cache, ready } = setup(async blob => { assert.equal(blob, input); return png; });
+  const { api, URL, cache, shrunk, ready } = setup(async blob => { assert.equal(blob, input); return png; });
   const a = svgAtt('a');
   assert.equal(cache.eligible(a), true);
   assert.deepEqual(cache.state(a), { state: 'loading', url: null });
@@ -276,12 +329,14 @@ test('SVG declared → eligible and fetched, only rasterized PNG handed out and 
   api.settle(sha('a'), input);
   await tick();
   assert.deepEqual(cache.state(a), { state: 'ok', url: 'blob:fake/1' });
-  assert.deepEqual(URL.created, [{ url: 'blob:fake/1', type: 'image/png', size: 3 }]);
+  assert.deepEqual(shrunk, [png], 'the SVG itself reached the thumbnail');
+  assert.equal(cache.full(sha('a')), 'blob:fake/2');
+  assert.deepEqual(URL.created, [{ url: 'blob:fake/1', type: 'image/png', size: 5 }, { url: 'blob:fake/2', type: 'image/png', size: 3 }]);
   assert.equal(ready(), 1);
-  assert.equal(cache.stats.created, 1);
+  assert.equal(cache.stats.created, 2);
   cache.release();
-  assert.deepEqual(URL.revoked, ['blob:fake/1']);
-  assert.equal(cache.stats.revoked, 1);
+  assert.deepEqual(URL.revoked, ['blob:fake/1', 'blob:fake/2']);
+  assert.equal(cache.stats.revoked, 2);
 });
 
 test('SVG over 2 MiB declared → no fetch; exactly the cap is eligible', () => {
@@ -391,8 +446,8 @@ test('release closes every actual pending thumbnail body before cleanup, leaving
   await partialBodies(async ({ api, streams }) => {
     const obsoleteURL = fakeURL(), liveURL = fakeURL();
     let obsoleteReady = 0, liveReady = 0;
-    const obsolete = createThumbCache({ api, URL: obsoleteURL, onReady: () => { obsoleteReady++; } });
-    const live = createThumbCache({ api, URL: liveURL, onReady: () => { liveReady++; } });
+    const obsolete = createThumbCache({ api, URL: obsoleteURL, shrink: async b => b, onReady: () => { obsoleteReady++; } });
+    const live = createThumbCache({ api, URL: liveURL, shrink: async b => b, onReady: () => { liveReady++; } });
     try {
       obsolete.state(att('a'));
       obsolete.state(att('a', { name: 'duplicate.png' }));
