@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SPILL, TEXT_CAP, anyGrokbot, buildSend, canSend, composePriority, counter, draftOf, eligible, errorText, GROK_QUOTA_DETAIL, GROK_QUOTA_NOTE, GROK_QUOTA_PLAIN, GROK_QUOTA_TITLE, grokQuotaNote, keepKey, keyFor, matches, pendingMatches, priorityLocked, sendRefusal, shouldKeepDraft } from '../static/compose-model.js';
-import { SPILL_SLOT } from '../static/attach-model.js';
+import { SPILL_SLOT, toAttachments } from '../static/attach-model.js';
 
 const peers = [
   { peer_id: 'peer_op', name: 'max', kind: 'operator' },
@@ -210,6 +210,39 @@ test('keyFor: same text, different attachments → new key', () => {
   assert.equal(keyFor(a, { ...form, attachments: [] }, mint).key, 'ui-5', 'dropping every attachment mints a new key');
   // uploadsReady is not part of the body.
   assert.equal(keyFor(a, { ...form, uploadsReady: false }, mint), a);
+});
+
+// On an R2 hub the form's attachments are attach-model's toAttachments output:
+// the hub refuses a reference without its blob_id, class and deadline.
+const r2Chip = (n, over = {}) => ({
+  ...att(n), state: 'done', blob_id: 'blo_' + n, sha256_verified: true, integrity: { algorithm: 'sha256', value: att(n).sha256, verified: true },
+  retention_class: '1d', expires_at: '2099-01-01T00:00:00.000Z', ...over,
+});
+const r2Form = (chips, text = '') => ({ recipients: ['peer_c'], priority: 'wake', text, attachments: toAttachments(chips), uploadsReady: true });
+
+test('buildSend keeps an R2 reference whole, and a keep file has a null deadline', () => {
+  const chips = [r2Chip(1), r2Chip(2, { retention_class: 'keep', expires_at: null })];
+  const sent = buildSend(r2Form(chips), 'k').attachments;
+  assert.deepEqual(sent, [
+    { blob_id: 'blo_1', ...att(1), retention_class: '1d', expires_at: '2099-01-01T00:00:00.000Z' },
+    { blob_id: 'blo_2', ...att(2), retention_class: 'keep', expires_at: null },
+  ]);
+  assert.deepEqual(sent, toAttachments(chips), 'the reply composer sends the same shape');
+});
+
+test('keyFor: the same bytes under a new R2 grant → new key', () => {
+  let n = 0;
+  const mint = () => 'ui-' + (++n);
+  const a = keyFor(null, r2Form([r2Chip(1)]), mint);
+  assert.equal(keyFor(a, r2Form([r2Chip(1)]), mint), a);
+  assert.equal(keyFor(a, r2Form([r2Chip(1, { blob_id: 'blo_9' })]), mint).key, 'ui-2');
+});
+
+test('16 R2 attachments and 5000-byte text are refused in the form', () => {
+  const chips = Array.from({ length: 16 }, (_, i) => r2Chip(i + 1)), text = 'x'.repeat(5000);
+  assert.equal(sendRefusal(r2Form(chips, text)), SPILL_SLOT);
+  assert.equal(canSend(r2Form(chips, text)), false);
+  assert.equal(canSend(r2Form(chips.slice(1), text)), true);
 });
 
 // Decisions §6. priority stays on the wire (PROTOCOL §§2.2, 5.2). A grokbot

@@ -458,7 +458,8 @@ class DomEl {
     for (const k of this.kids) if (k instanceof DomEl && k.contains(node)) return true;
     return false;
   }
-  focus() { domDoc.activeElement = this; }
+  // An open modal dialog makes everything outside it inert.
+  focus() { if (!this.closest('dialog') && queryAll(domDoc.body, 'dialog').some(d => d.open)) return; domDoc.activeElement = this; }
   select() {}
   closest(sel) {
     let n = this;
@@ -471,8 +472,8 @@ class DomEl {
   matches(sel) { return matchSimple(this, sel); }
   querySelector(sel) { return queryAll(this, sel)[0] || null; }
   querySelectorAll(sel) { return queryAll(this, sel); }
-  showModal() { this.open = true; }
-  close() { this.open = false; this.dispatchEvent({ type: 'close' }); }
+  showModal() { this.open = true; this.attrs.open = ''; }
+  close() { this.open = false; delete this.attrs.open; this.dispatchEvent({ type: 'close' }); }
 }
 
 let domDoc = null;
@@ -555,10 +556,11 @@ function installDom() {
     querySelectorAll: sel => queryAll(body, sel),
     getElementById: id => queryAll(body, '#' + id)[0] || null,
     // copyText's plain-http fallback. A secure clipboard is not available here.
+    // As in a browser, it copies the focused field and answers true even when
+    // there is none.
     execCommand(cmd) {
       if (cmd !== 'copy') return false;
-      const ta = queryAll(body, 'textarea')[0];
-      this.lastCopied = ta ? ta.value : '';
+      if (this.activeElement && this.activeElement.tag === 'textarea') this.lastCopied = this.activeElement.value;
       return true;
     },
   };
@@ -1160,6 +1162,34 @@ test('(t9 V-I6) the authorization prompt has a Copy prompt button', async () => 
     assert.match(domDoc.lastCopied, /vecnet-helper-bot/);
     assert.doesNotMatch(domDoc.lastCopied, /crsr_|webhook/);
     assert.equal(copy.textContent, 'Copied');
+  } finally { restore(); }
+});
+
+test('over plain http, Copy prompt needs its own focus: with none it copies, and blocked it says so', async () => {
+  const { dialog, restore } = await openDialog({
+    agentKinds: () => Promise.resolve({ kinds: catalogue }),
+  });
+  try {
+    setValue(dialog.querySelector('#inv-kind'), 'grokbot', 'change');
+    await flush();
+    const copy = buttonNamed(dialog, 'Copy prompt');
+    domDoc.activeElement = domDoc.body; // some browsers do not focus a clicked button
+    click(copy);
+    await flush();
+    assert.equal(domDoc.lastCopied, dialog.querySelector('#inv-prompt').textContent);
+    assert.equal(copy.textContent, 'Copied');
+    const toast = domDoc.createElement('div');
+    toast.id = 'toast';
+    domDoc.body.append(toast);
+    copy.textContent = 'Copy prompt';
+    domDoc.lastCopied = '';
+    const create = domDoc.createElement;
+    domDoc.createElement = tag => { const el = create(tag); if (tag === 'textarea') el.focus = () => {}; return el; };
+    click(copy);
+    await flush();
+    assert.equal(domDoc.lastCopied, '');
+    assert.equal(copy.textContent, 'Copy prompt', 'it claimed a copy that did not happen');
+    assert.equal(toast.textContent, 'Could not copy. Select the text and copy it instead.');
   } finally { restore(); }
 });
 
