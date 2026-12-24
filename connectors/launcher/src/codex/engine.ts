@@ -54,6 +54,7 @@ const timeout = 5000, blockedMs = 600_000;
 /** Codex's own code for "Server overloaded; retry later." */
 const overloaded = -32001;
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
+const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
 
 // A full history page can be 64 MiB, and every engine shares this process's
 // memory, so they read such pages in turn.
@@ -635,17 +636,17 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     return Array.isArray(result.data) ? result.data[0] : undefined;
   }
+  const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
+    if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
+    return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
+  });
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
-    const page = () => readFullPage(() => {
-      if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
-      return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
-    });
     try {
       for (let turns = 0; turns < 100; turns += limit) {
-        // Turns that are too large together may each fit alone.
-        const result = await page().catch(e => { if (limit === 1 || !tooLarge(e)) throw e; limit = 1; return page(); });
+        // Turns that are too large or too slow together may each be read alone.
+        const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
         // A subscription receipt can settle this row while the scan awaits I/O.
         if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
         if (!Array.isArray(result.data)) break;

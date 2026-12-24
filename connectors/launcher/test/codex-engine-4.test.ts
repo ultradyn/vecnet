@@ -663,6 +663,18 @@ test('a history page over the transport limit is read one turn at a time', { ski
   assert.equal(h.rows().length, 0); assert.equal(h.opens, opens + 1); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+test('history that times out five turns at a time is read one turn at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let slow = false;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (slow && method === 'thread/turns/list' && (params as any).itemsView === 'full' && (params as any).limit > 1) throw new CodexRpcError(-1, 'response_timeout', true);
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await missedReceipt(h, [1024]); slow = true; await h.tick(1000); await h.loaded();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 2); assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
 test('a turn too large to read keeps the connection and the unresolved row, and is retried slowly', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [2 * MiB]);
   const opens = h.opens; await h.tick(1000); await h.loaded();
@@ -735,7 +747,8 @@ for (const why of ['the receipt is over 100 turns back', 'reads time out'] as co
   let slow = false, reads = 0;
   const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
     if (method === 'thread/turns/list' && (params as any).itemsView === 'full' && !(params as any).cursor) {
-      reads++; if (slow) throw new CodexRpcError(-1, 'response_timeout', true);
+      if ((params as any).limit === 5) reads++; // A page that fails is asked for again with one turn.
+      if (slow) throw new CodexRpcError(-1, 'response_timeout', true);
     }
     return rpc.call<T>(method, params, ms);
   } }) });
