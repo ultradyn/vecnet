@@ -661,6 +661,19 @@ for (const receipt of ['before the reply', 'late'] as const) test(`more wakes th
   assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+test('a steer that missed its turn twice is sent again if a config change released it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let steers = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'turn/steer' && ++steers === 2) h.save();
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  for (let i = 0; i < 2; i++) h.fake.failNext('turn/steer', { code: -32600, message: 'expectedTurnId mismatch' });
+  await h.wake(); assert.equal(h.sends().length, 2); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer', 'turn/steer', 'turn/steer'], 'the wake is sent without another event');
+  assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('a claim whose answer has the wrong shape is released and tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t); h.plan.hookFailure = 'shape'; h.save(); await h.wake();
   assert.equal(h.sends().length, 0); assert.ok(h.releases().length >= 1); assert.deepEqual(claimReservations(h), {});
