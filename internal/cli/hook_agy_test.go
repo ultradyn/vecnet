@@ -122,7 +122,7 @@ func TestHookAgyProcess(t *testing.T) {
 // child behaviour.
 func agyChild(t *testing.T, mode string, env map[string]string, stdin, args string) *exec.Cmd {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+hookChildStart)
 	t.Cleanup(cancel)
 	// Quote the test binary for sh: a Windows path (C:\...) has backslashes
 	// that sh would otherwise eat.

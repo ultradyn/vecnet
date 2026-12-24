@@ -133,12 +133,17 @@ func setHookBudget(t *testing.T, budget time.Duration) {
 // ExtendHookBudget gives one test's hook runs the time a slow runner needs.
 // The shared hook fixtures call it, so a test about the product deadline sets
 // hookBudgetProduct after its fixture. Any other budget already set stays.
+// CI ends a test process after 50 s, so a stuck hook, or a stuck child with
+// hookChildStart added, must fail its own test before that.
 func ExtendHookBudget(t *testing.T) {
 	t.Helper()
 	if hookBudget == hookBudgetProduct {
-		setHookBudget(t, time.Minute)
+		setHookBudget(t, 20*time.Second)
 	}
 }
+
+// hookChildStart is what a hook child may take to start, on top of its budget.
+const hookChildStart = 15 * time.Second
 
 // UseProductHookBudget is setHookBudget(t, hookBudgetProduct) for the tests in
 // package cli_test.

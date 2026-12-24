@@ -47,7 +47,7 @@ var claudeBuildHashBudgetProduct = claudeBuildHashBudget
 // runner needs over a second to hash the test binary.
 func startClaudeBuildFixture(t *testing.T, exe string) *claudeBuildFixture {
 	t.Helper()
-	claudeBuildHashBudget = time.Minute
+	claudeBuildHashBudget = 20 * time.Second
 	t.Cleanup(func() { claudeBuildHashBudget = claudeBuildHashBudgetProduct })
 	d, err := canonicalCodexPath(t.TempDir())
 	if err != nil {

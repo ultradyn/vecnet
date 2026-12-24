@@ -549,6 +549,8 @@ func TestHookHostileIsInert(t *testing.T) {
 	}
 }
 func TestHookCapsLength(t *testing.T) {
+	// Formatting one of these fixtures took over 20 s on a busy CPU.
+	setHookBudget(t, 40*time.Second)
 	for _, text := range []string{strings.Repeat("界", 10000), strings.Repeat("😀", 10000), strings.Repeat("\"", 10000)} {
 		events := make([]envelope.Event, 100)
 		for i := range events {
@@ -1023,8 +1025,7 @@ func TestHookProcess(t *testing.T) {
 
 func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
 	t.Helper()
-	// The budget starts once the child runs; the rest is for starting it.
-	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+hookChildStart)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookProcess$")
 	// A native subprocess must not inherit the coding agent's Codex markers:
