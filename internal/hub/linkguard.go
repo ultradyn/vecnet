@@ -119,9 +119,10 @@ func (h *Hub) DotLinkFailed() time.Duration {
 	return 0
 }
 
-// EndLinkWrites waits for the audit rows that DotLinkFailed still writes, and
-// cancels them when ctx ends. After it returns none of them uses the store, so
-// the store may close.
+// EndLinkWrites waits for the audit rows that DotLinkFailed still writes, so
+// that the store may close. When ctx ends it gives up the rows that are left;
+// the store may then still be rolling one back for a moment. It does not cover
+// the refusal that spends the budget, which writes within its request.
 func (h *Hub) EndLinkWrites(ctx context.Context) {
 	g := &h.linkGuard
 	g.mu.Lock()

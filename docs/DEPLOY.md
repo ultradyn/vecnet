@@ -109,9 +109,9 @@ then close normally. MCP GET and `subscriptions/listen` streams close
 without a custom event or fabricated RPC result; parked long-polls return
 an empty page with their resume cursor and a `hub_restarting` field. Each stalled writer has a one-second
 drain budget, so an unreadable connection may still end with a transport
-error. HTTP shutdown has a 10 s grace period. A last database write and the last
-operator notifications, side by side, may take the total to 12 s, below the existing Fly
-`kill_timeout = 15`; the current signal, timeout and proxy configuration
+error. HTTP shutdown has a 10 s grace period. The last database writes and the
+last operator notifications, side by side, may take the total to 12 s, below the
+existing Fly `kill_timeout = 15`; the current signal, timeout and proxy configuration
 remain unchanged.
 
 A single-machine deploy can still leave a brief Fly proxy 502/503/504 or
