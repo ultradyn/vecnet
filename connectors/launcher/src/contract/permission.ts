@@ -37,6 +37,18 @@ function within(root: string, path: string): boolean {
   return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\'));
 }
 function jsonBytes(x: unknown): number { return Buffer.byteLength(JSON.stringify(x)); }
+/** Shortens s to max units of size by leaving out its middle, and says how much is missing. */
+function cutMiddle(s: string, max: number, unit: 'bytes' | 'characters', size: (s: string) => number): string {
+  const total = size(s); if (total <= max) return s;
+  const note = (n: number) => ` …[${n} ${unit} left out]… `, half = Math.floor((max - size(note(total))) / 2);
+  function fit(chars: string[]): string[] {
+    let n = 0, i = 0;
+    while (i < chars.length && (n += size(chars[i])) <= half) i++;
+    return chars.slice(0,i);
+  }
+  const head = fit([...s.slice(0,max)]).join(''), tail = fit([...s.slice(-max)].reverse()).reverse().join('');
+  return `${head}${note(total - size(head) - size(tail))}${tail}`;
+}
 // JSON's escaping can make a truncated UTF-8 string larger than its byte slice.
 function truncateJSONText(s: string, budget: number): string {
   let lo = 0, hi = s.length;
@@ -77,6 +89,10 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
 }
 /** The published copy of a permission: redacted and bounded to 6 KiB. Never route on it. */
 export function finishPermission(draft: PermissionDraft, ctx: PermissionContext): LaunchPermission {
+  return finishPermissions(draft,ctx).published;
+}
+/** finishPermission, and the same redacted copy before anything was shortened. */
+export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): { full: LaunchPermission; published: LaunchPermission } {
   let raw: string;
   try { raw = JSON.stringify(draft.backend_raw); if (raw === undefined) throw new Error(); }
   catch { throw new Error('backend permission must be JSON serialisable'); }
@@ -99,13 +115,13 @@ export function finishPermission(draft: PermissionDraft, ctx: PermissionContext)
   // can collapse labels again. IDs are opaque; refuse ones unsafe to publish
   // rather than rewrite the backend's decision mapping.
   redacted.options = approvalOptions(draft.options,false).map(o=>({id:o.optionId,label:o.label,grants:o.grants}));
-  const rawText = JSON.stringify(redacted.backend_raw);
+  const full = structuredClone(redacted), rawText = JSON.stringify(redacted.backend_raw);
   if (Buffer.byteLength(rawText) > 4096) {
     redacted.backend_raw = truncateJSONText(rawText,4096);
     redacted.backend_raw_truncated = true; redacted.backend_raw_sha256 = sha256; redacted.redacted = true;
   }
   if (jsonBytes(redacted) > 6144) {
-    if (redacted.command?.line !== undefined) redacted.command.line = truncateJSONText(redacted.command.line,1024);
+    if (redacted.command?.line !== undefined) redacted.command.line = cutMiddle(redacted.command.line,1024,'bytes',s=>jsonBytes(s)-2);
     if (redacted.paths) redacted.paths = redacted.paths.slice(0,32);
     redacted.redacted = true;
     // The prescribed 1 KiB / 32-path fallback alone cannot bound an arbitrary
@@ -119,7 +135,108 @@ export function finishPermission(draft: PermissionDraft, ctx: PermissionContext)
     if (jsonBytes(redacted) > 6144 && redacted.command) { delete redacted.command.argv; delete redacted.command.cwd; }
   }
   if (jsonBytes(redacted) > 6144 || validateLaunchPermission(redacted).length) throw new Error('invalid or oversized backend permission');
-  return redacted;
+  return { full, published: redacted };
+}
+
+// Text an approver reads. The request comes from the agent, so nothing in it
+// may disappear, reorder what is shown or pass for the launcher's own words.
+const INVISIBLE = /(?![\n\t ])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+const asEscape = (c: string) => `\\u{${c.codePointAt(0)!.toString(16)}}`;
+const visible = (s: string) => s.replace(INVISIBLE,asEscape);
+const gaps = (s: string) => s.replace(/[ \t]{21,}/g,run=>` [${run.length} spaces] `);
+/** s on one line, with ⏎ for its line breaks. */
+function oneLine(s: string): string {
+  return gaps(visible(s).replaceAll('⏎',asEscape)).replace(/\n[ \t\n]*/g,run=>{
+    const n = run.split('\n').length - 1; return n === 1 ? ' ⏎ ' : ` ⏎×${n} `;
+  }).replaceAll('\t',' ').trim();
+}
+const utf8 = (s: string) => Buffer.byteLength(s);
+/** A code block that its content cannot close: the web UI renders the text as markdown. */
+function fence(s: string): string {
+  const mark = '`'.repeat((s.match(/`+/g) ?? []).reduce((n,run)=>Math.max(n,run.length),2) + 1);
+  return `${mark}\n${s}\n${mark}`;
+}
+const block = (s: string) => gaps(visible(s).replace(/\n(?:[ \t]*\n){9,}/g,run=>`\n[${run.split('\n').length - 2} empty lines]\n`))
+  .replace(/`{33,}/g,run=>`[${run.length} backticks]`);
+const quoted = (s: string) => `'${s.replaceAll("'","'\\''")}'`;
+const shownWord = (s: string) => { const line = oneLine(s); return /[\s'",]/.test(line) ? quoted(line) : line; };
+
+const QUESTION_MAX = 512, INLINE_TEXT = 4096, TEXT_MAX = 60 * 1024;
+const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
+/**
+ * What the person who decides sees: the question, and the message text with the
+ * details. full is the redacted request before shortening. The question itself
+ * says when any part of the request is hidden, or missing from either of them.
+ */
+export function approvalCard({ full, published }: { full: LaunchPermission; published: LaunchPermission }, summary: string): { question: string; text: string } {
+  const { command, host, tool } = full, order = Object.keys(VERBS);
+  const paths = [...full.paths ?? []].sort((a,b)=>Number(a.in_workspace)-Number(b.in_workspace) || order.indexOf(a.access)-order.indexOf(b.access));
+  const line = command?.line ?? command?.argv?.map(word=>/^[\w./:@%+,=-]+$/.test(word) ? word : quoted(word)).join(' ');
+  const target = host && `${host.protocol ? `${host.protocol}://` : ''}${host.name}${host.port ? `:${host.port}` : ''}`;
+  const cwd = command?.cwd !== undefined && command.cwd !== full.workspace_root ? command.cwd : undefined;
+
+  let textCut = false;
+  function bounded(s: string, max: number): string {
+    const cut = cutMiddle(s,max,'bytes',utf8); textCut ||= cut !== s; return cut;
+  }
+  const field = (name: string, value: string | undefined) => value === undefined ? [] : [`${name}: ${bounded(oneLine(value),1024)}`];
+  const before = [...field('request',summary),...field('tool',tool),...field('runs in',command?.cwd),...field('connects to',target),
+    ...(command?.line !== undefined && command.argv ? field('argument list',JSON.stringify(command.argv)) : [])];
+  const after = [...(full.reason === undefined || full.reason.replace(/^`+|`+$/g,'') === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
+    `stays inside the workspace: ${full.outside_workspace === 'unknown' ? 'not known' : full.outside_workspace ? 'no' : 'yes'}`];
+  const pathLines = paths.map(p=>`${p.access}${p.in_workspace ? '' : ', outside the workspace'}: ${shownWord(p.path)}`).join('\n');
+  const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - 16 * 1024;
+  const shownCommand = bounded(commandText,Math.max(room - utf8(pathLines),room / 2)), shownPaths = bounded(pathLines,room - utf8(shownCommand));
+  let text = [...(line === undefined ? [] : [fence(shownCommand)]),
+    `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
+  // Only the raw request holds the arguments of a tool call, and what a
+  // reported call without a command does. Otherwise it is there when it fits.
+  const rawNeeded = full.kind === 'mcp_tool' || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
+  const compact = JSON.stringify(full.backend_raw), rawRoom = INLINE_TEXT - utf8(text) - 128;
+  const raw = block(compact.length > INLINE_TEXT ? compact : JSON.stringify(full.backend_raw,null,1));
+  const rawShown = rawNeeded || utf8(raw) <= rawRoom;
+  if (rawShown) text += `\n\nRequest from the backend:\n${fence(bounded(raw,Math.max(rawRoom,1024)))}`;
+
+  const run = line === undefined ? '' : oneLine(line), parts = (p: LaunchPermission) => JSON.stringify([p.command,p.paths,p.host,p.tool,p.reason]);
+  /** The question with each name in it cut to max characters; undefined when the command does not fit after them. */
+  function ask(max: number, cutCommand: boolean): string | undefined {
+    let shortened = false;
+    function brief(value: string, max: number): string {
+      const cut = cutMiddle(value,max,'characters',s=>s.length); shortened ||= cut !== value; return cut;
+    }
+    const say: string[] = [];
+    if (tool !== undefined && (full.kind === 'mcp_tool' || (full.kind === 'other' && !paths.length && !target && line === undefined)))
+      say.push(`Use tool ${brief(shownWord(tool),max)}${rawNeeded ? ', with the input shown in the message' : ''}`);
+    if (target) say.push(`Connect to ${brief(shownWord(target),max)}`);
+    else if (full.kind === 'network') say.push('Use the network, at a host the request does not name');
+    if (paths.length) {
+      let list = '', last = '', shown = 0;
+      for (const p of paths) {
+        const next = `${list}${p.access === last ? ', ' : `${list && '. '}${VERBS[p.access]} `}${brief(shownWord(p.path),max)}`;
+        if (shown && next.length > 2 * max) break;
+        list = next; last = p.access; shown++;
+      }
+      if (shown < paths.length) { list += ` and ${paths.length - shown} more`; shortened = true; }
+      say.push(list);
+    } else if (full.kind === 'edit') say.push('Change files the request does not name');
+    if (line !== undefined) say.push(`Run${cwd === undefined ? '' : ` in ${brief(shownWord(cwd),max)}`}: `);
+    else if (full.kind === 'exec') say.push('Run a command the request does not name');
+    else if (!say.length) say.push('Do something the request does not name');
+    function start(): string {
+      const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;
+      const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),...(full.redacted ? ['parts hidden'] : []),
+        ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
+        ...(rawShown ? [] : ['raw request not in the message']),
+        ...(parts(full) === parts(published) ? [] : ['launch.permission shortened'])];
+      return `${flags.length ? `[${flags.join('; ')}] ` : ''}${say.join('. ')}`;
+    }
+    if (start().length + run.length <= QUESTION_MAX) return start() + run;
+    if (!cutCommand) return;
+    shortened = true;
+    const lead = start(); return lead + brief(run,QUESTION_MAX - lead.length);
+  }
+  // A name gives way before the command does, and the command keeps both ends.
+  return { question: (ask(120,false) ?? ask(48,true))!, text };
 }
 
 export function approvalOptions(opts: PermissionRequest['options'], escalate: boolean): Array<{ label: string; optionId: string; grants: Grant }> {

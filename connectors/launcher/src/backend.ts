@@ -103,7 +103,7 @@ export interface SettleResult {
 
 export interface PermissionRequest {
   requestId: string;                           // backend's id
-  summary: string;                             // one line, <= 512 chars: becomes approval_request.question
+  summary: string;                             // one line: shown with the details; the question is built from permission
   permission: PermissionDraft;                // machine-readable; section 3.5. The plugin fills it, the daemon validates and redacts it
   options: Array<{ id: string; label: string; grants: Grant }>; // backend options; the daemon may append "escalate"
   defaultOnExpiry: string;                     // option id: the deny/cancel option

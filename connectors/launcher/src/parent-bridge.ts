@@ -8,10 +8,10 @@ import type { Directory } from './directory.ts';
 import type { ApprovalRow, JobRow, Ledger, OutboxRow, QuestionRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
 import type { ApprovalRoute } from './policy.ts';
-import { approvalOptions, canonicalPermission, finishPermission } from './contract/permission.ts';
+import { approvalCard, approvalOptions, canonicalPermission, finishPermission, finishPermissions } from './contract/permission.ts';
 import { buildApprovalClosed, buildQuestion, parseAnswers, parseDecidedVia, parseDecision } from './contract/metadata.ts';
 import type { LaunchQuestion } from './contract/metadata.ts';
-import { redactText } from './redact.ts';
+import { redactCommandText, redactText } from './redact.ts';
 
 export interface ParentBridgeDeps {
   ledger: Ledger; outbox: Outbox; clock: Clock; log: Log; cfg: LauncherConfig; self: string; home: string;
@@ -33,7 +33,7 @@ type Alarm = { cancel(): void };
 interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: QuestionAnswer): void; request: AgentQuestion }
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
-  job: JobRow; summary: string; route: ApprovalRoute; activeId: string;
+  job: JobRow; card: { question: string; text: string }; route: ApprovalRoute; activeId: string;
 }
 
 function boundedQuestion(question: LaunchQuestion): { metadata: Record<string, unknown>; content: { text: string } } | undefined {
@@ -181,8 +181,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       ...(thread ? {thread_id:thread,...(kv.get(`opener.${row.jobId}`) ? {in_reply_to:kv.get(`opener.${row.jobId}`)} : {})} : {
         thread_title:[...redactText(`vl escalation: ${live.job.title}`).text].slice(0,200).join(''),
         expires_at:new Date(Math.min(live.job.deadlineAt,clock.now()+7*86400000)).toISOString()}),
-      content:{text:live.summary},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
-      approval_request:{approval_id:id,question:live.summary,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
+      content:{text:live.card.text},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
+      approval_request:{approval_id:id,question:live.card.question,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
   }
   function releaseOperator(jobId: string, id: string) {
     if (opening.get(jobId) !== id) return;
@@ -219,14 +219,14 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
     const context = {machineId:cfg.host,jobId:job.jobId,permissionMode:job.permissionMode,preset:job.preset,backend:job.backend,workspaceRoot,home:deps.home};
     const canonical = canonicalPermission({...req.permission,options:req.options},context);
-    let permission = finishPermission(canonical,context);
+    const initial = finishPermission(canonical,context);
     // Route on the complete request, never the published copy: shortening to
     // the 6 KiB cap can drop a privileged command suffix or a sensitive path.
     const route = deps.route(canonical,job);
     const withEscalate = route.to !== 'operator' && route.escalateOption;
     // Normalize labels using local surrogate IDs, then restore the opaque IDs.
     // The launcher control gets a distinct ID even if a backend uses 'escalate'.
-    const backendOptions = permission.options;
+    const backendOptions = initial.options;
     const ids = new Set(backendOptions.map(o=>o.id));
     let escalationId='escalate';
     while (ids.has(escalationId)) escalationId+=':';
@@ -235,9 +235,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const normalized = options.slice(0,backendOptions.length).map(o=>({id:o.optionId,label:o.label,grants:o.grants}));
     // Re-finalize the original draft after reserved-label normalization so the
     // serialized byte cap includes every published suffix. Escalation reuses it.
-    const wasRedacted=permission.redacted;
-    permission = finishPermission({...canonical,options:normalized},context);
-    permission.redacted ||= wasRedacted;
+    const finished = finishPermissions({...canonical,options:normalized},context), permission = finished.published;
+    finished.full.redacted ||= canonical.redacted;
+    permission.redacted ||= initial.redacted;
     if (!options.some(o=>o.optionId===req.defaultOnExpiry && ['deny','deny_always','cancel'].includes(o.grants))) throw new Error('invalid permission expiry option');
     const operator = dir.operatorPeerId();
     const addressee = route.to === 'operator' ? operator : job.requester;
@@ -260,7 +260,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const abort = () => {
       const row=ledger.approval(live.activeId);if (row) finishApproval(row,row.defaultOnExpiry,'expired','abandoned');
     };
-    const live: LiveApproval = {job,summary:redactText(req.summary).text.replace(/[\r\n]+/g,' ').slice(0,512),route,activeId:id,promise,
+    const live: LiveApproval = {job,card:approvalCard(finished,redactCommandText(req.summary).text),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
     const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
       addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
@@ -268,8 +268,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     ledger.tx(() => {
       ledger.putApproval(row);kv.set(requestKey,id);approvals.set(id,live);alarms.set(id,trackTimer(row,live));
       if (route.to==='operator') dispatchOperator(id);
-      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.summary},metadata:{'launch.permission':permission},
-        approval_request:{approval_id:id,question:live.summary,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
+        approval_request:{approval_id:id,question:live.card.question,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
     });
     signal.addEventListener('abort',abort,{once:true});if(signal.aborted) abort();
     return promise;
