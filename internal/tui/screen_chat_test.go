@@ -1743,6 +1743,67 @@ func TestMsgCommand(t *testing.T) {
 			})
 		}
 	})
+	// The line is split on spaces, so only the first word of a name with a space
+	// is read as the peer. The rest of that name must not go out as text to the
+	// peer the first word names.
+	t.Run("a name with a space", func(t *testing.T) {
+		live := func(id, name string) opapi.PeerRow { return chatPeer(id, name, "idle", "connected") }
+		claude, code, review := live("peer_03c", "claude"), live("peer_04c", "Claude Code"), live("peer_05c", "claude code review")
+		grok, reviewer, off := live("peer_01g", "grok"), live("peer_02g", "grok reviewer"), live("peer_08c", "claude")
+		off.Disabled = true
+		gone := code
+		gone.ArchivedAt = chatTitle(chatAt(5, 0))
+		for _, tc := range []struct {
+			name     string
+			peers    []opapi.PeerRow
+			line     string
+			to, text string // what is sent, or
+			why      string // the refusal
+		}{
+			{name: "beside its first word", peers: []opapi.PeerRow{claude, code}, line: "msg claude code the secret", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
+			{name: "another pair, listed the other way round", peers: []opapi.PeerRow{reviewer, grok}, line: "msg GROK Reviewer hi", why: "ambiguous name GROK: grok reviewer (peer_02g), grok (peer_01g)"},
+			{name: "three words", peers: []opapi.PeerRow{claude, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), claude (peer_03c)"},
+			{name: "every name the words spell", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude code review hi", why: "ambiguous name claude: Claude Code (peer_04c), claude code review (peer_05c), claude (peer_03c)"},
+			{name: "the line ends with the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude code", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
+			{name: "two of the first word's name", peers: []opapi.PeerRow{claude, live("peer_06c", "Claude"), code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c), Claude (peer_06c)"},
+			{name: "a disabled peer's name is the first word", peers: []opapi.PeerRow{off, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_08c)"},
+			{name: "the first word is nobody's name", peers: []opapi.PeerRow{code, review}, line: "msg claude code hi", why: "ambiguous prefix claude: Claude Code (peer_04c), claude code review (peer_05c)"},
+			{name: "a name with two spaces", peers: []opapi.PeerRow{claude, live("peer_07c", "claude  code")}, line: "msg claude code hi", why: "ambiguous name claude: claude  code (peer_07c), claude (peer_03c)"},
+			{name: "a longer name that is archived", peers: []opapi.PeerRow{claude, gone}, line: "msg claude code hi", to: "peer_03c", text: "code hi"},
+			{name: "other text", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude hello", to: "peer_03c", text: "hello"},
+			{name: "text that only starts like the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude codes well", to: "peer_03c", text: "codes well"},
+			{name: "a line shorter than the name", peers: []opapi.PeerRow{claude, review}, line: "msg claude code", to: "peer_03c", text: "code"},
+			{name: "a full id", peers: []opapi.PeerRow{claude, code}, line: "msg peer_03c code hi", to: "peer_03c", text: "code hi"},
+			{name: "the start of an id", peers: []opapi.PeerRow{claude, code}, line: "msg peer_04 code hi", to: "peer_04c", text: "code hi"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, m, p := chatOpen(t)
+				m.Data.Peers = tc.peers
+				p.press(":")
+				typeText(p, tc.line)
+				p.press("enter")
+				if tc.to == "" {
+					kept(t, p, m, tc.line, tc.why)
+					if a.count("Send") != 0 {
+						t.Fatalf("sent %q to %v", a.sends()[0].Content.Text, a.sends()[0].Recipients)
+					}
+					return
+				}
+				p.until("send", func() bool { return len(a.sends()) == 1 })
+				if got := a.sends()[0]; !slices.Equal(got.Recipients, []string{tc.to}) || got.Content.Text != tc.text {
+					t.Fatalf("sent %q to %v, want %q to %s", got.Content.Text, got.Recipients, tc.text, tc.to)
+				}
+			})
+		}
+	})
+	t.Run("the longer name's id can be read at 80 columns", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		const id = "peer_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+		m.Data.Peers = []opapi.PeerRow{chatPeer("peer_01JYYYYYYYYYYYYYYYYYYYYYYY", "claude", "idle", "connected"), chatPeer(id, "claude code", "idle", "connected")}
+		run(t, m, p, "claude", "code", "hello")
+		p.until("the line to reopen", func() bool { return m.Mode == ModeCommand })
+		wantFrame(t, plainAt(t, m, 80, 24), "claude code ("+id+")")
+	})
 	t.Run("a retired peer's id can be read at 80 columns", func(t *testing.T) {
 		_, m, p := chatOpen(t)
 		const id = "peer_01JZZZZZZZZZZZZZZZZZZZZZZZ"

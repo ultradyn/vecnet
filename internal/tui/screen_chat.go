@@ -980,20 +980,26 @@ func (s *chatScreen) commandDetach(m *Model, args []string) tea.Cmd {
 	return nil
 }
 
-// chatPeerFor is the peer arg names, or why it names none: an exact id, then an
-// exact name, then a prefix of one name or id. Names ignore case. A disabled or
-// archived peer answers only to its full id, and its exact name is refused
-// rather than read as a prefix, which could send the text to somebody else.
-func chatPeerFor(peers []opapi.PeerRow, arg string) (id, name, why string) {
-	lower := strings.ToLower(arg)
-	var exact, retired, prefixed, hidden []opapi.PeerRow
+// chatPeerFor is the peer that the first of a :msg's words names, or why it
+// names none: an exact id, then an exact name, then a prefix of one name or id.
+// Names ignore case. A disabled or archived peer answers only to its full id,
+// and its exact name is refused rather than read as a prefix, which could send
+// the text to somebody else. So could a name with a space, because the line is
+// split there: a name is refused when it and the next words spell a longer one.
+func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
+	arg := words[0]
+	lower, line := strings.ToLower(arg), strings.ToLower(strings.Join(words, " "))+" "
+	var exact, longer, retired, prefixed, hidden []opapi.PeerRow
 	for _, row := range peers {
 		// An agent may pick a name that is spelled as another peer's id.
 		if row.Peer.PeerID == arg {
 			return arg, Clean(row.Peer.Name), ""
 		}
 		gone := row.Disabled || row.ArchivedAt != nil
-		has := strings.ToLower(Clean(row.Peer.Name))
+		has := strings.ToLower(strings.Join(strings.Fields(Clean(row.Peer.Name)), " "))
+		if !gone && has != lower && strings.HasPrefix(line, has+" ") {
+			longer = append(longer, row)
+		}
 		switch {
 		case has == lower && gone:
 			retired = append(retired, row)
@@ -1013,17 +1019,27 @@ func chatPeerFor(peers []opapi.PeerRow, arg string) (id, name, why string) {
 		}
 		return strings.Join(out, sep)
 	}
+	bare := func(p opapi.Peer) string { return Clean(p.Name) }
+	withID := func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" }
+	named := exact
+	if len(named) == 0 {
+		named = retired
+	}
 	switch {
-	case len(exact) > 1:
-		return "", "", "ambiguous name " + arg + ": " + list(exact, ", ", func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" })
+	case len(exact) > 1, len(named) > 0 && len(longer) > 0:
+		// The longer names come first: the row is cut at the terminal's width,
+		// and only an id reaches them.
+		return "", "", "ambiguous name " + arg + ": " + list(append(longer, named...), ", ", withID)
 	case len(exact) == 1:
 		prefixed = exact
 	case len(retired) > 0:
 		// The id comes early and the name not at all: the row is cut at the
 		// terminal's width, and no screen shows an id to copy.
 		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(p opapi.Peer) string { return p.PeerID })
+	case len(prefixed) > 1 && len(longer) > 0:
+		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", withID)
 	case len(prefixed) > 1:
-		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", func(p opapi.Peer) string { return Clean(p.Name) })
+		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", bare)
 	case len(prefixed) == 0 && len(hidden) > 0:
 		return "", "", "no peer matches " + arg + "; a disabled or archived peer needs its full id"
 	case len(prefixed) == 0:
@@ -1041,7 +1057,7 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 	if m.stopped() {
 		return s.refuseMsg(m, args, m.Conn+": restart with a valid profile")
 	}
-	id, peer, why := chatPeerFor(m.Data.Peers, args[0])
+	id, peer, why := chatPeerFor(m.Data.Peers, args)
 	if why != "" {
 		return s.refuseMsg(m, args, why)
 	}
