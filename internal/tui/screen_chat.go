@@ -2296,6 +2296,9 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 	if err := m.Data.Errs[threadPrefix+id]; err != nil && len(st.Messages) == 0 {
 		return m.th.Fg(theme.Error).Render(ansi.Truncate(Clean("could not load: "+err.Error()), w, "…"))
 	}
+	if st.Detail.Now == "" && m.stopped() { // the hub puts now in every detail
+		return m.th.Fg(theme.Error).Render("not loaded: " + m.Conn)
+	}
 	if len(st.Messages) == 0 {
 		return muted.Render("no messages yet")
 	}

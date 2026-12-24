@@ -179,9 +179,13 @@ func (m *Model) startLoads(tags []string, ack chan<- error) tea.Cmd {
 	keys := m.expand(tags)
 	if m.stopped() {
 		// A stop can land before the first reload runs; the suppressed keys
-		// will never load, so the first load must not wait on them.
+		// will never load, so the first load must not wait on them, nor a
+		// thread say it is loading. A load still running says so itself.
 		for _, key := range keys {
 			delete(m.first, key)
+			if id, ok := strings.CutPrefix(key, threadPrefix); ok && !m.inflight[key] {
+				m.Data.Thread[id].Loading = false
+			}
 		}
 		keys = nil
 	}
