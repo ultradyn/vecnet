@@ -1535,6 +1535,48 @@ func TestChatSaveAs(t *testing.T) {
 	}
 }
 
+// The hub lists a thread's files newest first; the pane shows the newest six.
+func TestWhoPaneNewestFiles(t *testing.T) {
+	leftOut := regexp.MustCompile(`\+\d+ more`)
+	open := func(t *testing.T, files, participants int) *Model {
+		a := chatSeed()
+		th := a.byID[chatHark]
+		th.detail.Files = nil
+		for i := files; i > 0; i-- {
+			th.detail.Files = append(th.detail.Files, opapi.ThreadFile{SHA256: fmt.Sprintf("sha-%02d", i), Name: fmt.Sprintf("file-%02d", i), Size: 1, MessageID: "msg_01root"})
+		}
+		for i := range participants {
+			th.detail.Row.Thread.Participants = append(th.detail.Row.Thread.Participants, fmt.Sprintf("peer_x%02d", i))
+		}
+		m, _ := chatModel(t, a, newClock())
+		return m
+	}
+	t.Run("ten files", func(t *testing.T) {
+		m := open(t, 10, 0)
+		for _, size := range [][2]int{{140, 42}, {80, 24}} {
+			frame := plainAt(t, m, size[0], size[1])
+			assertFrame(t, frame, size[0], size[1])
+			wantFrame(t, frame, "file-10", "file-05", "+4 more")
+			refuseFrame(t, frame, "file-04", "file-01")
+		}
+	})
+	t.Run("six files", func(t *testing.T) {
+		frame := chatFrame(t, open(t, 6, 0))
+		wantFrame(t, frame, "file-06", "file-01")
+		if counts := leftOut.FindAllString(frame, -1); counts != nil {
+			t.Fatalf("%q with nothing left out:\n%s", counts, frame)
+		}
+	})
+	t.Run("beside more peers than fit", func(t *testing.T) {
+		frame := plainAt(t, open(t, 10, 30), 80, 24)
+		assertFrame(t, frame, 80, 24)
+		wantFrame(t, frame, "file-10", "file-05")
+		if counts := leftOut.FindAllString(frame, -1); len(counts) != 2 || counts[1] != "+4 more" {
+			t.Fatalf("left out %q, want a count of peers and then of files:\n%s", counts, frame)
+		}
+	})
+}
+
 func TestMsgCommand(t *testing.T) {
 	run := func(t *testing.T, m *Model, p *pump, args ...string) {
 		t.Helper()

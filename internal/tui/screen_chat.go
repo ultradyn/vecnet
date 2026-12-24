@@ -2360,9 +2360,10 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 		files = st.Detail.Files
 	}
 	shownFiles := min(len(files), 6)
+	moreFiles := len(files) - shownFiles
 	filesRows := 0
 	if shownFiles > 0 {
-		filesRows = shownFiles + 2
+		filesRows = shownFiles + 2 + min(moreFiles, 1)
 	}
 	participants := row.Thread.Participants
 	maxFrom := max(len(participants)-1, 0)
@@ -2394,7 +2395,7 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 	}
 	if shownFiles > 0 {
 		lines = append(lines, "", muted.Render("files:"))
-		for _, f := range files[len(files)-shownFiles:] {
+		for _, f := range files[:shownFiles] { // the hub sends the newest first
 			size := chatSize(f.Size)
 			if f.Purged {
 				size = "purged"
@@ -2415,6 +2416,9 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 				name = chatShort(f.SHA256)
 			}
 			lines = append(lines, th.Fg(theme.Info).Render(ansi.Truncate(name, max(w-lipgloss.Width(size)-1, 1), "…"))+" "+muted.Render(size))
+		}
+		if moreFiles > 0 {
+			lines = append(lines, muted.Render(fmt.Sprintf("+%d more", moreFiles)))
 		}
 	}
 	if g := row.Thread.Group; g != nil {
