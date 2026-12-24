@@ -2,11 +2,20 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/eventlog"
+	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // stuckWriter is a ResponseWriter whose Write blocks until a write deadline
@@ -117,5 +126,71 @@ func TestSSESendWaitsForRoomAndHonoursCtx(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("send ignored ctx cancellation")
+	}
+}
+
+// wakingWriter notifies the log as each of the given event frames is written,
+// and stops the stream at the last frame.
+type wakingWriter struct {
+	*httptest.ResponseRecorder
+	frames int
+	wakeAt map[int]bool
+	last   int
+	wake   func()
+	stop   func()
+}
+
+func (w *wakingWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "\nevent: ") {
+		w.frames++
+		if w.wakeAt[w.frames] {
+			w.wake()
+		}
+		if w.frames == w.last {
+			w.stop()
+		}
+	}
+	return len(p), nil
+}
+
+// A replay checks its credential once for each page and once for each wake, not
+// once for each frame that follows a wake.
+func TestSSECredentialCheckedPerPageAndWake(t *testing.T) {
+	const owner, events = "peer_counted", 2 * eventsReadLimit
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "hub.db"), "normal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h, err := hub.New(db, hub.Config{DataDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Tx(ctx, func(tx *sql.Tx) error {
+		for range events {
+			if _, err := h.Log.Append(ctx, tx, owner, "presence", time.Now(), map[string]any{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := &wakingWriter{ResponseRecorder: httptest.NewRecorder(), wakeAt: map[int]bool{100: true, 700: true}, last: events,
+		wake: func() { h.Log.Notify(owner) }, stop: cancel}
+	var checks atomic.Int64
+	alive := func(context.Context) bool { checks.Add(1); return true }
+	s := &server{Deps: Deps{Hub: h, Heartbeat: time.Hour}}
+	s.streamSSE(w, httptest.NewRequest("GET", "/v1/events", nil).WithContext(ctx), "", []string{owner},
+		eventlog.Cursor{Epoch: h.Log.Epoch()}, nil, alive)
+	if w.frames != events {
+		t.Fatalf("frames = %d, want %d", w.frames, events)
+	}
+	// The empty first page, two full pages, the empty read after them, the two
+	// wakes with the read that each may cause, and the end of the stream.
+	if n := checks.Load(); n > 10 {
+		t.Fatalf("credential checks = %d for %d frames, want at most 10", n, events)
 	}
 }

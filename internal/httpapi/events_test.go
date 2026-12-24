@@ -1205,6 +1205,154 @@ func TestSSEEndsOnDisable(t *testing.T) {
 	wantStreamEnds(t, s)
 }
 
+// replayWriter is an SSE client that runs onDelivery as delivery at (from 1) is
+// written to it. A slow client takes one delivery more, and a stuck one none,
+// until the hub starts closing the stream.
+type replayWriter struct {
+	*httptest.ResponseRecorder
+	at         int
+	onDelivery func()
+	slow       bool
+	stuck      bool
+
+	n       int
+	after   []string // deliveries written after onDelivery returned
+	mu      sync.Mutex
+	last    time.Time
+	closing chan struct{}
+}
+
+func (w *replayWriter) SetWriteDeadline(d time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// Each frame moves the deadline on; only closing the stream brings it nearer.
+	if !d.IsZero() && d.Before(w.last) {
+		select {
+		case <-w.closing:
+		default:
+			close(w.closing)
+		}
+	}
+	w.last = d
+	return nil
+}
+
+func (w *replayWriter) Write(p []byte) (int, error) {
+	if !strings.Contains(string(p), "\nevent: delivery\n") {
+		return w.ResponseRecorder.Write(p)
+	}
+	w.n++
+	if w.n > w.at {
+		w.after = append(w.after, string(p))
+		if w.slow {
+			<-w.closing
+		}
+	}
+	if w.n == w.at {
+		if w.stuck {
+			time.Sleep(100 * time.Millisecond) // let the hub fill its queue and block on it
+		}
+		w.onDelivery()
+		if w.stuck {
+			<-w.closing
+		}
+	}
+	return len(p), nil
+}
+
+// A replay ends with the credential or the owners it was opened for, on the
+// first page as on a later one. At most what was already queued goes out.
+func TestSSEReplayEndsWithItsCredential(t *testing.T) {
+	ctx := context.Background()
+	const backlog = 1200
+	rotate := func(env *testhub.Env, b string) error { _, err := env.Hub.RotatePeer(ctx, b); return err }
+	for _, tc := range []struct {
+		name      string
+		at        int
+		slow      bool
+		stuck     bool
+		principal bool
+		change    func(env *testhub.Env, b string) error
+	}{
+		{name: "rotated on the first page", at: 10, change: rotate},
+		{name: "rotated on the second page", at: 510, change: rotate},
+		{name: "rotated under a slow client", at: 510, slow: true, change: rotate},
+		{name: "rotated under a stuck client", at: 510, stuck: true, change: rotate},
+		{name: "disabled", at: 510, change: func(env *testhub.Env, b string) error {
+			return env.Hub.SetPeerDisabled(ctx, b, true)
+		}},
+		{name: "moved to another principal", at: 510, principal: true, change: func(env *testhub.Env, b string) error {
+			prn, _ := env.NewPrincipal("new")
+			return env.Hub.MovePeer(ctx, b, prn)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testhub.Start(t)
+			var b, secret string
+			if tc.principal {
+				var prn string
+				prn, secret = env.NewPrincipal("old")
+				b = adminAddPeer(t, env, map[string]any{"kind": "session", "name": "b", "principal_id": prn}).PeerID
+			} else {
+				b, secret = env.NewPeer("session", "b")
+			}
+			appendN := func(n int, text string) error {
+				return env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+					for range n {
+						d := envelope.Delivery{Recipient: b, Message: envelope.Message{Content: envelope.Content{Text: text}}}
+						if _, err := env.Hub.Log.Append(ctx, tx, b, "delivery", env.Now.Now(), d); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			if err := appendN(backlog, "backlog"); err != nil {
+				t.Fatal(err)
+			}
+			w := &replayWriter{ResponseRecorder: httptest.NewRecorder(), at: tc.at, slow: tc.slow, stuck: tc.stuck, closing: make(chan struct{})}
+			w.onDelivery = func() {
+				if err := tc.change(env, b); err != nil {
+					t.Error(err)
+				}
+				if err := appendN(1, "after the change"); err != nil {
+					t.Error(err)
+				}
+				env.Hub.Log.Notify(b)
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			req := httptest.NewRequest("GET", "/v1/events?after="+zeroCursor(env), nil).WithContext(reqCtx)
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("Authorization", "Bearer "+secret)
+			stall := 10 * time.Second
+			if tc.stuck {
+				stall = 300 * time.Millisecond // what ends this stream
+			}
+			httpapi.New(httpapi.Deps{Hub: env.Hub, SSEStall: stall, Heartbeat: time.Hour}).ServeHTTP(w, req)
+
+			if reqCtx.Err() != nil {
+				t.Fatal("the stream did not end by itself")
+			}
+			if w.n < tc.at {
+				t.Fatalf("the stream ended after %d deliveries, before the change at %d", w.n, tc.at)
+			}
+			limit := httpapi.SSEBuffer + 1 // the queue, and the frame waiting for a place in it
+			if tc.slow || tc.stuck {
+				limit = 2
+			}
+			if len(w.after) > limit {
+				t.Errorf("%d deliveries went out after the change, want at most %d", len(w.after), limit)
+			}
+			for _, f := range w.after {
+				if strings.Contains(f, "after the change") {
+					t.Fatal("an event newer than the change went out")
+				}
+			}
+		})
+	}
+}
+
 // A parked long-poll answers empty once its credential is gone, and the next
 // poll meets the 401.
 func TestLongPollEndsOnRotation(t *testing.T) {

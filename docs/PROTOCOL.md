@@ -200,7 +200,7 @@ SSE stream behaviour [SSE]:
 - Open with `retry: 3000` and a priming event: `id: <current cursor>` with empty `data:`.
 - Send `: hb` comment every 15 s while idle.
 - Send `Cache-Control: no-store`, `X-Accel-Buffering: no`; disable compression and buffering.
-- Re-check on every wake and heartbeat. A rotated credential, a disabled peer, or a change in the peers the stream reads ends the stream, and a parked long-poll answers empty, so the client's reconnect meets the new state. `peer rotate`, `peer move` and disabling a peer wake a stream at once; the heartbeat bounds anything else at 15 s.
+- Re-check on every wake and heartbeat, and before every page of a replay. A rotated credential, a disabled peer, or a change in the peers the stream reads ends the stream, and a parked long-poll answers empty, so the client's reconnect meets the new state. `peer rotate`, `peer move` and disabling a peer wake a stream at once, also in the middle of a replay: events not yet written to the connection are dropped. The heartbeat bounds anything else at 15 s.
 - On hub shutdown, drain queued Events, send and flush this final transport-control frame, then end the response cleanly:
 
   ```text

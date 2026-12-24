@@ -316,14 +316,43 @@ func (s *server) streamSSE(w http.ResponseWriter, r *http.Request, prn string, o
 	if !conn.send(ctx, []byte("retry: 3000\n\n")) || !conn.send(ctx, []byte("id: "+cur.String()+"\ndata:\n\n")) {
 		return
 	}
-	// emit queues evs and advances cur; false means drop the connection.
-	emit := func(evs []envelope.Event) bool {
+	// Whatever ended the stream, frames still queued do not go to a credential
+	// or an owner set that has gone. A restart flushes them instead, and it can
+	// cancel ctx during the check, so ctx is read after it.
+	defer func() {
+		if !alive(ctx) && ctx.Err() == nil {
+			dropQueued(conn)
+		}
+	}()
+	// arm registers a wakeup and then checks that the stream may go on, in that
+	// order, so no change falls between the two.
+	arm := func() (woke <-chan struct{}, release context.CancelFunc, ok bool) {
+		wctx, release := context.WithCancel(ctx)
+		woke = s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
+		return woke, release, alive(ctx)
+	}
+	// emit queues evs and advances cur; false means drop the connection. Once
+	// woke fires it checks the stream again, once for each wake and not for each
+	// frame, so a page being sent stops soon after its credential goes. The
+	// caller's woke stays fired, which tells it to read again after the page.
+	emit := func(evs []envelope.Event, woke <-chan struct{}) bool {
 		projected, err := s.Hub.ProjectEventBlobStates(ctx, callerFrom(ctx), evs)
 		if err != nil {
 			return false
 		}
 		evs = projected
+		release := func() {}
+		defer func() { release() }()
 		for _, ev := range evs {
+			select {
+			case <-woke:
+				release()
+				var ok bool
+				if woke, release, ok = arm(); !ok {
+					return false
+				}
+			default:
+			}
 			f, err := sseFrame(ev)
 			if err != nil || !conn.send(ctx, f) {
 				return false
@@ -336,42 +365,43 @@ func (s *server) streamSSE(w http.ResponseWriter, r *http.Request, prn string, o
 		}
 		return true
 	}
-	if !emit(first) {
+	woke, release, ok := arm()
+	ok = ok && emit(first, woke)
+	release()
+	if !ok {
 		return
 	}
 	hb := time.NewTicker(s.heartbeat())
 	defer hb.Stop()
 	for {
-		if !s.sseTail(ctx, conn, prn, owners, &cur, hb.C, emit, alive) {
+		if !s.sseTail(ctx, conn, owners, &cur, hb.C, arm, emit) {
 			return
 		}
 	}
 }
 
-// sseTail registers a wakeup, checks the stream may go on, replays everything
-// after *cur (the read runs after the registration, so no append is missed),
-// then waits for an append, a heartbeat tick, the client leaving or the writer
-// failing. Every wake and every tick comes back through here, so no frame is
-// read for a credential or an owner set that has gone. It reports false when
-// the stream must end.
-func (s *server) sseTail(ctx context.Context, conn *sseConn, prn string, owners []string, cur *eventlog.Cursor, tick <-chan time.Time, emit func([]envelope.Event) bool, alive func(context.Context) bool) bool {
-	wctx, cancel := context.WithCancel(ctx)
-	defer cancel() // unregisters the waiter
-	woke := s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
-	if !alive(ctx) {
+// sseTail arms a wakeup and the check behind it, then sends one page of what
+// follows *cur (the read runs after the registration, so no append is missed).
+// After a full page it returns for the next one; otherwise it waits for an
+// append, a heartbeat tick, the client leaving or the writer failing. Every
+// page, wake and tick comes back through here, so nothing is read for a
+// credential or an owner set that has gone. It reports false when the stream
+// must end.
+func (s *server) sseTail(ctx context.Context, conn *sseConn, owners []string, cur *eventlog.Cursor, tick <-chan time.Time, arm func() (<-chan struct{}, context.CancelFunc, bool), emit func([]envelope.Event, <-chan struct{}) bool) bool {
+	woke, release, ok := arm()
+	defer release() // unregisters the waiter
+	if !ok {
 		return false
 	}
-	for {
-		evs, err := s.Hub.Log.Read(ctx, owners, *cur, eventsReadLimit)
-		if err != nil {
-			return false // cursor purged mid-stream or ctx done: the client reconnects
-		}
-		if !emit(evs) {
-			return false
-		}
-		if len(evs) < eventsReadLimit {
-			break
-		}
+	evs, err := s.Hub.Log.Read(ctx, owners, *cur, eventsReadLimit)
+	if err != nil {
+		return false // cursor purged mid-stream or ctx done: the client reconnects
+	}
+	if !emit(evs, woke) {
+		return false
+	}
+	if len(evs) == eventsReadLimit {
+		return true
 	}
 	select {
 	case <-conn.draining:
@@ -384,6 +414,18 @@ func (s *server) sseTail(ctx context.Context, conn *sseConn, prn string, owners 
 		return true
 	case <-tick:
 		return conn.send(ctx, []byte(": hb\n\n"))
+	}
+}
+
+// dropQueued discards the frames the writer has not taken yet. Only the
+// producer may call it, and before the connection is closed.
+func dropQueued(conn *sseConn) {
+	for {
+		select {
+		case <-conn.frames:
+		default:
+			return
+		}
 	}
 }
 
