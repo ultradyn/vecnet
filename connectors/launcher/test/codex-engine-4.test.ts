@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { InflightRow } from '../src/codex/engine.ts';
 import { CodexRpcError } from '../src/codex/rpc.ts';
+import type { CodexRpc } from '../src/codex/rpc.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
 import { threadId, minute, hour, stub, eventually, harness, active, row, receiptSettles, claimReservations, deliveryGuards, ambiguousAfterAccept } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
@@ -531,6 +532,17 @@ test('a release that keeps failing is reported until it finishes', { skip: proce
   assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
   h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
   assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, 2);
+});
+
+test('engines in one process read full history pages one at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let reading = 0, most = 0, reads = 0;
+  const wrap = (rpc: CodexRpc): CodexRpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method !== 'thread/turns/list' || (params as any).itemsView !== 'full') return rpc.call<T>(method, params, ms);
+    reads++; most = Math.max(most, ++reading);
+    try { await delay(100); return await rpc.call<T>(method, params, ms); } finally { reading--; }
+  } });
+  const engines = await Promise.all([1, 2, 3].map(() => harness(t, { status: active, wrap, seed: row({ state: 'unresolved' }) })));
+  assert.ok(reads >= engines.length); assert.equal(most, 1);
 });
 
 // 'claiming:' is written before the claim runs and 'inflight:' before the guard.

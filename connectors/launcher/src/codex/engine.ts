@@ -55,6 +55,15 @@ const timeout = 5000, blockedMs = 600_000;
 const overloaded = -32001;
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 
+// A full history page can be 64 MiB, and every engine shares this process's
+// memory, so they read such pages in turn.
+let fullPage: Promise<unknown> = Promise.resolve();
+function readFullPage<T>(read: () => Promise<T>): Promise<T> {
+  const next = fullPage.then(read);
+  fullPage = next.then(() => {}, () => {}); // Drops the page itself.
+  return next;
+}
+
 /** One serial delivery lane. Only Go renders peer input and claims delivery ids. */
 export function createEngine(b: Binding, d: EngineDeps): Engine {
   const log = redactingLog(d.log), { clock, kv } = d;
@@ -625,7 +634,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
-    const page = () => call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
+    const page = () => readFullPage(() => {
+      if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
+      return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
+    });
     try {
       for (let turns = 0; turns < 100; turns += limit) {
         // Turns that are too large together may each fit alone.
@@ -654,6 +666,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
     if (reached && !inProgress) { await releaseInflight(r); return; }
+    if (!running) return; // The next start scans again.
     r.state = 'unresolved'; write(r);
     if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.
     if (!unresolvedLogged.has(r.key) && !kv.get('diagnostic:unresolved:' + r.key)) {
