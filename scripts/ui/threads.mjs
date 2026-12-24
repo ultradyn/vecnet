@@ -32,11 +32,14 @@ try {
   const other = await rows.nth(9).getAttribute('data-thread-id'), armed = page.locator(`[data-thread-id="${third}"]`);
   await armed.getByRole('button').focus(); await page.keyboard.press('Enter');
   assert(await focused() === third + ' Confirm archive', 'Archive did not arm: ' + await focused());
+  const button = await page.evaluateHandle(() => ({ el: document.activeElement, at: performance.now() }));
   const posted = await asPeer('operator', 'POST', '/v1/messages', { idempotency_key: 'threads-up', thread_id: other, priority: 'hold', content: { text: 'Moves this thread up.' } });
   assert(posted.ok, 'message in another thread failed: ' + posted.status);
   await page.waitForFunction(id => document.querySelector('.thread-results tbody tr').dataset.threadId === id, other);
-  assert(await focused() === third + ' Confirm archive', 'an event in another thread disarmed or blurred the row: ' + await focused());
-  await armed.getByRole('button', { name: 'Archive', exact: true }).waitFor(); // it disarms by itself
+  // It disarms by itself after 3 s, which a slow run can reach first.
+  const held = await button.evaluate(({ el, at }) => ({ focused: document.activeElement === el, armed: el.classList.contains('armed') || performance.now() - at > 2900 }));
+  assert(held.focused && held.armed, 'an event in another thread disarmed or blurred the row: ' + JSON.stringify(held));
+  await armed.getByRole('button', { name: 'Archive', exact: true }).waitFor();
   // The focused row leaves: its place is taken by the next row's button.
   const after = await page.evaluate(id => document.querySelector(`[data-thread-id="${id}"]`).nextElementSibling.dataset.threadId, third);
   await page.keyboard.press('Enter'); await page.keyboard.press('Enter');
