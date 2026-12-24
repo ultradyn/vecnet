@@ -770,7 +770,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const input = { threadId: b.threadId, stub: fallback ? pointer : batch.stub, entries, key: r.key };
       // Codex can answer with an error and record the message just after it.
       if (r.key === rejectedKey && !looked) {
-        looked = true; if (await recorded(r.key)) receipts.add(r.key);
+        looked = true;
+        if (await recorded(r.key)) receipts.add(r.key);
+        else if (r.method === 'turn/start' && mapStatus(status) === 'turn_running') {
+          // A turn began meanwhile. The next claim leaves wake_idle for idle.
+          await releaseInflight(r); scheduleDeliveryRetry(); return;
+        }
         continue; // The read took time: check again that sending is allowed.
       }
       r.attempt = randomBytes(16).toString('hex'); write(r);

@@ -557,6 +557,26 @@ test('a wake_idle whose history check loses the connection still waits for idle'
   assert.deepEqual(h.sends().map(r => r.method), ['turn/start', 'turn/start']); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+for (const beside of ['alone', 'claimed with a wake'] as const) test(`a wake_idle does not reach a turn that starts during the history look (${beside})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let looking = false;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (looking && (params as any).itemsView === 'full') {
+      looking = false; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'user' });
+      await rpc.call('thread/read', { threadId }, ms); // The status notice has arrived.
+    }
+    return result;
+  } }) });
+  h.fake.failNext('turn/start', { code: -32603, message: 'internal error' }); looking = true;
+  await h.wake([...(beside === 'alone' ? [] : [{ id: 'w1', priority: 'wake' }]), { id: 'i1', priority: 'wake_idle' }]);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  const later = () => h.sends().slice(1).map(r => [r.method, ...Object.keys((r.params as any).additionalContext)]);
+  const steered = beside === 'alone' ? [] : [['turn/steer', 'vecnet_w1']];
+  assert.equal(looking, false); assert.deepEqual(later(), steered, 'the busy turn gets the wake only');
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.deepEqual(later(), [...steered, ['turn/start', 'vecnet_i1']]); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('a release that keeps failing is reported until it finishes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t); h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
   h.plan.releaseFailure = true; h.save(); await h.wake();
