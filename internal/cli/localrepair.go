@@ -371,20 +371,43 @@ type localHookFile struct {
 }
 
 func localHookFiles(projects []localProject) map[string]localHookFile {
-	files := map[string]localHookFile{}
+	rows := map[string][]localArtifact{}
 	for _, p := range projects {
 		for _, art := range p.Artifacts {
-			if art.Kind != "codex-hooks" {
-				continue
+			if art.Kind == "codex-hooks" {
+				rows[art.Path] = append(rows[art.Path], art)
 			}
-			file := files[art.Path]
+		}
+	}
+	files := map[string]localHookFile{}
+	for path, arts := range rows {
+		var file localHookFile
+		for _, art := range presentHookRows(path, arts) {
 			file.kept = file.kept || !localBuildReplaceable(art.Version)
 			file.own = file.own || art.Version == localSoftwareVersion()
 			file.older = file.older || selfupdate.Newer(localSoftwareVersion(), art.Version)
-			files[art.Path] = file
 		}
+		files[path] = file
 	}
 	return files
+}
+
+// presentHookRows drops the rows that describe hooks replaced since, for example
+// those of a deleted project, when rows of several versions exist. It needs the
+// row of the build that wrote the present content; an adopted row names none.
+func presentHookRows(path string, rows []localArtifact) []localArtifact {
+	if !slices.ContainsFunc(rows, func(art localArtifact) bool { return art.Version != rows[0].Version }) {
+		return rows
+	}
+	raw, err := readLocalHooks(path)
+	if err != nil {
+		return rows
+	}
+	hash := hookDigest(raw)
+	if !slices.ContainsFunc(rows, func(art localArtifact) bool { return art.Hash == hash && art.Version != "legacy" }) {
+		return rows
+	}
+	return slices.DeleteFunc(rows, func(art localArtifact) bool { return art.Hash != hash })
 }
 
 // localArtifactReplaceable applies localBuildReplaceable to one artifact, with
@@ -636,26 +659,29 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
 		}
 	}
-	if !automatic {
-		for path, hash := range installed {
-			failures = append(failures, a.claimLocalHooks(path, hash))
-		}
+	for path, hash := range installed {
+		failures = append(failures, a.claimLocalHooks(path, hash, projects))
 	}
 	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
 }
 
 // claimLocalHooks records this CLI in every project's row that would keep it from
-// maintaining the hooks it just wrote to path on request, also for projects that
-// are gone. It does nothing once the file no longer has that hash.
-func (a *app) claimLocalHooks(path, hash string) error {
+// maintaining the hooks it just wrote to path, also for projects that are gone or
+// cannot finish. It does nothing once the file no longer has that hash. known, if
+// not nil, is the inventory before the write: rows that changed since belong to a
+// later installation of the same content.
+func (a *app) claimLocalHooks(path, hash string, known []localProject) error {
 	return a.mutateLocalRegistry(false, func(doc *localRegistryDocument) error {
 		if raw, err := readLocalHooks(path); err != nil || hookDigest(raw) != hash {
 			return nil
 		}
 		for _, p := range doc.Projects {
 			for i, art := range p.Artifacts {
-				if art.Path == path && art.Kind == "codex-hooks" && !localBuildReplaceable(art.Version) {
+				seen := known == nil || slices.ContainsFunc(known, func(k localProject) bool {
+					return k.Root == p.Root && slices.ContainsFunc(k.Artifacts, func(old localArtifact) bool { return sameLocalArtifact(old, art) })
+				})
+				if seen && art.Path == path && art.Kind == "codex-hooks" && !localBuildReplaceable(art.Version) {
 					p.Artifacts[i].Version, p.Artifacts[i].Hash = localSoftwareVersion(), hash
 				}
 			}
@@ -956,7 +982,7 @@ func (a *app) recordLocalCodexHooks(path string) {
 	if err == nil {
 		var raw []byte
 		if raw, err = readLocalHooks(path); err == nil {
-			err = a.claimLocalHooks(path, hookDigest(raw))
+			err = a.claimLocalHooks(path, hookDigest(raw), nil)
 		}
 	}
 	if err != nil {

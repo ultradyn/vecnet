@@ -271,6 +271,110 @@ func TestHooksSharedByProjectsFollowEveryRow(t *testing.T) {
 	}
 }
 
+// localPolicyStaleRow makes root's row describe hooks that were replaced since,
+// as CLI versions left it that updated only the projects they could finish.
+func localPolicyStaleRow(t *testing.T, a *app, root string) {
+	t.Helper()
+	localPolicySetup(t, func() error {
+		return a.updateLocalProject(root, func(p *localProject) error {
+			p.Artifacts[0].Hash = strings.Repeat("a", 64)
+			return nil
+		})
+	})
+}
+
+// A row that no longer describes the file must not decide about it while
+// another one does.
+func TestSharedHooksFollowRowsOfPresentContent(t *testing.T) {
+	const dev = "dev+0123456789abcdef"
+	for _, tc := range []struct {
+		name, present, stale, running string
+		noneMatch, replaced           bool
+	}{
+		{name: "development build replaced by a release", present: "0.2.8", stale: dev, running: "0.3.0", replaced: true},
+		{name: "newer release replaced by an older one", present: "0.2.8", stale: "0.3.1", running: "0.3.0", replaced: true},
+		{name: "release replaced by a newer one", present: "0.3.0", stale: "0.2.3", running: "0.2.9"},
+		{name: "release replaced by a development build", present: dev, stale: "0.2.9", running: "0.3.0"},
+		{name: "edited since", present: "0.2.8", stale: dev, running: "0.3.0", noneMatch: true},
+		// Adoption does not tell who wrote the content.
+		{name: "adopted after an edit", present: "legacy", stale: "0.3.0", running: "0.2.9"},
+	} {
+		for _, project := range []string{"deleted", "present", "cannot finish"} {
+			t.Run(tc.name+", stale project "+project, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				path, other := localPolicySharedHook(t, a, root, localPolicyHooks, tc.present, tc.stale)
+				localPolicyStaleRow(t, a, other)
+				if tc.noneMatch {
+					localPolicyStaleRow(t, a, root)
+				}
+				switch project {
+				case "deleted":
+					if err := os.Remove(other); err != nil {
+						t.Fatal(err)
+					}
+				case "cannot finish":
+					worker := *a
+					worker.localProjectRoot = other
+					if err := os.Remove(localPolicyHook(t, &worker, other, tc.stale)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				localPolicyVersion(t, tc.running)
+				if err := localPolicyBackground(t, a); err != nil && project != "cannot finish" {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replaced := string(raw) != localPolicyHooks; replaced != tc.replaced {
+					t.Fatalf("%s replaced hooks of %s: %t, want %t", tc.running, tc.present, replaced, tc.replaced)
+				}
+				projects, err := a.localProjects()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := tc.present
+				if tc.replaced {
+					want = tc.running
+				}
+				if got := projects[0].Artifacts[0].Version; projects[0].Root != root || got != want {
+					t.Fatalf("%s records %s, want %s", projects[0].Root, got, want)
+				}
+			})
+		}
+	}
+}
+
+// Once a release took the shared hooks over, the outdated row must not come back
+// into force because the project with the right row could not finish.
+func TestReplacedSharedHooksStayOpenToReleases(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	path, gone := localPolicySharedHook(t, a, root, localPolicyHooks, "0.2.8", "dev+0123456789abcdef")
+	localPolicyStaleRow(t, a, gone)
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(localPolicyHook(t, a, root, "0.2.8")); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.2.9")
+	if err := localPolicyBackground(t, a); err == nil {
+		t.Fatal("the project with a missing hook file was finished")
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) == localPolicyHooks {
+		t.Fatalf("release did not take over the hooks: %s %v", raw, err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.3.0")
+	if localHookFiles(projects)[path].kept {
+		t.Fatalf("the next release may not maintain the hooks: %#v", projects)
+	}
+}
+
 // A project that repair cannot finish must not go on protecting the build that
 // an explicit repair has just replaced.
 func TestExplicitRepairReleasesSharedHooks(t *testing.T) {
@@ -307,24 +411,34 @@ func TestExplicitRepairReleasesSharedHooks(t *testing.T) {
 	}
 }
 
-// Another installer may have written the file since; its record must stand.
-func TestClaimLocalHooksLeavesChangedFile(t *testing.T) {
-	a, root, _ := localRegistryFixture(t)
-	path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, "0.3.0", "0.3.0")
-	before, err := a.localProjects()
-	if err != nil {
-		t.Fatal(err)
-	}
-	localPolicyVersion(t, "0.2.9")
-	if err := a.claimLocalHooks(path, hookDigest([]byte("what this CLI wrote"))); err != nil {
-		t.Fatal(err)
-	}
-	after, err := a.localProjects()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(mustLocalJSON(after)) != string(mustLocalJSON(before)) {
-		t.Fatalf("claimed hooks that another build wrote:\n%#v\n%#v", before, after)
+// Another installer may have written the file since, or the same content; its
+// record must stand.
+func TestClaimLocalHooksLeavesLaterInstallation(t *testing.T) {
+	for name, wrote := range map[string]string{"other content": "what this CLI wrote", "same content": localPolicyHooks} {
+		t.Run(name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, "0.2.8", "0.2.8")
+			known, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			localPolicyRegister(t, a, path, "0.3.0")
+			before, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			localPolicyVersion(t, "0.2.9")
+			if err := a.claimLocalHooks(path, hookDigest([]byte(wrote)), known); err != nil {
+				t.Fatal(err)
+			}
+			after, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(mustLocalJSON(after)) != string(mustLocalJSON(before)) {
+				t.Fatalf("claimed hooks that another build wrote:\n%#v\n%#v", before, after)
+			}
+		})
 	}
 }
 

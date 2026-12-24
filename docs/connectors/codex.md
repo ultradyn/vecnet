@@ -92,9 +92,10 @@ command with such a copy can still replace a newer runtime and hooks, so remove 
 copies.
 
 A hook file that several projects registered, such as the user-level one, stays if any
-of them records an installation that the CLI in use may not replace. Hooks with no
-recorded version are taken over by releases only. That can be an older release, because
-nothing says which version wrote them.
+of them records an installation that the CLI in use may not replace. Records of hooks
+that were replaced since do not count, as long as another record matches the file as it
+is now. Hooks with no recorded version are taken over by releases only. That can be an
+older release, because nothing says which version wrote them.
 
 Enrollment through an older CLI uses the newer installed runtime if that is running. If
 the enrollment stays pending, the older CLI does not retry it. Use the newer CLI, which
