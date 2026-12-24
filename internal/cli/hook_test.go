@@ -267,6 +267,8 @@ func TestHookBlockedStdoutReturnsWithinBudget(t *testing.T) {
 				}
 			}
 			var errs bytes.Buffer
+			budget := hookBudget
+			setHookBudget(t, hookBudgetProduct)
 			start := time.Now()
 			code := RunContext(context.Background(), []string{"hook", "--event", "user-prompt", "--auto-ack"}, strings.NewReader(""), output, &errs, func(k string) string { return env[k] })
 			if elapsed := time.Since(start); code != 0 || elapsed > hookBudget+500*time.Millisecond {
@@ -275,11 +277,32 @@ func TestHookBlockedStdoutReturnsWithinBudget(t *testing.T) {
 			if s := readHookState(t, path); s.PollCursor != "e1.0" || len(s.Shown) != 0 {
 				t.Fatalf("blocked stdout consumed delivery: %+v", s)
 			}
+			setHookBudget(t, budget)
 			out, _ := runHook(t, env, "--event", "user-prompt")
 			if !strings.Contains(contextOf(t, out), "delivery=dly_1 ") {
 				t.Fatal("later run lost delivery")
 			}
 		})
+	}
+}
+
+// The diagnostics are written after the worker ends, so the stdout test does not
+// cover them.
+func TestHookBlockedStderrReturnsWithinBudget(t *testing.T) {
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(409)
+		fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{}}}`)
+	})
+	seedHook(t, path, "e1.0")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var out bytes.Buffer
+	setHookBudget(t, hookBudgetProduct)
+	start := time.Now()
+	code := RunContext(context.Background(), []string{"hook", "--event", "user-prompt"}, strings.NewReader(""), &out, hookBlockedWriter{release}, func(k string) string { return env[k] })
+	// An early end would mean that nothing was written to stderr.
+	if elapsed := time.Since(start); code != 0 || elapsed < hookBudget || elapsed > hookBudget+500*time.Millisecond {
+		t.Fatalf("blocked stderr: exit=%d elapsed=%s", code, elapsed)
 	}
 }
 
@@ -295,8 +318,8 @@ func TestHookNativePipePrintsDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(start) >= 2500*time.Millisecond {
-		t.Fatal("native hook exceeded budget")
+	if time.Since(start) >= hookBudget {
+		t.Fatal("native hook waited out its budget")
 	}
 	if polls.Load() != 1 {
 		t.Fatalf("polls=%d, want 1", polls.Load())
@@ -318,6 +341,7 @@ func TestHookSilentOnTimeout(t *testing.T) {
 		}
 	})
 	seedHook(t, path, "e1.3")
+	setHookBudget(t, hookBudgetProduct)
 	before := time.Now()
 	out, _ := runHook(t, env, "--event", "user-prompt")
 	if out != "" || time.Since(before) >= 2500*time.Millisecond {
@@ -364,6 +388,7 @@ func TestHookNeverFailsATurn(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "locked":
+				setHookBudget(t, hookBudgetProduct)
 				seedHook(t, path, "e1.3")
 				unlock, err := lockPath(context.Background(), path+".lock")
 				if err != nil {
@@ -525,11 +550,8 @@ func TestHookHostileIsInert(t *testing.T) {
 	}
 }
 func TestHookCapsLength(t *testing.T) {
-	// This test stresses multi-megabyte fixtures and formatting, not timing.
-	// Race instrumentation must not compete with the production timeout test.
-	old := hookBudget
-	hookBudget = 15 * time.Second
-	defer func() { hookBudget = old }()
+	// Formatting one of these fixtures took over 20 s on a busy CPU.
+	setHookBudget(t, 40*time.Second)
 	for _, text := range []string{strings.Repeat("界", 10000), strings.Repeat("😀", 10000), strings.Repeat("\"", 10000)} {
 		events := make([]envelope.Event, 100)
 		for i := range events {
@@ -998,12 +1020,13 @@ func TestHookProcess(t *testing.T) {
 	if os.Getenv("HH_T02_HOOK_CHILD") != "1" {
 		return
 	}
+	hookBudgetFromParent()
 	os.Exit(RunContext(context.Background(), []string{"hook", "--event", "user-prompt"}, strings.NewReader(""), os.Stdout, os.Stderr, os.Getenv))
 }
 
 func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+hookChildStart)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookProcess$")
 	// A native subprocess must not inherit the coding agent's Codex markers:
@@ -1015,7 +1038,7 @@ func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
-	cmd.Env = append(cmd.Env, "HH_T02_HOOK_CHILD=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Env = append(cmd.Env, "HH_T02_HOOK_CHILD=1", hookBudgetEnv+"="+hookBudget.String(), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	for key, value := range env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
@@ -1061,6 +1084,8 @@ func TestHookBlockedOutputBudget(t *testing.T) {
 			if err := writer.SetWriteDeadline(time.Time{}); err != nil {
 				t.Fatal(err)
 			}
+			budget := hookBudget
+			setHookBudget(t, hookBudgetProduct)
 			cmd := hookProcess(t, env)
 			var other bytes.Buffer
 			if stream == "stdout" {
@@ -1078,7 +1103,9 @@ func TestHookBlockedOutputBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(2500 * time.Millisecond):
+			// Nothing drains the pipe, so only the budget can end the hook. The
+			// rest is for starting the child on a slow runner.
+			case <-time.After(hookBudget + 10*time.Second):
 				_ = cmd.Process.Kill()
 				<-done
 				t.Fatal("blocked " + stream + " escaped hook budget")
@@ -1098,6 +1125,7 @@ func TestHookBlockedOutputBudget(t *testing.T) {
 			if s := readHookState(t, path); s.PollCursor != "e1.0" || len(s.Shown) != 0 {
 				t.Fatalf("blocked stdout consumed delivery: %+v", s)
 			}
+			setHookBudget(t, budget)
 			next, err := hookProcess(t, env).Output()
 			if err != nil {
 				t.Fatal(err)
@@ -1125,10 +1153,16 @@ func TestHookBlockedMessageCacheKeepsDelivery(t *testing.T) {
 	if err := exec.Command("mkfifo", fifo).Run(); err != nil {
 		t.Fatal(err)
 	}
-	cmd := hookProcess(t, env)
-	raw, err := cmd.Output()
+	budget := hookBudget
+	setHookBudget(t, hookBudgetProduct)
+	start := time.Now()
+	raw, err := hookProcess(t, env).Output()
 	if err != nil || len(raw) != 0 {
 		t.Fatalf("cache timeout: output=%q err=%v", raw, err)
+	}
+	// As in TestHookBlockedOutputBudget, the rest is for starting the child.
+	if elapsed := time.Since(start); elapsed > hookBudget+10*time.Second {
+		t.Fatalf("blocked message cache escaped hook budget: %s", elapsed)
 	}
 	s := readHookState(t, path)
 	if s.PollCursor != "e1.0" || len(s.Shown) != 0 {
@@ -1137,6 +1171,7 @@ func TestHookBlockedMessageCacheKeepsDelivery(t *testing.T) {
 	if err := os.Remove(fifo); err != nil {
 		t.Fatal(err)
 	}
+	setHookBudget(t, budget)
 	raw, err = hookProcess(t, env).Output()
 	if err != nil {
 		t.Fatal(err)

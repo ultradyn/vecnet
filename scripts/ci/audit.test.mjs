@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { audit, acceptanceReserve, attemptStart, parseAttempt, runDeadline } from './audit.mjs';
+import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
 const run={head_sha:'abc',run_attempt:1,created_at:at(0),run_started_at:at(0),status:'completed',conclusion:'success'};
@@ -120,6 +120,27 @@ test('fails closed on missing or mixed attempt evidence',()=>{
  // Every other check still applies to carried jobs.
  assert.ok(audit(rerun,[{...carried,steps:[]},retried],{sha:'abc',attempt:2}).violations.includes('job carried missing steps'));
  assert.ok(audit({...rerun,head_sha:'other'},[carried,retried],{sha:'abc',attempt:2}).violations.includes('source SHA mismatch'));
+});
+
+test('a rerun waits until GitHub lists every carried job',async()=>{
+ // Seen on run 51651233207 attempt 2: accept started 4s after the attempt and got 28 of 33 jobs.
+ const list=n=>Array.from({length:n},(_,i)=>({id:i}));
+ const reading=counts=>{let reads=0,waits=0;return {read:()=>list(counts[Math.min(reads++,counts.length-1)]),pause:async()=>{waits++;},seen:()=>[reads,waits]};};
+ const late=reading([28,30,33]);
+ assert.equal((await completeJobs(late.read,33,late.pause)).length,33);
+ assert.deepEqual(late.seen(),[3,2]);
+ const complete=reading([33]);
+ assert.equal((await completeJobs(complete.read,33,complete.pause)).length,33);
+ assert.deepEqual(complete.seen(),[1,0],'a complete list costs no time');
+ // Too many jobs is a finding, not a list that is still growing.
+ const extra=reading([34]);
+ assert.equal((await completeJobs(extra.read,33,extra.pause)).length,34);
+ assert.deepEqual(extra.seen(),[1,0]);
+ // A list that stays short goes to the audit, which refuses it.
+ const short=reading([28]);
+ const jobs=await completeJobs(short.read,33,short.pause);
+ assert.ok(audit(run,jobs,{sha:'abc',expectedJobs:33}).violations.includes('missing/unexpected jobs: 28, expected 33'));
+ assert.deepEqual(short.seen(),[6,5]);
 });
 
 test('attempt selection accepts only positive integers',()=>{
