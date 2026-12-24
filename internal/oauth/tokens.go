@@ -291,10 +291,7 @@ func (s *Server) mintPair(ctx context.Context, tx *sql.Tx, clientID, prn, scope,
 
 // refuseEnded refuses a code or refresh token, named by what, that is already
 // used or revoked. It is reuse only if it was spent, which leaves a refresh
-// token descended from it; an access token does not show that, as every refresh
-// token has one from the start. An unspent one was ended by a newer link code,
-// an archived peer or reuse elsewhere in its family, which also ended all that
-// was issued with it. The text does not say which: anyone may hold the token.
+// token descended from it; every refresh token has an access token from the start.
 func (s *Server) refuseEnded(ctx context.Context, tx *sql.Tx, what, hash, prn, clientID string, now time.Time) (*tokenError, error) {
 	var spent bool
 	if err := tx.QueryRowContext(ctx,

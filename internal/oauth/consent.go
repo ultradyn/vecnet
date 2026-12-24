@@ -307,11 +307,9 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 	writePage(w, http.StatusOK, pg, redirectURI)
 }
 
-// consentForm is the one place a consent form is built, so that every page
-// offering Approve names the same things and carries the same warning. p is
-// the principal approving would use, nil for none; it is sealed into req, so a
-// later cookie cannot make this page approve a different peer. msg is the
-// error to show, if any.
+// consentForm builds every page that offers Approve, so that all carry the same
+// warnings. p, nil for none, is the principal it names; it is sealed into req,
+// so a later cookie cannot make this page approve a different peer.
 func (s *Server) consentForm(req authRequest, c *client, p *principal, msg string) (page, error) {
 	pg := page{ClientName: clientLabel(c), RedirectHost: redirectHost(req.RedirectURI), NeedCode: p == nil, Error: msg}
 	req.Shown = ""
