@@ -136,6 +136,169 @@ func TestBackgroundRepairOnlyMovesHooksToNewerRelease(t *testing.T) {
 	}
 }
 
+// localPolicySharedHook registers one user-level hook file in two projects, at
+// the version each of them recorded last, as earlier CLI versions left it.
+func localPolicySharedHook(t *testing.T, a *app, root, hooks, first, second string) (path, other string) {
+	t.Helper()
+	base := filepath.Dir(root)
+	path, other = filepath.Join(base, "home", ".codex", "hooks.json"), filepath.Join(base, "second")
+	for _, dir := range []string{filepath.Dir(path), other} {
+		if err := cliFixtureMkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ root, version string }{{root, first}, {other, second}} {
+		worker := *a
+		worker.localProjectRoot = row.root
+		if err := worker.registerLocalArtifact(path, "codex-hooks", row.version, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path, other
+}
+
+// localPolicyCopyHooks returns current hooks that call another vecnet, which exists.
+func localPolicyCopyHooks(t *testing.T) string {
+	t.Helper()
+	other := filepath.Join(t.TempDir(), "vecnet")
+	if err := cliFixtureWriteFile(other, []byte("other copy"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	command, err := json.Marshal(codexHookWord(other) + " hook --client codex --event user-prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":` + string(command) + `,"timeout":5}]}]}}`
+}
+
+func TestHooksSharedByProjectsFollowEveryRow(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second, running string
+		copyHooks, replaced          bool
+	}{
+		{name: "newer release in one project", first: "0.3.0", second: "0.2.3", running: "0.2.9"},
+		{name: "development build in one project", first: "dev+0123456789abcdef", second: "0.2.9", running: "0.3.0"},
+		{name: "adopted in one project", first: "0.3.0", second: "legacy", running: "0.2.9"},
+		{name: "another copy of this version in one project", first: "0.3.0", second: "0.2.9", running: "0.3.0", copyHooks: true},
+		{name: "older in both", first: "0.2.8", second: "0.2.3", running: "0.2.9", replaced: true},
+	} {
+		// The stale row must not win, whichever project comes first.
+		for _, order := range []string{"", ", other order"} {
+			t.Run(tc.name+order, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				first, second, hooks := tc.first, tc.second, localPolicyHooks
+				if order != "" {
+					first, second = second, first
+				}
+				if tc.copyHooks {
+					hooks = localPolicyCopyHooks(t)
+				}
+				path, _ := localPolicySharedHook(t, a, root, hooks, first, second)
+				before, err := a.localProjects()
+				if err != nil {
+					t.Fatal(err)
+				}
+				localPolicyVersion(t, tc.running)
+				starts := 0
+				if !tc.copyHooks { // whose copy it is takes reading the hooks, which repair does
+					synctest.Test(t, func(t *testing.T) {
+						worker := *a
+						worker.ctx = t.Context()
+						// Only the shared file is of interest, not adoption by this project.
+						worker.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+						worker.localStartup([]string{"peers"})
+					})
+					if want := map[bool]int{true: 1}[tc.replaced]; starts != want {
+						t.Fatalf("scheduled %d repairs, want %d", starts, want)
+					}
+				}
+				if err := localPolicyBackground(t, a); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.replaced {
+					if string(raw) == hooks {
+						t.Fatal("newer release did not take over the hooks")
+					}
+					return
+				}
+				if string(raw) != hooks {
+					t.Fatalf("%s replaced hooks that %s installed: %s", tc.running, tc.first, raw)
+				}
+				after, err := a.localProjects()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range before {
+					if string(mustLocalJSON(after[i].Artifacts)) != string(mustLocalJSON(before[i].Artifacts)) {
+						t.Fatalf("automatic repair changed the record of another build:\n%#v\n%#v", before[i], after[i])
+					}
+				}
+			})
+		}
+	}
+}
+
+// A project that repair cannot finish must not go on protecting the build that
+// an explicit repair has just replaced.
+func TestExplicitRepairReleasesSharedHooks(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	path, gone := localPolicySharedHook(t, a, root, localPolicyHooks, "0.2.8", "dev+0123456789abcdef")
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.2.9")
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+		t.Fatalf("automatic repair replaced hooks of a development build: %s %v", raw, err)
+	}
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) == localPolicyHooks {
+		t.Fatalf("explicit repair left the hooks: %s %v", raw, err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range projects {
+		if len(p.Artifacts) != 1 || p.Artifacts[0].Version != "0.2.9" {
+			t.Fatalf("%s still records the replaced build: %#v", p.Root, p.Artifacts)
+		}
+	}
+	localPolicyVersion(t, "0.3.0")
+	if !localArtifactReplaceable(localHookFiles(projects), projects[0].Artifacts[0]) {
+		t.Fatal("the next release may not maintain the hooks")
+	}
+}
+
+// Installing on request in one project moves the shared file for all of them.
+func TestHookInstallReleasesSharedHooks(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, "0.2.8", "dev+0123456789abcdef")
+	localPolicyVersion(t, "0.2.9")
+	if err := a.installCodexHooks(path, "vecnet", opts{vals: map[string][]string{"write": {}}}); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.3.0")
+	if !localArtifactReplaceable(localHookFiles(projects), projects[0].Artifacts[0]) {
+		t.Fatalf("the replaced build still keeps the next release from the hooks: %#v", projects)
+	}
+}
+
 func TestBackgroundRepairLeavesHooksOfAnotherCopyOfThisVersion(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
 	other := filepath.Join(t.TempDir(), "vecnet")

@@ -141,6 +141,7 @@ func (a *app) localStartup(args []string) {
 	// copy leaves its version out of the report.
 	attempted := fresh && (last.Version == version && last.BinarySHA256 == localBinarySHA256 || temporary && last.Version == "")
 	pending, managed := false, false
+	files := localHookFiles(projects)
 	for _, p := range projects {
 		if ctx.Err() != nil {
 			pending = true
@@ -151,7 +152,7 @@ func (a *app) localStartup(args []string) {
 				pending = true
 				break
 			}
-			if !localBuildReplaceable(art.Version) || temporary && art.Kind == "codex-hooks" {
+			if !localArtifactReplaceable(files, art) || temporary && art.Kind == "codex-hooks" {
 				continue
 			}
 			managed = true
@@ -341,21 +342,47 @@ func (a *app) enrollmentKeepsHooks(path, bin string) bool {
 	if err != nil {
 		return false
 	}
+	file := localHookFiles(projects)[path]
+	if file.kept {
+		owners := codexHookOwners(raw, bin)
+		return len(owners) > 0 && !slices.ContainsFunc(owners, codexHookOwner.gone)
+	}
+	return (file.own || !file.older) && codexHooksOfOtherCopy(raw, bin)
+}
+
+// localHookFile sums up what all projects record about one hook file. Several
+// projects can register the user-level file, and older CLI versions updated only
+// the row of the project they ran in, so no single row says whose the hooks are.
+type localHookFile struct {
+	kept  bool // some project records a build that this CLI may not replace
+	own   bool // some project records this CLI's version
+	older bool // some project records an older release
+}
+
+func localHookFiles(projects []localProject) map[string]localHookFile {
+	files := map[string]localHookFile{}
 	for _, p := range projects {
 		for _, art := range p.Artifacts {
-			if art.Path != path {
+			if art.Kind != "codex-hooks" {
 				continue
 			}
-			if !localBuildReplaceable(art.Version) {
-				owners := codexHookOwners(raw, bin)
-				return len(owners) > 0 && !slices.ContainsFunc(owners, codexHookOwner.gone)
-			}
-			if selfupdate.Newer(localSoftwareVersion(), art.Version) {
-				return false
-			}
+			file := files[art.Path]
+			file.kept = file.kept || !localBuildReplaceable(art.Version)
+			file.own = file.own || art.Version == localSoftwareVersion()
+			file.older = file.older || selfupdate.Newer(localSoftwareVersion(), art.Version)
+			files[art.Path] = file
 		}
 	}
-	return codexHooksOfOtherCopy(raw, bin)
+	return files
+}
+
+// localArtifactReplaceable applies localBuildReplaceable to one artifact, with
+// files from localHookFiles.
+func localArtifactReplaceable(files map[string]localHookFile, art localArtifact) bool {
+	if art.Kind == "codex-hooks" {
+		return !files[art.Path].kept
+	}
+	return localBuildReplaceable(art.Version)
 }
 
 // localBuildReplaceable reports whether automatic maintenance by this CLI may
@@ -428,9 +455,11 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		return nil, err
 	}
 	temporary := localTemporary()
+	files := localHookFiles(projects)
 	leave := func(art localArtifact) bool {
-		return automatic && (!localBuildReplaceable(art.Version) || temporary != "" && art.Kind == "codex-hooks")
+		return automatic && (!localArtifactReplaceable(files, art) || temporary != "" && art.Kind == "codex-hooks")
 	}
+	installed := map[string]string{}
 	var failures []error
 	var gone []string
 	var deferred []localRepairDeferred
@@ -515,7 +544,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 					why = "managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI"
 					continue
 				}
-				if temporary != "" || automatic && art.Version == localSoftwareVersion() && codexHooksOfOtherCopy(raw, localBinary()) {
+				if temporary != "" || automatic && files[art.Path].own && codexHooksOfOtherCopy(raw, localBinary()) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
 					continue
 				}
@@ -538,7 +567,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 				done.Version = localSoftwareVersion()
 				done.Hash = hookDigest(after)
 				completed[art.Path] = localArtifactRepair{Before: art, After: done}
-
+				installed[art.Path] = done.Hash
 			}
 		}
 		if status == "ready" && runtimeErr != nil && len(p.Artifacts) > 0 {
@@ -555,7 +584,31 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
 		}
 	}
+	if !automatic {
+		for path, hash := range installed {
+			failures = append(failures, a.claimLocalHooks(path, hash))
+		}
+	}
 	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
+}
+
+// claimLocalHooks records this CLI in every project's row that would keep it from
+// maintaining the hooks it just wrote to path on request, also for projects that
+// are gone. It does nothing once the file no longer has that hash.
+func (a *app) claimLocalHooks(path, hash string) error {
+	return a.mutateLocalRegistry(false, func(doc *localRegistryDocument) error {
+		if raw, err := readLocalHooks(path); err != nil || hookDigest(raw) != hash {
+			return nil
+		}
+		for _, p := range doc.Projects {
+			for i, art := range p.Artifacts {
+				if art.Path == path && art.Kind == "codex-hooks" && !localBuildReplaceable(art.Version) {
+					p.Artifacts[i].Version, p.Artifacts[i].Hash = localSoftwareVersion(), hash
+				}
+			}
+		}
+		return nil
+	})
 }
 func (a *app) cmdLocalRepair(args []string) error {
 	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag})
@@ -846,7 +899,14 @@ func (a *app) unregisteredLocalLaunchers() error {
 	return nil
 }
 func (a *app) recordLocalCodexHooks(path string) {
-	if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
+	err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now())
+	if err == nil {
+		var raw []byte
+		if raw, err = readLocalHooks(path); err == nil {
+			err = a.claimLocalHooks(path, hookDigest(raw))
+		}
+	}
+	if err != nil {
 		fmt.Fprintf(a.stderr, "vecnet: hooks saved; local inventory pending: %v (retry: vecnet repair)\n", err)
 	}
 }
