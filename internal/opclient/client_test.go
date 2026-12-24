@@ -474,6 +474,67 @@ func TestUploadEmpty(t *testing.T) {
 	}
 }
 
+// net/http makes one HTTP/2 DATA frame of each read, and a PING waits for it.
+// It resends an in-memory body through GetBody after a refused stream.
+func TestUploadBodyIsReadInSmallPieces(t *testing.T) {
+	data := strings.Repeat("0123456789abcdef!", 6000)
+	size := int64(len(data))
+	read := func(t *testing.T, body io.Reader) string {
+		var got strings.Builder
+		for buf := make([]byte, 512<<10); ; {
+			n, err := body.Read(buf)
+			if n > 16<<10 {
+				t.Fatalf("one read returned %d bytes", n)
+			}
+			got.Write(buf[:n])
+			if err == io.EOF {
+				return got.String()
+			}
+			mustOK(t, err)
+		}
+	}
+	for _, name := range []string{"plain", "progress"} {
+		t.Run(name, func(t *testing.T) {
+			client := New("https://hub.example", "secret")
+			client.uploadHC.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				answer := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				if r.URL.Path == "/v1/blob-capabilities" {
+					return answer(http.StatusNotFound, "")
+				}
+				if r.ContentLength != size {
+					t.Errorf("Content-Length %d, want %d", r.ContentLength, size)
+				}
+				if read(t, r.Body) != data {
+					t.Error("the body changed")
+				}
+				if name == "plain" {
+					if r.GetBody == nil {
+						t.Fatal("the body cannot be sent again")
+					}
+					again, err := r.GetBody()
+					mustOK(t, err)
+					if read(t, again) != data {
+						t.Error("the body sent again changed")
+					}
+				}
+				return answer(http.StatusCreated, fmt.Sprintf(`{"sha256":"x","size":%d}`, size))
+			})
+			var sent int64
+			var progress func(int64)
+			if name == "progress" {
+				progress = func(n int64) { sent = n }
+			}
+			_, err := client.UploadWithProgress(context.Background(), strings.NewReader(data), size, "text/plain", "f", progress)
+			mustOK(t, err)
+			if progress != nil && sent != size {
+				t.Errorf("progress ended at %d of %d", sent, size)
+			}
+		})
+	}
+}
+
 func TestUploadContextCancellation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/blob-capabilities" {

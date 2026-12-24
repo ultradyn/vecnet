@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -153,6 +154,7 @@ func (a *app) agentAdd(o opts) error {
 	}
 	if res.Status != "created" {
 		res.HumanOutput = ""
+		a.noteAgentReplay(spec, inputs, res)
 	}
 	mode := credentialModeLine(spec.SubmitAction, inputs["skip_mcp"] == true)
 	keepHuman := res.HumanOutput != ""
@@ -229,8 +231,8 @@ func (a *app) exposeAgentRequestID(id string) error {
 
 // noteLostAgentSubmit tells the operator how to recover one id when the
 // submit's outcome is ambiguous. Retry eligibility is separate: a malformed
-// success or a deadline is not redriven, but either can follow a commit.
-// A definite hub rejection is unchanged.
+// success, a deadline or a lost connection is not redriven, but each can follow
+// a commit. A definite hub rejection is unchanged.
 func (a *app) noteLostAgentSubmit(id string, err error) error {
 	if err == nil || !ambiguousAgentSubmit(err) {
 		return err
@@ -257,6 +259,34 @@ func (a *app) agentRecoveryHint(id string) string {
 	return fmt.Sprintf("`vecnet --net %s agent status %s` or the same agent add with --net %s --request-id %s", qp, qid, qp, qid)
 }
 
+// noteAgentReplay says how to replace the one-time output, which a replay
+// leaves out. The first answer may have been lost behind a gateway status that
+// postAgent retried. A connected peer no longer needs it.
+func (a *app) noteAgentReplay(spec onboarding.KindSpec, inputs map[string]any, res onboarding.SubmitResult) {
+	what, command := "invitation", "peer invite"
+	switch {
+	case spec.SubmitAction == onboarding.ActionInvite:
+	case spec.SubmitAction == onboarding.ActionOAuthLink, wantsGuidedLink(spec, inputs, "created"):
+		what, command = "link code", "agent link"
+	default:
+		return
+	}
+	peer, ok := shellQuote(res.PeerID)
+	if !ok || res.PeerID == "" || res.AuthState == onboarding.AuthVerified {
+		return
+	}
+	vecnet, selection := "vecnet", ""
+	if profile := a.namedProfile(); profile != "" {
+		if qp, ok := shellQuote(profile); ok {
+			vecnet += " --net " + qp
+		} else {
+			selection = "; pass the original --net selection"
+		}
+	}
+	fmt.Fprintf(a.stderr, "request_id %s was already committed, and its one-time %s is not shown again; if you do not have it, issue a new one with `%s %s %s`%s\n",
+		res.RequestID, what, vecnet, command, peer, selection)
+}
+
 // shellQuote returns a single-quoted POSIX word. Control characters are
 // refused so the one-line hint cannot embed a break.
 func shellQuote(s string) (string, bool) {
@@ -267,14 +297,15 @@ func shellQuote(s string) (string, bool) {
 }
 
 // ambiguousAgentSubmit reports an outcome that may already be committed.
-// It is wider than retryAgent: bad_response, a request deadline and
-// cancellation are not redriven, and they still need the same-id recovery
-// instructions.
+// It is wider than retryAgent: bad_response, a request deadline, a lost
+// connection and cancellation are not redriven, and they still need the same-id
+// recovery instructions.
 func ambiguousAgentSubmit(err error) bool {
 	if err == nil {
 		return false
 	}
-	if retryAgent(err) {
+	var ne *netError
+	if retryAgent(err) || errors.As(err, &ne) {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -295,10 +326,14 @@ func (a *app) postAgent(body, out any) error {
 	return last
 }
 
+// retryAgent reports a submit that is sent again: a failed dial, which sent
+// nothing, or a gateway status. After any other transport failure the hub may
+// have acted, and a replay succeeds without the one-time invitation.
 func retryAgent(err error) bool {
 	var ne *netError
 	if errors.As(err, &ne) {
-		return true
+		var op *net.OpError
+		return !ne.deadline && errors.As(err, &op) && op.Op == "dial"
 	}
 	var he *hubError
 	if errors.As(err, &he) {
