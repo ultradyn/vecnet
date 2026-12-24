@@ -296,29 +296,38 @@ func (s *Server) storedClient(ctx context.Context, id string) (*client, error) {
 // isCIMD reports a client_id that is a metadata document URL.
 func isCIMD(id string) bool { return strings.HasPrefix(id, "https://") }
 
-// cimdGate limits fetches: cimdMaxFetches at a time, and none of a URL that
-// failed within cimdFailureTTL. Its zero value is ready.
+// cimdGate limits fetches: one of each URL and cimdMaxFetches in all at a time,
+// and none of a URL that failed within cimdFailureTTL. Its zero value is ready.
 type cimdGate struct {
-	mu       sync.Mutex
-	inFlight int
-	failed   map[string]time.Time // url → retry time
+	mu      sync.Mutex
+	running map[string]chan struct{} // url → closed when its fetch has ended
+	failed  map[string]time.Time     // url → retry time
 }
 
-// enter reports whether id may be fetched now; if so, call leave after.
-func (g *cimdGate) enter(id string, now time.Time) bool {
+// enter reports whether the caller is to fetch id now; if so, it calls leave
+// after. Otherwise running is closed when the fetch of another caller ends, and
+// is nil if id is not to be fetched.
+func (g *cimdGate) enter(id string, now time.Time) (fetch bool, running <-chan struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if until, ok := g.failed[id]; (ok && now.Before(until)) || g.inFlight >= cimdMaxFetches {
-		return false
+	if done, ok := g.running[id]; ok {
+		return false, done
 	}
-	g.inFlight++
-	return true
+	if until, ok := g.failed[id]; (ok && now.Before(until)) || len(g.running) >= cimdMaxFetches {
+		return false, nil
+	}
+	if g.running == nil {
+		g.running = map[string]chan struct{}{}
+	}
+	g.running[id] = make(chan struct{})
+	return true, nil
 }
 
 func (g *cimdGate) leave(id string, ok bool, now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.inFlight--
+	close(g.running[id])
+	delete(g.running, id)
 	if ok {
 		delete(g.failed, id)
 		return
@@ -333,26 +342,45 @@ func (g *cimdGate) leave(id string, ok bool, now time.Time) {
 // Document: served from its cached row for an hour, then fetched again. Any
 // failure to get a usable document is errUnknownClient, as is a fetch cimdGate
 // refuses. The stale row is no fallback: it could keep a redirect URI the
-// client has withdrawn.
+// client has withdrawn. A caller who finds the document being fetched waits for
+// that fetch and then looks again.
 func (s *Server) loadClient(ctx context.Context, id string) (*client, error) {
-	c, err := s.storedClient(ctx, id)
-	switch {
-	case err == nil && (c.Kind != "cimd" || s.now().Sub(c.Fetched) < cimdCacheTTL):
-		return c, nil
-	case err != nil && !(errors.Is(err, errUnknownClient) && isCIMD(id)):
-		return nil, err
+	for {
+		c, err := s.storedClient(ctx, id)
+		switch {
+		case err == nil && (c.Kind != "cimd" || s.now().Sub(c.Fetched) < cimdCacheTTL):
+			return c, nil
+		case err != nil && !(errors.Is(err, errUnknownClient) && isCIMD(id)):
+			return nil, err
+		}
+		fetch, running := s.cimd.enter(id, s.now())
+		if fetch {
+			return s.fetchClient(ctx, id)
+		}
+		if running == nil {
+			return nil, errUnknownClient
+		}
+		select {
+		case <-running:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	if !s.cimd.enter(id, s.now()) {
-		return nil, errUnknownClient
-	}
+}
+
+// fetchClient fetches and stores the document at id, which cimd.enter allowed.
+func (s *Server) fetchClient(ctx context.Context, id string) (*client, error) {
+	fetched := false
+	// Last, so that those who wait find the stored row.
+	defer func() { s.cimd.leave(id, fetched, s.now()) }()
 	ctx, cancel := s.fetchContext(ctx)
 	defer cancel()
 	m, err := s.fetchCIMD(ctx, id)
-	s.cimd.leave(id, err == nil, s.now())
 	if err != nil {
 		// fetchCIMD emits one sanitized outcome without the attacker-chosen URL.
 		return nil, errUnknownClient
 	}
+	fetched = true
 	if err := s.storeClient(ctx, "cimd", m); err != nil {
 		return nil, err
 	}
@@ -363,13 +391,6 @@ func (s *Server) loadClient(ctx context.Context, id string) (*client, error) {
 // end it, or cimdGate would hold that against the URL for everyone; a stop
 // ends it once the caller has left. cimdTimeout bounds it either way.
 func (s *Server) fetchContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	s.stopOnce.Do(func() {
-		s.stopping = make(chan struct{})
-		if srv, ok := ctx.Value(http.ServerContextKey).(*http.Server); ok {
-			// Once: the server runs this at every Shutdown call.
-			srv.RegisterOnShutdown(sync.OnceFunc(func() { close(s.stopping) }))
-		}
-	})
 	fetch, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	context.AfterFunc(ctx, func() {
 		select {
@@ -379,6 +400,18 @@ func (s *Server) fetchContext(ctx context.Context) (context.Context, context.Can
 		}
 	})
 	return fetch, cancel
+}
+
+// watchStop arranges for s.stopping. Every OAuth request calls it, so that it is
+// done before the first fetch: a hook registered after a stop began never runs.
+func (s *Server) watchStop(ctx context.Context) {
+	s.stopOnce.Do(func() {
+		s.stopping = make(chan struct{})
+		if srv, ok := ctx.Value(http.ServerContextKey).(*http.Server); ok {
+			// Once: the server runs this at every Shutdown call.
+			srv.RegisterOnShutdown(sync.OnceFunc(func() { close(s.stopping) }))
+		}
+	})
 }
 
 // fetchCIMD gets and validates the document at id through the egress guard:

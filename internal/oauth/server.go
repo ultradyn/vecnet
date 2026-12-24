@@ -69,7 +69,7 @@ type Server struct {
 
 	cimd     cimdGate
 	stopOnce sync.Once
-	stopping chan struct{} // closed as the http.Server begins to shut down (fetchContext)
+	stopping chan struct{} // closed as the http.Server begins to shut down (watchStop)
 }
 
 // New returns a Server for h with the production defaults.

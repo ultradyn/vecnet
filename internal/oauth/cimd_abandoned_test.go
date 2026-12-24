@@ -24,6 +24,7 @@ type watchedHub struct {
 	*testhub.Env
 	http           *http.Server
 	left, returned chan struct{}
+	before         atomic.Pointer[func()] // called before the hub gets the request
 }
 
 func startWatched(t *testing.T) *watchedHub {
@@ -36,6 +37,9 @@ func startWatched(t *testing.T) *watchedHub {
 			if r.Method == http.MethodGet && r.URL.Path == "/oauth/authorize" {
 				context.AfterFunc(r.Context(), func() { h.left <- struct{}{} })
 				defer func() { h.returned <- struct{}{} }()
+				if before := h.before.Load(); before != nil {
+					(*before)()
+				}
 			}
 			next.ServeHTTP(w, r)
 		})
@@ -204,6 +208,124 @@ func TestAbandonedFetchesKeepTheirSlots(t *testing.T) {
 	}
 	if resp, page := over.authorize(over.query(verifierA)); resp.StatusCode != http.StatusOK {
 		t.Fatalf("after the slots freed: %d\n%s", resp.StatusCode, page)
+	}
+}
+
+// Requests for one client share one fetch, so opening and dropping its page
+// again and again holds one slot, and other clients stay reachable.
+func TestOneFetchForEachClient(t *testing.T) {
+	h := startWatched(t)
+	m := newHeldCIMD(t, h.Env)
+	slow := &browser{t: t, env: h.Env, client: m.URL + "/slow.json", redirect: chatgptRedirect}
+	m.held.Store(true)
+	abandon(t, h, m, slow)
+	open := func(ctx context.Context) <-chan int {
+		status := make(chan int, 1)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.URL+"/oauth/authorize?"+slow.query(verifierA).Encode(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			resp, err := noFollow.Do(req)
+			if err != nil {
+				status <- 0
+				return
+			}
+			resp.Body.Close()
+			status <- resp.StatusCode
+		}()
+		return status
+	}
+	arrived := make(chan struct{}, 64)
+	before := func() { arrived <- struct{}{} }
+	h.before.Store(&before)
+	for range oauth.CIMDMaxFetches {
+		ctx, cancel := context.WithCancel(context.Background())
+		status := open(ctx)
+		await(t, arrived, "the next request")
+		cancel()
+		<-status
+		await(t, h.left, "the hub to see the caller leave")
+		await(t, h.returned, "the handler of a caller who left") // it does not wait for the fetch
+	}
+	waiting := open(context.Background())
+	await(t, arrived, "the request that waits")
+
+	m.held.Store(false)
+	other := &browser{t: t, env: h.Env, client: m.URL + "/other.json", redirect: chatgptRedirect}
+	if resp, page := other.authorize(other.query(verifierA)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("another client while one is slow: %d\n%s", resp.StatusCode, page)
+	}
+	m.release()
+	if got := <-waiting; got != http.StatusOK {
+		t.Fatalf("the caller who waited for the fetch got %d, want 200", got)
+	}
+	if n := m.hits.Load(); n != 2 {
+		t.Fatalf("fetches = %d, want one for each client", n)
+	}
+}
+
+// Everyone who waited for a fetch that failed gets its answer, without another
+// fetch.
+func TestWaitersShareAFailedFetch(t *testing.T) {
+	h := startWatched(t)
+	m := newHeldCIMD(t, h.Env)
+	b := &browser{t: t, env: h.Env, client: m.URL + "/c.json", redirect: chatgptRedirect}
+	m.held.Store(true)
+	m.gone.Store(true)
+	const callers = 4
+	arrived, status := make(chan struct{}, callers), make(chan int, callers)
+	before := func() { arrived <- struct{}{} }
+	h.before.Store(&before)
+	for range callers {
+		go func() {
+			resp, err := noFollow.Get(h.URL + "/oauth/authorize?" + b.query(verifierA).Encode())
+			if err != nil {
+				status <- 0
+				return
+			}
+			resp.Body.Close()
+			status <- resp.StatusCode
+		}()
+		await(t, arrived, "a request")
+	}
+	await(t, m.arrived, "the fetch")
+	m.release()
+	for range callers {
+		if got := <-status; got != http.StatusBadRequest {
+			t.Errorf("status = %d, want 400", got)
+		}
+	}
+	if n := m.hits.Load(); n != 1 {
+		t.Fatalf("fetches = %d, want 1", n)
+	}
+}
+
+// The hook that ends abandoned fetches is in place before the first fetch, so a
+// stop that begins just before that fetch does not wait for it either.
+func TestShutdownBeforeFirstFetchEndsIt(t *testing.T) {
+	h := startWatched(t)
+	m := newHeldCIMD(t, h.Env)
+	m.held.Store(true)
+	resp, err := http.Get(h.URL + "/.well-known/oauth-authorization-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	stopping := make(chan struct{})
+	h.http.RegisterOnShutdown(func() { close(stopping) })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stopped := make(chan error, 1)
+	before := func() {
+		go func() { stopped <- h.http.Shutdown(ctx) }()
+		<-stopping
+	}
+	h.before.Store(&before)
+	abandon(t, h, m, &browser{t: t, env: h.Env, client: m.URL + "/c.json", redirect: chatgptRedirect})
+	await(t, m.dropped, "the hub to drop the fetch")
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
 	}
 }
 
