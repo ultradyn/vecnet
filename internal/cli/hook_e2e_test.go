@@ -246,6 +246,22 @@ func TestHookAutoAckKeepsCountedBacklog(t *testing.T) {
 	}
 }
 
+// The hub names the operator by role, not by id. An operator profile's hook
+// must keep delivering, and read by inbox must count as displayed.
+func TestHookOperatorProfileKeepsDelivering(t *testing.T) {
+	env := testhub.Start(t)
+	_, bSec := env.NewPeer("session", "B")
+	op, b := hookUser(t, env.URL, env.OperatorSecret), hookUser(t, env.URL, bSec)
+	op.mustRun("hook", "--event", "user-prompt")
+	for _, text := range []string{"op one", "op two", "op three"} {
+		b.send(env.OperatorPeer, text, "--wake")
+		out := op.mustRun("hook", "--event", "user-prompt")
+		if out == "" || !strings.Contains(hookE2EContext(t, out, "UserPromptSubmit"), text) {
+			t.Fatalf("operator hook out=%q, want %q", out, text)
+		}
+	}
+}
+
 func TestHookCodexStdinShapes(t *testing.T) {
 	env := testhub.Start(t)
 	aID, aSec := env.NewPeer("session", "A")

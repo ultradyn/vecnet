@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -117,6 +118,96 @@ func TestHookStateCredentialRotationKeeps(t *testing.T) {
 	runHook(t, env, "--event", "user-prompt")
 	if h.whoami.Load() != 1 {
 		t.Fatalf("whoami calls=%d, want no call for an unchanged binding", h.whoami.Load())
+	}
+}
+
+// A run whose caller the hub cannot confirm shows no message, because it
+// could not record proof of having shown it: an unproved id stops every later
+// run. The next verified run shows the message instead.
+func TestHookUnverifiedCallerClaimsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state func(hub string) hookState
+	}{
+		{"no caller recorded", func(hub string) hookState { return hookState{Hub: hub, PollCursor: "e1.0"} }},
+		{"credential rotated", func(hub string) hookState {
+			return hookState{Hub: hub, Caller: "peer_A", Cred: "0123456789abcdef", PollCursor: "e1.0"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIdentityHub("peer_A")
+			h.pages["e1.0"], h.next["e1.0"] = []envelope.Event{hookEvent(1, "first message")}, "e1.1"
+			h.pages["e1.1"], h.next["e1.1"] = []envelope.Event{hookEvent(2, "second message")}, "e1.2"
+			var down atomic.Bool
+			down.Store(true)
+			env, path := hookFixtureRaw(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/peers/me" && down.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				h.serve(w, r)
+			})
+			cfg, err := loadConfig(env["VECNET_CONFIG"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedState(t, path, tc.state(normalizeHub(cfg.Profiles["p"].Hub)))
+			out, errs := runHook(t, env, "--event", "user-prompt")
+			if s := readHookState(t, path); out != "" || len(s.Shown) != 0 || s.PollCursor != "e1.0" || !strings.Contains(errs, "could not confirm") {
+				t.Fatalf("unverified run: out=%q stderr=%q state=%+v", out, errs, s)
+			}
+			down.Store(false)
+			for _, want := range []string{"first message", "second message"} {
+				if out, errs := runHook(t, env, "--event", "user-prompt"); out == "" || !strings.Contains(contextOf(t, out), want) {
+					t.Fatalf("healthy hub: out=%q stderr=%q, want %q", out, errs, want)
+				}
+			}
+		})
+	}
+}
+
+// A state an earlier version left with an unproved id names the way out on
+// stderr, and saves the caller it verified: without that, inbox and the
+// monitor cannot record the missing proof.
+func TestHookUnprovedReservationNamesRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, caller, cred string
+		inbox              []string
+	}{
+		{"no caller recorded", "", "", []string{"inbox"}},
+		{"credential rotated", "peer_A", "0123456789abcdef", []string{"inbox"}},
+		{"already acked", "", "", []string{"inbox", "--since", "e1.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIdentityHub("peer_A")
+			from := ""
+			if len(tc.inbox) > 1 {
+				from = tc.inbox[2]
+			}
+			h.pages[from], h.next[from] = []envelope.Event{hookEvent(1, "printed without proof"), hookEvent(2, "waiting message")}, "e1.2"
+			h.pages["e1.1"], h.next["e1.1"] = []envelope.Event{hookEvent(2, "waiting message"), hookEvent(3, "newer message")}, "e1.3"
+			env, path, hub := identityFixture(t, h)
+			seedState(t, path, hookState{Hub: hub, Caller: tc.caller, Cred: tc.cred, PollCursor: "e1.1", Shown: []string{"dly_1"}})
+			out, errs := runHook(t, env, "--event", "user-prompt")
+			s := readHookState(t, path)
+			if out != "" || s.PollCursor != "e1.1" || !reflect.DeepEqual(s.Shown, []string{"dly_1"}) || len(s.Displayed) != 0 {
+				t.Fatalf("unproved reservation was consumed: out=%q state=%+v", out, s)
+			}
+			if s.Caller != "peer_A" || s.Cred != hookCredential("vn_peer_test") {
+				t.Fatalf("verified caller not saved: %+v", s)
+			}
+			if !strings.Contains(errs, "dly_1") || !strings.Contains(errs, "`vecnet --net p inbox`") || strings.Count(errs, "\n") != 1 {
+				t.Fatalf("stderr=%q, want one line naming the delivery and the command", errs)
+			}
+			var inbox bytes.Buffer
+			if code, errs := runDisplayInbox(t, env, &inbox, tc.inbox...); code != 0 || !strings.Contains(inbox.String(), "printed without proof") {
+				t.Fatalf("inbox exit=%d out=%q stderr=%q", code, inbox.String(), errs)
+			}
+			out, errs = runHook(t, env, "--event", "user-prompt")
+			if out == "" || !strings.Contains(contextOf(t, out), "newer message") || errs != "" {
+				t.Fatalf("hook still stopped after the inbox read: out=%q stderr=%q", out, errs)
+			}
+		})
 	}
 }
 

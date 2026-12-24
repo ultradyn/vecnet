@@ -704,6 +704,18 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		backlogClear = s.BacklogClear
 		return ctx.Err()
 	}
+	unconfirmed := func() error {
+		fmt.Fprintf(a.stderr, "vecnet: hook: the hub could not confirm which peer profile %s is; its messages wait for the next run, or run `%s inbox`\n", hint.profile, hint.cmd)
+		return errDisplayDeferred
+	}
+	unproved := func(s *hookState, id string) error {
+		if slices.ContainsFunc(s.Claims, func(r claimRef) bool { return r.ID == id }) {
+			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s is still claimed for Codex; run `%s codex status --thread <its thread id>`\n", hint.profile, hookSafeID(id), hint.cmd)
+		} else {
+			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s has no record of being displayed; print it with `%s inbox`, or if it is already acked add --since <a cursor before it>.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.config)
+		}
+		return errDisplayDeferred
+	}
 	poll := func(after string) (pollBody, error) {
 		body, e := a.poll(c, after, 0)
 		afterPoll()
@@ -732,8 +744,14 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		// Do not advance the poll cursor or age an unproved reservation out of
 		// the bounded window by printing later pages. Only positive proof may
 		// unblock this cumulative-ack predecessor.
-		if slices.ContainsFunc(s.Shown, func(id string) bool { return !slices.Contains(s.Displayed, id) }) {
-			return errDisplayDeferred
+		if i := slices.IndexFunc(s.Shown, func(id string) bool { return !slices.Contains(s.Displayed, id) }); i >= 0 {
+			if !displayVerified {
+				return unconfirmed()
+			}
+			// Commit the verified identity: inbox and the monitor record the
+			// missing proof only on a state that carries it.
+			_ = unproved(s, s.Shown[i])
+			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -802,10 +820,15 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if e != nil {
 				return e
 			}
+			// Without a verified caller no proof can be recorded, and a claim
+			// without proof would stop every later run.
+			if !displayVerified {
+				return unconfirmed()
+			}
 			if s.has(item.Delivery) {
 				inOutput := slices.ContainsFunc(claimed, func(ev envelope.Event) bool { return eventFieldsOf(ev).deliveryID == item.Delivery })
-				if !inOutput && (!displayVerified || !slices.Contains(s.Displayed, item.Delivery)) {
-					return errDisplayDeferred // preserve the cursor before unproved output
+				if !inOutput && !slices.Contains(s.Displayed, item.Delivery) {
+					return unproved(s, item.Delivery) // preserve the cursor before unproved output
 				}
 				processed = ev.Cursor
 				continue

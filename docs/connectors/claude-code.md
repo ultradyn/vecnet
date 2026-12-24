@@ -194,6 +194,14 @@ Start by reading the inbox with the same profile (§13.9):
 vecnet --net P inbox
 ```
 
+If the debug log says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with the command above records it. If it is already acked, the inbox no longer lists it, so start from any cursor before it:
+
+```sh
+vecnet --net P inbox --since e1.100
+```
+
+The next hook run then continues where it stopped. If the hub no longer keeps that delivery (`cursor_purged`), and the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
+
 The hook exits 0 after dispatch even on bad configuration, a hub failure, a busy lock or its 1.5-second budget expiring. That single budget covers configuration, lock acquisition, polls, the state write and any optional ack. Diagnostics go to stderr, which Claude Code keeps in its debug log. An unwritable config directory makes the hook silent; watch fails open and prints (§13.9).
 
 Shown-state lives beside the resolved CLI config file at `<config dir>/state/<profile>.json`, or `<config dir>/state/<profile>@<as>.json` under `--as`. The config path comes from `VECNET_CONFIG`, then `XDG_CONFIG_HOME/vecnet/config.toml`, then `HOME/.config/vecnet/config.toml`. Key state by the resolved profile name, including the default profile, and the optional peer id. A profile or peer id outside `^[A-Za-z0-9._-]{1,64}$` becomes `x-` plus the first 16 hex characters of its SHA-256. Create the state directory as 0700 and write the file atomically as 0600; missing or corrupt state reads as empty (§13.9).

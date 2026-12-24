@@ -404,8 +404,9 @@ func (a *app) resolveIdentity(c *client, s *hookState) hookIdentity {
 	return id
 }
 
-// whoami is the authenticated subject: the peer id, or the principal id for
-// a principal credential; "" when the hub cannot say (PROTOCOL §2.10).
+// whoami is the authenticated subject: the peer id, the principal id for a
+// principal credential, or monitorOperatorCaller for the operator, who has no
+// id; "" when the hub cannot say (PROTOCOL §2.10).
 func (a *app) whoami(c *client) string {
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
 	defer cancel()
@@ -418,7 +419,9 @@ func (a *app) whoami(c *client) string {
 		return ""
 	}
 	subject := me.PrincipalID
-	if me.Kind == "peer" {
+	if me.Kind == "operator" {
+		return monitorOperatorCaller
+	} else if me.Kind == "peer" {
 		subject = me.PeerID
 	} else if me.Kind != "principal" {
 		return ""
