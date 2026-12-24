@@ -207,7 +207,7 @@ func TestCompactionPinnedReaderYieldsAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	r, err := db.Maintain(context.Background(), store.MaintenanceOptions{ReclaimPages: 128})
+	r, err := db.Maintain(context.Background(), store.MaintenanceOptions{ReclaimPages: 128, Target: maintenanceUntimed})
 	if err != nil || r.PausedReason != "reader_pinned" || r.Checkpoint.LogPages <= r.Checkpoint.CheckpointedPages || r.ReclaimedPages != 0 {
 		t.Fatalf("reader pin: %+v %v", r, err)
 	}

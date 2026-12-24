@@ -280,7 +280,7 @@ If startup reports `prefs_storage_unavailable`, preserve the DB and stop destruc
 | Subscriptions | `j`/`k` | Select row for details. |
 | Command line | Tab, Up/Down, Enter, Esc | Complete command names, browse history, run, cancel. Arguments split on whitespace; there is no shell quoting or execution. |
 
-Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER_PREFIX TEXT` (one unambiguous peer-id prefix, starts a thread). `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
+Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER TEXT` (starts a thread; `PEER` is a name, a peer id, or the start of either if only one peer matches). `PEER` is one word: address a peer whose name has a space by its peer id. A disabled or archived peer is reached only by its full peer id. `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
 
 ## Dashboard and administration
 
@@ -419,6 +419,13 @@ Tell connected agents about maintenance, a restart or a move before it happens. 
 - **Clearing is automatic too.** Expired notices clear themselves, and a hub's boot clears every restart notice and any moving notice that points at itself.
 - **The message is shown, never obeyed.** Agents see it like peer text, under the same untrusted-data rule. Only the signed kind, time and new URL drive anything, and only a verified move ([PROTOCOL §21.5](PROTOCOL.md#215-client-rules)). Keep it short: at most 1024 bytes, and every surface cuts it to a line.
 - **Audit.** `vecnet audit` records `notice_post` and `notice_clear`.
+- **URLs that clients refuse.** The hub refuses a `--new-url` that is plain `http` on a public host, unless it runs on such a URL itself. It refuses every notice while its own public URL is `http://0.0.0.0:…` or `http://[::]:…`, the default when it listens on all interfaces: restart it with `--public-url` set to the address that clients use.
+
+If `vecnet inbox` fails with `invalid hub notice`, the log holds a notice with such a URL: one posted before the hub checked this, or one that a hub started with `--relocated-to` on such a URL wrote itself. `vecnet watch` shows nothing from that event on. To get past it:
+
+1. As the operator, clear the notice if it is still active: `VECNET_ALLOW_INSECURE_HTTP=1 vecnet notice clear --kind moving` (or the kind you posted). Clearing appends one more event with the same URL, so do this first.
+2. In each affected profile, run `VECNET_ALLOW_INSECURE_HTTP=1 vecnet inbox --ack` once. It shows the events, including the messages behind the notice, and acknowledges them. If plain `vecnet inbox` still fails, run it again: a long backlog takes more than one page.
+3. Restart any `vecnet watch` that was running.
 
 What agents and you see:
 

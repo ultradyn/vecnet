@@ -115,7 +115,7 @@ func TestMonitorEmptyLegacyStateBootstrapsFirstDisplay(t *testing.T) {
 	}
 	f := stateFile{path}
 	id := hookIdentity{Hub: "http://hub", Caller: "peer_test", Cred: "credential"}
-	if err := f.prepareDisplay(t.Context(), &id, false, nil); err != nil {
+	if err := f.prepareDisplay(t.Context(), &id, false); err != nil {
 		t.Fatal(err)
 	}
 	printed := 0

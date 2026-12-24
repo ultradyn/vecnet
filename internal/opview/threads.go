@@ -60,7 +60,7 @@ func (r *Reader) Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.Thread
 	}
 	limit := threadPageLimit(q.Limit)
 	now := r.Hub.Now()
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT t.thr_id FROM threads t
    WHERE (?1='' OR EXISTS(SELECT 1 FROM thread_participants p WHERE p.thr_id=t.thr_id AND p.peer_id=?1))
    AND (?5='' OR NOT EXISTS(SELECT 1 FROM thread_participants x WHERE x.thr_id=t.thr_id AND x.peer_id=?5))
@@ -88,11 +88,16 @@ func (r *Reader) Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.Thread
 		if more {
 			keys = keys[:limit]
 		}
+		cuts, err := pageCuts(ctx, tx, keys, now)
+		if err != nil {
+			return err
+		}
 		for _, key := range keys {
-			row, err := readThreadRow(ctx, tx, key, now)
+			row, err := readThreadRow(ctx, tx, key)
 			if err != nil {
 				return err
 			}
+			row.Cut = threadCut(row, cuts[key])
 			out.Threads = append(out.Threads, row)
 		}
 		if more {
@@ -108,8 +113,58 @@ func (r *Reader) Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.Thread
 	return out, nil
 }
 
-// readThreadRow runs inside the same transaction as the rest of a snapshot.
-func readThreadRow(ctx context.Context, tx *sql.Tx, id string, now time.Time) (opapi.ThreadRow, error) {
+// cutsSince is the start of the window in which a loop cut shows on a thread.
+func cutsSince(now time.Time) string { return envelope.FormatTime(now.Add(-24 * time.Hour)) }
+
+// pageCutsQuery reads the cuts since ?1 of the threads in the JSON array ?2,
+// newest first.
+const pageCutsQuery = `SELECT target.value,json_extract(a.detail,'$.reason'),a.at
+  FROM audit a JOIN json_each(a.target_ids) target
+  WHERE a.action='loop_cut' AND a.at>=?1 AND target.value IN (SELECT value FROM json_each(?2))
+  ORDER BY a.at DESC,a.id DESC`
+
+// pageCuts returns the newest loop cut of each thread in ids that has one. It
+// walks the window once: an agent that keeps retrying into a cut thread adds
+// thousands of cuts a day, too many to walk again for every listed thread.
+func pageCuts(ctx context.Context, tx *sql.Tx, ids []string, now time.Time) (map[string]*opapi.CutInfo, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, pageCutsQuery, cutsSince(now), string(list))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cuts := map[string]*opapi.CutInfo{}
+	for rows.Next() {
+		var id string
+		var cut opapi.CutInfo
+		if err := rows.Scan(&id, &cut.Reason, &cut.At); err != nil {
+			return nil, err
+		}
+		if cuts[id] == nil {
+			cuts[id] = &cut
+		}
+	}
+	return cuts, rows.Err()
+}
+
+// threadCut is the cut shown for row, given its newest loop cut or nil: a
+// thread with no budget left stays cut after that one has left the window.
+func threadCut(row opapi.ThreadRow, newest *opapi.CutInfo) *opapi.CutInfo {
+	if newest == nil && row.Thread.BudgetRemaining != nil && *row.Thread.BudgetRemaining == 0 {
+		return &opapi.CutInfo{Reason: "thread_budget_exhausted", At: row.LastMessageAt}
+	}
+	return newest
+}
+
+// readThreadRow runs inside the same transaction as the rest of a snapshot. It
+// leaves Cut to the caller.
+func readThreadRow(ctx context.Context, tx *sql.Tx, id string) (opapi.ThreadRow, error) {
 	var out opapi.ThreadRow
 	out.Thread.ThreadID = id
 	out.Thread.Participants = []string{}
@@ -138,23 +193,23 @@ func readThreadRow(ctx context.Context, tx *sql.Tx, id string, now time.Time) (o
 		out.Thread.Participants = append(out.Thread.Participants, peer)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
-		return out, err
-	}
+	return out, rows.Err()
+}
+
+// newestCut is pageCuts for one thread. It stops at the first match.
+func newestCut(ctx context.Context, tx *sql.Tx, id string, now time.Time) (*opapi.CutInfo, error) {
 	var cut opapi.CutInfo
-	err = tx.QueryRowContext(ctx, `SELECT json_extract(a.detail,'$.reason'),a.at FROM audit a
+	err := tx.QueryRowContext(ctx, `SELECT json_extract(a.detail,'$.reason'),a.at FROM audit a
   WHERE a.action='loop_cut' AND a.at>=?
   AND EXISTS(SELECT 1 FROM json_each(a.target_ids) target WHERE target.value=?)
-  ORDER BY a.at DESC,a.id DESC LIMIT 1`, envelope.FormatTime(now.Add(-24*time.Hour)), id).Scan(&cut.Reason, &cut.At)
-	switch {
-	case err == nil:
-		out.Cut = &cut
-	case !errors.Is(err, sql.ErrNoRows):
-		return out, err
-	case out.Thread.BudgetRemaining != nil && *out.Thread.BudgetRemaining == 0:
-		out.Cut = &opapi.CutInfo{Reason: "thread_budget_exhausted", At: out.LastMessageAt}
+  ORDER BY a.at DESC,a.id DESC LIMIT 1`, cutsSince(now), id).Scan(&cut.Reason, &cut.At)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return out, nil
+	if err != nil {
+		return nil, err
+	}
+	return &cut, nil
 }
 
 // Thread includes every attachment, even externally hosted and purged ones.
@@ -163,11 +218,16 @@ func readThreadRow(ctx context.Context, tx *sql.Tx, id string, now time.Time) (o
 func (r *Reader) Thread(ctx context.Context, c auth.Caller, thrID string) (opapi.ThreadDetail, error) {
 	now := r.Hub.Now()
 	out := opapi.ThreadDetail{Now: envelope.FormatTime(now), Files: []opapi.ThreadFile{}, OpenApprovals: []opapi.ThreadApproval{}}
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		if out.Row, err = readThreadRow(ctx, tx, thrID, now); err != nil {
+		if out.Row, err = readThreadRow(ctx, tx, thrID); err != nil {
 			return err
 		}
+		newest, err := newestCut(ctx, tx, thrID, now)
+		if err != nil {
+			return err
+		}
+		out.Row.Cut = threadCut(out.Row, newest)
 		visibility, err := r.Hub.HistoryVisibilitySQL(ctx, tx)
 		if err != nil {
 			return err
@@ -226,6 +286,12 @@ func (r *Reader) Thread(ctx context.Context, c auth.Caller, thrID string) (opapi
 	return out, nil
 }
 
+// A delivery is always in the thread of its message.
+const matrixRecipientsQuery = `SELECT p.peer_id FROM thread_participants p WHERE p.thr_id=?
+   AND EXISTS(SELECT 1 FROM deliveries d WHERE d.thr_id=p.thr_id AND d.recipient=p.peer_id
+    AND EXISTS(SELECT 1 FROM messages m WHERE m.msg_id=d.msg_id AND m.kind != 'reaction'))
+   ORDER BY p.rowid`
+
 // Matrix pages messages, never deliveries. Recipient columns are the union
 // across the entire thread, in participant join order, so paging cannot move
 // columns or truncate a message with more recipients than the page limit.
@@ -235,7 +301,7 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 		return out, threadInvalid("after", "after must be a msg_ id")
 	}
 	limit = threadPageLimit(limit)
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		var exists int
 		err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE thr_id=?`, thrID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -258,9 +324,7 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 				return err
 			}
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT p.peer_id FROM thread_participants p WHERE p.thr_id=?
-   AND EXISTS(SELECT 1 FROM deliveries d WHERE d.thr_id=p.thr_id AND d.recipient=p.peer_id AND d.msg_id IN (SELECT msg_id FROM messages WHERE thr_id=p.thr_id AND kind != 'reaction'))
-   ORDER BY p.rowid`, thrID)
+		rows, err := tx.QueryContext(ctx, matrixRecipientsQuery, thrID)
 		if err != nil {
 			return err
 		}
@@ -292,8 +356,8 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 				rows.Close()
 				return err
 			}
-			var message envelope.Message
-			if err := json.Unmarshal([]byte(body), &message); err != nil {
+			message, err := hub.StoredMessage(body)
+			if err != nil {
 				rows.Close()
 				return err
 			}

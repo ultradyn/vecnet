@@ -67,6 +67,9 @@ import (
 // Raised to 816 KiB on 2026-12-25 for the open thread's kept message nodes
 // and one load per event, measured at 822,019 bytes merged with the web UI
 // fixes; next 16 KiB boundary, all files still counted.
+// Lists that keep focus, depth and armed buttons across live updates (dom.js
+// redraw and keepFocus) add about 10 KB on merge, 832,292 bytes in all; both fit
+// the same 816 KiB cap.
 const uiMaxBytes = 816 << 10
 
 var (

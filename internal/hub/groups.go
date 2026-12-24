@@ -257,7 +257,7 @@ func (h *Hub) ListGroups(ctx context.Context, c auth.Caller) ([]GroupInfo, error
 		prn = c.PrincipalID
 	}
 	out := []GroupInfo{}
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx,
 			`SELECT g.grp_id, g.created_by, g.archived_at IS NOT NULL FROM groups g
 			 WHERE ?1 OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.grp_id = g.grp_id AND gm.peer_id IN
@@ -416,7 +416,7 @@ func (h *Hub) ListTeams(ctx context.Context, c auth.Caller) ([]TeamInfo, error) 
 		return nil, err
 	}
 	out := []TeamInfo{}
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT team_id, name FROM teams ORDER BY created_at, team_id`)
 		if err != nil {
 			return fmt.Errorf("hub: list teams: %w", err)
