@@ -505,3 +505,61 @@ func TestMCPRelayOutageWithWorkingCalls(t *testing.T) {
 		}
 	})
 }
+
+// A proxy takes the event stream request and never answers it: the wait must
+// give up on that connection after the usual silence and try another.
+func TestMCPRelayWaitRetriesStreamWithoutHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var streams []time.Duration
+		start := time.Now()
+		c := newClient("http://localhost", "test")
+		c.hc.Transport = relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+			streams = append(streams, time.Since(start))
+			if len(streams) == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return bubbleStream(req.Context(), `data: {"cursor":"e1.1","type":"delivery","data":{"message":{"priority":"wake"}}}`+"\n\n"), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		r := &mcpRelay{a: &app{ctx: ctx, stdout: io.Discard, stderr: io.Discard}, c: c}
+		status, err := r.wait(ctx)
+		if err != nil || status != "message_available" {
+			t.Fatalf("wait = %q, %v after %v", status, err, time.Since(start))
+		}
+		// The retry follows the silence limit and one backoff pause.
+		if len(streams) != 2 || streams[1] < watchSilence || streams[1] > watchSilence+2*time.Second {
+			t.Fatalf("streams opened at %v", streams)
+		}
+	})
+}
+
+// The limit is for the headers only: a stream that keeps sending stays open.
+func TestMCPRelayWaitKeepsLiveStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		streams := 0
+		c := newClient("http://localhost", "test")
+		c.hc.Transport = relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+			streams++
+			time.Sleep(watchSilence - time.Second)
+			reader, writer := io.Pipe()
+			go func() {
+				for range 20 {
+					time.Sleep(15 * time.Second)
+					_, _ = io.WriteString(writer, ": hb\n\n")
+				}
+				_, _ = io.WriteString(writer, `data: {"cursor":"e1.1","type":"delivery","data":{"message":{"priority":"wake"}}}`+"\n\n")
+				<-req.Context().Done()
+				writer.CloseWithError(req.Context().Err())
+			}()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		r := &mcpRelay{a: &app{ctx: ctx, stdout: io.Discard, stderr: io.Discard}, c: c}
+		if status, err := r.wait(ctx); err != nil || status != "message_available" || streams != 1 {
+			t.Fatalf("wait = %q, %v with %d streams", status, err, streams)
+		}
+	})
+}

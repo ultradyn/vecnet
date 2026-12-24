@@ -1501,7 +1501,11 @@ func (r *mcpRelay) waitStream(ctx context.Context, after string) (woke bool, cur
 		return false, "", err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	// A proxy can take the request and never answer it: the silence limit
+	// holds before the headers too.
+	headers := time.AfterFunc(watchSilence, cancel)
 	resp, err := r.c.send(req)
+	headers.Stop()
 	if err != nil {
 		return false, "", err
 	}
