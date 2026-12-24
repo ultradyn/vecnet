@@ -1955,7 +1955,7 @@ These are the `vecnet` CLI's rules (§13.7). Other clients that follow moves MUS
 - One-shot commands are not checked each time: TLS authenticates the URL, and the pin exists to make moves safe.
 
 **When to follow.** Only:
-1. on 410 `hub_moved` from a one-shot command that uses a profile (`hook`, `mcp` and `enrol` do not follow; `enrol` adds the hint `hub moved to <new_url>; ask for an invite there`). It follows, then runs the command once more; when it read stdin it exits 1 with `hub followed; re-run the command (stdin was consumed)` instead;
+1. on 410 `hub_moved` from a one-shot command that uses a profile (`hook`, `mcp` and `enrol` do not follow; `enrol` adds the hint `hub moved to <new_url>; ask for an invite there`). It follows, then runs the command once more; when it read stdin it exits 1 with `hub followed; re-run the command (stdin was consumed)` instead. A `send` or `reply` that had already lost an answer posts the request it holds again, with the same `idempotency_key`, stdin or not;
 2. in `watch`, when an active moving notice's `at` has passed, plus a random 0–30 s so clients do not arrive together. `watch` reads the notices from `GET /v1/hub/notices` after the first verified connection to each hub and on each moving `hub_notice` Event (replayed Events cover reconnects);
 3. on an explicit `vecnet profile follow`, which follows the newest active moving notice.
 
