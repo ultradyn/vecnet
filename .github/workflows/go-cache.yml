@@ -1,29 +1,25 @@
 name: Go cache
 
-# Saves the Go caches that the Release producers restore. It starts after the
-# Release run, so it takes no runner from it and cannot delay or fail it.
+# Saves the Go caches that the Release producers restore, in a run of its own, so
+# that a slow or failed save cannot fail a release.
 #
-# Every pull request and every release build reads what this saves. Never check
-# out, build or run anything from a pull request here, and never use a ref or
-# SHA from the event. See scripts/ci/README.md.
+# Every pull request and every release build reads what this saves. Start it only
+# from a push to master or by hand: GitHub lets those events write the cache and
+# keeps the ones that outsiders can cause, workflow_run among them, read-only. Do
+# not lift that with cache-mode. See scripts/ci/README.md.
 on:
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
+  push:
     branches: [master]
+    # The files that the cache key hashes.
+    paths: ['**.go', go.mod, go.sum]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# GitHub gives workflow_run a read-only cache token unless the workflow asks
-# for more, and a refused save is only a line in the log.
-cache-mode: write
-
-# Two merges close together must not run four jobs. A run that the guard below
-# refuses gets its own group, because it would replace a waiting run.
+# A newer push replaces a waiting run, never a running one.
 concurrency:
-  group: go-cache-${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.head_repository.full_name == github.repository) && 'master' || github.run_id }}
+  group: go-cache-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -33,14 +29,14 @@ env:
 jobs:
   save:
     name: save (${{ matrix.role }}, ${{ matrix.platform }})
-    # The branches filter above also matches a fork's branch called master.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.head_repository.full_name == github.repository
+    # Started by hand on another branch, it would save what no other branch can read.
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      # The next pull request may already be running.
-      max-parallel: 2
+      # The Release run for the same push needs the runners.
+      max-parallel: 1
       matrix:
         # Jobs are created in this order. The tests entries save the most time.
         include:

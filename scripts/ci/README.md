@@ -305,9 +305,10 @@ Release producers only restore; their private caches remain writable for the
 current job. A 315 MB save in the Release run once stalled past the 60s guard
 after the required Windows ARM test bundle had uploaded, and blocked its
 consumers. `.github/workflows/go-cache.yml` therefore saves the entries in a run
-of its own, after a Release run for a push to master has completed. A slow or
-failed save there cannot delay or fail a Release run. It runs at most two jobs
-at once, the `tests` role first, and can also be started by hand on master.
+of its own, on each push to master that changes a file the key hashes. A slow or
+failed save there cannot fail a Release run. It does share the runners with the
+Release run for the same push, so it runs one job at a time, the `tests` role
+first. It can also be started by hand on master.
 
 Each entry is built from an empty cache, so entries do not grow from one to the
 next. If the exact key exists already, the job stops. A `tests` entry holds the
@@ -318,9 +319,10 @@ source. It compiles every vecnet package itself.
 
 Every pull request and every release build reads these entries, and nothing
 checks them again, so the workflow must never check out, build or run anything
-from a pull request. It checks out `github.sha` of master and takes no ref or
-SHA from the event. GitHub gives `workflow_run` a read-only cache token by
-default; `cache-mode: write` lifts that, and is safe only while those rules hold.
+from a pull request. Only a push to master or a start by hand on master runs it,
+and it checks out `github.sha`. GitHub lets those two events write the cache of
+master and gives events that outsiders can cause, `workflow_run` among them, a
+read-only token. Do not lift that with `cache-mode`: release builds read the result.
 `audit.test.mjs` fails if one of them is dropped, or if the keys, paths or
 checkout lists differ from the restore steps in `release.yml`. Change both files
 together.
