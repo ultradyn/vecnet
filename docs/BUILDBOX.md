@@ -127,7 +127,7 @@ just bb-clean <lane>          # removes ~/bb-src/vecnet4/<lane> on every reachab
 BB_HOST=x-tall just bb-clean <lane>
 ```
 
-It removes only that full path, and it refuses while any process has its cwd inside the lane. The shared `.toolchain` and `.cache` are never removed by a recipe. Remove them by hand, by full path, only when no lane is running.
+It removes only that full path. It leaves a box alone, and exits 1 after cleaning the others, while a local run holds the lane's lock or any process on the box has its cwd inside the lane. The lock files stay: they are empty, and deleting one would let a second run into a lane that is in use. The shared `.toolchain` and `.cache` are never removed by a recipe. Remove them by hand, by full path, only when no lane is running.
 
 ## Timings (x-tall, 2026-11-04)
 
