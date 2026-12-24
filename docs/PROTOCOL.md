@@ -1083,7 +1083,7 @@ Every Message the hub stores carries `sender_info: {name, kind}`, its sender's d
 
 1. A sender posts `kind: approval_request` with `approval_request {approval_id, question, options (2–8, default yes/no), expires_at, escalate_to_operator?}`.
 2. The first valid `approval_response {approval_id, decision, reason?}` from an addressed recipient closes it. A response to a closed approval (answered or expired) gets 422 `approval_closed`; a `decision` not in `options` gets 422 `invalid_option` [R23].
-3. At `expires_at` the hub emits an `approval_expired` Event `{approval_id, thread_id}` to the thread's participants and posts an `approval_response` with `decision: "expired"` and `sender: "hub"` into the thread [R23]. That message counts against neither budget nor depth (section 6) [R20].
+3. At `expires_at` the hub emits an `approval_expired` Event `{approval_id, thread_id}` to the thread's participants and posts an `approval_response` with `decision: "expired"` and `sender: "hub"` into the thread [R23]. That message counts against neither budget nor depth (section 6) [R20]. Its `in_reply_to` is the request and its `loop` repeats the `loop` of the thread's latest message, so a later send without `in_reply_to` gets the same `depth`, `max_depth`, `expires_at` and `sender_chain` as if the message had not been posted.
 
 **Operator notification (v1, minimal).** A `wake` Message addressed to the operator peer fires the operator's notification webhooks; `wake_idle` and `hold` land in the inbox only. Config: one or more URLs, each with a filter `wake | approvals | dead_letters | all` [T15]. Each notification route has its own `whsec_`; the payload is the Event JSON, signed with Standard Webhooks as in section 3.1 using that route's key [R23].
 

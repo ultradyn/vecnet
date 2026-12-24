@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"time"
@@ -138,71 +139,92 @@ func prepareApprovalResponse(ctx context.Context, tx *sql.Tx, snd sender, thr *t
 // approval_response {approval_id, decision: "expired"} into the thread:
 // sender "hub", ingress "hub", priority hold, in reply to the request,
 // addressed to the thread's participants. That Message counts against
-// neither the thread budget nor depth (§6, R20): its loop keeps the
-// request's depth, max_depth, sender_chain ("hub" is not an originator
-// in the chain) and expires_at, which is never raised; only its
-// deliveries get a fresh expiry. It returns how many approvals expired.
+// neither the thread budget nor depth (§6, R20): its loop is that of the
+// thread's latest message ("hub" is not an originator in the chain), so a
+// send that names no in_reply_to continues as if the notice were not there.
+// Only its deliveries get a fresh expiry. Each approval closes in its own
+// transaction; one that fails is logged, stays open for the next sweep and
+// does not hold up the rest. It returns how many approvals expired.
 func (h *Hub) ExpireApprovals(ctx context.Context, now time.Time) (n int, err error) {
-	nowS := envelope.FormatTime(now)
-	var notify []string
-	var pub []ActivityEvent
-	err = h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		n, notify, pub = 0, nil, nil
-		rows, err := tx.QueryContext(ctx,
-			`SELECT apr_id, thr_id, msg_id FROM approvals WHERE closed_at IS NULL AND expires_at <= ?
-			 ORDER BY expires_at, apr_id`, nowS)
-		if err != nil {
-			return fmt.Errorf("hub: expired approvals: %w", err)
-		}
-		type row struct{ apr, thr, msg string }
-		var due []row
-		for rows.Next() {
-			var r row
-			if err := rows.Scan(&r.apr, &r.thr, &r.msg); err != nil {
-				rows.Close()
-				return fmt.Errorf("hub: expired approvals: %w", err)
-			}
-			due = append(due, r)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("hub: expired approvals: %w", err)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("hub: expired approvals: %w", err)
-		}
-		for _, r := range due {
-			woke, ev, err := h.expireApproval(ctx, tx, r.apr, r.thr, r.msg, now)
-			if err != nil {
-				return err
-			}
-			notify = append(notify, woke...)
-			if ev != nil {
-				pub = append(pub, *ev)
-			}
-			n++
-		}
-		return nil
-	})
+	due, err := h.dueApprovals(ctx, now)
 	if err != nil {
 		return 0, err
 	}
-	if len(notify) > 0 {
-		h.Log.Notify(notify...)
+	for _, r := range due {
+		var notify []string
+		var ev *ActivityEvent
+		err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+			var err error
+			notify, ev, err = h.expireApproval(ctx, tx, r.apr, r.thr, r.msg, now)
+			return err
+		})
+		if errors.Is(err, errApprovalClosed) {
+			continue
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return n, err
+			}
+			slog.Error("hub: expire approval", "approval_id", r.apr, "msg_id", r.msg, "err", err)
+			continue
+		}
+		n++
+		if len(notify) > 0 {
+			h.Log.Notify(notify...)
+		}
+		if ev != nil {
+			h.Activity.Publish(*ev)
+		}
 	}
-	h.Activity.Publish(pub...)
 	return n, nil
 }
 
+// errApprovalClosed reports an approval answered since the sweep listed it.
+var errApprovalClosed = errors.New("hub: approval already closed")
+
+// dueApproval names an open approval past its expires_at.
+type dueApproval struct{ apr, thr, msg string }
+
+// dueApprovals lists the approvals to expire at now, oldest expiry first.
+func (h *Hub) dueApprovals(ctx context.Context, now time.Time) ([]dueApproval, error) {
+	rows, err := h.DB.QueryContext(ctx,
+		`SELECT apr_id, thr_id, msg_id FROM approvals WHERE closed_at IS NULL AND expires_at <= ?
+		 ORDER BY expires_at, apr_id`, envelope.FormatTime(now))
+	if err != nil {
+		return nil, fmt.Errorf("hub: expired approvals: %w", err)
+	}
+	defer rows.Close()
+	var due []dueApproval
+	for rows.Next() {
+		var r dueApproval
+		if err := rows.Scan(&r.apr, &r.thr, &r.msg); err != nil {
+			return nil, fmt.Errorf("hub: expired approvals: %w", err)
+		}
+		due = append(due, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("hub: expired approvals: %w", err)
+	}
+	return due, nil
+}
+
 // expireApproval closes approval apr of thread thrID, asked by message
-// reqMsg, and posts the expiry Event and hub Message inside tx. It returns
-// the peers whose logs it appended to, and the notice's activity feed entry
-// (nil when no notice was posted) for the caller to publish after commit.
+// reqMsg, and posts the expiry Event and hub Message inside tx, or returns
+// errApprovalClosed. It returns the peers whose logs it appended to, and the
+// notice's activity feed entry (nil when no notice was posted) for the caller
+// to publish after commit.
 func (h *Hub) expireApproval(ctx context.Context, tx *sql.Tx, apr, thrID, reqMsg string, nowT time.Time) ([]string, *ActivityEvent, error) {
 	now := envelope.FormatTime(nowT)
-	if _, err := tx.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE approvals SET closed_at = ?, decision = ?, decided_by = ? WHERE apr_id = ? AND closed_at IS NULL`,
-		now, ApprovalExpired, HubSender, apr); err != nil {
+		now, ApprovalExpired, HubSender, apr)
+	if err != nil {
 		return nil, nil, fmt.Errorf("hub: expire approval: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, nil, fmt.Errorf("hub: expire approval: %w", err)
+	} else if n == 0 {
+		return nil, nil, errApprovalClosed
 	}
 	thr, err := loadThread(ctx, tx, thrID)
 	if err != nil {
@@ -225,20 +247,24 @@ func (h *Hub) expireApproval(ctx context.Context, tx *sql.Tx, apr, thrID, reqMsg
 	if !found {
 		return nil, nil, fmt.Errorf("hub: approval %s: request message %s is missing", apr, reqMsg)
 	}
-	// Not a reply in the §6 sense: depth, max_depth and sender_chain stay the
-	// request's. loop.expires_at stays the request's too, even when already
-	// past, so the notice never raises the thread's inherited TTL (§6). Its
-	// deliveries instead expire at max(loop.expires_at, now + DefaultTTL), so
-	// the notice itself is still deliverable.
-	loop := envelope.Loop{
-		Depth:       parent.Loop.Depth,
-		MaxDepth:    parent.Loop.MaxDepth,
-		ExpiresAt:   parent.Loop.ExpiresAt,
-		SenderChain: append([]string{}, parent.Loop.SenderChain...),
+	// Not a reply in the §6 sense. The notice becomes the thread's latest
+	// message, the loop parent of a send that names none, so it repeats the
+	// loop of the message it displaces: it neither raises nor lowers the
+	// thread's TTL and does not reset depth. An expires_at already past stays
+	// past; the deliveries expire at max(loop.expires_at, now + DefaultTTL),
+	// so the notice itself is still deliverable.
+	latest, err := latestMessage(ctx, tx, thrID)
+	if err != nil {
+		return nil, nil, err
 	}
+	if latest == nil {
+		latest = parent
+	}
+	loop := latest.Loop
+	loop.SenderChain = append([]string{}, loop.SenderChain...)
 	dlyExpires := envelope.FormatTime(nowT.Add(h.Cfg.DefaultTTL))
-	if pExp, err := envelope.ParseTime(parent.Loop.ExpiresAt); err == nil && pExp.After(nowT.Add(h.Cfg.DefaultTTL)) {
-		dlyExpires = parent.Loop.ExpiresAt
+	if exp, err := envelope.ParseTime(loop.ExpiresAt); err == nil && exp.After(nowT.Add(h.Cfg.DefaultTTL)) {
+		dlyExpires = loop.ExpiresAt
 	}
 	recipients := thr.participants
 	if len(recipients) > maxMessageRecipients {
