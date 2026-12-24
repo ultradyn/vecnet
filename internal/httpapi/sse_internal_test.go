@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/store"
@@ -130,7 +132,22 @@ func TestSSESendWaitsForRoomAndHonoursCtx(t *testing.T) {
 	}
 }
 
-// heldWriter holds its first write until release is closed.
+// newLogHub returns a hub on an empty store.
+func newLogHub(t *testing.T) *hub.Hub {
+	t.Helper()
+	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "hub.db"), "normal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	h, err := hub.New(db, hub.Config{DataDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// heldWriter holds its first write until release is closed, or for 10 s.
 type heldWriter struct {
 	*httptest.ResponseRecorder
 	held    chan struct{}
@@ -139,7 +156,13 @@ type heldWriter struct {
 }
 
 func (w *heldWriter) Write(p []byte) (int, error) {
-	w.once.Do(func() { close(w.held); <-w.release })
+	w.once.Do(func() {
+		close(w.held)
+		select {
+		case <-w.release:
+		case <-time.After(10 * time.Second):
+		}
+	})
 	return w.ResponseRecorder.Write(p)
 }
 
@@ -172,36 +195,52 @@ func TestSSEDropQueuedLeavesNoGap(t *testing.T) {
 	}
 }
 
-// The same with a writer that starts taking frames again while they are being
-// dropped. What it writes is then up to timing, but it is the start of the queue.
-func TestSSEDropQueuedUnderABusyWriter(t *testing.T) {
+// The same through the handler, over many streams: each ends with its credential
+// while the writer is held in one write, and the check that finds it gone lets
+// the writer go on. How much is then written is up to timing, but it is always an
+// unbroken start of the replay.
+func TestSSEStreamsThatEndLeaveNoGap(t *testing.T) {
+	const owner = "peer_ended"
+	h := newLogHub(t)
 	ctx := context.Background()
-	var queued strings.Builder
-	frames := make([][]byte, sseBuffer+1)
-	for i := range frames {
-		frames[i] = fmt.Appendf(nil, "id: e1.%d\ndata:\n\n", i+1)
-		queued.Write(frames[i])
+	replay := make([]envelope.Event, sseBuffer-1) // fills the queue, with the priming frame
+	var ids []string
+	for i := range replay {
+		id := eventlog.Cursor{Epoch: h.Log.Epoch(), Seq: int64(i + 1)}.String()
+		replay[i] = envelope.Event{Cursor: id, Type: "presence", Data: json.RawMessage("{}")}
+		ids = append(ids, id)
 	}
+	s := &server{Deps: Deps{Hub: h, Heartbeat: time.Hour}}
 	var work atomic.Int64
-	for trial := range 3000 {
+	for trial := range 1000 {
 		w := &heldWriter{ResponseRecorder: httptest.NewRecorder(), held: make(chan struct{}), release: make(chan struct{})}
-		c := startSSE(w, 10*time.Second)
-		for i, f := range frames {
-			if !c.send(ctx, f) {
-				t.Fatalf("trial %d: frame %d refused", trial, i+1)
+		checks := 0
+		alive := func(context.Context) bool {
+			if checks++; checks == 1 {
+				return true
 			}
-			if i == 0 {
-				<-w.held // so that all the others fit in the queue
+			if checks == 3 { // the last one, just before the queue is dropped
+				close(w.release)
+				for range 10 * (trial % 100) { // meet the writer at different frames
+					work.Add(1)
+				}
 			}
+			return false
 		}
-		close(w.release)
-		for range 10 * (trial % 100) { // meet the writer at different frames
-			work.Add(1)
+		s.streamSSE(w, httptest.NewRequest("GET", "/v1/events", nil).WithContext(ctx), "", []string{owner},
+			eventlog.Cursor{Epoch: h.Log.Epoch()}, replay, alive)
+		if checks != 3 {
+			t.Fatalf("trial %d: %d credential checks, want 3", trial, checks)
 		}
-		c.dropQueued()
-		c.finish(nil, 10*time.Second)
-		if got := w.Body.String(); !strings.HasPrefix(queued.String(), got) {
-			t.Fatalf("trial %d: written = %q, want an unbroken start of the queue", trial, got)
+		n := 0
+		for _, f := range strings.Split(w.Body.String(), "\n\n") {
+			if !strings.Contains(f, "\nevent: ") {
+				continue
+			}
+			if id, _, _ := strings.Cut(strings.TrimPrefix(f, "id: "), "\n"); id != ids[n] {
+				t.Fatalf("trial %d: event %d written is %s, want %s", trial, n, id, ids[n])
+			}
+			n++
 		}
 	}
 }
@@ -236,16 +275,8 @@ func TestSSECredentialCheckedPerPageAndWake(t *testing.T) {
 	const owner, events = "peer_counted", 2 * eventsReadLimit
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "hub.db"), "normal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	h, err := hub.New(db, hub.Config{DataDir: t.TempDir()}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Tx(ctx, func(tx *sql.Tx) error {
+	h := newLogHub(t)
+	if err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		for range events {
 			if _, err := h.Log.Append(ctx, tx, owner, "presence", time.Now(), map[string]any{}); err != nil {
 				return err
