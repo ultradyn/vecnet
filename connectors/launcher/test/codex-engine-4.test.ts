@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
@@ -593,6 +593,38 @@ test('a wake is sent although the binding expired and was renewed while its push
   h.binding.expiresAt = 100 * hour; h.save();
   for (let i = 0; i < 3; i++) await h.tick(minute);
   assert.equal(h.sends().length, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+for (const then of ['the wake is sent', 'nothing waits', 'the engine stops']) test(`a failed identity check is retried every 15 s until ${then}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), lost = h.plan.trace + '.identity-lost';
+  const runs = (word: string) => h.records().filter(r => !r.ack && r.argv.includes(word)).length;
+  h.plan.retry = true; h.save(); await h.wake(); writeFileSync(lost, '');
+  for (let i = 0; i < 70 && h.engine.liveness().live; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  for (let i = 0; i < 20; i++) await h.tick(1000); // The retry that was pending at the heartbeat has run.
+  if (then === 'the engine stops') {
+    await h.engine.stop(); const before = h.records().length;
+    h.clock.advance(hour); await delay(200); assert.equal(h.records().length, before); return;
+  }
+  if (then === 'nothing waits') h.plan.items = [];
+  unlinkSync(lost); h.plan.retry = false; h.save();
+  for (let i = 0; i < 18; i++) await h.tick(1000); // The next heartbeat is more than 20 s away.
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, then === 'nothing waits' ? 0 : 1);
+  await h.tick(minute); const claims = runs('--priorities'), checks = runs('verify');
+  for (let i = 0; i < 20; i++) await h.tick(15_000);
+  assert.equal(runs('--priorities'), claims, 'no claim runs without an event');
+  assert.ok(runs('verify') - checks <= 6, `got ${runs('verify') - checks} checks in five minutes, expected the heartbeat's`);
+});
+
+test('a wake_idle that met a failed identity check is sent within 15 s of the hub answering', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), lost = h.plan.trace + '.identity-lost';
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); assert.equal(h.sends().length, 0); writeFileSync(lost, '');
+  for (let i = 0; i < 70 && h.engine.liveness().live; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync();
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  unlinkSync(lost); for (let i = 0; i < 18; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start']); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
 const MiB = 1024 * 1024, fullReads = (h: RecoveryHarness) => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as any).itemsView === 'full');

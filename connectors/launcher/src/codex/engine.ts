@@ -105,6 +105,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let settlementRetry: { cancel(): void } | undefined, settlementRetryIndex = 0;
   const children = new Set<ChildProcess>();
   const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>(), unreadable = new Set<string>();
+  /** Priorities the watch announced and no claim has asked for since. */
+  const announced = new Set<string>();
   const receipts = new Set<string>(), waitingRetry = new Map<string, Batch>(), waitForIdle = new Set<string>();
   const blockedRequests = new Map<string | number, { method: string; at: number; logged: boolean }>();
   let waitingSince: number | undefined, blockedLogged = false;
@@ -850,6 +852,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
     historyRetryIndex = 0;
     if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
+    for (const p of priorities) announced.delete(p); // A failed claim sets the retry index instead.
     const nonce = randomBytes(12).toString('hex');
     kv.set('claiming:' + nonce, JSON.stringify({ owner, threadId: b.threadId, at: clock.now() }));
     let output: RecordValue;
@@ -905,6 +908,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     } catch {
       authenticatedConfig = undefined; stopWatch();
       log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
+      // A waiting wake does not wait for the heartbeat. After a refused
+      // credential (watchStopped) only a config change or a renewal helps.
+      if ((announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
     }
   }
   async function verifyWatch() {
@@ -940,7 +946,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       revision: configSignature(),
       start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
     };
-    watchSub = watchPool.subscribe(request, () => { rejections = 0; arm(); }, end => {
+    watchSub = watchPool.subscribe(request, event => { rejections = 0; announced.add(event.priority); arm(); }, end => {
       watchSub = undefined;
       if (!running || ownershipChanged || identityChanged || !rootVerified || authenticatedConfig === undefined) return;
       if (end.kind === 'terminal') {
