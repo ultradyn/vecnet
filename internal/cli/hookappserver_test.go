@@ -48,6 +48,7 @@ type appHookOutput struct {
 	Pointer    bool              `json:"pointer"`
 	Refused    string            `json:"refused"`
 	Retry      bool              `json:"retry"`
+	Again      bool              `json:"again"`
 }
 type appHookRef struct{ ID, After, Priority, Claim string }
 type appHookState struct {
@@ -141,7 +142,12 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		if len(f.events) > 0 {
 			next = f.events[len(f.events)-1].Cursor
 		}
-		hookPage(w, f.events[start:], next)
+		page := f.events[start:]
+		if len(page) > hookPageLimit {
+			page = page[:hookPageLimit]
+			next = page[len(page)-1].Cursor
+		}
+		hookPage(w, page, next)
 	})
 	f.env["CODEX_HOME"] = filepath.Join(filepath.Dir(f.path), "codex")
 	f.env["VECNET_CODEX_BINDINGS"] = filepath.Join(f.env["HOME"], ".local", "state", "vecnet", "codex", "bindings.json")
@@ -651,6 +657,86 @@ func TestHookAppServerEventFailureAsksForRetry(t *testing.T) {
 			appHookIDs(t, got, "dly_1")
 		})
 	}
+}
+
+// "Nothing claimed" must mean that no wake waits: the engine then waits for
+// another event.
+func TestHookAppServerStateFailureAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	good := f.bytes(t)
+	f.seed(t, `{"poll_cursor":"e1.0","poll_cursor":"e1.0","app_cursor":"e1.0","shown":[]}`)
+	before := f.bytes(t)
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+		t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+	}
+	f.seed(t, string(good))
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// A save that fails may still have replaced the file, so the claim is in doubt.
+// Without output the engine releases exactly this claim and tries again.
+func TestHookAppServerUnsavedClaimPrintsNothing(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions that bind this user")
+	}
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	dir, prev := filepath.Dir(f.path), hookAfterPoll
+	defer func() { hookAfterPoll = prev; _ = os.Chmod(dir, 0700) }()
+	hookAfterPoll = func() {
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Error(err)
+		}
+	}
+	out, _ := runHookFormatting(t, f.env, "hook", "--event", "app-server", "--claim", "c1", "--priorities", "wake", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration)
+	if out != "" {
+		t.Fatalf("output=%q", out)
+	}
+	hookAfterPoll = prev
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// The hub answers at most hookPageLimit events. The watch announces a wake that
+// lies behind them once, so the engine must be told to read on.
+func TestHookAppServerFullPageAsksForAnother(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range hookPageLimit {
+		f.add(t, "hold", "later", "")
+	}
+	f.add(t, "wake", "one", "")
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
+		t.Fatalf("full page: %q", out)
+	}
+	got, out, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, fmt.Sprintf("dly_%d", hookPageLimit+1))
+	if got.Again {
+		t.Fatalf("last page: %q", out)
+	}
+	if got, out, _ = f.run(t, "c3", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
+		t.Fatalf("end of the log: %q", out)
+	}
+}
+
+// Retention can overtake the oldest cursor that the hub has just named.
+func TestHookAppServerPurgedAgainAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	f.purged["e1.0"] = true
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
+		t.Fatalf("output=%q", out)
+	}
+	delete(f.purged, "e1.0")
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
 }
 
 // The binding can expire between the engine's own check and this one. Nobody
