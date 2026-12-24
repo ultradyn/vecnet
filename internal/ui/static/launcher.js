@@ -135,18 +135,30 @@ export function launcherSection(ctx) {
       if (!gone) draw(row);
     }
   });
-  const ready = (async () => {
-    try {
-      const identity = await ctx.api?.hubIdentity();
-      recovery = createLaunchRecovery({ storage, origin: ctx.recoveryOrigin || globalThis.location?.origin,
-        pubkey: identity?.pubkey, caller: ctx.me, launcher: ctx.peerId });
-      identityReady = true;
-      if (!gone) offRecovery = recovery.subscribe(() => draw(row));
-    } catch (x) { identityError = x.message; }
-    if (!gone) draw(row);
-  })();
+  // Read through the store, which asks again after a failed load once the hub
+  // answers. The first answer decides: an identity that is refused stays so.
+  const identity = ctx.store.resource('hub-identity', () => ctx.api.hubIdentity());
+  let offIdentity = () => {};
+  const ready = new Promise(settled => {
+    offIdentity = identity.subscribe(() => {
+      const got = identity.get(), failed = identity.error();
+      if (!got && !failed) return; // still loading
+      identityError = got ? '' : failed.message;
+      if (got) {
+        offIdentity();
+        try {
+          recovery = createLaunchRecovery({ storage, origin: ctx.recoveryOrigin || globalThis.location?.origin,
+            pubkey: got.pubkey, caller: ctx.me, launcher: ctx.peerId });
+          identityReady = true;
+          offRecovery = recovery.subscribe(() => draw(row));
+        } catch (x) { identityError = x.message; }
+      }
+      draw(row);
+      settled();
+    });
+  });
   return { el, ready, draw, unmount() {
-    gone = true; offRecovery(); win?.removeEventListener('beforeunload', onBefore); ctx.setLeaveGuard?.(null);
+    gone = true; offIdentity(); offRecovery(); win?.removeEventListener('beforeunload', onBefore); ctx.setLeaveGuard?.(null);
   } };
 
 }

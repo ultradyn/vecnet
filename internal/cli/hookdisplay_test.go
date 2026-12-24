@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/XertroV/vecnet/internal/envelope"
 )
 
 func TestDisplayProofDoesNotReleaseClaims(t *testing.T) {
@@ -26,6 +31,53 @@ func TestDisplayProofDoesNotReleaseClaims(t *testing.T) {
 	s.bind(hookIdentity{Hub: "http://new", Caller: "peer_A", Cred: "new"})
 	if len(s.Displayed) != 0 {
 		t.Fatal("foreign identity retained display proof")
+	}
+}
+
+// The display record holds a bounded number of ids. An id it drops must leave
+// the shown ids too, or the hook takes it for a delivery that was reserved
+// and never printed, and stops for good.
+func TestDisplayTrimKeepsHookDelivering(t *testing.T) {
+	for _, via := range []string{"monitor", "inbox"} {
+		t.Run(via, func(t *testing.T) {
+			h := newIdentityHub("peer_A")
+			h.pages["e1.1"], h.next["e1.1"] = []envelope.Event{hookEvent(3, "next message")}, "e1.3"
+			h.pages[""], h.next[""] = []envelope.Event{hookEvent(2, "shown elsewhere")}, "e1.2"
+			env, path, hub := identityFixture(t, h)
+			id := hookIdentity{Hub: hub, Caller: "peer_A", Cred: hookCredential("vn_peer_test")}
+			seed := hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred, PollCursor: "e1.1", Shown: []string{"dly_1"}, Displayed: []string{"dly_1"}}
+			for i := len(seed.Displayed); i < shownWindow; i++ {
+				seed.Displayed = append(seed.Displayed, fmt.Sprintf("dly_other_%d", i))
+			}
+			seedState(t, path, seed)
+			// One more display outside the hook drops the hook's own id.
+			if via == "monitor" {
+				if err := (stateFile{path}).displayFor(t.Context(), &id, "dly_2", false, func() error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			} else if code, errs := runDisplayInbox(t, env, io.Discard, "inbox"); code != 0 {
+				t.Fatalf("inbox exit=%d stderr=%q", code, errs)
+			}
+			if s := readHookState(t, path); slices.Contains(s.Displayed, "dly_1") || !slices.Contains(s.Displayed, "dly_2") {
+				t.Fatal("fixture did not drop the oldest display")
+			}
+			out, errs := runHook(t, env, "--event", "user-prompt")
+			if out == "" || !strings.Contains(contextOf(t, out), "next message") {
+				t.Fatalf("hook stopped after the trim: out=%q stderr=%q", out, errs)
+			}
+		})
+	}
+}
+
+// Only ids that were displayed may leave the shown ids this way: a claim in
+// progress and a delivery that was never printed must both stay.
+func TestDisplayTrimKeepsReservations(t *testing.T) {
+	s := hookState{Shown: []string{"displayed", "claimed", "never printed"}, Displayed: []string{"displayed", "claimed"}, Claims: []claimRef{{ID: "claimed", Claim: "nonce"}}}
+	for i := 0; i < shownWindow; i++ {
+		s.recordDisplay(fmt.Sprintf("other_%d", i))
+	}
+	if len(s.Displayed) != shownWindow || !slices.Equal(s.Shown, []string{"claimed", "never printed"}) {
+		t.Fatalf("displayed=%d shown=%q", len(s.Displayed), s.Shown)
 	}
 }
 
