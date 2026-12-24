@@ -401,11 +401,20 @@ type watcher struct {
 	ackOutage bool // a retryable acknowledgement failure still owes pendingAck
 }
 
-// heldPin is a hub key this watch proved but could not save. It is the pin for
-// the rest of the run, so that first use is trusted only once.
+// heldPin is a hub key this watch proved but could not save. It stands in for
+// the pin until one is stored, so that first use is trusted only once.
 type heldPin struct {
 	hub, key string
 	stored   string // the pin on disk that key was proved against ("" on first use)
+}
+
+// heldKey returns the key held for hub, or "" when none is held or another pin
+// than the one it was proved against is stored by now: a stored pin wins.
+func (w *watcher) heldKey(hub, stored string) string {
+	if w.heldPin.hub != hub || (stored != "" && stored != w.heldPin.stored) {
+		return ""
+	}
+	return w.heldPin.key
 }
 
 func (w *watcher) clock() time.Time {
@@ -652,8 +661,8 @@ func (w *watcher) verifyConnection() error {
 	w.name, w.profile = name, p
 	stored, _ := w.a.effectivePin(name, p)
 	pin := stored
-	if w.heldPin.hub == expected {
-		pin = w.heldPin.key
+	if held := w.heldKey(expected, stored); held != "" {
+		pin = held
 	}
 	// A pinned profile may name an alias of the hub (DEPLOY.md: enrol through
 	// vecnet.fly.dev pins the key from the enrol answer): prove the pinned key
@@ -704,14 +713,8 @@ func (w *watcher) verifyConnection() error {
 // endorsed rotation of the stored pin.
 func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error {
 	if stored == key {
-		if w.heldPin.hub == hub {
-			w.heldPin.key, w.heldPin.stored = key, stored
-		}
+		w.heldPin = heldPin{}
 		return nil
-	}
-	if w.heldPin.hub == hub && w.heldPin.stored != stored {
-		w.heldPin.key = key
-		return nil // another process has pinned the profile since: keep its choice
 	}
 	var err error
 	if stored == "" {
@@ -931,7 +934,7 @@ func (w *watcher) refreshMoving() {
 	// runs the full follow checks and a refusal then ends the watch (§13.7).
 	pin, _ := w.a.effectivePin(w.name, w.profile)
 	allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
-	if w.heldPin.hub != "" && w.heldPin.hub == own && w.heldPin.key != pin {
+	if w.heldKey(own, pin) != "" {
 		// The key could not be saved, and a follow has to save the new hub.
 		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, "the config directory is not writable", allow))
 		return
@@ -993,7 +996,8 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 	var next string
 	var err error
 	own, _ := hubid.NormalizeURL(w.profile.Hub)
-	if w.heldPin.hub != "" && w.heldPin.hub == own && hubid.VerifyNotice(w.heldPin.key, n) != nil {
+	stored, _ := w.a.effectivePin(w.name, w.profile)
+	if held := w.heldKey(own, stored); held != "" && hubid.VerifyNotice(held, n) != nil {
 		// follow knows only the stored pin, and without one would trust the
 		// old hub's key anew.
 		err = &relocationError{Code: "relocation_unverified", Reason: "invalid moving notice signature"}

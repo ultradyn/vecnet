@@ -169,6 +169,8 @@ type pinHub struct {
 	signer  atomic.Pointer[hubid.Key]
 	streams atomic.Int32
 	notice  atomic.Pointer[envelope.HubNotice] // the active notice, if any
+	events  atomic.Pointer[http.HandlerFunc]   // answers event requests instead, if set
+	down    atomic.Bool                        // every request is answered 503
 	end     chan struct{}
 }
 
@@ -177,7 +179,12 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 	h := &pinHub{end: make(chan struct{})}
 	h.serve(key, previous)
 	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		events := h.events.Load()
 		switch {
+		case h.down.Load():
+			http.Error(w, "away", http.StatusServiceUnavailable)
+		case r.URL.Path == "/v1/events" && events != nil:
+			(*events)(w, r)
 		case r.URL.Path == "/v1/hub/identity":
 			sig, err := h.signer.Load().SignChallenge(h.URL, r.URL.Query().Get("challenge"))
 			if err != nil {
@@ -222,8 +229,28 @@ func (h *pinHub) serve(key hubid.Key, previous *envelope.HubKeyPrevious) {
 	h.key.Store(&envelope.HubIdentity{Pubkey: key.Pubkey(), Previous: previous})
 }
 
-// A watch that cannot save the key it proved keeps it for the whole run: it
-// delivers, reconnects to the same key, and refuses any other.
+// pinHubConfig writes profile p for hub, with extra lines, and returns the
+// config path and the environment that names it.
+func pinHubConfig(t *testing.T, hub *pinHub, extra string) (string, func(string) string) {
+	t.Helper()
+	env := hookTestEnv(t)
+	conf := env["VECNET_CONFIG"]
+	if err := cliFixtureMkdirAll(filepath.Dir(conf), 0700); err != nil {
+		t.Fatal(err)
+	}
+	hub.writeConfig(t, conf, extra)
+	return conf, func(k string) string { return env[k] }
+}
+
+func (h *pinHub) writeConfig(t *testing.T, conf, extra string) {
+	t.Helper()
+	if err := cliFixtureWriteFile(conf, []byte(fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = \"vn_peer_test\"\n", h.URL)+extra), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A watch that cannot save the key it proved keeps it until a pin is stored:
+// it delivers, reconnects to the same key, and refuses any other.
 func TestWatchKeepsProvedKeyWhenPinsAreReadOnly(t *testing.T) {
 	first, second, other := testIdentityKey(t, "1"), testIdentityKey(t, "2"), testIdentityKey(t, "3")
 	at := envelope.FormatTime(time.Now())
@@ -407,5 +434,146 @@ func TestWatchSavesRotationAfterTheHeldKeyWasStored(t *testing.T) {
 	stop()
 	if cfg, err := loadConfig(conf); err != nil || cfg.Profiles["p"].HubPubkey != second.Pubkey() {
 		t.Fatalf("rotation was not saved: %+v, %v", cfg.Profiles["p"], err)
+	}
+}
+
+// The key a watch holds in memory stands in for a pin that cannot be saved. A
+// pin stored later wins over it, and without one there is no second first use.
+func TestWatchStoredPinReplacesTheHeldKey(t *testing.T) {
+	first, second, other := testIdentityKey(t, "1"), testIdentityKey(t, "2"), testIdentityKey(t, "3")
+	at := envelope.FormatTime(time.Now())
+	rotation := &envelope.HubKeyPrevious{Pubkey: first.Pubkey(), RotatedAt: at, Endorsement: first.Endorse(second.Pubkey(), at)}
+	pin := func(k hubid.Key) string { return fmt.Sprintf("hub_pubkey = %q\n", k.Pubkey()) }
+	peers := func(t *testing.T, getenv func(string) string) {
+		if code, _, errs := pinRun(getenv, "peers"); code != 0 {
+			t.Fatalf("peers: exit %d: %s", code, errs)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		pinned bool // the profile pins first, and the hub has rotated to second
+		// change runs with the directory writable, while the first stream is open.
+		change  func(*testing.T, *pinHub, string, func(string) string)
+		refused bool
+		saved   string // the config pin afterwards, when not refused
+	}{
+		{name: "another key, after another command stored the held one", refused: true,
+			change: func(t *testing.T, hub *pinHub, conf string, getenv func(string) string) {
+				peers(t, getenv)
+				hub.writeConfig(t, conf, pin(other))
+			}},
+		{name: "another key, while the key was only held", refused: true,
+			change: func(t *testing.T, hub *pinHub, conf string, _ func(string) string) {
+				hub.writeConfig(t, conf, pin(other))
+			}},
+		{name: "pin removed and another key served", pinned: true, refused: true,
+			change: func(t *testing.T, hub *pinHub, conf string, _ func(string) string) {
+				hub.writeConfig(t, conf, "")
+				hub.serve(other, nil)
+			}},
+		{name: "same key, then a rotation", saved: second.Pubkey(),
+			change: func(t *testing.T, hub *pinHub, _ string, getenv func(string) string) {
+				peers(t, getenv)
+				hub.serve(second, rotation)
+			}},
+	} {
+		for _, stillReadOnly := range []bool{false, true} {
+			if stillReadOnly && !tc.refused {
+				continue // nothing can be saved then
+			}
+			t.Run(fmt.Sprintf("%s/readonly=%t", tc.name, stillReadOnly), func(t *testing.T) {
+				fastWatchBackoff(t)
+				hub, extra := newPinHub(t, first, nil), ""
+				if tc.pinned {
+					hub.serve(second, rotation)
+					extra = pin(first)
+				}
+				conf, getenv := pinHubConfig(t, hub, extra)
+				readOnlyDir(t, filepath.Dir(conf))
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				out, errs := new(hookWatchOutput), new(hookWatchOutput)
+				done := make(chan int, 1)
+				go func() { done <- RunContext(ctx, []string{"watch"}, strings.NewReader(""), out, errs, getenv) }()
+				waitHookOutput(t, out, "delivery 1")
+				waitHookOutput(t, errs, "cannot save the hub's key")
+				if err := cliFixtureChmod(filepath.Dir(conf), 0700); err != nil {
+					t.Fatal(err)
+				}
+				tc.change(t, hub, conf, getenv)
+				if stillReadOnly {
+					if err := cliFixtureChmod(filepath.Dir(conf), 0500); err != nil {
+						t.Fatal(err)
+					}
+				}
+				hub.end <- struct{}{}
+				if !tc.refused {
+					waitHookOutput(t, out, "delivery 2")
+					cancel()
+					<-done
+					if cfg, err := loadConfig(conf); err != nil || cfg.Profiles["p"].HubPubkey != tc.saved {
+						t.Fatalf("saved pin = %+v, %v; want %s", cfg.Profiles["p"], err, tc.saved)
+					}
+					return
+				}
+				select {
+				case code := <-done:
+					if code != 1 || !strings.Contains(errs.String(), "hub_identity_changed") {
+						t.Fatalf("exit = %d, stderr = %q", code, errs.String())
+					}
+				case <-time.After(10 * time.Second):
+					t.Errorf("watch went on past the stored pin: %q", out.String())
+				}
+				if n := hub.streams.Load(); n != 1 {
+					t.Fatalf("%d streams opened, want 1: the credential went to a refused hub", n)
+				}
+			})
+		}
+	}
+}
+
+// A 410 names the next hub with a notice signed by a key the watch has not
+// proved, and the old address answers with that key by then. A follow without a
+// stored pin would trust it as a first use.
+func TestWatchFollowNeedsTheHeldKey(t *testing.T) {
+	fastWatchBackoff(t)
+	first, other := testIdentityKey(t, "1"), testIdentityKey(t, "3")
+	hub := newPinHub(t, first, nil)
+	target, calls := identityStub(t, other, nil)
+	conf, getenv := pinHubConfig(t, hub, "")
+	before := pinRead(t, conf)
+	readOnlyDir(t, filepath.Dir(conf))
+	n := envelope.HubNotice{NoticeID: "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAV", Kind: "moving", Hub: hub.URL, NewURL: target.URL, Message: "move",
+		IssuedAt: envelope.FormatTime(time.Now().Add(-time.Second)), ExpiresAt: envelope.FormatTime(time.Now().Add(time.Hour))}
+	if err := other.SignNotice(&n); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	done := make(chan int, 1)
+	go func() { done <- RunContext(ctx, []string{"watch"}, strings.NewReader(""), out, errs, getenv) }()
+	waitHookOutput(t, out, "delivery 1")
+	moved := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Writable by now, so that only the check of the key stops the follow.
+		if err := cliFixtureChmod(filepath.Dir(conf), 0700); err != nil {
+			t.Error(err)
+		}
+		hub.serve(other, nil)
+		w.WriteHeader(http.StatusGone)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "hub_moved", "message": "moved", "details": map[string]any{"notice": n}}})
+	})
+	hub.events.Store(&moved)
+	hub.end <- struct{}{}
+	select {
+	case code := <-done:
+		if code != 1 || !strings.Contains(errs.String(), "invalid moving notice signature") {
+			t.Errorf("exit = %d, stderr = %q", code, errs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Errorf("watch followed a notice signed by another key: %q", out.String())
+	}
+	if after := pinRead(t, conf); string(after) != string(before) || calls.Load() != 0 {
+		t.Fatalf("new address contacted %d times, config = %s", calls.Load(), after)
 	}
 }
