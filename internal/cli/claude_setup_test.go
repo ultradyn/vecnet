@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -334,18 +336,16 @@ func TestClaudeSetupKeepsUnfinishedRecords(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(srv.Close)
+	doc := claudeEnrollmentsFile{Version: 1}
 	for i := range claudeEnrollmentsMax {
-		r, err := f.app().prepareClaudeEnrollment("scout")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i%2 == 1 {
-			r.State = claudeEnrollmentPending
-			if err := f.app().saveClaudeEnrollment(*r); err != nil {
-				t.Fatal(err)
-			}
-		}
+		doc.Enrollments = append(doc.Enrollments, claudeEnrollment{IntentID: fmt.Sprintf("%032x", i), Config: f.config, Profile: "scout",
+			ConfigRoot: f.root, State: []string{claudeEnrollmentPrepared, claudeEnrollmentPending}[i%2], UpdatedAt: time.Now().UTC()})
 	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeSeedLocalState(t, f.env, claudeEnrollmentsName, raw)
 	before := f.enrollments()
 	code, _, errs := f.run("enrol", "--hub", srv.URL, "--token", claudeTestToken, "--profile", "scout", "--allow-insecure-http")
 	if code == 0 || hits.Load() != 0 {
