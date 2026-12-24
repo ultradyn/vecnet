@@ -943,6 +943,56 @@ func TestDashKeepsSelectedThread(t *testing.T) {
 	})
 }
 
+// n that cannot load its page says so, as every other load does.
+func TestDashNextPageFailure(t *testing.T) {
+	open := func(t *testing.T) (*dashAPI, *Model, *pump) {
+		f := seededDash()
+		next := "page-2"
+		f.threads.Next = &next
+		m, p := openDash(t, f, newClock())
+		p.send(tea.KeyPressMsg{Code: tea.KeyTab})
+		return f, m, p
+	}
+	down := &opclient.Error{Status: 500, Code: "internal", Message: "PAGEFAIL"}
+	t.Run("is shown, and n tries again", func(t *testing.T) {
+		f, m, p := open(t)
+		f.fail("Threads", down)
+		p.press("n")
+		p.until("the error", func() bool { return m.toast.text != "" })
+		if want := "more threads: " + Clean(down.Error()); m.toast.text != want || !m.toast.bad {
+			t.Fatalf("toast %q bad %v, want %q", m.toast.text, m.toast.bad, want)
+		}
+		f.fail("Threads", nil)
+		f.mu.Lock()
+		f.byCursor = map[string]opapi.ThreadPage{"page-2": {Threads: []opapi.ThreadRow{dashThread("thr_more", "one more", time.Hour, 1, "peer_op")}}}
+		f.mu.Unlock()
+		p.press("n")
+		p.until("page two", func() bool { return hasThread(m.screens[tabDash].(*dashScreen).threadRows(m), "thr_more") })
+	})
+	t.Run("401 rejects the credential", func(t *testing.T) {
+		f, m, p := open(t)
+		f.fail("Threads", &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"})
+		p.press("n")
+		p.until("the rejection", func() bool { return m.Conn == ConnRejected })
+	})
+	t.Run("a page of an older list stays quiet", func(t *testing.T) {
+		_, m, _ := open(t)
+		d := m.screens[tabDash].(*dashScreen)
+		d.pageGen++
+		d.Update(dashPageMsg{base: d.generationSnap, gen: d.pageGen - 1, err: down}, m)
+		d.Update(dashPageMsg{base: "another list", gen: d.pageGen, err: down}, m)
+		d.Update(dashPageMsg{base: d.generationSnap, gen: d.pageGen, err: context.Canceled}, m)
+		if m.toast.text != "" {
+			t.Fatalf("toast %q", m.toast.text)
+		}
+		// A refused credential is true whichever list asked.
+		d.Update(dashPageMsg{gen: d.pageGen - 1, err: &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"}}, m)
+		if m.Conn != ConnRejected {
+			t.Fatalf("Conn %q", m.Conn)
+		}
+	})
+}
+
 func TestDashMoveKeys(t *testing.T) {
 	f := seededDash()
 	m, p := openDash(t, f, newClock())

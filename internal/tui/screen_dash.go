@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -111,7 +113,7 @@ func (d *dashScreen) update(msg tea.Msg, m *Model) tea.Cmd {
 	case dashThreadsMsg:
 		return d.onNarrow(msg, m)
 	case dashPageMsg:
-		d.onPage(msg)
+		d.onPage(msg, m)
 	}
 	return nil
 }
@@ -320,8 +322,12 @@ func (d *dashScreen) noteFirstPage(page opapi.ThreadPage) {
 	d.extraBase = ""
 }
 
-func (d *dashScreen) onPage(msg dashPageMsg) {
-	if msg.err != nil || msg.gen != d.pageGen {
+func (d *dashScreen) onPage(msg dashPageMsg, m *Model) {
+	if isStatus(msg.err, 401) {
+		m.reject(msg.err)
+		return
+	}
+	if msg.gen != d.pageGen {
 		return
 	}
 	// A page fetched for a snapshot this screen has since left is dropped.
@@ -330,6 +336,12 @@ func (d *dashScreen) onPage(msg dashPageMsg) {
 		cur = d.extraBase
 	}
 	if cur != "" && msg.base != cur {
+		return
+	}
+	if msg.err != nil {
+		if !errors.Is(msg.err, context.Canceled) {
+			m.Toast("more threads: "+msg.err.Error(), true)
+		}
 		return
 	}
 	d.extraBase = msg.base
