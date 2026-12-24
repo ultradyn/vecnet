@@ -112,12 +112,16 @@ if (argv.includes('codex') && argv.includes('verify')) {
   } else {
     const priorities = flag('--priorities').split(',').filter(p => p !== 'hold');
     const claimed = new Set(Object.values(claims).flat());
-    const items = (plan.items ?? []).filter((i: { id: string; priority: string }) => !claimed.has(i.id) && priorities.includes(i.priority)).slice(0, 8);
+    // A page of the log with nothing to claim; the file counts how many are left.
+    const pages = plan.trace + '.pages', left = existsSync(pages) ? Number(readFileSync(pages, 'utf8')) : 0;
+    if (left) { writeFileSync(pages, String(left - 1)); console.log(JSON.stringify({ version: 1, deliveries: [], again: true })); process.exit(0); }
+    const eligible = (plan.items ?? []).filter((i: { id: string; priority: string }) => !claimed.has(i.id) && priorities.includes(i.priority)), items = eligible.slice(0, 8);
     claims[nonce] = items.map((i: { id: string }) => i.id);
     writeFileSync(plan.claims, JSON.stringify(claims));
     acknowledge({ hookClaimed: nonce });
     if (plan.hookFailure === 'exit') process.exit(1);
     if (plan.hookFailure === 'invalid') { console.log('{'); process.exit(0); }
+    if (plan.hookFailure === 'shape') { console.log('{"version":1}'); process.exit(0); }
     if (plan.hookGate) await new Promise<void>(resolve => {
       const gate = setInterval(() => { if (existsSync(plan.hookGate)) { clearInterval(gate); resolve(); } }, 10);
     });
@@ -127,7 +131,7 @@ if (argv.includes('codex') && argv.includes('verify')) {
     }
     console.log(JSON.stringify({ version: 1, stub: plan.stub, pointer: false,
       deliveries: claims[nonce], entries: plan.summaryOnly && !items.length ? [{ key: 'vecnet_summary', value: 'backlog' }] : items.map((i: { id: string; value?: string }) => ({ key: 'vecnet_' + i.id, value: i.value ?? '<vecnet-inbox untrusted="true">peer</vecnet-inbox>' })),
-      more: 0 }));
+      more: eligible.length - items.length }));
   }
   acknowledge({ hook: argv, nonce, released: argv.includes('--release') });
 } else process.exitCode = 2;

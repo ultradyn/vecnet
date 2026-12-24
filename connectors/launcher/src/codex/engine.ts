@@ -48,7 +48,7 @@ export function vecnetConfigPath(env: Record<string, string | undefined>): strin
     : userHome(env) ? join(userHome(env)!, '.config', 'vecnet', 'config.toml') : undefined;
 }
 type RecordValue = Record<string, any>;
-type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[] };
+type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000;
 /** Codex's own code for "Server overloaded; retry later." */
@@ -98,7 +98,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let debounce: { cancel(): void } | undefined, gap: { cancel(): void } | undefined;
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
   let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, failedReleases = 0, warmCheck: { cancel(): void } | undefined;
-  let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
+  let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0, rescan = false;
   let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0, scanRetryAt = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
@@ -117,6 +117,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
   }
+  /** Expiry is not a new owner: reason() reports it, and a renewal ends it. */
+  const ownsBinding = () => verifyOwner(env, owner, d.euid, -Infinity);
   const quarantined = new Set<string>();
   function quarantine(key: string) {
     ownershipChanged = true; stopWatch();
@@ -206,7 +208,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
       } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
     }
-    kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
+    // The row that a retry starts from goes last, in case the ledger fails here.
+    const done = ['inflight:' + r.key, 'diagnostic:unresolved:' + r.key, 'releasing:' + r.claim];
+    try { for (const key of outcome === 'accepted' ? done.reverse() : done) kv.delete(key); }
+    catch (e) { if (outcome === 'accepted') scheduleSettlementRetry(); throw e; }
     waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
     if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
     const pending = receiptClears.get(r.key);
@@ -295,7 +300,17 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     deliveryRetry = clock.timer(ms, () => {
       deliveryRetry = undefined;
       // A failed check may have stopped the watch; the heartbeat is a minute away.
-      enqueue(async () => { await recoverClaims(); if (!watchStopped) await verifyWatch(); arm(0); });
+      enqueue(async () => {
+        try {
+          await recoverClaims();
+          if (rescan && rpc && rootVerified) {
+            for (const r of rows()) if (r.state !== 'pending' && !waitingRetry.has(r.key)) await scan(r);
+            rescan = false;
+          }
+          if (!watchStopped) await verifyWatch();
+          arm(0);
+        } catch (e) { scheduleDeliveryRetry(); throw e; }
+      });
     });
   }
   async function releaseUnsentClaim(claim: string) {
@@ -359,7 +374,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function arm(ms = d.debounceMs ?? 500) {
     if (!running) return;
     debounce?.cancel();
-    debounce = clock.timer(ms, () => { debounce = undefined; enqueue(async () => { await reconcile(); await push(); }); });
+    debounce = clock.timer(ms, () => {
+      debounce = undefined;
+      enqueue(async () => {
+        try { await reconcile(); } catch (e) { scheduleDeliveryRetry(); throw e; }
+        // Only a failing ledger gets here. It can leave a send half recorded, and
+        // history then tells whether Codex has it.
+        try { await push(); } catch (e) { rescan = true; scheduleDeliveryRetry(); throw e; }
+      });
+    });
   }
   function scheduleHistoryRetry() {
     if (!running || historyRetry) return;
@@ -377,7 +400,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       scanRetry = undefined;
       enqueue(async () => {
         if (!rpc) return; // Reconnecting scans again.
-        // Before the scans, because settling one row can throw.
+        // Before the scans, because a failing ledger can end them.
         if (unresolved().length) scheduleScanRetry();
         if (!rootVerified || ownershipChanged || identityChanged) return;
         for (const r of unresolved()) await scan(r);
@@ -729,6 +752,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       retry();
     }
   }
+  /** For wakes that this batch had no room for, or that came while it waited. A
+   * steer brings no status change, and its receipt can take as long as a command. */
+  function pushRest(batch: Batch) { if (batch.more || announced.has('wake')) arm(0); }
   async function transmit(r: InflightRow, batch: Batch) {
     let mismatches = 0, fallback = false, looked = false;
     while (running && rpc) {
@@ -751,8 +777,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
       catch {
-        // Expiry is not a new owner: reason() reports it, and a renewal ends it.
-        if (!verifyOwner(env, owner, d.euid, -Infinity)) {
+        if (!ownsBinding()) {
           ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return;
         }
         // No turn RPC ran, so this attempt is unsent even if the guard died
@@ -766,13 +791,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
         await releaseInflight(r); scheduleDeliveryRetry(); return;
       }
-      write(r);
       try {
-        lastPush = clock.now();
+        write(r); lastPush = clock.now();
         const result = receipts.has(r.key) ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
-        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
+        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; pushRest(batch);
         if (r.method === 'turn/start') {
           const id = obj(result.turn).id;
           if (typeof id === 'string') {
@@ -792,12 +816,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           // This attempt may have been accepted. Only checkpoint recovery may
           // settle it; a previous definite-rejection retry is no longer safe.
           waitingRetry.delete(r.key); waitForIdle.delete(r.key);
-          r.state = 'unresolved'; write(r);
-          const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry(); return;
+          const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry();
+          r.state = 'unresolved'; write(r); return;
         }
         if (received) {
-          r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; write(r);
-          await clear(r); return;
+          r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; pushRest(batch); write(r);
+          await settle(r); return;
         }
         if (r.method === 'turn/steer' && e.code === -32600 && /mismatch|expectedTurnId|expected\s+active\s+turn\s+id\b/i.test(e.message)) {
           if (mismatches++ === 0) {
@@ -806,7 +830,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
               if (turn?.status === 'inProgress' && typeof turn.id === 'string') { r.attemptTurnId = turn.id; continue; }
             } catch { /* The steer was rejected; retain this batch for idle. */ }
           }
-          waitingRetry.set(r.key, batch); waitForIdle.add(r.key); await releaseDormantRetries(); return;
+          waitingRetry.set(r.key, batch); waitForIdle.add(r.key); await releaseDormantRetries();
+          if (!waitingRetry.has(r.key)) scheduleDeliveryRetry(); // Released, so idle alone does not send it.
+          return;
         }
         if (/thread (?:is )?closing|thread not found/.test(e.message)) {
           cold = true; status = { type: 'notLoaded' }; closedEpoch++;
@@ -830,7 +856,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (r.method === 'turn/start') waitForIdle.add(r.key);
   }
   async function push() {
-    if (connectionState !== 'ready' || !liveness().live || proofBlocksDelivery()) return;
+    if (connectionState !== 'ready') return;
+    const why = reason();
+    if (why || proofBlocksDelivery()) {
+      // reconcile() unsubscribes for these two, and the next subscription pushes.
+      // While subscribed, the reason is newer than that check.
+      if (attached && (why === 'identity_unverified' || why === 'expired')) scheduleDeliveryRetry();
+      return;
+    }
     const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
     if (wait > 0) {
       if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
@@ -879,7 +912,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
     if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
     historyRetryIndex = 0;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
+    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
     for (const p of priorities) announced.delete(p); // A failed claim sets the retry index instead.
     const nonce = randomBytes(12).toString('hex');
     kv.set('claiming:' + nonce, JSON.stringify({ owner, threadId: b.threadId, at: clock.now() }));
@@ -908,10 +941,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     if (!Array.isArray(output.deliveries) || !output.deliveries.every((id: unknown) => typeof id === 'string') ||
       !Array.isArray(output.entries ?? []) || (output.entries ?? []).some((e: unknown) => typeof obj(e).key !== 'string' || typeof obj(e).value !== 'string' || Buffer.byteLength(obj(e).value) > 1000)) {
-      await releaseUnsentClaim(nonce); return;
+      await releaseUnsentClaim(nonce); scheduleDeliveryRetry(); return;
     }
-    const batch: Batch = { deliveries: output.deliveries, stub: typeof output.stub === 'string' ? output.stub : '', entries: output.entries ?? [] };
-    if (!batch.deliveries.length) { kv.delete('claiming:' + nonce); if (!deliveryRetry) deliveryRetryIndex = 0; return; }
+    const batch: Batch = { deliveries: output.deliveries, stub: typeof output.stub === 'string' ? output.stub : '', entries: output.entries ?? [], more: output.more > 0 || output.again === true };
+    if (!batch.deliveries.length) {
+      kv.delete('claiming:' + nonce); if (!deliveryRetry) deliveryRetryIndex = 0;
+      if (output.again === true) arm(0); // Go read one page of the log and saved its place.
+      return;
+    }
     const key = 'vn.' + createHash('sha256').update(JSON.stringify(owner) + '\n' + [...batch.deliveries].sort().join(',')).digest('hex').slice(0, 24);
     const row: InflightRow = { owner, attempt: randomBytes(16).toString('hex'), threadId: b.threadId, key, claim: nonce, deliveries: batch.deliveries, method: action === 'start' ? 'turn/start' : 'turn/steer',
       attemptTurnId: action === 'steer' ? turn!.id : null, priorTurnId: action === 'start' ? turn?.id ?? null : null, acceptedAt: null, state: 'sending' };
@@ -926,7 +963,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   async function verifyAdmission(force = false) {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
+    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
     const signature = configSignature();
     if (!force && authenticatedConfig === signature) return;
     try {
@@ -948,7 +985,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) {
+    if (!ownsBinding()) {
       ownershipChanged = true; stopWatch();
       log.warn('codex_binding_ownership_changed', { threadId: b.threadId });
       return;
@@ -958,7 +995,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function startWatch() {
     if (!running || watchSub || !watchVerified || !rootVerified || ownershipChanged || identityChanged || clock.now() >= b.expiresAt) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; return; }
+    if (!ownsBinding()) { ownershipChanged = true; return; }
     const invocation = commandInvocation([d.vecnetBin, ...baseArgs, 'watch', '--json'], env);
     // The bounded CLI check proves only the pinned hub and caller; it returns
     // no pinned hub key or verified stream tuple, so the stream this command
@@ -966,13 +1003,18 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // exclusive to this binding until a CLI check returns the actual pinned
     // hub identity, caller and stream scope. Never widen it (or change which
     // stream this binding's invocation opens) just to increase reuse.
+    let failed = false;
+    const respawn = () => { watchRetry = clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); };
     const request: WatchRequest = {
       scope: {
         hubIdentity: b.hub, endpoint: b.hub, streamOwner: b.caller, credentialSlot: configPath ?? 'unlocatable',
         scope: 'exclusive:' + JSON.stringify([b.profile, b.as ?? null, b.caller, b.codexHome, b.threadId, b.generation ?? null, b.origin]),
       },
       revision: configSignature(),
-      start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
+      start: () => {
+        try { return spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }); }
+        catch (e) { failed = true; throw e; }
+      },
     };
     watchSub = watchPool.subscribe(request, event => { rejections = 0; announced.add(event.priority); arm(); }, end => {
       watchSub = undefined;
@@ -986,8 +1028,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         log.warn('codex_watch_stopped', { threadId: b.threadId, status: end.status });
         return;
       }
-      const timer = clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); watchRetry = timer;
+      respawn();
     });
+    if (failed) { watchSub = undefined; respawn(); } // The pool answers with an empty subscription.
   }
   let watchRetry: { cancel(): void } | undefined;
   let watchStopped: { config: string; expiresAt: number } | undefined;
