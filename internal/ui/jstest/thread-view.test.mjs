@@ -284,6 +284,26 @@ test('attachments redraw when the hub hosts them, a picture arrives, or an R2 fi
   unmoved(v, [three]);
 });
 
+test('a kept R2 chip follows its deadline and its checksum', async t => {
+  const file = (id, extra) => ({ attachments: [{ sha256: 'b'.repeat(64), blob_id: id, name: id, media_type: 'text/plain', size: 10, ...extra }] });
+  const v = await view(t, { messages: [msg(1, file('blo_1', { retention_class: '1d', expires_at: at(3600) })), msg(2, file('blo_2', { retention_class: 'keep' })), msg(3)] });
+  const chip = n => v.node(n).querySelector('.att.r2');
+  v.store.setHubNow(at(60));
+  await reload(v, TAG);
+  assert.equal(chip(1).querySelector('.ret').textContent, 'Expires in 59 min');
+  assert.ok(chip(2).classList.contains('unv') && chip(2).querySelector('.unv-tag'));
+  const three = v.node(3);
+  // Only the clock moves, then only the checksum: each redraws its own chip.
+  v.store.setHubNow(at(1800));
+  await reload(v, 'peers');
+  assert.equal(chip(1).querySelector('.ret').textContent, 'Expires in 30 min');
+  v.hub.states.blo_2 = { state: 'available', sha256_verified: true, integrity: { algorithm: 'sha256', verified: true, value: 'b'.repeat(64) } };
+  await reload(v, TAG);
+  assert.equal(chip(2).classList.contains('unv'), false);
+  assert.equal(chip(2).querySelector('.unv-tag'), null);
+  unmoved(v, [three]);
+});
+
 test('the reply target and Show full text redraw their own message', async t => {
   const spill = { sha256: 'c'.repeat(64), name: 'message.md', media_type: 'text/markdown', size: 40 };
   const v = await view(t, {
@@ -416,10 +436,13 @@ test('an armed Archive stays armed and focused through a redraw, and still archi
 
 test('Archive follows the thread: archived elsewhere, it disarms and offers Unarchive', async t => {
   const v = await view(t);
+  archive(v).focus();
   archive(v).click();
   v.hub.archived = at(8);
   await reload(v, TAG);
   assert.equal(archive(v).textContent, 'Unarchive');
+  // A new button, in the place the keyboard was.
+  assert.equal(document.activeElement, archive(v));
   assert.equal(archive(v).classList.contains('armed'), false);
   assert.match(v.root.querySelector('.archived-note').textContent, /^Archived\./);
   // One click arms, the second unarchives: the first click did not carry over.
