@@ -41,9 +41,9 @@ const (
 	avatarWindow = time.Hour
 	// maxAvatarDecodes bounds concurrent decodes.
 	maxAvatarDecodes = 2
-	// smallAvatarDecode is the avatar.DecodeBytes over which only one decode
-	// runs at a time: the worst one, a WebP, adds about 330 MB to the hub's
-	// memory for a moment, and a Fly machine has 512 MB.
+	// smallAvatarDecode is the avatar.DecodeBytes over which a decode runs
+	// alone: the worst one, a WebP, adds about 330 MB to the hub's memory for
+	// a moment, and a Fly machine has 512 MB.
 	smallAvatarDecode = 8 << 20
 )
 
@@ -321,34 +321,44 @@ func currentAvatar(ctx context.Context, tx *sql.Tx, peerID string) (*string, err
 }
 
 // avatarDecodeSlot waits until a decode of need bytes may run and returns the
-// function that gives its place back. A large decode queues for the large
-// place first, so it holds up no small one while it waits.
+// function that gives its place back. A large decode takes every place, so
+// that none runs beside it. It queues for the large place first: only one
+// collects places at a time, so two cannot each hold a part and wait for the
+// other, and small ones get their turn between two large ones. A channel
+// serves its senders in order, so small ones that keep coming cannot hold a
+// large one up for ever.
 func avatarDecodeSlot(ctx context.Context, need int64) (release func(), err error) {
-	large := need > smallAvatarDecode
+	large, places := need > smallAvatarDecode, 1
 	if large {
+		places = maxAvatarDecodes
 		select {
 		case largeAvatarDecode <- struct{}{}:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	select {
-	case avatarDecodes <- struct{}{}:
-	case <-ctx.Done():
+	free := func(n int) {
+		for range n {
+			<-avatarDecodes
+		}
 		if large {
 			<-largeAvatarDecode
 		}
-		return nil, ctx.Err()
+	}
+	for held := range places {
+		select {
+		case avatarDecodes <- struct{}{}:
+		case <-ctx.Done():
+			free(held)
+			return nil, ctx.Err()
+		}
 	}
 	return func() {
 		if large {
 			// Otherwise the next one's memory adds to what this one left.
 			runtime.GC()
 		}
-		<-avatarDecodes
-		if large {
-			<-largeAvatarDecode
-		}
+		free(places)
 	}, nil
 }
 
