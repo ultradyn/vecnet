@@ -36,6 +36,12 @@ type linkGuard struct {
 	mu          sync.Mutex
 	failures    []time.Time
 	lockedUntil time.Time
+
+	ended     bool               // EndLinkWrites ran; guarded by mu
+	writes    sync.WaitGroup     // audit rows being written after the answer
+	writeTurn sync.Mutex         // held by the one writing, so that the rest keep no connection from the hub's reads
+	writeCtx  context.Context    // those writes run on it
+	writeStop context.CancelFunc // ends the ones EndLinkWrites has no more time for
 }
 
 // unlock ends a lockout and forgets the refusals: the operator has issued a
@@ -83,29 +89,51 @@ func (h *Hub) DotLinkFailed() time.Duration {
 	if lock {
 		g.failures, g.lockedUntil = nil, until
 	}
+	ended := g.ended
+	if !lock && !ended {
+		g.writes.Add(1)
+	}
 	g.mu.Unlock()
 
 	if lock {
 		// The lockout's burn is written before the answer, so a code the
 		// operator issues afterwards (which ends the lockout) is never caught
 		// by it. It waits on the write lock once per budget, not per guess.
-		if err := h.recordLinkFailure(now, n, lock, until); err != nil {
+		if err := h.recordLinkFailure(context.Background(), now, n, lock, until); err != nil {
 			slog.Error("hub: link-code lockout", "err", err)
 		}
 		return DotLinkLockout
 	}
+	if ended {
+		slog.Error("hub: record refused link code", "err", "the hub is stopping")
+		return 0
+	}
 	go func() {
-		if err := h.recordLinkFailure(now, n, false, until); err != nil {
+		defer g.writes.Done()
+		g.writeTurn.Lock()
+		defer g.writeTurn.Unlock()
+		if err := h.recordLinkFailure(g.writeCtx, now, n, false, until); err != nil {
 			slog.Error("hub: record refused link code", "err", err)
 		}
 	}()
 	return 0
 }
 
+// EndLinkWrites waits for the audit rows that DotLinkFailed still writes, and
+// cancels them when ctx ends. After it returns none of them uses the store, so
+// the store may close.
+func (h *Hub) EndLinkWrites(ctx context.Context) {
+	g := &h.linkGuard
+	g.mu.Lock()
+	g.ended = true
+	g.mu.Unlock()
+	defer context.AfterFunc(ctx, g.writeStop)()
+	g.writes.Wait()
+}
+
 // recordLinkFailure writes DotLinkFailed's audit rows and, at a lockout,
 // burns the live codes.
-func (h *Hub) recordLinkFailure(now time.Time, n int, lock bool, until time.Time) error {
-	ctx := context.Background()
+func (h *Hub) recordLinkFailure(ctx context.Context, now time.Time, n int, lock bool, until time.Time) error {
 	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := audit.Record(ctx, tx, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": n}); err != nil {
 			return err

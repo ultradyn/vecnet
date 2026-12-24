@@ -627,6 +627,7 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
 		defer cancel()
 		var notifies sync.WaitGroup
+		notifies.Go(func() { h.EndLinkWrites(endCtx) })
 		notifies.Go(func() {
 			notifyCtx, cancel := context.WithTimeout(endCtx, endNotifiesGrace)
 			defer cancel()

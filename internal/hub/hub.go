@@ -268,6 +268,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
 		streams: map[string]int{}, notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
 	h.notifyCtx, h.notifyCancel = context.WithCancel(context.Background())
+	h.linkGuard.writeCtx, h.linkGuard.writeStop = context.WithCancel(context.Background())
 	if err := h.loadIdentity(context.Background()); err != nil {
 		return nil, err
 	}
