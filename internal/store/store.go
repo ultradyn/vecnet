@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -19,9 +20,9 @@ import (
 type DB struct{ *sql.DB }
 
 // dsnParams are applied to every pooled connection. _txlock=immediate makes
-// every BeginTx a BEGIN IMMEDIATE: database/sql otherwise issues a deferred
-// BEGIN, and two read-then-write transactions would fail with SQLITE_BUSY on
-// the lock upgrade instead of queueing on busy_timeout.
+// every BeginTx without the ReadOnly option a BEGIN IMMEDIATE: database/sql
+// otherwise issues a deferred BEGIN, and two read-then-write transactions would
+// fail with SQLITE_BUSY on the lock upgrade instead of queueing on busy_timeout.
 const dsnParams = "_txlock=immediate" +
 	"&_pragma=journal_mode(WAL)" +
 	"&_pragma=busy_timeout(5000)" +
@@ -95,6 +96,7 @@ func open(path, sync string) (*DB, error) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
 	sqldb.SetMaxOpenConns(maxOpenConns)
+	sqldb.SetMaxIdleConns(maxOpenConns) // reopening costs the pragmas and a schema load
 	if err := sqldb.Ping(); err != nil {
 		sqldb.Close()
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -214,4 +216,43 @@ func (db *DB) ReadSnapshot(ctx context.Context, fn func(q *sql.Conn) error) (err
 		return fmt.Errorf("store: read begin: %w", err)
 	}
 	return fn(conn)
+}
+
+// ReadTx runs fn in a deferred transaction that is always rolled back. It reads
+// one snapshot and never waits for the write lock or holds it. query_only makes
+// a write inside fn an error; the ReadOnly option alone would let it run and
+// then lose it. Do not call ReadTx inside another transaction: each takes one
+// of the pool's few connections, so nested calls can wait for each other.
+func (db *DB) ReadTx(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: read connection: %w", err)
+	}
+	defer conn.Close()
+	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
+	if _, err = conn.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
+		discard() // the pragma may have taken effect, as in ReadSnapshot
+		return fmt.Errorf("store: read-only: %w", err)
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		discard() // the transaction may have begun, with only the answer lost
+		return fmt.Errorf("store: read begin: %w", err)
+	}
+	defer func() {
+		// ctx may be done by now, and the connection still has to be reset.
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// ErrTxDone counts as a failure: database/sql has rolled back by itself
+		// because ctx ended, and does not say whether that worked.
+		rollbackErr := tx.Rollback()
+		_, resetErr := conn.ExecContext(cleanup, "PRAGMA query_only=OFF")
+		if failed := errors.Join(rollbackErr, resetErr); failed != nil {
+			discard()
+			if err == nil {
+				err = fmt.Errorf("store: read cleanup: %w", failed)
+			}
+		}
+	}()
+	return fn(tx)
 }
