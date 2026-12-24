@@ -1902,7 +1902,11 @@ message_sha256=<lower-case hex sha256 of the message's UTF-8 bytes>
 - `message` is 1–1024 bytes of valid UTF-8;
 - `at`, when given, is a wire timestamp in canonical millisecond form; it may be in the past;
 - `moving` needs a valid `new_url` whose normalised form differs from the hub's own `public_url`; the stored `new_url` is the normalised form; any other kind refuses `new_url`. A hub URL, including `new_url`, must not contain credentials, a query or a fragment;
+- a `new_url` that clients refuse by default (§20.4: `http` to a host that is not on the machine or the LAN) is refused, because a client that refuses a notice stops reading its log at that Event. The exception is a hub whose own `public_url` is `http` on such a host: its clients have opted in. An unspecified address (`0.0.0.0` or `::`) is always refused;
+- every kind is refused, with `field` `hub`, while the hub's own `public_url` is an unspecified address, which is the default for a hub that listens on all interfaces. Nothing can be posted until the hub is started with a `--public-url` that clients can use;
 - `expires_at`, when given, is a future wire timestamp. By default a notice expires 24 hours, and a `moving` notice 30 days, after the later of now and `at`.
+
+The URL rules apply to this endpoint only: a relocated hub posts its own notice for the `--relocated-to` it was given (§21.4).
 
 The answer is 201 `{notice}`, signed. The hub holds at most one active notice per kind: a post clears the active notice of its kind (`cleared_how: replaced`) in the same transaction.
 
