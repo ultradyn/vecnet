@@ -525,6 +525,9 @@ export function createSettingsStore({ api, appearance, storage }) {
       return;
     }
     if (!live()) return;
+    // This read answers an earlier failed one, not a save that went unanswered.
+    const recovered = !!st.saveError && st.saveError.code === 'reload';
+    if (recovered) st.saveError = null;
     // A confirmation/save may have begun while this read was in flight.
     // Discard only the new report/barrier, preserving row and meter behavior.
     let runtimeChanged = false;
@@ -550,7 +553,7 @@ export function createSettingsStore({ api, appearance, storage }) {
     const before = storageSig(st.storage);
     await refreshMeter();
     if (!live()) return;
-    if (!unchanged || runtimeChanged) emit();
+    if (!unchanged || runtimeChanged || recovered) emit();
     else if (storageSig(st.storage) !== before) emit('storage');
   }
 

@@ -613,6 +613,29 @@ test('a failed background reload says so without losing edits', async () => {
   assert.deepEqual(store.dirtyKeys(), ['events.refresh_interval']);
 });
 
+test('the next good read clears the reload notice, unchanged or not, and no other message', async () => {
+  const down = { get: Object.assign(new Error('down'), { status: 0, code: 'network' }) };
+  for (const changed of [false, true]) {
+    const { hub, store, st } = await ready();
+    hub.fail = down;
+    await store.refresh();
+    assert.equal(st.saveError.code, 'reload');
+    hub.fail = null;
+    if (changed) hub.competing('agents.default_max_depth', 20);
+    let draws = 0;
+    store.subscribe(() => { draws++; });
+    await store.refresh();
+    assert.equal(st.saveError, null, changed ? 'after a 200' : 'after a 304');
+    assert.equal(store.value('agents.default_max_depth'), changed ? 20 : 32);
+    assert.ok(draws > 0, 'the page is redrawn without it');
+  }
+  // An unanswered save may have landed; only its own next step clears that.
+  const { store, st } = await ready();
+  st.saveError = { code: 'network', text: 'unanswered save' };
+  await store.refresh({ quiet: true });
+  assert.equal(st.saveError.text, 'unanswered save');
+});
+
 // ---------- loading and the List filter ----------
 
 test('load failures explain themselves', async () => {
