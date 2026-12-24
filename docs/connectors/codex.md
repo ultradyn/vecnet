@@ -74,8 +74,9 @@ First ordinary use after an update to a newer release, by npm or direct binary
 replacement, schedules background maintenance with bounded startup work. This
 also adopts recognized legacy vecnet hooks on first use of an unrecorded project.
 Help, inventory inspection and delivery internals do not recursively run setup.
-`vecnet repair --status --json` reads the last maintenance attempt without running
-repair or changing files; `not_run` means no saved attempt exists.
+`vecnet repair --status --json` reads the last maintenance attempt and checks that
+registered hooks call executables that exist, without running repair or changing files;
+`not_run` means no saved attempt exists.
 `repair` explicitly reconciles registered managed artifacts across projects and
 user-level targets, updates the managed runtime/private CLI and retries pending
 enrollments.
@@ -111,7 +112,7 @@ repair with it still updates the managed runtime, which keeps a private copy, an
 hooks and saved enrollments that need the installed CLI.
 
 While registered hooks call a missing executable, for example a development build that
-you have since deleted, the report is `pending` and names the project. Run
+you have since deleted, `vecnet repair --status` says `pending` and names the project. Run
 `vecnet repair` with the installed CLI. If that CLI is itself below a `.git` file, its
 repairs leave hooks alone too, so run the command that the report names with it:
 `vecnet hook install --client codex --settings PATH/hooks.json --write`.

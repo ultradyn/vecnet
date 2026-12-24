@@ -1218,6 +1218,69 @@ func TestKeptRuntimeKeepsPendingReport(t *testing.T) {
 	}
 }
 
+// The report can be older than the removal of the build that hooks call.
+func TestRepairStatusChecksHooks(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	copyDir, err := localRegistryCanonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := filepath.Join(copyDir, platform.Exe("vecnet"))
+	if err := cliFixtureWriteFile(build, []byte("development build"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	command, err := json.Marshal(codexHookWord(build) + " hook --client codex --event user-prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "hooks.json")
+	if err := cliFixtureWriteFile(path, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":`+string(command)+`,"timeout":5}]}]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyRegister(t, a, path, "dev+0123456789abcdef")
+	var out bytes.Buffer
+	a.stdout, a.json = &out, true
+	status := func() localRepairReport {
+		t.Helper()
+		out.Reset()
+		if err := a.cmdLocalRepair([]string{"--status"}); err != nil {
+			t.Fatal(err)
+		}
+		var report localRepairReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	if report := status(); report.State != "not_run" || report.Reason != "" {
+		t.Fatalf("%#v", report)
+	}
+	saved := mustLocalJSON(localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "dev+0123456789abcdef"})
+	if err := a.writeLocalState("repair-status.json", saved); err != nil {
+		t.Fatal(err)
+	}
+	if report := status(); report.State != "ready" || report.Reason != "" {
+		t.Fatalf("working hooks reported: %#v", report)
+	}
+	if err := os.Remove(build); err != nil {
+		t.Fatal(err)
+	}
+	broken := status()
+	if broken.State != "pending" || !strings.Contains(broken.Reason, root+": managed hooks call "+build+", which is missing") {
+		t.Fatalf("hooks of a deleted build reported as ready: %#v", broken)
+	}
+	if raw, err := a.readLocalState("repair-status.json"); err != nil || !bytes.Equal(raw, saved) {
+		t.Fatalf("status changed the report: %s %v", raw, err)
+	}
+	// Repair may have reported the same already.
+	if err := a.writeLocalState("repair-status.json", mustLocalJSON(broken)); err != nil {
+		t.Fatal(err)
+	}
+	if report := status(); report.Reason != broken.Reason {
+		t.Fatalf("named the hooks twice: %s", report.Reason)
+	}
+}
+
 func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, root, _ := localRegistryFixture(t)

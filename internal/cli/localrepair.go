@@ -805,6 +805,15 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if localRepairRefused(platform.Home(a.getenv), report) {
 			fmt.Fprintf(a.stderr, "vecnet: this CLI (%s) is not known to be newer than the installed software, so automatic maintenance leaves that alone; run `vecnet repair` to install this CLI's version\n", localSoftwareVersion())
 		}
+		// The executable that hooks call can have been deleted since the attempt.
+		if projects, err := a.localProjects(); err != nil {
+			a.warn("registered hooks were not checked: %v", err)
+		} else if broken := brokenLocalHooks(projects, map[string]bool{}); broken != nil {
+			if report.State == "ready" {
+				report.State = "pending"
+			}
+			report.Reason = joinLocalReasons(report.Reason, broken.Error())
+		}
 		if a.json {
 			return a.emitValue(report)
 		}
