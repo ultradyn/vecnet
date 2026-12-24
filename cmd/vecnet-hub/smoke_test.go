@@ -432,6 +432,8 @@ var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Reques
 // TestEgressGuardDefault pins how the binary arms the guard: on unless the
 // flag or its environment variable says otherwise (PROTOCOL §14.7).
 func TestEgressGuardDefault(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, tc := range []struct {
 		name string
 		args []string

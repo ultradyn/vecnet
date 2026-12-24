@@ -1,11 +1,11 @@
-import { writePrivate } from '../fixtures/platform.ts';
+import { removeTree, writePrivate } from '../fixtures/platform.ts';
 // End to end: the launcher daemon in-process, with the real hub client and
 // event stream, against a real bin/vecnet-hub child and the fake backend
 // loaded by module path. No T3, no Paseo. Run through `just ln-e2e`.
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,7 +100,7 @@ async function setup(t: TestContext, o: { idle?: Record<string, string>; clockOf
     for (const p of peers) await p.close().catch(() => {});
     if (hub) await hub.stop();
     if (process.env.LAUNCHER_E2E_DEBUG) process.stderr.write(`${env.log.text()}\n`);
-    rmSync(dir, { recursive: true, force: true });
+    await removeTree(dir);
   });
   hub = await startRealHub();
   const launcher = await hub.addPeer('launcher', 'launcher-e2e');

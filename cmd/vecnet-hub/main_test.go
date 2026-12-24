@@ -1058,6 +1058,8 @@ func TestEventsRefreshIntervalValidation(t *testing.T) {
 }
 
 func TestEventsRefreshIntervalFlagAndEnv(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, tc := range []struct {
 		name, env string
 		flags     []string
@@ -1106,6 +1108,8 @@ func TestEventsRefreshIntervalFlagAndEnv(t *testing.T) {
 }
 
 func TestPreferenceBootstrapFlagsAndEnvironment(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, tc := range []struct {
 		name, env string
 		args      []string

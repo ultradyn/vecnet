@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, realpath, writeFile, readdir, lstat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, writeFile, readdir, lstat } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import fsPromises from 'node:fs/promises';
@@ -12,7 +12,7 @@ import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import { redactText } from '../src/redact.ts';
-import { symlink } from './fixtures/platform.ts';
+import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
 
 const fixtureHandles = new WeakMap<TestContext, Set<SessionHandle>>();
@@ -36,7 +36,7 @@ async function fixture(t: TestContext, scenario = 'normal') {
     }),
     exec: async argv => { execs.push(argv); return { code: 0, stdout: '', stderr: '' }; },
   };
-  const config: AcpConfig = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: 1000,
+  const config: AcpConfig = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: scenario === 'init-hold' ? 3000 : 10000,
     presets: { fake: { argv: [process.execPath, fixturePath, scenario, log], provider: 'fixture', mode_id: 'ask' } } };
   const hooks: SessionHooks = { onEvent() {}, onPermissionRequest: async () => ({ optionId: 'no', decidedBy: 'test' }), onQuestion: async () => { throw new Error('not advertised'); } };
   const spec = (over: Partial<AcpLaunchSpec> = {}): AcpLaunchSpec => ({ jobId: 'job_test', tag: 'vl-job_test', title: 'test', prompt: 'Hello',
@@ -295,7 +295,7 @@ async function rootSandbox(t: TestContext) {
   const dir = await mkdtemp(join(control, 'acp-fix2-root-'));
   t.after(async () => {
     for (const handle of fixtureHandles.get(t) ?? []) await handle.settle('cancel');
-    await rm(dir, { recursive: true, force: true });
+    await removeTree(dir);
   });
   return dir;
 }

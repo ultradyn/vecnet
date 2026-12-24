@@ -58,6 +58,25 @@ test('actual publication command caps fit the tag reserve and remain below60s',(
  for(const [,ms] of workflow.matchAll(/scripts\/ci\/budget\.mjs (\d+)/g)) assert.ok(Number(ms)>0&&Number(ms)<60000,`command cap ${ms} must be <60s`);
 });
 
+test('no run waits behind another commit, because that wait would count against its 300s',()=>{
+ const workflow=readFileSync(new URL('../../.github/workflows/release.yml',import.meta.url),'utf8');
+ const block=workflow.match(/^concurrency:\n  group: (.+)\n  cancel-in-progress: (.+)\n/m);
+ assert.ok(block,'release.yml must declare its concurrency policy');
+ // The operators used here mean the same in JavaScript as in Actions expressions.
+ const evaluate=(text,github)=>text.replace(/\$\{\{(.+?)\}\}/g,(_,expression)=>new Function('github',`return ${expression}`)(github));
+ const policy=(event_name,ref,sha)=>({group:evaluate(block[1],{event_name,ref,sha}),cancel:evaluate(block[2],{event_name,ref,sha})==='true'});
+ const pr=policy('pull_request','refs/pull/1/merge','a');
+ assert.deepEqual(policy('pull_request','refs/pull/1/merge','b'),pr,'a new push must reach the superseded run');
+ assert.equal(pr.cancel,true,'and replace it instead of waiting');
+ assert.notEqual(policy('pull_request','refs/pull/2/merge','a').group,pr.group,'other pull requests are independent');
+ const master=policy('push','refs/heads/master','a'),tag=policy('push','refs/tags/v1.2.3','a');
+ assert.notEqual(policy('push','refs/heads/master','b').group,master.group,'pushes to master must not queue');
+ assert.notEqual(tag.group,master.group,'a release pushes master and its tag at one commit');
+ assert.equal(policy('push','refs/tags/v1.2.3','a').group,tag.group,'one tag at one commit never publishes twice at once');
+ for(const [event,ref] of [['push','refs/heads/master'],['push','refs/tags/v1.2.3'],['workflow_dispatch','refs/heads/master']])
+  assert.equal(policy(event,ref,'a').cancel,false,`${event} on ${ref} must never be cancelled`);
+});
+
 test('a re-run-failed-jobs attempt is measured from its own start, not run creation',()=>{
  // Measured from created_at this would be 700s and could never pass.
  const result=audit(rerun,[carried,retried],{sha:'abc',attempt:2});

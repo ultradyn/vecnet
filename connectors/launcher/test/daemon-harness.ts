@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
@@ -19,7 +19,7 @@ import type { Ledger } from '../src/ledger.ts';
 import { createFakeBackend } from './fake-backend.ts';
 import type { FakeBackend } from './fake-backend.ts';
 import { launchDelivery, threadDelivery } from './fixtures.ts';
-import { makePrivateDirectory } from './fixtures/platform.ts';
+import { makePrivateDirectory, removeTree } from './fixtures/platform.ts';
 
 // The fixture Delivery is addressed to …8A and sent by …8C.
 export const LAUNCHER = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8A';
@@ -106,7 +106,7 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
   const root = mkdtempSync(join(tmpdir(), 'launcher-daemon-')), dir = join(root, 'private');
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   t.after(async () => {
-    try { await daemon?.stop(); } finally { rmSync(root, { recursive: true, force: true }); }
+    try { await daemon?.stop(); } finally { await removeTree(root); }
   });
   makePrivateDirectory(dir);
   // The Codex connector reads its bindings from this environment: never the real one.

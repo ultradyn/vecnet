@@ -83,10 +83,20 @@ func claudeDeliveryLedger(t *testing.T, home string, rows map[string]string) str
 	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
 		t.Fatal(err)
 	}
+	// One transaction: a commit per row waits on a disk sync per row, which
+	// takes many seconds for a few hundred rows on a slow disk.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
 	for k, v := range rows {
-		if _, err := db.Exec(`INSERT INTO kv (ns, key, value) VALUES ('claude', ?, ?)`, k, v); err != nil {
+		if _, err := tx.Exec(`INSERT INTO kv (ns, key, value) VALUES ('claude', ?, ?)`, k, v); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if err := cliFixtureChmod(path, 0o600); err != nil {
 		t.Fatal(err)
