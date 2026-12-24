@@ -754,3 +754,69 @@ func TestR2UploadRejectsInvalidCompletion(t *testing.T) {
 		})
 	}
 }
+
+// net/http makes one HTTP/2 DATA frame of each read, and a PING waits for it.
+func TestUploadBodiesAreReadInSmallPieces(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef!"), 6000)
+	sum := sha256.Sum256(data)
+	digest, checksum := hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(sum[:])
+	size := int64(len(data))
+	const origin = "https://objects.example"
+	for _, backend := range []string{"disk", "r2"} {
+		t.Run(backend, func(t *testing.T) {
+			answer := func(v any) (*http.Response, error) {
+				b, err := json.Marshal(v)
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(b))}, err
+			}
+			verified, puts := true, 0
+			ref := blobwire.Ref{SHA256: digest, Size: size}
+			if backend == "r2" {
+				ref = blobwire.Ref{BlobID: testID, SHA256: digest, SHA256Verified: &verified, Integrity: &blobwire.Integrity{Algorithm: "sha256", Value: digest, Verified: true}, Size: size, RetentionClass: "keep"}
+			}
+			put := func(r *http.Request) (*http.Response, error) {
+				puts++
+				if r.ContentLength != size {
+					t.Errorf("Content-Length %d, want %d", r.ContentLength, size)
+				}
+				var got []byte
+				for buf := make([]byte, 512<<10); ; {
+					n, err := r.Body.Read(buf)
+					if n > 16<<10 {
+						t.Fatalf("one read returned %d bytes", n)
+					}
+					got = append(got, buf[:n]...)
+					if err == io.EOF {
+						break
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !bytes.Equal(got, data) {
+					t.Errorf("the body changed: %d bytes, want %d", len(got), size)
+				}
+				return answer(ref)
+			}
+			hub := transportFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/v1/blob-capabilities":
+					return answer(map[string]any{"backend": backend, "max_size": MaxSize, "checksum_profile": "sha256", "download_origins": []string{origin}})
+				case r.URL.Path == "/v1/blobs/uploads":
+					return answer(blobwire.UploadGrant{Ref: ref, Upload: blobwire.Request{Method: "PUT", URL: origin + "/object", ExpiresAt: time.Now().Add(4 * time.Minute).Format(time.RFC3339), Headers: map[string]string{"Content-Length": strconv.FormatInt(size, 10), "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "Cache-Control": "private, no-store", "If-None-Match": "*", "x-amz-checksum-sha256": checksum, "x-amz-meta-vecnet-checksum-profile": "sha256", "x-amz-meta-vecnet-checksum": checksum}}})
+				case strings.HasSuffix(r.URL.Path, "/complete"):
+					return answer(ref)
+				}
+				return put(r)
+			})
+			client := New("https://hub.example", hub, transportFunc(put), nil)
+			var progress int64
+			client.Progress = func(n int64) { progress = n }
+			got, err := client.Upload(context.Background(), bytes.NewReader(data), size, "text/plain", "idem")
+			if err != nil || got.SHA256 != digest || puts != 1 {
+				t.Fatalf("upload = %+v, %v after %d PUTs", got, err, puts)
+			}
+			if backend == "r2" && progress != size {
+				t.Errorf("progress ended at %d of %d", progress, size)
+			}
+		})
+	}
+}
