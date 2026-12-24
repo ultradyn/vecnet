@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -84,13 +87,38 @@ func TestRequestDeadlineIsANetworkError(t *testing.T) {
 }
 
 func TestCanceledRequestIsNotANetworkError(t *testing.T) {
-	stalledHub(t, false)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := newClient("https://hub.example", "").do(ctx, http.MethodGet, "/v1/peers", nil, nil, nil)
-	var ne *netError
-	if !errors.Is(err, context.Canceled) || errors.As(err, &ne) {
-		t.Fatalf("error %T %v, want the bare cancellation", err, err)
+	for _, http2 := range []bool{false, true} {
+		for _, inBody := range []bool{false, true} {
+			t.Run(fmt.Sprintf("http2=%v in body=%v", http2, inBody), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if inBody {
+						io.WriteString(w, `{"`)
+						w.(http.Flusher).Flush()
+					} else {
+						cancel()
+					}
+					<-r.Context().Done()
+				}))
+				srv.EnableHTTP2 = http2
+				srv.StartTLS()
+				defer srv.Close()
+				c := newClient(srv.URL, "")
+				c.hc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					resp, err := srv.Client().Transport.RoundTrip(r)
+					if err == nil {
+						cancel() // the headers arrived
+					}
+					return resp, err
+				})
+				err := c.do(ctx, http.MethodGet, "/v1/peers", nil, nil, nil)
+				var ne *netError
+				if !errors.Is(err, context.Canceled) || errors.As(err, &ne) {
+					t.Fatalf("error %T %v, want the bare cancellation", err, err)
+				}
+			})
+		}
 	}
 }
 

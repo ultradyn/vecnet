@@ -167,6 +167,11 @@ func requestExpired(ctx context.Context, err error) bool {
 	return errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
 }
 
+// requestCanceled reports whether err is ctx's cancellation, not its deadline.
+func requestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled)
+}
+
 func (e *netError) Error() string {
 	if e == nil || e.err == nil {
 		return "network: unreachable"
@@ -259,7 +264,7 @@ func (c *client) send(req *http.Request) (*http.Response, error) {
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		ctx := req.Context()
-		if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+		if requestCanceled(ctx, err) {
 			return nil, context.Canceled
 		}
 		return nil, &netError{err: err, deadline: requestExpired(ctx, err)}
@@ -311,6 +316,9 @@ func (c *client) doNoTimeout(ctx context.Context, method, path string, q url.Val
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if requestCanceled(ctx, err) {
+			return context.Canceled
+		}
 		return &netError{err: &url.Error{Op: "read", URL: req.URL.String(), Err: err}, deadline: requestExpired(ctx, err)}
 	}
 	if out == nil {
