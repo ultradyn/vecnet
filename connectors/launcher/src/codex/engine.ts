@@ -89,7 +89,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
   let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
-  let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0;
+  let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
   const completionRows = new Set<string>();
   const settlementProofs = new Map<string, InflightRow>();
   const receiptClears = new Map<string, { row: InflightRow; confirmed: boolean }>();
@@ -135,6 +135,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function rows(): InflightRow[] {
     return kv.keys('inflight:').map(parseRow).filter((r): r is InflightRow => r !== undefined);
   }
+  const unresolved = () => rows().filter(r => r.state === 'unresolved' && !waitingRetry.has(r.key));
   const write = (r: InflightRow) => kv.set('inflight:' + r.key, JSON.stringify(r));
   function proofBlocksDelivery(): boolean {
     // A received item can arrive during an awaited checkpoint/claim, before
@@ -192,7 +193,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       } catch (e) { scheduleSettlementRetry(); throw e; }
     }
     kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); readable(r.key);
+    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
+    if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
     const pending = receiptClears.get(r.key);
     if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
     settlementProofs.delete(r.key);
@@ -205,7 +207,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (clock.now() >= b.expiresAt) return 'expired';
     if (authenticatedConfig !== configSignature()) return 'identity_unverified';
     if (watchStopped) return 'watch_stopped';
-    if (requireSubscription && rows().some(r => r.state === 'unresolved' && !waitingRetry.has(r.key))) return 'delivery_unresolved';
+    if (requireSubscription && unresolved().length) return 'delivery_unresolved';
     if (ownershipChanged) return 'ownership_changed';
     if (archived) return 'archived';
     if (overLimit) return 'over_limit';
@@ -345,7 +347,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(historyRetryIndex++, 4)];
     historyRetry = clock.timer(ms, () => { historyRetry = undefined; enqueue(push); });
   }
-  /** A failed history read proves nothing, so the row stays unresolved. These
+  /** History that cannot be read, or whose turn still runs, proves nothing, so
+   * the row stays unresolved. The notice that ends the turn can be missed, and
    * reads can be tens of megabytes: repeat them after minutes, not seconds. */
   function scheduleScanRetry() {
     if (!running || scanRetry) return;
@@ -353,8 +356,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     scanRetry = clock.timer(minutes * 60_000, () => {
       scanRetry = undefined;
       enqueue(async () => {
-        if (!rpc || !rootVerified) return;
-        for (const r of rows()) if (r.state === 'unresolved' && !waitingRetry.has(r.key)) await scan(r);
+        if (!rpc) return; // Reconnecting scans again.
+        // Before the scans, because settling one row can throw.
+        if (unresolved().length) scheduleScanRetry();
+        if (!rootVerified || ownershipChanged || identityChanged) return;
+        for (const r of unresolved()) await scan(r);
         await verifyWatch(); arm(0);
       });
     });
@@ -407,11 +413,16 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (s === 'waiting_approval' || s === 'waiting_input') {
       if (waitingSince === undefined) { waitingSince = clock.now(); blockedLogged = false; }
     } else { waitingSince = undefined; blockedLogged = false; }
+    // The turn that kept a send uncertain may just have ended. Look again soon
+    // in case its turn/completed is missed, unless the history is too large.
+    if (schedule && s === 'idle' && before !== 'idle' && unresolved().some(r => !unreadable.has(r.key))) {
+      scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; scheduleScanRetry();
+    }
     if (schedule && (s === 'idle' || (before !== s && s === 'turn_running'))) arm(0);
   }
   function cancelCompletionRecovery() {
     completionEpoch++;
-    completionRetry?.cancel(); completionRetry = undefined; completionRetryIndex = 0;
+    completionRetry?.cancel(); completionRetry = undefined; completionRetryIndex = completionScans = 0;
     completionNeeded = completionAgain = false;
   }
   function canObserveCompletion(connection: CodexRpc | undefined, reverify = false): boolean {
@@ -462,7 +473,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
               // Repeated idle reads while settlement fails cannot renew it.
               updateStatus(next, false, mapStatus(observedStatus) === 'turn_running' && mapStatus(next) === 'idle');
               archived = obj(read.thread).archived === true;
-              refreshed = true; completionRetryIndex = 0;
+              refreshed = true; if (!completionRows.size) completionRetryIndex = 0;
             }
           } catch {
             if (running) log.warn('codex_engine_operation_failed', { threadId: b.threadId });
@@ -475,11 +486,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         await recoverClaims();
         if (!running) return;
         for (const r of rows()) if (!waitingRetry.has(r.key) && (completionRows.has(r.key) || r.state === 'unresolved')) {
-          if (unreadable.has(r.key)) { completionRows.delete(r.key); continue; } // Left to the slower scan retry.
+          if (completionScans >= 5 || unreadable.has(r.key)) { completionRows.delete(r.key); continue; } // Left to the slower scan retry.
           completionRows.add(r.key);
           await scan(r); // Only existing history/receipt proof permits settlement.
           if (!running) return;
         }
+        completionScans++;
         // A row captured while sending may become a definite-rejection retry
         // before this lane runs. It needs delivery, rather than receipt proof.
         const remaining = new Set(rows().filter(r => !waitingRetry.has(r.key)).map(r => r.key));
@@ -538,7 +550,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         }
       }
     }
-    if (method === 'turn/completed') { recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
+    if (method === 'turn/completed') { completionScans = 0; recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
     enqueue(reconcile);
   }
   async function reconcile(allowLoad = true) {
@@ -604,7 +616,6 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     return Array.isArray(result.data) ? result.data[0] : undefined;
   }
-  function readable(key: string) { unreadable.delete(key); if (!unreadable.size) scanRetryIndex = 0; }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
@@ -631,14 +642,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (typeof result.nextCursor !== 'string') break;
         cursor = result.nextCursor;
       }
-      readable(r.key);
+      unreadable.delete(r.key);
     } catch (e) { // A partial scan never proves absence.
       if (tooLarge(e) && !unreadable.has(r.key)) { unreadable.add(r.key); log.warn('codex_history_too_large', { threadId: b.threadId }); }
-      if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.
     }
     if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
     if (reached && !inProgress) { await releaseInflight(r); return; }
     r.state = 'unresolved'; write(r);
+    if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.
     if (!unresolvedLogged.has(r.key) && !kv.get('diagnostic:unresolved:' + r.key)) {
       unresolvedLogged.add(r.key); kv.set('diagnostic:unresolved:' + r.key, '1'); log.warn('codex_delivery_unresolved', { threadId: b.threadId });
     }

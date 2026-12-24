@@ -586,6 +586,47 @@ test('a readable unresolved row does not speed up reads for an unreadable one', 
   assert.ok(h.rows().every(r => r.state === 'unresolved')); assert.equal(h.releases().length, 0);
 });
 
+// Codex still sends the idle status after an unsubscribe, but not turn/completed.
+for (const missed of ['a hub error', 'a lost notice'] as const) test(`an uncertain wake is settled when ${missed} hides the end of its turn`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = true, deaf = false;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      if (method === 'turn/steer' && drop) { drop = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+      return rpc.call<T>(method, params, ms);
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!deaf || m !== 'turn/completed') fn(m, p); }); } }) });
+  await h.wake(); await h.tick(1000); await h.loaded();
+  assert.deepEqual(h.rows().map(r => r.state), ['unresolved']); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 40; i++) await h.tick(minute); // Long enough for the slow retry to reach 15 minutes.
+  if (missed === 'a hub error') { h.plan.verifyFailure = true; h.save(); await h.tick(minute); assert.equal(h.engine.subscribed(), false); } else deaf = true;
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' });
+  h.fake.notify('thread/status/changed', { threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(1000);
+  h.plan.verifyFailure = false; h.save();
+  for (let i = 0; i < 2; i++) await h.tick(minute);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start'], 'the wake is sent without another event');
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2, 'later wakes are sent');
+});
+
+for (const why of ['the receipt is over 100 turns back', 'reads time out'] as const) test(`history that cannot settle a send because ${why} is read minutes apart`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let slow = false, reads = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'thread/turns/list' && (params as any).itemsView === 'full' && !(params as any).cursor) {
+      reads++; if (slow) throw new CodexRpcError(-1, 'response_timeout', true);
+    }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); await h.engine.stop();
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 101); slow = why === 'reads time out';
+  await h.restart(); assert.deepEqual(h.rows().map(r => r.state), ['unresolved']);
+  h.fake.notifySubscribers(threadId, 'turn/completed', { threadId, turn: { id: 'x', status: 'completed' } }); await h.sync();
+  reads = 0; for (let i = 0; i < 60; i++) await h.tick(1000);
+  assert.ok(reads >= 2 && reads <= 6, `got ${reads} reads in the minute after a turn ended`);
+  reads = 0; for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.ok(reads >= 2 && reads <= 5, `got ${reads} reads in the next 30 minutes`);
+  assert.deepEqual(h.rows().map(r => r.state), ['unresolved']); assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 0);
+});
+
 for (const waiting of [false, true]) test(`a turn list that lags behind an active thread is read again with backoff (${waiting ? 'waiting batch' : 'new wake'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let stale = false, reads = 0;
   const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
