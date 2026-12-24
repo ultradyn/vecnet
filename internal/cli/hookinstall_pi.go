@@ -100,6 +100,11 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // module per process, so an in-process subagent's session runs these same
 // handlers with its own ctx: the pending steers belong to the interactive
 // session alone, and only its own settle may re-store them.
+//
+// A paused profile delivers nothing and says why only on the hook's stderr.
+// ctx.ui.notify shows that line without storing it in the session or sending
+// it to the model; the extension calls it before a prompt's run, never during
+// one.
 const piExtensionTemplate = piExtensionMarker + `
 //
 // vecnet inbox delivery for pi, profile @PROFILE@. New vecnet messages for the
@@ -115,6 +120,9 @@ import { dirname, join } from "node:path";
 const VECNET = @CONFIG@;
 const PROFILE = @PROFILE_JSON@;
 const TIMEOUT_MS = 4000;
+// The one stderr line that asks the user to act; the rest is dropped.
+const PAUSED = /^vecnet: hook: profile .* is paused: .*$/m;
+const STDERR_MAX = 64 * 1024;
 // Deliveries the outgoing session never consumed, keyed by the session file
 // they are waiting for. Only session replacement writes here (see the
 // session_shutdown handler); entries expire so an abandoned switch cannot
@@ -239,6 +247,7 @@ function runHook(event, ctx) {
   }
   return new Promise((resolve) => {
     let out = "";
+    let err = "";
     let settled = false;
     let timer;
     const finish = (result = {}) => {
@@ -250,7 +259,7 @@ function runHook(event, ctx) {
     let child;
     try {
       child = spawn(VECNET.bin, [...VECNET.args, "--event", event], {
-        stdio: ["pipe", "pipe", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
         env: { ...process.env, ...VECNET.env },
         windowsHide: true,
       });
@@ -265,16 +274,21 @@ function runHook(event, ctx) {
     child.on("error", () => finish());
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("error", () => {});
+    child.stderr.on("data", (chunk) => { if (err.length < STDERR_MAX) err += chunk; });
     child.on("close", (code) => {
       if (code !== 0) { finish(); return; }
+      const paused = PAUSED.exec(err)?.[0] ?? "";
       try {
         const parsed = JSON.parse(out);
         finish({
           text: typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "",
           admitted: parsed?.admitted === true,
+          paused,
         });
       } catch {
-        finish();
+        finish({ paused }); // a silent run prints nothing
       }
     });
     child.stdin.on("error", () => {});
@@ -332,9 +346,16 @@ const remember = (key, messages) => {
 };
 
 export default function vecnetHook(pi) {
+  let told = ""; // the paused line this session has been shown
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user" || !interactive(ctx)) return;
-    const { text = "", admitted } = await runHook("user-prompt", ctx);
+    const { text = "", admitted, paused = "" } = await runHook("user-prompt", ctx);
+    if (paused && paused !== told) {
+      try {
+        ctx.ui.notify(paused, "warning");
+        told = paused;
+      } catch {} // a notice must never cost the user the prompt
+    }
     if (!admitted) {
       if (text) return { message: { customType: "vecnet", content: text, display: true } };
       return;

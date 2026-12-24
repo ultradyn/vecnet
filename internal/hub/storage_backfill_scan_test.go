@@ -202,6 +202,11 @@ func TestBackfillDeliveryHashLookupUsesEventSeqIndex(t *testing.T) {
 	for _, unrelated := range []int{0, 50000} {
 		env, fs := backfillEnv(t)
 		h := env.Hub
+		// Without fsync, as above: the larger queue is a 25 MB flush.
+		h.DB.SetMaxOpenConns(1)
+		if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
+			t.Fatal(err)
+		}
 		if unrelated > 0 {
 			// Deliveries only: the events table is unchanged between runs.
 			ctx := context.Background()

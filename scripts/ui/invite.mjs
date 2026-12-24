@@ -4,7 +4,7 @@
 // invite.json), enrols for real, and leaves no token behind once closed. The
 // kind select shows human labels; a ChatGPT dot gets its MCP URL, setup
 // steps and a link code instead, which is kept nowhere either.
-import { assert, cleanBuild, scrollIntoViewStable, withDemo } from './lib.mjs';
+import { assert, chromium, cleanBuild, scrollIntoViewStable, withDemo } from './lib.mjs';
 import { inviteBlock } from '../../internal/ui/static/invite-model.js';
 import { kindLabel } from '../../internal/ui/static/format.js';
 
@@ -725,6 +725,35 @@ try {
     await shotSafe('inv-g-skip-result');
     await page.keyboard.press('Escape');
     await page.locator('dialog.inv').waitFor({ state: 'detached' });
+
+    // A hub on the LAN is plain http, not a secure context, so there Copy
+    // invite goes through the textarea fallback. A page on loopback is secure
+    // and reads the same clipboard back.
+    const lan = new URL(demo.url);
+    lan.hostname = 'hub.test';
+    const browser = await (await chromium()).launch({
+      headless: true, args: ['--host-resolver-rules=MAP hub.test 127.0.0.1'],
+      ...(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } : {}),
+    });
+    try {
+      const context = await browser.newContext();
+      await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: demo.url });
+      const clip = await context.newPage();
+      await clip.goto(demo.url + '/ui/');
+      await clip.evaluate(() => navigator.clipboard.writeText('before'));
+      const plain = await context.newPage();
+      await plain.addInitScript(secret => localStorage.setItem('vecnet.ui.secret', secret), demo.operator_secret);
+      await plain.goto(lan.origin + '/ui/#add-agent?kind=session&name=lan-agent');
+      assert(await plain.evaluate(() => !isSecureContext && !navigator.clipboard), 'the plain http page is a secure context');
+      await plain.locator('#inv-name').waitFor();
+      await plain.getByRole('button', { name: 'Create invite' }).click();
+      const invite = await plain.locator('dialog.inv pre.inv-block').textContent();
+      await plain.getByRole('button', { name: 'Copy invite' }).click();
+      await plain.getByRole('button', { name: 'Copied' }).waitFor();
+      await clip.bringToFront();
+      const held = await clip.evaluate(() => navigator.clipboard.readText());
+      assert(held === invite, `over plain http the clipboard holds ${held === 'before' ? 'its old contents' : 'something other than the invite'}`);
+    } finally { await browser.close(); }
   });
-  console.log('Invite passed: registry kinds, form, client and server errors, CLI-identical text, copy, no token kept, enrol once, open name, ChatGPT dot (code, retry, bearer warning, new code), sidebar, narrow, Grok prompt, skip, queued, deep link');
+  console.log('Invite passed: registry kinds, form, client and server errors, CLI-identical text, copy (plain http too), no token kept, enrol once, open name, ChatGPT dot (code, retry, bearer warning, new code), sidebar, narrow, Grok prompt, skip, queued, deep link');
 } finally { await cleanBuild(); }
