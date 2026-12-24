@@ -39,6 +39,9 @@ func TestLocalMaintenanceConcurrentSchedulingAndChildEnvironment(t *testing.T) {
 		if !strings.Contains(strings.Join(cmd.Env, "\n"), "VECNET_LOCAL_MAINTENANCE=0") {
 			t.Error("child can recurse")
 		}
+		if cmd.Dir != string(filepath.Separator) {
+			t.Errorf("child runs in %q and keeps the caller's directory in use", cmd.Dir)
+		}
 		started.Add(1)
 		return nil
 	}
@@ -305,56 +308,60 @@ func TestLocalRepairPrefersStandaloneWithLeftoverLauncherUnit(t *testing.T) {
 }
 
 func TestLocalRepairReportsUnregisteredProfileLauncher(t *testing.T) {
-	a, _, home := localRegistryFixture(t)
-	// This is a private filesystem/inventory fixture, not a native Task
-	// Scheduler contract test. It must not read or mutate host tasks.
-	// The project is a plain directory; host Git startup is not part of the
-	// bounded launcher-discovery check.
-	t.Setenv("PATH", t.TempDir())
-	home = filepath.Join(filepath.Dir(home), "operator[1]")
-	a.getenv = func(k string) string {
-		if k == "HOME" {
-			return home
+	// Logical time: a slow disk must not use up the 200ms startup budget or the
+	// schedule lock budget, which both skip maintenance silently.
+	synctest.Test(t, func(t *testing.T) {
+		a, _, home := localRegistryFixture(t)
+		// This is a private filesystem/inventory fixture, not a native Task
+		// Scheduler contract test. It must not read or mutate host tasks.
+		// The project is a plain directory; host Git startup is not part of the
+		// bounded launcher-discovery check.
+		t.Setenv("PATH", t.TempDir())
+		home = filepath.Join(filepath.Dir(home), "operator[1]")
+		a.getenv = func(k string) string {
+			if k == "HOME" {
+				return home
+			}
+			return ""
 		}
-		return ""
-	}
-	unit := filepath.Join(home, ".config/systemd/user/vecnet-launcher-p-0123456789abcdef.service")
-	if runtime.GOOS == "windows" {
-		unit = filepath.Join(home, ".config", "vecnet", "launcher", "p-0123456789abcdef", "vecnet-launcher-p-0123456789abcdef.task.json")
-	}
-	if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
-		t.Fatal(err)
-	}
-	before := []byte("[Service]\nExecStart=/private/old-launcher\n")
-	if runtime.GOOS == "windows" {
-		before = []byte(`{"schema":1,"managed_by":"unregistered fixture"}`)
-	}
-	if err := cliFixtureWriteFile(unit, before, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Capture identity from an opened file: on Windows, path-based Stat
-	// may defer reading the file ID until SameFile is called.
-	unitInfo, err := localRepairFileIdentity(unit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Prepare the cached executable identity outside the launcher-discovery check.
-	localSoftwareVersion()
-	started := 0
-	a.localRepairStart = func(*exec.Cmd) error { started++; return nil }
-	a.localStartup([]string{"peers"})
-	if started != 1 {
-		t.Fatalf("profile launcher omitted from maintenance: %d", started)
-	}
-	if err := a.cmdLocalRepair(nil); err == nil || !strings.Contains(err.Error(), "not registered") {
-		t.Fatalf("unregistered profile launcher falsely upgraded: %v", err)
-	}
-	if got, err := os.ReadFile(unit); err != nil || !bytes.Equal(got, before) {
-		t.Fatalf("unregistered unit changed: %s %v", got, err)
-	}
-	if info, err := os.Stat(unit); err != nil || !os.SameFile(unitInfo, info) {
-		t.Fatalf("unregistered unit replaced: %v", err)
-	}
+		unit := filepath.Join(home, ".config/systemd/user/vecnet-launcher-p-0123456789abcdef.service")
+		if runtime.GOOS == "windows" {
+			unit = filepath.Join(home, ".config", "vecnet", "launcher", "p-0123456789abcdef", "vecnet-launcher-p-0123456789abcdef.task.json")
+		}
+		if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+			t.Fatal(err)
+		}
+		before := []byte("[Service]\nExecStart=/private/old-launcher\n")
+		if runtime.GOOS == "windows" {
+			before = []byte(`{"schema":1,"managed_by":"unregistered fixture"}`)
+		}
+		if err := cliFixtureWriteFile(unit, before, 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Capture identity from an opened file: on Windows, path-based Stat
+		// may defer reading the file ID until SameFile is called.
+		unitInfo, err := localRepairFileIdentity(unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Prepare the cached executable identity outside the launcher-discovery check.
+		localSoftwareVersion()
+		started := 0
+		a.localRepairStart = func(*exec.Cmd) error { started++; return nil }
+		a.localStartup([]string{"peers"})
+		if started != 1 {
+			t.Fatalf("profile launcher omitted from maintenance: %d", started)
+		}
+		if err := a.cmdLocalRepair(nil); err == nil || !strings.Contains(err.Error(), "not registered") {
+			t.Fatalf("unregistered profile launcher falsely upgraded: %v", err)
+		}
+		if got, err := os.ReadFile(unit); err != nil || !bytes.Equal(got, before) {
+			t.Fatalf("unregistered unit changed: %s %v", got, err)
+		}
+		if info, err := os.Stat(unit); err != nil || !os.SameFile(unitInfo, info) {
+			t.Fatalf("unregistered unit replaced: %v", err)
+		}
+	})
 }
 
 func TestLocalLauncherInspectionFailureRemainsPending(t *testing.T) {

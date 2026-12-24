@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,6 +30,23 @@ func claudeBootID() string {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// claudeBootTime is when this host booted, or the zero time when unknown.
+func claudeBootTime() time.Time {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "btime "); ok {
+			if at, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && at > 0 {
+				return time.Unix(at, 0)
+			}
+			break
+		}
+	}
+	return time.Time{}
 }
 
 // validateClaudeRoot proves the claimed root is anchored to this host:
@@ -93,8 +111,12 @@ func claudeConfigRootValid(path string, uid int) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return usageErr("claude config root must be a directory (no symlinks)")
 	}
-	if int(st.Uid) != uid || st.Mode&0o022 != 0 {
-		return usageErr("claude config root must be owner-only")
+	if int(st.Uid) != uid {
+		return usageErr("claude config root belongs to another OS user")
+	}
+	if st.Mode&0o022 != 0 {
+		// The runtime snapshot carries this text, so it never names the path.
+		return usageErr("claude config root is writable by other users; run chmod go-w on it (CLAUDE_CONFIG_DIR, or ~/.claude)")
 	}
 	return nil
 }
@@ -103,17 +125,34 @@ func claudeConfigRootValid(path string, uid int) error {
 // own session registry under the config root must hold a private row for
 // the exact pid reporting this conversation (and endpoint, when it names
 // one). This is the "invocation targets its root" evidence.
+//
+// Claude Code creates the row under the user's umask, so umask 002 leaves it
+// group-writable. That is still private when only the user can enter the
+// directory that holds it. The sessions directory may be a symlink, so the
+// row is opened through the directory that was checked, never by path again.
 func claudeSessionRecordValid(root claudeRoot) error {
-	path := filepath.Join(root.ConfigRoot, "sessions", strconv.Itoa(root.PID)+".json")
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	const missing = "claude session registry has no row for this process under its config root"
+	dir, err := unix.Open(filepath.Join(root.ConfigRoot, "sessions"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return usageErr("claude session registry has no row for this process under its config root")
+		return usageErr(missing)
 	}
-	f := os.NewFile(uintptr(fd), path)
+	defer unix.Close(dir)
+	name := strconv.Itoa(root.PID) + ".json"
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return usageErr(missing)
+	}
+	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID || st.Mode&0o022 != 0 {
-		return usageErr("claude session registry row must be an owner-only regular file")
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID {
+		return usageErr("claude session registry row must be a regular file owned by this user")
+	}
+	if st.Mode&0o022 != 0 {
+		var holder unix.Stat_t
+		if err := unix.Fstat(dir, &holder); err != nil || int(holder.Uid) != root.UID || holder.Mode&0o077 != 0 {
+			return usageErr("claude session registry row is writable by other users; make the config root's sessions directory owner-only (chmod 700)")
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 64<<10+1))
 	if err != nil || len(raw) > 64<<10 {
@@ -174,40 +213,120 @@ func claudeRootAncestry(root claudeRoot) error {
 }
 
 func claudePPid(pid int) (int, error) {
+	return claudeProcStatusPID(pid, "PPid:")
+}
+
+// claudeProcStatusPID is the last pid on one line of /proc/<pid>/status. NSpid
+// lists the process's pid in each nested namespace, its own namespace last.
+func claudeProcStatusPID(pid int, key string) (int, error) {
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return 0, err
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if v, ok := strings.CutPrefix(line, "PPid:"); ok {
-			n, err := strconv.Atoi(strings.TrimSpace(v))
+		if v, ok := strings.CutPrefix(line, key); ok {
+			fields := strings.Fields(v)
+			if len(fields) == 0 {
+				break
+			}
+			n, err := strconv.Atoi(fields[len(fields)-1])
 			if err != nil || n < 0 {
-				return 0, fmt.Errorf("invalid PPid")
+				return 0, fmt.Errorf("invalid %s", key)
 			}
 			return n, nil
 		}
 	}
-	return 0, errors.New("no PPid")
+	return 0, fmt.Errorf("no %s", key)
+}
+
+// claudeInitialPIDNamespace is the kernel's fixed id for the pid namespace the
+// system boots in. Every process of the host is visible from there.
+const claudeInitialPIDNamespace = "effffffc"
+
+// claudePIDNamespace is the id of the pid namespace this process checks other
+// processes in, or "" when it is unknown. A /proc mounted for another
+// namespace describes other processes, so that is unknown too.
+func claudePIDNamespace() string {
+	if self, err := os.Readlink("/proc/self"); err != nil || self != strconv.Itoa(os.Getpid()) {
+		return ""
+	}
+	link, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return ""
+	}
+	var id uint32
+	if _, err := fmt.Sscanf(link, "pid:[%d]", &id); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%08x", id)
 }
 
 // claudeProcessFenced reports whether the previous owner is provably gone:
-// a different boot, a dead pid, or a pid now belonging to a later process
-// (start identity). Unknown means not fenced.
-func claudeProcessFenced(pid int, start, boot string) bool {
-	if pid <= 1 || start == "" || boot == "" {
+// a row from before this boot, a dead pid, or a pid now belonging to a later
+// process (start identity). Unknown means not fenced.
+func claudeProcessFenced(b claudeBinding) bool {
+	return claudeProcessFencedFrom(claudePIDNamespace(), claudeBootTime(), b)
+}
+
+// claudeProcessFencedFrom is claudeProcessFenced as seen from one pid
+// namespace. A container that shares the home shares the registry too, but the
+// owner's pid means nothing there: only the owner's own namespace can look the
+// pid up, and only the initial one can search every process for it. A container
+// or another machine may have a boot id of its own, so a different one proves a
+// reboot only for a row written before this host booted.
+func claudeProcessFencedFrom(namespace string, booted time.Time, b claudeBinding) bool {
+	if b.PID <= 1 || b.ProcessStart == "" || b.BootID == "" {
 		return false
 	}
-	if current := claudeBootID(); current != "" && current != boot {
-		return true
+	if boot := claudeBootID(); boot != b.BootID {
+		// The pid belongs to another boot or machine, so it is not looked up.
+		return boot != "" && b.UpdatedAt.Before(booted)
 	}
-	alive, known := procAlive(pid)
+	if namespace == "" {
+		return false
+	}
+	if !strings.HasSuffix(b.Generation, namespace) {
+		return namespace == claudeInitialPIDNamespace && claudeProcessAbsent(b.PID, b.ProcessStart)
+	}
+	alive, known := procAlive(b.PID)
 	if known && !alive {
 		return true
 	}
-	if now := procStart(pid); now != "" && now != start {
+	if now := procStart(b.PID); now != "" && now != b.ProcessStart {
 		return true
 	}
 	return false
+}
+
+// claudeProcessAbsent reports that no visible process has this pid in its own
+// namespace and this start time. A process it cannot read might be the one.
+func claudeProcessAbsent(pid int, start string) bool {
+	// A /proc that hides other users' processes hides pid 1, so what it leaves
+	// out is unknown. The pid's own entry saves reading every process.
+	if procStart(1) == "" || procStart(pid) == start {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		n, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		now := procStart(n)
+		if now != "" && now != start {
+			continue
+		}
+		if own, err := claudeProcStatusPID(n, "NSpid:"); err == nil && now != "" && own != pid {
+			continue
+		}
+		if alive, known := procAlive(n); alive || !known {
+			return false
+		}
+	}
+	return true
 }
 
 // claudeHostLive proves the status writer is this host's exact live process:

@@ -781,8 +781,16 @@ func TestRouteAttemptStaleAndShutdownObservation(t *testing.T) {
 						a[0].status.Int64 != 200 || a[0].class.Valid {
 						t.Fatal("stale observation reapplied outcome", r, a)
 					}
-				} else if !reflect.DeepEqual(before, f.row(dly)) {
-					t.Fatal("shutdown/claim changed lease or spent another retry")
+				} else {
+					want := before
+					if scenario == "shutdown" && d.Kind == hub.RouteKindHTTP {
+						// Due again now, with the attempt number the receiver may have seen.
+						now := envelope.FormatTime(f.env.Now.Now())
+						want.State, want.Next = "queued", &now
+					}
+					if r := f.row(dly); !reflect.DeepEqual(want, r) {
+						t.Fatalf("%s left %+v, want %+v", scenario, r, want)
+					}
 				}
 				if scenario == "shutdown" && (a[0].outcome != "fail" || a[0].class.String != "canceled" || a[0].status.Valid) {
 					t.Fatal("completed canceled Do was not observed", a)

@@ -144,7 +144,7 @@ try {
     assert(await peer.locator('button.thumb').count() === 3, 'PNG and both SVGs should be thumbnails');
     assert(await peer.locator('.att').count() === 2, 'fake PNG and text should remain chips');
     assert(blobGets(nameUp.sha256) === 0, 'a text attachment was fetched for a thumbnail');
-    // Read the live node in one go: every update rebuilds the message, and a
+    // Read the live node in one go: an update can rebuild the message, and a
     // detached node has no computed style.
     const nm = await page.evaluate(id => {
       const el = [...document.querySelectorAll(`[id="m-${id}"] .att .nm`)].find(n => n.textContent.includes('gnp.exe'));

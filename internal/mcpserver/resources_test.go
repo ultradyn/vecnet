@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1447,6 +1448,41 @@ func TestStreamsMarkConnected(t *testing.T) {
 	waitFor(t, 2*time.Second, "GET stream to mark connected", func() bool { return reachability(t, env, b) == "connected" })
 	gcancel()
 	waitFor(t, 2*time.Second, "GET close to end connected", func() bool { return reachability(t, env, b) == "reachable" })
+}
+
+// A principal's listen stream writes the reachability of all its peers in one
+// commit when it opens and one when it closes, as GET /v1/events does.
+func TestPrincipalListenWritesReachabilityOnce(t *testing.T) {
+	env := testhub.Start(t)
+	prn, secret := env.NewPrincipal("host")
+	var peers []string
+	for i := range 20 {
+		p, _ := peerUnder(t, env, prn, fmt.Sprintf("s%d", i))
+		peers = append(peers, p)
+	}
+	all := func(want string) bool {
+		return !slices.ContainsFunc(peers, func(p string) bool { return reachability(t, env, p) != want })
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if n := env.Commits(t, func() {
+		resp, frames := listen(t, ctx, env, http.DefaultClient, secret, []string{prnURI(prn)})
+		t.Cleanup(func() { resp.Body.Close() })
+		if _, _, ok := nextMessage(t, frames, 5*time.Second); !ok {
+			t.Fatal("no acknowledgement")
+		}
+	}); n != 1 {
+		t.Errorf("opening a listen stream over 20 peers made %d commits, want 1", n)
+	}
+	if !all("connected") {
+		t.Error("an open listen stream left some of its peers not connected")
+	}
+	if n := env.Commits(t, func() {
+		cancel()
+		waitFor(t, 10*time.Second, "every peer to end connected", func() bool { return all("reachable") })
+	}); n != 1 {
+		t.Errorf("closing a listen stream over 20 peers made %d commits, want 1", n)
+	}
 }
 
 // blockingWriter is a ResponseWriter whose Write parks on release, after the

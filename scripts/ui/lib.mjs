@@ -62,7 +62,7 @@ for (const [signal, number] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) 
 }
 
 export async function scrollIntoViewStable(page, selector, { frames = 3, timeout = 15000 } = {}) {
-  // Resource notifications replace nodes. Re-query each frame and wait for
+  // Updates can replace nodes. Re-query each frame and wait for
   // the same connected node to remain in view across consecutive frames.
   await page.waitForFunction(({ selector, frames }) => {
     const states = window.__vnStable ||= Object.create(null);

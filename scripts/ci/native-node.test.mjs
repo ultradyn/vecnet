@@ -37,11 +37,11 @@ function cli(env) {
   return spawnSync(process.execPath, [entry], { env, encoding: 'utf8', timeout: 15_000 });
 }
 
-function scaleProbeTimeout(t) {
-  // Scale the timeout 100-fold while keeping the real spawn/wait/kill lifecycle.
+function scaleProbeTimeout(t, factor) {
+  // Shorten the timeout while keeping the real spawn/wait/kill lifecycle.
   const execFileSync = childProcess.execFileSync;
   t.mock.method(childProcess, 'execFileSync', (file, args, options) => execFileSync(file, args, {
-    ...options, timeout: Math.max(1, Math.floor(options.timeout / 100)),
+    ...options, timeout: Math.max(1, Math.floor(options.timeout / factor)),
   }));
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
@@ -52,8 +52,10 @@ test('a cold identity probe can use the selection budget beyond the old startup 
   const { bin, executable } = await executableFixture(context.cache, '24.10.2/x64',
     { version: 'v24.10.2', arch: 'x64', platform: 'linux' });
   const script = await readFile(executable, 'utf8');
-  await writeFile(executable, script.replace('#!/bin/sh\n', '#!/bin/sh\nsleep 0.25\n'));
-  scaleProbeTimeout(t);
+  // At this scale the budget is 2.65s and the old 10s cutoff would be 0.5s. The
+  // sleep must stay above the cutoff, with room below the budget for a slow runner.
+  await writeFile(executable, script.replace('#!/bin/sh\n', '#!/bin/sh\nsleep 1\n'));
+  scaleProbeTimeout(t, 20);
   assert.equal(await selectNativeNode({ ...context, arch: 'x64', platform: 'linux' }), executable);
   assert.equal(await readFile(context.githubPath, 'utf8'), `${originalPath}${bin}\n`);
 });
@@ -64,7 +66,7 @@ test('an exhausted identity probe is killed without publishing PATH or falling b
   const { executable } = await executableFixture(context.cache, '24.10.2/x64',
     { version: 'v24.10.2', arch: 'x64', platform: 'linux' });
   await writeFile(executable, '#!/bin/sh\ntrap "" TERM\nwhile :; do :; done\n');
-  scaleProbeTimeout(t);
+  scaleProbeTimeout(t, 100);
   let failure;
   await assert.rejects(selectNativeNode({ ...context, arch: 'x64', platform: 'linux' }), error => {
     failure = error;

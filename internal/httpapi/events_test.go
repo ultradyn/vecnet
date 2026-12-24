@@ -958,30 +958,49 @@ func TestStalledSSEWriterDoesNotBlockSend(t *testing.T) {
 // every event, in order, on one connection (PROTOCOL §2.3 replay; the queue
 // applies backpressure to a reading client instead of dropping it).
 func TestSSEReplaysLargeBacklogOnOneConnection(t *testing.T) {
+	ctx := context.Background()
 	env := testhub.Start(t)
-	a, aSec := env.NewPeer("grokbot", "a")
+	_, aSec := env.NewPeer("grokbot", "a")
 	b, bSec := env.NewPeer("session", "b")
-	env.SetLimits(a, 10000, 10000)
-	const n = 300
-	for i := 0; i < n; i++ {
-		body := sendBody(fmt.Sprintf("backlog-%d", i), b)
-		body["content"] = map[string]any{"text": "0123456789"}
-		resp, raw := env.Do(aSec, "POST", "/v1/messages", body)
-		if resp.StatusCode != http.StatusAccepted {
-			t.Fatalf("send %d = %d; %s", i, resp.StatusCode, raw)
-		}
+	postSend(t, env, aSec, sendBody("backlog", b), http.StatusAccepted)
+	sent, err := env.Hub.Log.Read(ctx, []string{b}, eventlog.Cursor{Epoch: env.Hub.Log.Epoch()}, 0)
+	if err != nil || len(sent) != 1 {
+		t.Fatalf("Read = %d, %v; want the sent delivery", len(sent), err)
 	}
-	want, err := env.Hub.Log.Read(context.Background(), []string{b}, eventlog.Cursor{Epoch: env.Hub.Log.Epoch()}, 0)
-	if err != nil || len(want) != n {
-		t.Fatalf("Read = %d, %v; want %d", len(want), err, n)
+	var d envelope.Delivery
+	if err := json.Unmarshal(sent[0].Data, &d); err != nil {
+		t.Fatal(err)
+	}
+	// The rest of the backlog is numbered copies of that delivery, appended in
+	// one commit: a commit each made this the slowest test on a slow disk.
+	const n = 300
+	cursors, texts := []string{sent[0].Cursor}, []string{d.Message.Content.Text}
+	if err := env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+		for i := 1; i < n; i++ {
+			d.Message.Content.Text = fmt.Sprintf("backlog-%d", i)
+			c, err := env.Hub.Log.Append(ctx, tx, b, "delivery", env.Now.Now(), d)
+			if err != nil {
+				return err
+			}
+			cursors, texts = append(cursors, c.String()), append(texts, d.Message.Content.Text)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	s := openSSE(t, env, bSec, "?after="+zeroCursor(env), nil).start()
 	s.expectPreamble(t, zeroCursor(env))
 	for i := 0; i < n; i++ {
 		f := s.nextEvent(t, 10*time.Second)
-		if f.ID != want[i].Cursor || f.Event != "delivery" {
-			t.Fatalf("frame %d = id %q event %q, want id %q delivery", i, f.ID, f.Event, want[i].Cursor)
+		if f.ID != cursors[i] || f.Event != "delivery" {
+			t.Fatalf("frame %d = id %q event %q, want id %q delivery", i, f.ID, f.Event, cursors[i])
+		}
+		var ev struct {
+			Data envelope.Delivery `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(f.Data), &ev); err != nil || ev.Data.Message.Content.Text != texts[i] {
+			t.Fatalf("frame %d carries %q, %v; want %q", i, ev.Data.Message.Content.Text, err, texts[i])
 		}
 	}
 	if got := httpapi.ActiveStreams(); got != 1 {

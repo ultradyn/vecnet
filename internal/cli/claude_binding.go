@@ -249,12 +249,18 @@ func claudeRootShape(r claudeRoot) error {
 	return nil
 }
 
+// claudeGeneration mints the token that fences later writers. Its last digits
+// name the pid namespace the owner's pid belongs to, where the platform knows
+// one: the row schema is strict, so an older vecnet would refuse the whole
+// document over a new field.
 func claudeGeneration() (string, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(token[:]), nil
+	namespace := claudePIDNamespace()
+	generation := hex.EncodeToString(token[:])
+	return generation[:len(generation)-len(namespace)] + namespace, nil
 }
 
 // claudeBindingKey is the stable opaque local key for one
@@ -684,10 +690,47 @@ func (a *app) claudeScopeWitness(scope claudeScope) error {
 	return nil
 }
 
+// claudeSameProcess matches the process itself: a pid number alone comes back
+// after the process exits or the host reboots.
+func claudeSameProcess(a, b claudeRoot) bool {
+	return a.PID == b.PID && a.ProcessStart == b.ProcessStart && a.BootID == b.BootID
+}
+
+// claudeMakeRoom drops one row from a full registry: the oldest whose process
+// is provably gone, since nothing can be delivered to it and a resume simply
+// registers again. The canary holder keeps its row, because its owner is
+// expected back. The limit itself is shared with the delivery host, which
+// discards a larger snapshot.
+func claudeMakeRoom(doc *claudeBindingsFile) error {
+	if len(doc.Bindings) < claudeBindingsMax {
+		return nil
+	}
+	order := make([]int, len(doc.Bindings))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(i, j int) int { return doc.Bindings[i].UpdatedAt.Compare(doc.Bindings[j].UpdatedAt) })
+	for _, i := range order {
+		b := doc.Bindings[i]
+		if slices.ContainsFunc(doc.Canary, func(c claudeScope) bool { return claudeSameRecipient(c, b.claudeScope) }) || !claudeProcessFenced(b) {
+			continue
+		}
+		doc.Bindings = slices.Delete(doc.Bindings, i, i+1)
+		return nil
+	}
+	return usageErr(fmt.Sprintf("claude registry is full: %d recipients are registered and none can be dropped; exit a Claude session that uses another profile, then try again", claudeBindingsMax))
+}
+
 // claudeRegisterTransition applies the ownership rules under the lock.
-// One active owner per exact recipient scope; resume, /clear and a changed
-// hub pin are the only generation-changing transitions; everything unknown
-// stays pending.
+// One active owner per exact recipient scope; resume, /clear, a changed hub
+// pin and a takeover from an exited owner are the only generation-changing
+// transitions; everything unknown stays pending.
+//
+// A new conversation takes a recipient over only from an owner whose process
+// is provably gone: starting Claude again without --resume is always a new
+// conversation. The scope moves with the root, because the new session may
+// have come through another profile and the stored one is what later witness
+// checks read.
 //
 // A row matched through its endpoint whose pinned identity differs from the
 // scope's (the profile's pin changed at the same endpoint) is re-keyed to the
@@ -709,16 +752,22 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 		}
 		existing = i
 	}
+	// No claim may collide with another recipient's process or conversation,
+	// whatever profile it arrived through.
+	for i, b := range doc.Bindings {
+		if i == existing {
+			continue
+		}
+		if claudeSameProcess(b.claudeRoot, root) {
+			return claudeBinding{}, "", usageErr("claude process is already owned by another recipient")
+		}
+		if b.ConfigRoot == root.ConfigRoot && b.SessionID == root.SessionID {
+			return claudeBinding{}, "", usageErr("claude conversation is already owned by another recipient")
+		}
+	}
 	if existing < 0 {
-		// A fresh claim must not collide with another recipient's process
-		// or conversation, whatever profile it arrived through.
-		for _, b := range doc.Bindings {
-			if b.PID == root.PID && b.ProcessStart == root.ProcessStart && b.BootID == root.BootID {
-				return claudeBinding{}, "", usageErr("claude process is already owned by another recipient")
-			}
-			if b.ConfigRoot == root.ConfigRoot && b.SessionID == root.SessionID {
-				return claudeBinding{}, "", usageErr("claude conversation is already owned by another recipient")
-			}
+		if err := claudeMakeRoom(doc); err != nil {
+			return claudeBinding{}, "", err
 		}
 		generation, err := claudeGeneration()
 		if err != nil {
@@ -729,10 +778,11 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 		return b, "registered", nil
 	}
 	b := doc.Bindings[existing]
-	sameProcess := b.ConfigRoot == root.ConfigRoot && b.PID == root.PID && b.ProcessStart == root.ProcessStart && b.BootID == root.BootID && b.UID == root.UID
+	sameProcess := claudeSameProcess(b.claudeRoot, root)
+	sameOwner := sameProcess && b.ConfigRoot == root.ConfigRoot && b.UID == root.UID
 	repinned := b.HubIdentity != scope.HubIdentity
 	switch {
-	case sameProcess && b.SessionID == root.SessionID:
+	case sameOwner && b.SessionID == root.SessionID:
 		if b.SocketPath != root.SocketPath {
 			// Same conversation and process but a different endpoint is
 			// neither resume nor clear: it stays pending.
@@ -745,19 +795,23 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 			return b, "", nil
 		}
 		// Same root under a changed pin: re-key below.
-	case sameProcess && b.SessionID != root.SessionID:
+	case sameOwner && b.SessionID != root.SessionID:
 		// /clear: a verified root lifecycle observation (the session
 		// registry under the same live process reports the new id).
 		b.claudeRoot = root
-	case b.ConfigRoot == root.ConfigRoot && b.SessionID == root.SessionID && b.PID != root.PID:
+	case b.ConfigRoot == root.ConfigRoot && b.SessionID == root.SessionID && !sameProcess:
 		// --resume: same conversation, fresh process and endpoint; the old
 		// owner must be fenced first.
-		if !claudeProcessFenced(b.PID, b.ProcessStart, b.BootID) {
-			return claudeBinding{}, "", usageErr("claude resume requires the previous process fenced; it is still live")
+		if !claudeProcessFenced(b) {
+			return claudeBinding{}, "", usageErr("claude resume requires the previous process fenced; it is still live, or cannot be checked from here")
 		}
 		b.claudeRoot = root
 	case b.ConfigRoot != root.ConfigRoot || b.SessionID != root.SessionID:
-		return claudeBinding{}, "", usageErr("claude recipient is already registered through another live root; it cannot be stolen")
+		// A new conversation: live or unknown owners keep the recipient.
+		if !claudeProcessFenced(b) {
+			return claudeBinding{}, "", usageErr("claude recipient is already registered through another root that is live, or cannot be checked from here; it cannot be stolen")
+		}
+		b.claudeScope, b.claudeRoot = scope, root
 	default:
 		return claudeBinding{}, "", usageErr("claude registration matches no known transition for this recipient; it stays pending")
 	}

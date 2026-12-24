@@ -132,6 +132,12 @@ func TestBackfillSparseAndEmptyEligibilityUsesBoundedScan(t *testing.T) {
 	for _, unrelated := range []int{1000, 100000} {
 		env, fs := backfillEnv(t)
 		h := env.Hub
+		// One connection without fsync for the whole test: it otherwise flushes
+		// about 270 MB, which holds up every test sharing the disk.
+		h.DB.SetMaxOpenConns(1)
+		if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
+			t.Fatal(err)
+		}
 		// Build the expensive disposable history once for both cases. The empty
 		// slice changes only its checkpoint; replacing the midpoint presence
 		// event then exercises the sparse slice over exactly the same indexes.
@@ -196,6 +202,11 @@ func TestBackfillDeliveryHashLookupUsesEventSeqIndex(t *testing.T) {
 	for _, unrelated := range []int{0, 50000} {
 		env, fs := backfillEnv(t)
 		h := env.Hub
+		// Without fsync, as above: the larger queue is a 25 MB flush.
+		h.DB.SetMaxOpenConns(1)
+		if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
+			t.Fatal(err)
+		}
 		if unrelated > 0 {
 			// Deliveries only: the events table is unchanged between runs.
 			ctx := context.Background()

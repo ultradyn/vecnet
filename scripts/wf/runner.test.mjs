@@ -26,17 +26,17 @@ async function prompts(extra = {}) {
 
 test('without runner the commands are the local build2 ones', async () => {
   const text = await prompts();
-  assert.match(text, /`build2 go test -p 2 -count=1 \.\/\.\.\.`/);
-  assert.match(text, /`CGO_ENABLED=1 CC=\/usr\/bin\/gcc build2 go test -race -p 2 \.\/\.\.\.`/);
+  assert.match(text, /`build2 go test -timeout 30m -p 2 -count=1 \.\/\.\.\.`/);
+  assert.match(text, /`CGO_ENABLED=1 CC=\/usr\/bin\/gcc build2 go test -race -timeout 40m -p 2 \.\/\.\.\.`/);
   assert.doesNotMatch(text, /just bb/);
 });
 
 test('runner prefixes every test, vet and mod command, and leaves the local ones alone', async () => {
   const text = await prompts({ runner: 'just bb ' });
-  assert.match(text, /`just bb build2 go test -p 2 -count=1 \.\/\.\.\.`/);
+  assert.match(text, /`just bb build2 go test -timeout 30m -p 2 -count=1 \.\/\.\.\.`/);
   assert.match(text, /`just bb build2 go vet \.\/\.\.\.`/);
   assert.match(text, /`just bb build2 go mod tidy -diff`/);
-  assert.match(text, /`just bb CGO_ENABLED=1 CC=\/usr\/bin\/gcc build2 go test -race -p 2 \.\/\.\.\.`/);
+  assert.match(text, /`just bb CGO_ENABLED=1 CC=\/usr\/bin\/gcc build2 go test -race -timeout 40m -p 2 \.\/\.\.\.`/);
   assert.doesNotMatch(text, /`build2 go (test|vet|mod)/, 'an unprefixed test/vet/mod command remains');
   // The ISA check reads a local binary, so its build stays local.
   assert.match(text, /`CGO_ENABLED=0 build2 go build -p 2 -o bin\/ \.\/cmd\/\.\.\.` then `readelf/);

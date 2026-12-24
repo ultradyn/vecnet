@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -407,4 +408,47 @@ func TestGetPeersMeValidatesRecipient(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("principal foreign recipient status %d", resp.StatusCode)
 	}
+}
+
+// A principal's stream marks every peer it owns connected, and reachable
+// again when it closes, with one commit each way rather than one per peer:
+// the first byte waits for the opening write.
+func TestPrincipalStreamWritesReachabilityOnce(t *testing.T) {
+	env := testhub.Start(t)
+	prn, secret := env.NewPrincipal("host")
+	var peers []string
+	for i := range 20 {
+		p, _, err := env.Hub.AddPeer(context.Background(), "session", fmt.Sprintf("s%d", i), prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers = append(peers, p)
+	}
+	wantAll := func(want string) {
+		t.Helper()
+		dir, err := env.Hub.Directory(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range dir {
+			if slices.Contains(peers, e.PeerID) && e.Reachability != want {
+				t.Errorf("%s = %s, want %s", e.Name, e.Reachability, want)
+			}
+		}
+	}
+	var s *sseStream
+	if n := env.Commits(t, func() {
+		s = openSSE(t, env, secret, "", nil).start()
+		s.expectPreamble(t, "")
+	}); n != 1 {
+		t.Errorf("opening a stream over 20 peers made %d commits, want 1", n)
+	}
+	wantAll("connected")
+	if n := env.Commits(t, func() {
+		s.cancel()
+		waitStreams(t, 0)
+	}); n != 1 {
+		t.Errorf("closing a stream over 20 peers made %d commits, want 1", n)
+	}
+	wantAll("reachable")
 }

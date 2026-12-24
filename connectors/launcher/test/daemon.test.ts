@@ -1,8 +1,8 @@
-import { writePrivate, makePublicReadable } from './fixtures/platform.ts';
+import { writePrivate, makePublicReadable, removeTree } from './fixtures/platform.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -261,7 +261,7 @@ function run(args: string[]): Promise<{ code: number; stdout: string; stderr: st
 
 test('main check prints health JSON and exits 1 when a backend is unhealthy', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'launcher-main-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTree(dir));
   const credential = join(dir, 'credential');
   writePrivate(credential, 'vn_test_secret\n');
   const sick = join(dir, 'sick-plugin.mjs');
@@ -350,7 +350,7 @@ test('the backend-unreachable note is sent after five minutes with no other even
 
 test('deliver.push_branch pushes only the launch branch to the operator checkout\'s origin, running none of the workspace\'s hooks or remotes', async t => {
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
   const bare = join(root, 'origin.git'), decoy = join(root, 'decoy.git'), repo = join(root, 'repo'), marker = join(root, 'hook-ran');
   git('init', '-q', '--bare', bare); git('init', '-q', '--bare', decoy);

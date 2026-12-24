@@ -230,8 +230,17 @@ func TestOneClickUpdateDrainsAndRequestsRestart(t *testing.T) {
 func TestStopSignalDuringRestartDrainExits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	base, op, _, done := oneClickHub(t, ctx, func(restart func()) func() {
+	var base, op string
+	var done chan error
+	base, op, _, done = oneClickHub(t, ctx, func(restart func()) func() {
 		return func() {
+			// The drain cannot finish before the signal: it waits for conn.
+			conn, err := holdConnection(base)
+			if err != nil {
+				t.Error(err)
+			} else {
+				defer conn.Close()
+			}
 			restart()
 			cancel() // SIGTERM arrives while the hub drains for the restart
 		}
