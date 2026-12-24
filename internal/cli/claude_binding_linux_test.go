@@ -793,6 +793,21 @@ func TestClaudeRegistrationNeedsBootTimeToProveReboot(t *testing.T) {
 	}
 }
 
+// A /proc that hides other processes cannot show that one of them is gone.
+func TestClaudeProcessAbsentNeedsTheWholeProc(t *testing.T) {
+	hide := []string{"--dev-bind", "/", "/", "--tmpfs", "/proc", "--die-with-parent"}
+	if out, err := exec.Command("bwrap", append(hide, "true")...).CombinedOutput(); err != nil {
+		t.Skipf("cannot hide /proc here: %v %s", err, out)
+	}
+	cmd := exec.Command("bwrap", append(hide, os.Args[0], "-test.run=^TestClaudeHelperProcess$")...)
+	cmd.Env = append(os.Environ(), "VECNET_CLAUDE_HELPER_ROLE=absent",
+		"VECNET_CLAUDE_PID="+strconv.Itoa(os.Getpid()), "VECNET_CLAUDE_START="+procStart(os.Getpid()))
+	out, err := cmd.CombinedOutput()
+	if got := strings.TrimSpace(string(out)); err != nil || got != "absent=false" {
+		t.Fatalf("a live process that /proc does not list: %q %v", got, err)
+	}
+}
+
 // The rules above without a second namespace, for machines that cannot make
 // one: the generation names the owner's namespace, and any other observer
 // must be able to see every process.
@@ -1198,6 +1213,9 @@ func TestClaudeHelperProcess(t *testing.T) {
 		claudeHelperReconcile(t)
 	case "hook":
 		claudeHelperHook(t)
+	case "absent":
+		pid, _ := strconv.Atoi(os.Getenv("VECNET_CLAUDE_PID"))
+		fmt.Printf("absent=%v\n", claudeProcessAbsent(pid, os.Getenv("VECNET_CLAUDE_START")))
 	default:
 		fmt.Fprintln(os.Stderr, "unknown helper role")
 	}
