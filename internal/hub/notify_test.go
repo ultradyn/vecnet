@@ -7,13 +7,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
@@ -474,73 +477,158 @@ func TestEndNotifiesMakesOneLastAttempt(t *testing.T) {
 	}
 }
 
-// A URL that never answers holds a stop only until its deadline, and a
-// notification that comes after the stop is refused. Both are logged.
-func TestEndNotifiesCutsOffHangingRoute(t *testing.T) {
-	env := testhub.Start(t)
-	url, arrived, _ := hangingReceiver(t)
-	route := putNotify(t, env, map[string]string{"url": url, "filter": "all"})[url]
-	logs := captureNotifyLog(t)
-	env.Hub.Notify(context.Background(), alertEvent(0), hub.NotifyDeadLetters)
-	waitNotified(t, "the URL", arrived, 1)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	env.Hub.EndNotifies(ctx)
-	if ctx.Err() != nil {
-		t.Error("the stop kept no time back for reaction notifications to release their claims")
-	}
-	wantNotSentLine(t, logs, "not delivered before the hub stopped", route, "receipt", "e1.1")
-
-	env.Hub.Notify(context.Background(), alertEvent(1), hub.NotifyDeadLetters)
-	env.Hub.WaitNotifies()
-	if n := arrived(); n != 1 {
-		t.Errorf("the URL got %d notifications, want none after the stop", n-1)
-	}
-	wantNotSentLine(t, logs, "the hub is stopping", route, "receipt", "e1.2")
+// stopHub is a hub without an HTTP server, for a synctest bubble: a goroutine
+// that waits on the network would hold the bubble's clock. post answers its
+// notification POSTs.
+type stopHub struct {
+	*hub.Hub
+	route    notifyRoute
+	operator string
+	op, peer auth.Caller
 }
 
-// A reaction notification records its result in the database. A stop must not
-// wait there for a held write lock (5 s busy timeout) past its own deadline.
-func TestEndNotifiesDoesNotWaitForTheDatabase(t *testing.T) {
-	f := newRX(t)
-	target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator", f.b))
-	url, arrived, release := hangingReceiver(t)
-	putNotify(t, f.env, map[string]string{"url": url, "filter": "wake"})
-	needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
-	waitNotified(t, "the URL", arrived, 1)
-	lock, err := f.env.Hub.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newStopHub(t *testing.T, post roundTrip) *stopHub {
+	t.Helper()
+	dir, ctx := t.TempDir(), context.Background()
+	cfg := hub.DefaultConfig()
+	cfg.DataDir, cfg.PublicURL = dir, "https://hub.example"
+	h, err := hub.New(testhub.FreshStore(t, filepath.Join(dir, "hub.db")), cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback()
-	release()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	h.NotifyClient = &http.Client{Transport: post}
+	s := &stopHub{Hub: h}
+	caller := func(secret string) auth.Caller {
+		c, err := h.Auth.Resolve(ctx, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	var secret string
+	if s.operator, secret, _, err = h.EnsureOperator(ctx, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	s.op = caller(secret)
+	_, token, err := h.AddPeer(ctx, "session", "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, secret, err = h.Auth.Enrol(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	s.peer = caller(secret)
+	routes, err := h.SetNotifyRoutes(ctx, []hub.NotifyRouteSpec{{URL: "https://hooks.example/secret-path", Filter: "all"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.route = notifyRoute(routes[0])
+	return s
+}
+
+// react makes the peer react to a new message of the operator's, which wakes
+// the operator. withdraw removes the reaction again.
+func (s *stopHub) react(t *testing.T) (deliveryID string, withdraw func()) {
+	t.Helper()
+	ctx := context.Background()
+	raw, err := json.Marshal(holdReq("target", s.peer.PeerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, _, err := s.Send(ctx, s.op, raw, "http_send")
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(op, priority string) *hub.ReactResponse {
+		out, err := s.React(ctx, s.peer, envelope.ReactionRequest{MessageID: target.MessageID, Emoji: "✅", Op: op, Priority: priority}, "http_send")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	return needWake(t, *change("add", "wake")).DeliveryID, func() { change("remove", "") }
+}
+
+// stop ends the notifications with 2 s to do it and returns how long it took.
+func (s *stopHub) stop() time.Duration {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	f.env.Hub.EndNotifies(ctx)
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("the stop took %v while the database was locked", took)
-	}
+	s.EndNotifies(ctx)
+	return time.Since(start)
+}
+
+// neverAnswers holds a notification POST until it is cancelled.
+func neverAnswers(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+// A URL that never answers holds a stop only until shortly before its
+// deadline, and a notification that comes after the stop is refused. Both are
+// logged.
+func TestEndNotifiesCutsOffHangingRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posts := 0
+		s := newStopHub(t, func(r *http.Request) (*http.Response, error) {
+			posts++
+			return neverAnswers(r)
+		})
+		logs := captureNotifyLog(t)
+		s.Notify(context.Background(), alertEvent(0), hub.NotifyDeadLetters)
+		synctest.Wait()
+		if took := s.stop(); took != 1500*time.Millisecond {
+			t.Errorf("the stop took %v, want 1.5s: 0.5s of its 2s is kept for the database", took)
+		}
+		wantNotSentLine(t, logs, "not delivered before the hub stopped", s.route, "receipt", "e1.1")
+
+		s.Notify(context.Background(), alertEvent(1), hub.NotifyDeadLetters)
+		s.WaitNotifies()
+		if posts != 1 {
+			t.Errorf("%d notifications were sent, want none after the stop", posts-1)
+		}
+		wantNotSentLine(t, logs, "the hub is stopping", s.route, "receipt", "e1.2")
+	})
 }
 
 // A reaction notification cut off by the stop still releases its claim on the
 // delivery, so a wake withdrawn meanwhile is settled before the hub exits.
 func TestEndNotifiesReleasesReactionClaim(t *testing.T) {
-	f := newRX(t)
-	target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator", f.b))
-	url, arrived, _ := hangingReceiver(t)
-	putNotify(t, f.env, map[string]string{"url": url, "filter": "wake"})
-	w := needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
-	waitNotified(t, "the URL", arrived, 1)
-	rx(t, f.env, f.bs, target.MessageID, "✅", "remove", "")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	f.env.Hub.EndNotifies(ctx)
-	if n := count(t, f.env, `SELECT dispatching FROM deliveries WHERE dly_id=?`, w.DeliveryID); n != 0 {
-		t.Errorf("the delivery still has %d claims after the stop", n)
-	}
-	if state, _ := deliveryState(t, f.env, w.DeliveryID); state != "superseded" {
-		t.Errorf("withdrawn wake state = %s after the stop, want superseded", state)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s := newStopHub(t, neverAnswers)
+		id, withdraw := s.react(t)
+		synctest.Wait()
+		withdraw()
+		s.stop()
+		var state string
+		var claims int
+		if err := s.DB.QueryRow(`SELECT state, dispatching FROM deliveries WHERE dly_id=?`, id).Scan(&state, &claims); err != nil {
+			t.Fatal(err)
+		}
+		if state != "superseded" || claims != 0 {
+			t.Errorf("withdrawn wake is %s with %d claims after the stop, want superseded with none", state, claims)
+		}
+	})
+}
+
+// A reaction notification records its result in the database. A stop must not
+// wait there for a held write lock (5 s busy timeout) past its own deadline.
+func TestEndNotifiesDoesNotWaitForTheDatabase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStopHub(t, neverAnswers)
+		s.react(t)
+		synctest.Wait()
+		lock, err := s.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Rollback()
+		if took := s.stop(); took > 2*time.Second {
+			t.Errorf("the stop took %v while the database was locked, want at most 2s", took)
+		}
+	})
 }
