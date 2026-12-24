@@ -91,6 +91,8 @@ func TestBackgroundRepairOnlyMovesHooksToNewerRelease(t *testing.T) {
 	}{
 		{"newer release", "0.2.8", "0.2.9", true},
 		{"adopted hooks", "legacy", "0.2.9", true},
+		{"adopted hooks, development build", "legacy", "dev+0123456789abcdef", false},
+		{"adopted hooks, stamped build", "legacy", "2026.1224.1405+7d14ca2f", false},
 		{"older release", "0.2.9", "0.2.3", false},
 		{"development build over a release", "0.2.9", "dev+0123456789abcdef", false},
 		{"release over a stamped build", "2026.1224.1405+7d14ca2f", "0.2.9", false},
@@ -296,6 +298,40 @@ func TestHookInstallReleasesSharedHooks(t *testing.T) {
 	localPolicyVersion(t, "0.3.0")
 	if !localArtifactReplaceable(localHookFiles(projects), projects[0].Artifacts[0]) {
 		t.Fatalf("the replaced build still keeps the next release from the hooks: %#v", projects)
+	}
+}
+
+// Hooks found without a record may belong to the installed release.
+func TestLocalStartupLeavesUnrecordedHooksToReleases(t *testing.T) {
+	const outdated = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt","timeout":5}]}]}}`
+	const fromPath = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
+	for name, hooks := range map[string]string{"outdated": outdated, "vecnet from PATH": fromPath} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				path := filepath.Join(root, ".codex", "hooks.json")
+				if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+					t.Fatal(err)
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				for _, version := range []string{"dev+0123456789abcdef", "2026.1224.1405+7d14ca2f"} {
+					localPolicyVersion(t, version)
+					a.localStartup([]string{"peers"})
+					if starts != 0 {
+						t.Fatalf("%s scheduled a repair of hooks it may not replace", version)
+					}
+				}
+				localPolicyVersion(t, "0.2.9")
+				a.localStartup([]string{"peers"})
+				if starts != 1 {
+					t.Fatalf("release started %d repairs, want 1", starts)
+				}
+			})
+		})
 	}
 }
 

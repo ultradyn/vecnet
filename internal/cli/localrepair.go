@@ -386,10 +386,12 @@ func localArtifactReplaceable(files map[string]localHookFile, art localArtifact)
 }
 
 // localBuildReplaceable reports whether automatic maintenance by this CLI may
-// maintain something that a build of this version installed: its own version, an
-// older release, or hooks adopted without a known version.
+// maintain something that a build of this version installed: its own version or
+// an older release. Hooks adopted without a known version may belong to the
+// installed release, so only a release takes them over.
 func localBuildReplaceable(version string) bool {
-	return version == "legacy" || version == localSoftwareVersion() || selfupdate.Newer(localSoftwareVersion(), version)
+	running := localSoftwareVersion()
+	return version == running || version == "legacy" && selfupdate.ReleaseVersion(running) || selfupdate.Newer(running, version)
 }
 
 // localRepairRefused reports that the installed software belongs to a build

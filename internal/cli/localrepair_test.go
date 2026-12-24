@@ -551,6 +551,7 @@ func TestLocalStartupObservesWithoutInstallingAndAdoptsLegacyHooks(t *testing.T)
 	// synctest advances time only when the bubble is durably blocked.
 	synctest.Test(t, func(t *testing.T) {
 		a, root, _ := localRegistryFixture(t)
+		localPolicyVersion(t, "0.2.9") // only a release takes over unrecorded hooks
 		// This is a plain-directory project. Do not spend its bounded startup
 		// budget launching the host Git just to report that it is not a repo.
 		t.Setenv("PATH", t.TempDir())

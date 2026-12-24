@@ -83,6 +83,9 @@ enrollments.
 Automatic maintenance only moves to a newer release. The managed runtime, hooks and
 launchers stay as they are when the CLI in use is an older release, a development
 build, another build of the installed version, or a release after a development build.
+A hook file that several projects registered, such as the user-level one, stays if any
+of them records such an installation. Hooks with no recorded version are taken over by a
+release only, which can be an older one: nothing says which version wrote them.
 Such a copy schedules no maintenance for them, and enrollment through it uses the installed
 runtime if that is running. `vecnet repair` installs the version you run it with,
 whatever is installed. Run it after a deliberate rollback, for example
