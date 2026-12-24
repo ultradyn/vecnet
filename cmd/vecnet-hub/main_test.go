@@ -200,6 +200,43 @@ func TestInitPrintsSecretOnce(t *testing.T) {
 	}
 }
 
+// A second init, run against the data directory of a live hub, only looks: it
+// must not run startup recovery, which would mark streaming peers as merely
+// reachable, release dispatch claims and record its own default retention
+// policy over the serving hub's.
+func TestSecondInitPreservesLiveState(t *testing.T) {
+	e := testhub.StartWith(t, func(c *hub.Config) { c.AckedEventRetention = 90 * 24 * time.Hour })
+	ctx := context.Background()
+	a, _ := e.NewPeer("session", "streaming")
+	e.Hub.StreamOpened(ctx, a)
+	defer e.Hub.StreamClosed(ctx, a)
+	state := func() string {
+		t.Helper()
+		var reach, retention string
+		if err := e.Hub.DB.QueryRow(`SELECT reachability FROM peers WHERE peer_id=?`, a).Scan(&reach); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Hub.DB.QueryRow(`SELECT COALESCE(group_concat(key || '=' || value, char(10)), '') FROM (SELECT key, value FROM meta WHERE key LIKE '%retention%' ORDER BY key)`).Scan(&retention); err != nil {
+			t.Fatal(err)
+		}
+		return reach + "\n" + retention
+	}
+	before := state()
+	if !strings.HasPrefix(before, "connected\n") || !strings.Contains(before, "retention") {
+		t.Fatalf("fixture state = %q", before)
+	}
+	var out bytes.Buffer
+	if err := runInit(e.Hub.Cfg.DataDir, "Someone else", &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "already initialised: operator peer " + e.OperatorPeer; !strings.HasPrefix(out.String(), want) {
+		t.Errorf("second init printed %q, want %q", out.String(), want)
+	}
+	if after := state(); after != before {
+		t.Errorf("second init changed live state\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
 // Cancel the same lifecycle context that SIGTERM cancels on Unix and a console
 // interrupt cancels on Windows. Sending SIGTERM to a Windows process is not a
 // graceful shutdown, and bootHub deliberately runs the hub in-process.

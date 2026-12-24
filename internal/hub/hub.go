@@ -288,6 +288,20 @@ var PeerKinds = map[string]bool{
 
 func (h *Hub) nowStr() string { return envelope.FormatTime(h.Now()) }
 
+// operatorPeerSQL finds the operator peer EnsureOperator created.
+const operatorPeerSQL = `SELECT p.peer_id FROM peers p JOIN credentials c ON c.subject_id = p.prn_id AND c.kind = 'operator'
+	WHERE p.kind = 'operator' ORDER BY p.peer_id LIMIT 1`
+
+// OperatorPeer returns the operator peer's id, or "" before EnsureOperator has
+// run. It only reads, so unlike New it is safe beside a serving hub.
+func OperatorPeer(ctx context.Context, db *store.DB) (peerID string, err error) {
+	err = db.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("hub: find operator: %w", err)
+	}
+	return peerID, nil
+}
+
 // EnsureOperator creates the operator principal, its operator peer
 // (peers.kind = 'operator') and its operator credential, once. When an
 // operator peer already exists it returns that peer with secret "" and
@@ -297,9 +311,7 @@ func (h *Hub) EnsureOperator(ctx context.Context, name string) (peerID, secret s
 		return "", "", false, E(http.StatusUnprocessableEntity, "invalid_value", "operator name is required")
 	}
 	err = h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx,
-			`SELECT p.peer_id FROM peers p JOIN credentials c ON c.subject_id = p.prn_id AND c.kind = 'operator'
-			 WHERE p.kind = 'operator' ORDER BY p.peer_id LIMIT 1`).Scan(&peerID)
+		err := tx.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
 		if err == nil {
 			return nil
 		}
