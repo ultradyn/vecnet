@@ -178,7 +178,7 @@ Successful sends may include `warnings`, an optional array of advisory response 
 
 Credential sends also return one `recipient_not_seen` warning per resolved agent recipient whose hub-observed `last_seen` is strictly older than `presence.send_warning_after` (default 3600 seconds). This live operator preference is in `notifications_presence`: whole seconds in 60..31536000, or 0 to disable. It is independent of self-reported presence TTLs. Bootstrap with `--send-warning-after` / `VECNET_SEND_WARNING_AFTER`; stored preferences take precedence. Registry version 4 invalidates preference ETags from the older key set.
 
-Each warning carries `code`, `message`, `recipient`, `last_seen`, `age_seconds`, and `threshold_seconds`. The message reports elapsed whole minutes and confirms the send succeeded. For a never-seen peer, staleness starts at enrollment; `last_seen` is omitted and the message explicitly says it has never been seen. Active monitor/SSE connections suppress this warning even when opened before the threshold; authenticated calls and outgoing messages refresh last-seen activity. Incoming message delivery alone does not refresh it. Operator and source targets are excluded. Group/team fanout and replies use the same unique resolved recipients. Existing rapid-thread warnings are preserved, and idempotent replays keep the original last-seen warning snapshot. When no valid activity or enrollment timestamp is available, no age-based warning is emitted. The advisory does not alter delivery or require a pre-send directory lookup.
+Each warning carries `code`, `message`, `recipient`, `last_seen`, `age_seconds`, and `threshold_seconds`. The message reports elapsed whole minutes and confirms the send succeeded. For a never-seen peer, staleness starts at enrollment; `last_seen` is omitted and the message explicitly says it has never been seen. Active monitor/SSE connections suppress this warning even when opened before the threshold; authenticated calls and outgoing messages refresh last-seen activity (calls to within 10 seconds, section 8). Incoming message delivery alone does not refresh it. Operator and source targets are excluded. Group/team fanout and replies use the same unique resolved recipients. Existing rapid-thread warnings are preserved, and idempotent replays keep the original last-seen warning snapshot. When no valid activity or enrollment timestamp is available, no age-based warning is emitted. The advisory does not alter delivery or require a pre-send directory lookup.
 
 Each response delivery may additionally include `recipient_name`, the destination peer's public display name captured by the existing route lookup in the send transaction. It is receipt metadata only: canonical `recipient`, routing, stored/pushed Delivery and Message bytes are unchanged. The idempotency response preserves that name across renames; a fresh send uses the current name. Old stored responses and older hubs may omit it. CLI send/reply text lists every actual destination as a safely quoted, sanitized name beside its full canonical peer ID, including group fan-out and current thread participants for replies; missing/empty names show “name unavailable” without a directory request or send retry. JSON exposes the optional name as data. Names remain display labels, never addresses; discover IDs with `vecnet peers`/`vecnet_peers`. Ambiguous display-name input remains deferred.
 
@@ -1041,6 +1041,8 @@ Historical SET intent already discarded by normalization cannot be reconstructed
 | `unknown` | No observation |
 
 Push-only peers such as dots and Grok Bots are `reachable`/`unreachable`, never `offline` [T14].
+
+The hub stores a change of reachability before it answers the call that caused it. A call that only repeats the stored observation is stored when `last_seen` is at least 10 seconds old, so `last_seen` may lag the newest call by up to 10 seconds, here and in everything that reads it. An observation whose write fails, for example because the database stayed locked, is kept and stored with the hub's next reachability write, whichever peer causes it.
 
 **Fan-out.** Presence Events go only to peers that opt in: `subscribe_presence: all | teams | none`, default `teams` [T14]. A peer sets its own value with `PATCH /v1/peers/me` or `vecnet presence subscribe <all|teams|none>` [R22].
 
@@ -1914,7 +1916,7 @@ On SIGTERM or SIGINT (`fly deploy`, `systemctl restart`) the hub announces a dra
 - every open `GET /v1/events` SSE stream and `GET /v1/admin/activity` stream receives, after the frames already queued for it, one final frame `event: hub_restarting` with `retry: N` and `data: {"retry_after_ms":N}` (§2.3), and the stream ends. The frame carries no `id:`; its `retry:` equals `retry_after_ms`, so a plain EventSource waits as long. A stream opened during the drain gets only that frame;
 - a long-poll held, or parked, during the drain answers 200 `{"events": [], "next_cursor": <the request's cursor>, "hub_restarting": {"retry_after_ms": N}}`. Outside a drain the field is absent.
 
-`N` is `--restart-retry-ms` (`VECNET_RESTART_RETRY_MS`), an integer from 0 to 60000, default 5000. The hub then waits up to 1.25 s for streams to flush their final frame, closes the remaining long-lived responses (`/mcp` streams, which end without the frame, §4) and shuts down, all within its 10 s shutdown grace, which stays below `fly.toml`'s `kill_timeout = 15`. A server that shuts down without announcing a drain (an embedding or a test) ends the same streams and polls the same way with `N` = 1000. There is one drain path: the announcement, or shutdown itself, ends each stream through the same final-frame code (§2.3).
+`N` is `--restart-retry-ms` (`VECNET_RESTART_RETRY_MS`), an integer from 0 to 60000, default 5000. The hub then waits up to 1.25 s for streams to flush their final frame, closes the remaining long-lived responses (`/mcp` streams, which end without the frame, §4) and shuts down, all within its 10 s shutdown grace. Last, in one write, it stores the observations not yet written and every still-`connected` peer as `reachable` with `last_seen` now. That write may wait for the database until 12 s after the signal, which stays below `fly.toml`'s `kill_timeout = 15`. A server that shuts down without announcing a drain (an embedding or a test) ends the same streams and polls the same way with `N` = 1000. There is one drain path: the announcement, or shutdown itself, ends each stream through the same final-frame code (§2.3).
 
 The frame is a transport frame, not an Event: it is not in any log, it does not move the cursor, and `Last-Event-ID` is unchanged, so an old client sees an unknown event type and reconnects as before. Clients SHOULD wait about `N`, jittered by ±20%, keep their cursor, not count a failure, and MAY report the hub as restarting rather than offline while it stays unreachable for a grace period after the hint (the TUI uses one minute; the web UI 30 s, then "Hub unreachable"). The CLI `watch` prints nothing for the frame or the field: for one minute after the hint its failures neither grow the backoff nor switch it to long-poll, and its only output is the quiet outage status of §13.1, whose clock starts at the hint (stderr, after 5 s). An operator can warn ahead of time with a `restart` notice; the next boot clears it.
 
@@ -2025,11 +2027,13 @@ hub `last_seen` in the redemption transaction without changing reachability.
 Authorized peer actions (including principal-as-peer sends, presence, reactions,
 groups and avatars) likewise record hub `last_seen` inside their writer
 transaction, and accepted delivery pushes record it with their result. The
-idle sweep snapshots open streams, releases the stream lock, and then reads
-persisted activity in its own IMMEDIATE transaction, so authenticated requests
-never wait for a sweep: an observation or action committed before that
-transaction protects the peer, and a sweep committed first wins. No action takes
-the stream lock while holding the writer transaction.
+idle sweep snapshots the peers with an open stream or an observation not yet
+written, releases the stream lock, and then reads persisted activity in its own
+IMMEDIATE transaction, so authenticated requests never wait for a sweep: an
+observation or action committed before that transaction protects the peer, and a
+sweep committed first wins. A repeated call may leave the persisted `last_seen` up
+to 10 seconds old (section 8), so a peer can be archived that much early. No
+action takes the stream lock while holding the writer transaction.
 The exact manual archive effects (credential, OAuth token, enrol-token and
 link-code revocation, directory removal and notification) run in the same
 transaction. Each archival audits `peer_archive`, actor `hub`, detail
