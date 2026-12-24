@@ -207,6 +207,40 @@ func (h *Hub) RequeueCutShort(ctx context.Context, d DueDelivery, now time.Time)
 	})
 }
 
+// StopCause is the cancel cause of background work when the hub stops. By is
+// when the process has to be done.
+type StopCause struct{ By time.Time }
+
+func (StopCause) Error() string { return "the hub is stopping" }
+
+const (
+	// settleGrace is how long the outcome of an attempt may still take to store
+	// once the attempt was cancelled without a StopCause.
+	settleGrace = 500 * time.Millisecond
+	// settleReserve is the end of a stop's time that SettleContext leaves: 1 s
+	// for NoteRouteAttempt, which follows it, and some to spare.
+	settleReserve = 1250 * time.Millisecond
+)
+
+// SettleContext returns the context to store the outcome of an outbound attempt
+// with. It outlives attempt, which ends when the hub stops, but only for as long
+// as the stop has time (StopCause): a held write lock could make each write wait
+// 5 s. What is not stored by then is as after a crash: a claimed push is due
+// again when its lease lapses, an Events row at once, and New releases dispatch
+// claims.
+func SettleContext(attempt context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(attempt))
+	stop := context.AfterFunc(attempt, func() {
+		grace := settleGrace
+		var c StopCause
+		if errors.As(context.Cause(attempt), &c) {
+			grace = time.Until(c.By) - settleReserve
+		}
+		time.AfterFunc(grace, cancel)
+	})
+	return ctx, func() { stop(); cancel() }
+}
+
 // pushOutcome classifies a push result (§3.3).
 type pushOutcome int
 

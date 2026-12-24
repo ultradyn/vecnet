@@ -417,9 +417,9 @@ func (h *Hub) BeginDispatch(ctx context.Context, deliveryID string) (bool, error
 // gone out, so a queued one moves to pushed and is never superseded. A wake
 // whose attempt failed is settled: one a remove or newer wake withdrew while
 // it was in flight is superseded now, so no retry sends it. The Events worker
-// records a callback's 2xx (AcceptEventPush) before it ends the claim.
+// records a callback's 2xx (AcceptEventPush) before it ends the claim. Pass a
+// SettleContext: the claim has to be released after its attempt was cut off too.
 func (h *Hub) EndDispatch(ctx context.Context, deliveryID string, pushed bool) error {
-	ctx = context.WithoutCancel(ctx)
 	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE deliveries SET dispatching=dispatching-1 WHERE dly_id=? AND dispatching>0`, deliveryID)
 		if err != nil {

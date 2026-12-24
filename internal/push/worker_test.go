@@ -1059,6 +1059,77 @@ func TestPushCutShortByRestartIsRetriedAtOnce(t *testing.T) {
 	}
 }
 
+// The stop does not wait out the busy timeout (5 s) of a database another
+// process keeps locked. The push it cut short stays claimed, so the next start
+// neither loses it nor sends it before the claim lapses.
+// This runs in real time: SQLite's wait for a lock does not use the fake clock.
+func TestStopWithLockedDatabaseKeepsTheClaim(t *testing.T) {
+	for name, answered := range map[string]bool{"cut short": false, "just answered": true} {
+		t.Run(name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			open := func() { once.Do(func() { close(release) }) }
+			f := setup(t, func(n int, _ hit) reply {
+				if n == 0 {
+					close(entered)
+					<-release
+				}
+				return reply{Status: http.StatusOK}
+			})
+			t.Cleanup(open) // before the receiver's own cleanup waits for it
+			dly := f.wake()
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- f.w.Run(ctx) }()
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not push")
+			}
+			lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Rollback()
+			if answered {
+				open()
+				time.Sleep(200 * time.Millisecond) // the worker is waiting to record the answer
+			}
+			start := time.Now()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not return after cancel")
+			}
+			if took := time.Since(start); took > 3500*time.Millisecond {
+				t.Errorf("the worker took %v to stop while the database was locked", took)
+			}
+			if err := lock.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted, err := hub.New(f.env.Hub.DB, f.env.Hub.Cfg, f.env.Now.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.w = &push.Worker{Hub: restarted, Now: f.env.Now.Now}
+			if n := f.step(); n != 0 {
+				t.Errorf("the next start pushed %d deliveries while the claim held, want 0", n)
+			}
+			f.env.Now.Advance(hub.PushLease)
+			if n := f.step(); n != 1 || f.row(dly).State != "accepted" {
+				t.Errorf("after the claim lapsed %d pushes, delivery %+v; want 1, accepted", n, f.row(dly))
+			}
+			hits := f.rcv.Hits()
+			if len(hits) != 2 || hits[1].Header.Get("webhook-id") != dly || hits[1].Header.Get(push.HeaderAttempt) != "2" {
+				t.Errorf("the receiver got %d pushes, want the first and attempt 2", len(hits))
+			}
+		})
+	}
+}
+
 // A delivery that was settled or claimed again while its push was in flight
 // is not queued a second time when the hub stops.
 func TestRequeueCutShortLeavesMovedDeliveries(t *testing.T) {

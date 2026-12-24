@@ -619,11 +619,11 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// They share the write lock with the reachability write: dozens of waiting
 	// reactions after a full drain can use up its time. The next start then
 	// corrects the reachability, but that peer's last_seen stays older.
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancelCause(context.Background())
 	var bg sync.WaitGroup
 	var endBy time.Time
 	defer func() {
-		bgCancel()
+		bgCancel(hub.StopCause{By: endBy})
 		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
 		defer cancel()
 		var notifies sync.WaitGroup
