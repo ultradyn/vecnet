@@ -36,15 +36,27 @@ parked. A new conversation takes over a recipient's registration only when the
 process that held it is provably gone (pid, start time and boot id); a live or
 unknown owner keeps it. An owner in another pid namespace, such as a container
 that shares your home directory, is unknown to every session except one running
-directly on the host. If a removed container still holds the registration, a
-session on the host can take it over, unless the container had a boot id of its
-own, and so can any session after the host reboots. In a home that only
-containers use, a removed container's registration stays until the host reboots:
-until then no session in a later container, new or resumed, registers for that
-profile, and no vecnet command clears it. When two machines, or a machine and a
-VM, share one home, the one that booted after the registration was written can
-take it from a live session on the other, so enrol a separate profile on each
-machine.
+directly on the host. If a removed or restarted container still holds the
+registration, a session on the host can take it over, unless the container had a
+boot id of its own, and so can any session after the host reboots. In a home
+that only containers use, the registration of a removed or restarted container
+stays until the host reboots: until then no session in a later container, new or
+resumed, registers for that profile, and no vecnet command clears it. The same
+holds for a registration that vecnet 0.2.8 or older wrote inside a container that
+is still running: sessions there cannot replace it, but a session on the host can
+once its owner has exited, and so can any session after the host reboots.
+
+A live session can lose its registration, once, in three setups:
+
+- Two machines, or a machine and a VM, share one home. The one that booted after
+  the registration was written can take it from a live session on the other, so
+  enrol a separate profile on each machine.
+- A container has a boot id of its own, and the host's clock is stepped forward
+  after the container registered. The registration then looks older than the
+  host's boot.
+- A container runs in a time namespace with a boot-time offset. The host sees
+  another start time for its processes and takes them for exited.
+
 Registration requires the
 session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
