@@ -90,8 +90,9 @@ func (m *Model) reloadAll() tea.Cmd {
 		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return nil
 	}
+	tags := []string{TagAll, blobsPrefix + m.CurrentThread}
 	if m.prefsOn {
-		return tea.Batch(m.Reload(TagAll), m.Reload("prefs"))
+		tags = append(tags, "prefs")
 	}
-	return m.Reload(TagAll)
+	return m.Reload(tags...)
 }

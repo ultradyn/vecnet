@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/blobwire"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/opapi"
 	"github.com/XertroV/vecnet/internal/opclient"
@@ -342,6 +344,138 @@ func TestMarkReadWaitsForACompleteLoad(t *testing.T) {
 		p.settled()
 		if got := a.reads(); len(got) != 1 {
 			t.Fatalf("%d marks once the thread is loaded", len(got))
+		}
+	})
+}
+
+// blobAPI answers a status for every hosted attachment and records how many
+// were asked for at once.
+type blobAPI struct {
+	*pageAPI
+	bmu       sync.Mutex
+	asked     []string
+	now, most int
+}
+
+func (a *blobAPI) BlobStatus(ctx context.Context, _, id string) (blobwire.State, error) {
+	a.bmu.Lock()
+	a.asked = append(a.asked, id)
+	a.now++
+	a.most = max(a.most, a.now)
+	a.bmu.Unlock()
+	defer func() {
+		a.bmu.Lock()
+		a.now--
+		a.bmu.Unlock()
+	}()
+	return blobwire.State{State: "available", RetentionClass: "keep"}, a.hit(ctx, "BlobStatus")
+}
+
+func (a *blobAPI) took() (asked []string, most int) {
+	a.bmu.Lock()
+	defer a.bmu.Unlock()
+	asked, most = slices.Clone(a.asked), a.most
+	a.asked, a.most = nil, 0
+	return asked, most
+}
+
+// The status of older hosted attachments is a load of its own, blobs:<id>. It
+// runs when a held thread is opened again, on ctrl+l and on the slow tick. An
+// event neither starts it nor waits for it: with every status request stuck,
+// the new message shows, its cursor is acked and the thread is marked read.
+func TestBlobStatusesDoNotHoldMessages(t *testing.T) {
+	const files = 30
+	a := &blobAPI{pageAPI: pageSeed(files, 1)}
+	blob := func(i int) string { return fmt.Sprintf("blo_%026d", i) }
+	for i := range a.byID[chatHark].messages {
+		a.byID[chatHark].messages[i].Attachments = []envelope.Attachment{{BlobID: blob(i + 1), SHA256: strings.Repeat("a", 64), Name: "a.txt", Size: 1, MediaType: "text/plain", RetentionClass: "keep"}}
+	}
+	batches := make(chan opclient.Batch)
+	acked := make(chan error, 1)
+	a.tail = func(ctx context.Context, handle func(opclient.Batch) error, status func(string)) error {
+		status("live")
+		for {
+			select {
+			case b := <-batches:
+				acked <- handle(b)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	clock := newClock()
+	m, p := chatStart(t, a, clock, chatHark)
+	p.settled()
+	if asked, _ := a.took(); len(asked) != 0 {
+		t.Fatalf("a first open asked for %d statuses, which its history carries", len(asked))
+	}
+	st := m.Data.Thread[chatHark]
+	st.BlobStates[blob(1)] = blobwire.State{State: "purged"}
+
+	starts := map[string]func(){
+		"reopened":  func() { p.press("]"); p.settled(); a.took(); p.press("[") },
+		"ctrl+l":    func() { p.press("ctrl+l") },
+		"slow tick": func() { clock.advance(time.Minute); p.send(tickMsg{}) },
+	}
+	next := files
+	for name, start := range starts {
+		t.Run(name, func(t *testing.T) {
+			release := a.hold("BlobStatus")
+			start()
+			p.until("the status requests", func() bool { a.bmu.Lock(); defer a.bmu.Unlock(); return a.now == blobWorkers })
+			p.until("the other loads", func() bool { return len(m.inflight) == 1 && m.inflight[blobsPrefix+chatHark] })
+
+			next++
+			a.append(chatHark, next)
+			a.reset()
+			go func() {
+				batches <- opclient.Batch{Cursor: "e1", Events: []envelope.Event{deliveryEvent(t, fmt.Sprintf("e1.%d", next), chatHark)}}
+			}()
+			p.until("the ack", func() bool {
+				select {
+				case err := <-acked:
+					if err != nil {
+						t.Fatal(err)
+					}
+					return true
+				default:
+					return false
+				}
+			})
+			if last := st.Messages[len(st.Messages)-1].MessageID; last != pageID(next) {
+				t.Fatalf("acked with %s as the newest message shown", last)
+			}
+			p.until("the mark", func() bool { return chatOf(m).readTo[chatHark] == pageID(next) })
+			// A newer state lands while the old requests are out: it is final.
+			st.BlobStates[blob(2)] = blobwire.State{State: "purged"}
+
+			release()
+			p.settled()
+			asked, most := a.took()
+			if most != blobWorkers {
+				t.Errorf("%d status requests at once, want %d", most, blobWorkers)
+			}
+			slices.Sort(asked)
+			if n := len(slices.Compact(slices.Clone(asked))); n != len(asked) || len(asked) < files-2 || slices.Contains(asked, blob(1)) {
+				t.Errorf("%d requests for %d attachments, purged one asked %v", len(asked), n, slices.Contains(asked, blob(1)))
+			}
+			if got := st.BlobStates[blob(2)].State; got != "purged" {
+				t.Errorf("a late answer turned a purged file %q", got)
+			}
+			if got := st.BlobStates[blob(3)].State; got != "available" {
+				t.Errorf("refreshed state %q", got)
+			}
+		})
+	}
+	t.Run("all purged", func(t *testing.T) {
+		for i := range files {
+			st.BlobStates[blob(i+1)] = blobwire.State{State: "purged"}
+		}
+		clock.advance(time.Minute)
+		p.send(tickMsg{})
+		p.settled()
+		if asked, _ := a.took(); len(asked) != 0 || len(m.inflight) != 0 {
+			t.Fatalf("asked for %d purged files, in flight %v", len(asked), m.inflight)
 		}
 	})
 }

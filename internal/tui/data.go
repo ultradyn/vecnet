@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -70,9 +71,13 @@ const TagAll = "all"
 
 const (
 	threadPrefix = "thread:"
-	maxEvents    = 200
-	pageLimit    = 200 // the hub's cap on limit
-	auditLimit   = 50
+	// blobsPrefix keys the refresh of a held thread's attachment states. No
+	// event waits for it: it is one request per hosted attachment.
+	blobsPrefix = "blobs:"
+	blobWorkers = 8
+	maxEvents   = 200
+	pageLimit   = 200 // the hub's cap on limit
+	auditLimit  = 50
 	// maxPages bounds one thread load. A longer history finishes on the next
 	// reload, because each load continues after the last message it holds.
 	maxPages = 10
@@ -287,12 +292,14 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 	}
 	var again tea.Cmd
 	if m.dirty[msg.key] && !m.stopped() {
-		m.inflight[msg.key] = true
 		again = m.fetch(msg.key)
+	}
+	delete(m.dirty, msg.key)
+	if again != nil {
+		m.inflight[msg.key] = true
 	} else {
 		m.settle(msg.key, msg.err)
 	}
-	delete(m.dirty, msg.key)
 	// The first inbox names the operator after the opening thread page was
 	// already requested. One participant-page load follows it. Later thread
 	// reloads include those pages themselves.
@@ -395,12 +402,7 @@ func (m *Model) onTick() tea.Cmd {
 	cmds := []tea.Cmd{tick()}
 	if now.Sub(m.lastSlow) >= m.slowEvery && m.Conn == ConnLive {
 		m.lastSlow = now
-		tags := slices.Clone(slowKeys)
-		if st := m.Data.Thread[m.CurrentThread]; st != nil && slices.ContainsFunc(st.Messages, func(msg envelope.Message) bool {
-			return slices.ContainsFunc(msg.Attachments, func(att envelope.Attachment) bool { return att.BlobID != "" })
-		}) {
-			tags = append(tags, threadPrefix+m.CurrentThread)
-		}
+		tags := append(slices.Clone(slowKeys), blobsPrefix+m.CurrentThread)
 		for key := range m.Data.Errs {
 			tags = append(tags, key)
 		}
@@ -540,7 +542,74 @@ func (m *Model) fetch(key string) tea.Cmd {
 	if id, ok := strings.CutPrefix(key, threadPrefix); ok {
 		return m.fetchThread(key, id)
 	}
+	if id, ok := strings.CutPrefix(key, blobsPrefix); ok {
+		return m.fetchBlobs(key, id)
+	}
 	return nil
+}
+
+// fetchBlobs asks again for the state of a held thread's hosted attachments,
+// blobWorkers at a time. A purged one is final. It is nil when none is left.
+func (m *Model) fetchBlobs(key, id string) tea.Cmd {
+	st := m.Data.Thread[id]
+	if st == nil {
+		return nil
+	}
+	type ref struct {
+		id, sha string
+		was     blobwire.State
+	}
+	var refs []ref
+	seen := map[string]bool{}
+	for _, msg := range st.Messages {
+		for _, att := range msg.Attachments {
+			was := st.BlobStates[att.BlobID]
+			if att.BlobID == "" || seen[att.BlobID] || was.State == "purged" {
+				continue
+			}
+			seen[att.BlobID] = true
+			refs = append(refs, ref{id: att.BlobID, sha: att.SHA256, was: was})
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	api, ctx := m.API, m.ctx
+	return func() tea.Msg {
+		states := make([]blobwire.State, len(refs))
+		next := make(chan int)
+		var wg sync.WaitGroup
+		for range min(blobWorkers, len(refs)) {
+			wg.Go(func() {
+				for i := range next {
+					state, err := api.BlobStatus(ctx, refs[i].sha, refs[i].id)
+					if err != nil {
+						// One status blip must not drop the others. The row
+						// stays, with an unknown projection.
+						state = blobwire.State{State: "unknown"}
+					}
+					states[i] = state
+				}
+			})
+		}
+		for i := range refs {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+		return loadMsg{key: key, apply: func(m *Model) {
+			st := m.Data.Thread[id]
+			if st.BlobStates == nil {
+				st.BlobStates = map[string]blobwire.State{}
+			}
+			for i, ref := range refs {
+				// An event or another load may have brought a newer state.
+				if st.BlobStates[ref.id] == ref.was {
+					st.BlobStates[ref.id] = states[i]
+				}
+			}
+		}}
+	}
 }
 
 // fetchThread loads a thread in one step, so a screen never sees its detail,
@@ -560,16 +629,6 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 	after := ""
 	if from > 0 {
 		after = st.Messages[from-1].MessageID
-	}
-	// Capture references before the command leaves the model goroutine. An
-	// incremental history page cannot project state for older, read messages.
-	refs := map[string]string{}
-	for _, msg := range st.Messages {
-		for _, att := range msg.Attachments {
-			if att.BlobID != "" {
-				refs[att.BlobID] = att.SHA256
-			}
-		}
 	}
 	api, ctx, now := m.API, m.ctx, m.Now
 	return func() tea.Msg {
@@ -592,19 +651,6 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 				break
 			}
 			cursor = *h.NextAfter
-		}
-		for id, sha := range refs {
-			if _, fresh := states[id]; fresh {
-				continue
-			}
-			state, err := api.BlobStatus(ctx, sha, id)
-			if err != nil {
-				// One status blip must not drop the history page or the
-				// sibling refs. The row stays, with an unknown projection.
-				states[id] = blobwire.State{State: "unknown"}
-				continue
-			}
-			states[id] = state
 		}
 		var matrix opapi.Matrix
 		for cursor, page := "", 0; page < maxPages; page++ {

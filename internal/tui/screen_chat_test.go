@@ -3366,8 +3366,13 @@ func TestOneBlobStatusFailureDoesNotBlockThreadReload(t *testing.T) {
 		}},
 	}
 	msg := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
+	if msg.err != nil || len(api.calls) != 0 {
+		t.Fatalf("the thread load asked for %v: %v", api.calls, msg.err)
+	}
+	msg.apply(m)
+	msg = m.fetchBlobs(blobsPrefix+chatHark, chatHark)().(loadMsg)
 	if msg.err != nil || msg.apply == nil {
-		t.Fatalf("one status failure blocked the reload: %v", msg.err)
+		t.Fatalf("one status failure dropped the others: %v", msg.err)
 	}
 	msg.apply(m)
 	st := m.Data.Thread[chatHark]
@@ -3392,7 +3397,9 @@ type statusFailAPI struct {
 }
 
 func (a *statusFailAPI) BlobStatus(_ context.Context, _, id string) (blobwire.State, error) {
+	a.mu.Lock()
 	a.calls = append(a.calls, id)
+	a.mu.Unlock()
 	if id == a.failID {
 		return blobwire.State{}, &opclient.Error{Status: 404, Code: "unknown_blob", Message: "missing"}
 	}
@@ -3576,7 +3583,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 			}
 			probe := &chatStateRefresh{chatAPI: a, sha: msg.Attachments[0].SHA256, id: id}
 			m.API = probe
-			// Both read paths are empty; neither can carry the held attachment.
+			// The inbox and the history are empty; neither can carry the held
+			// attachment.
 			if refresh == "timer" {
 				clock.advance(time.Minute)
 				p.send(tickMsg{})
@@ -3588,13 +3596,15 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 					t.Fatal(inbox.err)
 				}
 				inbox.apply(m)
-				refreshed := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
-				if refreshed.err != nil {
-					t.Fatal(refreshed.err)
+				for _, load := range []tea.Cmd{m.fetchThread(threadPrefix+chatHark, chatHark), m.fetchBlobs(blobsPrefix+chatHark, chatHark)} {
+					refreshed := load().(loadMsg)
+					if refreshed.err != nil {
+						t.Fatal(refreshed.err)
+					}
+					refreshed.apply(m)
 				}
-				refreshed.apply(m)
 			}
-			if probe.historyMessages != 0 || probe.historyCalls == 0 || probe.inboxCalls == 0 {
+			if probe.historyMessages != 0 || probe.inboxCalls == 0 {
 				t.Fatal("refresh unexpectedly returned messages")
 			}
 			wantFrame(t, chatFrame(t, m), "[attachment purged: keep.txt]", "keep this preview")
@@ -3620,8 +3630,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 
 type chatStateRefresh struct {
 	*chatAPI
-	sha, id                                                string
-	statusCalls, historyMessages, historyCalls, inboxCalls int
+	sha, id                                  string
+	statusCalls, historyMessages, inboxCalls int
 }
 
 func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwire.State, error) {
@@ -3633,7 +3643,6 @@ func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwi
 }
 func (a *chatStateRefresh) History(ctx context.Context, id, after string, limit int) (opapi.History, error) {
 	out, err := a.chatAPI.History(ctx, id, after, limit)
-	a.historyCalls++
 	a.historyMessages += len(out.Messages)
 	return out, err
 }

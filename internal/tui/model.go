@@ -331,7 +331,7 @@ func (m *Model) OpenThread(id string) tea.Cmd {
 	}
 	// Started here, not through Reload: a thread held from before may be
 	// behind, and must not pass for up to date until this load is in.
-	return m.startLoads([]string{threadPrefix + id}, nil)
+	return m.startLoads([]string{threadPrefix + id, blobsPrefix + id}, nil)
 }
 
 // quit ends the program and every request and tail it started.
