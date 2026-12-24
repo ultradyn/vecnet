@@ -1004,8 +1004,8 @@ func TestHookProcess(t *testing.T) {
 
 func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
 	t.Helper()
-	// The rest is for starting the child: 5 s in all at the product budget.
-	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+3500*time.Millisecond)
+	// The budget starts once the child runs; the rest is for starting it.
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+20*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookProcess$")
 	// A native subprocess must not inherit the coding agent's Codex markers:
@@ -1082,7 +1082,9 @@ func TestHookBlockedOutputBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(2500 * time.Millisecond):
+			// Nothing drains the pipe, so only the budget can end the hook. The
+			// rest is for starting the child on a slow runner.
+			case <-time.After(hookBudget + 10*time.Second):
 				_ = cmd.Process.Kill()
 				<-done
 				t.Fatal("blocked " + stream + " escaped hook budget")

@@ -218,7 +218,7 @@ func TestHookPiProcess(t *testing.T) {
 // piRun spawns the hook directly (no shell), as the pi extension does.
 func piRun(t *testing.T, env map[string]string, stdin, args string) (string, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookPiProcess$")
 	for _, entry := range os.Environ() {

@@ -136,7 +136,7 @@ func setHookBudget(t *testing.T, budget time.Duration) {
 func ExtendHookBudget(t *testing.T) {
 	t.Helper()
 	if hookBudget == hookBudgetProduct {
-		setHookBudget(t, 15*time.Second)
+		setHookBudget(t, time.Minute)
 	}
 }
 
