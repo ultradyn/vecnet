@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -67,19 +66,14 @@ const maintenanceUntimed = time.Minute
 func TestCompactionRollbackDoesNotPublishUncommittedStats(t *testing.T) {
 	for _, failure := range []string{"capacity_probe", "commit"} {
 		t.Run(failure, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "hub.db")
-			independent, err := store.Open(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer independent.Close()
+			independent, path := openUnsyncedFixture(t)
 			free := freedPages(t, independent)
 			pages := pragmaInt(t, independent, "page_count")
 			vacuumSteps, probes := 0, 0
 			injected := false
 			pool := sql.OpenDB(maintenanceConnector{
 				driver: independent.Driver(),
-				dsn:    "file:" + path + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+				dsn:    "file:" + path + unsyncedParams,
 				before: func(_ context.Context, query string) error {
 					if failure == "commit" && query == "COMMIT" {
 						injected = true
@@ -143,12 +137,7 @@ func TestCompactionCancellationAtBeginCompletionReleasesWriter(t *testing.T) {
 			name = "ambiguous_begin_error"
 		}
 		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "hub.db")
-			independent, err := store.Open(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer independent.Close()
+			independent, path := openUnsyncedFixture(t)
 			freedPages(t, independent)
 
 			ctx, cancel := context.WithCancel(context.Background())
@@ -156,7 +145,7 @@ func TestCompactionCancellationAtBeginCompletionReleasesWriter(t *testing.T) {
 			began := false
 			pool := sql.OpenDB(maintenanceConnector{
 				driver: independent.Driver(),
-				dsn:    "file:" + path + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+				dsn:    "file:" + path + unsyncedParams,
 				after: func(execCtx context.Context, query string) error {
 					if query == "BEGIN IMMEDIATE" {
 						began = true

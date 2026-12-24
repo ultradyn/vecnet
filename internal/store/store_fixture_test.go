@@ -79,6 +79,31 @@ func openMigratedFixture(t *testing.T) *store.DB {
 	return db
 }
 
+// unsyncedParams opens a disposable fixture whose connections never fsync. The
+// hundred or so syncs of these fixtures dominated their time on a busy runner.
+const unsyncedParams = "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(OFF)"
+
+// openUnsyncedFixture is for tests of page accounting and fault handling. Tests
+// of the sync policy, pool settings or migrations must use store.Open.
+func openUnsyncedFixture(t *testing.T) (*store.DB, string) {
+	t.Helper()
+	image, err := migratedStoreImage()
+	if err != nil {
+		t.Fatalf("build store image: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "hub.db")
+	if err := os.WriteFile(path, image, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := sql.Open("sqlite", "file:"+path+unsyncedParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	pool.SetMaxOpenConns(4)
+	return &store.DB{DB: pool}, path
+}
+
 // Check the fixture contract in the existing default-policy case, without
 // adding another test root that would build its own image in native CI.
 func checkMigratedFixtureIsolation(t *testing.T, first *store.DB) {

@@ -1,4 +1,4 @@
-import { nodeCommand } from './fixtures/platform.ts';
+import { nodeCommand, removeTree } from './fixtures/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
@@ -6,7 +6,7 @@ import { createRuntimeStatusReporter } from '../src/codex/runtime-status.ts';
 import type { RuntimeSnapshot, RuntimeStatusPost } from '../src/codex/runtime-status.ts';
 import type { Binding } from '../src/codex/engine.ts';
 import { runtimeStatusPost } from '../src/codex/runtime-status.ts';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -87,7 +87,7 @@ test('runtime reporter coalesces changes observed during an active report', asyn
 
 test('runtime POST helper pins owner/config, scrubs the environment and sends only status metadata', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-status-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTree(dir));
   const trace = join(dir, 'report.json');
   const bin = nodeCommand(join(dir, 'vecnet'), `const fs = require('node:fs');
 fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ args: process.argv.slice(2), env: process.env, body: JSON.parse(fs.readFileSync(0, 'utf8')) }));
@@ -107,7 +107,7 @@ fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ args: process.argv.s
 
 test('runtime POST helper aborts a stuck child and treats failure as best effort', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-status-abort-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTree(dir));
   const bin = nodeCommand(join(dir, 'vecnet'), 'setInterval(()=>{},1000);');
   const post = runtimeStatusPost(bin, { ...Object.fromEntries(Object.entries(process.env).filter((v): v is [string,string] => v[1] !== undefined)), HOME: dir, PATH: process.env.PATH || '' }), e = entry(1), controller = new AbortController();
   const pending = post(e.binding, e.engine.runtimeStatus(), controller.signal); controller.abort();

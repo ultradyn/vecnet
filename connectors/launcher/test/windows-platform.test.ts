@@ -5,7 +5,7 @@ import childProcess, { spawn as builtinSpawn } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import type { PathLike } from 'node:fs';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, existsSync, readFileSync, statSync, lstatSync, realpathSync, chmodSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, existsSync, readFileSync, statSync, lstatSync, realpathSync, chmodSync, readdirSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +22,7 @@ import { openCodexRpc as openDeliveryRpc } from '../src/codex/rpc.ts';
 import { connectControlProxy, nativeCodexBinary } from '../src/backends/codex-app-server/control-proxy.ts';
 import { openCodexRpc as openBackendRpc } from '../src/backends/codex-app-server/rpc.ts';
 import { startFakeCodexAppServer } from './fake-codex-appserver.ts';
-import { makeOwnerPrivate, makePrivateDirectory, makePublicReadable, symlinkSync, writePrivate } from './fixtures/platform.ts';
+import { makeOwnerPrivate, makePrivateDirectory, makePublicReadable, removeTree, symlinkSync, writePrivate } from './fixtures/platform.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { harness, until } from './daemon-harness.ts';
 // @ts-expect-error Test-only JS bootstrap also runs in the actual runner child.
@@ -31,26 +31,31 @@ import { fixtureSpawn } from './fixtures/connector-process.mjs';
 const windows = process.platform === 'win32';
 type Cleanup = () => void | Promise<void>;
 type CleanupContext = Pick<TestContext, 'after'>;
-const cleanups = new WeakMap<CleanupContext, Cleanup[]>();
+type CleanupStep = { what: string; close: Cleanup };
+const cleanups = new WeakMap<CleanupContext, CleanupStep[]>();
+/** Run every step even after a failure. TAP drops AggregateError.errors, so the
+ * message itself names each failed step and its reason. */
+async function runCleanups(steps: CleanupStep[], failed: string): Promise<void> {
+  const errors: unknown[] = [], reasons: string[] = [];
+  for (const { what, close } of steps) {
+    try { await close(); }
+    catch (error) { errors.push(error); reasons.push(`${what}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  if (errors.length) throw new AggregateError(errors, `${failed}: ${reasons.join('; ')}`);
+}
 /** Node after hooks are FIFO. Stop owners and join children before closing
  * their servers or deleting private paths, including failed setup/assertions. */
-function onCleanup(t: CleanupContext, close: Cleanup): void {
+function onCleanup(t: CleanupContext, what: string, close: Cleanup): void {
   let stack = cleanups.get(t);
   if (!stack) {
     stack = []; cleanups.set(t, stack);
-    t.after(async () => {
-      const errors: unknown[] = [];
-      for (const cleanup of stack!.reverse()) {
-        try { await cleanup(); } catch (error) { errors.push(error); }
-      }
-      if (errors.length) throw new AggregateError(errors, 'owned fixture cleanup failed');
-    });
+    t.after(() => runCleanups(stack!.reverse(), 'owned fixture cleanup failed'));
   }
-  stack.push(close);
+  stack.push({ what, close });
 }
 function sandbox(t: CleanupContext) {
   const root = mkdtempSync(join(tmpdir(), 'vecnet-native-')), dir = join(root, 'private');
-  onCleanup(t, () => rmSync(root, { recursive: true, force: true }));
+  onCleanup(t, 'delete fixture directory', () => removeTree(root));
   makePrivateDirectory(dir); return realpathSync.native(dir);
 }
 
@@ -121,7 +126,7 @@ for (const kind of ['file ancestor', 'inaccessible read'] as const) {
     let verifyRestored = () => {};
     // Drain all checks even on setup/control/redaction failure. LIFO restores
     // ACLs first, verifies every saved ACL next, then checks data before rm.
-    onCleanup(t, () => {
+    onCleanup(t, 'check fixture data', () => {
       if (kind === 'file ancestor') assert.equal(readFileSync(parent, 'utf8'), bytes);
       else {
         assert.deepEqual(readdirSync(parent), ['child']); assert.deepEqual(readdirSync(probe), ['keep']);
@@ -132,8 +137,8 @@ for (const kind of ['file ancestor', 'inaccessible read'] as const) {
         }
       }
     });
-    onCleanup(t, () => verifyRestored());
-    onCleanup(t, () => restore());
+    onCleanup(t, 'verify restored access', () => verifyRestored());
+    onCleanup(t, 'restore access', () => restore());
     if (kind === 'file ancestor') writeFileSync(parent, bytes);
     else {
       makePrivateDirectory(probe); writePrivate(join(probe, 'keep'), bytes);
@@ -214,26 +219,28 @@ test('private executable fixture preserves bytes and identity through native val
 
 test('owned fixture cleanup reverses acquisition and still drains after a failure', async () => {
   const after: (() => void | Promise<void>)[] = [], order: string[] = [];
-  const context: CleanupContext = { after: close => { after.push(() => close(undefined as unknown as TestContext)); } };
+  const context: CleanupContext = { after: close => { after.push(() => close!(undefined as unknown as TestContext, () => {})); } };
   const dir = sandbox(context);
-  onCleanup(context, () => { order.push('root'); });
+  onCleanup(context, 'record root', () => { order.push('root'); });
   try {
     const fake = await startFakeCodexAppServer({ dir: join(dir, 'fake') });
-    onCleanup(context, async () => { order.push('server'); await fake.close(); });
+    onCleanup(context, 'close fake server', async () => { order.push('server'); await fake.close(); });
     const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
-    onCleanup(context, async () => {
+    onCleanup(context, 'stop process', async () => {
       order.push('process');
       if (child.exitCode === null && child.signalCode === null) child.kill();
       await closed; throw new Error('controlled cleanup failure');
     });
     await once(child, 'spawn');
     const socket = createConnection(windows ? fake.socketPath : realpathSync(fake.socketPath));
-    onCleanup(context, () => { order.push('connector'); socket.destroy(); });
+    onCleanup(context, 'close connector', () => { order.push('connector'); socket.destroy(); });
     await once(socket, 'connect');
     assert.equal(after.length, 1);
   } finally {
-    await assert.rejects(async () => after[0](), AggregateError);
+    // TAP prints only this message, never AggregateError.errors.
+    await assert.rejects(async () => after[0](), { name: 'AggregateError',
+      message: 'owned fixture cleanup failed: stop process: controlled cleanup failure' });
   }
   assert.deepEqual(order, ['connector', 'process', 'server', 'root']);
   assert.equal(existsSync(dirname(dir)), false, 'owned root is deleted only after socket/server and child close');
@@ -358,10 +365,10 @@ test('Windows publisher observes native helper loss and cannot publish or delete
     if ((args[1] as string[]).includes('lock')) helper = child;
     return child;
   }); syncBuiltinESMExports();
-  onCleanup(t, () => { mock.mock.restore(); syncBuiltinESMExports(); });
+  onCleanup(t, 'restore spawn', () => { mock.mock.restore(); syncBuiltinESMExports(); });
   let lost = 0;
   const publisher = await openStatusPublisher(path, -1, { onLost() { lost++; } });
-  onCleanup(t, async () => { await publisher?.close(); }); assert.ok(publisher); assert.ok(helper); publisher.publish(0, []);
+  onCleanup(t, 'close publisher', async () => { await publisher?.close(); }); assert.ok(publisher); assert.ok(helper); publisher.publish(0, []);
   const died = once(helper, 'close'); helper.kill(); await died;
   assert.equal(lost, 1); assert.equal(publisher.valid(), false); assert.throws(() => publisher.publish(1, []));
   const next = await openStatusPublisher(path, -1); assert.ok(next);
@@ -376,7 +383,7 @@ async function liveBinding(t: TestContext) {
   const cli = privateExecutable(home, process.env.VECNET_BIN!, 'vecnet.exe');
   const env = { ...process.env, HOME: home, VECNET_BIN: cli, VECNET_CODEX_BIN: node };
   const fake = await startFakeCodexAppServer({ dir: join(home, 'fake') });
-  onCleanup(t, () => fake.close());
+  onCleanup(t, 'close fake server', () => fake.close());
   const codexHome = join(home, 'codex'), control = join(codexHome, 'app-server-control');
   makePrivateDirectory(control); writePrivate(join(control, 'app-server-control.sock'), 'fixture only');
   const path = codexBindingsPath(env)!, config = join(home, 'config.json'), trace = join(home, 'trace'), claims = join(home, 'claims');
@@ -399,7 +406,7 @@ async function liveBinding(t: TestContext) {
 function mockLiveProcesses(t: TestContext, pipe: string) {
   const helpers: childProcess.ChildProcess[] = [], children: childProcess.ChildProcess[] = [];
   const closed: Promise<void>[] = [];
-  onCleanup(t, async () => {
+  onCleanup(t, 'stop children', async () => {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
     await Promise.all(closed);
   });
@@ -408,7 +415,7 @@ function mockLiveProcesses(t: TestContext, pipe: string) {
     const child = run(...args); children.push(child);
     closed.push(new Promise(resolve => child.once('close', () => resolve()))); return child;
   }); syncBuiltinESMExports();
-  onCleanup(t, () => { mock.mock.restore(); syncBuiltinESMExports(); });
+  onCleanup(t, 'restore spawn', () => { mock.mock.restore(); syncBuiltinESMExports(); });
   return { helpers, children };
 }
 
@@ -478,7 +485,7 @@ test(refused ? 'control proxy synchronous admission refusal restores mocks, ESM 
 
 test('control proxy carries real WebSocket bytes and joins child close after transport shutdown', async t => {
   const dir = sandbox(t), fake = await startFakeCodexAppServer({ dir: join(dir, 'proxy') });
-  onCleanup(t, () => fake.close());
+  onCleanup(t, 'close fake server', () => fake.close());
   makePrivateDirectory(join(dir, 'app-server-control'));
   const node = privateExecutable(dir, process.execPath, 'node.exe');
   const spawn = childProcess.spawn;
@@ -489,13 +496,13 @@ test('control proxy carries real WebSocket bytes and joins child close after tra
     if ((args[1] as string[])[0] === 'app-server') { child = result; closed = once(result, 'close'); }
     return result;
   }); syncBuiltinESMExports();
-  onCleanup(t, async () => {
+  onCleanup(t, 'restore spawn and stop proxy', async () => {
     mock.mock.restore(); syncBuiltinESMExports();
     if (child?.exitCode === null && child.signalCode === null) child.kill();
     await closed;
   });
   const ws = await connectControlProxy(dir, { ...process.env, VECNET_CODEX_BIN: node });
-  onCleanup(t, () => ws.close());
+  onCleanup(t, 'close WebSocket', () => ws.close());
   const response = new Promise<string>(resolve => ws.onMessage(resolve));
   ws.send(JSON.stringify({ id: 1, method: 'initialize', params: { capabilities: {} } }));
   assert.equal(JSON.parse(await response).id, 1, 'proxy must preserve real framed response bytes');
@@ -507,12 +514,12 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   const started = performance.now();
   const phase = (name: string) => t.diagnostic(`fatal-helper phase=${name} elapsed_ms=${Math.round(performance.now() - started)}`);
   phase('fixture-start');
-  onCleanup(t, () => phase('cleanup-complete'));
+  onCleanup(t, 'report phase', () => phase('cleanup-complete'));
   const s = await liveBinding(t), { helpers, children } = mockLiveProcesses(t, s.fake.socketPath);
   phase('fixture-ready');
   const clock = fakeClock(Date.now()), log = memoryLog(), reports: { reason?: string }[] = [];
   const start = () => startCodexConnector({ env: s.env, log, clock, postRuntimeStatus: async (_b, snapshot) => { reports.push(snapshot); return true; } });
-  const first = start(); onCleanup(t, () => first.stop());
+  const first = start(); onCleanup(t, 'stop first connector', () => first.stop());
   await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'live bound watch and subscription');
   phase('first-subscribed');
   clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'ready live binding before helper death');
@@ -535,7 +542,7 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   phase('recovery-readmitted');
   const count = children.length; clock.advance(CODEX_RELOAD_MS * 2);
   assert.equal(children.length, count, 'old connector never self-revives without a singleton');
-  const second = start(); onCleanup(t, () => second.stop());
+  const second = start(); onCleanup(t, 'stop second connector', () => second.stop());
   await until(() => s.watches() === 2 && s.fake.subscribers(s.id).length === 1, 'replacement live binding');
   phase('replacement-subscribed');
   assert.notEqual(s.fake.subscribers(s.id)[0], oldSubscriber); assert.equal(helpers.length, 2);
@@ -552,7 +559,7 @@ test('Windows standalone live runner exits 1 on actual helper death and restarts
   const s = await liveBinding(t), pidFile = join(s.home, 'helper.pid');
   const children: childProcess.ChildProcess[] = [];
   const closed: Promise<unknown>[] = [];
-  onCleanup(t, async () => {
+  onCleanup(t, 'stop children', async () => {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) {
       if (child.connected) child.send('stop'); else child.kill();
     }
@@ -583,15 +590,11 @@ test('Windows standalone live runner exits 1 on actual helper death and restarts
 
 test('Windows embedded live helper loss stops the launcher nonzero, then a fresh launcher becomes ready', { skip: !windows, timeout: 15000 }, async t => {
   const s = await liveBinding(t), { helpers } = mockLiveProcesses(t, s.fake.socketPath);
-  const previousExit = process.exitCode; onCleanup(t, () => { process.exitCode = previousExit; });
-  const daemonCleanup: (() => void | Promise<void>)[] = [];
-  onCleanup(t, async () => {
-    // The harness owns its stop-before-delete callback, then its fake hub.
-    const errors: unknown[] = [];
-    for (const close of daemonCleanup) { try { await close(); } catch (error) { errors.push(error); } }
-    if (errors.length) throw new AggregateError(errors, 'daemon fixture cleanup failed');
-  });
-  const h = await harness({ after: close => { daemonCleanup.push(() => close(t)); } }, { env: s.env });
+  const previousExit = process.exitCode; onCleanup(t, 'restore exit code', () => { process.exitCode = previousExit; });
+  // The harness owns its stop-before-delete callback, then its fake hub.
+  const daemonCleanup: CleanupStep[] = [];
+  onCleanup(t, 'clean up daemon', () => runCleanups(daemonCleanup, 'daemon fixture cleanup failed'));
+  const h = await harness({ after: close => { daemonCleanup.push({ what: `harness hook ${daemonCleanup.length + 1}`, close: () => close!(t, () => {}) }); } }, { env: s.env });
   await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'embedded live binding');
   h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'embedded readiness');
   helpers[0].kill(); await h.daemon.stopped; // no signal and no explicit stop
@@ -607,13 +610,13 @@ test('Windows embedded live helper loss stops the launcher nonzero, then a fresh
 
 for (const [name, open] of [['exact-root delivery', openDeliveryRpc], ['launcher backend', openBackendRpc]] as const) {
   test(`Windows ${name} uses proxy-only binary RFC6455 tunnel to the existing server`, { skip: !windows, timeout: 10000 }, async t => {
-    const dir = sandbox(t), fake = await startFakeCodexAppServer({ dir: join(dir, 'fake') }); onCleanup(t, () => fake.close());
+    const dir = sandbox(t), fake = await startFakeCodexAppServer({ dir: join(dir, 'fake') }); onCleanup(t, 'close fake server', () => fake.close());
     fake.setThread({ id: 'exact-root', status: { type: 'active', activeFlags: [] } });
     const node = privateExecutable(dir, process.execPath, 'node.exe');
     const home = join(dir, 'home'), control = join(home, 'app-server-control'); makePrivateDirectory(control);
     writePrivate(join(control, 'app-server-control.sock'), 'fixture only');
     const spawn = childProcess.spawn, calls: string[][] = [], children: childProcess.ChildProcess[] = [], closed: Promise<void>[] = [];
-    onCleanup(t, async () => {
+    onCleanup(t, 'stop children', async () => {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
       await Promise.all(closed);
     });
@@ -633,9 +636,9 @@ for (const [name, open] of [['exact-root delivery', openDeliveryRpc], ['launcher
       }
       return Reflect.apply(spawn, childProcess, args);
     }); syncBuiltinESMExports();
-    onCleanup(t, () => { mock.mock.restore(); syncBuiltinESMExports(); });
+    onCleanup(t, 'restore spawn', () => { mock.mock.restore(); syncBuiltinESMExports(); });
     const rpc = await open({ codexHome: home, euid: -1, log: memoryLog(), timeoutMs: 1000, env: { ...process.env, VECNET_CODEX_BIN: node } });
-    onCleanup(t, () => rpc.close());
+    onCleanup(t, 'close RPC', () => rpc.close());
     assert.equal(rpc.version, '0.166.0');
     const result = await rpc.call<{ thread: { id: string } }>('thread/read', { threadId: 'exact-root', includeTurns: false }, 1000);
     assert.equal(result.thread.id, 'exact-root'); assert.deepEqual(fake.paths, ['/']); assert.equal(calls.length, 1);
@@ -663,7 +666,7 @@ test('Windows held helper receives only the CLI environment allowlist, not sessi
     if ((args[1] as string[]).includes('lock')) observed = (args[2] as childProcess.SpawnOptions).env;
     return Reflect.apply(spawn, childProcess, args);
   }); syncBuiltinESMExports();
-  onCleanup(t, () => { mock.mock.restore(); syncBuiltinESMExports(); });
+  onCleanup(t, 'restore spawn', () => { mock.mock.restore(); syncBuiltinESMExports(); });
   const publisher = await openStatusPublisher(path, -1, { env: { ...process.env, VECNET_TOKEN: 'private', OPENAI_API_KEY: 'private',
     CODEX_HOME: '/unselected', CODEX_SESSION_ID: 'private', ARBITRARY: 'private' } });
   assert.ok(publisher);
@@ -671,4 +674,30 @@ test('Windows held helper receives only the CLI environment allowlist, not sessi
     assert.ok(observed?.VECNET_BIN); assert.ok(observed?.SystemRoot);
     for (const key of ['VECNET_TOKEN', 'OPENAI_API_KEY', 'CODEX_HOME', 'CODEX_SESSION_ID', 'ARBITRARY']) assert.equal(observed?.[key], undefined);
   } finally { await publisher.close(); }
+});
+
+test('fixture removal waits for a locked file and names one that stays locked', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vecnet-native-')), held = join(root, 'held'), file = join(held, windows ? 'node.exe' : 'file');
+  mkdirSync(held);
+  let unlock: () => Promise<unknown>;
+  if (windows) {
+    // Windows refuses to delete the file of a running program.
+    copyFileSync(process.execPath, file);
+    const child = childProcess.spawn(file, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    const closed = once(child, 'close');
+    unlock = () => { child.kill(); return closed; };
+    await once(child, 'spawn');
+  } else {
+    writeFileSync(file, ''); chmodSync(held, 0o500);
+    unlock = async () => { if (existsSync(held)) chmodSync(held, 0o700); };
+  }
+  t.after(async () => { await unlock(); await removeTree(root); });
+  await assert.rejects(removeTree(root, 0), (error: NodeJS.ErrnoException) =>
+    ['EACCES', 'EPERM', 'EBUSY'].includes(error.code!) && error.message.includes(file), 'the report names the locked file');
+  assert.equal(existsSync(file), true);
+  const removed = removeTree(root);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(existsSync(file), true, 'the file is still locked while the removal waits');
+  await unlock(); await removed;
+  assert.equal(existsSync(root), false);
 });

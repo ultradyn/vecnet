@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# A queued run would spend its own 300-second budget waiting. A new pull request
+# push replaces the old run; every other commit gets a group of its own.
 concurrency:
-  group: npm-release-${{ github.ref }}
-  cancel-in-progress: false
+  group: npm-release-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CGO_ENABLED: '0'

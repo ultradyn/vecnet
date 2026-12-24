@@ -9,6 +9,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -93,12 +94,19 @@ func newClaudeSetupFixture(t *testing.T) *claudeSetupFixture {
 
 func (f *claudeSetupFixture) getenv(k string) string { return f.env[k] }
 
-// run runs one CLI invocation and returns exit code, stdout and stderr.
+// run runs one CLI invocation and returns exit code, stdout and stderr. It
+// follows RunContext, except that repair must not list this machine's own
+// scheduled tasks: on Windows that starts PowerShell and can take 10 seconds.
 func (f *claudeSetupFixture) run(args ...string) (int, string, string) {
 	f.t.Helper()
 	var out, errs bytes.Buffer
-	code := Run(args, strings.NewReader(""), &out, &errs, f.getenv)
-	return code, out.String(), errs.String()
+	a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: &out, stderr: &errs, getenv: f.getenv,
+		localLauncherTasks: func(context.Context) ([]string, error) { return nil, nil }}
+	rest, _, err := a.parseGlobal(args)
+	if err == nil {
+		err = a.runCommand(rest)
+	}
+	return a.exit(err), out.String(), errs.String()
 }
 
 func (f *claudeSetupFixture) app() *app {

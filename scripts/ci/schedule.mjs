@@ -128,6 +128,17 @@ export function planGo(inventory, profile = {}, {lanes=goLanes,platform=process.
   return bins.map(bin=>bin.tasks.map(({rootCost,...task})=>({...task,selected:task.split?task.selected.sort(compare):task.selected})).sort(packetOrder));
 }
 
+// A root without a hint is placed at its package's median cost, so a slow new
+// test can land late in a full group. Report it; new tests must not fail CI.
+export function unweightedGoRoots(inventory, profile = {}) {
+  const missing=inventory.map(({pkg,names})=>({pkg,count:names.filter(name=>profile.roots?.[pkg]?.[name]===undefined).length}));
+  const total=inventory.reduce((n,{names})=>n+names.length,0), count=missing.reduce((n,row)=>n+row.count,0);
+  const share=total?100*count/total:0, warn=share>=5;
+  const most=missing.reduce((a,b)=>b.count>a.count?b:a,{count:0});
+  return {message:`Go timing hints: ${count} of ${total} roots (${share.toFixed(1)}%) have none`+
+    (warn?`; most in ${most.pkg} (${most.count}). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md`:''),warn};
+}
+
 // Do not return on the first error with live children still running. Stop
 // dequeuing and drain ALL active workers; the enclosing budget owns cancellation.
 export async function bounded(items, worker, concurrency = 2) {

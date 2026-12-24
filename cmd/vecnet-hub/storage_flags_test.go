@@ -15,6 +15,8 @@ import (
 // backfill status follows only --storage-backfill, and the format a new send
 // persists follows only --delivery-references.
 func TestStorageSwitchesIndependent(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, tc := range []struct {
 		name                 string
 		flags                []string

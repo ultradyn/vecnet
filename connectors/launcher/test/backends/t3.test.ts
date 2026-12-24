@@ -2,7 +2,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, Tur
 import { redactText } from '../../src/redact.ts';
 import { checkRoute } from '../../src/route-check.ts';
 import { fakeClock } from '../../../hub-client/testing/fixtures.ts';
+import { removeTree } from '../fixtures/platform.ts';
 
 const time = '2026-11-05T00:00:00Z';
 function catalog() {
@@ -37,7 +38,7 @@ function spec(overrides: Partial<LaunchSpec> = {}): LaunchSpec {
 const input = (text = 'next'): TurnInput & { batchId: string } => ({batchId:'batch-stored',items:[{deliveryId:'dly_1',messageId:'msg_1',from:'peer_1',text,attachments:[]}]});
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(),'vl-t3-'));
-  t.after(() => rm(dir,{recursive:true,force:true}));
+  t.after(() => removeTree(dir));
   const statePath = join(dir,'state.json'), logPath = join(dir,'argv.jsonl');
   const initial = {models:catalog(),projects:[{id:'project',name:'repo',cwd:'/repo'}],threads:[thread()]};
   await writeFile(statePath,JSON.stringify(initial));
