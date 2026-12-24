@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { newApprovalId } from '../../hub-client/src/ids.ts';
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
+import { PermissionRefused } from './backend.ts';
 import type { AgentQuestion, LaunchPermission, PermissionDecision, PermissionRequest, QuestionAnswer, SessionHooks, TurnEvent } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { Directory } from './directory.ts';
@@ -204,7 +205,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const alarms = new Map<string, Alarm>();
   function operatorPrompt(parent: ApprovalRow, live: LiveApproval) {
     const id = newApprovalId(clock.now()), operator = dir.operatorPeerId();
-    if (!operator) {finishApproval(parent,parent.defaultOnExpiry,'expired','expired');return;}
+    if (!operator) {
+      deps.log.warn('permission request refused',{jobId:parent.jobId,code:'no operator peer'});
+      finishApproval(parent,parent.defaultOnExpiry,'expired','expired');return;
+    }
     const row: ApprovalRow = {...parent,approvalId:id,route:'operator',requestMessageId:null,threadId:null,addressee:operator,
       options:parent.options.slice(0,parent.permission.options.length),state:'open',escalatedTo:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.approvals.operator_expires_ms,
       decidedAt:null,decidedBy:null,decidedVia:null,decision:null};
@@ -238,10 +242,15 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const finished = finishPermissions({...canonical,options:normalized},context), permission = finished.published;
     finished.full.redacted ||= canonical.redacted;
     permission.redacted ||= initial.redacted;
-    if (!options.some(o=>o.optionId===req.defaultOnExpiry && ['deny','deny_always','cancel'].includes(o.grants))) throw new Error('invalid permission expiry option');
+    // The buttons are exactly the published labels: a decision is matched by label.
+    for (const [i,o] of permission.options.entries()) options[i].label = o.label;
+    if (!options.some(o=>o.optionId===req.defaultOnExpiry && ['deny','deny_always','cancel'].includes(o.grants))) throw new PermissionRefused('invalid permission expiry option');
     const operator = dir.operatorPeerId();
     const addressee = route.to === 'operator' ? operator : job.requester;
-    if (!addressee) return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    if (!addressee) {
+      deps.log.warn('permission request refused',{jobId:job.jobId,code:'no operator peer'});
+      return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    }
     // Bind the complete, unredacted operation and actual routing authority.
     // Legacy request-id-only cache entries carry no such proof and are ignored.
     const identity = createHash('sha256').update(JSON.stringify({ requestId:req.requestId,permission:canonical,route,
@@ -260,7 +269,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const abort = () => {
       const row=ledger.approval(live.activeId);if (row) finishApproval(row,row.defaultOnExpiry,'expired','abandoned');
     };
-    const live: LiveApproval = {job,card:approvalCard(finished,redactCommandText(req.summary).text),route,activeId:id,promise,
+    const live: LiveApproval = {job,card:approvalCard(finished,redactCommandText(req.summary).text,req.options),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
     const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
       addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
@@ -313,7 +322,15 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
-      return {onQuestion:(q,s)=>ask(job,q,s),onPermissionRequest:(r,s)=>requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s),
+      return {onQuestion:(q,s)=>ask(job,q,s),
+        onPermissionRequest(r,s) {
+          try {return requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s);}
+          catch (error) {
+            // The backend answers no without asking anyone, so leave a trace.
+            deps.log.warn('permission request refused',{jobId:job.jobId,code:error instanceof PermissionRefused ? error.message : 'permission_failed'});
+            throw error;
+          }
+        },
         onEvent(ev) {try {onEvent(ev);} catch {deps.log.warn('parent bridge event handler failed');}}};
     },
     async handleApprovalResponse(d) {

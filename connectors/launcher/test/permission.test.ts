@@ -101,3 +101,9 @@ test('finishPermission keeps the shell text after a URL in the command, reason a
   const label=approvalOptions([{id:'a',label:'Always allow curl https://e.com/a;rm *',grants:'always'},{id:'b',label:'Deny',grants:'deny'}],false)[0].label;
   assert.equal(label,'Always allow curl https://e.com/[redacted];rm *');
 });
+test('approvalOptions marks a shortened label, trims it, and never cuts a character in half',()=>{
+  const label=(text:string)=>approvalOptions([{id:'a',label:text,grants:'always'},{id:'b',label:text,grants:'once'},{id:'c',label:'No',grants:'deny'}],true).map(o=>o.label);
+  assert.deepEqual(label(`${'x'.repeat(62)} ${'y'.repeat(20)}`),[`${'x'.repeat(62)}…`,`${'x'.repeat(60)}…(2)`,'No','escalate']);
+  for (const l of label(`${'x'.repeat(62)}😀${'y'.repeat(20)}`).concat(label('😀'.repeat(60)))) assert.ok(!/\p{Cs}/u.test(l) && l.length<=64,l);
+  assert.equal(label('Allow‮​ once\n  now')[0],'Allow\\u{202e}\\u{200b} once now');
+});

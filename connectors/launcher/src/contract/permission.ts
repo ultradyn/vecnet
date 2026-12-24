@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpathSync, lstatSync, readlinkSync } from 'node:fs';
 import { dirname, basename, resolve, relative, isAbsolute } from 'node:path';
+import { PermissionRefused } from '../backend.ts';
 import type { LaunchPermission, PermissionDraft, Grant, PermissionMode, PermissionRequest } from '../backend.ts';
 import { redactCommandText, redactText } from '../redact.ts';
 import { readSchema, validateSchema } from './metadata.ts';
@@ -13,21 +14,21 @@ export function hasShellOperators(line: string): boolean { return /[;|&`<>]|\$\(
 // existing ancestor too: a not-yet-created file beneath a
 // symlink must not look confined just because realpath(file) returns ENOENT.
 function canonical(path: string, depth = 0): string {
-  if (depth > 128) throw new Error('cannot resolve permission path');
+  if (depth > 128) throw new PermissionRefused('cannot resolve permission path');
   const absolute = isAbsolute(path) ? path : `${process.cwd()}/${path}`;
   try { return realpathSync.native(absolute); }
   catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') throw new Error('cannot resolve permission path');
+    if (code !== 'ENOENT') throw new PermissionRefused('cannot resolve permission path');
     const parent = dirname(absolute);
-    if (parent === absolute) throw new Error('cannot resolve permission path');
+    if (parent === absolute) throw new PermissionRefused('cannot resolve permission path');
     try {
       if (lstatSync(absolute).isSymbolicLink()) {
         const link = readlinkSync(absolute);
         return canonical(isAbsolute(link) ? link : `${parent}/${link}`,depth+1);
       }
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('cannot resolve permission path');
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new PermissionRefused('cannot resolve permission path');
     }
     return resolve(canonical(parent,depth+1),basename(absolute));
   }
@@ -95,7 +96,7 @@ export function finishPermission(draft: PermissionDraft, ctx: PermissionContext)
 export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): { full: LaunchPermission; published: LaunchPermission } {
   let raw: string;
   try { raw = JSON.stringify(draft.backend_raw); if (raw === undefined) throw new Error(); }
-  catch { throw new Error('backend permission must be JSON serialisable'); }
+  catch { throw new PermissionRefused('backend permission must be JSON serialisable'); }
   const sha256 = createHash('sha256').update(raw).digest('hex');
   const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] };
   // Redact values structurally, never the serialised JSON (a bearer regex could
@@ -134,7 +135,7 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
     if (jsonBytes(redacted) > 6144) { delete redacted.reason; delete redacted.tool; delete redacted.host; }
     if (jsonBytes(redacted) > 6144 && redacted.command) { delete redacted.command.argv; delete redacted.command.cwd; }
   }
-  if (jsonBytes(redacted) > 6144 || validateLaunchPermission(redacted).length) throw new Error('invalid or oversized backend permission');
+  if (jsonBytes(redacted) > 6144 || validateLaunchPermission(redacted).length) throw new PermissionRefused('invalid or oversized backend permission');
   return { full, published: redacted };
 }
 
@@ -165,10 +166,11 @@ const QUESTION_MAX = 512, INLINE_TEXT = 4096, TEXT_MAX = 60 * 1024;
 const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
 /**
  * What the person who decides sees: the question, and the message text with the
- * details. full is the redacted request before shortening. The question itself
- * says when any part of the request is hidden, or missing from either of them.
+ * details. full is the redacted request before shortening, and offered are the
+ * backend's own options. The question itself says when any part of the request
+ * is hidden, or missing from either of them.
  */
-export function approvalCard({ full, published }: { full: LaunchPermission; published: LaunchPermission }, summary: string): { question: string; text: string } {
+export function approvalCard({ full, published }: { full: LaunchPermission; published: LaunchPermission }, summary: string, offered: PermissionRequest['options']): { question: string; text: string } {
   const { command, host, tool } = full, order = Object.keys(VERBS);
   const paths = [...full.paths ?? []].sort((a,b)=>Number(a.in_workspace)-Number(b.in_workspace) || order.indexOf(a.access)-order.indexOf(b.access));
   const line = command?.line ?? command?.argv?.map(word=>/^[\w./:@%+,=-]+$/.test(word) ? word : quoted(word)).join(' ');
@@ -182,7 +184,11 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   const field = (name: string, value: string | undefined) => value === undefined ? [] : [`${name}: ${bounded(oneLine(value),1024)}`];
   const before = [...field('request',summary),...field('tool',tool),...field('runs in',command?.cwd),...field('connects to',target),
     ...(command?.line !== undefined && command.argv ? field('argument list',JSON.stringify(command.argv)) : [])];
-  const after = [...(full.reason === undefined || full.reason.replace(/^`+|`+$/g,'') === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
+  // A button holds 64 characters, and the rest of its label can be what it allows.
+  const answers = offered.map(o=>({ label: optionLabel(o.label), button: published.options.find(p=>p.id===o.id)?.label }));
+  const answerCut = answers.some(a=>a.button !== undefined && !a.button.startsWith(a.label)), answerLost = answers.some(a=>a.button === undefined);
+  const after = [...answers.flatMap(a=>a.button === a.label ? [] : field(a.button === undefined ? 'answer left out' : `answer "${a.button}"`,a.label)),
+    ...(full.reason === undefined || full.reason.replace(/^`+|`+$/g,'') === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
     `stays inside the workspace: ${full.outside_workspace === 'unknown' ? 'not known' : full.outside_workspace ? 'no' : 'yes'}`];
   const pathLines = paths.map(p=>`${p.access}${p.in_workspace ? '' : ', outside the workspace'}: ${shownWord(p.path)}`).join('\n');
   const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - 16 * 1024;
@@ -226,7 +232,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
       const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;
       const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),...(full.redacted ? ['parts hidden'] : []),
         ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
-        ...(rawShown ? [] : ['raw request not in the message']),
+        ...(rawShown ? [] : ['raw request not in the message']),...(answerCut ? ['answers shortened'] : []),...(answerLost ? ['answers left out'] : []),
         ...(parts(full) === parts(published) ? [] : ['launch.permission shortened'])];
       return `${flags.length ? `[${flags.join('; ')}] ` : ''}${say.join('. ')}`;
     }
@@ -239,24 +245,28 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   return { question: (ask(120,false) ?? ask(48,true))!, text };
 }
 
+const LABEL_MAX = 64;
+function optionLabel(label: string): string { return visible(redactCommandText(label).text.replace(/[\r\n\t ]+/g,' ')).trim() || 'Option'; }
+function cutLabel(label: string, max: number): string {
+  return label.length <= max ? label : `${label.slice(0,max-1).replace(/[\uD800-\uDBFF]$/,'').trimEnd()}…`;
+}
 export function approvalOptions(opts: PermissionRequest['options'], escalate: boolean): Array<{ label: string; optionId: string; grants: Grant }> {
   const ordered = opts.length > 7 ? [...opts.filter(o=>['deny','deny_always','cancel'].includes(o.grants)),...opts.filter(o=>!['deny','deny_always','cancel'].includes(o.grants))].slice(0,7) : opts;
   const used = new Set<string>(escalate ? ['escalate'] : []);
   const ids = new Set<string>();
   const result = ordered.map(o=>{
-    if (!o.id || ids.has(o.id)) throw new Error('invalid backend option ids');
-    if (redactText(o.id).changed) throw new Error('unsafe backend option id');
+    if (!o.id || ids.has(o.id)) throw new PermissionRefused('invalid backend option ids');
+    if (redactText(o.id).changed) throw new PermissionRefused('unsafe backend option id');
     ids.add(o.id);
-    const text = redactCommandText(o.label).text.trim() || 'Option';
-    const base = text.slice(0,64);
-    let label = base, n = 1;
-    while (used.has(label)) { const suffix = `(${++n})`; label = `${base.slice(0,64-suffix.length)}${suffix}`; }
+    const text = optionLabel(o.label);
+    let label = cutLabel(text,LABEL_MAX), n = 1;
+    while (used.has(label)) { const suffix = `(${++n})`; label = `${cutLabel(text,LABEL_MAX-suffix.length)}${suffix}`; }
     used.add(label); return {label,optionId:o.id,grants:o.grants};
   });
   if (escalate) {
-    if (ids.has('escalate')) throw new Error('reserved backend option id');
+    if (ids.has('escalate')) throw new PermissionRefused('reserved backend option id');
     result.push({label:'escalate',optionId:'escalate',grants:'deny'});
   }
-  if (result.length < 2) throw new Error('approval needs at least two options');
+  if (result.length < 2) throw new PermissionRefused('approval needs at least two options');
   return result;
 }

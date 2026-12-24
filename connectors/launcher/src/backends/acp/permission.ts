@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { PermissionRefused } from '../../backend.ts';
 import type { Grant, PermissionDraft, PermissionRequest } from '../../backend.ts';
 import { object } from './rpc.ts';
 
@@ -9,12 +10,12 @@ const grants: Record<string, Grant> = { allow_once: 'once', allow_always: 'alway
  * sandbox boundary. Preserve raw params for the daemon's redaction/cap pass. */
 export function permissionRequest(params: unknown, requestId: string): PermissionRequest {
   const p = object(params), tool = object(p.toolCall), raw = object(tool.rawInput);
-  if (!Array.isArray(p.options) || p.options.length === 0 || p.options.length > 6) throw new Error('acp_permission_options');
+  if (!Array.isArray(p.options) || p.options.length === 0 || p.options.length > 6) throw new PermissionRefused('acp_permission_options');
   const seen = new Set<string>([CANCEL_OPTION]);
   const options = p.options.map(value => {
     const o = object(value);
     if (typeof o.optionId !== 'string' || !o.optionId || o.optionId.length > 128 || seen.has(o.optionId) ||
-      typeof o.name !== 'string' || !o.name || o.name.length > 64 || typeof o.kind !== 'string' || !Object.hasOwn(grants, o.kind)) throw new Error('acp_permission_options');
+      typeof o.name !== 'string' || !o.name || typeof o.kind !== 'string' || !Object.hasOwn(grants, o.kind)) throw new PermissionRefused('acp_permission_options');
     seen.add(o.optionId);
     return { id: o.optionId, label: o.name, grants: grants[o.kind] };
   });
@@ -28,7 +29,7 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
   const paths: NonNullable<PermissionDraft['paths']> = [];
   if (Array.isArray(tool.locations)) for (const value of tool.locations) {
     const location = object(value);
-    if (typeof location.path !== 'string' || !isAbsolute(location.path)) throw new Error('acp_permission_location');
+    if (typeof location.path !== 'string' || !isAbsolute(location.path)) throw new PermissionRefused('acp_permission_location');
     paths.push({ path: location.path, access: tool.kind === 'delete' ? 'delete' : tool.kind === 'move' ? 'move' : tool.kind === 'edit' ? 'write' : 'read' });
   }
   let host: PermissionDraft['host'];

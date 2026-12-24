@@ -491,3 +491,33 @@ test('an argument list is shown quoted, so its words cannot be confused',async t
   const c=await card(t,{command:{argv:['bash','-lc',"echo 'a b'; reboot",'']},fidelity:{kind:'reported',command:'argv',paths:'none',host:'none'}});
   assert.equal(c.question,"Run: bash -lc 'echo '\\''a b'\\''; reboot' ''");
 });
+test('a long option label is shortened on the button, given in full in the message, and still decides',async t=>{
+  const s=setup(t),p=permission(),long="Yes, and don't ask again for curl https://e.com/S3CRET;npm run lint commands in /workspace";
+  p.options=[{id:'always',label:long,grants:'always'},...p.options];
+  const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0],button=req.approval_request!.options[0];
+  assert.ok(button.length<=64 && button.endsWith('…'),button);assert.deepEqual(req.approval_request!.options.slice(1),['Allow once','Deny','escalate']);
+  assert.match(req.approval_request!.question,/^\[parts hidden; answers shortened\] /);
+  assert.ok(req.content.text.includes(`\nanswer "${button}": Yes, and don't ask again for curl https://e.com/[redacted];npm run lint commands in /workspace\n`),req.content.text);
+  assert.ok(!JSON.stringify(req).includes('S3CRET'));
+  s.deliverSend(req);await s.bridge.handleApprovalResponse(s.response(req,button));assert.equal((await pending).optionId,'always');
+});
+test('published option labels match the buttons when redaction and shortening meet',async t=>{
+  for (let pad=20;pad<64;pad++) {
+    const s=setup(t),p=permission();p.options=[{id:'a',label:`${'x'.repeat(pad)} https://e.com/abc and more`,grants:'always'},...p.options];
+    const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0],published=req.metadata!['launch.permission'] as {options:Array<{label:string}>};
+    assert.deepEqual([...published.options.map(o=>o.label),'escalate'],req.approval_request!.options);
+    s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+  }
+});
+test('the question says when a backend offers more answers than fit',async t=>{
+  const s=setup(t),p=permission();p.options=[...Array.from({length:8},(_,i)=>({id:`o${i}`,label:`Option ${i}`,grants:'once' as const})),p.options[1]];
+  const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0];
+  assert.match(req.approval_request!.question,/^\[answers left out\] /);assert.match(req.content.text,/\nanswer left out: Option 7\n/);
+  s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+});
+test('a request the bridge refuses is logged with a code and without its content',async t=>{
+  const s=setup(t),p=permission();p.options=[{id:'same',label:'S3CRET',grants:'once'},{id:'same',label:'Deny',grants:'deny'}];
+  await assert.rejects(async()=>s.hooks.onPermissionRequest(p,signal()),{message:'invalid backend option ids'});
+  assert.deepEqual(s.log.entries.map(e=>[e.msg,e.meta]),[['permission request refused',{jobId:s.job.jobId,code:'invalid backend option ids'}]]);
+  assert.equal(s.prompts().length,0);
+});

@@ -108,6 +108,8 @@ export interface PermissionRequest {
   options: Array<{ id: string; label: string; grants: Grant }>; // backend options; the daemon may append "escalate"
   defaultOnExpiry: string;                     // option id: the deny/cancel option
 }
+/** A permission request nobody was asked about. The message is a fixed code, never request content, so it can be logged. */
+export class PermissionRefused extends Error {}
 export type Grant = "once" | "session" | "always" | "deny" | "deny_always" | "cancel";
 export interface PermissionDecision { optionId: string; reason?: string; decidedBy: string /* peer_ id, or "expired" */ }
 
