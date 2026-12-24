@@ -134,9 +134,9 @@ const mcpStopLimit = 2 * time.Second
 // answers nothing: piped input ends before its requests are answered.
 const mcpInputGrace = 10 * time.Second
 
-// mcpInputAhead is how many lines are read ahead of the one being served, so
+// mcpInputAhead is how many bytes are read ahead of the line being served, so
 // that the end of stdin shows although a request is stalled.
-const mcpInputAhead = 64
+const mcpInputAhead = 16 << 20
 
 // run serves stdin until it ends (exit 0) or a signal cancels the app's
 // context (also exit 0: the client or its supervisor asked for it).
@@ -144,13 +144,17 @@ func (r *mcpRelay) run() error {
 	r.requests, r.endRequests = context.WithCancel(r.a.ctx)
 	defer r.endRequests()
 	r.waitCtx, r.waitCancel = context.WithCancel(r.a.ctx)
-	lines := make(chan []byte, mcpInputAhead)
+	serving, stop := context.WithCancel(r.a.ctx)
+	defer stop()
+	read, lines := make(chan []byte), make(chan []byte)
 	// A read of stdin cannot be cancelled, so after a signal this goroutine
 	// stays blocked until the process exits.
-	go r.readInput(lines)
+	go r.readInput(serving, read)
+	go mcpReadAhead(serving, read, lines)
 	served := make(chan error, 1)
 	go func() {
 		err := r.serve(lines)
+		stop()
 		if err != nil {
 			r.endRequests()
 		}
@@ -175,8 +179,8 @@ func (r *mcpRelay) run() error {
 	return err
 }
 
-// readInput sends each stdin line to serve, and closes lines at the end.
-func (r *mcpRelay) readInput(lines chan<- []byte) {
+// readInput sends each stdin line on, and closes lines at the end.
+func (r *mcpRelay) readInput(ctx context.Context, lines chan<- []byte) {
 	defer close(lines)
 	defer r.endInput()
 	scanner := bufio.NewScanner(r.a.stdin)
@@ -185,13 +189,46 @@ func (r *mcpRelay) readInput(lines chan<- []byte) {
 	for scanner.Scan() {
 		select {
 		case lines <- append([]byte(nil), scanner.Bytes()...):
-		case <-r.requests.Done():
+		case <-ctx.Done():
 			return
 		}
 	}
 	if scanner.Err() != nil {
 		r.inputErr = usageErr("mcp: cannot read input")
 	}
+}
+
+// mcpReadAhead passes lines from in to out in order, holding up to
+// mcpInputAhead bytes of them, and closes out after the last one.
+func mcpReadAhead(ctx context.Context, in <-chan []byte, out chan<- []byte) {
+	var queue [][]byte
+	held := 0
+	size := func(line []byte) int { return len(line) + 32 } // and its place in the queue
+	for in != nil || len(queue) > 0 {
+		from, to, next := in, chan<- []byte(nil), []byte(nil)
+		if held >= mcpInputAhead {
+			from = nil
+		}
+		if len(queue) > 0 {
+			to, next = out, queue[0]
+		}
+		select {
+		case line, ok := <-from:
+			if !ok {
+				in = nil
+				continue
+			}
+			queue = append(queue, line)
+			held += size(line)
+		case to <- next:
+			queue[0] = nil
+			queue = queue[1:]
+			held -= size(next)
+		case <-ctx.Done():
+			return
+		}
+	}
+	close(out)
 }
 
 // serve answers each line in turn.

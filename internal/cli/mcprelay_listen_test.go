@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -276,6 +277,80 @@ func TestMCPRelayInputEndStopsListenDuringCall(t *testing.T) {
 		}
 		if !strings.Contains(s.out.String(), `"id":2,"result"`) {
 			t.Fatalf("stdout = %s", s.out.String())
+		}
+	})
+}
+
+// Many requests wait behind a stalled one: the end of stdin must show all the
+// same, or neither the subscription nor the relay ends in time.
+func TestMCPRelayInputEndShowsBehindLongQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listenEnded := make(chan time.Time, 1)
+		s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			if msg.Method == "subscriptions/listen" {
+				context.AfterFunc(ctx, func() { listenEnded <- time.Now() })
+				return bubbleStream(ctx, bubbleAck(msg)), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		s.send(1, "subscriptions/listen", `{}`)
+		synctest.Wait()
+		closed := time.Now()
+		go func() {
+			for id := 2; id <= 1001; id++ {
+				_, _ = fmt.Fprintf(s.stdin, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"vecnet_send"}}`+"\n", id)
+			}
+			s.stdin.Close()
+		}()
+		<-s.done
+		if at := <-listenEnded; !at.Equal(closed) {
+			t.Errorf("the subscription ended %v after stdin", at.Sub(closed))
+		}
+		if took := time.Since(closed).Round(time.Second); s.err != nil || took != mcpInputGrace {
+			t.Errorf("relay ended %v after stdin: %v", took, s.err)
+		}
+		if n := strings.Count(s.out.String(), "hub unreachable"); n != 1000 {
+			t.Errorf("answers = %d, want 1000", n)
+		}
+	})
+}
+
+// The relay does not read without end behind a stalled request, and loses
+// nothing of what it left in the pipe.
+func TestMCPRelayInputAheadIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stalled := make(chan struct{})
+		s := startBubbleRelay(t, func(_ context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			if msg.Method == "tools/call" {
+				<-stalled
+			}
+			return bubbleAnswer(msg), nil
+		})
+		s.send(1, "tools/call", `{"name":"vecnet_send"}`)
+		pad := strings.Repeat("x", 200<<10)
+		var sent atomic.Int32
+		go func() {
+			for id := 2; id <= 101; id++ {
+				if _, err := fmt.Fprintf(s.stdin, `{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", id, pad); err != nil {
+					return
+				}
+				sent.Add(1)
+			}
+			s.stdin.Close()
+		}()
+		synctest.Wait()
+		if n := int(sent.Load()) * len(pad); n < mcpInputAhead*9/10 || n > mcpInputAhead*11/10 {
+			t.Errorf("read %d bytes ahead, want about %d", n, mcpInputAhead)
+		}
+		close(stalled)
+		<-s.done
+		var want strings.Builder
+		for id := 1; id <= 101; id++ {
+			fmt.Fprintf(&want, `{"jsonrpc":"2.0","id":%d,"result":{}}`+"\n", id)
+		}
+		if s.err != nil || s.out.String() != want.String() {
+			t.Fatalf("err %v, stdout %s", s.err, s.out.String())
 		}
 	})
 }
