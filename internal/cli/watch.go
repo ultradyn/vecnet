@@ -313,8 +313,14 @@ func (a *app) cmdWatch(args []string) error {
 		retry: watchStartRetry, seen: newDedupe(dedupeWindow),
 	}
 	if w.forMonitor && !a.json {
-		if path, err := statePath(a.getenv, name, a.as); err == nil {
+		path, err := statePath(a.getenv, name, a.as)
+		switch {
+		case err == nil:
 			w.shown = &stateFile{path: path}
+		case unwritable(err):
+			w.stateDenied = err
+		default:
+			return fmt.Errorf("watch: cannot locate the delivery state: %w", err)
 		}
 	}
 	// Without --since the first connect leaves out ?after=, so the hub
@@ -373,6 +379,10 @@ type watcher struct {
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission
 	prepareDisplayPending bool
+	stateDenied           error // why display proof cannot be written, as of the latest connection
+	stateDeniedTold       bool
+	heldPin               heldPin
+	heldPinTold           bool
 	initialized           bool   // names, notices and hook identity fetched from the current hub
 	announceMove          bool   // print the hub_moved line after the next verified connection
 	pin                   string // the key the current hub last proved ("" while unpinned)
@@ -386,6 +396,13 @@ type watcher struct {
 	outage    reconnectStatus
 	hadLive   bool
 	ackOutage bool // a retryable acknowledgement failure still owes pendingAck
+}
+
+// heldPin is a hub key this watch proved but could not save. It is the pin for
+// the rest of the run, so that first use is trusted only once.
+type heldPin struct {
+	hub, key string
+	stored   string // the pin on disk that key was proved against ("" on first use)
 }
 
 func (w *watcher) clock() time.Time {
@@ -476,6 +493,7 @@ func (w *watcher) run() error {
 		}
 		verified := err == nil
 		if verified {
+			w.probeState()
 			if w.announceMove {
 				w.announceMove = false
 				fp, _ := hubid.Fingerprint(w.pin)
@@ -629,14 +647,18 @@ func (w *watcher) verifyConnection() error {
 		return &relocationError{Code: "profile_changed", Reason: "watch profile changed; re-run the command"}
 	}
 	w.name, w.profile = name, p
-	pin, _ := w.a.effectivePin(name, p)
+	stored, _ := w.a.effectivePin(name, p)
+	pin := stored
+	if w.heldPin.hub == expected {
+		pin = w.heldPin.key
+	}
 	// A pinned profile may name an alias of the hub (DEPLOY.md: enrol through
 	// vecnet.fly.dev pins the key from the enrol answer): prove the pinned key
 	// with a fresh challenge for the served public_url, and exit only on a key
 	// mismatch. Unpinned profiles and a just-followed hub keep the strict
 	// public_url check; follow targets and repoint always use it.
 	matchURL := pin == "" || w.announceMove
-	doc, rotated, err := verifyHubAt(w.a.ctx, p.Hub, pin, p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1", matchURL)
+	doc, _, err := verifyHubAt(w.a.ctx, p.Hub, pin, p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1", matchURL)
 	if err != nil {
 		var re *relocationError
 		if !errors.As(err, &re) {
@@ -672,40 +694,76 @@ func (w *watcher) verifyConnection() error {
 		return nil
 	}
 	w.pin = doc.Pubkey
-	if pin == "" {
-		if err := w.a.updatePins(func(records map[string]pinRecord) error {
+	return w.savePin(name, p, expected, stored, doc.Pubkey)
+}
+
+// savePin stores the key that hub just proved, on first use or after an
+// endorsed rotation of the stored pin.
+func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error {
+	if stored == key {
+		return nil
+	}
+	if w.heldPin.hub == hub && w.heldPin.stored != stored {
+		w.heldPin.key = key
+		return nil // another process has pinned the profile since: keep its choice
+	}
+	var err error
+	if stored == "" {
+		err = w.a.updatePins(func(records map[string]pinRecord) error {
 			current, _ := w.a.effectivePin(name, p)
-			if current != "" && current != doc.Pubkey {
+			if current != "" && current != key {
 				return fmt.Errorf("pin changed during identity verification")
 			}
 			r := records[name]
-			r.Hub, r.Pubkey, r.How, r.PinnedAt = expected, doc.Pubkey, "tofu", time.Now().UTC().Format(time.RFC3339Nano)
+			r.Hub, r.Pubkey, r.How, r.PinnedAt = hub, key, "tofu", time.Now().UTC().Format(time.RFC3339Nano)
 			r.TofuTriedAt = ""
 			records[name] = r
 			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	if rotated {
+		})
+	} else {
 		path, e := configPath(w.a.getenv)
 		if e != nil {
 			return e
 		}
-		normalized, _ := hubid.NormalizeURL(p.Hub)
-		err = w.a.editProfileSnapshot(path, name, p, pin, map[string]string{"hub_pubkey": doc.Pubkey}, func(records map[string]pinRecord) {
+		err = w.a.editProfileSnapshot(path, name, p, stored, map[string]string{"hub_pubkey": key}, func(records map[string]pinRecord) {
 			r := records[name]
-			r.Hub, r.Pubkey, r.How = normalized, doc.Pubkey, "rotation"
+			r.Hub, r.Pubkey, r.How = hub, key, "rotation"
 			r.PinnedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			r.TofuTriedAt = ""
 			records[name] = r
 		})
-		if err != nil {
-			return err
+		if err == nil {
+			w.profile.HubPubkey = key
 		}
-		w.profile.HubPubkey = doc.Pubkey
 	}
+	if err == nil {
+		w.heldPin = heldPin{}
+		return nil
+	}
+	if !unwritable(err) {
+		return err
+	}
+	if stored == "" {
+		// A pin that cannot be read is not a missing one: do not trust anew.
+		path, e := pinsPath(w.a.getenv)
+		if e == nil {
+			_, e = readPins(path)
+		}
+		if e != nil {
+			w.tellPin(fmt.Sprintf("cannot read the saved hub keys: %v; the watch goes on when it can", e))
+			return e
+		}
+	}
+	w.heldPin = heldPin{hub: hub, key: key, stored: stored}
+	w.tellPin(fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
 	return nil
+}
+
+func (w *watcher) tellPin(text string) {
+	if !w.heldPinTold {
+		w.heldPinTold = true
+		fmt.Fprintf(w.a.stderr, "vecnet: watch: %s\n", unbidi(flatten(text)))
+	}
 }
 
 var errPinsReadOnly = errors.New("pins read only")
@@ -920,7 +978,16 @@ func (w *watcher) refreshMoving() {
 // watch stays on the current hub. Refusals (signature, key, public_url,
 // replay) end the watch.
 func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
-	next, err := w.a.follow(w.a.ctx, w.name, w.profile, n)
+	var next string
+	var err error
+	own, _ := hubid.NormalizeURL(w.profile.Hub)
+	if w.heldPin.hub != "" && w.heldPin.hub == own && hubid.VerifyNotice(w.heldPin.key, n) != nil {
+		// follow knows only the stored pin, and without one would trust the
+		// old hub's key anew.
+		err = &relocationError{Code: "relocation_unverified", Reason: "invalid moving notice signature"}
+	} else {
+		next, err = w.a.follow(w.a.ctx, w.name, w.profile, n)
+	}
 	if err != nil {
 		// Another watch or command on this hub may already have followed it
 		// for every profile there (Decision 6): adopt that move.
@@ -1313,6 +1380,48 @@ func (w *watcher) prepareDisplayState() {
 	}
 }
 
+// probeState notes whether display proof can be written, before any output
+// depends on it.
+func (w *watcher) probeState() {
+	if w.shown == nil {
+		return
+	}
+	w.stateDenied = nil
+	if err := w.shown.probe(); unwritable(err) {
+		w.stateDenied = err
+	}
+}
+
+// displayShared prints a delivery under the state shared with the hook, or
+// without a record of it where that state cannot be written.
+func (w *watcher) displayShared(deliveryID string, replay bool, display func() error) error {
+	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error) error {
+		ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
+		defer cancel()
+		return show(ctx, w.identity, deliveryID, replay, display)
+	}
+	denied := w.stateDenied
+	if denied == nil {
+		if w.shown == nil {
+			return errDisplayDeferred
+		}
+		err := try(w.shown.displayFor)
+		if !errors.Is(err, errDisplayDeferred) || !unwritable(err) {
+			return err
+		}
+		denied = err
+	}
+	if !w.stateDeniedTold {
+		w.stateDeniedTold = true
+		fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; make the config directory writable to end that",
+			strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": ")))))
+	}
+	if w.shown == nil {
+		return display()
+	}
+	return try(w.shown.displayUnrecorded)
+}
+
 func (w *watcher) sharedDisplay() bool {
 	return w.forMonitor && !w.a.json && (w.shown != nil || w.identity != nil || w.name != "")
 }
@@ -1349,6 +1458,7 @@ func (w *watcher) retryDeferred() error {
 			id := w.resolveDisplayIdentity()
 			w.identity = &id
 		}
+		w.probeState()
 		w.prepareDisplayState()
 		if err := w.handle(d.kind, d.data, false); err != nil {
 			if errors.Is(err, errDisplayDeferred) {
@@ -1504,13 +1614,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			return nil
 		}
 		if w.sharedDisplay() && f.deliveryID != "" {
-			err := errDisplayDeferred
-			if w.shown != nil {
-				ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
-				err = w.shown.displayFor(ctx, w.identity, f.deliveryID, replay, printEvent)
-				cancel()
-			}
-			if err != nil {
+			if err := w.displayShared(f.deliveryID, replay, printEvent); err != nil {
 				if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
 					w.deferred = &monitorDeferred{kind: evType, data: data,
 						after: w.cursor, resume: ev.Cursor, hub: normalizeHub(w.c.base)}

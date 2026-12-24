@@ -134,8 +134,11 @@ deferred; only empty legacy state can bootstrap a monitor identity. Generic
 hooks retain their poll predecessor while any legacy reservation lacks positive
 proof, including reservations outside the next page. Fresh verified hook output
 records its proof before it can authorize cumulative acknowledgment.
-Explicit new `--since` replay remains deliberate. Failed/short output, or failure
-to persist proof after output, stops the watch before acknowledgment or retry.
+Explicit new `--since` replay remains deliberate. Where the state cannot be
+written (a permission error or a read-only file system), the monitor prints
+without proof and warns once; a claim it can still read holds the delivery back.
+Failed/short output, or failure to persist proof after output, stops the watch
+before acknowledgment or retry.
 All watch modes acknowledge only completely handled events; plain/JSON watch
 does not publish monitor proof. Output and filesystem writes cannot form one
 crash-atomic transaction, so a crash between them can still cause replay.

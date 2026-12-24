@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"syscall"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // errDisplayDeferred means neither output nor acknowledgement is authorized.
@@ -48,6 +53,15 @@ func (f stateFile) displayState(s *hookState, id *hookIdentity, fresh bool) erro
 	if json.Unmarshal(raw, &stored) != nil || stored == nil {
 		return errStateDamaged
 	}
+	if err := s.displayScope(*id); err != nil {
+		return err
+	}
+	s.bind(*id) // only a state without evidence may bootstrap without complete identity
+	return nil
+}
+
+// displayScope reports why s is not id's own display record, if it is not.
+func (s *hookState) displayScope(id hookIdentity) error {
 	hasEvidence := len(s.Shown) != 0 || len(s.Displayed) != 0 || len(s.Claims) != 0 || len(s.Replay) != 0 || s.AppCursor != "" || s.PollCursor != ""
 	if hasEvidence && (s.Hub == "" || s.Caller == "") {
 		return errStateUnnamed
@@ -61,7 +75,6 @@ func (f stateFile) displayState(s *hookState, id *hookIdentity, fresh bool) erro
 	case s.Caller != "" && (s.Hub != id.Hub || (s.Cred != "" && s.Cred != id.Cred)):
 		return errStateOtherHub
 	}
-	s.bind(*id) // only a state without evidence may bootstrap without complete identity
 	return nil
 }
 
@@ -121,4 +134,62 @@ func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID 
 		return fmt.Errorf("%w: %w", errDisplayDeferred, err)
 	}
 	return nil
+}
+
+// unwritable reports a failure that waiting does not end. A read-only mount
+// answers EROFS, which is not an fs.ErrPermission.
+func unwritable(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
+// probe creates and removes a file beside the state. In a read-only directory
+// the lock can still open, so displayFor would fail only after its output.
+func (f stateFile) probe() error {
+	dir := filepath.Dir(f.path)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := platform.CreateTemp(dir, "."+filepath.Base(f.path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp.Close()
+	return os.Remove(tmp.Name())
+}
+
+// displayUnrecorded is displayFor for a state that cannot be written. It
+// records nothing, so another consumer may show the delivery again. What the
+// state says about the delivery still counts when it can be read.
+func (f stateFile) displayUnrecorded(ctx context.Context, id *hookIdentity, deliveryID string, replay bool, display func() error) error {
+	hold := func(cause error) error { return fmt.Errorf("%w: %w", errDisplayDeferred, cause) }
+	if id == nil || id.Hub == "" || id.Caller == "" {
+		return hold(errStateUnverified)
+	}
+	unavailable := func(err error) bool { return unwritable(err) || errors.Is(err, os.ErrNotExist) }
+	unlock, err := lockPath(ctx, f.path+".lock")
+	if err == nil {
+		defer unlock()
+	} else if !unavailable(err) {
+		return hold(err)
+	}
+	var s hookState
+	raw, err := os.ReadFile(f.path)
+	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &s) != nil) {
+		return hold(errStateDamaged)
+	} else if err != nil && !unavailable(err) {
+		return hold(err)
+	}
+	switch err := s.displayScope(*id); {
+	case err == nil, errors.Is(err, errStateOtherHub):
+		if slices.ContainsFunc(s.Claims, func(r claimRef) bool { return r.ID == deliveryID }) {
+			return hold(errStateClaimed)
+		}
+		if !replay && slices.Contains(s.Displayed, deliveryID) {
+			return nil
+		}
+	case errors.Is(err, errStateOtherPeer): // says nothing about id, and nothing here changes it
+	default:
+		return hold(err)
+	}
+	return display()
 }

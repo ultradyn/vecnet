@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hubid"
 )
 
 func TestWatchPendingClaimResumesLocally(t *testing.T) {
@@ -131,6 +132,7 @@ type displayFixture struct {
 	unverified     atomic.Bool
 	identityJSON   atomic.Pointer[string] // nil keeps the fixture's verified peer
 	expectedBearer atomic.Pointer[string]
+	key            atomic.Pointer[hubid.Key] // nil: a hub without an identity
 }
 
 func newDisplayFixture(t *testing.T) *displayFixture {
@@ -152,6 +154,17 @@ func newDisplayFixture(t *testing.T) *displayFixture {
 				return
 			}
 			fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_test"}`)
+		case "/v1/hub/identity":
+			key := f.key.Load()
+			if key == nil {
+				http.NotFound(w, r)
+				return
+			}
+			sig, err := key.SignChallenge(f.hub, r.URL.Query().Get("challenge"))
+			if err != nil {
+				t.Error(err)
+			}
+			_ = json.NewEncoder(w).Encode(envelope.HubIdentity{Pubkey: key.Pubkey(), PublicURL: f.hub, ChallengeSig: sig})
 		case "/v1/peers":
 			fmt.Fprint(w, `{"peers":[]}`)
 		case "/v1/ack":
@@ -233,6 +246,18 @@ func newDisplayFixture(t *testing.T) *displayFixture {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// pin gives the hub an identity and pins it in the profile, so that no command
+// writes pins.json, which would also make the state directory writable again.
+func (f *displayFixture) pin(t *testing.T) {
+	t.Helper()
+	key := testIdentityKey(t, "1")
+	f.key.Store(&key)
+	conf := fmt.Sprintf("[profiles.p]\nhub = %q\nhub_pubkey = %q\nsecret = \"vn_peer_test\"\n", f.hub, key.Pubkey())
+	if err := cliFixtureWriteFile(f.env["VECNET_CONFIG"], []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f *displayFixture) delivery() envelope.Event {
