@@ -224,19 +224,24 @@ type cache struct {
 // time) are dropped first.
 const maxCachedMessages = 10000
 
-func (c cache) readJSON(name string) map[string]string {
+// readJSON returns the map in name, empty when the file is missing or damaged.
+// An error means that the file may hold entries that could not be read.
+func (c cache) readJSON(name string) (map[string]string, error) {
 	m := map[string]string{}
 	if c.dir == "" {
-		return m
+		return m, nil
 	}
 	raw, err := platform.ReadFile(filepath.Join(c.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return m, nil
+	}
 	if err != nil {
-		return m
+		return m, err
 	}
 	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return map[string]string{}
+		return map[string]string{}, nil
 	}
-	return m
+	return m, nil
 }
 
 func (c cache) writeJSON(name string, m map[string]string) error {
@@ -252,7 +257,7 @@ func (c cache) writeJSON(name string, m map[string]string) error {
 
 // peerNames reads the last known directory, sanitizing cached values too.
 func (c cache) peerNames() map[string]string {
-	names := c.readJSON("peers.json")
+	names, _ := c.readJSON("peers.json")
 	for id, name := range names {
 		names[id] = peerName(name)
 	}
@@ -261,7 +266,8 @@ func (c cache) peerNames() map[string]string {
 
 // threadOf returns the cached thread of messageID.
 func (c cache) threadOf(messageID string) (string, bool) {
-	t, ok := c.readJSON("messages.json")[messageID]
+	m, _ := c.readJSON("messages.json")
+	t, ok := m[messageID]
 	return t, ok && t != ""
 }
 
@@ -270,7 +276,10 @@ func (c cache) rememberMessages(pairs map[string]string) error {
 	if len(pairs) == 0 || c.dir == "" {
 		return nil
 	}
-	m := c.readJSON("messages.json")
+	m, err := c.readJSON("messages.json")
+	if err != nil {
+		return err // writing back would drop every pair that was not read
+	}
 	changed := false
 	for id, thr := range pairs {
 		if id != "" && thr != "" && m[id] != thr {

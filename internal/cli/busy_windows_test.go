@@ -173,3 +173,36 @@ func TestEnrolOutlastsReaderOfConfig(t *testing.T) {
 		t.Fatalf("profiles: %+v %v", cfg.Profiles, err)
 	}
 }
+
+// The cache is written back whole, so a read that gave up must not end in a
+// file with only the new message.
+func TestRememberMessagesKeepsBusyCache(t *testing.T) {
+	ch := cache{dir: filepath.Join(t.TempDir(), "private")}
+	if err := ch.rememberMessages(map[string]string{"a": "thr_a"}); err != nil {
+		t.Fatal(err)
+	}
+	h := openExclusive(t, filepath.Join(ch.dir, "messages.json"))
+	var waited time.Duration
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			windows.CloseHandle(h)
+		}
+	}
+	var waits *[]time.Duration
+	waits = onBusy(t, func(attempt int) {
+		// Past the limit of the read, so this wait is the replacement's.
+		if waited += (*waits)[attempt-1]; waited > 500*time.Millisecond {
+			release()
+		}
+	})
+	err := ch.rememberMessages(map[string]string{"b": "thr_b"})
+	release()
+	if err == nil {
+		t.Error("an unread cache was reported as updated")
+	}
+	if thread, _ := ch.threadOf("a"); thread != "thr_a" {
+		t.Error("remembering one message dropped the others")
+	}
+}

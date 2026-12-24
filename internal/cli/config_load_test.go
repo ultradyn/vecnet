@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -42,5 +43,41 @@ func TestLoadConfigTellsReadFromParseErrors(t *testing.T) {
 				t.Errorf("%s: the error quotes the file: %v", name, e)
 			}
 		}
+	}
+}
+
+// The cache is read, added to and written back whole. One that cannot be read
+// is left as it is; one that is missing or damaged starts anew.
+func TestRememberMessagesKeepsUnreadableCache(t *testing.T) {
+	ch := cache{dir: t.TempDir()}
+	path := filepath.Join(ch.dir, "messages.json")
+	remember := func(id string) error { return ch.rememberMessages(map[string]string{id: "thr_" + id}) }
+	if err := remember("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := remember("b"); err != nil {
+		t.Fatal(err)
+	}
+	if thread, _ := ch.threadOf("b"); thread != "thr_b" {
+		t.Fatalf("a damaged cache was not replaced: %q", thread)
+	}
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return // no mode bits stop this user; busy_windows_test.go has its own case
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	err := remember("c")
+	if cerr := os.Chmod(path, 0o600); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name the cache: %v", err)
+	}
+	if thread, _ := ch.threadOf("b"); thread != "thr_b" {
+		t.Error("remembering one message dropped the others")
 	}
 }
