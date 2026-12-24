@@ -20,6 +20,7 @@ func hookTestEnv(t *testing.T) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ExtendHookBudget(t)
 	if err := cliFixtureMkdirAll(filepath.Join(d, "home"), 0700); err != nil {
 		t.Fatal(err)
 	}

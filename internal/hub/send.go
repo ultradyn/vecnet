@@ -384,9 +384,12 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 		ok := found && mThr == thr.ID
 		if found && thr.isNew {
 			// A new thread may point at a message in another thread the
-			// sender can see (PROTOCOL §7).
-			if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
-				return nil, false, nil, err
+			// sender can see (PROTOCOL §7); the operator sees them all.
+			ok = snd.kind == "operator"
+			if !ok {
+				if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
+					return nil, false, nil, err
+				}
 			}
 		}
 		if !ok {
@@ -417,21 +420,25 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 
 	// Loop control (PROTOCOL §2.2 step 5, §6, §16.1): depth, max_depth and
 	// expiry, then the thread budget. A cut is counted, audited and
-	// committed; the send writes nothing else.
+	// committed, and uses up the sender's sends_per_min like a stored message
+	// (§16.2); the send writes nothing else.
 	loop, apiErr := h.buildLoopSnapshot(snapshot, parent, snd.peer, snd.kind, req, nowT)
 	var cutNotify []string
 	if apiErr == nil {
-		if apiErr, err = h.checkBudget(ctx, tx, thr, nowT); err != nil {
+		if apiErr, cutNotify, err = h.checkBudget(ctx, tx, thr, nowT); err != nil {
 			return nil, false, nil, err
-		}
-		if apiErr != nil {
-			cutNotify = thr.participants
 		}
 	}
 	if apiErr != nil {
 		if err := h.countCut(ctx, tx, CounterLoopCut, snd.peer, []string{thr.ID},
-			map[string]any{"reason": apiErr.Code}); err != nil {
+			map[string]any{"reason": apiErr.Code, "message_count": thr.MessageCount}); err != nil {
 			return nil, false, nil, err
+		}
+		// buildLoopSnapshot also refuses a bad expires_at, which is no loop cut.
+		if apiErr.Code != "invalid_value" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO reaction_ops(peer_id, at) VALUES (?, ?)`, snd.peer, now); err != nil {
+				return nil, false, nil, fmt.Errorf("hub: count refused send: %w", err)
+			}
 		}
 		return nil, false, cutNotify, &cutError{apiErr}
 	}

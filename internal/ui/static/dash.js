@@ -7,7 +7,7 @@ import { activityAction } from './activity-model.js';
 import { blockedLine, cutSummary } from './dash-model.js';
 import { filterPeers, readPeerFilters, savePeerFilters } from './peers-model.js';
 import { principalRows } from './principals-model.js';
-import { chip, h, idCopy, idText, peerLink } from './dom.js';
+import { chip, h, idCopy, idText, keepFocus, peerLink, pressOnce, put, redraw, setText } from './dom.js';
 import { closeInvite, inviteButton } from './invite.js';
 import { ago, kindShort, kindTitle, short, title as threadTitle, when } from './format.js';
 import * as subs from './subs.js';
@@ -65,7 +65,7 @@ export function mount(root, ctx) {
   const filters = { ...readPeerFilters(storage), q: ctx.query?.get('q') || '', kind: '', presence: '', sort: 'recent', limit: browse ? 50 : 10 };
   const nowMs = () => store.hubNow();
   const age = iso => ago(iso, nowMs());
-  const time = iso => h('time', { text: when(iso, nowMs()), title: iso || '' });
+  const time = iso => h('time', { 'data-live': true, text: when(iso, nowMs()), title: iso || '' });
 
   const res = {
     activity: store.resource('dashboard-activity', async () => {
@@ -202,25 +202,26 @@ export function mount(root, ctx) {
     const presence = {};
     for (const p of res.peers.get()?.peers || []) if (!p.disabled && !p.archived_at) presence[p.peer.presence || 'unknown'] = (presence[p.peer.presence || 'unknown'] || 0) + 1;
     const tile = (href, label, value, detail) => h('a', { class: 'dash-kpi', href }, h('span', { text: label }), h('strong', { text: value }), h('span', { text: detail }));
-    kpis.replaceChildren(
+    redraw(kpis, [
       tile('#peers', 'Peers', `${activity?.active_peers ?? '—'} sent`, `in last hour · ${peers} enabled · ` + Object.entries(presence).map(([k, v]) => `${v} ${k}`).join(', ')),
       tile('#threads', 'Threads', stats ? String(stats.active_24h) : '—', stats ? `active in 24 h · ${stats.open} open · ${stats.archived} archived` : res.stats.error() ? 'Thread totals unavailable' : 'Loading thread totals…'),
-      tile('#inbox', 'Needs attention', String(attention), `${cuts?.total ?? '—'} loop cuts in 24 h`));
+      tile('#inbox', 'Needs attention', String(attention), `${cuts?.total ?? '—'} loop cuts in 24 h`)]);
     const clear = health && dead && cuts && !attention && !cuts.total && !res.health.error() && !res.dead.error() && !res.cuts.error();
     clearLine.hidden = !clear;
     for (const key of ['health', 'dead', 'loop']) sections[key].el.hidden = !!clear;
   }
 
   // fill renders one section from its resource: its own error, then whatever
-  // it last loaded, or a loading line before the first answer.
-  function fill(key, r, label, draw) {
+  // it last loaded, or a loading line before the first answer. The peers
+  // section keeps its own nodes; redraw keeps the others' while they show the
+  // same, so a reload leaves focus and selected text alone.
+  function fill(key, r, label, draw, ...focus) {
     const s = sections[key], value = r.get(), err = r.error();
-    const kids = [];
+    const kids = [], own = [];
     if (err) kids.push(failure(label, err));
-    if (value) kids.push(...draw(value, s));
+    if (value) (key === 'peers' ? own : kids).push(...draw(value, s));
     else if (!err) { kids.push(loading()); s.count.textContent = ''; }
-    for (const old of [...s.body.childNodes]) if (!kids.includes(old)) old.remove();
-    kids.forEach((node, i) => { if (s.body.childNodes[i] !== node) s.body.insertBefore(node, s.body.childNodes[i] || null); });
+    redraw(s.body, kids, own, ...focus);
   }
 
   function renderCounters() {
@@ -232,7 +233,7 @@ export function mount(root, ctx) {
     }
     const keys = [...COUNTERS.filter(k => Object.hasOwn(value, k)), ...Object.keys(value).filter(k => !COUNTERS.includes(k)).sort()];
     counterLine.className = 'dash-counters mono' + (err ? ' bad' : '');
-    counterLine.textContent = 'All-time totals: ' + keys.map(k => (COUNTER_LABELS[k] || k.replace(/_/g, ' ')) + ' ' + value[k]).join(' · ') + (err ? ' · stale: ' + errText(err) : '');
+    setText(counterLine, 'All-time totals: ' + keys.map(k => (COUNTER_LABELS[k] || k.replace(/_/g, ' ')) + ' ' + value[k]).join(' · ') + (err ? ' · stale: ' + errText(err) : ''));
   }
 
   const peerTable = table(['Peer', 'Kind', 'Presence', 'Reachability', 'Credential', 'Routes', 'Quota', 'Location', 'Activity · last hour'], []);
@@ -254,7 +255,10 @@ export function mount(root, ctx) {
     selectFilter('Kind', 'kind', [['', 'All kinds'], ...['session', 'launcher', 'operator', 'dot', 'source', 'grokbot', 'openclaw', 'pagchat-bot'].map(v => [v, v])]),
     selectFilter('Presence', 'presence', [['', 'All presence'], ...['idle', 'working', 'blocked', 'offline', 'unknown', 'n/a'].map(v => [v, v])]),
     selectFilter('Sort peers', 'sort', [['recent', 'Recent activity'], ['name', 'Name']]));
-  const peerMore = h('button', { class: 'btn', text: 'Show more', onclick: () => { filters.limit += 50; render(); } });
+  const peerMore = h('button', { class: 'btn', text: 'Show more', onclick: () => { peerMoreAt = peerRows.size; filters.limit += 50; render(); }, onkeydown: pressOnce });
+  // Once every peer is shown, Show more hands over to the first row it brought.
+  let peerMoreAt = 0;
+  const peersFocus = el => (el === peerMore && peerTable.querySelector('tbody').children[peerMoreAt]?.querySelector('a')) || null;
   const peerFooter = h('a', { class: 'browse-footer', href: '#peers' });
   const peerEmpty = none('');
   function drawPeers(value, s) {
@@ -281,37 +285,25 @@ export function mount(root, ctx) {
       const presenceAge = p.presence === 'n/a' ? '' : p.presenceAt ? age(p.presenceAt) : 'never reported';
       const reachSub = [p.via, p.seen ? age(p.seen) : ''].filter(Boolean).join(', ');
       const mark = p.archivedAt ? chip('archived', 'bad') : (p.disabled ? chip('disabled', 'bad') : null);
-      const row = peerRows.get(p.id) || h('tr');
+      const row = peerRows.get(p.id) || h('tr', { 'data-row': p.id });
       row.className = p.disabled || p.archivedAt ? 'off' : '';
-      const cells = h('tr', null,
+      redraw(row, [
         h('td', null, peerLink(p.id, p.name, { cls: 'pn' }), mark ? [' ', mark] : null, idCell(p.id, 'peer id'), p.kind === 'launcher' && !p.disabled && !p.archivedAt ? h('a', { class: 'sub', href: '#peer/' + p.id, text: 'Launch job →' }) : null),
         h('td', null, h('span', { class: 'pill', title: kindTitle(p.kind) }, h('i', { class: 'kd k-' + p.kind }), kindShort(p.kind))),
         h('td', null, h('span', { class: 'pill' }, h('i', { class: 'pd ' + p.presence.replace('/', '') }), p.presence),
-          h('span', { class: 'sub mono', text: presenceAge })),
+          h('span', { class: 'sub mono', 'data-live': true, text: presenceAge })),
         h('td', null, h('span', { class: 'pill' }, h('i', { class: 'rch ' + p.reach }), p.reach),
-          h('span', { class: 'sub mono', text: reachSub })),
+          h('span', { class: 'sub mono', 'data-live': true, text: reachSub })),
         h('td', { class: 'cred ' + p.credential, text: p.credential }),
         h('td', { class: 'mono sm', text: p.hosts.length ? p.hosts.join(', ') : 'none' }),
         h('td', { class: 'mono sm', text: p.quota }),
-        h('td', { class: 'mono sm', text: p.location }));
-      const activityCell = peerActivityCell(p.id);
-      if (activityCell.parentNode !== row) row.append(activityCell);
-      for (const old of [...row.children]) if (old !== activityCell) old.remove();
-      for (const cell of [...cells.children]) row.insertBefore(cell, activityCell);
+        h('td', { class: 'mono sm', text: p.location }),
+      ], [peerActivityCell(p.id)]);
       peerRows.set(p.id, row);
       return row;
     });
     const body = peerTable.querySelector('tbody');
-    const focused = globalThis.document.activeElement;
-    const focusedChart = [...peerCharts.values()].some(view => view.chart.el.querySelector('svg') === focused) ? focused : null;
-    for (const old of [...body.children]) if (!nextRows.includes(old)) old.remove();
-    nextRows.forEach((row, i) => {
-      if (body.children[i] === row) return;
-      if (body.moveBefore && row.parentNode === body) body.moveBefore(row, body.children[i] || null);
-      else body.insertBefore(row, body.children[i] || null);
-    });
-    // Native insertBefore can blur a surviving focused plot when rows reorder.
-    if (focusedChart?.isConnected && document.activeElement !== focusedChart) focusedChart.focus({ preventScroll: true });
+    keepFocus(body, () => put(body, nextRows));
     return [peerToolbar, rows.length ? peerTableWrap : peerEmpty, browse ? peerMore : peerFooter];
   }
 
@@ -339,12 +331,12 @@ export function mount(root, ctx) {
     if (!rows.length) return [none('No open threads yet.'), footer];
     return [table(['Thread', 'Participants', 'Messages', 'Budget left', 'Last activity', 'Cut'], rows.map(r => {
       const t = r.thread || {}, parts = t.participants || [];
-      return h('tr', null,
+      return h('tr', { 'data-row': t.thread_id },
         h('td', null, h('a', { href: '#thread/' + t.thread_id, class: 'tl' + (t.title ? '' : ' un'), text: threadTitle(t, ctx.me, peerName) }), idCell(t.thread_id, 'thread id')),
         h('td', null, h('span', { text: String(parts.length) }), h('span', { class: 'sub' }, parts.flatMap((id, i) => [i ? ', ' : '', peerCell(id)]))),
         h('td', { text: String(t.message_count ?? 0) }),
         h('td', { text: t.budget_remaining === null || t.budget_remaining === undefined ? 'unlimited' : String(t.budget_remaining), class: t.budget_remaining === 0 ? 'bad' : null }),
-        h('td', { text: age(r.last_message_at), title: r.last_message_at || '' }),
+        h('td', { 'data-live': true, text: age(r.last_message_at), title: r.last_message_at || '' }),
         h('td', null, r.cut ? h('span', { class: 'bad', text: r.cut.reason, title: r.cut.at }) : ''));
     })), footer];
   }
@@ -358,15 +350,15 @@ export function mount(root, ctx) {
       h('h3', null, 'Blocked on delivery ', h('span', { class: 'n', text: String(blocked.length) })),
       h('p', { class: 'note', text: 'A peer’s queue for a thread waits behind a delivery under retry, while its other threads flow (PROTOCOL §16.4).' }),
       blocked.length
-        ? h('ul', { class: 'blocked' }, blocked.map(b => h('li', null,
+        ? h('ul', { class: 'blocked' }, blocked.map(b => h('li', { 'data-row': b.delivery_id },
           h('span', { text: blockedLine(b, names) }),
-          b.next_attempt_at ? h('span', { class: 'sub mono', text: 'next attempt ' + when(b.next_attempt_at, nowMs()), title: b.next_attempt_at }) : null,
+          b.next_attempt_at ? h('span', { class: 'sub mono', 'data-live': true, text: 'next attempt ' + when(b.next_attempt_at, nowMs()), title: b.next_attempt_at }) : null,
           h('a', { class: 'sub', href: '#thread/' + b.thread_id, text: 'open thread' }))))
         : none('Nothing blocked.'),
       h('h3', null, 'Failed ', h('span', { class: 'n', text: String(failed.length) })),
       h('p', { class: 'note', text: 'Failed deliveries are final: the protocol does not retry them.' }),
       failed.length
-        ? table(['Delivery', 'To', 'Thread', 'Status', 'Error', 'When'], failed.map(f => h('tr', null,
+        ? table(['Delivery', 'To', 'Thread', 'Status', 'Error', 'When'], failed.map(f => h('tr', { 'data-row': f.delivery_id },
           h('td', null, idCell(f.delivery_id, 'delivery id')),
           h('td', null, peerCell(f.recipient)),
           h('td', null, threadLink(f.thread_id)),
@@ -382,7 +374,7 @@ export function mount(root, ctx) {
     s.count.textContent = String(rows.length);
     const note = h('p', { class: 'note' }, 'Read-only here. ', h('a', { href: '#inbox', text: 'Act on these in Inbox' }), '.');
     if (!rows.length) return [note, none('No dead letters.')];
-    return [note, table(['Delivery', 'To', 'Thread', 'Attempts', 'Status', 'Error', 'When'], rows.map(d => h('tr', null,
+    return [note, table(['Delivery', 'To', 'Thread', 'Attempts', 'Status', 'Error', 'When'], rows.map(d => h('tr', { 'data-row': d.delivery_id },
       h('td', null, idCell(d.delivery_id, 'delivery id')),
       h('td', null, peerCell(d.recipient)),
       h('td', null, threadLink(d.thread_id)),
@@ -405,20 +397,25 @@ export function mount(root, ctx) {
     s.count.textContent = entries.length + (audit.page ? ' historical' : ' newest') + ', no bodies or secrets';
     const out = [];
     out.push(entries.length
-      ? h('div', { class: 'audit mono' }, entries.map(e => h('div', { class: 'ln' },
-        h('time', { class: 't', text: when(e.at, nowMs()), title: e.at }),
+      ? h('div', { class: 'audit mono' }, entries.map(e => h('div', { class: 'ln', 'data-row': e.id },
+        h('time', { class: 't', 'data-live': true, text: when(e.at, nowMs()), title: e.at }),
         h('span', { class: 'actor' }, peerLink(e.actor, peerName(e.actor))),
         h('span', { class: 'act', text: e.action }),
         h('span', { class: 't' }, (e.target_ids || []).map(id => idText(id, 'tg'))))))
       : none('No audit entries.'));
     if (audit.err) out.push(h('p', { class: 'err', text: 'Could not load audit entries: ' + errText(audit.err) }));
     if (audit.busy) out.push(h('p', { role: 'status', text: 'Loading ' + audit.busy + ' entries…' }));
+    const step = (text, disabled, onclick, cls = '') => h('button', { type: 'button', class: 'btn' + cls, disabled, text, onclick, onkeydown: pressOnce });
     out.push(
-      h('button', { type: 'button', class: 'btn older', disabled: !next || !!audit.busy, text: 'Older', onclick: loadOlder }),
-      h('button', { type: 'button', class: 'btn', disabled: !audit.trail.length && !audit.busy, text: 'Newer', onclick: loadNewer }),
-      h('button', { type: 'button', class: 'btn', disabled: !audit.page && !audit.busy, text: 'Latest', onclick: latestAudit }));
+      step('Older', !next || !!audit.busy, loadOlder, ' older'),
+      step('Newer', !audit.trail.length && !audit.busy, loadNewer),
+      step('Latest', !audit.page && !audit.busy, latestAudit));
     return out;
   }
+
+  // At either end of the trail a button disables itself: a working one takes
+  // the focus.
+  const auditFocus = el => (el.localName === 'button' && [...sections.audit.body.querySelectorAll('button')].find(b => !b.disabled)) || null;
 
   function latestAudit() {
     if (!audit.alive) return;
@@ -472,7 +469,7 @@ export function mount(root, ctx) {
     if (!audit.alive) return;
     renderCounters();
     renderOverview();
-    fill('peers', res.peers, 'Peers', drawPeers);
+    fill('peers', res.peers, 'Peers', drawPeers, peersFocus);
     renderActivity();
     const pv = res.principals.get();
     sections.principals.el.hidden = browse || !res.principals.error() && !principalRows(pv && pv.principals).length;
@@ -481,11 +478,22 @@ export function mount(root, ctx) {
     fill('health', res.health, 'Delivery health', drawHealth);
     fill('dead', res.dead, 'Dead letters', drawDead);
     fill('loop', res.cuts, 'Loop control', drawLoop);
-    fill('audit', res.audit, 'Audit tail', drawAudit);
+    fill('audit', res.audit, 'Audit tail', drawAudit, auditFocus, !!audit.busy);
   }
 
   render();
-  const offs = Object.values(res).map(r => r.subscribe(render));
+  // The store also tells when a load starts and ends. Only the activity panel
+  // shows that; for the rest, a draw is due once the answer or error is new.
+  const offs = Object.values(res).map(r => {
+    const state = () => [r.get(), r.error(), r === res.activity && r.loading()];
+    let drawn = state();
+    return r.subscribe(() => {
+      const now = state();
+      if (now.every((v, i) => v === drawn[i])) return;
+      drawn = now;
+      render();
+    });
+  });
   const timer = setInterval(() => { for (const r of Object.values(res)) r.reload(); }, RELOAD_MS);
   // The thread list follows the activity feed (PROTOCOL §2.13) between reloads.
   if (ctx.activity) {

@@ -13,6 +13,13 @@ var SpillPreview = spillPreview
 // finished (delivered, dropped or out of retries).
 func (h *Hub) WaitNotifies() { h.notifyWG.Wait() }
 
+// NotifyRoutesBusy is how many notification routes hold a slot.
+func (h *Hub) NotifyRoutesBusy() int {
+	h.notifyMu.Lock()
+	defer h.notifyMu.Unlock()
+	return len(h.notifyBusy)
+}
+
 // NewPreferences exposes newPreferences, including installed gated adapters,
 // to the external hub_test package.
 func NewPreferences(db *store.DB, cfg Config, now func() time.Time, installed ...string) (*Preferences, error) {
