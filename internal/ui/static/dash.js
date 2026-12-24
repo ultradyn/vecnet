@@ -479,7 +479,18 @@ export function mount(root, ctx) {
   }
 
   render();
-  const offs = Object.values(res).map(r => r.subscribe(render));
+  // The store also tells when a load starts and ends. Only the activity panel
+  // shows that; for the rest, a draw is due once the answer or error is new.
+  const offs = Object.values(res).map(r => {
+    const state = () => [r.get(), r.error(), r === res.activity && r.loading()];
+    let drawn = state();
+    return r.subscribe(() => {
+      const now = state();
+      if (now.every((v, i) => v === drawn[i])) return;
+      drawn = now;
+      render();
+    });
+  });
   const timer = setInterval(() => { for (const r of Object.values(res)) r.reload(); }, RELOAD_MS);
   // The thread list follows the activity feed (PROTOCOL §2.13) between reloads.
   if (ctx.activity) {

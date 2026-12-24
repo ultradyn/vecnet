@@ -120,6 +120,18 @@ test('an audit button that its own press disables hands focus to one that still 
   });
 });
 
+test('a dashboard reload draws once for each answer', async () => {
+  await page(mountDash, {}, async ({ reload, at }) => {
+    const create = document.createElement; let drawn = 0;
+    document.createElement = tag => { if (tag === 'thead') drawn++; return create(tag); };
+    const input = at('#d-peers', 'input').find(i => i.getAttribute('aria-label') === 'Show disabled');
+    input.on.change({ target: { checked: false } }); const once = drawn; assert.ok(once > 0);
+    drawn = 0; await reload();
+    // Eleven resources, plus the start and end of the activity load, which it shows.
+    assert.ok(drawn <= 13 * once, `${drawn / once} draws`);
+  });
+});
+
 test('a peer page reload or age tick leaves its nodes alone; a change keeps focus', async () => {
   const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
   await page(mountPeer, extra, async ({ root, data, clock, every, reload, at }) => {

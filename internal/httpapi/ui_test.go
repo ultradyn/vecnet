@@ -66,7 +66,7 @@ import (
 // bytes; next 16 KiB boundary, all files still counted.
 // Raised to 816 KiB on 2026-12-24 for lists that keep focus, depth and armed
 // buttons across live updates (dom.js redraw and keepFocus, about 8 KB),
-// measured at 820,232 bytes; next 16 KiB boundary, all files still counted.
+// measured at 821,981 bytes; next 16 KiB boundary, all files still counted.
 const uiMaxBytes = 816 << 10
 
 var (
