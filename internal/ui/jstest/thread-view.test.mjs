@@ -104,9 +104,11 @@ test('a thread that cannot be loaded says so, and the retry that works replaces 
 });
 
 // The value lands while its load still counts as running, so the end of the
-// first load is news although no value changes with it.
+// first load is news although no value changes with it. The history answers
+// last here: anything after it would draw again and hide a missed end.
 test('a thread with no messages stops loading when its first load ends', async t => {
-  const v = await view(t, { messages: [] });
+  const v = await view(t, { messages: [], extra: { messages: async () => { for (let i = 0; i < 5; i++) await turn(); return { messages: [], next_after: null, hosted_blobs: {}, blob_states: {} }; } } });
+  assert.ok(v.ctx.threads.get());
   assert.doesNotMatch(v.list.textContent, /Loading/);
 });
 
