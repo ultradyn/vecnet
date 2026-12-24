@@ -43,11 +43,12 @@ test('real Go discovery and every scheduled command execute all roots exactly on
   const shim=path.join(cwd,'shim');await mkdir(shim);
   if(process.platform!=='win32')await writeFile(path.join(shim,'go'),'#!/bin/sh\necho unexpected-go-driver >&2\nexit 99\n',{mode:0o755});
 
-  const passed = [], executions = [], homes = new Set();
+  const passed = [], executions = [], homes = new Set(), hints = [];
   for (let lane = 0; lane < lanes; lane++) for (let group = 0; group < 4; group++) {
     const output = execFileSync(process.execPath,[suite,'go',String(lane),String(group)],{cwd,encoding:'utf8',timeout:45000,env:{...env,GITHUB_ACTIONS:'true',PATH:shim+path.delimiter+process.env.PATH},maxBuffer:4*1024*1024});
     for(const line of output.split('\n')) { if(line.startsWith('{')) { const e=JSON.parse(line); const m=e.Output?.match(/PRIVATE_HOME=(.+)\n/); if(m)homes.add(m[1]); } }
     executions.push(...output.split('\n').filter(line => line.startsWith('ci-package ')));
+    hints.push(...output.split('\n').filter(line => line.includes('Go timing hints:')));
     for (const line of output.split('\n')) {
       if (!line.startsWith('{')) continue;
       const event = JSON.parse(line);
@@ -55,6 +56,8 @@ test('real Go discovery and every scheduled command execute all roots exactly on
     }
   }
   assert.ok(homes.size>lanes*4,'multiple private packet processes per partition');
+  // No fixture root has a hint: one warning for the platform, and no failure.
+  assert.deepEqual(hints,['::warning::Go timing hints: 404 of 404 roots (100.0%) have none; most in ci-fixture (403). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md']);
   for(const home of homes)await assert.rejects(stat(home),{code:'ENOENT'});
   assert.deepEqual(passed.sort(), [...roots, 'FuzzSeed', 'Example', 'TestSmall'].sort());
   assert.equal(executions.filter(line=>line.includes('pkg=ci-fixture/empty ')).length,1,'no-test package scheduled exactly once');
