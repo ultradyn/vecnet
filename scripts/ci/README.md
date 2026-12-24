@@ -325,8 +325,9 @@ default; `cache-mode: write` lifts that, and is safe only while those rules hold
 checkout lists differ from the restore steps in `release.yml`. Change both files
 together.
 
-One set of seven entries takes about 1.5 GB, and a master commit that changes Go
-source adds a set. GitHub keeps 10 GB per repository and deletes the entries
+One set of seven entries takes about 1.2 GB (measured for Windows x64: 200 MB for
+`tests`, 159 MB for `target`), and a master commit that changes Go source adds a
+set. GitHub keeps 10 GB per repository and deletes the entries
 that were used longest ago first; it also deletes any entry unused for 7 days.
 Restores take the newest match, so the old sets go first. A miss still runs
 every cold dependency and compilation stage. Reuse replaces no build, compile,
