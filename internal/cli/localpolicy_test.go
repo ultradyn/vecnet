@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +46,31 @@ func localPolicyVersion(t *testing.T, version string) {
 	t.Cleanup(func() { localVersion = previous })
 }
 
+// localPolicySetup repeats a setup step that ran past the fixed two seconds of
+// an inventory update, which then changed nothing.
+func localPolicySetup(t *testing.T, step func() error) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; {
+		err := step()
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func localPolicyRegister(t *testing.T, a *app, path, version string) {
+	t.Helper()
+	localPolicySetup(t, func() error { return a.registerLocalArtifact(path, "codex-hooks", version, time.Now()) })
+}
+
+func localPolicyObserve(t *testing.T, a *app) {
+	t.Helper()
+	localPolicySetup(t, func() error { _, err := a.observeLocalProject("v1", time.Now()); return err })
+}
+
 // localPolicyHook registers a hook file as another copy's installation.
 func localPolicyHook(t *testing.T, a *app, root, version string) string {
 	t.Helper()
@@ -52,9 +78,7 @@ func localPolicyHook(t *testing.T, a *app, root, version string) string {
 	if err := cliFixtureWriteFile(path, []byte(localPolicyHooks), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.registerLocalArtifact(path, "codex-hooks", version, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyRegister(t, a, path, version)
 	return path
 }
 
@@ -157,9 +181,7 @@ func localPolicySharedHook(t *testing.T, a *app, root, hooks, first, second stri
 	for _, row := range []struct{ root, version string }{{root, first}, {other, second}} {
 		worker := *a
 		worker.localProjectRoot = row.root
-		if err := worker.registerLocalArtifact(path, "codex-hooks", row.version, time.Now()); err != nil {
-			t.Fatal(err)
-		}
+		localPolicyRegister(t, &worker, path, row.version)
 	}
 	return path, other
 }
@@ -373,9 +395,7 @@ func TestBackgroundRepairLeavesHooksOfAnotherCopyOfThisVersion(t *testing.T) {
 	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyRegister(t, a, path, localSoftwareVersion())
 	if err := localPolicyBackground(t, a); err != nil {
 		t.Fatal(err)
 	}
@@ -743,9 +763,7 @@ func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
 			if err := cliFixtureWriteFile(path, []byte(tc.hooks), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.registerLocalArtifact(path, "codex-hooks", "0.2.8", time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			localPolicyRegister(t, a, path, "0.2.8")
 			localPolicyVersion(t, "0.2.9")
 			localPolicyWorktree(t)
 			localPolicyBudget(t)
@@ -792,9 +810,7 @@ func TestRepairFromSharedTemporaryDirectoryLeavesHooks(t *testing.T) {
 	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.registerLocalArtifact(path, "codex-hooks", "0.2.9", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyRegister(t, a, path, "0.2.9")
 	localPolicyVersion(t, "0.3.0")
 	localPolicyTemporary(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -978,9 +994,7 @@ func TestRepairReportsHooksThatCallMissingExecutable(t *testing.T) {
 			if err := cliFixtureWriteFile(path, []byte(missing), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.registerLocalArtifact(path, "codex-hooks", tc.installed, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			localPolicyRegister(t, a, path, tc.installed)
 			localPolicyVersion(t, "0.2.9")
 			localPolicyBudget(t)
 			if tc.change != nil {
@@ -1008,17 +1022,13 @@ func TestRepairReportsHooksThatCallMissingExecutable(t *testing.T) {
 
 func TestRepairDropsDeletedProjectWithoutArtifacts(t *testing.T) {
 	a, _, home := localRegistryFixture(t)
-	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyObserve(t, a)
 	gone := filepath.Join(filepath.Dir(home), "gone")
 	if err := cliFixtureMkdir(gone, 0700); err != nil {
 		t.Fatal(err)
 	}
 	a.localProjectRoot = gone
-	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyObserve(t, a)
 	a.localProjectRoot = ""
 	if err := os.Remove(gone); err != nil {
 		t.Fatal(err)
@@ -1047,9 +1057,7 @@ func TestRepairKeepsUnreadableProjectWithoutArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.localProjectRoot = root
-	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyObserve(t, a)
 	a.localProjectRoot = ""
 	if err := os.Chmod(parent, 0); err != nil {
 		t.Fatal(err)
@@ -1091,9 +1099,7 @@ func TestRepairListsMissingProjectWithoutFailing(t *testing.T) {
 		t.Fatalf("missing project not kept for its return: %#v %v", projects, err)
 	}
 	// A failure in a project that exists still fails the repair.
-	if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyObserve(t, a)
 	localPolicyHook(t, a, root, localSoftwareVersion())
 	if err := os.Remove(filepath.Join(root, "hooks.json")); err != nil {
 		t.Fatal(err)
@@ -1260,9 +1266,7 @@ func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.registerLocalArtifact(path, "codex-hooks", "0.3.0", time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	localPolicyRegister(t, a, path, "0.3.0")
 	enroll := func() []byte {
 		t.Helper()
 		intent := prepareEnrollmentFixture(t, a, "p")
@@ -1280,9 +1284,7 @@ func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 		t.Fatalf("enrollment replaced hooks of a newer build: %s", raw)
 	}
 	t.Run("worktree build", func(t *testing.T) {
-		if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
-			t.Fatal(err)
-		}
+		localPolicyRegister(t, a, path, localSoftwareVersion())
 		localPolicyWorktree(t)
 		if raw := enroll(); !bytes.Equal(raw, before) {
 			t.Fatalf("enrollment pointed working hooks at a build that will disappear: %s", raw)
