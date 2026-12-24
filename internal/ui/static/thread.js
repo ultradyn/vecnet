@@ -632,8 +632,17 @@ export function mount(root, ctx) {
     return { ...draft, prio: S.prio };
   }
 
+  // drawn is what the last draw read from the store. The store notifies as a
+  // load starts, lands and ends; news() is false when that changed nothing here.
+  let drawn = [];
+  const sources = () => [history.get(), history.error(), detail.get(), detail.error(), matrix.get(), matrix.error(),
+    ctx.threads.get(), ctx.threads.error(), ctx.peers.get(), history.loading() && !msgs().length];
+  const news = () => sources().some((v, i) => v !== drawn[i]);
+  const redraw = () => { if (news()) render(); };
+
   function render() {
     if (gone) return;
+    drawn = sources();
     const t = thread(), all = msgs(), d = detail.get();
     const dead = !history.get() && history.error() && history.error().code === 'unknown_thread';
     comp.hidden = !!dead;
@@ -719,6 +728,7 @@ export function mount(root, ctx) {
   // explicit dismissal ('') survives reloads as well as renders.
   let loaded;
   const onHistory = () => {
+    if (history.get() === loaded && !news()) return;
     if (history.get() !== loaded) {
       loaded = history.get();
       const list = msgs();
@@ -739,7 +749,7 @@ export function mount(root, ctx) {
   window.addEventListener('focus', onActive);
   window.addEventListener('blur', onActive);
   const timer = setInterval(tick, 1000);
-  const off = [history.subscribe(onHistory), detail.subscribe(render), matrix.subscribe(render), ctx.threads.subscribe(render), ctx.peers.subscribe(render)];
+  const off = [history.subscribe(onHistory), detail.subscribe(redraw), matrix.subscribe(redraw), ctx.threads.subscribe(redraw), ctx.peers.subscribe(redraw)];
   // The inbox head's per-thread count shows or hides Mark thread read.
   let readShown = null;
   if (ctx.inboxHead) off.push(ctx.inboxHead.subscribe(() => {
