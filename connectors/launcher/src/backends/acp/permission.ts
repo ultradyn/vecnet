@@ -12,7 +12,9 @@ const words = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 &&
 function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string[] } | undefined {
   const given = [raw.command, raw.CommandLine, raw.argv].filter(v => v !== undefined && v !== null);
   if (!given.length) return;
-  const [first] = given, same = given.every(v => (words(v) ? v.join(' ') : v) === (words(first) ? first.join(' ') : first));
+  // Two forms are the same command only when joining the words loses nothing.
+  const text = (v: unknown) => words(v) && !v.some(word => !word || /\s/.test(word)) ? v.join(' ') : v;
+  const [first] = given, same = given.every(v => text(v) === text(first));
   if (!same || !(words(first) || typeof first === 'string' && first.trim())) return {};
   const args = raw.args ?? [];
   if (Array.isArray(args) && !args.length) return words(first) ? { argv: first } : { line: first as string };

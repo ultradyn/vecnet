@@ -58,7 +58,7 @@ test('ACP keeps command arguments, and claims no command it cannot fully read', 
   for (const args of [[], null, undefined]) assert.deepEqual(mapped({ command: 'git status', args }), { command: { line: 'git status' }, fidelity: 'line' });
   for (const raw of [{ command: 'rm', args: '-rf /' }, { command: 'rm', args: ['-rf', 1] }, { command: 'rm', args: { 0: '-rf' } }, { command: ['rm', 1] }, { command: [] }, { command: { line: 'rm' } }, { command: ' ' },
     // Two different commands: showing one would hide the other.
-    { command: 'ls', CommandLine: 'reboot' }, { command: 'ls', argv: ['reboot'] }]) {
+    { command: 'ls', CommandLine: 'reboot' }, { command: 'ls', argv: ['reboot'] }, { command: 'rm a b', argv: ['rm', 'a b'] }]) {
     assert.deepEqual(mapped(raw), { command: {}, fidelity: 'none' }, JSON.stringify(raw));
   }
   assert.deepEqual(mapped({ command: 'git status', argv: ['git', 'status'] }), { command: { line: 'git status' }, fidelity: 'line' });
