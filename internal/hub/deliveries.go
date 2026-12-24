@@ -213,6 +213,9 @@ type StopCause struct{ By time.Time }
 
 func (StopCause) Error() string { return "the hub is stopping" }
 
+// Unwrap makes a request cut off by the stop count as canceled (EgressErr).
+func (StopCause) Unwrap() error { return context.Canceled }
+
 const (
 	// settleGrace is how long the outcome of an attempt may still take to store
 	// once the attempt was cancelled without a StopCause.
