@@ -202,7 +202,7 @@ func (a *app) storeClaudeEnrollment(r claudeEnrollment) error {
 				}
 			}
 			if oldest < 0 {
-				return usageErr(fmt.Sprintf("all %d saved claude enrollments are unfinished; run `vecnet repair` to finish them, then enrol again", claudeEnrollmentsMax))
+				return usageErr(fmt.Sprintf("all %d saved claude enrollments are unfinished; run `vecnet repair` in a terminal outside Claude Code to finish them, then enrol again", claudeEnrollmentsMax))
 			}
 			doc.Enrollments = slices.Delete(doc.Enrollments, oldest, oldest+1)
 		}
