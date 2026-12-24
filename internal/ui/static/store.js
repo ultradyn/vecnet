@@ -250,7 +250,8 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
     let after, first = true, owed, backoff = BACKOFF_FIRST, quietUntil = 0, gap = 0;
     let unshown; // { cursor, rs }: snapshots not all loaded, and the ack they hold, if any
     const accepting = new Set(); // thread tags of delivery events no paid ack covers yet
-    const waiting = () => [...live].filter(r => r.afterAck && accepting.has(r.tag));
+    const unpaid = () => [...live].filter(r => accepting.has(r.tag));
+    const waiting = () => unpaid().filter(r => r.afterAck);
     let skipped = false; // a batch left waiting() out and nothing has loaded them since
     while (!aborted()) {
       try {
@@ -266,7 +267,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (owed) {
           await api.ack(owed);
           owed = undefined;
-          const late = waiting().length > 0, rs = [...live].filter(r => accepting.has(r.tag));
+          const late = waiting().length > 0, rs = unpaid();
           for (const r of rs) if (!r.ignore.includes('ack')) r.mark('ack');
           accepting.clear();
           if (late) { unshown = { rs }; continue; }
@@ -337,7 +338,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (!unshown) setConn('reconnecting');
         // A plain refusal of the ack will not change on retry.
         if (e.status >= 400 && e.status < 500 && e.status !== 429) {
-          if (owed) unshown = { rs: waiting() };
+          if (owed) unshown = { rs: unpaid() };
           owed = undefined;
         }
         await sleep(retryDelay(backoff, random), signal);

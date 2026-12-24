@@ -832,18 +832,20 @@ test('a batch that waits for another snapshot shows its afterAck resource meanwh
 // A loader may ask for a resource that ignored the event, as the thread's
 // matrix does for its history. Nothing else would retry that load.
 test('a load that another resource asked for is retried with the batch, before its ack or the next poll', async () => {
-  for (const [ev, want] of [
+  const refused = new APIError(422, 'invalid_value', 'no');
+  for (const [ev, want, no] of [
     [receipt('thr_1'), ['matrix', 'history 503', 'history', 'ack', 'poll']],
     [delivery('thr_1'), ['history', 'ack', 'matrix', 'history 503', 'history', 'poll']],
+    [delivery('thr_1'), ['history', 'ack', 'matrix', 'history 503', 'history', 'poll'], refused],
   ]) {
     const order = [];
     let bad = 0;
-    const h = hub([{ events: [ev], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], { onAck: () => { order.push('ack'); } });
+    const h = hub([{ events: [ev], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], { onAck: () => { order.push('ack'); if (no) throw no; } });
     const history = h.store.resource('thread:thr_1', async () => { if (bad-- > 0) { order.push('history 503'); throw e503(); } order.push('history'); }, { ignore: ['receipt', 'ack'] });
     h.store.resource('thread:thr_1', async () => { order.push('matrix'); bad = 1; history.reload('delivery'); }, { afterAck: true });
     await h.run();
     await h.store.settled();
-    assert.deepEqual(order.slice(0, want.length), want, ev.type);
+    assert.deepEqual(order.slice(0, want.length), want, ev.type + (no ? ', ack refused' : ''));
   }
 });
 
