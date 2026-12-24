@@ -616,6 +616,9 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// closes: background work is cancelled first, because it may hold the write
 	// lock that the last reachability write needs. Notifications end only now,
 	// so that a send accepted while the server drained still alerts the operator.
+	// They share the write lock with the reachability write: dozens of waiting
+	// reactions after a full drain can use up its time. The next start then
+	// corrects the reachability, but that peer's last_seen stays older.
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	var bg sync.WaitGroup
 	var endBy time.Time

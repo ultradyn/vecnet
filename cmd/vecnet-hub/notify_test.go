@@ -16,14 +16,23 @@ import (
 )
 
 // flakyNotify refuses the first operator notification with a 503 and accepts
-// the rest. ids are the webhook-ids it was sent, in order.
+// the rest after a moment, so that a stop which does not wait for the answer
+// cuts them off. ids are the webhook-ids it answered, in order.
 func flakyNotify(t *testing.T) (url string, ids func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // r.Context ends with the connection only once the body is read
 		mu.Lock()
 		defer mu.Unlock()
+		if len(got) > 0 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if got = append(got, r.Header.Get(webhook.HeaderID)); len(got) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -85,7 +94,7 @@ func alertOperator(t *testing.T, base, opSecret, url string) {
 func wantSentAtStop(t *testing.T, ids []string) {
 	t.Helper()
 	if len(ids) != 2 || ids[0] == "" || ids[0] != ids[1] {
-		t.Fatalf("the receiver got notifications %q, want the refused one once more before the hub stopped", ids)
+		t.Fatalf("the receiver answered notifications %q, want the refused one once more before the hub stopped", ids)
 	}
 }
 
