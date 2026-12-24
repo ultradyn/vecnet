@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/opclient"
@@ -172,4 +175,132 @@ func TestEnableHTTP2PingsLeavesOtherTransportsAlone(t *testing.T) {
 	defer func() { http.DefaultTransport = old }()
 	http.DefaultTransport = http.NewFileTransport(http.Dir(t.TempDir()))
 	enableHTTP2Pings(time.Second, time.Second)
+}
+
+// http2Shipped returns the HTTP/2 settings that a run of the program leaves on
+// the default transport.
+func http2Shipped(t *testing.T) *http.HTTP2Config {
+	t.Helper()
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	tr := new(http.Transport)
+	http.DefaultTransport = tr
+	if code := run([]string{"help"}, new(bytes.Buffer), io.Discard, io.Discard, func(string) string { return "" }); code != 0 {
+		t.Fatalf("help: exit %d", code)
+	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout == 0 {
+		t.Fatal("the program does not turn on HTTP/2 pings")
+	}
+	return tr.HTTP2
+}
+
+// slowUplink sends through a queue that empties at uplinkRate, as the kernel's
+// send buffer does on a slow link. What it receives is not delayed. The queue
+// holds more than the server's 1 MiB window: a Write that blocked would hold the
+// lock a PING waits for, and synctest's clock stands still during a lock wait.
+type slowUplink struct {
+	net.Conn
+	queue  chan []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+const uplinkRate = 16_000 // bytes a second
+
+func newSlowUplink(c net.Conn) *slowUplink {
+	u := &slowUplink{Conn: c, queue: make(chan []byte, 2<<10), closed: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case <-u.closed:
+				return
+			case b := <-u.queue:
+				select {
+				case <-u.closed: // a sleep would outlive the synctest bubble
+					return
+				case <-time.After(time.Duration(len(b)) * time.Second / uplinkRate):
+				}
+				if _, err := u.Conn.Write(b); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return u
+}
+
+func (u *slowUplink) Write(p []byte) (int, error) {
+	sent := 0
+	for sent < len(p) {
+		b := bytes.Clone(p[sent:min(len(p), sent+1<<10)])
+		select {
+		case <-u.closed:
+			return sent, net.ErrClosed
+		case u.queue <- b:
+			sent += len(b)
+		}
+	}
+	return sent, nil
+}
+
+func (u *slowUplink) Close() error {
+	u.once.Do(func() { close(u.closed) })
+	return u.Conn.Close()
+}
+
+// connListener accepts the connections sent on it until it is closed.
+type connListener chan net.Conn
+
+func (l connListener) Accept() (net.Conn, error) {
+	if c, ok := <-l; ok {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+func (l connListener) Close() error { close(l); return nil }
+func (connListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A PING waits behind the upload data already queued, so on a slow uplink a
+// healthy connection answers late.
+func TestSlowUploadOutlivesHTTP2Pings(t *testing.T) {
+	shipped := http2Shipped(t)
+	synctest.Test(t, func(t *testing.T) {
+		const size = 4 << 20
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		ln := make(connListener)
+		srv := &http.Server{Protocols: &protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPut {
+				http.NotFound(w, r) // no capabilities: a hub that stores blobs itself
+				return
+			}
+			n, _ := io.Copy(io.Discard, r.Body)
+			fmt.Fprintf(w, `{"sha256":%q,"size":%d}`, r.Proto, n)
+		})}
+		go srv.Serve(ln)
+		tr := &http.Transport{Protocols: &protocols, HTTP2: shipped, DialContext: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			ln <- server
+			return newSlowUplink(client), nil
+		}}
+		old := http.DefaultTransport
+		http.DefaultTransport = tr
+		defer func() {
+			http.DefaultTransport = old
+			tr.CloseIdleConnections()
+			srv.Close()
+		}()
+
+		start := time.Now()
+		got, err := opclient.New("http://127.0.0.1", "secret").Upload(t.Context(), bytes.NewReader(make([]byte, size)), size, "text/plain", "f")
+		if err != nil {
+			t.Fatalf("the upload failed after %s: %v", time.Since(start).Round(time.Second), err)
+		}
+		if got.Size != size || got.SHA256 != "HTTP/2.0" {
+			t.Fatalf("the hub got %d of %d bytes over %s", got.Size, size, got.SHA256)
+		}
+		if took := time.Since(start); took < size/uplinkRate*time.Second {
+			t.Fatalf("the upload took %s, so the uplink was not slow", took)
+		}
+	})
 }

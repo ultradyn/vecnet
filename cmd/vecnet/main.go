@@ -3,6 +3,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"time"
@@ -12,15 +13,21 @@ import (
 
 // A connection that receives nothing for http2PingAfter is sent a PING, and is
 // closed when no answer comes within http2PingReply. The first is above the
-// hub's 15 s stream heartbeat, so a live stream needs no pings.
+// hub's 15 s stream heartbeat, so a live stream needs no pings. The second is
+// long because a PING waits behind the upload data already queued, which takes
+// over 30 s to send on a 24 kB/s uplink.
 const (
 	http2PingAfter = 20 * time.Second
-	http2PingReply = 10 * time.Second
+	http2PingReply = 60 * time.Second
 )
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	enableHTTP2Pings(http2PingAfter, http2PingReply)
-	os.Exit(cli.Run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+	return cli.Run(args, stdin, stdout, stderr, getenv)
 }
 
 // enableHTTP2Pings makes every client that uses the default transport drop a
