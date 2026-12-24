@@ -117,7 +117,7 @@ func localRegistryFile(dir *os.File, name string, flags int) (*os.File, error) {
 	if !localRegistryName(name) {
 		return nil, fmt.Errorf("invalid local state file name")
 	}
-	for tries := 1; ; tries++ {
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
 		fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return nil, err
@@ -127,11 +127,12 @@ func localRegistryFile(dir *os.File, name string, flags int) (*os.File, error) {
 		if err == nil {
 			return f, nil
 		}
-		// Without a name left, the file was replaced after it was opened.
+		// Without a link left, the file is being replaced. The name can go on
+		// leading to it for 100 ms on a loaded machine.
 		var st unix.Stat_t
 		replaced := unix.Fstat(int(f.Fd()), &st) == nil && st.Nlink == 0
 		f.Close()
-		if !replaced || tries == 100 {
+		if !replaced || time.Now().After(deadline) {
 			return nil, err
 		}
 	}
