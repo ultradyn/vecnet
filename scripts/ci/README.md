@@ -489,8 +489,9 @@ are still required.
 
 The three Node platform jobs keep identical steps but expose completion
 milestones for package admission. Windows package gates wait for build, the
-ARM test producer and x64 Node completion; Linux package gates wait for build
-and the ARM test producer. Linux packages can run alongside their Node job:
+ARM test producer and x64 Node completion; Linux package gates wait for build,
+the ARM test producer and the Linux Go lanes. Linux packages can run alongside
+their Node job:
 R31's Linux Node completion at +243s postponed package completion to +282s
 and acceptance preflight to +296s. Both package inputs were ready at +126s.
 Removing that unrelated dependency targets the measured tail; it does not
@@ -499,3 +500,11 @@ eligible before package
 gates claim runner slots, without adding jobs or test commands. Actual GitHub
 allocation, full native correctness and the strict overall budget remain
 required; the dependency graph does not guarantee a queue order.
+
+At most 20 jobs were running at once in each of the six runs checked. In run
+51614657200, attempt 1, the two Linux package jobs took the last slots at +128s
+and +130s, and two ARM Go lanes that were ready at +125s started only at +155s
+and +163s. The last one ended at +311s and the run failed its budget with every
+test passing. The Linux package gates therefore also wait for the Linux Go lanes.
+A replay of the six runs' job times under a limit of 20, with ties in random
+order, puts the last job's worst end at 277s instead of 326s.
