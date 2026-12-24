@@ -53,6 +53,17 @@ function onCleanup(t: CleanupContext, what: string, close: Cleanup): void {
   }
   stack.push({ what, close });
 }
+/** Stop the children that still run and join every one, also after the system
+ * refuses a kill. Then report the first refusal. */
+async function stopChildren(children: childProcess.ChildProcess[], closed: Promise<unknown>[],
+  stop: (child: childProcess.ChildProcess) => void = child => { child.kill(); }): Promise<void> {
+  const errors: unknown[] = [];
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+    try { stop(child); } catch (error) { errors.push(error); }
+  }
+  for (const result of await Promise.allSettled(closed)) if (result.status === 'rejected') errors.push(result.reason);
+  if (errors.length) throw errors[0];
+}
 function sandbox(t: CleanupContext) {
   const root = mkdtempSync(join(tmpdir(), 'vecnet-native-')), dir = join(root, 'private');
   onCleanup(t, 'delete fixture directory', () => removeTree(root));
@@ -216,6 +227,26 @@ test('private executable fixture preserves bytes and identity through native val
   assert.throws(() => privateExecutable(dir, process.execPath, windows ? 'owned-node.exe' : 'owned-node'),
     'an existing executable must never be overwritten');
 });
+
+for (const listener of [false, true]) {
+test(`a refused kill still stops and joins the other children, ${listener ? 'with' : 'without'} an error listener`, async t => {
+  const children: childProcess.ChildProcess[] = [], closed: Promise<unknown>[] = [], joined: Promise<unknown>[] = [];
+  for (let i = 0; i < 3; i++) {
+    const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const kill = child.kill.bind(child); t.after(() => { kill('SIGKILL'); });
+    joined.push(new Promise<void>(resolve => child.once('close', () => resolve())));
+    // events.once also rejects on 'error', so Node reports the refusal there instead of throwing.
+    if (listener) closed.push(once(child, 'close'));
+    children.push(child); await once(child, 'spawn');
+  }
+  closed.push(...joined);
+  // Node emits 'error' for a kill that the system refuses, and that throws when nobody listens.
+  const refusal = Object.assign(new Error('kill EPERM'), { code: 'EPERM' }), [first] = children, kill = first.kill.bind(first);
+  first.kill = () => { kill(); return first.emit('error', refusal); };
+  await assert.rejects(stopChildren(children, closed), refusal);
+  assert.deepEqual(children.map(child => child.exitCode !== null || child.signalCode !== null), [true, true, true]);
+});
+}
 
 test('owned fixture cleanup reverses acquisition and still drains after a failure', async () => {
   const after: (() => void | Promise<void>)[] = [], order: string[] = [];
@@ -406,10 +437,7 @@ async function liveBinding(t: TestContext) {
 function mockLiveProcesses(t: TestContext, pipe: string) {
   const helpers: childProcess.ChildProcess[] = [], children: childProcess.ChildProcess[] = [];
   const closed: Promise<void>[] = [];
-  onCleanup(t, 'stop children', async () => {
-    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
-    await Promise.all(closed);
-  });
+  onCleanup(t, 'stop children', () => stopChildren(children, closed));
   const run = fixtureSpawn(childProcess.spawn, { pipe, onLock: (child: childProcess.ChildProcess) => helpers.push(child) });
   const mock = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
     const child = run(...args); children.push(child);
@@ -563,18 +591,15 @@ test('Windows standalone live runner exits 1 on actual helper death and restarts
   const s = await liveBinding(t), pidFile = join(s.home, 'helper.pid');
   const children: childProcess.ChildProcess[] = [];
   const closed: Promise<unknown>[] = [];
-  onCleanup(t, 'stop children', async () => {
-    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
-      if (child.connected) child.send('stop'); else child.kill();
-    }
-    await Promise.all(closed);
-  });
+  onCleanup(t, 'stop children', () => stopChildren(children, closed, child => { if (child.connected) child.send('stop'); else child.kill(); }));
   function launch() {
     const child = childProcess.spawn(s.node, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./fixtures/connector-process.mjs', import.meta.url))],
       { env: { ...s.env, FAKE_CODEX_PROXY_PIPE: s.fake.socketPath, FAKE_LOCK_PID_FILE: pidFile }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     children.push(child);
     let stderr = ''; child.stderr!.on('data', part => { stderr += part; });
-    const done = once(child, 'close'); closed.push(done); return { child, closed: done, stderr: () => stderr };
+    const done = once(child, 'close');
+    // done rejects when a kill is refused, so the join needs a promise of its own.
+    closed.push(done, new Promise<void>(resolve => child.once('close', () => resolve()))); return { child, closed: done, stderr: () => stderr };
   }
   const first = launch();
   await until(() => s.ready() && s.watches() === 1 || first.child.exitCode !== null, 'standalone live readiness', LIVE_MS);
@@ -620,10 +645,7 @@ for (const [name, open] of [['exact-root delivery', openDeliveryRpc], ['launcher
     const home = join(dir, 'home'), control = join(home, 'app-server-control'); makePrivateDirectory(control);
     writePrivate(join(control, 'app-server-control.sock'), 'fixture only');
     const spawn = childProcess.spawn, calls: string[][] = [], children: childProcess.ChildProcess[] = [], closed: Promise<void>[] = [];
-    onCleanup(t, 'stop children', async () => {
-      for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
-      await Promise.all(closed);
-    });
+    onCleanup(t, 'stop children', () => stopChildren(children, closed));
     const mock = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof spawn>) => {
       const argv = args[1] as string[];
       if (argv[0] === 'app-server') {
