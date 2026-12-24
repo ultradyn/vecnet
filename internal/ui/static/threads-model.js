@@ -10,10 +10,11 @@ export function threadQuery(filters = {}, me, cursor) {
  return q;
 }
 export function createThreadList(api, me, changed = () => {}) {
- let generation = 0, alive = true, filters = {}, wanted = PAGE, drop = () => {}, value = { rows: [], next: null, loading: false, error: null, cause: null };
+ let generation = 0, alive = true, filters = {}, wanted = PAGE, drop = () => {}, value = { rows: [], next: null, stale: true, loading: false, error: null, cause: null };
  // Resolves to whether the list now shows this load's answer or failure. A
  // load that is replaced resolves false at once, without waiting for the hub.
  // cause keeps the error itself: the store reads its status to decide on a retry.
+ // stale means the rows and the cursor are not for the current filters.
  // With a depth it pages on to that many rows and swaps them in together; a
  // page that brings nothing new ends it, whatever its cursor says.
  async function request(append, depth = 0) {
@@ -30,7 +31,7 @@ export function createThreadList(api, me, changed = () => {}) {
     for (const r of page.threads || []) rows.set(r.thread.thread_id, r);
     next = page.next || null;
    } while (next && rows.size < depth && rows.size > had);
-   value = { rows: [...rows.values()], next, loading: false, error: null, cause: null };
+   value = { rows: [...rows.values()], next, stale: false, loading: false, error: null, cause: null };
   } catch (e) {
    if (!alive || token !== generation) return false;
    value = { ...value, loading: false, error: e.message || String(e), cause: e };
@@ -40,13 +41,13 @@ export function createThreadList(api, me, changed = () => {}) {
  }
  return {
   state: () => value,
-  load: next => { filters = { ...next }; wanted = PAGE; return request(false); },
+  load: next => { filters = { ...next }; wanted = PAGE; value = { ...value, stale: true }; return request(false); },
   // wanted is the depth asked for, so a refresh that overtakes Load more, or
   // retries one that failed, brings its page too.
   refresh: () => request(false, Math.max(wanted, value.rows.length)),
-  more: () => { if (!value.next || value.loading) return Promise.resolve(false); wanted = value.rows.length + PAGE; return request(true); },
+  more: () => { if (!value.next || value.stale || value.loading) return Promise.resolve(false); wanted = value.rows.length + PAGE; return request(true); },
   // The filters changed: nothing running, and no earlier failure, is about them.
-  cancel: () => { ++generation; drop(); value = { ...value, error: null, cause: null }; },
+  cancel: () => { ++generation; drop(); value = { ...value, stale: true, error: null, cause: null }; },
   close: () => { alive = false; ++generation; drop(); },
  };
 }

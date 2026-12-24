@@ -119,11 +119,14 @@ test('the threads page loads by itself once the hub answers again, and offers Re
 });
 test('a failed filter change is retried with the new filter', async () => {
  const { APIError } = await import('../static/api.js');
- await threadsPage(async (q, n) => { if (n === 2) throw new APIError(503, 'unavailable', 'temporarily down'); return { threads: [threadRow(q.archived ? 'thr_old' : 'thr_open')], next: null }; }, async p => {
+ await threadsPage(async (q, n) => { if (n === 2) throw new APIError(503, 'unavailable', 'temporarily down'); return { threads: [threadRow(q.archived ? 'thr_old' : 'thr_open')], next: 'more' }; }, async p => {
   await p.store.settled();
   p.root.querySelector('select').on.change({ target: { value: 'archived' } }); await p.store.settled();
   assert.match(p.text(), /temporarily down/);
+  assert.equal(p.button('Load more').disabled, true, 'the cursor on screen belongs to the old filter');
+  p.button('Load more').on.click({}); await p.store.settled(); assert.equal(p.calls.length, 2);
   await p.pump([{ events: [], next_cursor: '1' }]); await p.store.settled();
+  assert.equal(p.button('Load more').disabled, false);
   assert.deepEqual(p.calls.map(q => q.archived), [false, true, true]);
   assert.deepEqual(p.rows().map(r => r.getAttribute('data-thread-id')), ['thr_old']); assert.doesNotMatch(p.text(), /temporarily down/);
  });
