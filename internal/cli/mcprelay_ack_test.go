@@ -2,10 +2,10 @@ package cli_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,9 +32,19 @@ func startAgyAgent(t *testing.T, hubURL, secret string, args ...string) *agyAgen
 
 func (a *agyAgent) call(name string, args map[string]any) relayReply {
 	a.t.Helper()
+	return a.reply(a.start(name, args))
+}
+
+func (a *agyAgent) start(name string, args map[string]any) int {
+	a.t.Helper()
 	a.id++
 	a.send(relayCall(a.id, name, args))
-	line := waitLine(a.t, &a.out, regexp.MustCompile(fmt.Sprintf(`"id":%d[,}]`, a.id)), 40*time.Second)
+	return a.id
+}
+
+func (a *agyAgent) reply(id int) relayReply {
+	a.t.Helper()
+	line := waitLine(a.t, &a.out, regexp.MustCompile(fmt.Sprintf(`"id":%d[,}]`, id)), 40*time.Second)
 	return relayReplies(a.t, line)[0]
 }
 
@@ -52,10 +62,21 @@ func (a *agyAgent) quiet() {
 
 func (a *agyAgent) waits(seconds int, want string) {
 	a.t.Helper()
+	a.returns(a.wait(seconds), want)
+}
+
+// wait leaves a vecnet_wait running, and returns checks its answer.
+func (a *agyAgent) wait(seconds int) int {
+	a.t.Helper()
+	return a.start("vecnet_wait", map[string]any{"timeout_seconds": seconds})
+}
+
+func (a *agyAgent) returns(id int, want string) {
+	a.t.Helper()
 	var got struct {
 		Status string `json:"status"`
 	}
-	relayTool(a.t, a.call("vecnet_wait", map[string]any{"timeout_seconds": seconds}), &got)
+	relayTool(a.t, a.reply(id), &got)
 	if got.Status != want {
 		a.t.Fatalf("vecnet_wait = %s, want %s", got.Status, want)
 	}
@@ -146,6 +167,60 @@ func TestMCPRelayAgyAckOfOnePageStillWakes(t *testing.T) {
 	a.quiet()
 }
 
+// The agent waits again before it acks, as the wait runs in the background:
+// each message must still wake it once.
+func TestMCPRelayAgyAckWhileWaiting(t *testing.T) {
+	for _, first := range []string{"--wake", "--hold"} {
+		t.Run(first, func(t *testing.T) {
+			env := testhub.Start(t)
+			peer, secret := env.NewPeer("session", "A")
+			_, senderSecret := env.NewPeer("session", "sender")
+			sender := profileUser(t, env.URL, senderSecret)
+			a := startAgyAgent(t, env.URL, secret)
+			for range 2 {
+				sender.send(peer, "handled late", first)
+				if first == "--wake" {
+					a.wakes()
+				}
+				inbox := a.inbox()
+				pending := a.wait(30)
+				a.ack(inbox[len(inbox)-1])
+				sender.send(peer, "arrives on the pending wait", "--wake")
+				a.returns(pending, "message_available")
+				a.quiet()
+				inbox = a.inbox()
+				if len(inbox) != 1 {
+					t.Fatalf("inbox = %v", inbox)
+				}
+				a.ack(inbox[0])
+				a.quiet()
+			}
+		})
+	}
+}
+
+// The next message wakes the agent before it has acked the last one. The ack
+// leaves that message unacked, but it was announced already.
+func TestMCPRelayAgyAckAfterNextWake(t *testing.T) {
+	env := testhub.Start(t)
+	peer, secret := env.NewPeer("session", "A")
+	wakeBurst(t, env, peer, 1)
+	a := startAgyAgent(t, env.URL, secret)
+	a.wakes()
+	inbox := a.inbox()
+	wakeBurst(t, env, peer, 1)
+	a.wakes()
+	a.ack(inbox[0])
+	a.quiet()
+	wakeBurst(t, env, peer, 1)
+	a.wakes()
+	if inbox = a.inbox(); len(inbox) != 2 {
+		t.Fatalf("inbox = %v", inbox)
+	}
+	a.ack(inbox[1])
+	a.quiet()
+}
+
 // An ack that failed moved nothing: a wake already announced, and still
 // unacked, must not be announced again.
 func TestMCPRelayAgyFailedAckKeepsPlace(t *testing.T) {
@@ -203,8 +278,9 @@ func TestMCPRelayAgyAckScope(t *testing.T) {
 	})
 }
 
-// The wake may be one that the ack covered: a wait whose stream is older
-// than the ack must not put its place back.
+// A stream opened before an ack may report a wake that the ack covered, so
+// that wake must not set the relay's place. If the ack did not cover it, the
+// next stream shows it again, and it must not count twice.
 func TestMCPRelayAgyAckDuringWait(t *testing.T) {
 	acked := make(chan struct{})
 	h := agyFake(t, func(w http.ResponseWriter, r *http.Request) {
@@ -212,10 +288,16 @@ func TestMCPRelayAgyAckDuringWait(t *testing.T) {
 		w.(http.Flusher).Flush()
 		select {
 		case <-acked:
-			agySSE(w, "e1.2", "delivery", agyDelivery("e1.2", "wake"))
+			agySSE(w, "e1.6", "delivery", agyDelivery("e1.6", "wake"))
 		case <-r.Context().Done():
+			return
 		}
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(500 * time.Millisecond): // only a stream that passes over e1.6 gets here
+			agySSE(w, "e1.7", "delivery", agyDelivery("e1.7", "wake"))
+			<-r.Context().Done()
+		}
 	})
 	u := profileUser(t, h.URL, "relay-test-secret")
 	u.env["VECNET_MCP_CLIENT"] = "agy"
@@ -226,22 +308,20 @@ func TestMCPRelayAgyAckDuringWait(t *testing.T) {
 	waitLine(t, &s.out, regexp.MustCompile(`"id":2[,}]`), 10*time.Second)
 	close(acked)
 	waitLine(t, &s.out, regexp.MustCompile(`"id":1[,}]`), 10*time.Second)
-	streams := func() (got []string) {
-		for _, request := range h.seen() {
-			if strings.HasPrefix(request, "GET /v1/events") {
-				got = append(got, request)
-			}
-		}
-		return got
-	}
 	for id := 3; id <= 4; id++ {
 		s.send(relayCall(id, "vecnet_wait", map[string]any{}))
 		waitLine(t, &s.out, regexp.MustCompile(fmt.Sprintf(`"id":%d[,}]`, id)), 10*time.Second)
 	}
-	// The wake of the second stream is newer than the ack: it counts again.
-	want := []string{"GET /v1/events", "GET /v1/events", "GET /v1/events?after=e1.2"}
-	if got := streams(); fmt.Sprint(got) != fmt.Sprint(want) {
-		raw, _ := json.Marshal(got)
-		t.Fatalf("streams = %s", raw)
+	var streams []string
+	for _, request := range h.seen() {
+		if strings.HasPrefix(request, "GET /v1/events") {
+			streams = append(streams, request)
+		}
+	}
+	// The third stream continues after e1.7, which only the second one can
+	// have returned.
+	want := []string{"GET /v1/events", "GET /v1/events", "GET /v1/events?after=e1.7"}
+	if !slices.Equal(streams, want) {
+		t.Fatalf("streams = %q, want %q", streams, want)
 	}
 }

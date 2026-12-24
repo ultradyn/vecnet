@@ -88,10 +88,13 @@ type mcpRelay struct {
 	grace     *time.Timer
 	listening sync.WaitGroup
 	// waitMu guards waitCursor, the cursor of the last wake a wait returned
-	// since the last ack, and waitAcks, which counts the acks.
+	// since the last ack, waitAcks, which counts the acks, and waitTold, which
+	// numbers the wakes returned, by cursor: a stream that starts at the hub's
+	// acked cursor shows the unacked ones a second time.
 	waitMu     sync.Mutex
 	waitCursor string
 	waitAcks   int
+	waitTold   map[string]int
 	// waitCtx ends every pending vecnet_wait at stdin EOF; waits tracks the
 	// goroutines so the relay cannot exit around a live connection, and
 	// waitLive counts them against mcpWaitMaxConcurrent.
@@ -1449,14 +1452,23 @@ func (r *mcpRelay) wait(ctx context.Context) (string, error) {
 			return "timeout", nil
 		}
 		r.waitMu.Lock()
-		after, acks := r.waitCursor, r.waitAcks
+		after, acks, told := r.waitCursor, r.waitAcks, 0
+		if after == "" {
+			told = len(r.waitTold) // the hub skips them after a place of ours
+		}
 		r.waitMu.Unlock()
 		// The first wait, and the first after an ack, omits after=: the hub
 		// starts at the owner's acked cursor, so an unacked wake backlog
 		// wakes at once.
-		woke, cursor, err := r.waitStream(ctx, after)
+		woke, cursor, err := r.waitStream(ctx, after, told)
 		if woke {
 			r.waitMu.Lock()
+			if cursor != "" && r.waitTold[cursor] == 0 {
+				if r.waitTold == nil {
+					r.waitTold = map[string]int{}
+				}
+				r.waitTold[cursor] = len(r.waitTold) + 1
+			}
 			// A stream opened before an ack may report what the ack covered.
 			if cursor != "" && r.waitAcks == acks {
 				r.waitCursor = cursor // opaque cursors: the most recently received wins
@@ -1488,8 +1500,10 @@ func (r *mcpRelay) wait(ctx context.Context) (string, error) {
 
 // waitStream holds one read-only GET /v1/events connection, sharing the
 // watch transport (peerQuery, readLines, SSE framing, event validation)
-// without any of watch's output, ack or display-state machinery.
-func (r *mcpRelay) waitStream(ctx context.Context, after string) (woke bool, cursor string, err error) {
+// without any of watch's output, ack or display-state machinery. It passes
+// over the first told wakes that waits returned; a later one was returned to
+// a concurrent wait, and this one reports it too.
+func (r *mcpRelay) waitStream(ctx context.Context, after string, told int) (woke bool, cursor string, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	q := r.a.peerQuery()
@@ -1552,7 +1566,7 @@ func (r *mcpRelay) waitStream(ctx context.Context, after string) (woke bool, cur
 			idle.Reset(watchSilence)
 			if line == "" { // dispatch
 				if joined := strings.Join(data, "\n"); hasData && joined != "" {
-					if woke, cursor := mcpWaitWake(evType, joined, idBuf, r.a.receivedHTTP(r.c)); woke {
+					if woke, cursor := mcpWaitWake(evType, joined, idBuf, r.a.receivedHTTP(r.c)); woke && !r.toldWake(cursor, told) {
 						return true, cursor, nil
 					}
 				}
@@ -1576,6 +1590,15 @@ func (r *mcpRelay) waitStream(ctx context.Context, after string) (woke bool, cur
 			}
 		}
 	}
+}
+
+// toldWake reports whether the wake at cursor is one of the first told that
+// waits returned.
+func (r *mcpRelay) toldWake(cursor string, told int) bool {
+	r.waitMu.Lock()
+	defer r.waitMu.Unlock()
+	n := r.waitTold[cursor]
+	return n != 0 && n <= told
 }
 
 // mcpWaitWake reports whether one event frame is a wake delivery, and the
