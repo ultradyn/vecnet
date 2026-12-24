@@ -488,7 +488,7 @@ func TestShutdownWritesRefusedLinkCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Rollback()
-	const guesses = hub.DotLinkFailureBudget - 1
+	const guesses = 3
 	for range guesses {
 		resp, err := noRedirects.PostForm(boot.base+"/oauth/authorize", url.Values{"request": {request}, "approve": {"1"}, "link_code": {"wrong"}})
 		if err != nil {
@@ -499,11 +499,13 @@ func TestShutdownWritesRefusedLinkCodes(t *testing.T) {
 			t.Fatal("a wrong link code was accepted")
 		}
 	}
-	// By now the rows look at the lock about every 100 ms and write one after
-	// another. The lock is free when the stop begins, and everything else in it
-	// takes a few ms, so a stop that forgets the rows closes the store before
-	// they are all written.
+	// By now a row that waits looks at the lock only every 100 ms. The lock is
+	// free when the stop begins, and everything else in it takes a few ms, so
+	// a stop that forgets the rows closes the store before they are written.
 	time.Sleep(500 * time.Millisecond)
+	// The client can have dialled a connection it never used. Shutdown would
+	// wait 5 s for that one, time enough for forgotten rows to be written.
+	noRedirects.CloseIdleConnections()
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
 	}
