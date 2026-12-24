@@ -169,6 +169,15 @@ func (a *app) automaticEnrollment(profile string) localSetupResult {
 	return localSetupResult{State: "pending", Reason: "no saved enrollment intent; use explicit codex setup with the intended exact thread"}
 }
 
+// installLocalRuntime is replaced in tests of what the callers below ask for.
+var installLocalRuntime = func(ctx context.Context, o localruntime.Options) error {
+	if strings.HasSuffix(o.Binary, ".test") || strings.HasSuffix(o.Binary, ".test.exe") {
+		return usageErr("delivery runtime unavailable in test executable")
+	}
+	_, err := localruntime.Ensure(ctx, o)
+	return err
+}
+
 // ensureLocalRuntime installs this CLI's delivery runtime. An automatic call
 // never replaces a build that is not older; it returns *localruntime.KeptError.
 func (a *app) ensureLocalRuntime(ctx context.Context, automatic bool) error {
@@ -179,11 +188,7 @@ func (a *app) ensureLocalRuntime(ctx context.Context, automatic bool) error {
 	if err != nil {
 		return err
 	}
-	if strings.HasSuffix(bin, ".test") || strings.HasSuffix(bin, ".test.exe") {
-		return usageErr("delivery runtime unavailable in test executable")
-	}
-	_, err = localruntime.Ensure(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv, Automatic: automatic})
-	return err
+	return installLocalRuntime(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv, Automatic: automatic})
 }
 
 // Enrollment needs a running delivery runtime, not this copy's. It returns the

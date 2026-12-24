@@ -836,6 +836,107 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 	}
 }
 
+// localPolicyInstalls records what callers ask of the runtime installer.
+func localPolicyInstalls(t *testing.T, result error) *[]localruntime.Options {
+	t.Helper()
+	previous := installLocalRuntime
+	t.Cleanup(func() { installLocalRuntime = previous })
+	asked := &[]localruntime.Options{}
+	installLocalRuntime = func(_ context.Context, o localruntime.Options) error {
+		*asked = append(*asked, o)
+		return result
+	}
+	return asked
+}
+
+// Only a repair that the user asked for by name may replace any build.
+func TestOnlyExplicitRepairReplacesAnyRuntime(t *testing.T) {
+	asked := func(t *testing.T, installs *[]localruntime.Options, automatic bool) {
+		t.Helper()
+		if len(*installs) != 1 {
+			t.Fatalf("asked for %d installations, want 1", len(*installs))
+		}
+		if o := (*installs)[0]; o.Automatic != automatic || o.Version != localSoftwareVersion() || o.Home == "" || o.Binary == "" {
+			t.Fatalf("asked for %#v, want automatic=%t", o, automatic)
+		}
+	}
+	for name, args := range map[string][]string{"background repair": {"--background"}, "explicit repair": nil} {
+		t.Run(name, func(t *testing.T) {
+			a, _, home := localRegistryFixture(t)
+			unit := filepath.Join(home, ".config/systemd/user/vecnet-codex-delivery.service")
+			if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			installs := localPolicyInstalls(t, nil)
+			localPolicyBudget(t)
+			if err := a.cmdLocalRepair(args); err != nil {
+				t.Fatal(err)
+			}
+			asked(t, installs, args != nil)
+		})
+	}
+	t.Run("enrollment", func(t *testing.T) {
+		localSetupPlainDirectoryGit(t)
+		f := newBindFixture(t)
+		if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+			t.Fatal(err)
+		}
+		f.now = time.Now().UTC()
+		t.Chdir(t.TempDir())
+		f.env["CODEX_THREAD_ID"] = bindT1
+		f.bind("p", bindT1)
+		writeSetupStatus(t, f)
+		installs := localPolicyInstalls(t, nil)
+		a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }}
+		intent := prepareEnrollmentFixture(t, a, "p")
+		commitEnrollmentFixture(t, a, intent, "peer_A")
+		if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" {
+			t.Fatalf("%#v", got)
+		}
+		asked(t, installs, true)
+	})
+	for _, active := range []bool{true, false} {
+		t.Run(map[bool]string{true: "Claude setup beside another build", false: "Claude setup beside a stopped build"}[active], func(t *testing.T) {
+			kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.3.0"}, Running: "0.2.9", Active: active}
+			installs := localPolicyInstalls(t, kept)
+			f := newClaudeSetupFixture(t)
+			// Outside the session: whether this one registers is not the subject.
+			f.enroll()
+			delete(f.env, "CLAUDECODE")
+			*installs = nil
+			want := claudeEnrollmentArmed
+			if !active {
+				want = claudeEnrollmentPending
+			}
+			if got := f.app().reconcileClaudeEnrollment(t.Context(), f.enrollments()[0]); got.State != want || !active && !strings.Contains(got.Reason, kept.Error()) {
+				t.Fatalf("setup beside runtime 0.3.0, active=%t: %#v", active, got)
+			}
+			asked(t, installs, true)
+		})
+	}
+}
+
+// On Windows only the report names the runtime's version before a repair runs.
+func TestRepairRefusedByReportedRuntime(t *testing.T) {
+	_, _, home := localRegistryFixture(t)
+	unit := filepath.Join(home, ".config/systemd/user/vecnet-codex-delivery.service")
+	if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.2.9")
+	for installed, refused := range map[string]bool{"0.2.8": false, "0.2.9": false, "0.3.0": true, "dev+0123456789abcdef": true} {
+		if got := localRepairRefused(home, localRepairReport{Runtime: &localRepairRuntime{Version: installed}}); got != refused {
+			t.Errorf("runtime %s refuses 0.2.9: %t, want %t", installed, got, refused)
+		}
+	}
+}
+
 // Nobody can use a kept runtime that does not verify, so repair is not done.
 func TestKeptRuntimeThatCannotBeVerifiedIsPending(t *testing.T) {
 	a, _, home := localRegistryFixture(t)
@@ -1529,6 +1630,18 @@ func TestRepairDropsDeletedProjectWithoutArtifacts(t *testing.T) {
 	projects, err := a.localProjects()
 	if err != nil || len(projects) != 1 || projects[0].Root == gone {
 		t.Fatalf("deleted project was not dropped: %#v %v", projects, err)
+	}
+}
+
+// Something can be installed while a repair is under way.
+func TestDropLocalProjectsKeepsNewInstallation(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	localPolicyHook(t, a, root, "0.3.0")
+	if err := a.dropLocalProjects([]string{root}); err != nil {
+		t.Fatal(err)
+	}
+	if projects, err := a.localProjects(); err != nil || len(projects) != 1 {
+		t.Fatalf("forgot a project with managed files: %#v %v", projects, err)
 	}
 }
 
