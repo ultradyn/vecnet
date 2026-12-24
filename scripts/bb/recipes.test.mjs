@@ -32,3 +32,15 @@ test('isa-check fails when readelf cannot read a binary', async t => {
     if (passes) assert.equal(result.stdout, 'bin/vecnet-hub: 0\nbin/vecnet: 0\n');
   }
 });
+
+test('ln-test runs against the binary built from this checkout', async t => {
+  const { root, just } = await fixture(t, {
+    git: 'exit 0',
+    build2: `if [[ $1 == go ]]; then touch bin/vecnet; exit 0; fi
+if [[ $1 == node ]]; then [[ -e bin/vecnet ]] && echo "built $VECNET_BIN \${*: -1}"; fi`,
+  });
+  // An inherited value must not win: it could be the installed release.
+  const result = just(['ln-test', 'one.test.ts'], { VECNET_BIN: '/elsewhere/vecnet' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `built ${join(root, 'bin/vecnet')} one.test.ts\n`);
+});
