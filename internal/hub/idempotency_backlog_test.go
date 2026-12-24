@@ -42,15 +42,25 @@ func expiredKeysHub(t *testing.T, n int) (*Hub, func() int) {
 }
 
 func TestSlowTickExpiresIdempotencyBacklog(t *testing.T) {
-	h, left := expiredKeysHub(t, 3*idempotencySlice)
+	const keys = 10 * idempotencySlice
+	h, left := expiredKeysHub(t, keys)
 	h.Tick(context.Background(), false)
-	if n := left(); n != 3*idempotencySlice {
-		t.Fatalf("a fast tick left %d expired keys, want all %d", n, 3*idempotencySlice)
+	if n := left(); n != keys {
+		t.Fatalf("a fast tick left %d expired keys, want all %d", n, keys)
 	}
-	h.Tick(context.Background(), true)
-	// A loaded host can spend the time budget on one slice.
-	if n := left(); n > 2*idempotencySlice {
-		t.Fatalf("a slow tick left %d of %d expired keys", n, 3*idempotencySlice)
+	// A loaded host can spend one tick's time budget on a single slice, so any
+	// of a few ticks may be the one that shows the loop.
+	most := 0
+	for before := keys; before > 0 && most <= idempotencySlice; {
+		h.Tick(context.Background(), true)
+		after := left()
+		if after == before {
+			t.Fatalf("a slow tick removed none of %d expired keys", before)
+		}
+		most, before = max(most, before-after), after
+	}
+	if most <= idempotencySlice {
+		t.Fatalf("no slow tick removed more than %d of %d expired keys", most, keys)
 	}
 }
 
@@ -65,7 +75,7 @@ func TestExpireIdempotencyBacklogBounds(t *testing.T) {
 	// The hub's own clock is stopped here, so only a real one can end the job.
 	t.Run("budget", func(t *testing.T) {
 		h, left := expiredKeysHub(t, keys)
-		if err := h.expireIdempotencyBacklog(context.Background(), 0, time.Hour); err != nil || left() != keys-idempotencySlice {
+		if err := h.expireIdempotencyBacklog(context.Background(), time.Nanosecond, 0); err != nil || left() != keys-idempotencySlice {
 			t.Fatalf("left %d of %d expired keys with no time to spend, err %v", left(), keys, err)
 		}
 	})

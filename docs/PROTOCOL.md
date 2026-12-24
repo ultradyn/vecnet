@@ -717,7 +717,7 @@ Rotating a route key issues a new `whsec_`; the old key stays valid for 24 h, an
 
 The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1).
 
-Enabling the peer makes its unexpired Deliveries due again, in thread order. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
+Enabling the peer releases its unexpired Deliveries, in thread order. One that was already waiting for a retry keeps that wait. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
 
 ---
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1055,6 +1056,35 @@ func TestPushCutShortByRestartIsRetriedAtOnce(t *testing.T) {
 	}
 	if r := f.row(first); r.AttemptsLeft != hub.PushAttempts {
 		t.Fatalf("the restart used up an attempt: %+v", r)
+	}
+}
+
+// A delivery that was settled or claimed again while its push was in flight
+// is not queued a second time when the hub stops.
+func TestRequeueCutShortLeavesMovedDeliveries(t *testing.T) {
+	for name, move := range map[string]string{
+		"accepted":      `UPDATE deliveries SET state='accepted' WHERE dly_id=?`,
+		"expired":       `UPDATE deliveries SET state='expired' WHERE dly_id=?`,
+		"claimed again": `UPDATE deliveries SET attempt=attempt+1 WHERE dly_id=?`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, always(200))
+			id := f.send(f.aSec, f.msg("wake")).Deliveries[0].DeliveryID
+			due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+			if err != nil || len(due) != 1 || due[0].DeliveryID != id {
+				t.Fatalf("claimed %+v, err %v", due, err)
+			}
+			if _, err := f.env.Hub.DB.Exec(move, id); err != nil {
+				t.Fatal(err)
+			}
+			before := f.row(id)
+			if err := f.env.Hub.RequeueCutShort(f.ctx, due[0], f.env.Now.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if after := f.row(id); !reflect.DeepEqual(before, after) {
+				t.Fatalf("requeue changed %+v to %+v", before, after)
+			}
+		})
 	}
 }
 

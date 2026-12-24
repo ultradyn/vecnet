@@ -99,9 +99,15 @@ type planFixture struct {
 	now   time.Time
 }
 
-const planSettled = 8000 // enough that a scan of history is the wrong plan
+const (
+	planSettled = 8000 // enough that a scan of history is the wrong plan
+	planThreads = 400
+)
 
-func newPlanFixture(t *testing.T) *planFixture {
+func newPlanFixture(t *testing.T) *planFixture { return newSizedPlanFixture(t, planSettled) }
+
+// newSizedPlanFixture is for tests of what a query returns, not of its plan.
+func newSizedPlanFixture(t *testing.T, settled int) *planFixture {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "plans.db")
 	db, err := store.OpenWithSynchronous(path, "normal")
@@ -121,13 +127,13 @@ func newPlanFixture(t *testing.T) *planFixture {
 	f.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4)
  INSERT INTO peers(peer_id,prn_id,name,kind,enrolled_at,route_id) SELECT 'peer_'||i,'prn_synthetic','synthetic '||i,'session',?1,CASE i WHEN 1 THEN 'route_1' END FROM n`, at)
 	f.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?2)
- INSERT INTO threads(thr_id,created_by,created_at,last_message_at) SELECT 'thr_'||i,'peer_'||(i%4+1),?1,?1 FROM n`, at, planSettled/20)
+ INSERT INTO threads(thr_id,created_by,created_at,last_message_at) SELECT 'thr_'||i,'peer_'||(i%4+1),?1,?1 FROM n`, at, planThreads)
 	f.hub.Preferences, err = newPreferences(f.hub.DB, Config{}, f.hub.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.deliveries(1, planSettled, "accepted")
-	f.deliveries(planSettled+1, 40, "queued")
+	f.deliveries(1, settled, "accepted")
+	f.deliveries(settled+1, 40, "queued")
 	return f
 }
 
@@ -394,7 +400,7 @@ func TestCoordinatedClaimOrdinaryRouteGates(t *testing.T) {
 		{"lapsed legacy lease", `UPDATE deliveries SET next_attempt_at=NULL; INSERT INTO grokbot_legacy_claims VALUES ('route_1','peer_1','dly_9','` + past + `')`, "dly_1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newPlanFixture(t)
+			f := newSizedPlanFixture(t, 40)
 			f.optInAnother()
 			f.backlog(3)
 			if tc.setup != "" {
