@@ -245,9 +245,10 @@ function sign(node, live) {
 // drew there before that shows the same. Comparing what is drawn covers every
 // name in it, whichever resource the name came from. A kept node keeps its
 // listeners, so they may use only what it shows. own are nodes the caller
-// keeps and updates itself; they follow the kids.
+// keeps and updates itself; they follow the kids. focus is keepFocus's
+// fallback and busy.
 const last = new WeakMap(); // box → the kids drawn there: { key, node, live }
-export function redraw(box, kids, own = []) {
+export function redraw(box, kids, own = [], ...focus) {
   const before = [...(last.get(box) || [])];
   const now = kids.map(node => {
     const live = [], key = sign(node, live), i = before.findIndex(k => k.key === key);
@@ -261,5 +262,5 @@ export function redraw(box, kids, own = []) {
     return kept;
   });
   last.set(box, now);
-  keepFocus(box, () => put(box, [...now.map(k => k.node), ...own]));
+  keepFocus(box, () => put(box, [...now.map(k => k.node), ...own]), ...focus);
 }

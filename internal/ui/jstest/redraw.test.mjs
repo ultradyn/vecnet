@@ -26,7 +26,7 @@ function hub() {
     activityStats: async () => { throw new Error('off'); }, counters: async () => ({}), principals: async () => ({ principals: [] }),
     adminPeers: async () => answer({ peers: data.peers }), threads: async () => answer({ threads: data.threads, next: null }),
     deliveryHealth: async () => answer(data.health), deadLetters: async () => ({}), loopCuts: async () => ({}),
-    audit: async q => { await data.gate; return answer(q.before ? { entries: [{ ...data.audit[0], id: q.before - 1 }], next: String(q.before - 1) } : { entries: data.audit, next: data.next }); },
+    audit: async q => { await data.gate; return answer(q.before ? { entries: [{ ...data.audit[0], id: q.before - 1 }], next: q.before > 8 ? String(q.before - 1) : null } : { entries: data.audit, next: data.next }); },
     subscriptions: async () => [], routes: async () => ({ routes: [] }),
   };
   return { data, api };
@@ -101,6 +101,22 @@ test('Older gets its focus back once its page has loaded, unless focus has moved
     focus(button('Older')); await older(() => assert.equal(document.activeElement, null));
     assert.equal(document.activeElement, button('Older'));
     await older(() => focus(button('Latest'))); assert.equal(document.activeElement, button('Latest'));
+  });
+});
+
+test('an audit button that its own press disables hands focus to one that still works', async () => {
+  await page(mountDash, {}, async ({ at }) => {
+    const button = text => at('#d-audit', 'button').find(b => b.textContent === text), turn = () => new Promise(resolve => setImmediate(resolve));
+    const press = async (text, then) => {
+      focus(button(text)).on.click({}); await turn(); assert.equal(document.activeElement, button(then), text);
+    };
+    await press('Older', 'Older'); await press('Newer', 'Older');
+    await press('Older', 'Older'); await press('Latest', 'Older');
+    await press('Older', 'Older'); await press('Older', 'Older'); await press('Older', 'Newer');
+    // Enter held down on Newer would otherwise turn round at the newest page.
+    for (const text of ['Older', 'Newer', 'Latest']) {
+      let stopped = 0; button(text).on.keydown({ key: 'Enter', repeat: true, preventDefault() { stopped++; } }); assert.equal(stopped, 1, text);
+    }
   });
 });
 

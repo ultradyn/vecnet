@@ -239,6 +239,9 @@ try {
     await auditButton('Older').click();
     await expectAudit(50, 'historical', 'Older reaches third page');
     assert(await auditButton('Older').isDisabled(), 'audit fixture terminal page: Older disabled');
+    // A button disabled by its own press hands its focus to one that works.
+    const auditFocused = name => auditButton(name).evaluate(b => b === document.activeElement);
+    assert(await auditFocused('Newer'), 'the last Older dropped focus');
     auditTop = 200;
     await refreshAudit(42);
     await expectAudit(50, 'historical', 'fresh head preserves selected history');
@@ -247,12 +250,14 @@ try {
     await expectAudit(100, 'historical', 'Newer refetches preceding history page');
     await auditButton('Latest').click();
     await expectAudit(200, 'newest', 'Latest selects refreshed head');
+    assert(await auditFocused('Older'), 'Latest dropped focus');
     assert(await auditButton('Newer').isDisabled() && await auditButton('Latest').isDisabled(), 'audit Latest: history controls disabled');
     await auditShots('12-dash-audit-head');
     await auditButton('Older').click();
     await expectAudit(150, 'historical', 'Older starts from refreshed head cursor');
     await auditButton('Newer').click();
     await expectAudit(200, 'newest', 'Newer returns to refreshed live head');
+    assert(await auditFocused('Older'), 'Newer dropped focus');
 
     // one failing section shows its own error while the others render
     await fail('**/v1/admin/delivery-health', 500, 'internal', 'Delivery health query failed');

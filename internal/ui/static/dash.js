@@ -7,7 +7,7 @@ import { activityAction } from './activity-model.js';
 import { blockedLine, cutSummary } from './dash-model.js';
 import { filterPeers, readPeerFilters, savePeerFilters } from './peers-model.js';
 import { principalRows } from './principals-model.js';
-import { chip, h, idCopy, idText, keepFocus, peerLink, put, redraw, setText } from './dom.js';
+import { chip, h, idCopy, idText, keepFocus, peerLink, pressOnce, put, redraw, setText } from './dom.js';
 import { closeInvite, inviteButton } from './invite.js';
 import { ago, kindShort, kindTitle, short, title as threadTitle, when } from './format.js';
 import * as subs from './subs.js';
@@ -215,13 +215,13 @@ export function mount(root, ctx) {
   // it last loaded, or a loading line before the first answer. The peers
   // section keeps its own nodes; redraw keeps the others' while they show the
   // same, so a reload leaves focus and selected text alone.
-  function fill(key, r, label, draw) {
+  function fill(key, r, label, draw, ...focus) {
     const s = sections[key], value = r.get(), err = r.error();
     const kids = [], own = [];
     if (err) kids.push(failure(label, err));
     if (value) (key === 'peers' ? own : kids).push(...draw(value, s));
     else if (!err) { kids.push(loading()); s.count.textContent = ''; }
-    redraw(s.body, kids, own);
+    redraw(s.body, kids, own, ...focus);
   }
 
   function renderCounters() {
@@ -402,12 +402,17 @@ export function mount(root, ctx) {
       : none('No audit entries.'));
     if (audit.err) out.push(h('p', { class: 'err', text: 'Could not load audit entries: ' + errText(audit.err) }));
     if (audit.busy) out.push(h('p', { role: 'status', text: 'Loading ' + audit.busy + ' entries…' }));
+    const step = (text, disabled, onclick, cls = '') => h('button', { type: 'button', class: 'btn' + cls, disabled, text, onclick, onkeydown: pressOnce });
     out.push(
-      h('button', { type: 'button', class: 'btn older', disabled: !next || !!audit.busy, text: 'Older', onclick: loadOlder }),
-      h('button', { type: 'button', class: 'btn', disabled: !audit.trail.length && !audit.busy, text: 'Newer', onclick: loadNewer }),
-      h('button', { type: 'button', class: 'btn', disabled: !audit.page && !audit.busy, text: 'Latest', onclick: latestAudit }));
+      step('Older', !next || !!audit.busy, loadOlder, ' older'),
+      step('Newer', !audit.trail.length && !audit.busy, loadNewer),
+      step('Latest', !audit.page && !audit.busy, latestAudit));
     return out;
   }
+
+  // At either end of the trail a button disables itself: a working one takes
+  // the focus.
+  const auditFocus = el => (el.localName === 'button' && [...sections.audit.body.querySelectorAll('button')].find(b => !b.disabled)) || null;
 
   function latestAudit() {
     if (!audit.alive) return;
@@ -470,7 +475,7 @@ export function mount(root, ctx) {
     fill('health', res.health, 'Delivery health', drawHealth);
     fill('dead', res.dead, 'Dead letters', drawDead);
     fill('loop', res.cuts, 'Loop control', drawLoop);
-    fill('audit', res.audit, 'Audit tail', drawAudit);
+    fill('audit', res.audit, 'Audit tail', drawAudit, auditFocus, !!audit.busy);
   }
 
   render();
