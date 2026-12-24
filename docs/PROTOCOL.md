@@ -978,7 +978,7 @@ The hub fills `loop` on every Message [ENV]:
 
 [T16, SCH, ENV §2]
 
-**Enforcement.** The hub rejects a send synchronously with 422 and a reason code when the reply's depth would exceed `max_depth` (`max_depth_exceeded`), when `expires_at` has passed (`expired`), or when the thread budget is exhausted (`thread_budget_exhausted`) [T16]. Each cut is an audit entry and a dashboard counter; a budget cut also emits `thread_updated` [T16].
+**Enforcement.** The hub rejects a send synchronously with 422 and a reason code when the reply's depth would exceed `max_depth` (`max_depth_exceeded`), when `expires_at` has passed (`expired`), or when the thread budget is exhausted (`thread_budget_exhausted`) [T16]. Each cut is an audit entry and a dashboard counter, and uses up the sender's sends-per-minute limit (§16.2). A budget cut also emits `thread_updated` to the thread's participants [T16], but only the first one after the thread runs out: a repeat emits nothing until a message other than a reaction has been stored in the thread or the operator has changed it (`PATCH /v1/admin/threads/{id}`) since the last budget cut.
 
 **Thread budget.** Default 500 messages per thread. `budget_remaining` lives on the thread and rides in every `Delivery.thread`; `null` means unlimited. Only the operator raises a budget [T16, SCH].
 
@@ -1083,7 +1083,7 @@ Every Message the hub stores carries `sender_info: {name, kind}`, its sender's d
 
 1. A sender posts `kind: approval_request` with `approval_request {approval_id, question, options (2–8, default yes/no), expires_at, escalate_to_operator?}`.
 2. The first valid `approval_response {approval_id, decision, reason?}` from an addressed recipient closes it. A response to a closed approval (answered or expired) gets 422 `approval_closed`; a `decision` not in `options` gets 422 `invalid_option` [R23].
-3. At `expires_at` the hub emits an `approval_expired` Event `{approval_id, thread_id}` to the thread's participants and posts an `approval_response` with `decision: "expired"` and `sender: "hub"` into the thread [R23]. That message counts against neither budget nor depth (section 6) [R20].
+3. At `expires_at` the hub emits an `approval_expired` Event `{approval_id, thread_id}` to the thread's participants and posts an `approval_response` with `decision: "expired"` and `sender: "hub"` into the thread [R23]. That message counts against neither budget nor depth (section 6) [R20]. Its `in_reply_to` is the request and its `loop` repeats the `loop` of the thread's latest message, so a later send without `in_reply_to` gets the same `depth`, `max_depth`, `expires_at` and `sender_chain` as if the message had not been posted.
 
 **Operator notification (v1, minimal).** A `wake` Message addressed to the operator peer fires the operator's notification webhooks; `wake_idle` and `hold` land in the inbox only. Config: one or more URLs, each with a filter `wake | approvals | dead_letters | all` [T15]. Each notification route has its own `whsec_`; the payload is the Event JSON, signed with Standard Webhooks as in section 3.1 using that route's key [R23].
 
@@ -1585,6 +1585,8 @@ Depth exists to stop unsupervised bot-to-bot loops. A reply sent by a peer of ki
 
 The hub MUST enforce per-peer limits on `POST /v1/messages` and the MCP send tools: default **60 sends per minute** and **20 new threads per hour** per peer (a principal's peers are limited individually). Exceeding either returns **429 `rate_limited`** with `Retry-After` and `details` `{limit, max, retry_after_seconds}`. Limits are operator-adjustable per peer (`vecnet peer limits <peer> --sends-per-min N --threads-per-hour N`), and every rejection is an audit entry and a dashboard counter like a loop cut. Inbound webhook sources have their own per-source limit with the same defaults and the same error shape.
 
+A send that loop control refuses (§6: `max_depth_exceeded`, `expired`, `thread_budget_exhausted`) counts against sends per minute like a stored one, for sources too. A sender that keeps posting into an exhausted thread therefore gets 422 until its limit is used up and then 429 `rate_limited`, in its other threads as well, until the refused sends are more than 60 seconds old. Other refusals do not count.
+
 `message` repeats the tripped limit, so a caller that only reads the text can tell the two caps apart. Its form is `{scope} rate limit exceeded: {limit} {max} ({window}); retry in {when}`:
 
 - `scope` is `per-peer` or `per-source`.
@@ -1900,7 +1902,11 @@ message_sha256=<lower-case hex sha256 of the message's UTF-8 bytes>
 - `message` is 1–1024 bytes of valid UTF-8;
 - `at`, when given, is a wire timestamp in canonical millisecond form; it may be in the past;
 - `moving` needs a valid `new_url` whose normalised form differs from the hub's own `public_url`; the stored `new_url` is the normalised form; any other kind refuses `new_url`. A hub URL, including `new_url`, must not contain credentials, a query or a fragment;
+- a `new_url` that clients refuse by default (§20.4: `http` to a host that is not on the machine or the LAN) is refused, because a client that refuses a notice stops reading its log at that Event. The exception is a hub whose own `public_url` is `http` on such a host: its clients have opted in. An unspecified address (`0.0.0.0` or `::`) is always refused;
+- every kind is refused, with `field` `hub`, while the hub's own `public_url` is an unspecified address, which is the default for a hub that listens on all interfaces. Nothing can be posted until the hub is started with a `--public-url` that clients can use;
 - `expires_at`, when given, is a future wire timestamp. By default a notice expires 24 hours, and a `moving` notice 30 days, after the later of now and `at`.
+
+The URL rules apply to this endpoint only: a relocated hub posts its own notice for the `--relocated-to` it was given (§21.4).
 
 The answer is 201 `{notice}`, signed. The hub holds at most one active notice per kind: a post clears the active notice of its kind (`cleared_how: replaced`) in the same transaction.
 

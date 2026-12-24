@@ -608,3 +608,36 @@ func TestGroupFanOutAppliesMemberScopes(t *testing.T) {
 		t.Fatalf("send to an allowed group = %d deliveries, want 3", len(sr.Deliveries))
 	}
 }
+
+// A new thread may point at a message of another thread the sender can read
+// (PROTOCOL §7). The operator reads every thread, a peer only its own.
+func TestNewThreadMayReplyIntoReadableThread(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	_, outsider := env.NewPeer("session", "C")
+	m := mustSend(t, env, aSec, req("m0", b))
+	pointAt := func(key, msg string) map[string]any {
+		r := req(key, a)
+		r["in_reply_to"] = msg
+		return r
+	}
+
+	_, details := mustReject(t, env, outsider, pointAt("c1", m.MessageID), http.StatusUnprocessableEntity, "not_in_thread")
+	if details["in_reply_to"] != m.MessageID {
+		t.Fatalf("details = %v, want in_reply_to %s", details, m.MessageID)
+	}
+	sr := mustSend(t, env, env.OperatorSecret, pointAt("o1", m.MessageID))
+	if sr.ThreadID == m.ThreadID {
+		t.Fatal("the operator's message went into the thread it points at")
+	}
+	if n := count(t, env, `SELECT count(*) FROM thread_participants WHERE thr_id = ? AND peer_id = ?`, m.ThreadID, env.OperatorPeer); n != 0 {
+		t.Fatal("pointing at a message made the operator a participant of its thread")
+	}
+	mustReject(t, env, env.OperatorSecret, pointAt("o2", ids.New(ids.Msg)), http.StatusUnprocessableEntity, "not_in_thread")
+
+	// An existing thread still takes only its own messages, the operator's too.
+	other := mustSend(t, env, aSec, req("m1", b))
+	r := replyReq("o3", other.ThreadID, m.MessageID)
+	mustReject(t, env, env.OperatorSecret, r, http.StatusUnprocessableEntity, "not_in_thread")
+}
