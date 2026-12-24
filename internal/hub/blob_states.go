@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -74,8 +75,12 @@ func (h *Hub) ProjectEventBlobStates(ctx context.Context, caller auth.Caller, ev
 		if out[i].Type != "delivery" {
 			continue
 		}
+		// UseNumber: one metadata number outside float64 range, stored by an
+		// older hub, would otherwise fail the page and block the feed there.
+		dec := json.NewDecoder(bytes.NewReader(out[i].Data))
+		dec.UseNumber()
 		var d envelope.Delivery
-		if err := json.Unmarshal(out[i].Data, &d); err != nil {
+		if err := dec.Decode(&d); err != nil {
 			return nil, h.blobTransferError(err)
 		}
 		states, err := h.ProjectBlobStates(ctx, caller, []envelope.Message{d.Message})

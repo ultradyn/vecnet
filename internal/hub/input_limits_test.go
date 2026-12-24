@@ -1,9 +1,12 @@
 package hub_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"testing"
@@ -11,6 +14,11 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
+	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/ids"
+	"github.com/XertroV/vecnet/internal/mcpserver"
+	"github.com/XertroV/vecnet/internal/opapi"
+	"github.com/XertroV/vecnet/internal/opclient"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -332,4 +340,171 @@ func TestHeartbeatClearsStoredQuotaOutsideLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Quotas stored before the limits must not break a read of the directory for
+// everyone, before the peer reports again.
+func TestDirectoryReadsStoredQuotaOutsideLimits(t *testing.T) {
+	env := testhub.Start(t)
+	good, _ := env.NewPeer("session", "good")
+	storeQuota(t, env, good, `{"weekly_remaining_pct":40,"n":9007199254740993}`)
+	a, secret := env.NewPeer("session", "a1")
+	for name, quota := range map[string]string{
+		"number": `{"weekly_remaining_pct":40,"x":1e400}`,
+		"tiny":   `{"x":1e-999999}`,
+		"deep":   `{"x":` + nested(900) + `}`,
+		"large":  quotaOf(200_000),
+		"array":  `[1]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			storeQuota(t, env, a, quota)
+			want := map[string]string{a: "{}", good: `{"n":9007199254740993,"weekly_remaining_pct":40}`}
+			for path, credential := range map[string]string{"/v1/peers": secret, "/v1/admin/peers": env.OperatorSecret} {
+				resp, raw := env.Do(credential, "GET", path, nil)
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s = %d; %.200s", path, resp.StatusCode, raw)
+				}
+				for peer, quota := range want {
+					if !strings.Contains(string(raw), `"quota":`+quota) {
+						t.Errorf("%s: %s has no quota %s", path, peer, quota)
+					}
+				}
+				if len(raw) > 20_000 {
+					t.Errorf("%s returned %d bytes", path, len(raw))
+				}
+			}
+			// The client of the terminal UI decodes numbers as float64.
+			rows, err := opclient.New(env.URL, env.OperatorSecret).Peers(context.Background())
+			if err != nil || len(rows) != 3 {
+				t.Fatalf("opclient.Peers = %d rows, %v", len(rows), err)
+			}
+		})
+	}
+}
+
+// Messages stored before the limits must not break the reads and replies that
+// include them.
+func TestStoredMessageOutsideLimits(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	_, secret := env.NewPeer("session", "a1")
+	caller, err := env.Hub.Auth.Resolve(ctx, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// send stores one message to the operator, as an older hub accepted it.
+	send := func(key, extra string) *hub.SendResponse {
+		t.Helper()
+		sent, err := env.Hub.SendUnchecked(ctx, caller, []byte(`{"idempotency_key":"`+key+
+			`","priority":"hold","content":{"text":"hi"},"recipients":["`+env.OperatorPeer+`"],`+extra+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sent
+	}
+	approval := func(key, metadata string) string {
+		apr := ids.New(ids.Apr)
+		send(key, `"kind":"approval_request","approval_request":{"approval_id":"`+apr+
+			`","question":"ship it?","options":["yes","no"],"expires_at":"`+envelope.FormatTime(env.Now.Now().Add(time.Hour))+`"},"metadata":`+metadata)
+		return apr
+	}
+	send("first", `"metadata":{"a":1}`)
+	bad := send("bad", `"metadata":{"a":1e999999,"blob_id":1e400}`)
+	send("deep", `"metadata":{"a":`+nested(900)+`}`)
+	badApproval := approval("bad-approval", `{"a":1e400}`)
+	goodApproval := approval("good-approval", `{}`)
+	last := send("last", `"metadata":{}`)
+
+	t.Run("feed", func(t *testing.T) {
+		resp, raw := env.Do(env.OperatorSecret, "GET", "/v1/events?wait=0", nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), last.MessageID) {
+			t.Fatalf("feed = %d; %.300s", resp.StatusCode, raw)
+		}
+		if !strings.Contains(string(raw), `"a":1e999999`) {
+			t.Error("the stored number was rewritten")
+		}
+	})
+	t.Run("stream", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		r, err := http.NewRequestWithContext(ctx, "GET", env.URL+"/v1/events?after="+
+			url.QueryEscape(eventlog.Cursor{Epoch: env.Hub.Log.Epoch()}.String()), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+env.OperatorSecret)
+		r.Header.Set("Accept", "text/event-stream")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		lines := bufio.NewScanner(resp.Body)
+		for lines.Scan() {
+			if strings.Contains(lines.Text(), last.MessageID) {
+				return
+			}
+		}
+		t.Fatalf("the stream ended before the last message: %v", lines.Err())
+	})
+	t.Run("mcp inbox", func(t *testing.T) {
+		r, err := http.NewRequest("POST", env.URL+"/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vecnet_inbox","arguments":{}}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range map[string]string{
+			"Authorization": "Bearer " + env.OperatorSecret, "Content-Type": "application/json",
+			"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": mcpserver.ProtoCurrent,
+		} {
+			r.Header.Set(name, value)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || !strings.Contains(string(raw), last.MessageID) || strings.Contains(string(raw), `"isError":true`) {
+			t.Fatalf("vecnet_inbox = %d; %.300s, %v", resp.StatusCode, raw, err)
+		}
+	})
+	t.Run("operator", func(t *testing.T) {
+		client := opclient.New(env.URL, env.OperatorSecret)
+		inbox, err := client.Inbox(ctx, opapi.InboxQuery{})
+		if err != nil || len(inbox.Deliveries) != 4 || len(inbox.Approvals) != 2 {
+			t.Fatalf("inbox: %d deliveries, %d approvals, %v", len(inbox.Deliveries), len(inbox.Approvals), err)
+		}
+		matrix, err := client.Matrix(ctx, bad.ThreadID, "", 0)
+		if err != nil || len(matrix.Rows) != 1 || matrix.Rows[0].Excerpt != "hi" {
+			t.Fatalf("deliveries matrix = %+v, %v", matrix, err)
+		}
+	})
+	t.Run("dead letter", func(t *testing.T) {
+		if _, err := env.Hub.DB.Exec(`UPDATE deliveries SET state = 'dead_letter' WHERE dly_id = ?`, bad.Deliveries[0].DeliveryID); err != nil {
+			t.Fatal(err)
+		}
+		inbox, err := opclient.New(env.URL, env.OperatorSecret).Inbox(ctx, opapi.InboxQuery{})
+		if err != nil || len(inbox.DeadLetters) != 1 || inbox.DeadLetters[0].Excerpt != "hi" {
+			t.Fatalf("dead letters = %+v, %v", inbox.DeadLetters, err)
+		}
+	})
+	t.Run("reply", func(t *testing.T) {
+		mustSend(t, env, env.OperatorSecret, map[string]any{"idempotency_key": "reply", "priority": "hold",
+			"content": map[string]any{"text": "re"}, "thread_id": bad.ThreadID, "in_reply_to": bad.MessageID})
+		if thr, err := env.Hub.ReplyThread(ctx, caller, "", bad.MessageID); err != nil || thr != bad.ThreadID {
+			t.Fatalf("ReplyThread = %q, %v", thr, err)
+		}
+	})
+	t.Run("expiry", func(t *testing.T) {
+		env.Now.Advance(2 * time.Hour)
+		if n, err := env.Hub.ExpireApprovals(ctx, env.Now.Now()); err != nil || n != 2 {
+			t.Fatalf("ExpireApprovals = %d, %v", n, err)
+		}
+		for _, apr := range []string{badApproval, goodApproval} {
+			if loadApproval(t, env, apr).closed == nil {
+				t.Errorf("approval %s is still open", apr)
+			}
+		}
+	})
 }

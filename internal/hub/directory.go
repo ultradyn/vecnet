@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -128,11 +127,7 @@ func (h *Hub) Directory(ctx context.Context) ([]DirectoryEntry, error) {
 		if err := json.Unmarshal([]byte(caps), &e.Capabilities); err != nil || e.Capabilities == nil {
 			e.Capabilities = []string{}
 		}
-		dec := json.NewDecoder(bytes.NewReader([]byte(quota)))
-		dec.UseNumber()
-		if err := dec.Decode(&e.Quota); err != nil || e.Quota == nil {
-			e.Quota = map[string]any{}
-		}
+		e.Quota = StoredQuota(quota)
 		e.RuntimeStatus = runtimeStatuses[e.PeerID]
 		e.CreatedBy = nullable(createdBy)
 		e.Avatar = nullable(avatar)
