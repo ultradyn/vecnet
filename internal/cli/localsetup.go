@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/localruntime"
@@ -194,6 +195,11 @@ func (a *app) ensureEnrollmentRuntime(ctx context.Context) error {
 	}
 	return err
 }
+
+// codexNoActiveBinding is reportCodexSetup's reason when no binding for the
+// target is in force, for example because it expired.
+const codexNoActiveBinding = "no matching active binding; run codex setup"
+
 func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	result := localSetupResult{State: "pending"}
 	fail := func(err error) localSetupResult {
@@ -212,13 +218,15 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	// 10s connector publication cycles and the addressed readiness probes.
 	ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
 	defer cancel()
-	// Serialize credential replacement with the entire addressed setup. The
+	// Serialize credential replacement with everything setup writes. The
 	// existing setup path only writes the independent pin and authority stores.
 	configUnlock, err := lockPath(ctx, r.Config+".lock")
 	if err != nil {
 		return fail(err)
 	}
+	configUnlock = sync.OnceFunc(configUnlock)
 	defer configUnlock()
+	superseded := usageErr("saved enrollment was not committed or its credential/profile identity was replaced; use explicit addressed setup for the current credentials")
 	cfg, err := loadConfig(r.Config)
 	if err != nil {
 		return fail(err)
@@ -228,7 +236,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 		p.EnrollmentIntent != r.IntentID || p.EnrollmentCredential != hookDigest([]byte(p.Secret)) ||
 		normalizeHub(p.Hub) != r.Hub || p.EnrollmentHub != r.Hub || p.PeerID != p.EnrollmentCaller ||
 		(r.Caller != "" && r.Caller != p.EnrollmentCaller) || p.Secret == "" {
-		return stop("superseded", usageErr("saved enrollment was not committed or its credential/profile identity was replaced; use explicit addressed setup for the current credentials"))
+		return stop("superseded", superseded)
 	}
 	// The config commit carries the redeemed caller even if interruption preceded
 	// the first post-commit progress write. The registry never carries a secret.
@@ -301,6 +309,8 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	if err := worker.cmdCodexSetup([]string{"--thread", r.ThreadID, "--codex-home", r.CodexHome, "--settings", settings}, time.Now); err != nil {
 		return fail(err)
 	}
+	// From here on setup only reads, and other config changes wait only 2s.
+	configUnlock()
 	// A reload first publishes the newly launched engine as unverified; its
 	// ready status may not be published until the following 10s heartbeat.
 	deadline := time.Now().Add(25 * time.Second)
@@ -314,11 +324,19 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 			return fail(err)
 		}
 		if report.Delivery == "ready" {
-			result.State = "ready"
+			current, err := loadConfig(r.Config)
+			if err != nil {
+				return fail(err)
+			}
+			if current.Profiles[r.Profile].EnrollmentIntent != r.IntentID {
+				return stop("superseded", superseded)
+			}
+			result.State, result.Reason = "ready", ""
 			break
 		}
 		result.Reason = report.Reason
-		if report.Delivery == "unsupported" {
+		// Setup never renews an expired binding, so waiting cannot help.
+		if report.Delivery == "unsupported" || report.Reason == codexNoActiveBinding {
 			return fail(usageErr(report.Reason))
 		}
 		if time.Now().After(deadline) || !sleepCtx(ctx, 250*time.Millisecond) {

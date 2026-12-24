@@ -552,6 +552,125 @@ func TestAutomaticEnrollmentWaitsForNextConnectorStatus(t *testing.T) {
 	}
 }
 
+// While setup waits for the connector it only reads, so other config changes
+// must go through.
+func TestEnrollmentReleasesConfigWhileWaiting(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	for _, replaced := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same credentials", true: "replaced credentials"}[replaced], func(t *testing.T) {
+			f := newBindFixture(t)
+			if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.now = time.Now().UTC()
+			t.Chdir(t.TempDir())
+			f.env["CODEX_THREAD_ID"] = bindT1
+			f.bind("p", bindT1)
+			locked := make(chan struct{})
+			a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { close(locked); return nil }}
+			intent, err := a.prepareLocalEnrollment("p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitEnrollmentFixture(t, a, intent, "peer_A")
+			cfg, err := loadConfig(intent.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Profiles["op"] = Profile{Hub: cfg.Profiles["p"].Hub, Secret: "vn_operator_test"}
+			if err := saveConfigDurable(intent.Config, cfg); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan localSetupResult, 1)
+			go func() { done <- a.reconcileLocalEnrollment(*intent) }()
+			select {
+			case <-locked:
+			case r := <-done:
+				t.Fatalf("setup ended early: %#v", r)
+			}
+			for {
+				err := setOperatorProfile(intent.Config, "op")
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, errStateBusy) {
+					t.Fatal(err)
+				}
+				select {
+				case r := <-done:
+					t.Fatalf("config stayed locked until setup gave up: %#v", r)
+				default:
+				}
+			}
+			want := "ready"
+			if replaced {
+				want = "superseded"
+				unlock, err := lockPath(t.Context(), intent.Config+".lock")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := loadConfig(intent.Config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := cfg.Profiles["p"]
+				p.EnrollmentIntent = "another enrollment"
+				cfg.Profiles["p"] = p
+				err = saveConfigDurable(intent.Config, cfg)
+				unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.now = time.Now().UTC()
+			writeSetupStatus(t, f)
+			if r := <-done; r.State != want {
+				t.Fatalf("setup finished as %#v, want %s", r, want)
+			}
+			records, err := a.localEnrollments()
+			if err != nil || len(records) != 1 || records[0].State != want {
+				t.Fatalf("%#v %v", records, err)
+			}
+		})
+	}
+}
+
+// Waiting cannot bring back a binding that expired.
+func TestEnrollmentDoesNotWaitForExpiredBinding(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Logical time counts only the waits, not a slow disk.
+	synctest.Test(t, func(t *testing.T) {
+		transport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			f.server.Config.Handler.ServeHTTP(w, req)
+			return w.Result(), nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = transport })
+		f.now = time.Now().UTC().Add(-48 * time.Hour)
+		f.bind("p", bindT1)
+		f.env["CODEX_THREAD_ID"] = bindT1
+		t.Chdir(t.TempDir())
+		a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
+		intent, err := a.prepareLocalEnrollment("p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitEnrollmentFixture(t, a, intent, "peer_A")
+		start := time.Now()
+		if r := a.reconcileLocalEnrollment(*intent); r.State != "pending" || r.Reason != "no matching active binding; run codex setup" {
+			t.Fatalf("%#v", r)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Fatalf("waited %s for an expired binding", waited)
+		}
+	})
+}
+
 func TestEnrollmentFreshRecipientIgnoresAmbientGit(t *testing.T) {
 	tools := t.TempDir()
 	cliFixtureProgram(t, tools, "git", "#!/bin/sh\nexec /bin/sleep 5\n", cliFixtureProgramSpec{Kind: "git-timeout", Exit: 128})
