@@ -560,8 +560,8 @@ test('a guard lost before the send releases the wake', { skip: process.platform 
   let h: Awaited<ReturnType<typeof harness>>, armed = false;
   h = await harness(t);
   const kvSet = h.kv.set;
-  // The second write of a sending row follows the guard's ready line. Another
-  // client's approval prompt then closes the window between guard and send.
+  // The row is written just before the guard starts, so this approval prompt
+  // arrives while the guard is starting and stops the send.
   h.kv.set = (key, value) => {
     kvSet(key, value);
     if (armed && key.startsWith('inflight:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'approval' }); }

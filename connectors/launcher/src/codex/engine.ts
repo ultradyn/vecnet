@@ -51,6 +51,8 @@ type RecordValue = Record<string, any>;
 type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[] };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000;
+/** Codex's own code for "Server overloaded; retry later." */
+const overloaded = -32001;
 
 /** One serial delivery lane. Only Go renders peer input and claims delivery ids. */
 export function createEngine(b: Binding, d: EngineDeps): Engine {
@@ -82,7 +84,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let cold = false, rejectedResume = false, independentResumeActivity = false, queue: Promise<void> = Promise.resolve();
   let debounce: { cancel(): void } | undefined, gap: { cancel(): void } | undefined;
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
-  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, warmCheck: { cancel(): void } | undefined;
+  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, warmCheck: { cancel(): void } | undefined;
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0;
@@ -658,7 +660,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         // An idle claim can contain wake_idle. Deferral must preserve its
         // eligibility even if a waiting flag subsequently clears to active.
         if (r.method === 'turn/start') waitForIdle.add(r.key);
-        await releaseDormantRetries(); return;
+        await releaseDormantRetries(); scheduleDeliveryRetry(); return;
       }
       const entries = fallback ? [] : batch.entries;
       const pointer = `vecnet: messages remain available. Run vecnet --net ${b.profile}${b.as ? ' --as ' + b.as : ''} inbox.`;
@@ -679,7 +681,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) {
         // The release settles this attempt itself when the guard is already gone.
         try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
-        await releaseInflight(r); return;
+        await releaseInflight(r); scheduleDeliveryRetry(); return;
       }
       write(r);
       try {
@@ -687,7 +689,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         const result = r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
-        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = 0;
+        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
         if (r.method === 'turn/start') {
           const id = obj(result.turn).id;
           if (typeof id === 'string') {
@@ -722,7 +724,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           await unsubscribe(); await releaseInflight(r); return;
         }
         if (!fallback && /additionalContext/.test(e.message)) { fallback = true; continue; }
-        await releaseInflight(r); return;
+        await releaseInflight(r);
+        // Other codes can be permanent, such as a policy refusal. Try three
+        // more times, then wait for an event instead of repeating it forever.
+        if (e.code !== overloaded && ++rejections > 3) {
+          if (rejections === 4) log.warn('codex_send_rejected', { threadId: b.threadId, code: e.code });
+          return;
+        }
+        scheduleDeliveryRetry(); return;
       }
     }
     // The hook or a definite-rejection retry may finish after stop disabled
@@ -863,7 +872,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       revision: configSignature(),
       start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
     };
-    watchSub = watchPool.subscribe(request, () => arm(), end => {
+    watchSub = watchPool.subscribe(request, () => { rejections = 0; arm(); }, end => {
       watchSub = undefined;
       if (!running || ownershipChanged || identityChanged || !rootVerified || authenticatedConfig === undefined) return;
       if (end.kind === 'terminal') {
@@ -900,7 +909,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },

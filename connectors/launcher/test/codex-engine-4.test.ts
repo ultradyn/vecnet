@@ -475,6 +475,53 @@ for (const status of [{ type: 'idle' }, active]) test(`definite ${status.type} r
   assert.equal(h.opens, opens); await h.tick(2 * minute); assert.equal(h.sends().length, 2);
 });
 
+for (const status of [{ type: 'idle' }, active]) for (const code of [-32001, -32603]) test(`one ${code} rejection on a quiet ${status.type} thread is sent again without another event`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status }), method = status.type === 'idle' ? 'turn/start' : 'turn/steer';
+  h.fake.failNext(method, { code, message: 'rejected' }); await h.wake();
+  assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), [method, method]);
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w1']);
+  await h.tick(2 * minute); assert.equal(h.sends().length, 2); assert.equal(h.plan.events.length, 1);
+});
+
+test('an overloaded Codex is retried with backoff until it accepts', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  for (let i = 0; i < 7; i++) h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  await h.wake();
+  for (const [i, ms] of [1000, 2000, 4000, 8000, 15_000, 15_000, 15_000].entries()) {
+    assert.equal(h.sends().length, i + 1);
+    await h.tick(ms - 100); assert.equal(h.sends().length, i + 1, `retry ${i + 1} waits ${ms} ms`);
+    await h.tick(100);
+  }
+  assert.equal(h.sends().length, 8); await h.tick(2 * minute); assert.equal(h.sends().length, 8);
+});
+
+test('a persistent rejection stops after three retries until the next wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), reject = (n: number) => { for (let i = 0; i < n; i++) h.fake.failNext('turn/start', { code: -32602, message: 'invalid input: DO-NOT-LOG' }); };
+  reject(4); await h.wake();
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  await h.tick(hour); assert.equal(h.sends().length, 4, 'one attempt and three retries');
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.rows().length, 0);
+  const warnings = () => h.log.entries.filter(e => e.msg === 'codex_send_rejected');
+  assert.equal(warnings().length, 1); assert.match(h.log.text(), /-32602/); assert.doesNotMatch(h.log.text(), /DO-NOT-LOG/);
+  reject(1); await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 5); await h.tick(15_000);
+  assert.equal(h.sends().length, 6, 'a new wake gets its own retries');
+  assert.deepEqual(Object.keys((h.sends()[5].params as any).additionalContext), ['vecnet_w1', 'vecnet_w2']);
+});
+
+// 'claiming:' is written before the claim runs and 'inflight:' before the guard.
+for (const stage of ['claiming:', 'inflight:']) test(`a wake released because the config changed after ${stage} is offered again`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), kvSet = h.kv.set;
+  let armed = true;
+  h.kv.set = (key, value) => { kvSet(key, value); if (armed && key.startsWith(stage)) { armed = false; h.save(); } };
+  await h.wake(); assert.equal(armed, false);
+  assert.equal(h.sends().length, 0); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  await h.tick(1000);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('launcher binding can ensure a thread after a closed broadcast', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let ensures = 0;
   const h = await harness(t, { binding: { origin: 'launcher', attended: true } });
