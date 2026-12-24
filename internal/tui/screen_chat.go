@@ -32,10 +32,6 @@ import (
 )
 
 const (
-	// chatPoll is how often the screen looks at the tab: a tab switch reaches
-	// no screen, and the thread it reveals still has to open and mark read.
-	chatPoll = 250 * time.Millisecond
-
 	chatExpandMax = 1 << 20  // the most spilled text e will show
 	chatBlobMax   = 25 << 20 // §2.7's cap on one blob, for s
 	chatSpillAt   = 4096     // bytes a message holds before the hub spills it
@@ -157,7 +153,9 @@ type chatReader struct {
 }
 
 type (
-	chatTickMsg struct{}
+	// chatWakeMsg follows a change of what the shell shows (Model.Update). It
+	// carries nothing: every message makes the screen look at the shell again.
+	chatWakeMsg struct{}
 	chatSentMsg struct {
 		thread, text, shas string
 		result             opapi.SendResult
@@ -212,7 +210,7 @@ type (
 
 // chatScreen is the chat tab: thread list, log, who-and-files, composer.
 type chatScreen struct {
-	ticking, registered, insert, narrow bool
+	registered, insert, narrow bool
 
 	thread  string // the thread the selection below belongs to
 	sel     string // selected message id, unless follow
@@ -291,8 +289,6 @@ func (s *chatScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		if s.prompt == nil {
 			s.draft(m.CurrentThread).text += CleanBody(pasteBreaks.Replace(msg.Content))
 		}
-	case chatTickMsg:
-		s.ticking = false
 	case chatSentMsg:
 		cmd = s.onSent(msg, m)
 	case chatUploadedMsg:
@@ -323,7 +319,7 @@ func (s *chatScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		s.openNew = ""
 	}
 	s.reopenMsg(m)
-	return tea.Batch(cmd, s.arm(), s.sync(m))
+	return tea.Batch(cmd, s.sync(m))
 }
 
 func (s *chatScreen) register(m *Model) {
@@ -335,14 +331,6 @@ func (s *chatScreen) register(m *Model) {
 	m.Commands["attach"] = Command{Help: "[path]  add a file to the draft; ~/ expands, a run of spaces reads as one; alone, lists them", Run: s.commandAttach}
 	m.Commands["detach"] = Command{Help: "[n]  remove the nth file from the draft, or every file", Run: s.commandDetach}
 	m.Commands["react"] = Command{Help: "[n] <emoji|name> [--wake|--wake-idle|--hold]  toggle a reaction; n counts back from the newest message (1 = newest), default the selected one", Run: s.commandReact}
-}
-
-func (s *chatScreen) arm() tea.Cmd {
-	if s.ticking {
-		return nil
-	}
-	s.ticking = true
-	return tea.Tick(chatPoll, func(time.Time) tea.Msg { return chatTickMsg{} })
 }
 
 // track resets everything that belongs to one thread when another is opened,
@@ -1219,7 +1207,7 @@ func (s *chatScreen) refuseLine(m *Model, cmd string, args []string, why string)
 func chatLineFree(m *Model) bool { return m.Mode == ModeNormal && !m.Help }
 
 // holdMsg keeps a :msg that did not go until the line is free, which Update
-// checks after every message. why goes with the line; reason says what happened
+// checks after every message; closing the line or help sends one. why goes with the line; reason says what happened
 // until then, because enter does not retry it yet.
 func (s *chatScreen) holdMsg(m *Model, cmd string, args []string, why, reason string) {
 	if cmd == "" {

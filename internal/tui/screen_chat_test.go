@@ -550,12 +550,101 @@ func TestChatMarksRead(t *testing.T) {
 		msgs := m.Data.Thread[chatHark].Messages
 		return msgs[len(msgs)-1].MessageID == "msg_01away"
 	})
-	p.send(chatTickMsg{}) // sync records a read on this goroutine, before its POST
+	p.send(chatWakeMsg{}) // sync records a read on this goroutine, before its POST
 	if got := chatOf(m).readAsk[chatHark]; got == "msg_01away" || chatOf(m).readTo[chatHark] == "msg_01away" {
 		t.Fatal("marked read while the tab is hidden")
 	}
 	p.press("2")
 	p.until("read on return", func() bool { return len(a.reads()) == 3 })
+}
+
+// The chat screen acts on state the shell changes: which tab shows, help, the
+// command line. It must hear of that from the change itself, because on an idle
+// hub no other message comes. Each key here is the last message the model gets.
+func TestChatWakesWithoutTimer(t *testing.T) {
+	blocks := []struct {
+		name, open, close string
+	}{{"the command line", ":", "esc"}, {"help", "?", "x"}}
+	for _, b := range blocks {
+		t.Run("a failed :msg returns after "+b.name, func(t *testing.T) {
+			a, m, p := chatOpen(t)
+			a.fail("Send", errors.New("connection refused"))
+			cmd := m.Commands["msg"].Run(m, []string{"claw", "keep this"})
+			p.press(b.open)
+			p.run(cmd)
+			p.until("the failure to be held", func() bool { return len(chatOf(m).heldMsgs) == 1 })
+			p.idle()
+			m.Update(keyPress(b.close))
+			if m.Mode != ModeCommand || m.Input != "msg claw keep this" {
+				t.Fatalf("mode %v input %q, held %d", m.Mode, m.Input, len(chatOf(m).heldMsgs))
+			}
+		})
+		t.Run("a new thread opens after "+b.name, func(t *testing.T) {
+			_, m, p := chatOpen(t)
+			p.press(b.open)
+			p.send(chatStartedMsg{peer: "claw-ops", result: opapi.SendResult{ThreadID: chatOther}})
+			p.until("the thread list", func() bool { return chatOf(m).openNew == chatOther })
+			p.idle()
+			m.Update(keyPress(b.close))
+			if m.CurrentThread != chatOther {
+				t.Fatalf("CurrentThread %q, still waiting to open %q", m.CurrentThread, chatOf(m).openNew)
+			}
+		})
+	}
+	// asked is whether the newest message of the open thread is being marked
+	// read. The mark is recorded before its request starts.
+	asked := func(m *Model) bool {
+		msgs := m.Data.Thread[m.CurrentThread].Messages
+		return chatOf(m).readAsk[m.CurrentThread] == msgs[len(msgs)-1].MessageID
+	}
+	arrive := func(t *testing.T, a *chatAPI, m *Model, p *pump, id string) {
+		t.Helper()
+		a.add(chatHark, chatMsg(id, chatCodex, "wake", chatAt(7, 40), "New."))
+		p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+		p.until(id, func() bool {
+			msgs := m.Data.Thread[chatHark].Messages
+			return msgs[len(msgs)-1].MessageID == id
+		})
+		p.idle()
+	}
+	t.Run("what arrived behind something is marked read when it shows", func(t *testing.T) {
+		for _, b := range []struct{ name, open, close string }{{"another tab", "1", "2"}, {"help", "?", "x"}} {
+			a, m, p := chatOpen(t)
+			p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+			p.press(b.open)
+			arrive(t, a, m, p, "msg_01behind")
+			if asked(m) {
+				t.Fatalf("marked read behind %s", b.name)
+			}
+			m.Update(keyPress(b.close))
+			if !asked(m) {
+				t.Fatalf("not marked read once %s closed", b.name)
+			}
+		}
+	})
+	t.Run("a clicked thread is marked read", func(t *testing.T) {
+		a, m, p := chatOpen(t)
+		p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+		p.press("]")
+		p.until("the other thread", func() bool { return m.CurrentThread == chatOther && chatOf(m).readTo[chatOther] != "" })
+		arrive(t, a, m, p, "msg_01elsewhere")
+		plainAt(t, m, 140, 42)
+		clickHit(t, m, "thread:"+chatHark)
+		if m.CurrentThread != chatHark || !asked(m) {
+			t.Fatalf("thread %q, marks asked %v", m.CurrentThread, chatOf(m).readAsk)
+		}
+	})
+	t.Run("an idle screen starts nothing", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+		p.idle()
+		for i, name := range tabNames {
+			m.Tab = i
+			if cmd := chatOf(m).Update(chatWakeMsg{}, m); cmd != nil {
+				t.Errorf("on the %s tab an unchanged chat screen returned a command", name)
+			}
+		}
+	})
 }
 
 // A mark that fails does not stop the unchanged thread being marked later:
@@ -567,7 +656,7 @@ func TestChatMarkReadRetries(t *testing.T) {
 		m, p := chatModel(t, a, newClock())
 		p.until("first mark", func() bool { return len(a.reads()) == 1 })
 		waitToast(t, p, m, "hub restarting")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if n := len(a.reads()); n != 1 {
 			t.Fatalf("a failed mark retried on a tick: %d", n)
 		}
@@ -1748,7 +1837,7 @@ func TestMsgCommand(t *testing.T) {
 			t.Fatalf("draft %q", d.text)
 		}
 		p.press("esc")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if m.Mode != ModeNormal {
 			t.Fatalf("a kept line came back twice: %v", m.Mode)
 		}
@@ -1805,7 +1894,7 @@ func TestMsgCommand(t *testing.T) {
 		p.press("esc")
 		kept(t, p, m, "msg codex second", "connection refused")
 		p.press("esc")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if m.Mode != ModeNormal {
 			t.Fatalf("Mode = %v", m.Mode)
 		}
