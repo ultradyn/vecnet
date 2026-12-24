@@ -41,8 +41,12 @@ const (
 // dashScreen keeps the selection by id, so the cursor follows its row through a
 // reload that reorders the table.
 type dashScreen struct {
-	focus        dashFocus
-	peer, thread string
+	focus dashFocus
+	peer  string
+	// thread is the selected thread as last loaded, or no id for none. The
+	// whole row is kept: a reload can push it off the loaded pages, and the
+	// pane then goes on showing it under the cursor.
+	thread       opapi.ThreadRow
 	showArchived bool
 	narrow       *dashNarrow
 	peerVis      []string
@@ -90,6 +94,12 @@ func (d *dashScreen) Hints() string {
 }
 
 func (d *dashScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
+	cmd := d.update(msg, m)
+	d.holdThread(m)
+	return cmd
+}
+
+func (d *dashScreen) update(msg tea.Msg, m *Model) tea.Cmd {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		return d.onKey(msg.String(), m)
@@ -128,7 +138,7 @@ func (d *dashScreen) onKey(key string, m *Model) tea.Cmd {
 			d.focus = dashOnPeers
 		}
 	case "esc":
-		d.narrow = nil
+		d.widen(m)
 		d.focus = dashOnPeers
 	case "n":
 		if d.focus == dashOnThreads && d.narrow == nil {
@@ -167,7 +177,7 @@ func (d *dashScreen) onKey(key string, m *Model) tea.Cmd {
 			m.Toast(m.Conn+": restart with a valid profile", true)
 			return nil
 		}
-		d.peer, d.thread, d.focus = row.PeerID, "", dashOnThreads
+		d.peer, d.thread, d.focus = row.PeerID, opapi.ThreadRow{}, dashOnThreads
 		d.narrow = &dashNarrow{peer: row.PeerID}
 		return d.loadNarrow(m)
 	}
@@ -177,7 +187,7 @@ func (d *dashScreen) onKey(key string, m *Model) tea.Cmd {
 func (d *dashScreen) move(m *Model, by int) {
 	if d.focus == dashOnThreads {
 		if rows := d.threadRows(m); len(rows) > 0 {
-			d.thread = rows[min(max(d.threadIndex(rows)+by, 0), len(rows)-1)].Thread.ThreadID
+			d.thread = rows[min(max(d.threadIndex(rows)+by, 0), len(rows)-1)]
 		}
 		return
 	}
@@ -198,12 +208,51 @@ func (d *dashScreen) peerIndex(peers []opapi.PeerRow) int {
 }
 
 func (d *dashScreen) threadIndex(rows []opapi.ThreadRow) int {
-	return max(slices.IndexFunc(rows, func(r opapi.ThreadRow) bool { return r.Thread.ThreadID == d.thread }), 0)
+	return max(dashThreadAt(rows, d.thread.Thread.ThreadID), 0)
 }
 
-// threadPage is what the thread pane lists. Unfiltered, that is the hub page
-// plus every cursor page `n` has fetched for this snapshot.
+// dashThreadAt is the place of thread id in rows, or -1.
+func dashThreadAt(rows []opapi.ThreadRow, id string) int {
+	return slices.IndexFunc(rows, func(r opapi.ThreadRow) bool { return r.Thread.ThreadID == id })
+}
+
+// holdThread takes the selected row's latest copy. A focused pane with nothing
+// selected selects its first row, so a later reload cannot change what is
+// under the cursor.
+func (d *dashScreen) holdThread(m *Model) {
+	rows := d.loadedPage(m).Threads
+	if i := dashThreadAt(rows, d.thread.Thread.ThreadID); i >= 0 {
+		d.thread = rows[i]
+	} else if d.thread.Thread.ThreadID == "" && d.focus == dashOnThreads && len(rows) > 0 {
+		d.thread = rows[0]
+	}
+}
+
+// widen leaves a narrowed list. Its selection stays only if the whole hub's
+// list has that thread too.
+func (d *dashScreen) widen(m *Model) {
+	if d.narrow == nil {
+		return
+	}
+	d.narrow = nil
+	if dashThreadAt(d.loadedPage(m).Threads, d.thread.Thread.ThreadID) < 0 {
+		d.thread = opapi.ThreadRow{}
+	}
+}
+
+// threadPage is what the thread pane lists: the loaded pages, then the selected
+// thread if a reload has pushed it off them.
 func (d *dashScreen) threadPage(m *Model) opapi.ThreadPage {
+	page := d.loadedPage(m)
+	if id := d.thread.Thread.ThreadID; id != "" && dashThreadAt(page.Threads, id) < 0 {
+		page.Threads = append(slices.Clone(page.Threads), d.thread)
+	}
+	return page
+}
+
+// loadedPage is what the hub sent. Unfiltered, that is the hub page plus every
+// cursor page `n` has fetched for this snapshot.
+func (d *dashScreen) loadedPage(m *Model) opapi.ThreadPage {
 	if d.narrow != nil {
 		return d.narrow.page
 	}
@@ -430,8 +479,10 @@ func (d *dashScreen) Click(id string, m *Model) tea.Cmd {
 		return nil
 	}
 	if tid, ok := strings.CutPrefix(id, "thread:"); ok {
-		d.thread = tid
-		d.focus = dashOnThreads
+		rows := d.threadRows(m)
+		if i := dashThreadAt(rows, tid); i >= 0 {
+			d.thread, d.focus = rows[i], dashOnThreads
+		}
 		return nil
 	}
 	return nil

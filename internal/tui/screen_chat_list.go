@@ -385,13 +385,14 @@ func (s *chatScreen) openDashboard(m *Model) {
 	if !ok {
 		return
 	}
-	d.narrow = nil
+	d.widen(m)
 	d.pageGen++
 	d.generationSnap = ""
 	d.extra = nil
 	d.extraNext = nil
 	d.extraBase = ""
 	d.focus = dashOnThreads
+	d.holdThread(m)
 }
 
 func (s *chatScreen) Click(id string, m *Model) tea.Cmd {

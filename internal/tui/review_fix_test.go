@@ -212,6 +212,9 @@ func TestShowMoreAndDashboardHandoff(t *testing.T) {
 	if m.Tab != tabDash || dash.narrow != nil || dash.focus != dashOnThreads {
 		t.Fatalf("handoff tab %d narrow %v focus %d", m.Tab, dash.narrow != nil, dash.focus)
 	}
+	if id := dash.thread.Thread.ThreadID; id != "thr_hub" {
+		t.Fatalf("the handoff selected %q, want the row under the cursor", id)
+	}
 	frame := plainAt(t, m, 140, 42)
 	if strings.Contains(frame, "narrowed only") || !strings.Contains(frame, "hub page") {
 		t.Fatalf("unfiltered dashboard:\n%s", frame)
