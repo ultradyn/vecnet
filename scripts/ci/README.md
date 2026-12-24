@@ -188,9 +188,17 @@ independent files, then regenerate identity material. FreshStore and the named
 OpenFixtureStore explicitly select per-database NORMAL, including testhub clone
 reopens: these fixtures assert logical state/rollback, not power-loss durability.
 StartFull is reserved for FULL maintenance/diagnostic contracts; those assertions
-remain unchanged. Direct store/default/migration/compaction and real packaged
-binary E2E retain FULL. Production store.Open and operator policy are unchanged;
-no process environment override or t.Setenv under parallel tests.
+remain unchanged. Direct store/default/migration and real packaged binary E2E
+retain FULL. Production store.Open and operator policy are unchanged; no process
+environment override or t.Setenv under parallel tests.
+
+A test that flushes a lot of data slows every test beside it. In run 51540743027
+TestSeedScale took 22s to checkpoint a 91 MB log on ARM64, and its group took
+50s against 25s on x64. The large seed and backfill fixtures, and the compaction
+tests of page accounting and fault handling, therefore run without fsync, and
+testhub closes a finished store without fsync. Timing hints cannot show this
+cost, because the time is charged to the neighbours: a new fixture that writes
+tens of megabytes should not flush them.
 
 Node file discovery remains exhaustive. R6 measured file costs place whole files
 across four groups with two workers and positive unknown fallback. One measured
