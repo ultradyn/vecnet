@@ -413,18 +413,18 @@ function policyBody(store, focusFor) {
         : ['New attachments expire after ', t('blobs.expiry'), '. Each peer may change its avatar ', t('rates.avatar_changes_per_hour'), ', and legacy file read links last ', t('files.read_token_ttl'), '.']),
       para(store, 2, 'Notifications & presence', ['MCP clients re-read their Events every ', t('events.refresh_interval'),
         ...(zero('presence.send_warning_after')
-          ? ['. Successful sends do not warn about recipients not seen lately (', t('presence.send_warning_after'), ').']
+          ? ['. Warnings are ', t('presence.send_warning_after'), ' for sends to recipients not seen lately.']
           : ['. Warn on successful sends when the recipient was last seen longer ago than ', t('presence.send_warning_after'), ' (0 disables the warning); open streams count as active.']),
         ' Never-reported presence is already unknown. Reports turn unknown when older than their TTL: other kinds ', t('presence.default_ttl'), ', sessions ', t('presence.session_ttl'), ', launchers ', t('presence.launcher_ttl'), '. Grok override value ', t('presence.grokbot_ttl'), '; see its current policy below.']),
       grokPolicy(store),
       para(store, 3, 'Agents defaults', ['A new message may nest ', t('agents.default_max_depth'), ' deep and lives ', t('agents.default_ttl'), ', within a cap of ', t('agents.max_expiry'), '. A new thread gets a budget of ', t('agents.thread_budget'), '. A newly created agent may send ', t('rates.sends_per_minute'), ' and start threads at ', t('rates.threads_per_hour'), '. Provisioning policies without their own limits create up to ', t('provisioning.creates_per_hour'), ' and hold ', t('provisioning.max_peers'), '. Anonymous clients get bursts of ', t('rates.anonymous_burst'), ', refilled every ', t('rates.anonymous_refill'), '. Message text past ', t('agents.text_cap'), ' spills to an attachment.']),
       para(store, 4, 'Automatic archiving', [
         ...(zero('agents.auto_archive_after')
-          ? ['Idle agents are not archived automatically (', t('agents.auto_archive_after'), ').']
+          ? ['Automatic archiving is ', t('agents.auto_archive_after'), ' for idle agents.']
           : ['Archive idle agents after ', t('agents.auto_archive_after'), ' (0 disables).']),
         ' Include every eligible agent kind: ', t('agents.auto_archive_all_kinds'), '. ',
         ...(zero('threads.auto_archive_share')
-          ? ['Threads are not archived automatically when their agents are (', t('threads.auto_archive_share'), ').']
+          ? ['Automatic archiving is ', t('threads.auto_archive_share'), ' for threads whose agents are archived.']
           : ['Archive threads when ', t('threads.auto_archive_share'), ' of their agents are archived (0 disables).']),
         ' Agent archive revokes credentials; thread archive only tidies the operator view.']),
       para(store, 5, 'Appearance', ['In this browser, show the ', { k: 'look.theme', look: 'theme', opts: THEME_OPTS }, ' theme at ', { k: 'look.density', look: 'density', opts: DENSITY_OPTS }, ' density.'], h('span', { class: 'st-you', text: 'only this browser' })),

@@ -26,7 +26,7 @@ function setup(t) {
   globalThis.document = doc;
   t.after(() => { forgetDrafts(); globalThis.document = previous; });
   const sends = [], toasts = [], ctx = {
-    api: { send: body => new Promise((resolve, reject) => sends.push({ body, resolve, reject })) },
+    api: { send: body => new Promise((resolve, reject) => sends.push({ body, resolve, reject })), upload: () => new Promise(() => {}) },
     store: { hubNow: () => 0, invalidate() {} },
     me: 'peer_me', nameOf: id => id, kindOf: () => 'session',
     peers: { get: () => ({ peers }), error: () => null, subscribe: () => () => {} },
@@ -40,6 +40,7 @@ function setup(t) {
       leave, title, text, search: root.querySelector('#c-search'),
       write(t1, t2) { title.value = t1; text.value = t2; text.on.input(); },
       pick() { root.querySelector('.opt').on.click(); },
+      attach(name) { const p = root.querySelectorAll('input').find(e => e.attrs.type === 'file'); p.files = [{ name, size: 1, type: 'text/plain' }]; p.on.change(); },
       send() { root.querySelector('form').on.submit({ preventDefault() {} }); },
       shown: () => [title.value, text.value, root.querySelectorAll('.pick').length],
     };
@@ -160,4 +161,29 @@ test('a send that fails after signing out is not shown to the next sign-in', asy
   assert.deepEqual(next.shown(), ['', '', 0]);
   next.leave();
   assert.deepEqual(open().shown(), ['', '', 0]);
+});
+
+test('signing out forgets a send that had already failed', async t => {
+  const { sends, open, compose } = setup(t);
+  const first = compose('Plan', 'Body');
+  first.send();
+  first.leave();
+  sends[0].reject(refusal(503, 'unavailable'));
+  await settle();
+  forgetDrafts();
+  assert.deepEqual(open().shown(), ['', '', 0]);
+});
+
+test('a form that only has a file attached is not filled', async t => {
+  const { sends, open, compose } = setup(t);
+  const first = compose('Plan', 'Body');
+  first.send();
+  first.leave();
+  const next = open();
+  next.attach('notes.txt');
+  sends[0].reject(refusal(503, 'unavailable'));
+  await settle();
+  assert.deepEqual(next.shown(), ['', '', 0]);
+  next.leave();
+  assert.deepEqual(open().shown(), ['Plan', 'Body', 1]);
 });

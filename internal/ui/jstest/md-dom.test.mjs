@@ -76,3 +76,12 @@ test('a body that cannot be drawn falls back to its plain text', t => {
   assert.equal(root.textContent, src);
   assert.equal(find(root, e => e.tag === 'a').length, 0);
 });
+
+test('a body that cannot be parsed falls back to its plain text', t => {
+  const src = 'unparsable\n**body**', split = String.prototype.split;
+  t.after(() => { String.prototype.split = split; });
+  String.prototype.split = function (...a) { if (String(this) === src) throw new Error('cannot parse'); return split.apply(this, a); };
+  const root = markdown(src);
+  assert.equal(root.className, 'md');
+  assert.equal(root.textContent, src);
+});

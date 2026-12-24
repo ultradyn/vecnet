@@ -636,6 +636,23 @@ test('the next good read clears the reload notice, unchanged or not, and no othe
   assert.equal(st.saveError.text, 'unanswered save');
 });
 
+test('a read sent before the failed one does not clear its notice', async () => {
+  const { hub, store, st } = await ready();
+  const prefs = hub.api.prefs;
+  let answer;
+  hub.api.prefs = async o => { await new Promise(r => { answer = r; }); return prefs(o); };
+  const older = store.refresh();
+  hub.api.prefs = async () => { throw Object.assign(new Error('down'), { status: 0, code: 'network' }); };
+  await store.refresh();
+  assert.equal(st.saveError.code, 'reload');
+  answer();
+  await older;
+  assert.equal(st.saveError && st.saveError.code, 'reload', 'the newer read still failed');
+  hub.api.prefs = prefs;
+  await store.refresh();
+  assert.equal(st.saveError, null);
+});
+
 // ---------- loading and the List filter ----------
 
 test('load failures explain themselves', async () => {
@@ -1650,9 +1667,9 @@ test('a setting that zero turns off reads as off in Policy, and its value still 
       input('st-' + key.replace(/[._]/g, '-'), '0');
       assert.equal(field('tok-' + key).textContent, 'Off');
     }
-    assert.match(says(), /Successful sends do not warn about recipients not seen lately \(Off\)\. Never-reported/);
-    assert.match(says(), /Idle agents are not archived automatically \(Off\)\./);
-    assert.match(says(), /Threads are not archived automatically when their agents are \(Off\)\./);
+    assert.match(says(), /Warnings are Off for sends to recipients not seen lately\. Never-reported/);
+    assert.match(says(), /Automatic archiving is Off for idle agents\./);
+    assert.match(says(), /Automatic archiving is Off for threads whose agents are archived\./);
     assert.doesNotMatch(says(), /0 s|0 %|after Off|than Off|when Off/);
     click('tok-agents.auto_archive_after');
     input('st-agents-auto-archive-after', '1d');

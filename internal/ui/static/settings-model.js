@@ -520,13 +520,14 @@ export function createSettingsStore({ api, appearance, storage }) {
     const generation = ++requestGeneration;
     try { r = await api.prefs({ etag: st.etag, signal: ctl.signal }); } catch (e) {
       if (!live() || aborted(e) || quiet) return;
-      st.saveError = { code: 'reload', text: 'Could not reload settings: ' + describeLoad(e).text };
+      st.saveError = { code: 'reload', generation, text: 'Could not reload settings: ' + describeLoad(e).text };
       emit();
       return;
     }
     if (!live()) return;
-    // This read answers an earlier failed one, not a save that went unanswered.
-    const recovered = !!st.saveError && st.saveError.code === 'reload';
+    // This read answers a failed one sent before it, not a newer failure or a
+    // save that went unanswered.
+    const recovered = !!st.saveError && st.saveError.code === 'reload' && generation > st.saveError.generation;
     if (recovered) st.saveError = null;
     // A confirmation/save may have begun while this read was in flight.
     // Discard only the new report/barrier, preserving row and meter behavior.
