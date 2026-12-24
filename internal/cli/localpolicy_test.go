@@ -660,17 +660,113 @@ func localPolicyRuntime(t *testing.T, home, version string) {
 	if err := cliFixtureWriteFile(binary, []byte("installed"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := localruntime.Ensure(t.Context(), localPolicyRuntimeOptions(home, binary, version, "active")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func localPolicyRuntimeOptions(home, binary, version, state string) localruntime.Options {
 	run := func(_ context.Context, name string, args ...string) ([]byte, error) {
 		switch command := strings.Join(args, " "); {
 		case strings.Contains(command, "--version"):
 			return []byte("v22.18.0"), nil
 		case strings.Contains(command, " show "):
-			return []byte("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"), nil
+			return []byte("LoadState=loaded\nActiveState=" + state + "\nUnitFileState=enabled\n"), nil
 		}
 		return nil, nil
 	}
-	if _, err := localruntime.Ensure(t.Context(), localruntime.Options{Home: home, Binary: binary, Node: "/opt/node/bin/node", Version: version, Getenv: func(string) string { return "" }, Run: run}); err != nil {
+	return localruntime.Options{Home: home, Binary: binary, Node: "/opt/node/bin/node", Version: version, Getenv: func(string) string { return "" }, Run: run}
+}
+
+// localPolicyManualUnit leaves the unit that scripts/install-codex-delivery.py
+// writes, which has no manifest.
+func localPolicyManualUnit(t *testing.T, home string) (path string, unit []byte) {
+	t.Helper()
+	localPolicyRuntime(t, home, "0.2.8")
+	installed, err := localruntime.Read(home)
+	if err != nil {
 		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(installed.Unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for old, new := range map[string]string{
+		"# vecnet managed standalone delivery v1\n":    "",
+		"Environment=\"VECNET_LOCAL_MAINTENANCE=0\"\n": "",
+		installed.Release: filepath.Join(filepath.Dir(installed.Release), "0123456789abcdefabcd"),
+	} {
+		if !strings.Contains(text, old) {
+			t.Fatalf("unit has no %q:\n%s", old, text)
+		}
+		text = strings.ReplaceAll(text, old, new)
+	}
+	if err := os.WriteFile(installed.Unit, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(filepath.Dir(installed.Release), "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	return installed.Unit, []byte(text)
+}
+
+// A manual unit has no recorded version, so it stays. Hooks have records of
+// their own.
+func TestBackgroundRepairMaintainsHooksBesideManualUnit(t *testing.T) {
+	for _, tc := range []struct{ name, installed, running, service, state string }{
+		{"older hooks", "0.2.8", "0.2.9", "active", "ready"},
+		{"newer hooks", "0.3.0", "0.2.9", "active", "ready"},
+		{"stopped service", "0.2.8", "0.2.9", "inactive", "pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, home := localRegistryFixture(t)
+			unitPath, unit := localPolicyManualUnit(t, home)
+			path := localPolicyHook(t, a, root, tc.installed)
+			localPolicyVersion(t, tc.running)
+			binary := filepath.Join(t.TempDir(), "vecnet")
+			if err := cliFixtureWriteFile(binary, []byte("running"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			a.localRuntime = func(ctx context.Context) error {
+				o := localPolicyRuntimeOptions(home, binary, tc.running, tc.service)
+				o.Automatic = true
+				_, err := localruntime.Ensure(ctx, o)
+				return err
+			}
+			starts := 0
+			// Logical time: disk speed must not use up the 200ms startup budget.
+			synctest.Test(t, func(t *testing.T) {
+				worker := *a
+				worker.ctx = t.Context()
+				worker.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				worker.localStartup([]string{"peers"})
+			})
+			if starts != 1 {
+				t.Fatalf("scheduled %d repairs beside a manual unit, want 1", starts)
+			}
+			if err := localPolicyBackground(t, a); (err == nil) != (tc.state == "ready") {
+				t.Fatalf("repair beside a manual unit: %v", err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replaced := string(raw) != localPolicyHooks; replaced != (tc.installed == "0.2.8") {
+				t.Fatalf("%s replaced hooks of %s: %t", tc.running, tc.installed, replaced)
+			}
+			if got, err := os.ReadFile(unitPath); err != nil || !bytes.Equal(got, unit) {
+				t.Fatalf("manual unit changed: %s %v", got, err)
+			}
+			report := localPolicyReport(t, a)
+			if report.State != tc.state || report.Version != tc.running || !strings.Contains(report.Reason, "stays at a build with no recorded version") {
+				t.Fatalf("%#v", report)
+			}
+			projects, err := a.localProjects()
+			if err != nil || projects[0].Status == "pending" {
+				t.Fatalf("project waits for a runtime that stays as it is: %#v %v", projects, err)
+			}
+		})
 	}
 }
 

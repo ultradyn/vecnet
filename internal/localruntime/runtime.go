@@ -228,11 +228,12 @@ func automaticKeeps(version string, own func(*manifest) bool, old, pending *mani
 	return nil
 }
 
-// AutomaticRefused reports, from recorded versions alone, that an Automatic
-// Ensure of this version would return a *KeptError. It runs and hashes nothing,
-// so it cannot tell two builds of one version apart. Unreadable metadata is not
-// a refusal: maintenance must run to report it. Always false on Windows, where
-// an open manifest makes another process's replacement of it fail.
+// AutomaticRefused reports, from recorded versions alone, that the installed
+// runtime belongs to a build that an Automatic Ensure of this version must leave
+// alone. It runs and hashes nothing, so it cannot tell two builds of one version
+// apart. A unit without a manifest records no build, and unreadable metadata is
+// not a refusal: maintenance must run to report it. Always false on Windows,
+// where an open manifest makes another process's replacement of it fail.
 func AutomaticRefused(home, version string) bool {
 	if runtime.GOOS == "windows" {
 		return false
@@ -248,10 +249,6 @@ func AutomaticRefused(home, version string) bool {
 	pending, e := optionalManifest(h, pendingName)
 	if e != nil {
 		return false
-	}
-	if old == nil && pending == nil {
-		unit, e := readUnit(h)
-		return e == nil && legacyUnit(h, unit)
 	}
 	return automaticKeeps(version, func(m *manifest) bool { return m.Version == version }, old, pending) != nil
 }

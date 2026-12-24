@@ -888,8 +888,11 @@ func TestAutomaticEnsureLeavesManualUnit(t *testing.T) {
 	h.active = true
 	o.Automatic = true
 	var kept *localruntime.KeptError
-	if _, err := localruntime.Ensure(context.Background(), o); !errors.As(err, &kept) || !kept.Active || !localruntime.AutomaticRefused(o.Home, o.Version) {
+	if _, err := localruntime.Ensure(context.Background(), o); !errors.As(err, &kept) || !kept.Active || kept.Installed.Version != "" {
 		t.Fatalf("automatic call replaced a manual installation: %v", err)
+	}
+	if localruntime.AutomaticRefused(o.Home, o.Version) {
+		t.Fatal("a unit without a recorded build stops all maintenance")
 	}
 	if string(read(t, r.Unit)) != legacy {
 		t.Fatal("refused call changed the unit")

@@ -186,7 +186,8 @@ vecnet --net P codex status
 ```
 
 It stages content-addressed assets and backs up replaced CLI/unit files. Automatic
-maintenance leaves its unit alone; `vecnet repair` replaces it with the managed one. Review
+maintenance leaves its unit alone, but still updates hooks and launchers and retries saved
+enrollments; `vecnet repair` replaces the unit with the managed one. Review
 and stop older delivery services before manual activation. An older
 `vecnet-delivery@` runner uses a separate registry: preserve it and its ledger and
 review each exact owner. Verified obsolete sources, including empty legacy binding

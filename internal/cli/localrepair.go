@@ -855,13 +855,22 @@ func (a *app) cmdLocalRepair(args []string) error {
 	attempted := time.Now().UTC()
 	var failures []error
 	var runtimeErr error
+	var manual *localruntime.KeptError
 	// A stopped legacy launcher may coexist with an installed standalone runtime.
 	// Ensure checks live service conflicts before upgrading the actual managed runtime.
 	if localRuntimePresent(platform.Home(a.getenv)) {
 		runtimeErr = a.ensureLocalRuntime(a.ctx, automatic)
 		var kept *localruntime.KeptError
 		if errors.As(runtimeErr, &kept) {
-			return a.reportKeptRuntime(kept)
+			if kept.Installed.Version != "" {
+				return a.reportKeptRuntime(kept)
+			}
+			// A manually installed unit names no build that hooks, launchers and
+			// saved setup could belong to. They go by their own records.
+			manual, runtimeErr = kept, nil
+			if !kept.Active {
+				failures = append(failures, kept)
+			}
 		}
 		if runtimeErr == nil {
 			if config, err := configPath(a.getenv); err == nil {
@@ -908,6 +917,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 		result.Temporary = &localRepairAttempt{result.Version, result.BinarySHA256, result.AttemptedAt}
 		result.Version, result.BinarySHA256, result.AttemptedAt = last.Version, last.BinarySHA256, last.AttemptedAt
 		result.Reason = "registered hooks were left alone, because the running " + temporary
+	}
+	if manual != nil {
+		result.Reason = joinLocalReasons(manual.Error(), result.Reason)
 	}
 	if len(failures) > 0 {
 		result.State = "pending"
