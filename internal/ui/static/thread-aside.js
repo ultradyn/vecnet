@@ -9,6 +9,7 @@ import { budgetBar, fileRows, participantEntry, presenceLabel, reachLabel, THREA
 import { downloadErrorText, nextExpiry } from './attach-model.js';
 import { h, idCopy, peerLink } from './dom.js';
 import { kindShort, kindTitle, when } from './format.js';
+import { DELIVERY_STATE } from './store.js';
 
 // Long enough for the browser to take the object URL into its download.
 const REVOKE_AFTER = 1000;
@@ -19,7 +20,8 @@ function dl(rows) {
 
 export function mountAside(root, ctx) {
   const { api, store, threadId, nameOf, kindOf, me, toast } = ctx;
-  const detail = store.resource('thread:' + threadId, () => api.thread(threadId));
+  // The shell loads the detail for the tab's title and shares it.
+  const detail = ctx.threadDetail || store.resource('thread:' + threadId, () => api.thread(threadId), { ignore: DELIVERY_STATE });
   const admin = store.resource('peers', () => api.adminPeers());
   const S = { busy: new Set(), open: false, ended: new Map(), meta: new Map() };
   // A metadata miss is not a cached answer. Refresh and a live reconnect

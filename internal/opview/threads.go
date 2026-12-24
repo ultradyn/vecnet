@@ -292,8 +292,8 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 				rows.Close()
 				return err
 			}
-			var message envelope.Message
-			if err := json.Unmarshal([]byte(body), &message); err != nil {
+			message, err := hub.StoredMessage(body)
+			if err != nil {
 				rows.Close()
 				return err
 			}

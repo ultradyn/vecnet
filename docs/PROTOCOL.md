@@ -123,6 +123,8 @@ All endpoints are under the hub's public HTTPS origin. Bodies are JSON unless st
 
 Request: a `SendRequest` [SCH]. Requires `idempotency_key`, `priority`, `content`, and at least one of `thread_id` / `recipients`. A body that repeats a member name in any object is 400 `invalid_body` with `details.path` naming the repeat, before any other check: the caps and the schema must judge the same value that is stored.
 
+**Value limits.** A body may nest objects and arrays at most 256 levels deep, counting the body itself; anything deeper is 400 `invalid_body`. A number that a finite 64-bit float cannot hold, has an exponent beyond ±400 or is written with more than 400 characters is 400 `invalid_body` anywhere in the body, including free-form objects such as `metadata` and `job_request.input`. Large integers such as 9007199254740993 are accepted and kept digit for digit. `POST /v1/messages` checks the nesting together with repeated names, before the byte caps and recipient names; `vecnet_send` and `vecnet_reply` check it after them. The limits also hold for a retry with the same `idempotency_key`: a body that an older hub accepted and that breaks one is refused instead of replayed. The same limits apply to presence reports (section 2.6) and MCP arguments (section 4).
+
 The hub MUST:
 
 1. Set `sender` from the authenticated credential, plus `as` when the credential is a principal; ignore any body-supplied sender [ENV §7].
@@ -244,6 +246,8 @@ Body `{delivery_id, state, note?}`; `state` is `processed`, `failed`, or `read` 
 ### 2.6 `POST /v1/presence`
 
 Body `{state: idle|working|blocked|offline, at, capabilities?, quota?, location?, note?}` [T14]. `quota.weekly_remaining_pct` (0–100) is the standard key that routers and `wake_idle` read [SCH]. Stored in the **Directory**; fanned out as `presence` Events per section 8. MCP `vecnet_presence` is the same operation [T14]. For the operator, whose web and TUI clients may both be open and each re-post the state they last read, a report whose `at` is older than the stored one was overtaken by a newer choice: the hub answers as usual and changes nothing, so a delayed heartbeat cannot undo the other client's change.
+
+The value limits of section 2.2 apply to the body. A supplied `quota` is at most 4 KiB as the hub stores it (JSON in which `<`, `>` and `&` take six bytes each); a larger one is 413 `payload_too_large` with `details.field` `quota` and `details.limit` 4096. A report without `quota` keeps the stored one. A body of the wrong shape (a missing or unknown field, a wrong type) is 400 `invalid_body` first; the hub then resolves the reporting peer (403 `forbidden`, 422 `as_required`), checks the values (400 `invalid_body`) and then the quota's size. `vecnet_presence` checks the values as part of its arguments (`-32602`), before it resolves the peer. A quota stored before these limits that breaks one reads as `{}`, and that peer's next report stores `{}`.
 
 ### 2.6.1 `POST /v1/runtime-status` (2026-11-15)
 

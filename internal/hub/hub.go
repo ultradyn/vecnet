@@ -223,6 +223,9 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 	if db == nil {
 		return nil, errors.New("hub: nil store")
 	}
+	if err := envelope.Compile(); err != nil {
+		return nil, fmt.Errorf("hub: %w", err)
+	}
 	if err := store.ValidateMaintenanceOptions(cfg.StorageMaintenance); err != nil {
 		return nil, err
 	}
