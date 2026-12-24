@@ -528,6 +528,39 @@ func TestWhoScrollAndSuspendKey(t *testing.T) {
 	}
 }
 
+// Every message redraws the list, so rows outside the window must cost next to
+// nothing. Allocations stand in for time, which a loaded machine distorts.
+func TestChatListStylesOnlyVisibleRows(t *testing.T) {
+	styling := func(threads int) float64 {
+		m := chatListModel(t)
+		m.Data.Mine.Threads = nil
+		for i := range threads {
+			m.Data.Mine.Threads = append(m.Data.Mine.Threads, mineRow(fmt.Sprintf("thr_%03d", i), fmt.Sprintf("title %03d", i), []string{"peer_me", "peer_a"}, "2026-11-02T04:41:00Z", 1))
+		}
+		chat := m.screens[tabChat].(*chatScreen)
+		return testing.AllocsPerRun(20, func() { chat.renderList(m, 30, 20) }) -
+			testing.AllocsPerRun(20, func() { chat.groups(m) })
+	}
+	// 20 threads already fill the window. Listing one more takes 3 allocations,
+	// and styling its two lines took over 40.
+	if each := (styling(200) - styling(20)) / 180; each > 10 {
+		t.Fatalf("each thread outside the window costs %.1f allocations", each)
+	}
+}
+
+func TestChatListNames(t *testing.T) {
+	m := chatListModel(t)
+	peer := func(id, name string) opapi.PeerRow {
+		return opapi.PeerRow{Peer: opapi.Peer{PeerID: id, Name: name}}
+	}
+	m.Data.Peers = []opapi.PeerRow{peer("peer_a", "  first\x1b[2J \n name"), peer("peer_a", "second"), peer("peer_blank0000000", "\x1b[2J")}
+	m.Data.Mine.Threads = []opapi.ThreadRow{mineRow("thr_n", "", []string{"peer_me", "peer_a", "peer_blank0000000", "peer_unknown00000"}, "2026-11-02T04:41:00Z", 1)}
+	yours, _ := m.screens[tabChat].(*chatScreen).groups(m)
+	if got, want := yours.Rows[0].Title, "first name, peer_…00000, peer_…00000"; got != want {
+		t.Fatalf("title %q, want %q", got, want)
+	}
+}
+
 func chatListModel(t *testing.T) *Model {
 	t.Helper()
 	m := newTestModel(t, newFake(), newClock())
