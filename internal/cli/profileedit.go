@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -224,8 +225,13 @@ func editProfilesIf(path string, edits map[string]map[string]string, check func(
 	if err = writeFileAtomic(path+".bak", original); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, result)
+	return writeFileAtomicIf(path, result, platform.Unchanged(path, original, true, fmt.Errorf("profile edit: %w; retry the command", errConfigEdited)))
 }
+
+// errConfigEdited marks an edit that was given up because the config is not the
+// one it was made from any more.
+var errConfigEdited = errors.New("another program changed the config file meanwhile")
+
 func profileString(value string) (string, error) {
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(map[string]string{"v": value}); err != nil {

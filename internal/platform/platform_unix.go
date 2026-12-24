@@ -89,9 +89,11 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 func SyncDir(f *os.File) error      { return f.Sync() }
 func Replace(old, new string) error { return os.Rename(old, new) }
 
-// ReplaceWithin has a limit for Windows only: here an open file does not stop
-// a rename over it.
-func ReplaceWithin(old, new string, limit time.Duration) error { return os.Rename(old, new) }
+// ReplaceIf has a limit and a check for Windows only: here an open file does
+// not stop a rename over it, so nothing is waited for.
+func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
+	return os.Rename(old, new)
+}
 
 // Open and ReadFile retry on Windows only: here a replacement in progress
 // never refuses a reader.

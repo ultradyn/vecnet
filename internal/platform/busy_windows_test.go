@@ -108,7 +108,7 @@ func TestReplaceGivesUpWithinItsLimit(t *testing.T) {
 		limit   time.Duration
 	}{
 		"default": {func() error { return Replace(next, target) }, 500 * time.Millisecond},
-		"longer":  {func() error { return ReplaceWithin(next, target, 10*time.Second) }, 10 * time.Second},
+		"longer":  {func() error { return ReplaceIf(next, target, 10*time.Second, nil) }, 10 * time.Second},
 	} {
 		waits := onBusy(t, func(int) {})
 		e := c.replace()
@@ -208,5 +208,49 @@ func TestReadReturnsAtOnce(t *testing.T) {
 	}
 	if len(*waits) != 0 {
 		t.Fatalf("waited %v", sum(*waits))
+	}
+}
+
+// The program that a replacement waits for may be saving the file. What it
+// saved stays when the check refuses it.
+func TestReplaceIfKeepsEditMadeWhileWaiting(t *testing.T) {
+	next, target := busyFiles(t)
+	edited := errors.New("edited")
+	check := Unchanged(target, []byte("target"), true, edited)
+	for name, exclusive := range map[string]bool{"shared": false, "exclusive": true} {
+		if e := os.WriteFile(target, []byte("target"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		p, e := windows.UTF16PtrFromString(target)
+		if e != nil {
+			t.Fatal(e)
+		}
+		share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
+		if exclusive { // the check cannot read the file either
+			share = 0
+		}
+		h, e := windows.CreateFile(p, windows.GENERIC_WRITE, share, nil, windows.OPEN_EXISTING, 0, 0)
+		if e != nil {
+			t.Fatal(e)
+		}
+		editor := os.NewFile(uintptr(h), target)
+		waits := onBusy(t, func(attempt int) {
+			if attempt == 2 {
+				if _, e := editor.WriteString("edited by hand"); e != nil {
+					t.Error(e)
+				}
+				editor.Close()
+			}
+		})
+		if e := ReplaceIf(next, target, BusyLimit, check); e != edited {
+			t.Errorf("%s: error %v", name, e)
+		}
+		editor.Close()
+		if len(*waits) != 2 {
+			t.Errorf("%s: waited %d times, want 2", name, len(*waits))
+		}
+		if raw, e := os.ReadFile(target); e != nil || string(raw) != "edited by hand" {
+			t.Errorf("%s: the edit is gone: %q %v", name, raw, e)
+		}
 	}
 }

@@ -294,7 +294,7 @@ func (a *app) updateAgyJSON(path string, merge func([]byte) ([]byte, bool, error
 		fmt.Fprintf(a.stderr, "would update %s; rerun with --write\n", path)
 		return nil
 	}
-	if err := writeHookSettings(target, merged, mode); err != nil {
+	if err := writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing)); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "wrote %s %s\n", path, wrote)

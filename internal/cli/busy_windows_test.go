@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,5 +205,128 @@ func TestRememberMessagesKeepsBusyCache(t *testing.T) {
 	}
 	if thread, _ := ch.threadOf("a"); thread != "thr_a" {
 		t.Error("remembering one message dropped the others")
+	}
+}
+
+// editWhileWaiting opens path as a program that is about to save it, and saves
+// body while the first replacement of path waits for it.
+func editWhileWaiting(t *testing.T, path, body string) {
+	t.Helper()
+	editor, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { editor.Close() })
+	onBusy(t, func(attempt int) {
+		if attempt != 2 {
+			return
+		}
+		if err := editor.Truncate(0); err != nil {
+			t.Error(err)
+		}
+		if _, err := editor.WriteAt([]byte(body), 0); err != nil {
+			t.Error(err)
+		}
+		editor.Close()
+	})
+}
+
+// The wait is for a program that may be saving the file. The command made its
+// text from the version before that, so it must not put it on top.
+func TestEditMadeWhileWaitingIsKept(t *testing.T) {
+	const config = "operator_profile = \"p\"\n[profiles.p]\nhub = \"http://hub\"\nsecret = \"s\"\n[profiles.q]\nhub = \"http://hub\"\nsecret = \"s\"\n"
+	installOS := agyInstallOS
+	agyInstallOS = "linux" // the installer is refused here, its writing is not special
+	t.Cleanup(func() { agyInstallOS = installOS })
+	install := func(client string) func(*testing.T, string, func(string) string) (string, error) {
+		return func(t *testing.T, path string, env func(string) string) (string, error) {
+			code, _, errs := pinRun(env, "hook", "install", "--client", client, "--profile", "p", "--bin", "vecnet", "--settings", path, "--write")
+			if code == 0 {
+				return errs, nil
+			}
+			return errs, errors.New(errs)
+		}
+	}
+	for name, c := range map[string]struct {
+		before, edited, want string
+		save                 func(t *testing.T, path string, env func(string) string) (string, error)
+	}{
+		"operator profile": {config, config + "# mine\n", "refusing to overwrite", func(_ *testing.T, path string, _ func(string) string) (string, error) {
+			return "", setOperatorProfile(path, "q")
+		}},
+		"profile": {config, config + "# mine\n", "another program changed the config file", func(_ *testing.T, path string, _ func(string) string) (string, error) {
+			return "", editProfiles(path, map[string]map[string]string{"p": {"hub": "http://new"}})
+		}},
+		"claude hooks": {"{}", `{"mine":true}`, "another program changed", install("claude")},
+		"codex hooks":  {"{}", `{"mine":true}`, "settings drift", install("codex")},
+		"agy hooks":    {"{}", `{"mine":{"enabled":true}}`, "another program changed", install("agy")},
+		"pi extension": {piExtensionMarker + "\n", piExtensionMarker + "\n// mine\n", "another program changed", install("pi")},
+		"launcher file": {"old", "mine", "launcher publication changed", func(_ *testing.T, path string, _ func(string) string) (string, error) {
+			root, err := launcherOpenDir(filepath.Dir(path), filepath.Dir(path), false)
+			if err != nil {
+				return "", err
+			}
+			defer root.Close()
+			return "", launcherPublishCAS(root, filepath.Base(path), []byte("old"), []byte("new"))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conf, env := pinTestEnv(t, config)
+			dir := filepath.Join(filepath.Dir(conf), "private")
+			if err := cliFixtureMkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "edited.ts") // the ending that pi asks for
+			if err := cliFixtureWriteFile(path, []byte(c.before), 0600); err != nil {
+				t.Fatal(err)
+			}
+			editWhileWaiting(t, path, c.edited)
+			said, err := c.save(t, path, env)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error = %v, output %q", err, said)
+			}
+			if got := string(pinRead(t, path)); got != c.edited {
+				t.Errorf("the edit is gone: %q", got)
+			}
+		})
+	}
+}
+
+// An enrolment cannot refuse: its secret would be lost. It adds the profile to
+// what the other program saved.
+func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
+	const before = "[profiles.other]\nhub = \"http://hub\"\nsecret = \"kept\"\n"
+	const added = before + "[profiles.added]\nhub = \"http://hub\"\nsecret = \"by hand\"\n"
+	for name, edited := range map[string]string{"readable": added, "damaged": "[profiles.other\n"} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, before)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/enrol" {
+					http.NotFound(w, r)
+					return
+				}
+				editWhileWaiting(t, path, edited)
+				json.NewEncoder(w).Encode(map[string]string{"peer_id": "peer_x", "secret": "vn_issued_once", "name": "x"})
+			}))
+			t.Cleanup(srv.Close)
+			code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+			cfg, err := loadConfig(path)
+			if code != 0 || err != nil || cfg.Profiles["p"].Secret != "vn_issued_once" || cfg.Profiles["other"].Secret != "kept" {
+				t.Fatalf("exit %d: %s; profiles %+v %v", code, errs, cfg.Profiles, err)
+			}
+			kept, err := filepath.Glob(path + ".edited-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "readable" {
+				if cfg.Profiles["added"].Secret != "by hand" || len(kept) != 0 {
+					t.Fatalf("the edit is gone: %+v, kept %q", cfg.Profiles, kept)
+				}
+				return
+			}
+			if len(kept) != 1 || string(pinRead(t, kept[0])) != edited || !strings.Contains(errs, kept[0]) {
+				t.Fatalf("the edit is gone: kept %q, stderr %q", kept, errs)
+			}
+		})
 	}
 }

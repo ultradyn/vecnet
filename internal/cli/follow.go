@@ -60,6 +60,8 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 	failed := func(err error, reason string) (string, error) {
 		switch {
 		case errors.Is(err, errPinsChanged), errors.Is(err, errProfilesChanged):
+		case errors.Is(err, errConfigEdited):
+			reason = errConfigEdited.Error()
 		case localFileError(err):
 			reason = "the move was not saved: " + err.Error()
 		default:

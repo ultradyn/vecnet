@@ -44,21 +44,27 @@ func setOperatorProfileLocked(path, name, quoted string) error {
 // file that was read. A concurrent writer that changed the bytes wins; this
 // refuses rather than putting the stale snapshot back.
 func commitOperatorProfile(path string, info os.FileInfo, raw, out []byte) error {
-	now, err := os.Lstat(path)
-	if err != nil {
+	check := func(read func(string) ([]byte, error)) error {
+		now, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if now.Mode()&os.ModeSymlink != 0 {
+			return usageErr(fmt.Sprintf("config %s is a symlink; refusing to change the link or its target", path))
+		}
+		again, err := read(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(raw, again) || !now.ModTime().Equal(info.ModTime()) || now.Size() != info.Size() {
+			return usageErr(fmt.Sprintf("config %s changed while operator_profile was being updated; refusing to overwrite", path))
+		}
+		return nil
+	}
+	if err := check(platform.ReadFile); err != nil {
 		return err
 	}
-	if now.Mode()&os.ModeSymlink != 0 {
-		return usageErr(fmt.Sprintf("config %s is a symlink; refusing to change the link or its target", path))
-	}
-	again, err := platform.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(raw, again) || !now.ModTime().Equal(info.ModTime()) || now.Size() != info.Size() {
-		return usageErr(fmt.Sprintf("config %s changed while operator_profile was being updated; refusing to overwrite", path))
-	}
-	return writeFileAtomic(path, out)
+	return writeFileAtomicIf(path, out, func() error { return check(os.ReadFile) })
 }
 
 // rewriteOperatorProfile replaces only the value span of each root

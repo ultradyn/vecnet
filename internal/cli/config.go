@@ -86,13 +86,21 @@ func cacheDir(getenv func(string) string) (string, error) {
 
 // loadConfig reads path; a missing file is an empty Config.
 func loadConfig(path string) (Config, error) {
+	_, c, err := readConfig(path)
+	return c, err
+}
+
+// readConfig is loadConfig for a caller that also needs the bytes it read.
+func readConfig(path string) ([]byte, Config, error) {
 	raw, err := platform.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Config{Profiles: map[string]Profile{}}, nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, Config{}, fmt.Errorf("cannot read the config file: %w", err)
 	}
-	if err != nil {
-		return Config{}, fmt.Errorf("cannot read the config file: %w", err)
-	}
+	c, err := parseConfig(path, raw)
+	return raw, c, err
+}
+
+func parseConfig(path string, raw []byte) (Config, error) {
 	var c Config
 	if _, err := toml.Decode(string(raw), &c); err != nil {
 		return Config{}, configParseErr(path, err)
@@ -185,6 +193,11 @@ func operatorProfiles(c Config, allowEnv bool) []tui.ProfileChoice {
 // writeFileAtomic writes data to a temp file beside path and renames it
 // over path, so a reader never sees a half-written file. Mode 0600.
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicIf(path, data, nil)
+}
+
+// writeFileAtomicIf is writeFileAtomic with a check for platform.ReplaceIf.
+func writeFileAtomicIf(path string, data []byte, check func() error) error {
 	dir := filepath.Dir(path)
 	if err := platform.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -203,7 +216,7 @@ func writeFileAtomic(path string, data []byte) error {
 		werr = os.Chmod(tmp, 0o600)
 	}
 	if werr == nil {
-		werr = platform.Replace(tmp, path)
+		werr = platform.ReplaceIf(tmp, path, platform.BusyLimit, check)
 	}
 	if werr != nil {
 		os.Remove(tmp)
@@ -347,10 +360,12 @@ const enrolSaveLimit = 10 * time.Second
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {
-	var b bytes.Buffer
-	if err := toml.NewEncoder(&b).Encode(c); err != nil {
-		return fmt.Errorf("encode config: %w", err)
-	}
+	return saveConfigDurableIf(path, c, nil)
+}
+
+// saveConfigDurableIf is saveConfigDurable with a check for platform.ReplaceIf,
+// which can call rewrite to save another config instead.
+func saveConfigDurableIf(path string, c Config, check func(rewrite func(Config) error) error) error {
 	if err := makeConfigDirectoryDurable(filepath.Dir(path)); err != nil {
 		return err
 	}
@@ -365,20 +380,107 @@ func saveConfigDurable(path string, c Config) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err = f.Write(b.Bytes()); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err = writeConfigTo(f, c); err != nil {
 		return err
 	}
-	if err = platform.ReplaceWithin(tmp, path, enrolSaveLimit); err != nil {
+	var recheck func() error
+	if check != nil {
+		recheck = func() error {
+			return check(func(c Config) error {
+				f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC, 0)
+				if err != nil {
+					return err
+				}
+				return writeConfigTo(f, c)
+			})
+		}
+	}
+	if err = platform.ReplaceIf(tmp, path, enrolSaveLimit, recheck); err != nil {
 		return err
 	}
 	return platform.SyncDir(dir)
+}
+
+// writeConfigTo writes c to f durably and closes it.
+func writeConfigTo(f *os.File, c Config) error {
+	var b bytes.Buffer
+	err := toml.NewEncoder(&b).Encode(c)
+	if err != nil {
+		err = fmt.Errorf("encode config: %w", err)
+	}
+	if err == nil {
+		_, err = f.Write(b.Bytes())
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// saveEnrolled adds an enrolled profile to c, which was made from the bytes
+// seen, and saves it. When another program has changed the file since then, the
+// profile goes into that version instead: neither the edit nor the secret can be
+// had again. A version that is no TOML is kept in the file aside.
+func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
+	c.Profiles[name] = p
+	drop := func() {
+		if aside != "" {
+			os.Remove(aside)
+			aside = ""
+		}
+	}
+	made := true // what is to be saved was made from seen
+	err = saveConfigDurableIf(path, c, func(rewrite func(Config) error) error {
+		now, err := os.ReadFile(path)
+		missing := errors.Is(err, fs.ErrNotExist)
+		if err != nil && !missing {
+			return err
+		}
+		if made && (missing || bytes.Equal(now, seen)) {
+			return nil
+		}
+		drop() // of an earlier attempt, which may have met a half-written file
+		next, damaged := parseConfig(path, now)
+		if missing || damaged != nil {
+			next = c
+		}
+		if damaged != nil {
+			if aside, err = keepAside(path, now); err != nil {
+				return err
+			}
+		}
+		next.Profiles[name] = p
+		made = false
+		if err := rewrite(next); err != nil {
+			return err
+		}
+		made, seen = true, now
+		return nil
+	})
+	if err != nil {
+		drop() // that version is still in its place
+	}
+	return aside, err
+}
+
+// keepAside writes raw to a new private file beside path.
+func keepAside(path string, raw []byte) (string, error) {
+	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+".edited-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(raw)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // Sync each newly created directory's parent before relying on the new name.

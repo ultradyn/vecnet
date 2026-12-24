@@ -3,13 +3,36 @@
 package platform
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
+
+// BusyLimit is how long Windows is asked again for a file that another process
+// has open. State locks are held meanwhile, and a whole hook run has 1.5 s.
+const BusyLimit = 500 * time.Millisecond
+
+// Unchanged is a check for ReplaceIf when the new content was made from before:
+// it returns edited once path holds anything else. existed tells an empty file
+// from a missing one.
+func Unchanged(path string, before []byte, existed bool, edited error) func() error {
+	return func() error {
+		now, e := os.ReadFile(path)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		if (e == nil) != existed || !bytes.Equal(now, before) {
+			return edited
+		}
+		return nil
+	}
+}
 
 // Home honors an explicit HOME (also useful for isolated installations), then the
 // native Windows profile. All configuration remains injectable through getenv.

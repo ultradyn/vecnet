@@ -3,7 +3,11 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,4 +50,30 @@ func TestWatchDueMoveWithBusyPins(t *testing.T) {
 		h := openExclusive(t, pins)
 		return func() { windows.CloseHandle(h) }
 	})
+}
+
+// A config that another program saved while the follow waited for it is kept, and
+// the follow can be tried again on what is there now.
+func TestFollowKeepsEditMadeWhileWaiting(t *testing.T) {
+	h := newMovingHubs(t)
+	a := &app{ctx: context.Background(), getenv: h.env, stderr: new(bytes.Buffer)}
+	cfg, err := loadConfig(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := string(pinRead(t, h.path)) + "# mine\n"
+	editWhileWaiting(t, h.path, edited)
+	if _, err := a.follow(a.ctx, "p", cfg.Profiles["p"], h.notice); !errors.Is(err, errMoveUnsaved) {
+		t.Fatalf("first follow: %v", err)
+	}
+	if got := string(pinRead(t, h.path)); got != edited {
+		t.Fatalf("the edit is gone: %q", got)
+	}
+	if _, err := a.follow(a.ctx, "p", cfg.Profiles["p"], h.notice); err != nil {
+		t.Fatalf("second follow: %v", err)
+	}
+	h.followed(t)
+	if got := string(pinRead(t, h.path)); !strings.HasSuffix(got, "# mine\n") {
+		t.Fatalf("the edit is gone: %q", got)
+	}
 }
