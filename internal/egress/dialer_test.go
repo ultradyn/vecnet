@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -313,6 +314,86 @@ func TestClientPinsIP(t *testing.T) {
 	if n := lookups.Load(); n != 1 {
 		t.Fatalf("resolved %d times, want once: a second answer could differ from the first", n)
 	}
+}
+
+// TestDialMovesPastSilentAddress: an address that never answers uses only its
+// share of the dial time, so the next one is still tried, while the last or
+// only address keeps all of it. The clock is synctest's.
+func TestDialMovesPastSilentAddress(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	const up = "127.0.0.1"
+	silent := []string{"127.0.0.2", "127.0.0.3", "127.0.0.4"}
+	many := slices.Repeat([]string{up}, 24)
+	for _, tc := range []struct {
+		name    string
+		addrs   []string
+		timeout time.Duration
+		delay   time.Duration
+		ok      bool
+		took    time.Duration
+	}{
+		{"healthy first", []string{up, silent[0]}, 30 * time.Second, 0, true, 0},
+		{"silent first", []string{silent[0], up}, 30 * time.Second, 0, true, 5 * time.Second},
+		{"silent first, short timeout", []string{silent[0], up}, 3 * time.Second, 0, true, 2 * time.Second},
+		{"three silent first", append(slices.Clone(silent), up), 12 * time.Second, 0, true, 9 * time.Second},
+		{"only address silent", silent[:1], 30 * time.Second, 0, false, 30 * time.Second},
+		{"last address silent", silent[:2], 30 * time.Second, 0, false, 35 * time.Second},
+		{"many distant addresses", many, 10 * time.Second, 1900 * time.Millisecond, true, 1900 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := egress.Policy{AllowPrivate: true, Resolver: func(context.Context, string) ([]net.IP, error) {
+					var ips []net.IP
+					for _, a := range tc.addrs {
+						ips = append(ips, net.ParseIP(a))
+					}
+					return ips, nil
+				}}
+				start := time.Now()
+				c, err := egress.DialSlow(p, tc.timeout, tc.delay, silent...)(t.Context(), "tcp", "hooks.example:"+port)
+				if took := time.Since(start); took != tc.took {
+					t.Errorf("the dial took %v, want %v", took, tc.took)
+				}
+				if err == nil {
+					c.Close()
+				}
+				if ok := err == nil; ok != tc.ok {
+					t.Fatalf("dial error = %v, want success %v", err, tc.ok)
+				}
+			})
+		})
+	}
+}
+
+// TestClientReachesSecondAddress: a request succeeds within its own timeout
+// although the host's first address never answers.
+func TestClientReachesSecondAddress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	su, _ := url.Parse(srv.URL)
+	p := egress.Policy{AllowPrivate: true, Resolver: func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.2"), net.ParseIP("127.0.0.1")}, nil
+	}}
+	synctest.Test(t, func(t *testing.T) {
+		c := p.Client(30 * time.Second)
+		defer c.CloseIdleConnections()
+		egress.SetDial(t, c, egress.DialSilent(p, c.Timeout, "127.0.0.2"))
+		resp, err := c.Post("http://hooks.example:"+su.Port()+"/hook", "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("POST to a host whose first address is silent: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", resp.StatusCode)
+		}
+	})
 }
 
 // TestClientKeepsTLSServerName: over https the pinned dial still verifies

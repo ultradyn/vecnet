@@ -164,6 +164,7 @@ func oneClickHub(t *testing.T, ctx context.Context, wrapRestart func(func()) fun
 	reg, _ := countingRegistry(t, "0.2.7")
 	host = selfupdatetest.New("0.2.6")
 	withServeHook(t, func(c *serveConfig) {
+		c.AllowPrivateEgress = true // for a notification receiver on loopback
 		c.UpdateSetup = func(s *selfupdate.Service) {
 			s.Checker.URL, s.Checker.Client = reg.URL, reg.Client()
 			s.Checker.InitialDelay = time.Millisecond
