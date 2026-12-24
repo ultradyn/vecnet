@@ -305,10 +305,11 @@ Release producers only restore; their private caches remain writable for the
 current job. A 315 MB save in the Release run once stalled past the 60s guard
 after the required Windows ARM test bundle had uploaded, and blocked its
 consumers. `.github/workflows/go-cache.yml` therefore saves the entries in a run
-of its own, on each push to master that changes a file the key hashes. A slow or
-failed save there cannot fail a Release run. It does share the runners with the
-Release run for the same push, so it runs one job at a time, the `tests` role
-first. It can also be started by hand on master.
+of its own, on each push to master that changes a file the key hashes or the
+workflow itself, which holds the Go version in the key. It can also be started by
+hand on master. A slow or failed save there cannot fail a Release run directly.
+It shares the runners with the Release run for the same push and can delay it by
+some seconds, so it runs one job at a time, the `tests` role first.
 
 Each entry is built from an empty cache, so entries do not grow from one to the
 next. If the exact key exists already, the job stops. A `tests` entry holds the

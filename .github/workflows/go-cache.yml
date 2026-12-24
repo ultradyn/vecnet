@@ -1,7 +1,8 @@
 name: Go cache
 
 # Saves the Go caches that the Release producers restore, in a run of its own, so
-# that a slow or failed save cannot fail a release.
+# that a slow or failed save cannot fail a release directly. It can delay one by
+# some seconds, because both need runners.
 #
 # Every pull request and every release build reads what this saves. Start it only
 # from a push to master or by hand: GitHub lets those events write the cache and
@@ -10,8 +11,8 @@ name: Go cache
 on:
   push:
     branches: [master]
-    # The files that the cache key hashes.
-    paths: ['**.go', go.mod, go.sum]
+    # The files that the cache key hashes, and this one: the key names the Go version.
+    paths: ['**.go', go.mod, go.sum, .github/workflows/go-cache.yml]
   workflow_dispatch:
 
 permissions:

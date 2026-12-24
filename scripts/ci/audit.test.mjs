@@ -151,8 +151,8 @@ const saver=()=>{const text=workflowText('go-cache.yml'),jobs=jobsOf(text);retur
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
  const {text,jobs}=saver();
  const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];
- assert.equal(triggers,"  push:\n    branches: [master]\n    paths: ['**.go', go.mod, go.sum]\n  workflow_dispatch:\n");
- // The filter must name what the key hashes, or a new key gets no entry.
+ assert.equal(triggers,"  push:\n    branches: [master]\n    paths: ['**.go', go.mod, go.sum, .github/workflows/go-cache.yml]\n  workflow_dispatch:\n");
+ // The filter must name what the key hashes and the file that holds its text, or a new key gets no entry.
  assert.deepEqual([...field(text,'key').matchAll(/hashFiles\((.+?)\)/g)].map(m=>m[1]),["'go.mod', 'go.sum'","'**/*.go'"]);
  // Other events get a read-only cache token from GitHub; this key would lift that.
  assert.doesNotMatch(text,/cache-mode/);
