@@ -342,6 +342,48 @@ func TestDashArchivedPeerInteractions(t *testing.T) {
 	}
 }
 
+// A reload that archives the selected peer leaves its row under the cursor, so
+// Enter does not list another peer's threads.
+func TestDashKeepsSelectedPeer(t *testing.T) {
+	f := seededDash()
+	m, p := openDash(t, f, newClock())
+	d := m.screens[tabDash].(*dashScreen)
+	listed := func(id string) bool {
+		t.Helper()
+		plainAt(t, m, 140, 42)
+		return slices.Contains(d.peerVis, id)
+	}
+	listed("peer_dot")
+	clickHit(t, m, "peer:peer_dot")
+	f.mu.Lock()
+	f.peers = slices.Clone(f.peers)
+	for i, row := range f.peers {
+		if id := row.Peer.PeerID; id == "peer_dot" || id == "peer_claw" {
+			f.peers[i].ArchivedAt = dashBefore(time.Minute)
+		}
+	}
+	f.mu.Unlock()
+	f.reset()
+	p.send(reloadMsg{tags: []string{"peers"}})
+	p.loaded(f.fakeAPI, "Peers")
+	if !listed("peer_dot") || listed("peer_claw") {
+		t.Fatalf("listed %q, want the selected archived peer and no other", d.peerVis)
+	}
+	dashHas(t, dashRow(t, m, 140, 42, "dot-"), "> dot-", "archived")
+	p.press("enter")
+	p.until("a narrowed load", func() bool { return d.narrow != nil && d.narrow.done })
+	if n := f.narrowed("peer_dot"); n != 1 || d.narrow.peer != "peer_dot" {
+		t.Fatalf("Enter listed %q", d.narrow.peer)
+	}
+	p.press("esc")
+
+	// Its row goes once the cursor leaves it.
+	p.press("j")
+	if d.peer != "peer_triage" || listed("peer_dot") {
+		t.Fatalf("after j: selected %q, listed %q", d.peer, d.peerVis)
+	}
+}
+
 func TestDashArchivedPeerEmptySelection(t *testing.T) {
 	for _, count := range []int{0, 1} {
 		t.Run(fmt.Sprintf("archived-%d", count), func(t *testing.T) {

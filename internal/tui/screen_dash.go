@@ -148,13 +148,15 @@ func (d *dashScreen) onKey(key string, m *Model) tea.Cmd {
 		}
 	case "a":
 		d.showArchived = !d.showArchived
-		// If the selected archived row just disappeared, select the first
-		// visible peer rather than retaining a hidden cursor target.
-		peers := d.peerRows(m)
-		if len(peers) == 0 {
-			d.peer = ""
-		} else if slices.IndexFunc(peers, func(r opapi.PeerRow) bool { return r.Peer.PeerID == d.peer }) < 0 {
-			d.peer = peers[0].Peer.PeerID
+		// peerRows keeps an archived row while it is selected, so clear the
+		// selection first. If its row disappears, select the first visible
+		// peer rather than retaining a hidden cursor target.
+		was := d.peer
+		d.peer = ""
+		for i, row := range d.peerRows(m) {
+			if i == 0 || row.Peer.PeerID == was {
+				d.peer = row.Peer.PeerID
+			}
 		}
 	case "enter":
 		if d.focus == dashOnThreads {
@@ -198,11 +200,15 @@ func (d *dashScreen) move(m *Model, by int) {
 	}
 }
 
+// peerRows is what the peer table lists. A selected peer stays when a reload
+// archives it, so the cursor and Enter do not move to another peer.
 func (d *dashScreen) peerRows(m *Model) []opapi.PeerRow {
 	if d.showArchived {
 		return m.Data.Peers
 	}
-	return slices.DeleteFunc(slices.Clone(m.Data.Peers), func(r opapi.PeerRow) bool { return r.ArchivedAt != nil })
+	return slices.DeleteFunc(slices.Clone(m.Data.Peers), func(r opapi.PeerRow) bool {
+		return r.ArchivedAt != nil && r.Peer.PeerID != d.peer
+	})
 }
 
 func (d *dashScreen) peerIndex(peers []opapi.PeerRow) int {
