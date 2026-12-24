@@ -14,7 +14,10 @@ func claudeSessionRecordValid(root claudeRoot) error { return errClaudeUnsupport
 
 // claudeProcessFenced fails closed: without qualified platform evidence no
 // transition that requires fencing may proceed.
-func claudeProcessFenced(pid int, start, boot string) bool { return false }
+func claudeProcessFenced(b claudeBinding) bool { return false }
+
+// claudePIDNamespace is a Linux notion.
+func claudePIDNamespace() string { return "" }
 
 // claudeBootID reports no boot identity here, so the setup path's evidence
 // builder returns the same typed unsupported refusal as validateClaudeRoot.

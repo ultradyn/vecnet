@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/cli"
+	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/httpapi"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -767,27 +770,45 @@ func TestMCPRelayClientResponses(t *testing.T) {
 
 func TestMCPRelayLargeInbox(t *testing.T) {
 	env := testhub.Start(t)
-	a, aSecret := env.NewPeer("session", "A")
+	_, aSecret := env.NewPeer("session", "A")
 	b, bSecret := env.NewPeer("session", "B")
-	env.SetLimits(a, 1000, 1000)
+	const n = 200
 	text := strings.Repeat("<", 4096)
-	for i := range 200 {
-		args := relaySend(b, fmt.Sprintf("large-inbox-%d", i))
-		args["content"] = map[string]any{"text": text}
-		resp, body := env.Do(aSecret, http.MethodPost, "/v1/messages", args)
-		if resp.StatusCode != http.StatusAccepted {
-			t.Fatalf("send %d: status=%d body=%s", i, resp.StatusCode, body)
+	args := relaySend(b, "large-inbox")
+	args["content"] = map[string]any{"text": text}
+	if resp, body := env.Do(aSecret, http.MethodPost, "/v1/messages", args); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send: status=%d body=%s", resp.StatusCode, body)
+	}
+	// The rest are copies of that delivery, appended in one commit: a send each
+	// made this one of the slowest tests on a slow disk.
+	ctx := t.Context()
+	sent, err := env.Hub.Log.Read(ctx, []string{b}, eventlog.Cursor{Epoch: env.Hub.Log.Epoch()}, 0)
+	if err != nil || len(sent) != 1 {
+		t.Fatalf("Read = %d, %v; want the sent delivery", len(sent), err)
+	}
+	var d envelope.Delivery
+	if err := json.Unmarshal(sent[0].Data, &d); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+		for range n - 1 {
+			if _, err := env.Hub.Log.Append(ctx, tx, b, "delivery", env.Now.Now(), d); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	replies := relayOK(t, profileUser(t, env.URL, bSecret), []string{
-		relayInit("2025-11-25"), relayCall(2, "vecnet_inbox", map[string]any{"limit": 200}),
+		relayInit("2025-11-25"), relayCall(2, "vecnet_inbox", map[string]any{"limit": n}),
 	})
 	relayIDs(t, replies, 1, 2)
 	var inbox struct {
 		Events []inboxEvent `json:"events"`
 	}
 	relayTool(t, replies[1], &inbox)
-	if len(replies[1].Result) <= 4<<20 || len(inbox.Events) != 200 {
+	if len(replies[1].Result) <= 4<<20 || len(inbox.Events) != n {
 		t.Fatalf("inbox result: bytes=%d events=%d", len(replies[1].Result), len(inbox.Events))
 	}
 	for i, event := range inbox.Events {

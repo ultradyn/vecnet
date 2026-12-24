@@ -372,12 +372,14 @@ func openHub(dataDir, publicURL string, allowPrivateEgress bool, bootstrap ...hu
 // later run prints "already initialised" and the existing peer id, never a
 // secret.
 func runInit(dataDir, name string, w io.Writer) error {
-	h, db, err := openHub(dataDir, "", false)
+	// Do not call openHub here: as in runIdentity, startup recovery would reset
+	// the live state of a hub that is serving this directory.
+	db, err := openStore(dataDir)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	peer, secret, created, err := h.EnsureOperator(context.Background(), name)
+	peer, secret, created, err := hub.InitOperator(context.Background(), db, name)
 	if err != nil {
 		return err
 	}
@@ -409,6 +411,11 @@ func hubConfigURL(flagName, raw string) error {
 // It stays below fly.toml's kill_timeout so the store closes before the
 // platform kills the process.
 const ShutdownGrace = 10 * time.Second
+
+// endStreamsGrace is what the last reachability write has left when the server
+// used all of ShutdownGrace. The write must end by the sum of the two, which
+// also stays below kill_timeout.
+const endStreamsGrace = 2 * time.Second
 
 type serveConfig struct {
 	Listen, DataDir, PublicURL, DevUIDir string
@@ -600,11 +607,19 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	httpapi.ConfigureServer(srv)
 	srv.RegisterOnShutdown(closeStop)
 
-	// Background work stops after the HTTP server, before the store closes.
+	// On every way out, after the HTTP server has stopped and before the store
+	// closes: background work is cancelled first, because it may hold the write
+	// lock that the last reachability write needs.
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	var bg sync.WaitGroup
+	var endBy time.Time
 	defer func() {
 		bgCancel()
+		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
+		defer cancel()
+		if err := h.EndStreams(endCtx); err != nil {
+			slog.Error("vecnet-hub: last reachability write", "err", err)
+		}
 		bg.Wait()
 	}()
 	if target == "" {
@@ -627,11 +642,14 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 
 	restarting := false
 	select {
-	case err := <-errc:
-		return err
+	case err = <-errc:
 	case <-ctx.Done():
 	case <-restartc:
 		restarting = true
+	}
+	endBy = time.Now().Add(ShutdownGrace + endStreamsGrace)
+	if err != nil {
+		return err
 	}
 	// The grace period stays under Fly's kill_timeout (fly.toml).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), ShutdownGrace)
@@ -641,6 +659,7 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// give them a moment to flush. Then close stop, which ends every other
 	// long-lived response (MCP streams), before Shutdown closes listeners
 	// and waits for handlers.
+	h.DrainStreams()
 	deps.Drain.Announce(cfg.RestartRetry)
 	deps.Drain.Wait(time.Second + 250*time.Millisecond)
 	closeStop()

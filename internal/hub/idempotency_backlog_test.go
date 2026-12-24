@@ -73,10 +73,12 @@ func TestExpireIdempotencyBacklogBounds(t *testing.T) {
 		}
 	})
 	// The hub's own clock is stopped here, so only a real one can end the job.
+	// One pause uses up the budget, whatever the resolution of that clock, so
+	// at most two of the three slices run.
 	t.Run("budget", func(t *testing.T) {
 		h, left := expiredKeysHub(t, keys)
-		if err := h.expireIdempotencyBacklog(context.Background(), time.Nanosecond, 0); err != nil || left() != keys-idempotencySlice {
-			t.Fatalf("left %d of %d expired keys with no time to spend, err %v", left(), keys, err)
+		if err := h.expireIdempotencyBacklog(context.Background(), 60*time.Millisecond, 50*time.Millisecond); err != nil || left() == 0 {
+			t.Fatalf("left %d of %d expired keys after the budget, err %v", left(), keys, err)
 		}
 	})
 	t.Run("cancelled during a pause", func(t *testing.T) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planGo, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups } from './schedule.mjs';
+import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups } from './schedule.mjs';
 const inventory = [
  {pkg:'heavy', names:Array.from({length:48},(_,i)=>`Test${i}`), binary:'heavy'},
  {pkg:'small', names:['Example','FuzzSeed'],binary:'small'},
@@ -26,6 +26,15 @@ test('rejects duplicate packages/roots and malformed inventories or measured cos
  assert.throws(()=>planGo([{pkg:'x',names:['TestA','TestA']}]),/duplicate/);
  assert.throws(()=>planGo([{pkg:'x',names:['TestA/sub']}]),/root/);
  assert.throws(()=>planGo(inventory,{packages:{heavy:-1}}),/cost/);
+});
+test('roots without a timing hint are reported, and become a warning only at a notable share',()=>{
+ const names=Array.from({length:100},(_,i)=>`Test${i}`);
+ const hints=n=>({roots:{p:Object.fromEntries(names.slice(n).map(name=>[name,1]))}});
+ const report=n=>unweightedGoRoots([{pkg:'p',names},{pkg:'empty',names:[]}],hints(n));
+ assert.deepEqual(report(4),{message:'Go timing hints: 4 of 100 roots (4.0%) have none',warn:false});
+ assert.deepEqual(report(5),{message:'Go timing hints: 5 of 100 roots (5.0%) have none; most in p (5). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md',warn:true});
+ assert.equal(unweightedGoRoots([{pkg:'new',names}],{}).warn,true,'a package missing from the profile counts');
+ assert.deepEqual(unweightedGoRoots([{pkg:'empty',names:[]}],{}),{message:'Go timing hints: 0 of 0 roots (0.0%) have none',warn:false});
 });
 test('measured expensive roots are balanced rather than colliding by lexical ordinal',()=>{
  const names=Array.from({length:48},(_,i)=>`Test${String(i).padStart(2,'0')}`);

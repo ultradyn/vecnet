@@ -147,22 +147,32 @@ func TestHookAgyLateNoticeIsNotRecorded(t *testing.T) {
 	env, path, _ := agyHub(t)
 	noVecnetProfile(env)
 	seedSession(t, path, boundTo("conv-owner"))
-	const budget = 200 * time.Millisecond
-	setHookBudget(t, budget)
+	setHookBudget(t, 15*time.Second)
 	oldNow := hookNow
 	t.Cleanup(func() { hookNow = oldNow })
-	// The second clock read is under the state lock, just before the notice.
+	// The second clock read is under the state lock, just before the notice. The
+	// run's time ends there, and the worker goes on only after {} was answered.
+	runCtx, endRun := context.WithCancel(t.Context())
+	defer endRun()
+	answered := make(chan struct{})
 	var reads atomic.Int32
 	hookNow = func() time.Time {
 		if reads.Add(1) == 2 {
-			time.Sleep(2 * budget)
+			endRun()
+			select {
+			case <-answered:
+			case <-time.After(5 * time.Second):
+			}
 		}
 		return time.Now()
 	}
 	prompt := func() io.Reader { return strings.NewReader(agyStdin("PreInvocation", "conv-2", 0, "hello")) }
-	if out, _ := runAgyHook(t, env, prompt(), "--profile", "p"); out != "{}\n" || reads.Load() != 2 {
-		t.Fatalf("out=%q reads=%d, want {} while the run holds the lock", out, reads.Load())
+	var first lockedBuffer
+	code := RunContext(runCtx, []string{"hook", "--client", "agy", "--profile", "p"}, prompt(), &first, io.Discard, func(k string) string { return env[k] })
+	if code != 0 || first.String() != "{}\n" || reads.Load() != 2 {
+		t.Fatalf("exit=%d out=%q reads=%d, want {} while the run holds the lock", code, first.String(), reads.Load())
 	}
+	close(answered)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	unlock, err := lockPath(ctx, path+".lock")
@@ -171,8 +181,8 @@ func TestHookAgyLateNoticeIsNotRecorded(t *testing.T) {
 	}
 	s := readHookState(t, path)
 	unlock()
-	if len(s.Noticed) != 0 {
-		t.Fatalf("recorded a notice that was not printed: %q", s.Noticed)
+	if len(s.Noticed) != 0 || first.String() != "{}\n" {
+		t.Fatalf("after {} was answered: recorded %q, out=%q", s.Noticed, first.String())
 	}
 	hookNow, hookBudget = oldNow, 15*time.Second
 	if out, _ := runAgyHook(t, env, prompt(), "--profile", "p"); !strings.Contains(out, "belongs to another agy conversation") {
