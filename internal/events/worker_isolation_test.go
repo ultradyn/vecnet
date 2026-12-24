@@ -182,6 +182,22 @@ func TestRunWaitsForWhatIsInFlight(t *testing.T) {
 	}
 }
 
+func TestRoundCarriesOnAfterTheLastServed(t *testing.T) {
+	subs := []events.Subscription{{ID: "b"}, {ID: "d"}, {ID: "f"}}
+	for last, want := range map[string]string{"": "bdf", "a": "bdf", "b": "dfb", "c": "dfb", "d": "fbd", "f": "bdf", "g": "bdf"} {
+		got := ""
+		for _, s := range events.RoundAfter(subs, last) {
+			got += s.ID
+		}
+		if got != want {
+			t.Errorf("round after %q = %s, want %s", last, got, want)
+		}
+	}
+	if got := events.RoundAfter(nil, "b"); len(got) != 0 {
+		t.Errorf("round of no subscriptions = %v", got)
+	}
+}
+
 // Subscriptions that always have more to send take turns with the rest: each
 // round carries on where the last one stopped.
 func TestBusySubscriptionsTakeTurns(t *testing.T) {

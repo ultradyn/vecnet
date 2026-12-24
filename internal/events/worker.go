@@ -195,10 +195,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			now := w.now()
 			subs, err := w.live(ctx, now)
 			if err == nil {
-				// Carry on after last, so that a round cut short by the next
-				// tick loses nobody its turn.
-				i := max(0, slices.IndexFunc(subs, func(s Subscription) bool { return s.ID > last }))
-				queue = slices.Concat(subs[i:], subs[:i])
+				queue = roundAfter(subs, last)
 				err = w.Store.pruneDone(ctx, now.Add(-doneRetention))
 			}
 			if err != nil && ctx.Err() == nil {
@@ -219,6 +216,13 @@ func (w *Worker) Run(ctx context.Context) error {
 			})
 		}
 	}
+}
+
+// roundAfter returns subs, which are ordered by id, starting with the one that
+// follows last. A round cut short by the next tick so loses nobody its turn.
+func roundAfter(subs []Subscription, last string) []Subscription {
+	i := max(0, slices.IndexFunc(subs, func(s Subscription) bool { return s.ID > last }))
+	return slices.Concat(subs[i:], subs[:i])
 }
 
 // live applies what has fallen due by now (refresh schedules, expiry, tokens)
