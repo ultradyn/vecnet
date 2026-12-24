@@ -180,6 +180,8 @@ type Hub struct {
 
 	linkGuard linkGuard // refused link codes (DotLinkFailed)
 
+	avatarFetches avatarFetches // self-service avatar URL fetches (SetAvatarURL)
+
 	reachMu        sync.Mutex           // guards the four fields below; never held across a database call
 	streams        map[string]int       // peer → open SSE streams
 	reachUnwritten map[string]reachMark // peer → newest observation not yet written

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/audit"
@@ -30,7 +33,10 @@ const (
 	// AvatarFetchTimeout bounds a hub-side fetch of an avatar URL, body
 	// included.
 	AvatarFetchTimeout = 10 * time.Second
-	// avatarWindow is the rate-limit window.
+	// AvatarFetchesPerHour is how many avatar URLs the hub fetches for one
+	// peer's self-service sets per rolling hour, whatever comes of them.
+	AvatarFetchesPerHour = 30
+	// avatarWindow is the window of both limits.
 	avatarWindow = time.Hour
 	// maxAvatarDecodes bounds concurrent decodes.
 	maxAvatarDecodes = 2
@@ -85,18 +91,18 @@ func operatorTarget(peerID string) func(ctx context.Context, tx *sql.Tx) (avatar
 // and returns its sha256. as is the principal's acting peer, as on
 // POST /v1/presence.
 func (h *Hub) SetAvatar(ctx context.Context, c auth.Caller, as string, data []byte) (string, error) {
-	return h.setAvatar(ctx, h.selfTarget(c, as), func() ([]byte, error) { return data, nil })
+	return h.setAvatar(ctx, h.selfTarget(c, as), uploaded(data))
 }
 
 // SetAvatarURL is SetAvatar from an https URL the hub fetches through the
-// egress guard: public addresses only, no redirects, AvatarFetchTimeout,
-// avatar.MaxBytes. The URL is never stored or passed on.
+// egress guard: public addresses on port 443 only, no redirects,
+// AvatarFetchTimeout, avatar.MaxBytes. The URL is never stored or passed on.
 func (h *Hub) SetAvatarURL(ctx context.Context, c auth.Caller, as, rawURL string) (string, error) {
-	u, err := h.EgressPolicy().CheckURL(rawURL)
+	u, err := h.checkAvatarURL(rawURL)
 	if err != nil {
-		return "", invalidURL("url", err)
+		return "", err
 	}
-	return h.setAvatar(ctx, h.selfTarget(c, as), func() ([]byte, error) { return h.fetchAvatar(ctx, u) })
+	return h.setAvatar(ctx, h.selfTarget(c, as), h.fetched(ctx, u))
 }
 
 // ClearAvatar removes the caller's own avatar; clearing none is a no-op.
@@ -106,16 +112,16 @@ func (h *Hub) ClearAvatar(ctx context.Context, c auth.Caller, as string) error {
 
 // AdminSetAvatar sets peerID's avatar for the operator (no rate limit).
 func (h *Hub) AdminSetAvatar(ctx context.Context, peerID string, data []byte) (string, error) {
-	return h.setAvatar(ctx, operatorTarget(peerID), func() ([]byte, error) { return data, nil })
+	return h.setAvatar(ctx, operatorTarget(peerID), uploaded(data))
 }
 
 // AdminSetAvatarURL is AdminSetAvatar from a URL, fetched as SetAvatarURL does.
 func (h *Hub) AdminSetAvatarURL(ctx context.Context, peerID, rawURL string) (string, error) {
-	u, err := h.EgressPolicy().CheckURL(rawURL)
+	u, err := h.checkAvatarURL(rawURL)
 	if err != nil {
-		return "", invalidURL("url", err)
+		return "", err
 	}
-	return h.setAvatar(ctx, operatorTarget(peerID), func() ([]byte, error) { return h.fetchAvatar(ctx, u) })
+	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, u))
 }
 
 // AdminClearAvatar removes peerID's avatar for the operator.
@@ -123,21 +129,76 @@ func (h *Hub) AdminClearAvatar(ctx context.Context, peerID string) error {
 	return h.clearAvatar(ctx, operatorTarget(peerID))
 }
 
+// avatarSource returns the image bytes of a set for t.
+type avatarSource func(t avatarTarget) ([]byte, error)
+
+func uploaded(data []byte) avatarSource {
+	return func(avatarTarget) ([]byte, error) { return data, nil }
+}
+
+// fetched fetches u, counting it against t's peer before the request goes out.
+func (h *Hub) fetched(ctx context.Context, u *url.URL) avatarSource {
+	return func(t avatarTarget) ([]byte, error) {
+		if t.limited {
+			if retry := h.avatarFetches.take(t.peer, h.Now()); retry > 0 {
+				e := E(http.StatusTooManyRequests, "rate_limited", "avatar URL fetch rate limit exceeded; upload the image instead, or try again later")
+				e.Details["limit"] = "avatar_url_fetches_per_hour"
+				e.Details["max"] = AvatarFetchesPerHour
+				e.Details["retry_after_seconds"] = retry
+				return nil, e
+			}
+		}
+		return h.fetchAvatar(ctx, u)
+	}
+}
+
+// avatarFetches counts each peer's avatar URL fetches of the last
+// avatarWindow. It is in memory, so a restart starts every count again.
+type avatarFetches struct {
+	mu    sync.Mutex
+	times map[string][]time.Time // peer → its fetches, oldest first
+}
+
+// take counts one fetch for peer and returns 0, or, when the peer is at
+// AvatarFetchesPerHour, counts nothing and returns the whole seconds until one
+// is allowed.
+func (f *avatarFetches) take(peer string, now time.Time) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	old := func(at time.Time) bool { return !at.After(now.Add(-avatarWindow)) }
+	for p, times := range f.times {
+		if times = slices.DeleteFunc(times, old); len(times) == 0 {
+			delete(f.times, p)
+		} else {
+			f.times[p] = times
+		}
+	}
+	times := f.times[peer]
+	if len(times) >= AvatarFetchesPerHour {
+		return max(1, int(math.Ceil(times[0].Add(avatarWindow).Sub(now).Seconds())))
+	}
+	if f.times == nil {
+		f.times = map[string][]time.Time{}
+	}
+	f.times[peer] = append(times, now)
+	return 0
+}
+
 // setAvatar authorises and rate-checks first, so a refused caller costs no
 // fetch or decode; then normalises the image outside any transaction; then
 // re-checks and writes. Setting the avatar a peer already has changes
-// nothing and is not counted.
-func (h *Hub) setAvatar(ctx context.Context, target func(context.Context, *sql.Tx) (avatarTarget, error), load func() ([]byte, error)) (string, error) {
-	if err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		t, err := target(ctx, tx)
-		if err != nil {
+// nothing and is not counted as a change.
+func (h *Hub) setAvatar(ctx context.Context, target func(context.Context, *sql.Tx) (avatarTarget, error), load avatarSource) (string, error) {
+	var t avatarTarget
+	if err := h.DB.Tx(ctx, func(tx *sql.Tx) (err error) {
+		if t, err = target(ctx, tx); err != nil {
 			return err
 		}
 		return h.avatarRate(ctx, tx, t)
 	}); err != nil {
 		return "", err
 	}
-	data, err := load()
+	data, err := load(t)
 	if err != nil {
 		return "", err
 	}
@@ -337,6 +398,26 @@ func avatarTooLarge() *APIError {
 	e := E(http.StatusRequestEntityTooLarge, "payload_too_large", "avatar image exceeds 2 MiB")
 	e.Details["limit"] = avatar.MaxBytes
 	return e
+}
+
+var errAvatarPort = errors.New("the port must be 443")
+
+// checkAvatarURL parses rawURL and refuses, as 422 invalid_url, what the
+// egress guard refuses and any port but the default https one, so the hub is
+// no probe of a host's other ports. The dev override waives the port rule for
+// local servers.
+func (h *Hub) checkAvatarURL(rawURL string) (*url.URL, error) {
+	policy := h.EgressPolicy()
+	u, err := policy.CheckURL(rawURL)
+	if err != nil {
+		return nil, invalidURL("url", err)
+	}
+	if port := u.Port(); !policy.AllowPrivate && port != "" && port != "443" {
+		e := invalidURL("url", errAvatarPort)
+		e.Message = "an avatar URL must use the default https port, 443"
+		return nil, e
+	}
+	return u, nil
 }
 
 // fetchAvatar GETs u through the egress guard and returns at most
