@@ -105,6 +105,16 @@ func verifyNotify(t *testing.T, h notifyHit, whsec string, now time.Time) envelo
 	return ev
 }
 
+// captureNotifyLog collects the log until the test ends.
+func captureNotifyLog(t *testing.T) *t1HubLog {
+	t.Helper()
+	logs := &t1HubLog{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return logs
+}
+
 func TestNotifyRoutesFilter(t *testing.T) {
 	env := testhub.Start(t)
 	ctx := context.Background()
@@ -308,10 +318,7 @@ func TestNotifyRouteReadFailureIsLogged(t *testing.T) {
 	if _, err := env.Hub.DB.Exec(`DROP TABLE notify_routes`); err != nil {
 		t.Fatal(err)
 	}
-	var logs t1HubLog
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	logs := captureNotifyLog(t)
 	sent := mustSend(t, env, aSec, req("n-1", env.OperatorPeer))
 	if got := logs.String(); !strings.Contains(got, "hub: operator notifications") || !strings.Contains(got, sent.MessageID) {
 		t.Fatalf("the failed read of the notification routes left no log line for %s:\n%s", sent.MessageID, got)
@@ -387,10 +394,7 @@ func TestNotifyBurstToOneRoute(t *testing.T) {
 	env := testhub.Start(t)
 	url, arrived, release := hangingReceiver(t)
 	route := putNotify(t, env, map[string]string{"url": url, "filter": "all"})[url]
-	var logs t1HubLog
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	logs := captureNotifyLog(t)
 	for i := range hub.MaxNotifyInFlight {
 		env.Hub.Notify(context.Background(), alertEvent(i), hub.NotifyDeadLetters)
 	}
@@ -406,5 +410,137 @@ func TestNotifyBurstToOneRoute(t *testing.T) {
 	env.Hub.WaitNotifies()
 	if n := arrived(); n != hub.MaxNotifyInFlight {
 		t.Fatalf("the URL got %d notifications, want %d", n, hub.MaxNotifyInFlight)
+	}
+}
+
+// wantNotSentLine checks that the log names the lost notification by route,
+// event type and webhook-id, and holds neither the route's URL nor its key.
+func wantNotSentLine(t *testing.T, logs *t1HubLog, what string, r notifyRoute, evType, webhookID string) {
+	t.Helper()
+	got, found := logs.String(), false
+	for line := range strings.Lines(got) {
+		found = found || strings.Contains(line, what) && strings.Contains(line, "route="+r.ID) &&
+			strings.Contains(line, "type="+evType) && strings.Contains(line, "webhook_id="+webhookID)
+	}
+	if !found {
+		t.Errorf("no log line says %q for route %s, type %s, webhook-id %s:\n%s", what, r.ID, evType, webhookID, got)
+	}
+	if strings.Contains(got, strings.TrimPrefix(r.URL, "http://")) || strings.Contains(got, r.Whsec) {
+		t.Errorf("the log holds the route's URL or key:\n%s", got)
+	}
+}
+
+// A hub that stops sends a notification waiting for its retry once more at
+// once. If that fails too, the loss is logged.
+func TestEndNotifiesMakesOneLastAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last int // the receiver's answer to the last attempt
+	}{{"accepted", http.StatusOK}, {"refused", http.StatusServiceUnavailable}} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testhub.Start(t)
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(tc.last)
+			}))
+			t.Cleanup(srv.Close)
+			route := putNotify(t, env, map[string]string{"url": srv.URL, "filter": "all"})[srv.URL]
+			env.Hub.NotifyRetry = []time.Duration{time.Hour, time.Hour, time.Hour}
+			logs := captureNotifyLog(t)
+			env.Hub.Notify(context.Background(), alertEvent(0), hub.NotifyDeadLetters)
+			waitNotified(t, "the URL", func() int { return int(hits.Load()) }, 1)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			env.Hub.EndNotifies(ctx)
+			if ctx.Err() != nil {
+				t.Fatal("the stop waited for a retry an hour away")
+			}
+			if n := hits.Load(); n != 2 {
+				t.Fatalf("the URL got %d notifications, want the first and one last attempt", n)
+			}
+			if tc.last == http.StatusOK {
+				if got := logs.String(); got != "" {
+					t.Errorf("a delivered notification was logged:\n%s", got)
+				}
+				return
+			}
+			wantNotSentLine(t, logs, "not delivered before the hub stopped", route, "receipt", "e1.1")
+		})
+	}
+}
+
+// A URL that never answers holds a stop only until its deadline, and a
+// notification that comes after the stop is refused. Both are logged.
+func TestEndNotifiesCutsOffHangingRoute(t *testing.T) {
+	env := testhub.Start(t)
+	url, arrived, _ := hangingReceiver(t)
+	route := putNotify(t, env, map[string]string{"url": url, "filter": "all"})[url]
+	logs := captureNotifyLog(t)
+	env.Hub.Notify(context.Background(), alertEvent(0), hub.NotifyDeadLetters)
+	waitNotified(t, "the URL", arrived, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	env.Hub.EndNotifies(ctx)
+	if ctx.Err() != nil {
+		t.Error("the stop kept no time back for reaction notifications to release their claims")
+	}
+	wantNotSentLine(t, logs, "not delivered before the hub stopped", route, "receipt", "e1.1")
+
+	env.Hub.Notify(context.Background(), alertEvent(1), hub.NotifyDeadLetters)
+	env.Hub.WaitNotifies()
+	if n := arrived(); n != 1 {
+		t.Errorf("the URL got %d notifications, want none after the stop", n-1)
+	}
+	wantNotSentLine(t, logs, "the hub is stopping", route, "receipt", "e1.2")
+}
+
+// A reaction notification records its result in the database. A stop must not
+// wait there for a held write lock (5 s busy timeout) past its own deadline.
+func TestEndNotifiesDoesNotWaitForTheDatabase(t *testing.T) {
+	f := newRX(t)
+	target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator", f.b))
+	url, arrived, release := hangingReceiver(t)
+	putNotify(t, f.env, map[string]string{"url": url, "filter": "wake"})
+	needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
+	waitNotified(t, "the URL", arrived, 1)
+	lock, err := f.env.Hub.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	release()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	f.env.Hub.EndNotifies(ctx)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the stop took %v while the database was locked", took)
+	}
+}
+
+// A reaction notification cut off by the stop still releases its claim on the
+// delivery, so a wake withdrawn meanwhile is settled before the hub exits.
+func TestEndNotifiesReleasesReactionClaim(t *testing.T) {
+	f := newRX(t)
+	target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator", f.b))
+	url, arrived, _ := hangingReceiver(t)
+	putNotify(t, f.env, map[string]string{"url": url, "filter": "wake"})
+	w := needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
+	waitNotified(t, "the URL", arrived, 1)
+	rx(t, f.env, f.bs, target.MessageID, "✅", "remove", "")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	f.env.Hub.EndNotifies(ctx)
+	if n := count(t, f.env, `SELECT dispatching FROM deliveries WHERE dly_id=?`, w.DeliveryID); n != 0 {
+		t.Errorf("the delivery still has %d claims after the stop", n)
+	}
+	if state, _ := deliveryState(t, f.env, w.DeliveryID); state != "superseded" {
+		t.Errorf("withdrawn wake state = %s after the stop, want superseded", state)
 	}
 }

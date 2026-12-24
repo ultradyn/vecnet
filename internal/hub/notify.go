@@ -49,6 +49,9 @@ const (
 	// NotifyTimeout is the per-request timeout of a notification POST, the
 	// egress total every other outbound path has.
 	NotifyTimeout = 30 * time.Second
+	// notifyReleaseGrace is the end of EndNotifies' time, kept for reaction
+	// notifications it cut off to release their claims in the database.
+	notifyReleaseGrace = 500 * time.Millisecond
 )
 
 // DefaultNotifyRetry is the wait before each of the 3 retries of a
@@ -147,7 +150,8 @@ func (h *Hub) SetNotifyRoutes(ctx context.Context, specs []NotifyRouteSpec) ([]N
 // ev.Cursor). It is fire-and-forget: each POST runs in its own goroutine, at
 // most MaxNotifyInFlight per route (beyond it the notification is dropped and
 // logged), retried 3 times over 30 s on a non-2xx or network error, and
-// never blocks the caller beyond reading the routes.
+// never blocks the caller beyond reading the routes. Nothing is stored:
+// EndNotifies gives those still waiting one last attempt when the hub stops.
 //
 // Triggers (the hub calls Notify itself): a delivery Event to the operator
 // peer with priority wake → "wake"; an approval_request addressed to the
@@ -201,28 +205,31 @@ func (h *Hub) notify(ctx context.Context, ev envelope.Event, classes ...string) 
 		id = ids.New(notifyPrefix)
 	}
 	for _, r := range routes {
-		if !h.beginNotify(r.ID) {
-			slog.Warn("hub: notification dropped, too many in flight", "route", r.ID, "type", ev.Type)
+		if refused := h.beginNotify(r.ID); refused != "" {
+			slog.Warn("hub: notification dropped, "+refused, "route", r.ID, "type", ev.Type, "webhook_id", id)
 			continue
 		}
 		go func() {
 			defer h.endNotify(r.ID)
-			h.postNotify(ctx, r, id, body, reactionDeliveryID)
+			h.postNotify(h.notifyCtx, r, ev.Type, id, body, reactionDeliveryID)
 		}()
 	}
 }
 
-// beginNotify claims one of routeID's MaxNotifyInFlight slots; endNotify
-// gives it back.
-func (h *Hub) beginNotify(routeID string) bool {
+// beginNotify claims one of routeID's MaxNotifyInFlight slots, or says why it
+// cannot; endNotify gives the slot back.
+func (h *Hub) beginNotify(routeID string) (refused string) {
 	h.notifyMu.Lock()
 	defer h.notifyMu.Unlock()
+	if h.notifyStopping() {
+		return "the hub is stopping"
+	}
 	if h.notifyBusy[routeID] >= MaxNotifyInFlight {
-		return false
+		return "too many in flight"
 	}
 	h.notifyBusy[routeID]++
 	h.notifyWG.Add(1)
-	return true
+	return ""
 }
 
 func (h *Hub) endNotify(routeID string) {
@@ -234,8 +241,39 @@ func (h *Hub) endNotify(routeID string) {
 	h.notifyWG.Done()
 }
 
-// postNotify sends one notification, retrying per NotifyRetry.
-func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, id string, body []byte, reactionDeliveryID string) {
+// notifyStopping reports whether EndNotifies has been called.
+func (h *Hub) notifyStopping() bool {
+	select {
+	case <-h.notifyStop:
+		return true
+	default:
+		return false
+	}
+}
+
+// EndNotifies ends the operator notifications for a hub that is stopping. New
+// ones are refused, one waiting to retry is sent once more at once, and any
+// still unanswered notifyReleaseGrace before ctx's deadline is cancelled. Each
+// one lost is logged. It returns when every attempt is over, database use
+// included, so the store may close.
+func (h *Hub) EndNotifies(ctx context.Context) {
+	h.notifyMu.Lock()
+	if !h.notifyStopping() {
+		close(h.notifyStop)
+	}
+	h.notifyMu.Unlock()
+	if end, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-notifyReleaseGrace))
+		defer cancel()
+	}
+	defer context.AfterFunc(ctx, h.notifyCancel)()
+	h.notifyWG.Wait()
+}
+
+// postNotify sends one notification, retrying per NotifyRetry. An attempt
+// begun after EndNotifies is the last.
+func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, evType, id string, body []byte, reactionDeliveryID string) {
 	delays := h.NotifyRetry
 	if delays == nil {
 		delays = DefaultNotifyRetry
@@ -246,16 +284,8 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, id string, body []b
 		client = h.notifyClient
 	}
 	var lastErr error
-	for attempt := 0; attempt <= len(delays); attempt++ {
-		if attempt > 0 {
-			t := time.NewTimer(delays[attempt-1])
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-			}
-		}
+	for attempt := 0; ; attempt++ {
+		last := attempt == len(delays) || h.notifyStopping()
 		if reactionDeliveryID != "" {
 			// Claim before preparing the attempt: a wake that a remove or a
 			// newer wake withdrew is not sent, and one in flight cannot be
@@ -263,7 +293,8 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, id string, body []b
 			live, err := h.BeginDispatch(ctx, reactionDeliveryID)
 			if err != nil {
 				slog.Error("hub: reaction notification claim", "err", err)
-				return
+				lastErr = err
+				break
 			}
 			if !live {
 				return
@@ -271,15 +302,54 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, id string, body []b
 		}
 		lastErr = h.postNotifyOnce(ctx, client, r, id, body)
 		if reactionDeliveryID != "" {
-			if err := h.EndDispatch(ctx, reactionDeliveryID, lastErr == nil); err != nil {
+			if err := h.endNotifyDispatch(ctx, reactionDeliveryID, lastErr == nil); err != nil {
 				slog.Error("hub: reaction notification release", "err", err)
 			}
 		}
 		if lastErr == nil {
 			return
 		}
+		if last || ctx.Err() != nil {
+			break
+		}
+		t := time.NewTimer(delays[attempt])
+		select {
+		case <-t.C:
+		case <-h.notifyStop:
+			t.Stop()
+		}
 	}
-	slog.Warn("hub: notification failed", "route", r.ID, "err", EgressErr(lastErr))
+	msg := "hub: notification failed"
+	if h.notifyStopping() {
+		msg = "hub: notification not delivered before the hub stopped"
+	}
+	slog.Warn(msg, "route", r.ID, "type", evType, "webhook_id", id, "err", EgressErr(lastErr))
+}
+
+// endNotifyDispatch is EndDispatch for a notification, except that it gives up
+// notifyReleaseGrace after attempt ends: EndDispatch would wait 5 s for a held
+// write lock while the hub stops. The next start releases a claim left behind
+// (New).
+func (h *Hub) endNotifyDispatch(attempt context.Context, deliveryID string, pushed bool) error {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(attempt))
+	defer cancel()
+	defer context.AfterFunc(attempt, func() { time.AfterFunc(notifyReleaseGrace, cancel) })()
+	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		at := h.nowStr()
+		res, err := tx.ExecContext(ctx, `UPDATE deliveries SET dispatching=dispatching-1 WHERE dly_id=? AND dispatching>0`, deliveryID)
+		if err != nil {
+			return fmt.Errorf("hub: end notification dispatch: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err // not a claimed reaction wake
+		}
+		if pushed {
+			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='pushed',updated_at=? WHERE dly_id=? AND state='queued' AND route_id IS NULL`, at, deliveryID); err != nil {
+				return fmt.Errorf("hub: end notification dispatch: %w", err)
+			}
+		}
+		return supersedeRequeuedReaction(ctx, tx, deliveryID, at)
+	})
 }
 
 func (h *Hub) postNotifyOnce(ctx context.Context, client *http.Client, r NotifyRoute, id string, body []byte) error {
