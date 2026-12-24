@@ -120,11 +120,11 @@ export function mount(root, ctx) {
     pinned: true,
     divider: null,          // message id the New divider sits above, or null
   };
-  // kept: message id -> { el, key, ticks, agos } for each message in the page.
-  // A draw rebuilds only a message whose key changed: taking a node out loses
-  // its focus, text selection and inner scroll. ticks (live approval
-  // countdowns) and agos (relative times) are what the one-second tick
-  // refreshes in it.
+  // kept: message id -> { el, key, rc, ticks, agos } for each message in the
+  // page. A draw rebuilds only a message whose key changed (rc is its receipt
+  // line's own key): taking a node out loses its focus, text selection and
+  // inner scroll. ticks (live approval countdowns) and agos (relative times)
+  // are what the one-second tick refreshes in it.
   let gone = false, kept = new Map();
   // Reply attachments, and the thread's inline thumbnails: a settled fetch or
   // an upload's change draws again.
