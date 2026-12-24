@@ -184,7 +184,10 @@ func claudeCanaryNextSteps(profile string) string {
 		"    vecnet --net " + profile + " claude status   (expect mode: canary once a live Claude session is registered)\n" +
 		"  if the daemon was started before you upgraded vecnet, restart it once:\n" +
 		"    systemctl --user restart vecnet-codex-delivery.service   (managed delivery daemon)\n" +
-		"    systemctl --user restart vecnet-launcher                 (launcher-embedded daemon)"
+		"    systemctl --user restart vecnet-launcher                 (launcher-embedded daemon)\n" +
+		"  if the Claude session skips permission prompts, Claude Code holds each message until you approve it there,\n" +
+		"    and drops it if you do not answer in time; to deliver without asking, set crossSessionInbound to \"accept\"\n" +
+		"    in that session's Claude Code settings (this accepts messages from your other sessions too)"
 }
 
 // claudeCanaryOptOutApplies reports whether a durable opt-out (global or

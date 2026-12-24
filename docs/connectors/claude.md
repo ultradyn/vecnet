@@ -166,6 +166,15 @@ restarted once to load the native-delivery code:
 delivery daemon, or `systemctl --user restart vecnet-launcher` for the
 launcher-embedded one. `canary enable` prints these steps.
 
+Claude Code decides whether a message posted to its session socket reaches the
+model. In a session that skips permission prompts it holds each one for your
+approval in that session, and drops it if you do not answer in time (five
+minutes by default). Vecnet still records the claim as `released` /
+`attempted`, because the write succeeded; the message itself stays unread in
+the inbox. To deliver without asking, set `crossSessionInbound` to `"accept"`
+in that session's Claude Code settings. That accepts messages from your other
+sessions too.
+
 `VECNET_CLAUDE_DELIVERY_CANARY=0` (exactly `0`) in the delivery daemon's
 environment is the host kill switch: no delivery adapter is constructed at
 all. It is never an enable. Empty or `1` changes nothing; any other value is

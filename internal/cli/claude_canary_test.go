@@ -455,8 +455,9 @@ func TestClaudeStatusReportsCanaryOptInAndBuildCheck(t *testing.T) {
 }
 
 // TestClaudeCanaryEnablePrintsNextSteps: a successful enable names the
-// profile-addressed status check and how the daemon picks the record up,
-// including the one restart a pre-upgrade daemon needs.
+// profile-addressed status check, how the daemon picks the record up
+// (including the one restart a pre-upgrade daemon needs), and that Claude Code
+// may hold the messages for approval.
 func TestClaudeCanaryEnablePrintsNextSteps(t *testing.T) {
 	f := newClaudeCanaryFixture(t)
 	code, out, errs := f.run(t, "--net", "p", "claude", "canary", "enable")
@@ -469,6 +470,9 @@ func TestClaudeCanaryEnablePrintsNextSteps(t *testing.T) {
 		"mode: canary",
 		"within about 10 seconds",
 		"systemctl --user restart vecnet-codex-delivery.service",
+		"skips permission prompts",
+		"approve",
+		"crossSessionInbound",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("enable output lacks %q:\n%s", want, out)
