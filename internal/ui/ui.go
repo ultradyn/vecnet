@@ -5,7 +5,9 @@
 package ui
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -71,16 +73,41 @@ func notFound(w http.ResponseWriter) {
 	_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no such file","details":{}}}` + "\n"))
 }
 
+// etags returns the strong ETag of every file in files, by name: the SHA-256
+// of its content, so it survives a hub restart and changes with the file.
+func etags(files fs.FS) map[string]string {
+	names, err := fs.Glob(files, "*")
+	if err != nil {
+		panic(err) // the pattern is valid
+	}
+	tags := make(map[string]string, len(names))
+	for _, name := range names {
+		b, err := fs.ReadFile(files, name)
+		if err != nil {
+			panic(err) // an embedded file is always readable
+		}
+		sum := sha256.Sum256(b)
+		tags[name] = `"` + hex.EncodeToString(sum[:]) + `"`
+	}
+	return tags
+}
+
 // Handler serves the UI for requests whose path starts with /ui/. devDir ""
-// serves the embedded files; otherwise files are read from devDir on every
-// request, so edits show on refresh. Every response carries the CSP (with
-// connect, the exact direct-transfer origins; see Policy) and no-store
-// caching; directory listings are never served.
+// serves the embedded files, which a browser may keep but must revalidate on
+// each load (ETag and no-cache), so an unchanged file costs a 304 and an
+// updated hub shows on the next load. Otherwise files are read from devDir on
+// every request and never stored, so edits show on refresh. Redirects and
+// 404s are never stored either. Every response, a 304 included, carries the
+// CSP (with connect, the exact direct-transfer origins; see Policy);
+// directory listings are never served.
 func Handler(devDir string, connect ...string) http.Handler {
 	csp := Policy(connect...)
 	files := Files()
+	var tags map[string]string // nil for devDir: nothing is stored
 	if devDir != "" {
 		files = os.DirFS(devDir)
+	} else {
+		tags = etags(files)
 	}
 	fileServer := http.StripPrefix("/ui", http.FileServerFS(files))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +138,12 @@ func Handler(devDir string, connect ...string) http.Handler {
 		}
 		if strings.HasSuffix(rest, ".js") {
 			h.Set("Content-Type", "text/javascript; charset=utf-8")
+		}
+		// The file server redirects index.html by name to /ui/, and answers
+		// If-None-Match itself, weak or strong, from the ETag set here.
+		if tag := tags[name]; tag != "" && rest != "index.html" {
+			h.Set("ETag", tag)
+			h.Set("Cache-Control", "no-cache")
 		}
 		fileServer.ServeHTTP(w, r)
 	})
