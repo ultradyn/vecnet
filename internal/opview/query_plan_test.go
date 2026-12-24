@@ -23,6 +23,9 @@ func TestThreadAndInboxQueryPlans(t *testing.T) {
 	}{
 		{"inbox unread", inboxUnreadQuery, []any{"peer_a", "2026-11-10T00:00:00.000Z"},
 			"SEARCH d USING INDEX deliveries_unread (recipient=?)", "deliveries_recipient_thr"},
+		// A list subquery holds every message of the thread, once per participant.
+		{"matrix recipients", matrixRecipientsQuery, []any{"thr_a"},
+			"SEARCH m USING INDEX sqlite_autoindex_messages_1 (msg_id=?)", "LIST SUBQUERY"},
 		// The index gives the order, so a long window needs no sort.
 		{"page cuts", pageCutsQuery, []any{"2026-11-10T00:00:00.000Z", `["thr_a","thr_b"]`},
 			"SEARCH a USING INDEX audit_action_at (action=? AND at>?)", "TEMP B-TREE FOR ORDER BY"},

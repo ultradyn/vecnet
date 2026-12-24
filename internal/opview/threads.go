@@ -286,6 +286,12 @@ func (r *Reader) Thread(ctx context.Context, c auth.Caller, thrID string) (opapi
 	return out, nil
 }
 
+// A delivery is always in the thread of its message.
+const matrixRecipientsQuery = `SELECT p.peer_id FROM thread_participants p WHERE p.thr_id=?
+   AND EXISTS(SELECT 1 FROM deliveries d WHERE d.thr_id=p.thr_id AND d.recipient=p.peer_id
+    AND EXISTS(SELECT 1 FROM messages m WHERE m.msg_id=d.msg_id AND m.kind != 'reaction'))
+   ORDER BY p.rowid`
+
 // Matrix pages messages, never deliveries. Recipient columns are the union
 // across the entire thread, in participant join order, so paging cannot move
 // columns or truncate a message with more recipients than the page limit.
@@ -318,9 +324,7 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 				return err
 			}
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT p.peer_id FROM thread_participants p WHERE p.thr_id=?
-   AND EXISTS(SELECT 1 FROM deliveries d WHERE d.thr_id=p.thr_id AND d.recipient=p.peer_id AND d.msg_id IN (SELECT msg_id FROM messages WHERE thr_id=p.thr_id AND kind != 'reaction'))
-   ORDER BY p.rowid`, thrID)
+		rows, err := tx.QueryContext(ctx, matrixRecipientsQuery, thrID)
 		if err != nil {
 			return err
 		}
