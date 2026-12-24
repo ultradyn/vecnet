@@ -52,7 +52,7 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
   t.after(() => { off(); dom.restore(); });
   await store.settled();
   const list = root.querySelector('.msgs');
-  return { dom, hub, store, ctx, root, main, list, node: n => document.getElementById('m-msg_' + n), settled: () => store.settled() };
+  return { dom, hub, store, ctx, root, main, list, off, node: n => document.getElementById('m-msg_' + n), settled: () => store.settled() };
 }
 
 // draws counts how often the view drew while fn ran: each draw writes the
@@ -512,6 +512,43 @@ test('a receipt costs one matrix request and nothing else', async t => {
   await v.say(on('receipt'), on('receipt'));
   assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
   assert.equal(v.node(1).querySelector('.st-processed').textContent, 'ann processed');
+});
+
+test('a message between other peers, which is no event here, comes with the next receipt', async t => {
+  const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A, B] })], sleep: turn });
+  const [one] = nodes(v);
+  v.hub.messages.push(msg(2, { recipients: [B] }));
+  await v.say(on('receipt'));
+  assert.deepEqual(v.costs(), { messages: ['msg_1'], matrix: 1, thread: 1 });
+  assert.deepEqual(nodes(v).map(el => el.id), ['m-msg_1', 'm-msg_2']);
+  assert.match(v.root.querySelector('.ids').textContent, /2 messages/);
+  unmoved(v, [one]);
+  await v.say(on('receipt'));
+  assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
+});
+
+test('a receipt asks for no history that is already loading, nor for a view that is gone', async t => {
+  let slow = '', land = () => {};
+  const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A] })], sleep: turn });
+  for (const what of ['messages', 'matrix']) {
+    const real = v.ctx.api[what];
+    v.ctx.api[what] = async (...a) => { const out = await real(...a); if (what === slow) { slow = ''; await new Promise(resolve => { land = resolve; }); } return out; };
+  }
+  slow = 'messages';
+  v.hub.messages.push(msg(2, { sender: ME, recipients: [A] }));
+  let said = v.say(on('operator_view', { reason: 'sent' }), on('receipt'));
+  for (let i = 0; i < 10; i++) await turn();
+  land();
+  await said;
+  assert.deepEqual(v.costs(), { messages: [''], matrix: 1, thread: 1 });
+  slow = 'matrix';
+  v.hub.messages.push(msg(3, { recipients: [B] }));
+  said = v.say(on('receipt'));
+  for (let i = 0; i < 10; i++) await turn();
+  v.off();
+  land();
+  await said;
+  assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
 });
 
 for (const [what, times] of [['matrix', 1], ['ack', Infinity]]) {

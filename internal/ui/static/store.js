@@ -86,9 +86,9 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   //
   // The loader is given the causes since its last good load: the types of the
   // events that named its tag, 'ack' (see pump), 'reconnect' after an outage,
-  // and 'reload' for anything else. ignore lists event types, or 'ack', that
-  // cannot change what it loads. afterAck: a batch that delivers into its tag
-  // reloads it once, after the ack, not before it as well.
+  // what reload() was given, and 'reload' for anything else. ignore lists event
+  // types, or 'ack', that cannot change what it loads. afterAck: a batch that
+  // delivers into its tag reloads it once, after the ack, not before it as well.
   function resource(tag, loader, { ignore = [], afterAck = false } = {}) {
     const subs = new Set();
     let causes = new Set();
@@ -153,8 +153,8 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           stale = true;
         };
       },
-      async reload() {
-        causes.add('reload');
+      async reload(cause = 'reload') {
+        causes.add(cause);
         dirty = true;
         await null;
         await (running || start());

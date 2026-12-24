@@ -102,7 +102,16 @@ export function mount(root, ctx) {
   }, { ignore: DELIVERY_STATE });
   // The shell loads the detail for the tab's title and shares it.
   const detail = ctx.threadDetail || store.resource(tag, () => api.thread(threadId), { ignore: DELIVERY_STATE });
-  const matrix = store.resource(tag, () => loadMatrix(api, threadId), { afterAck: true });
+  // A message between other peers is no event to the operator: the matrix that
+  // a receipt reloads is where it first shows, unless a history load is on its way.
+  const matrix = store.resource(tag, async causes => {
+    const out = await loadMatrix(api, threadId), last = out.rows[out.rows.length - 1], had = msgs();
+    if (!gone && causes.has('receipt') && !history.loading() && last && had.length && !had.some(m => m.message_id === last.message_id)) {
+      history.reload('delivery');
+      detail.reload('delivery');
+    }
+    return out;
+  }, { afterAck: true });
   const scroller = root.closest('main') || root;
   const S = {
     replyTo: null,          // null picks a default; '' is an explicit thread-level reply
