@@ -473,6 +473,9 @@ func TestClaudeCanaryEnablePrintsNextSteps(t *testing.T) {
 		"skips permission prompts",
 		"approve",
 		"crossSessionInbound",
+		"user settings",
+		"--settings",
+		"project settings cannot",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("enable output lacks %q:\n%s", want, out)

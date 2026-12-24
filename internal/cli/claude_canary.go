@@ -187,7 +187,8 @@ func claudeCanaryNextSteps(profile string) string {
 		"    systemctl --user restart vecnet-launcher                 (launcher-embedded daemon)\n" +
 		"  if the Claude session skips permission prompts, Claude Code holds each message until you approve it there,\n" +
 		"    and drops it if you do not answer in time; to deliver without asking, set crossSessionInbound to \"accept\"\n" +
-		"    in that session's Claude Code settings (this accepts messages from your other sessions too)"
+		"    in your Claude Code user settings (every session) or with claude --settings (that session only);\n" +
+		"    project settings cannot turn it on, and it accepts messages from your other sessions too"
 }
 
 // claudeCanaryOptOutApplies reports whether a durable opt-out (global or

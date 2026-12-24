@@ -182,8 +182,11 @@ approval in that session, and drops it if you do not answer in time (five
 minutes by default). Vecnet still records the claim as `released` /
 `attempted`, because the write succeeded; the message itself stays in the
 inbox. To deliver without asking, set `crossSessionInbound` to `"accept"` in
-that session's Claude Code settings. That accepts messages from your other
-sessions too.
+your Claude Code user settings (`settings.json` in the Claude config
+directory), which covers every session, or start one session with
+`claude --settings '{"crossSessionInbound":"accept"}'`. Claude Code ignores
+`"accept"` in a project's settings files. The setting accepts messages from
+your other sessions too.
 
 `VECNET_CLAUDE_DELIVERY_CANARY=0` (exactly `0`) in the delivery daemon's
 environment is the host kill switch: no delivery adapter is constructed at
