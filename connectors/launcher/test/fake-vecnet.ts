@@ -98,6 +98,8 @@ if (argv.includes('codex') && argv.includes('verify')) {
   } else if (flag('--event') === 'user-prompt') {
     const claimed = new Set(Object.values(claims).flat());
     console.log(JSON.stringify({ deliveries: (plan.items ?? []).filter((i: { id: string }) => !claimed.has(i.id)).map((i: { id: string }) => i.id) }));
+  } else if (plan.retry) {
+    console.log(JSON.stringify({ version: 1, deliveries: [], retry: true }));
   } else if (plan.refused) {
     console.log(JSON.stringify({ version: 1, refused: plan.refused, deliveries: [] }));
   } else {

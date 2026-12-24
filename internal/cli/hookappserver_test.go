@@ -47,6 +47,7 @@ type appHookOutput struct {
 	More       int               `json:"more"`
 	Pointer    bool              `json:"pointer"`
 	Refused    string            `json:"refused"`
+	Retry      bool              `json:"retry"`
 }
 type appHookRef struct{ ID, After, Priority, Claim string }
 type appHookState struct {
@@ -64,9 +65,18 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.URL.Path == "/v1/peers/me" {
-			if f.identity == "outage" {
+			switch f.identity {
+			case "outage":
 				http.Error(w, "unavailable", 500)
 				return
+			case "limited":
+				http.Error(w, "slow down", 429)
+				return
+			case "unauthorized":
+				http.Error(w, "unauthorized", 401)
+				return
+			case "reset":
+				panic(http.ErrAbortHandler)
 			}
 			if f.identity != "" {
 				fmt.Fprint(w, f.identity)
@@ -229,9 +239,18 @@ func appHookIDs(t *testing.T, got appHookOutput, want ...string) {
 		t.Fatalf("deliveries %v, want %v", got.Deliveries, want)
 	}
 }
+func (f *appHookFixture) setIdentity(identity string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.identity = identity
+}
+func (f *appHookFixture) releaseOutput(t *testing.T, nonce string) (string, string) {
+	t.Helper()
+	return runHookFormatting(t, f.env, "hook", "--release", "--claim", nonce, "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration, "--expect-hub", f.hub, "--expect-caller", "peer_test")
+}
 func (f *appHookFixture) release(t *testing.T, nonce string, n int) {
 	t.Helper()
-	out, _ := runHookFormatting(t, f.env, "hook", "--release", "--claim", nonce, "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration, "--expect-hub", f.hub, "--expect-caller", "peer_test")
+	out, _ := f.releaseOutput(t, nonce)
 	var result struct {
 		Released *int `json:"released"`
 	}
@@ -569,6 +588,82 @@ func TestHookAppServerRefusesChangedIdentity(t *testing.T) {
 			out, _ := runHook(t, f.env, args...)
 			if out != "{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n" || !bytes.Equal(before, f.bytes(t)) {
 				t.Fatalf("refusal output=%q, changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+		})
+	}
+}
+
+// A hub that cannot answer proves nothing about identity. Refusing would make
+// the engine disable the binding until someone binds it again.
+func TestHookAppServerHubFailureAsksForRetry(t *testing.T) {
+	for _, tc := range []struct{ name, identity string }{
+		{"server error", "outage"},
+		{"rate limited", "limited"},
+		{"unauthorized", "unauthorized"},
+		{"dropped connection", "reset"},
+		{"unusable JSON", "garbage"},
+		{"no identity", "{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.setIdentity(tc.identity)
+			_, out, _ := f.run(t, "c1", "wake")
+			if out != "{\"version\":1,\"deliveries\":[],\"retry\":true}\n" || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+			f.setIdentity("")
+			got, _, _ := f.run(t, "c2", "wake")
+			appHookIDs(t, got, "dly_1")
+			// A release that cannot check identity must keep the claim.
+			held := f.bytes(t)
+			f.setIdentity(tc.identity)
+			out, _ = f.releaseOutput(t, "c2")
+			if out != "{\"version\":1,\"deliveries\":[],\"retry\":true}\n" || !bytes.Equal(held, f.bytes(t)) {
+				t.Fatalf("release output=%q, state changed=%v", out, !bytes.Equal(held, f.bytes(t)))
+			}
+			f.setIdentity("")
+			f.release(t, "c2", 1)
+		})
+	}
+}
+
+// The identity check can pass just before the event log fails. An empty answer
+// would read as "no wake waiting" and leave the wake for some later event.
+func TestHookAppServerEventFailureAsksForRetry(t *testing.T) {
+	for _, failure := range []string{"500", "garbage"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.failure = failure
+			got, out, _ := f.run(t, "c1", "wake")
+			if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+			f.failure = ""
+			got, _, _ = f.run(t, "c2", "wake")
+			appHookIDs(t, got, "dly_1")
+		})
+	}
+}
+
+// An answer that names someone else is a real change, whichever check sees it.
+func TestHookAppServerRefusesAnotherIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, identity string }{
+		{"another peer", `{"kind":"peer","peer_id":"peer_other"}`},
+		{"operator", `{"kind":"operator"}`},
+		{"principal without --as", `{"kind":"principal","principal_id":"prn_other","recipient_id":"peer_test"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.setIdentity(tc.identity)
+			got, out, _ := f.run(t, "c1", "wake")
+			if got.Refused != "identity_changed" || got.Retry || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
 			}
 		})
 	}

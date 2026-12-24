@@ -69,7 +69,7 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   const map = new Map<string, string>();
   const kv: KeyValue = { get: k => map.get(k), set: (k, v) => { map.set(k, v); }, delete: k => { map.delete(k); }, keys: (p = '') => [...map.keys()].filter(k => k.startsWith(p)) };
   const config = join(dir, 'plan.json'), trace = join(dir, 'trace.jsonl'), claims = join(dir, 'claims.json');
-  const plan = { trace, claims, stub, items: (options.claiming ? [{ id: 'w1', priority: 'wake' }] : []) as Item[], events: [] as unknown[], refused: '', revision: 0, hookGate: '', hookFailure: '', releaseFailure: options.releaseFailure ?? false, watchStop: 0, watchCrash: '', owner: undefined as Owner | undefined, handoffAfterClaim: undefined as Partial<Owner> | undefined, settleFailure: false, verifyFailure: options.verifyFailure ?? false };
+  const plan = { trace, claims, stub, items: (options.claiming ? [{ id: 'w1', priority: 'wake' }] : []) as Item[], events: [] as unknown[], refused: '', retry: false, revision: 0, hookGate: '', hookFailure: '', releaseFailure: options.releaseFailure ?? false, watchStop: 0, watchCrash: '', owner: undefined as Owner | undefined, handoffAfterClaim: undefined as Partial<Owner> | undefined, settleFailure: false, verifyFailure: options.verifyFailure ?? false };
   writeFileSync(trace, ''); writeFileSync(claims, '{}');
   const authorityPath = join(dir, '.local', 'state', 'vecnet', 'codex', 'bindings.json');
   mkdirSync(dirname(authorityPath), { recursive: true });

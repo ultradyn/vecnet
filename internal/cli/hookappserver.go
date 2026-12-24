@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -106,6 +107,9 @@ func (a *app) appServerBound(s *hookState) {
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
+	// The engine disables a refused binding until it is bound again, so a hub
+	// that could not answer must say retry. Nothing is claimed or released yet.
+	retry := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"retry\":true}\n")) }
 	authority, unlock, ownerErr := a.lockCodexOwner()
 	if ownerErr != nil {
 		refuse()
@@ -152,8 +156,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		caller, e := a.codexBindCaller(c)
-		if e != nil {
+		if errors.As(e, new(codexCallerMismatch)) {
 			refuse()
+			return hookResult{}
+		}
+		if e != nil {
+			retry()
 			return hookResult{}
 		}
 		id = hookIdentity{Hub: normalizeHub(c.base), As: a.as, Cred: hookCredential(c.secret), Caller: caller}
@@ -219,8 +227,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	hint := newHookHint(name, a.as, a.getenv("VECNET_CONFIG"))
 	names := ch.peerNames()
 	out := appServerOut{Version: 1, Deliveries: []string{}, Entries: []appServerEntry{}, Priorities: map[string]string{}}
+	hubFailed := false
 	poll := func(after string) (pollBody, error) {
 		body, e := a.poll(c, after, 0)
+		hubFailed = e != nil && !hookPurged(e)
 		afterPoll()
 		if _, err := a.codexOwner(o, hookNow()); err != nil {
 			return pollBody{}, err
@@ -432,6 +442,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		}
 		return a.ctx.Err()
 	})
+	// The event log failed and nothing was claimed. An empty answer would tell
+	// the engine that no wake is waiting.
+	if hubFailed && (err != nil || len(out.Deliveries) == 0 && len(out.Entries) == 0) {
+		retry()
+		return hookResult{}
+	}
 	if err != nil {
 		empty()
 		return hookResult{}

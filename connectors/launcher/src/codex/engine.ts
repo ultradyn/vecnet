@@ -82,7 +82,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let cold = false, rejectedResume = false, independentResumeActivity = false, queue: Promise<void> = Promise.resolve();
   let debounce: { cancel(): void } | undefined, gap: { cancel(): void } | undefined;
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
-  let claimRecovery: { cancel(): void } | undefined, warmCheck: { cancel(): void } | undefined;
+  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, warmCheck: { cancel(): void } | undefined;
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0;
@@ -265,16 +265,19 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const complete = result.remaining === undefined ? result.released >= expected : result.remaining === 0;
     if (result.refused || !Number.isInteger(result.released) || result.released < 0 || !complete) throw new Error('claim_release_refused');
   }
-  function scheduleClaimRecovery() {
-    if (!running || claimRecovery) return;
-    claimRecovery = clock.timer(1000, () => {
-      claimRecovery = undefined;
+  // The one retry for failed releases and for wakes that were not sent. The
+  // index resets only once a send is accepted or nothing is left to send.
+  function scheduleDeliveryRetry() {
+    if (!running || deliveryRetry) return;
+    const ms = [1000, 2000, 4000, 8000, 15000][Math.min(deliveryRetryIndex++, 4)];
+    deliveryRetry = clock.timer(ms, () => {
+      deliveryRetry = undefined;
       enqueue(async () => { await recoverClaims(); arm(0); });
     });
   }
   async function releaseUnsentClaim(claim: string) {
-    try { await release(claim); kv.delete('claiming:' + claim); }
-    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleClaimRecovery(); }
+    try { await release(claim); kv.delete('claiming:' + claim); return true; }
+    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); return false; }
   }
   async function releaseInflight(r: InflightRow) {
     // A definite rejection (or proven absence) needs cleanup, not another
@@ -284,7 +287,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     kv.set('releasing:' + r.claim, JSON.stringify(r));
     waitingRetry.delete(r.key); waitForIdle.delete(r.key);
     try { await release(r.claim, r.attempt, r.deliveries.length); await clear(r, 'released'); }
-    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleClaimRecovery(); }
+    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
   }
   async function releaseDormantRetries() {
     const dormant = reason(false);
@@ -300,11 +303,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (r) await releaseInflight(r);
     }
     const owned = new Set(rows().map(r => r.claim));
+    let releasing = true;
     for (const key of kv.keys('claiming:')) {
       const r = parseRow(key); if (!r) continue;
       const claim = key.slice('claiming:'.length);
       if (owned.has(claim)) kv.delete(key);
-      else await releaseUnsentClaim(claim);
+      // These releases differ only in their nonce. When one fails, leave the
+      // rest for the next retry: a slow hub adds a row on every attempt.
+      else if (releasing) releasing = await releaseUnsentClaim(claim);
     }
   }
   async function unsubscribe() {
@@ -667,7 +673,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         const result = r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
-        r.acceptedAt = clock.now(); r.state = 'pending';
+        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = 0;
         if (r.method === 'turn/start') {
           const id = obj(result.turn).id;
           if (typeof id === 'string') {
@@ -762,7 +768,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // Go may have committed the claim before its output was lost. No turn
       // RPC can have happened yet, so this exact nonce is safe to release.
       log.warn('codex_hook_failed', { threadId: b.threadId });
-      await releaseUnsentClaim(nonce); arm(1000); return;
+      await releaseUnsentClaim(nonce); scheduleDeliveryRetry(); return;
+    }
+    // The hub could not confirm the identity, so Go claimed nothing.
+    if (output.retry === true) {
+      kv.delete('claiming:' + nonce); log.warn('codex_claim_deferred', { threadId: b.threadId });
+      scheduleDeliveryRetry(); return;
     }
     if (output.refused === 'identity_changed') {
       kv.set(identityKey, generation); identityChanged = true;
@@ -778,7 +789,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       await releaseUnsentClaim(nonce); return;
     }
     const batch: Batch = { deliveries: output.deliveries, stub: typeof output.stub === 'string' ? output.stub : '', entries: output.entries ?? [] };
-    if (!batch.deliveries.length) { kv.delete('claiming:' + nonce); return; }
+    if (!batch.deliveries.length) { kv.delete('claiming:' + nonce); if (!deliveryRetry) deliveryRetryIndex = 0; return; }
     const key = 'vn.' + createHash('sha256').update(JSON.stringify(owner) + '\n' + [...batch.deliveries].sort().join(',')).digest('hex').slice(0, 24);
     const row: InflightRow = { owner, attempt: randomBytes(16).toString('hex'), threadId: b.threadId, key, claim: nonce, deliveries: batch.deliveries, method: action === 'start' ? 'turn/start' : 'turn/steer',
       attemptTurnId: action === 'steer' ? turn!.id : null, priorTurnId: action === 'start' ? turn?.id ?? null : null, acceptedAt: null, state: 'sending' };
@@ -875,13 +886,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; claimRecovery = undefined; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
-      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); claimRecovery?.cancel(); warmCheck?.cancel(); historyRetry?.cancel();
+      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel();
       cancelCompletionRecovery();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.

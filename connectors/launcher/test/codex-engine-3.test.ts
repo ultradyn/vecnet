@@ -293,6 +293,45 @@ test('hand2 identity refusal survives recreation and renewal until an explicit r
   assert.equal(h.plan.events.length, 1, 'fresh bind delivers the original queued wake');
 });
 
+test('a hub that cannot answer a claim is retried with backoff and never disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), claims = () => h.hooks().filter(r => r.argv.includes('--priorities')).length;
+  h.plan.retry = true; h.save();
+  const before = claims(); await h.wake();
+  assert.equal(claims(), before + 1); await h.tick(1000);
+  assert.equal(claims(), before + 2, 'the first retry follows after one second');
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.ok(claims() - before <= 9, `claims back off to one per 15 s, got ${claims() - before}`);
+  assert.equal(h.releases().length, 0, 'nothing was claimed, so nothing is released');
+  assert.equal(h.kv.keys('claiming:').length, 0); assert.equal(h.sends().length, 0);
+  h.plan.retry = false; h.save(); await h.tick(15_000);
+  assert.equal(h.sends().length, 1, 'the wake is sent without another event');
+  assert.deepEqual(Object.keys((h.sends()[0].params as any).additionalContext), ['vecnet_w1']);
+});
+
+test('claims lost with their output cost two CLI runs per retry, however many are stranded', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), before = h.hooks().length;
+  h.plan.hookFailure = 'exit'; h.plan.releaseFailure = true; h.save(); await h.wake();
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  // Seven retries fit in a minute of 1/2/4/8/15 s backoff: each releases once
+  // and claims once, and the failed claim tries its own release.
+  assert.ok(h.hooks().length - before <= 2 + 7 * 3, `got ${h.hooks().length - before} hook runs`);
+  h.plan.hookFailure = ''; h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
+  assert.equal(h.sends().length, 1); assert.equal(h.kv.keys('claiming:').length, 0);
+});
+
+test('failed claim releases back off while the hub is down', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.plan.releaseFailure = true; h.save(); await h.wake();
+  const claim = h.rows()[0].claim, before = h.releases().length;
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  assert.ok(h.releases().length - before <= 7, `releases back off to one per 15 s, got ${h.releases().length - before}`);
+  assert.ok(h.kv.get('releasing:' + claim)); assert.equal(h.sends().length, 1);
+  h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
+  assert.equal(h.sends().length, 2); assert.equal(h.kv.keys('releasing:').length, 0);
+});
+
 for (const outcome of ['receipt', 'absence']) test(`ambiguous start into its active prior turn waits for ${outcome}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let h: Awaited<ReturnType<typeof harness>>, race = false;
   const ambiguous = ambiguousAfterAccept();
