@@ -434,8 +434,11 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 			map[string]any{"reason": apiErr.Code, "message_count": thr.MessageCount}); err != nil {
 			return nil, false, nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO reaction_ops(peer_id, at) VALUES (?, ?)`, snd.peer, now); err != nil {
-			return nil, false, nil, fmt.Errorf("hub: count refused send: %w", err)
+		// buildLoopSnapshot also refuses a bad expires_at, which is no loop cut.
+		if apiErr.Code != "invalid_value" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO reaction_ops(peer_id, at) VALUES (?, ?)`, snd.peer, now); err != nil {
+				return nil, false, nil, fmt.Errorf("hub: count refused send: %w", err)
+			}
 		}
 		return nil, false, cutNotify, &cutError{apiErr}
 	}

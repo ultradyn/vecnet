@@ -380,8 +380,47 @@ func TestBudgetCutAnnouncedOncePerChange(t *testing.T) {
 	}
 }
 
-// A refused send uses up sends_per_min whatever the reason, for the sender's
-// other threads too.
+// Threads that ran out alike, one after another, are each announced.
+func TestBudgetCutAnnouncedInEachThread(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	var threads []string
+	for i := range 3 {
+		threads = append(threads, mustSend(t, env, aSec, req(fmt.Sprint("m", i), b)).ThreadID)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE threads SET budget_remaining = 0`); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		for i, thr := range threads {
+			mustReject(t, env, aSec, replyReq(fmt.Sprintf("cut%d-%d", round, i), thr, ""), http.StatusUnprocessableEntity, "thread_budget_exhausted")
+			for _, p := range []string{a, b} {
+				if n := threadUpdates(t, env, p, thr); n != 1 {
+					t.Fatalf("round %d: %s has %d thread_updated events about thread %d, want 1", round, p, n, i)
+				}
+			}
+		}
+	}
+}
+
+// A send refused for a bad value is not loop control, so it leaves the
+// sender's sends_per_min alone (PROTOCOL §16.2).
+func TestBadExpiryLeavesSendRate(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	env.SetLimits(a, 1, 20)
+	for i := range 3 {
+		far := req(fmt.Sprint("far", i), b)
+		far["expires_at"] = envelope.FormatTime(env.Now.Now().Add(400 * 24 * time.Hour))
+		mustReject(t, env, aSec, far, http.StatusUnprocessableEntity, "invalid_value")
+	}
+	mustSend(t, env, aSec, req("ok", b))
+}
+
+// A send that loop control refuses uses up sends_per_min whatever the reason,
+// for the sender's other threads too.
 func TestLoopCutsUseSendRate(t *testing.T) {
 	for _, tc := range []struct {
 		code  string

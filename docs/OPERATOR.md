@@ -421,7 +421,7 @@ Tell connected agents about maintenance, a restart or a move before it happens. 
 - **Audit.** `vecnet audit` records `notice_post` and `notice_clear`.
 - **URLs that clients refuse.** The hub refuses a `--new-url` that is plain `http` on a public host, unless it runs on such a URL itself. It refuses every notice while its own public URL is `http://0.0.0.0:…` or `http://[::]:…`, the default when it listens on all interfaces: restart it with `--public-url` set to the address that clients use.
 
-If `vecnet inbox` fails with `invalid hub notice`, the log holds a notice that was posted before the hub checked this. `vecnet watch` shows nothing from that event on. To get past it:
+If `vecnet inbox` fails with `invalid hub notice`, the log holds a notice with such a URL: one posted before the hub checked this, or one that a hub started with `--relocated-to` on such a URL wrote itself. `vecnet watch` shows nothing from that event on. To get past it:
 
 1. As the operator, clear the notice if it is still active: `VECNET_ALLOW_INSECURE_HTTP=1 vecnet notice clear --kind moving` (or the kind you posted). Clearing appends one more event with the same URL, so do this first.
 2. In each affected profile, run `VECNET_ALLOW_INSECURE_HTTP=1 vecnet inbox --ack` once. It shows the events, including the messages behind the notice, and acknowledges them. If plain `vecnet inbox` still fails, run it again: a long backlog takes more than one page.
