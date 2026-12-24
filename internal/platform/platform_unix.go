@@ -89,6 +89,10 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 func SyncDir(f *os.File) error      { return f.Sync() }
 func Replace(old, new string) error { return os.Rename(old, new) }
 
+// ReplaceWithin has a limit for Windows only: here an open file does not stop
+// a rename over it.
+func ReplaceWithin(old, new string, limit time.Duration) error { return os.Rename(old, new) }
+
 func Background(cmd *exec.Cmd) {}
 
 func Canonical(path string) (string, error) { return filepath.EvalSymlinks(path) }

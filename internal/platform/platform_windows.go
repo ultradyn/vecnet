@@ -336,7 +336,42 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 	}
 }
 func SyncDir(f *os.File) error { return nil }
-func Replace(old, new string) error {
+
+// busyLimit is how long a file that another process has open is waited for.
+// State locks are held meanwhile, and a whole hook run has 1.5 s.
+const busyLimit = 500 * time.Millisecond
+
+// BusySleep waits between two attempts on a busy file. Tests replace it.
+var BusySleep = time.Sleep
+
+// whileBusy repeats op while Windows refuses it because another process has
+// path open. The limit counts the waits, not the clock, so a process that was
+// stopped for a while still gets all its attempts.
+func whileBusy(path string, limit time.Duration, op func() error) error {
+	for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
+		e := op()
+		if limit <= 0 || !errors.Is(e, windows.ERROR_ACCESS_DENIED) && !errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+			return e
+		}
+		// A directory in the way gives the same error and never goes away.
+		if p, pe := windows.UTF16PtrFromString(path); pe == nil {
+			if attributes, ae := windows.GetFileAttributes(p); ae == nil && attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+				return e
+			}
+		}
+		pause = min(pause, limit)
+		BusySleep(pause)
+		limit -= pause
+	}
+}
+
+// Replace renames old over new. Windows refuses that while any process has new
+// open, even for reading, so a refusal is retried for about half a second.
+func Replace(old, new string) error { return ReplaceWithin(old, new, busyLimit) }
+
+// ReplaceWithin is Replace with another limit, for a save that cannot be
+// repeated later.
+func ReplaceWithin(old, new string, limit time.Duration) error {
 	a, e := windows.UTF16PtrFromString(old)
 	if e != nil {
 		return e
@@ -345,7 +380,13 @@ func Replace(old, new string) error {
 	if e != nil {
 		return e
 	}
-	return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	e = whileBusy(new, limit, func() error {
+		return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	})
+	if e != nil {
+		return &os.LinkError{Op: "rename", Old: old, New: new, Err: e}
+	}
+	return nil
 }
 
 // Background avoids a console flash for noninteractive maintenance.
