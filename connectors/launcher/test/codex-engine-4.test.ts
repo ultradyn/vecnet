@@ -524,6 +524,38 @@ for (const status of [{ type: 'idle' }, active]) test(`an error after Codex reco
   assert.equal(existsSync(h.plan.trace + '.pending'), false); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+for (const status of [{ type: 'idle' }, active]) for (const pages of ['five turns', 'one turn']) test(`an error before Codex records the ${status.type} message does not send it twice (${pages} readable)`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let armed = true, late: Promise<unknown> = Promise.resolve();
+  const h = await harness(t, { status, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method.startsWith('turn/') && armed) { armed = false; late = rpc.call(method, params, ms); throw new CodexRpcError(-32603, 'internal error'); }
+    if (pages === 'one turn' && (params as any).itemsView === 'full' && (params as any).limit > 1) throw new CodexRpcError(-1, 'response_too_large', true);
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await h.wake(); await late; for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'Codex already has the message'); assert.equal(h.rows().length, 0);
+  assert.equal(receiptSettles(h).length, 1); assert.equal(existsSync(h.plan.trace + '.pending'), false);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2);
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
+test('a wake_idle whose history check loses the connection still waits for idle', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = false;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (drop && (params as any).itemsView === 'full') {
+      drop = false; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'busy' });
+      rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true);
+    }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  h.fake.failNext('turn/start', { code: -32603, message: 'internal error' }); drop = true;
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); await h.tick(1000); assert.equal(drop, false);
+  await h.tick(1000); await h.loaded(); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start'], 'a busy turn is not steered');
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start', 'turn/start']); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('a release that keeps failing is reported until it finishes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t); h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
   h.plan.releaseFailure = true; h.save(); await h.wake();

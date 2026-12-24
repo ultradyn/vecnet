@@ -35,7 +35,10 @@ and then every 15 seconds, but not within 5 seconds of the last send. This cover
 a hub that cannot answer, a guard that fails while ownership is unchanged, a
 thread Codex will not resume, and a send Codex rejects. Codex's overload error is
 retried until it clears; other rejections get three retries and then wait for the
-next message or status change.
+next message or status change. Before each of those retries the connector looks for
+the message in the newest turns, because Codex can record it just after answering
+with an error. The message can still arrive twice if that history cannot be read,
+if another message has joined the batch, or if the connector restarts in between.
 
 A steer that missed its turn waits for idle, and a closing thread waits to be
 loaded again. When history cannot settle an uncertain send, the send stays

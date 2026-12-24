@@ -110,7 +110,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const announced = new Set<string>();
   const receipts = new Set<string>(), waitingRetry = new Map<string, Batch>(), waitForIdle = new Set<string>();
   const blockedRequests = new Map<string | number, { method: string; at: number; logged: boolean }>();
-  let waitingSince: number | undefined, blockedLogged = false;
+  let waitingSince: number | undefined, blockedLogged = false, rejectedKey: string | undefined;
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -636,10 +636,21 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     return Array.isArray(result.data) ? result.data[0] : undefined;
   }
+  const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
   const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
     if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
     return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
   });
+  /** One look at the newest turns. False is no proof: the read may have failed. */
+  async function recorded(key: string): Promise<boolean> {
+    for (const limit of [5, 1]) {
+      try {
+        const result = await historyPage(limit);
+        return Array.isArray(result.data) && result.data.some((turn: RecordValue) => holds(turn, key));
+      } catch { /* One turn may be readable where five are not. */ }
+    }
+    return false;
+  }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
@@ -651,7 +662,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
         if (!Array.isArray(result.data)) break;
         for (const turn of result.data) {
-          if (Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === r.key)) { await clear(r); return; }
+          if (holds(turn, r.key)) { await clear(r); return; }
           // A start can race into the turn returned by latest(). Include that
           // prior turn: an accepted start/steer may still record its item there.
           if (turn.status === 'inProgress') inProgress = true;
@@ -712,7 +723,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
   }
   async function transmit(r: InflightRow, batch: Batch) {
-    let mismatches = 0, fallback = false;
+    let mismatches = 0, fallback = false, looked = false;
     while (running && rpc) {
       if (!liveness().live || proofBlocksDelivery()) {
         waitingRetry.set(r.key, batch);
@@ -724,6 +735,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const entries = fallback ? [] : batch.entries;
       const pointer = `vecnet: messages remain available. Run vecnet --net ${b.profile}${b.as ? ' --as ' + b.as : ''} inbox.`;
       const input = { threadId: b.threadId, stub: fallback ? pointer : batch.stub, entries, key: r.key };
+      // Codex can answer with an error and record the message just after it.
+      if (r.key === rejectedKey && !looked) {
+        looked = true; if (await recorded(r.key)) receipts.add(r.key);
+        continue; // The read took time: check again that sending is allowed.
+      }
       r.attempt = randomBytes(16).toString('hex'); write(r);
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
@@ -746,7 +762,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       write(r);
       try {
         lastPush = clock.now();
-        const result = r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
+        const result = receipts.has(r.key) ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
         r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
@@ -762,8 +778,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         return;
       } catch (e) {
         // Codex can record the message and still answer with an error.
-        const recorded = receipts.has(r.key);
-        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? recorded ? 'accepted' : 'rejected' : 'ambiguous'); }
+        const received = receipts.has(r.key);
+        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? received ? 'accepted' : 'rejected' : 'ambiguous'); }
         catch { e = new CodexRpcError(-1, 'ownership_guard_lost', true); }
         if (!(e instanceof CodexRpcError) || e.ambiguous) {
           // This attempt may have been accepted. Only checkpoint recovery may
@@ -772,7 +788,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           r.state = 'unresolved'; write(r);
           const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry(); return;
         }
-        if (recorded) {
+        if (received) {
           r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; write(r);
           await clear(r); return;
         }
@@ -790,6 +806,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           await unsubscribe(); await releaseInflight(r); return;
         }
         if (!fallback && /additionalContext/.test(e.message)) { fallback = true; continue; }
+        if (e.code !== overloaded) rejectedKey = r.key;
         await releaseInflight(r);
         // Other codes can be permanent, such as a policy refusal. Try three
         // more times, then wait for an event instead of repeating it forever.
@@ -803,6 +820,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // The hook or a definite-rejection retry may finish after stop disabled
     // this lane. No ambiguous or accepted attempt falls through to here.
     waitingRetry.set(r.key, batch);
+    if (r.method === 'turn/start') waitForIdle.add(r.key);
   }
   async function push() {
     if (connectionState !== 'ready' || !liveness().live || proofBlocksDelivery()) return;
