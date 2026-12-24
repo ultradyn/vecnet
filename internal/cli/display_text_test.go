@@ -30,6 +30,8 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 		"/v1/admin/dead-letters":  map[string]any{"dead_letters": []any{map[string]any{"delivery_id": "dly_1", "last_error": hostile}}},
 		"/v1/admin/sources":       map[string]any{"sources": []any{map[string]any{"source_id": "src_1", "name": hostile, "event_allow": []string{hostile}}}},
 		"/v1/admin/subscriptions": []any{map[string]any{"sub_id": "sub_1", "url": hostile, "expires_at": hostile, "paused_reason": hostile, "last_refresh_at": hostile}},
+		"/v1/admin/audit": map[string]any{"entries": []any{map[string]any{"at": "t", "actor": "operator", "action": "peer_rename", "target_ids": []string{peer, hostile},
+			"detail": map[string]any{"old_name": hostile + "\nforged line", "new_name": "plain", "nested": []any{hostile}}}}},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if body, ok := answers[r.URL.Path]; ok {
@@ -42,13 +44,16 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 	u := profileUser(t, srv.URL, "vn_operator_synthetic")
 	for command, fields := range map[string]int{
 		"threads": 1, "thread " + thread: 1, "peers": 1, "principal list": 1, "team list": 1,
-		"route list": 2, "dead-letters list": 1, "source list": 2, "subscriptions list": 4,
+		"route list": 2, "dead-letters list": 1, "source list": 2, "subscriptions list": 4, "audit": 3,
 	} {
 		t.Run(command, func(t *testing.T) {
 			args := strings.Fields(command)
 			out := u.mustRun(args...)
 			if n := strings.Count(out, shown); n != fields || strings.ContainsAny(out, "\u202e\u200b\x1b") {
 				t.Errorf("%d of %d fields shown as %q: %q", n, fields, shown, out)
+			}
+			if strings.Contains(out, "\nforged") {
+				t.Errorf("a stored value starts a line of its own: %q", out)
 			}
 			dec := json.NewDecoder(strings.NewReader(u.mustRun(append(args, "--json")...)))
 			kept := 0
@@ -60,7 +65,7 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if tok == hostile {
+				if text, ok := tok.(string); ok && strings.HasPrefix(text, hostile) {
 					kept++
 				}
 			}
@@ -68,5 +73,37 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 				t.Errorf("--json kept %d of %d fields", kept, fields)
 			}
 		})
+	}
+}
+
+// The hub quotes stored names in some of its errors.
+func TestHubErrorTextIsOneCleanLine(t *testing.T) {
+	const hostile = "x\u202egnp.exe\u200b\x1b[2K\x1b]0;title\x07\r\nforged line"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeHubProblem(w, 422, "name_not_open", "this invite set your name ("+hostile+")")
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"enrol", "--hub", srv.URL, "--token", "synthetic-token", "--name", "Scout", "--profile", "scout"},
+		{"peers"},
+		{"send", "peer_00000000000000000000000001", "text", "--hold"},
+	} {
+		code, out, errs := profileUser(t, srv.URL, "synthetic-secret").run(args...)
+		if want := "name_not_open: this invite set your name (x gnp.exe  [2K ]0;title  forged line)\n"; code != 2 || out != "" || errs != want {
+			t.Errorf("%s: exit %d %q, stderr %q, want %q", args[0], code, out, errs, want)
+		}
+	}
+}
+
+// A hub that moved is not verified yet when an enrolment learns of it.
+func TestMovedHubHintIsOneCleanLine(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONMap(w, http.StatusGone, map[string]any{"error": map[string]any{"code": "hub_moved", "message": "moved",
+			"details": map[string]any{"new_url": "https://new.example/\u202egnp\u009b2K"}}})
+	}))
+	defer srv.Close()
+	code, out, errs := newUser(t).run("enrol", "--hub", srv.URL, "--token", "synthetic-token", "--profile", "scout")
+	if want := "hub_moved: hub moved\nhub moved to https://new.example/ gnp 2K; ask for an invite there\n"; code != 2 || out != "" || errs != want {
+		t.Errorf("exit %d %q, stderr %q, want %q", code, out, errs, want)
 	}
 }

@@ -63,7 +63,7 @@ func (e *hubError) fromGateway() bool { return e.Code == fmt.Sprintf("http_%d", 
 // carry credentials, URLs or terminal controls and are never presentation data.
 func (e *hubError) format(command string) string {
 	if e.Code != "invalid_body" {
-		return e.Code + ": " + e.Message
+		return displayText(e.Code + ": " + e.Message) // the hub quotes stored names
 	}
 	field, expected := invalidBodyField(e.Details)
 	if expected == "" {

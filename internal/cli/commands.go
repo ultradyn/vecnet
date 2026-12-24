@@ -314,7 +314,7 @@ func (a *app) exit(err error) int {
 	case errors.As(err, &he):
 		fmt.Fprintln(a.stderr, he.format(a.command))
 		if he.Hint != "" {
-			fmt.Fprintln(a.stderr, he.Hint)
+			fmt.Fprintln(a.stderr, displayText(he.Hint))
 		}
 		return exitHub
 	case errors.As(err, &re):
@@ -2713,7 +2713,8 @@ func (a *app) cmdAudit(args []string) error {
 		for _, k := range keys {
 			det = append(det, fmt.Sprintf("%s=%v", k, e.Detail[k]))
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s %s %s\n", e.At, e.Actor, e.Action, strings.Join(e.Targets, ","), strings.Join(det, " "))
+		// Targets and details can hold names that others chose.
+		fmt.Fprintln(a.stdout, displayText(fmt.Sprintf("%s %s %s %s %s", e.At, e.Actor, e.Action, strings.Join(e.Targets, ","), strings.Join(det, " "))))
 	}
 	return nil
 }
