@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -282,6 +283,87 @@ func TestClaudeSetupReplacementProfileStaysUntouched(t *testing.T) {
 	}
 	if rows, err := f.app().readClaudeBindings(); err != nil || len(rows) != 0 {
 		t.Fatalf("superseded repair registered something: %v %+v", err, rows)
+	}
+}
+
+// Refused invitations leave settled records behind. They make room for new
+// ones, so enrolment keeps working past the record limit.
+func TestClaudeSetupEnrolsPastTheRecordLimit(t *testing.T) {
+	f := newClaudeSetupFixture(t)
+	hits := &atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if hits.Add(1) <= claudeEnrollmentsMax {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"code":"unauthenticated","message":"unauthenticated"}}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"peer_id": claudeTestPeerID, "secret": claudeTestSecret, "name": "scout", "hub_pubkey": claudeTestHubPin})
+	}))
+	t.Cleanup(srv.Close)
+	enrol := func() (int, string) {
+		code, _, errs := f.run("enrol", "--hub", srv.URL, "--token", claudeTestToken, "--profile", "scout", "--allow-insecure-http")
+		return code, errs
+	}
+	for i := range claudeEnrollmentsMax {
+		if code, errs := enrol(); code == 0 {
+			t.Fatalf("refused invitation %d reported success: %s", i+1, errs)
+		}
+	}
+	before := f.enrollments()
+	if len(before) != claudeEnrollmentsMax || before[0].State != claudeEnrollmentCanceled {
+		t.Fatalf("expected %d canceled records, got %+v", claudeEnrollmentsMax, before)
+	}
+	if code, errs := enrol(); code != 0 {
+		t.Fatalf("enrolment %d exit %d: %s", claudeEnrollmentsMax+1, code, errs)
+	}
+	after := f.enrollments()
+	if len(after) != claudeEnrollmentsMax || after[0].IntentID != before[1].IntentID ||
+		after[len(after)-1].Caller != claudeTestPeerID {
+		t.Fatalf("the oldest canceled record did not make room: %+v", after)
+	}
+}
+
+// Unfinished records are never dropped: enrolment stops before the invitation
+// is used, and says so.
+func TestClaudeSetupKeepsUnfinishedRecords(t *testing.T) {
+	f := newClaudeSetupFixture(t)
+	hits := &atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	for i := range claudeEnrollmentsMax {
+		r, err := f.app().prepareClaudeEnrollment("scout")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			r.State = claudeEnrollmentPending
+			if err := f.app().saveClaudeEnrollment(*r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := f.enrollments()
+	code, _, errs := f.run("enrol", "--hub", srv.URL, "--token", claudeTestToken, "--profile", "scout", "--allow-insecure-http")
+	if code == 0 || hits.Load() != 0 {
+		t.Fatalf("enrol with no room: exit %d, %d hub request(s)", code, hits.Load())
+	}
+	for _, want := range []string{"enrol: claude setup intent was not saved; invitation was not redeemed", "vecnet repair"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("stderr %q does not contain %q", errs, want)
+		}
+	}
+	if after := f.enrollments(); !slices.Equal(before, after) {
+		t.Fatalf("the refused enrolment changed the saved records: %+v", after)
+	}
+
+	// The advice works: repair settles records whose enrolment never committed.
+	f.run("repair")
+	if _, err := f.app().prepareClaudeEnrollment("scout"); err != nil {
+		t.Fatalf("no room after repair: %v", err)
 	}
 }
 

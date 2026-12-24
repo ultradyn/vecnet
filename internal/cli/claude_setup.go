@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -136,7 +137,19 @@ func (a *app) claudeEnrollments() ([]claudeEnrollment, error) {
 	return doc.Enrollments, nil
 }
 
+// saveClaudeEnrollment adds or updates one record. It never returns a usage
+// error: app.exit prints only a usage error's own text, which would hide
+// enrol's note that the invitation was not redeemed.
 func (a *app) saveClaudeEnrollment(r claudeEnrollment) error {
+	err := a.storeClaudeEnrollment(r)
+	var ue *usageError
+	if errors.As(err, &ue) {
+		return errors.New(err.Error())
+	}
+	return err
+}
+
+func (a *app) storeClaudeEnrollment(r claudeEnrollment) error {
 	if err := claudeEnrollmentValid(r); err != nil {
 		return err
 	}
@@ -179,8 +192,19 @@ func (a *app) saveClaudeEnrollment(r claudeEnrollment) error {
 		}
 	}
 	if !found {
+		// Settled records are never read again, so the oldest makes room. One
+		// still prepared or pending may be another enrolment in progress.
 		if len(doc.Enrollments) >= claudeEnrollmentsMax {
-			return usageErr("too many claude enrollment records")
+			oldest := -1
+			for i, old := range doc.Enrollments {
+				if !claudeEnrollmentRetryable(old.State) && (oldest < 0 || old.UpdatedAt.Before(doc.Enrollments[oldest].UpdatedAt)) {
+					oldest = i
+				}
+			}
+			if oldest < 0 {
+				return usageErr(fmt.Sprintf("all %d saved claude enrollments are unfinished; run `vecnet repair` to finish them, then enrol again", claudeEnrollmentsMax))
+			}
+			doc.Enrollments = slices.Delete(doc.Enrollments, oldest, oldest+1)
 		}
 		doc.Enrollments = append(doc.Enrollments, r)
 	}
