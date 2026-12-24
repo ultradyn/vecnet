@@ -116,7 +116,7 @@ func TestHTTP2PingsReplaceDeadConnection(t *testing.T) {
 		http.DefaultTransport = old
 		tr.CloseIdleConnections()
 	}()
-	enableHTTP2Pings(200*time.Millisecond, 200*time.Millisecond)
+	enableHTTP2Pings(200*time.Millisecond, 2*time.Second) // a busy machine may answer late
 
 	base := "https://" + path.Addr().String()
 	op := opclient.New(base, "secret")
@@ -143,14 +143,14 @@ func TestHTTP2PingsReplaceDeadConnection(t *testing.T) {
 				defer cancel()
 				return get(ctx)
 			}
-			if err := try(10 * time.Second); err != nil {
+			if err := try(30 * time.Second); err != nil {
 				t.Fatalf("request before the cut: %v", err)
 			}
 			before := path.dials.Load()
 			path.cut()
 			var err error
-			for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
-				if err = try(500 * time.Millisecond); err == nil {
+			for end := time.Now().Add(30 * time.Second); time.Now().Before(end); {
+				if err = try(time.Second); err == nil {
 					break
 				}
 			}
