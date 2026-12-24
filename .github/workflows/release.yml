@@ -605,11 +605,9 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/package.test.mjs
 
-  # At most 20 jobs run at once. Started earlier, these two can take the slots
-  # that the Windows Go lanes need, and those lanes decide when the run ends.
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-windows-arm, test-go-linux]
+    needs: [build, test-compile-windows-arm]
     strategy:
       fail-fast: false
       matrix:
