@@ -113,6 +113,7 @@ func TestHookAgyProcess(t *testing.T) {
 		return
 	}
 	agyNameSelf(t)
+	hookBudgetFromParent()
 	os.Exit(RunContext(context.Background(), append([]string{"hook", "--client", "agy"}, strings.Fields(os.Getenv("HH_AGY_ARGS"))...), strings.NewReader(os.Getenv("HH_AGY_STDIN")), os.Stdout, os.Stderr, os.Getenv))
 }
 
@@ -133,7 +134,7 @@ func agyChild(t *testing.T, mode string, env map[string]string, stdin, args stri
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
-	cmd.Env = append(cmd.Env, "HH_AGY_CHILD="+mode, "HH_AGY_ARGS="+args, "HH_AGY_STDIN="+stdin, "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Env = append(cmd.Env, "HH_AGY_CHILD="+mode, "HH_AGY_ARGS="+args, "HH_AGY_STDIN="+stdin, hookBudgetEnv+"="+hookBudget.String(), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	for key, value := range env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}

@@ -129,6 +129,7 @@ func TestTOFUOldHub404(t *testing.T) {
 	}
 }
 func TestHookDoesNotTOFU(t *testing.T) {
+	ExtendHookBudget(t)
 	var calls, polls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/hub/identity" {

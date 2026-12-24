@@ -99,6 +99,41 @@ func ExtendLocalGitProbeBudget(t *testing.T, budget time.Duration) {
 	t.Cleanup(func() { localGitProbeBudget = previous })
 }
 
+// hookBudgetProduct is the hook deadline vecnet ships, read before any test
+// changes hookBudget.
+var hookBudgetProduct = hookBudget
+
+// setHookBudget sets the hook's deadline for one test, also in the hook
+// children it starts.
+func setHookBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := hookBudget
+	hookBudget = budget
+	t.Cleanup(func() { hookBudget = previous })
+}
+
+// ExtendHookBudget gives one test's hook runs the time a slow runner needs.
+// The shared hook fixtures call it, so a test about the product deadline sets
+// hookBudgetProduct after its fixture. Any other budget already set stays.
+func ExtendHookBudget(t *testing.T) {
+	t.Helper()
+	if hookBudget == hookBudgetProduct {
+		setHookBudget(t, 15*time.Second)
+	}
+}
+
+// A hook child starts with the product budget, so its parent passes its own.
+const hookBudgetEnv = "HH_HOOK_BUDGET"
+
+func hookBudgetFromParent() {
+	budget, err := time.ParseDuration(os.Getenv(hookBudgetEnv))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hook child budget:", err)
+		os.Exit(1)
+	}
+	hookBudget = budget
+}
+
 // CLIFixtureProgram installs a synthetic subprocess, never a real clipboard
 // or agent binary. Windows uses a distinct sidecar for each helper pathname.
 func CLIFixtureProgram(t *testing.T, dir, name, script string, spec CLIFixtureProgramSpec) {

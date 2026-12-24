@@ -16,14 +16,6 @@ import (
 	"github.com/XertroV/vecnet/internal/envelope"
 )
 
-// setHookBudget shortens the hook's deadline for one test.
-func setHookBudget(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := hookBudget
-	hookBudget = d
-	t.Cleanup(func() { hookBudget = old })
-}
-
 // neverAnswers holds every event poll until the client gives up.
 func neverAnswers(t *testing.T) (map[string]string, string) {
 	t.Helper()
@@ -72,6 +64,7 @@ func TestHookAgyAnswersWhenTimeRunsOut(t *testing.T) {
 	})
 	t.Run("native pipe", func(t *testing.T) {
 		env, _ := neverAnswers(t)
+		setHookBudget(t, hookBudgetProduct)
 		if out, _ := agyRun(t, env, agyStdin("PreInvocation", "conv-1", 0, "hello"), "--profile p"); out != "{}\n" {
 			t.Fatalf("out=%q, want {}", out)
 		}

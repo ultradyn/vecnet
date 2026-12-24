@@ -32,6 +32,7 @@ type bindFixture struct {
 
 func newBindFixture(t *testing.T) *bindFixture {
 	t.Helper()
+	ExtendHookBudget(t)
 	d, err := canonicalCodexPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

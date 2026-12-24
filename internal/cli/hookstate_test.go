@@ -16,6 +16,7 @@ import (
 
 func hookTestEnv(t *testing.T) map[string]string {
 	t.Helper()
+	ExtendHookBudget(t)
 	d, err := canonicalCodexPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
