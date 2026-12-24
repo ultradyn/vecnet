@@ -84,6 +84,10 @@ func TestReadersWaitForReplacement(t *testing.T) {
 			records, err := readPins(path)
 			return expect(len(records) == 1, err)
 		}},
+		"config": {file("config.toml", "[profiles.p]\nhub = \"http://hub\"\n"), func(path string) error {
+			cfg, err := loadConfig(path)
+			return expect(len(cfg.Profiles) == 1, err)
+		}},
 		"message cache": {file("messages.json", `{"m":"t"}`), func(string) error {
 			_, ok := cache{dir: dir}.threadOf("m")
 			return expect(ok, nil)

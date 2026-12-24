@@ -86,11 +86,15 @@ func cacheDir(getenv func(string) string) (string, error) {
 
 // loadConfig reads path; a missing file is an empty Config.
 func loadConfig(path string) (Config, error) {
+	raw, err := platform.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Config{Profiles: map[string]Profile{}}, nil
+	}
+	if err != nil {
+		return Config{}, fmt.Errorf("cannot read the config file: %w", err)
+	}
 	var c Config
-	if _, err := toml.DecodeFile(path, &c); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return Config{Profiles: map[string]Profile{}}, nil
-		}
+	if _, err := toml.Decode(string(raw), &c); err != nil {
 		return Config{}, configParseErr(path, err)
 	}
 	if c.Profiles == nil {
