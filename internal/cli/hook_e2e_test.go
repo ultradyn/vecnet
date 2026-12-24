@@ -203,6 +203,49 @@ func TestHookAndWatchShowOnce(t *testing.T) {
 	}
 }
 
+// The first run only counts the backlog. --auto-ack must not acknowledge it
+// on a later run either, until the agent has read it: acks are cumulative.
+func TestHookAutoAckKeepsCountedBacklog(t *testing.T) {
+	env := testhub.Start(t)
+	aID, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	a, b := hookUser(t, env.URL, aSec), hookUser(t, env.URL, bSec)
+	b.send(aID, "backlog one", "--wake")
+	b.send(aID, "backlog two", "--wake")
+	hook := func() string { return a.mustRun("hook", "--event", "user-prompt", "--auto-ack") }
+	// --no-display-proof: counting must not stand in for reading.
+	unacked := func() int {
+		n := 0
+		for _, ev := range a.inboxJSON("--no-display-proof") {
+			if ev.Type == "delivery" {
+				n++
+			}
+		}
+		return n
+	}
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "2 unacked deliveries waiting") {
+		t.Fatalf("first run summary=%q", ctx)
+	}
+	if out := hook(); out != "" || unacked() != 2 {
+		t.Fatalf("second run out=%q unacked=%d, want the counted backlog kept", out, unacked())
+	}
+	b.send(aID, "after the backlog", "--wake")
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "after the backlog") || unacked() != 3 {
+		t.Fatalf("new message context=%q unacked=%d", ctx, unacked())
+	}
+	if out := a.mustRun("inbox"); !strings.Contains(out, "backlog one") || !strings.Contains(out, "backlog two") {
+		t.Fatalf("inbox lost the backlog: %q", out)
+	}
+	if out := hook(); out != "" || unacked() != 0 {
+		t.Fatalf("after reading the inbox: out=%q unacked=%d, want everything acknowledged", out, unacked())
+	}
+	// Once proved, a later message is acknowledged on the run that shows it.
+	b.send(aID, "steady state", "--wake")
+	if ctx := hookE2EContext(t, hook(), "UserPromptSubmit"); !strings.Contains(ctx, "steady state") || unacked() != 0 {
+		t.Fatalf("steady state context=%q unacked=%d", ctx, unacked())
+	}
+}
+
 func TestHookCodexStdinShapes(t *testing.T) {
 	env := testhub.Start(t)
 	aID, aSec := env.NewPeer("session", "A")

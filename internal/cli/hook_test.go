@@ -663,6 +663,91 @@ func TestHookAutoAck(t *testing.T) {
 	}
 }
 
+// A state that carries no backlog_clear marker (one written before it, or
+// just after the first-run summary) is acked only once the page from the
+// hub's acked cursor shows nothing undisplayed. The new message is printed
+// whatever that check says.
+func TestHookAutoAckChecksUnprovedBacklog(t *testing.T) {
+	full := make([]envelope.Event, hookPageLimit)
+	for i := range full {
+		full[i] = envelope.Event{Cursor: fmt.Sprintf("e1.%d", i), Type: "presence", Data: []byte(`{}`)}
+	}
+	unread, shown, fresh := hookEvent(1, "never shown"), hookEvent(2, "shown before"), hookEvent(9, "new message")
+	for _, tc := range []struct {
+		name    string
+		backlog func(w http.ResponseWriter, after string)
+		ack     bool
+	}{
+		{"undisplayed", func(w http.ResponseWriter, _ string) {
+			hookPage(w, []envelope.Event{unread, shown, fresh}, "e1.9")
+		}, false},
+		{"displayed or on this page", func(w http.ResponseWriter, _ string) {
+			hookPage(w, []envelope.Event{shown, fresh}, "e1.9")
+		}, true},
+		{"incomplete page", func(w http.ResponseWriter, _ string) { hookPage(w, full, "e1.499") }, false},
+		{"check fails", func(w http.ResponseWriter, _ string) { w.WriteHeader(http.StatusServiceUnavailable) }, false},
+		{"acked cursor purged", func(w http.ResponseWriter, after string) {
+			if after == "" {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"error":{"code":"cursor_purged","message":"gone","details":{"oldest_cursor":"e1.2"}}}`)
+				return
+			}
+			hookPage(w, []envelope.Event{fresh}, "e1.9")
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var acks []string
+			env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				after := r.URL.Query().Get("after")
+				switch {
+				case r.URL.Path == "/v1/ack":
+					raw, _ := io.ReadAll(r.Body)
+					acks = append(acks, string(raw))
+					fmt.Fprint(w, `{}`)
+				case after == "e1.8":
+					hookPage(w, []envelope.Event{fresh}, "e1.9")
+				default:
+					tc.backlog(w, after)
+				}
+			})
+			seedHook(t, path, "e1.8", "dly_2")
+			cfg, err := loadConfig(env["VECNET_CONFIG"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (stateFile{path}).update(t.Context(), func(s *hookState) error {
+				s.bind(hookIdentity{Hub: normalizeHub(cfg.Profiles["p"].Hub), Caller: "peer_test", Cred: hookCredential("vn_peer_test")})
+				s.recordDisplay("dly_2")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+			if !strings.Contains(contextOf(t, out), "new message") {
+				t.Fatalf("the check withheld the message: %q", out)
+			}
+			if (len(acks) == 1) != tc.ack || readHookState(t, path).BacklogClear != tc.ack {
+				t.Fatalf("acks=%q state=%+v, want ack=%t", acks, readHookState(t, path), tc.ack)
+			}
+		})
+	}
+}
+
+// Another identity has another backlog, so the marker must not survive a
+// reset, nor linger as an unknown key in a strictly updated state file.
+func TestHookBacklogClearResetsWithIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	id := hookIdentity{Hub: "http://hub", Caller: "peer_a", Cred: "0123456789abcdef"}
+	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred, PollCursor: "e1.5", BacklogClear: true})
+	id.Caller = "peer_b"
+	if err := (stateFile{path}).updateMode(t.Context(), func(s *hookState) error { s.bind(id); return nil }, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "backlog_clear") {
+		t.Fatalf("marker survived the reset: %s, %v", raw, err)
+	}
+}
+
 func TestHookStdinBudget(t *testing.T) {
 	env := hookTestEnv(t)
 	r, w := io.Pipe()

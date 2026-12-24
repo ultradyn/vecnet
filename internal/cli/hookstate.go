@@ -43,7 +43,11 @@ type hookState struct {
 	PollCursor string      `json:"poll_cursor,omitempty"`
 	Shown      []string    `json:"shown"`
 	// Displayed is positive output/receipt proof. Shown may be only a reservation.
-	Displayed        []string  `json:"displayed,omitempty"`
+	Displayed []string `json:"displayed,omitempty"`
+	// BacklogClear is proof that no undisplayed delivery lies between the hub's
+	// acked cursor and PollCursor, so --auto-ack may ack. Absent, as in a state
+	// written before this field, means not proved.
+	BacklogClear     bool      `json:"backlog_clear,omitempty"`
 	LastPostToolPoll time.Time `json:"last_post_tool_poll,omitzero"`
 	hookBinding      `json:"-"`
 }
@@ -266,7 +270,7 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "last_post_tool_poll"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -377,6 +381,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.PollCursor, s.Shown, s.Caller, s.Cred = "", nil, "", ""
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
+		s.BacklogClear = false
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {

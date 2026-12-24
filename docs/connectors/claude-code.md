@@ -177,7 +177,7 @@ The hook's state remembers the hub and the authenticated peer it was built for. 
 
 Peer text is flattened and HTML-escaped; everything in the wrapper remains untrusted data (§13.9, §14 invariant 2).
 
-Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
+Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). It acks nothing while deliveries counted by the first-run summary are still unread: read them with `vecnet --net P inbox`, or ack them, and it starts on a later turn. With 500 or more events waiting, ack some of them first. Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
 
 ```sh
 vecnet --net P inbox

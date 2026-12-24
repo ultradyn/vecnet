@@ -679,6 +679,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	var processed string
 	ackSafe := false
 	displayVerified := false
+	// backlogClear and onPage decide whether an ack may cover the deliveries
+	// between the hub's acked cursor and this run's page.
+	backlogClear := false
+	var onPage []string
 	// Publish the complete output before the transaction commits. An error
 	// (including expiry) aborts the commit, so the next run shows it again.
 	finish := func(s *hookState) error {
@@ -697,6 +701,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		ackSafe = displayVerified && len(s.Claims) == 0 && !slices.ContainsFunc(s.Shown, func(id string) bool {
 			return !slices.Contains(s.Displayed, id)
 		})
+		backlogClear = s.BacklogClear
 		return ctx.Err()
 	}
 	poll := func(after string) (pollBody, error) {
@@ -742,6 +747,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if e != nil && !hookPurged(e) {
 				return e
 			}
+			// The backlog is counted here, not shown, so --auto-ack must not
+			// cover it until it has been displayed or acked.
+			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(body.Events, s.Displayed)
 			if e == nil {
 				count := 0
 				for _, ev := range body.Events {
@@ -754,7 +762,6 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				}
 			}
 			s.PollCursor = head.NextCursor
-			// First-run backlog is never acknowledged, even with --auto-ack.
 			return finish(s)
 		}
 		body, e := poll(s.PollCursor)
@@ -773,6 +780,11 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		if e != nil {
 			return e
+		}
+		for _, ev := range body.Events {
+			if ev.Type == "delivery" {
+				onPage = append(onPage, eventFieldsOf(ev).deliveryID)
+			}
 		}
 		items := []hookItem{}
 		lowerBound := len(body.Events) == hookPageLimit
@@ -848,12 +860,43 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
 	// installer refuses --auto-ack for pi). A hand-written pi integration
 	// passing the flag gets delivery without the ack.
-	if o.has("auto-ack") && !pi && ackSafe {
-		if processed != "" && ctx.Err() == nil {
-			_ = a.ack(c, processed)
+	if !o.has("auto-ack") || pi || !ackSafe || processed == "" || ctx.Err() != nil {
+		return hookResult{}
+	}
+	// Check the backlog only now: the messages are printed and committed, so a
+	// slow or failed check can withhold the ack but never the messages.
+	if !backlogClear {
+		body, e := poll("")
+		if oldest, _ := oldestCursor(e); oldest != "" {
+			body, e = poll(oldest)
+		}
+		if e != nil {
+			return hookResult{}
+		}
+		e = f.update(ctx, func(s *hookState) error {
+			// A cursor moved since by another run is not the one checked here.
+			if s.PollCursor != processed || !backlogDisplayed(body.Events, s.Displayed, onPage) {
+				return errDisplayDeferred
+			}
+			s.BacklogClear = true
+			return nil
+		})
+		if e != nil || ctx.Err() != nil {
+			return hookResult{}
 		}
 	}
+	_ = a.ack(c, processed)
 	return hookResult{}
+}
+
+// backlogDisplayed reports whether a page polled from the hub's acked cursor
+// is complete and every delivery on it is in one of the known lists.
+func backlogDisplayed(events []envelope.Event, known ...[]string) bool {
+	return len(events) < hookPageLimit && !slices.ContainsFunc(events, func(ev envelope.Event) bool {
+		return ev.Type == "delivery" && !slices.ContainsFunc(known, func(ids []string) bool {
+			return slices.Contains(ids, eventFieldsOf(ev).deliveryID)
+		})
+	})
 }
 
 var errHookRateLimited = errors.New("hook poll rate limited")
