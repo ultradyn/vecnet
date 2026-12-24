@@ -290,8 +290,14 @@ func (p Policy) Resolve(ctx context.Context, host string) ([]net.IP, error) {
 	return out, nil
 }
 
+// maxDialShare is the most time an address may take to connect while the
+// host has another one to try.
+const maxDialShare = 5 * time.Second
+
 // dialContext resolves addr's host once (Resolve), then dials the allowed
-// addresses in order until one connects. The address is pinned for the
+// addresses in order until one connects. Every address but the last gets an
+// equal share of d.Timeout, at most maxDialShare, so one that never answers
+// leaves time for the next. The address is pinned for the
 // connection; http.Transport still does TLS with ServerName = the URL's
 // host and sends Host = the URL's host, because it passes the original
 // "host:port" here.
@@ -305,9 +311,24 @@ func (p Policy) dialContext(d *net.Dialer) func(ctx context.Context, network, ad
 		if err != nil {
 			return nil, err
 		}
+		// The share comes from d.Timeout: http.Transport detaches the dial
+		// from its request, so ctx carries no deadline to divide.
+		share := maxDialShare
+		if d.Timeout > 0 {
+			share = min(share, d.Timeout/time.Duration(len(ips)))
+		}
+		dial := func(ip net.IP, last bool) (net.Conn, error) {
+			ctx := ctx
+			if !last {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, share)
+				defer cancel()
+			}
+			return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
 		var first error
-		for _, ip := range ips {
-			c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		for i, ip := range ips {
+			c, err := dial(ip, i == len(ips)-1)
 			if err == nil {
 				return c, nil
 			}
