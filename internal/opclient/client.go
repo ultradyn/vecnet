@@ -180,6 +180,12 @@ func (c *Client) ReadThread(ctx context.Context, id string) (out opapi.ReadResul
 }
 func (c *Client) Threads(ctx context.Context, q opapi.ThreadQuery) (out opapi.ThreadPage, err error) {
 	params := pageQuery(q.Limit, "cursor", q.Cursor)
+	if q.Archived != nil {
+		params.Set("archived", strconv.FormatBool(*q.Archived))
+	}
+	if q.Q != "" {
+		params.Set("q", q.Q)
+	}
 	if q.Participant != "" {
 		params.Set("participant", q.Participant)
 	}

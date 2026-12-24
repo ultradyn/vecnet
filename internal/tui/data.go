@@ -23,11 +23,11 @@ import (
 type Data struct {
 	Inbox   opapi.Inbox
 	Threads opapi.ThreadPage
-	// Mine is GET /v1/admin/threads?participant=<me> (Your Threads). Others is
-	// the same list with exclude_participant=<me> (Other Threads). ThreadsKnown
-	// is set only after a successful unfiltered page, and that page is a
-	// fallback only once the operator's identity is known. The dashboard keeps
-	// Threads.
+	// Mine is GET /v1/admin/threads?archived=false&participant=<me> (Your
+	// Threads). Others is the same list with exclude_participant=<me> (Other
+	// Threads). ThreadsKnown is set only after a successful unfiltered page,
+	// and that page is a fallback only once the operator's identity is known.
+	// The dashboard keeps Threads, which holds archived threads too.
 	Mine, Others                         opapi.ThreadPage
 	MineKnown, OthersKnown, ThreadsKnown bool
 	Peers                                []opapi.PeerRow
@@ -421,7 +421,7 @@ func (m *Model) fetch(key string) tea.Cmd {
 			return nil
 		}
 		return func() tea.Msg {
-			v, err := api.Threads(ctx, opapi.ThreadQuery{Participant: me, Limit: pageLimit})
+			v, err := api.Threads(ctx, opapi.ThreadQuery{Archived: new(bool), Participant: me, Limit: pageLimit})
 			return loadMsg{key: key, err: err, apply: func(m *Model) {
 				m.Data.Mine = v
 				m.Data.MineKnown = true
@@ -437,7 +437,7 @@ func (m *Model) fetch(key string) tea.Cmd {
 			limit = otherPage
 		}
 		return func() tea.Msg {
-			v, err := api.Threads(ctx, opapi.ThreadQuery{ExcludeParticipant: me, Limit: limit})
+			v, err := api.Threads(ctx, opapi.ThreadQuery{Archived: new(bool), ExcludeParticipant: me, Limit: limit})
 			return loadMsg{key: key, err: err, apply: func(m *Model) {
 				m.Data.Others = v
 				m.Data.OthersKnown = true

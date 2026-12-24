@@ -107,9 +107,14 @@ func sideAnyUnread(by map[string]int) map[string]any {
 	return out
 }
 
+// sidePageOf is a page's open threads. The unfiltered page the lists fall back
+// on holds archived ones too.
 func sidePageOf(p opapi.ThreadPage) sidePage {
 	out := sidePage{Next: p.Next != nil && *p.Next != ""}
 	for _, row := range p.Threads {
+		if row.ArchivedAt != nil {
+			continue
+		}
 		title := ""
 		if row.Thread.Title != nil {
 			title = *row.Thread.Title
