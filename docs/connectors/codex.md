@@ -109,7 +109,9 @@ temporary directory or `/tmp`, in npm's cache for `npx`, under `.worktrees/` or
 worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved
 enrollments alone, and a `pending` report stays until a complete repair. An explicit
 repair with it still updates the managed runtime, which keeps a private copy, and reports
-hooks and saved enrollments that need the installed CLI.
+hooks and saved enrollments that need the installed CLI. Enrollment through a temporary or
+`npx` copy writes hooks that call `vecnet` from `PATH`, and warns if there is none: install
+it with `npm install -g vecnet`.
 
 While registered hooks call a missing executable, for example a development build that
 you have since deleted, `vecnet repair --status` says `pending` and names the project. Run

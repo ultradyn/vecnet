@@ -1834,6 +1834,69 @@ func TestEnrollmentForMissingDirectoryWaitsForExplicitRepair(t *testing.T) {
 	}
 }
 
+// A copy that will disappear writes hooks that call vecnet from PATH. npx puts
+// its own cache there, which is gone when the hooks run.
+func TestEnrollmentSaysWhenHooksCannotFindVecnet(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	for _, tc := range []struct {
+		name string
+		dirs []string
+		warn bool
+	}{
+		{"nowhere", []string{"empty"}, true},
+		{"only in the npx cache", []string{"_npx/0123/node_modules/.bin", "empty"}, true},
+		{"installed too", []string{"_npx/0123/node_modules/.bin", "installed"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.now = time.Now().UTC()
+			project := t.TempDir()
+			t.Chdir(project)
+			tools := t.TempDir()
+			var search []string
+			for _, dir := range tc.dirs {
+				dir = filepath.Join(tools, filepath.FromSlash(dir))
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if filepath.Base(dir) != "empty" {
+					if err := cliFixtureWriteFile(filepath.Join(dir, platform.Exe("vecnet")), []byte("vecnet"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				search = append(search, dir)
+			}
+			f.env["PATH"] = strings.Join(search, string(os.PathListSeparator))
+			f.env["CODEX_THREAD_ID"] = bindT1
+			f.bind("p", bindT1)
+			writeSetupStatus(t, f)
+			previous := localExecutable
+			localExecutable = func() (string, error) {
+				return filepath.Join(tools, "_npx", "0123", "node_modules", "vecnet", "native", platform.Exe("vecnet")), nil
+			}
+			t.Cleanup(func() { localExecutable = previous })
+			var errs bytes.Buffer
+			a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &errs, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
+			intent := prepareEnrollmentFixture(t, a, "p")
+			commitEnrollmentFixture(t, a, intent, "peer_A")
+			got := a.reconcileLocalEnrollment(*intent)
+			if got.State != "ready" {
+				t.Fatalf("%#v", got)
+			}
+			if raw, err := os.ReadFile(filepath.Join(project, ".codex/hooks.json")); err != nil || !strings.Contains(string(raw), `"vecnet hook --client codex`) {
+				t.Fatalf("hooks do not call vecnet from PATH: %s %v", raw, err)
+			}
+			const want = "npm install -g vecnet"
+			if strings.Contains(got.Reason, want) != tc.warn || strings.Count(errs.String(), want) != map[bool]int{true: 1}[tc.warn] {
+				t.Fatalf("reason=%q stderr=%q, want a warning: %t", got.Reason, errs.String(), tc.warn)
+			}
+		})
+	}
+}
+
 // Enrollment installs hooks as a side effect, so it follows the same rule.
 func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	localSetupPlainDirectoryGit(t)

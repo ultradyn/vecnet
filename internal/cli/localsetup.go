@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -327,6 +328,10 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	}
 	// From here on setup only reads, and other config changes wait only 2s.
 	configUnlock()
+	missing := worker.hooksMissVecnet(settings)
+	if missing != "" {
+		a.warn("%s", missing)
+	}
 	// A reload first publishes the newly launched engine as unverified; its
 	// ready status may not be published until the following 10s heartbeat.
 	deadline := time.Now().Add(25 * time.Second)
@@ -347,7 +352,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 			if current.Profiles[r.Profile].EnrollmentIntent != r.IntentID {
 				return stop("superseded", superseded)
 			}
-			result.State, result.Reason = "ready", ""
+			result.State, result.Reason = "ready", missing
 			break
 		}
 		result.Reason = report.Reason
@@ -366,6 +371,20 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 		return fail(err)
 	}
 	return result
+}
+
+// hooksMissVecnet says what to do when a copy that will disappear set up hooks
+// that call vecnet by name, and there is none on PATH.
+func (a *app) hooksMissVecnet(path string) string {
+	why := localTemporary()
+	if why == "" || vecnetOnPath(a.getenv("PATH")) {
+		return ""
+	}
+	raw, err := readLocalHooks(path)
+	if err != nil || !slices.ContainsFunc(codexHookOwners(raw, localBinary()), func(o codexHookOwner) bool { return o.binary == "vecnet" }) {
+		return ""
+	}
+	return "hooks call vecnet from PATH, because the running " + why + ", but PATH has no vecnet, so they cannot run; install it with `npm install -g vecnet`"
 }
 
 // retrySavedEnrollments returns setup that waits for a missing directory apart

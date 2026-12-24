@@ -143,7 +143,7 @@ func defaultBin(exe string) (bin, warning string) {
 // directories and npm's cache of packages that npx runs. The shared /tmp counts
 // for a process with its own TMPDIR too; macOS keeps it in /private/tmp.
 func inTemporary(path string) bool {
-	if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "_npx") {
+	if inNPXCache(path) {
 		return true
 	}
 	dirs := []string{os.TempDir()}
@@ -151,6 +151,30 @@ func inTemporary(path string) bool {
 		dirs = append(dirs, "/tmp", "/private/tmp")
 	}
 	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })
+}
+
+func inNPXCache(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "_npx")
+}
+
+// vecnetOnPath reports whether the hosts that run hooks can find vecnet by name.
+// npx puts its cache on the PATH of the copy it runs, and only of that one.
+func vecnetOnPath(search string) bool {
+	names := []string{"vecnet"}
+	if runtime.GOOS == "windows" {
+		names = []string{"vecnet.exe", "vecnet.cmd", "vecnet.ps1"}
+	}
+	for _, dir := range filepath.SplitList(search) {
+		if !filepath.IsAbs(dir) || inNPXCache(dir) {
+			continue
+		}
+		for _, name := range names {
+			if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hookPathBelow reports whether path is in dir, as written or with symlinks resolved.
