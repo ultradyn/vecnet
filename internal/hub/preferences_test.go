@@ -991,14 +991,15 @@ func grokTTLExplicitDefault(cfg hub.Config, seconds int64) hub.Config {
 func grokTTLReopen(t *testing.T, h *hub.Hub, cfg hub.Config) *hub.Hub {
 	t.Helper()
 	cfg.DataDir = h.Cfg.DataDir
+	// Closing checkpoints. Without this every reopen flushes the whole database.
+	h.DB.SetMaxOpenConns(1)
+	if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.DB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(filepath.Join(cfg.DataDir, "hub.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := testhub.OpenFixtureStore(t, filepath.Join(cfg.DataDir, "hub.db"))
 	again, err := hub.New(db, cfg, h.Now)
 	if err != nil {
 		t.Fatal(err)

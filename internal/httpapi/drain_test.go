@@ -207,9 +207,12 @@ func (w *restartBarrierWriter) WriteHeader(code int) {
 	w.ResponseRecorder.WriteHeader(code)
 }
 
-func restartTestServer(t *testing.T) *server {
+// restartTestLog opens one event log for a whole test: migrating a database for
+// every subtest cost more than the subtests. NORMAL skips the fsync per
+// migration, which no restart test depends on.
+func restartTestLog(t *testing.T) *eventlog.Log {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "hub.db"), "normal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,13 +221,18 @@ func restartTestServer(t *testing.T) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return log
+}
+
+func restartTestServer(log *eventlog.Log) *server {
 	return &server{Deps: Deps{Hub: &hub.Hub{Log: log}, Drain: NewDrain()}}
 }
 
 func TestRestartKeepsGenerationAcrossReset(t *testing.T) {
+	log := restartTestLog(t)
 	for _, mode := range []string{"sse_tail", "sse_setup", "activity_setup", "long_poll"} {
 		t.Run(mode, func(t *testing.T) {
-			s := restartTestServer(t)
+			s := restartTestServer(log)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			r := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
@@ -288,7 +296,7 @@ func TestRestartKeepsGenerationAcrossReset(t *testing.T) {
 // The alive callback runs immediately after Log.Wait registers the poll. It
 // provides a channel barrier without a wall-clock readiness polling loop.
 func TestLongPollRestartField(t *testing.T) {
-	s := restartTestServer(t)
+	s := restartTestServer(restartTestLog(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	r := httptest.NewRequest("GET", "/v1/events?wait=25", nil).WithContext(ctx)
@@ -331,13 +339,14 @@ func TestLongPollRestartField(t *testing.T) {
 // worker commits a delivery. The subsequent nonempty reread must still answer
 // with the held poll's original cursor and its pinned generation's retry hint.
 func TestLongPollRestartOverridesRereadEvents(t *testing.T) {
+	log := restartTestLog(t)
 	for _, reset := range []bool{false, true} {
 		name := "announced"
 		if reset {
 			name = "reset"
 		}
 		t.Run(name, func(t *testing.T) {
-			s := restartTestServer(t)
+			s := restartTestServer(log)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			const owner = "poll-owner"
