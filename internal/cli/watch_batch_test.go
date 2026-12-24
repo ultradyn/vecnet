@@ -3,9 +3,12 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -156,4 +159,66 @@ func TestWatchRetriesFailedDirectoryFetch(t *testing.T) {
 	if h.fetches.Load() != 2 || w.names["peer_a"] != "Ann" {
 		t.Fatalf("%d directory requests, names = %v", h.fetches.Load(), w.names)
 	}
+}
+
+// A page of deliveries updates the message cache once. The cache directory
+// cannot be created here, so each update shows as one warning.
+func TestWatchCachesMessagesOncePerPage(t *testing.T) {
+	var page []envelope.Event
+	for i := range 30 {
+		page = append(page, hookEvent(i+1, "text"))
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := cliFixtureWriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for reader, want := range map[string]int{"replay": 1, "long-poll": 1, "stream": len(page)} {
+		t.Run(reader, func(t *testing.T) {
+			h := newBatchHub(t, `[]`, page...)
+			out, errs := new(hookWatchOutput), new(hookWatchOutput)
+			w := h.watcher(out, errs)
+			w.ch = cache{dir: filepath.Join(file, "cache")}
+			if err := batchReaders[reader](w); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(errs.String(), "message cache: "); got != want {
+				t.Fatalf("%d cache updates for %d deliveries, want %d", got, len(page), want)
+			}
+			if got := strings.Count(out.String(), " delivery "); got != len(page) {
+				t.Fatalf("%d of %d deliveries printed", got, len(page))
+			}
+		})
+	}
+}
+
+// Every message that was printed can be replied to by id, also when the watch
+// stops in the middle of a page.
+func TestWatchCachesPrintedMessages(t *testing.T) {
+	for reader, read := range batchReaders {
+		t.Run(reader, func(t *testing.T) {
+			h := newBatchHub(t, `[]`, hookEvent(1, "one"), hookEvent(2, "two"),
+				envelope.Event{Cursor: "e1.3", Type: "presence", Data: json.RawMessage(`{"peer_id":"peer_a","state":"active"}`)}, hookEvent(4, "four"))
+			w := h.watcher(new(hookWatchOutput), new(hookWatchOutput))
+			w.a.stdout = &failAfter{n: 2}
+			w.ch = cache{dir: filepath.Join(t.TempDir(), "cache")}
+			if err := read(w); !errors.Is(err, errWatchOutput) {
+				t.Fatalf("read = %v, want an output error", err)
+			}
+			for _, id := range []string{"msg_1", "msg_2"} {
+				if thread, ok := w.ch.threadOf(id); !ok || thread != "thr_X" {
+					t.Errorf("%s is not cached", id)
+				}
+			}
+		})
+	}
+}
+
+// failAfter accepts n writes and refuses the rest.
+type failAfter struct{ n int }
+
+func (f *failAfter) Write(p []byte) (int, error) {
+	if f.n--; f.n < 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
 }

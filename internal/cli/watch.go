@@ -1317,12 +1317,13 @@ func (w *watcher) longPoll() error {
 		return err
 	}
 	w.live()
+	w.a.rememberEvents(w.ch, body.Events)
 	for _, ev := range body.Events {
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			continue
 		}
-		if err := w.handle(ev.Type, string(raw), false); err != nil {
+		if err := w.handleEvent(ev.Type, string(raw), false, true); err != nil {
 			return err
 		}
 		w.cursor = ev.Cursor
@@ -1349,12 +1350,14 @@ func (w *watcher) replay() error {
 		if err != nil {
 			return err
 		}
+		// Before the loop, which can stop partway: every printed id is cached.
+		w.a.rememberEvents(w.ch, body.Events)
 		for _, ev := range body.Events {
 			raw, err := json.Marshal(ev)
 			if err != nil {
 				return err
 			}
-			if err := w.handle(ev.Type, string(raw), true); err != nil {
+			if err := w.handleEvent(ev.Type, string(raw), true, true); err != nil {
 				return err
 			}
 			w.cursor = ev.Cursor
@@ -1374,9 +1377,10 @@ func (w *watcher) replay() error {
 	return nil
 }
 
-// resolveDisplayIdentity recognizes the authenticated operator role for
-// monitor output only. Its reserved subject cannot be supplied as a peer or
-// principal ID. Ordinary hook/binding identity resolution remains separate.
+// resolveDisplayIdentity asks the hub who the monitor reads as, by the same
+// rules as whoami for the hook: the operator, who has no id, gets a reserved
+// caller that no peer or principal id can equal. Unlike resolveIdentity it
+// never takes the caller from the stored state.
 func (w *watcher) resolveDisplayIdentity() hookIdentity {
 	id := hookIdentity{Hub: normalizeHub(w.c.base), As: w.a.as, Cred: hookCredential(w.c.secret)}
 	ctx, cancel := context.WithTimeout(w.a.ctx, 2*time.Second)
@@ -1591,6 +1595,12 @@ func wakePriority(data json.RawMessage) bool {
 // handle prints one event (deduped on delivery_id), caches its message
 // thread and queues its cursor for --auto-ack.
 func (w *watcher) handle(evType, data string, replay bool) error {
+	return w.handleEvent(evType, data, replay, false)
+}
+
+// handleEvent is handle for an event whose page may already be in the message
+// cache: each update rewrites that whole file.
+func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 	if w.sharedDisplay() && len(data) > maxSSELine {
 		return fmt.Errorf("%w: monitor event exceeds size limit", errWatchOutput)
 	}
@@ -1670,7 +1680,9 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 		if f.deliveryID != "" {
 			w.seen.add(f.deliveryID)
 		}
-		w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		if !cached {
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
 		if w.once && printed && wakePriority(ev.Data) {
 			// The first printed wake delivery ends a one-shot waiter. One that
 			// another consumer displayed was not printed here and does not.
