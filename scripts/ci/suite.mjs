@@ -11,7 +11,7 @@ import { consumeBundle } from './go-bundle.mjs';
 import { exportWindowsOwner } from './windows-owner.mjs';
 import {prepareLauncherNode, borrowedLauncherNode, cleanupLauncherNode} from './launcher-node-fixture.mjs';
 import { partition } from './partition.mjs';
-import { bounded, runGoGroup, planGo, nativeGoLanes, nativeGoWorkers, goGroups, goCompileJobs, goCompileEnvironment } from './schedule.mjs';
+import { bounded, runGoGroup, planGo, unweightedGoRoots, nativeGoLanes, nativeGoWorkers, goGroups, goCompileJobs, goCompileEnvironment } from './schedule.mjs';
 import {planNode} from './node-schedule.mjs';
 import {fileURLToPath} from 'node:url';
 
@@ -106,7 +106,13 @@ if (kind === 'prepare-go') {
   partition([], lane, goLanes); partition([], group, goGroups);
   const inventory = (await Promise.all(Array.from({length:6},(_,i)=>readFile(`.ci/go-${i}.json`,'utf8')))).flatMap(JSON.parse);
   const timings=JSON.parse(await readFile(new URL('./go-timings.json',import.meta.url),'utf8'));
-  const tasks=planGo(inventory,timings[process.platform==='win32'?'windows':'linux'],{lanes:goLanes})[group*goLanes+lane];
+  const profile=timings[process.platform==='win32'?'windows':'linux'];
+  const tasks=planGo(inventory,profile,{lanes:goLanes})[group*goLanes+lane];
+  // Every group plans the same inventory; report it once per platform.
+  if(lane===0&&group===0){
+    const {message,warn}=unweightedGoRoots(inventory,profile);
+    console.log(`${warn&&process.env.GITHUB_ACTIONS==='true'?'::warning::':''}${message}`);
+  }
   const tool=(await readFile('.ci/test2json','utf8')).trim();
   if(!tool)throw new Error('missing native test2json');
   let cliFixture;

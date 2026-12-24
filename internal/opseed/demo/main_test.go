@@ -43,6 +43,8 @@ func TestStdinIgnoredWithoutFlag(t *testing.T) { testStdinEOF(t, false) }
 
 func testStdinEOF(t *testing.T, exitOnEOF bool) {
 	t.Helper()
+	// Seeding commits often, and these tests are about stdin, not durability.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stdin, input := io.Pipe()

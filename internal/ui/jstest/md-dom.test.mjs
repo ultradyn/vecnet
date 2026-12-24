@@ -54,3 +54,34 @@ test('a repeated body renders the same nodes from the memoised parse', () => {
   assert.equal(two.textContent, one.textContent);
   assert.equal(find(two, e => e.tag === 'a').length, 1);
 });
+
+test('a mailto link that does not decode draws as text, and as a label shows the real host', () => {
+  for (const src of ['<mailto:%zz@example.com>', '[x](mailto:100%@a.b)', '<mailto:%ff@example.com>']) {
+    const root = markdown(src);
+    assert.equal(root.textContent, src);
+    assert.equal(find(root, e => e.tag === 'a').length, 0, src);
+  }
+  const root = markdown('[mailto:%zz@a](https://x.example)');
+  assert.equal(find(root, e => e.tag === 'a')[0].attrs.href, 'https://x.example/');
+  assert.equal(root.textContent, 'mailto:%zz@a (x.example)');
+});
+
+test('a body that cannot be drawn falls back to its plain text', t => {
+  const src = '**bold** and\n[docs](https://evil.example/x)';
+  const real = document.createElement;
+  t.after(() => { document.createElement = real; });
+  document.createElement = tag => { if (tag === 'strong') throw new Error('cannot draw'); return real(tag); };
+  const root = markdown(src);
+  assert.equal(root.className, 'md');
+  assert.equal(root.textContent, src);
+  assert.equal(find(root, e => e.tag === 'a').length, 0);
+});
+
+test('a body that cannot be parsed falls back to its plain text', t => {
+  const src = 'unparsable\n**body**', split = String.prototype.split;
+  t.after(() => { String.prototype.split = split; });
+  String.prototype.split = function (...a) { if (String(this) === src) throw new Error('cannot parse'); return split.apply(this, a); };
+  const root = markdown(src);
+  assert.equal(root.className, 'md');
+  assert.equal(root.textContent, src);
+});

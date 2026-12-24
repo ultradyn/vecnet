@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/store"
 )
@@ -77,6 +78,18 @@ func OpenFixtureStore(t *testing.T, path string) *store.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { closeUnsynced(db) })
 	return db
+}
+
+// closeUnsynced closes a finished fixture. The last connection to close
+// checkpoints, and under NORMAL that flushes the whole file to disk just before
+// the test directory is deleted. A leaked connection costs one second here and
+// loses the saving, nothing else.
+func closeUnsynced(db *store.DB) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	db.SetMaxOpenConns(1)
+	_, _ = db.ExecContext(ctx, `PRAGMA synchronous=OFF`)
+	db.Close()
 }

@@ -32,10 +32,41 @@ config root, and a private messaging socket of the right type). Other
 platforms stay on the legacy path and report `unsupported`, and missing or
 mismatched evidence leaves the root `blocked` or unregistered; nothing is
 guessed. The Claude build itself is not checked while build gating is
-parked. Registration requires the
+parked. A new conversation takes over a recipient's registration only when the
+process that held it is provably gone (pid, start time and boot id); a live or
+unknown owner keeps it. An owner in another pid namespace, such as a container
+that shares your home directory, is unknown to every session except one running
+directly on the host. If a removed or restarted container still holds the
+registration, a session on the host can take it over, unless the container had a
+boot id of its own, and so can any session after the host reboots. In a home
+that only containers use, the registration of a removed or restarted container
+stays until the host reboots: until then no session in a later container, new or
+resumed, registers for that profile, and no vecnet command clears it. The same
+holds for a registration that vecnet 0.2.8 or older wrote inside a container that
+is still running: sessions there cannot replace it, but a session on the host can
+once its owner has exited, and so can any session after the host reboots.
+
+A live session can lose its registration, once, in three setups:
+
+- Two machines, or a machine and a VM, share one home. The one that booted after
+  the registration was written can take it from a live session on the other, so
+  enrol a separate profile on each machine.
+- A container has a boot id of its own, and the host's clock is stepped forward
+  after the container registered. The registration then looks older than the
+  host's boot.
+- A container runs in a time namespace with a boot-time offset. The host sees
+  another start time for its processes and takes them for exited.
+
+Registration requires the
 session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
 legacy path. `CLAUDE_CODE_VERSION` is ignored.
+
+The Claude config directory must not be writable by your group or by others.
+Under umask 002 Claude Code creates it group-writable (0775), and no session in
+it registers until you run `chmod go-w ~/.claude`, or the same on your
+`CLAUDE_CONFIG_DIR`. The session hook does not report this; `vecnet enrol` run
+inside the session does.
 
 Enrollment arms registration. Unlike Codex, it installs no hooks: the hooks
 that deliver on the legacy path are a separate step, run from the session's
@@ -163,6 +194,18 @@ restarted once to load the native-delivery code:
 `systemctl --user restart vecnet-codex-delivery.service` for the managed
 delivery daemon, or `systemctl --user restart vecnet-launcher` for the
 launcher-embedded one. `canary enable` prints these steps.
+
+Claude Code decides whether a message posted to its session socket reaches the
+model. In a session that skips permission prompts it holds each one for your
+approval in that session, and drops it if you do not answer in time (five
+minutes by default). Vecnet still records the claim as `released` /
+`attempted`, because the write succeeded; the message itself stays in the
+inbox. To deliver without asking, set `crossSessionInbound` to `"accept"` in
+your Claude Code user settings (`settings.json` in the Claude config
+directory), which covers every session, or start one session with
+`claude --settings '{"crossSessionInbound":"accept"}'`. Claude Code ignores
+`"accept"` in a project's settings files. The setting accepts messages from
+your other sessions too.
 
 `VECNET_CLAUDE_DELIVERY_CANARY=0` (exactly `0`) in the delivery daemon's
 environment is the host kill switch: no delivery adapter is constructed at

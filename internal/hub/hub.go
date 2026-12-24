@@ -180,8 +180,12 @@ type Hub struct {
 
 	linkGuard linkGuard // refused link codes (DotLinkFailed)
 
-	reachMu sync.Mutex     // serialises reachability writes with streams
-	streams map[string]int // peer → open SSE streams
+	reachMu        sync.Mutex           // guards the four fields below; never held across a database call
+	streams        map[string]int       // peer → open SSE streams
+	reachUnwritten map[string]reachMark // peer → newest observation not yet written
+	reachStored    map[string]reachMark // peer → observation last written; absent when unknown
+	draining       bool                 // DrainStreams ran
+	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
 	notifySem chan struct{}  // bounds notification goroutines (MaxNotifyInFlight)
 	notifyWG  sync.WaitGroup // notification goroutines in flight
@@ -284,6 +288,33 @@ var PeerKinds = map[string]bool{
 
 func (h *Hub) nowStr() string { return envelope.FormatTime(h.Now()) }
 
+// operatorPeerSQL finds the operator peer EnsureOperator created.
+const operatorPeerSQL = `SELECT p.peer_id FROM peers p JOIN credentials c ON c.subject_id = p.prn_id AND c.kind = 'operator'
+	WHERE p.kind = 'operator' ORDER BY p.peer_id LIMIT 1`
+
+// InitOperator is EnsureOperator on a store alone. Unlike New it runs no startup
+// recovery and records no retention policy, so it is safe beside a serving hub.
+func InitOperator(ctx context.Context, db *store.DB, name string) (peerID, secret string, created bool, err error) {
+	// Look first: the serving hub's stored preferences may need settings, such
+	// as R2, that this process does not have.
+	err = db.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
+	if err == nil {
+		return peerID, "", false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, fmt.Errorf("hub: find operator: %w", err)
+	}
+	log, err := eventlog.New(db)
+	if err != nil {
+		return "", "", false, fmt.Errorf("hub: %w", err)
+	}
+	h := &Hub{DB: db, Log: log, Cfg: DefaultConfig(), Now: time.Now}
+	if h.Preferences, err = newProductionPreferences(h); err != nil {
+		return "", "", false, err
+	}
+	return h.EnsureOperator(ctx, name)
+}
+
 // EnsureOperator creates the operator principal, its operator peer
 // (peers.kind = 'operator') and its operator credential, once. When an
 // operator peer already exists it returns that peer with secret "" and
@@ -293,9 +324,7 @@ func (h *Hub) EnsureOperator(ctx context.Context, name string) (peerID, secret s
 		return "", "", false, E(http.StatusUnprocessableEntity, "invalid_value", "operator name is required")
 	}
 	err = h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx,
-			`SELECT p.peer_id FROM peers p JOIN credentials c ON c.subject_id = p.prn_id AND c.kind = 'operator'
-			 WHERE p.kind = 'operator' ORDER BY p.peer_id LIMIT 1`).Scan(&peerID)
+		err := tx.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
 		if err == nil {
 			return nil
 		}

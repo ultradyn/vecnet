@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/blob"
 )
 
 // A stalled provider DELETE ends the round at the cleanup budget. Logical
@@ -51,6 +53,9 @@ func TestR2CleanupRoundBudget(t *testing.T) {
 	f.mu.Lock()
 	f.deleteWait = nil
 	f.mu.Unlock()
+	// Both jobs must fit in the recovery round, also on a slow disk.
+	f.cfg.CleanupBudget = blob.DefaultCleanupBudget
+	f.restart(t)
 	f.env.Now.Advance(time.Hour)
 	f.tick(t)
 	if n := f.number(t, `SELECT count(*) FROM blob_delete_jobs`); n != 0 {

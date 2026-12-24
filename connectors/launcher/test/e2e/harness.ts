@@ -1,11 +1,11 @@
-import { writePrivate } from '../fixtures/platform.ts';
+import { removeTree, writePrivate } from '../fixtures/platform.ts';
 // End to end: the launcher daemon in-process, with the real hub client and
 // event stream, against a real bin/vecnet-hub child and the fake backend
 // loaded by module path. No T3, no Paseo. Run through `just ln-e2e`.
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +36,8 @@ const PERMISSION_SCHEMA = JSON.parse(readFileSync(new URL('../../schema/launch-p
 /**
  * A real-time Clock whose reading can be moved. Timers are kept by their
  * target reading, so `shift` fires every timer it passes and re-times the rest.
- * Only the deadline and reattach scenarios move it; elsewhere it is real time.
+ * Only the deadline, reattach and approval expiry scenarios move it; elsewhere
+ * it is real time.
  */
 interface ShiftClock extends Clock { shift(ms: number): void }
 function shiftClock(offsetMs = 0): ShiftClock {
@@ -100,7 +101,7 @@ async function setup(t: TestContext, o: { idle?: Record<string, string>; clockOf
     for (const p of peers) await p.close().catch(() => {});
     if (hub) await hub.stop();
     if (process.env.LAUNCHER_E2E_DEBUG) process.stderr.write(`${env.log.text()}\n`);
-    rmSync(dir, { recursive: true, force: true });
+    await removeTree(dir);
   });
   hub = await startRealHub();
   const launcher = await hub.addPeer('launcher', 'launcher-e2e');
@@ -132,8 +133,9 @@ async function setup(t: TestContext, o: { idle?: Record<string, string>; clockOf
     backends: [{ id: 'fake', module: PLUGIN, config: { stateFile, clock } }],
     projects: { demo: { repo_root: repo, base_ref: 'master' } },
     policies: { default: { backends: ['fake'], projects: ['demo'], permission_modes: ['read-only', 'ask', 'auto'] } },
-    approvals: { parent_expires: '2s' },
-    questions: { blocking_timeout: '2s' },
+    // Longer than WAIT: a slow answer must not expire. Move the clock to expire one.
+    approvals: { parent_expires: '60s' },
+    questions: { blocking_timeout: '60s' },
     idle: { park_after: '2s', settle_opaque: '4s', settle_observable: '4s', check_every: '250ms', deadline_margin: '1s', ...o.idle },
   });
   const log = memoryLog();
