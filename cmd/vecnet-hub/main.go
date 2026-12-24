@@ -412,10 +412,15 @@ func hubConfigURL(flagName, raw string) error {
 // platform kills the process.
 const ShutdownGrace = 10 * time.Second
 
-// endStreamsGrace is what the last reachability write has left when the server
-// used all of ShutdownGrace. The write must end by the sum of the two, which
-// also stays below kill_timeout.
+// endStreamsGrace is what the last reachability write and the last operator
+// notifications have left, side by side, when the server used all of
+// ShutdownGrace. Both must end by the sum of the two (12 s), which also stays
+// below kill_timeout.
 const endStreamsGrace = 2 * time.Second
+
+// endNotifiesGrace is the most a stop waits for operator notifications, also
+// when the server used little of ShutdownGrace.
+const endNotifiesGrace = 2 * time.Second
 
 type serveConfig struct {
 	Listen, DataDir, PublicURL, DevUIDir string
@@ -609,7 +614,11 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 
 	// On every way out, after the HTTP server has stopped and before the store
 	// closes: background work is cancelled first, because it may hold the write
-	// lock that the last reachability write needs.
+	// lock that the last reachability write needs. Notifications end only now,
+	// so that a send accepted while the server drained still alerts the operator.
+	// They share the write lock with the reachability write: dozens of waiting
+	// reactions after a full drain can use up its time. The next start then
+	// corrects the reachability, but that peer's last_seen stays older.
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	var bg sync.WaitGroup
 	var endBy time.Time
@@ -617,9 +626,16 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		bgCancel()
 		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
 		defer cancel()
+		var notifies sync.WaitGroup
+		notifies.Go(func() {
+			notifyCtx, cancel := context.WithTimeout(endCtx, endNotifiesGrace)
+			defer cancel()
+			h.EndNotifies(notifyCtx)
+		})
 		if err := h.EndStreams(endCtx); err != nil {
 			slog.Error("vecnet-hub: last reachability write", "err", err)
 		}
+		notifies.Wait()
 		bg.Wait()
 	}()
 	if target == "" {

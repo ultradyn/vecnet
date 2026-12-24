@@ -154,5 +154,8 @@ func (d *oauthRequestDiag) log(r *http.Request) {
 }
 
 func (s *Server) diagnose(kind string, next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) { observeOAuth(w, r, kind, next) }
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.watchStop(r.Context())
+		observeOAuth(w, r, kind, next)
+	}
 }
