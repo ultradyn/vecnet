@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
@@ -29,27 +30,40 @@ var schemaJSON []byte
 // defs are the $defs names Validate accepts.
 var defs = []string{"sendRequest", "delivery", "event", "receipt", "presence", "threadSummary", "message", "reaction", "reactionEvent", "reactionRequest", "hubNotice", "hubNoticeEvent", "hubIdentity", "attachmentReference"}
 
+type schemaSet map[string]*jsonschema.Schema
+
 var (
-	compiled = map[string]*jsonschema.Schema{}
+	// compiled runs on first use: compiling takes several milliseconds, and
+	// every CLI start and hook run links this package without validating.
+	compiled = sync.OnceValues(func() (schemaSet, error) { return compileSchemas(schemaJSON) })
 	printer  = message.NewPrinter(language.English)
 )
 
-func init() {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaJSON))
+// Compile compiles the embedded schema now, so that a process which depends on
+// it can refuse to start with a broken one.
+func Compile() error {
+	_, err := compiled()
+	return err
+}
+
+func compileSchemas(raw []byte) (schemaSet, error) {
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
-		panic("envelope: embedded schema is not JSON: " + err.Error())
+		return nil, fmt.Errorf("envelope: embedded schema is not JSON: %w", err)
 	}
 	c := jsonschema.NewCompiler()
 	if err := c.AddResource(schemaID, doc); err != nil {
-		panic("envelope: add schema: " + err.Error())
+		return nil, fmt.Errorf("envelope: add schema: %w", err)
 	}
+	set := schemaSet{}
 	for _, d := range defs {
 		sch, err := c.Compile(schemaID + "#/$defs/" + d)
 		if err != nil {
-			panic("envelope: compile " + d + ": " + err.Error())
+			return nil, fmt.Errorf("envelope: compile %s: %w", d, err)
 		}
-		compiled[d] = sch
+		set[d] = sch
 	}
+	return set, nil
 }
 
 // SchemaError is a schema violation (or unparseable JSON) in a wire body.
@@ -94,7 +108,11 @@ const (
 // A violation, including malformed JSON or
 // trailing data, is returned as *SchemaError; an unknown def is a plain error.
 func Validate(def string, raw []byte) error {
-	sch, ok := compiled[def]
+	set, err := compiled()
+	if err != nil {
+		return err
+	}
+	sch, ok := set[def]
 	if !ok {
 		return fmt.Errorf("envelope: unknown schema def %q", def)
 	}
