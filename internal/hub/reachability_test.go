@@ -2,6 +2,8 @@ package hub_test
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +103,157 @@ func TestFailedReachabilityWriteIsRetried(t *testing.T) {
 	archiveExec(t, env, `DROP TRIGGER refuse_peers`)
 	env.Hub.TouchReachability(ctx, p, "reachable")
 	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "the call after a refused write")
+}
+
+// An error does not prove the row unchanged, so a failed write also forgets the
+// stored observation: the next one is written however recent the last success is.
+func TestFailedWriteForgetsTheStoredObservation(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "unlucky")
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	env.Now.Advance(time.Second)
+	refuseReachWrites(t, env, func() { env.Hub.StreamOpened(ctx, p) })
+	env.Now.Advance(time.Second)
+	env.Hub.StreamClosed(ctx, p)
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "2 s after the last successful write")
+}
+
+// refuseReachWrites runs f while the database refuses every write to a peer.
+func refuseReachWrites(t *testing.T, env *testhub.Env, f func()) {
+	t.Helper()
+	archiveExec(t, env, `CREATE TRIGGER refuse_peers BEFORE UPDATE ON peers BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	f()
+	archiveExec(t, env, `DROP TRIGGER refuse_peers`)
+}
+
+// Nothing observes a peer again after its last stream closed. When that write
+// fails, for all peers of a principal at once, the idle sweep must spare them
+// and the next write, whoever makes it, must store them.
+func TestFailedCloseIsKeptForTheNextWrite(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	var peers []string
+	for _, name := range []string{"a", "b", "c"} {
+		p, _ := env.NewPeer("session", name)
+		peers = append(peers, p)
+	}
+	env.Hub.StreamOpened(ctx, peers...)
+	opened := env.Now.Now()
+	env.Now.Advance(72 * time.Hour)
+	closed := env.Now.Now()
+	refuseReachWrites(t, env, func() { env.Hub.StreamClosed(ctx, peers...) })
+	for _, p := range peers {
+		wantStored(t, env, p, "connected", "call", opened, "after the refused close")
+	}
+	if n, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); err != nil || n != 0 {
+		t.Fatalf("sweep after the refused close archived %d (%v), want 0", n, err)
+	}
+
+	env.Now.Advance(time.Minute)
+	other, _ := env.NewPeer("session", "other")
+	if n := env.Commits(t, func() { env.Hub.TouchReachability(ctx, other, "reachable") }); n != 1 {
+		t.Errorf("the next write made %d commits, want 1", n)
+	}
+	for _, p := range peers {
+		wantStored(t, env, p, "reachable", "call", closed, "after another peer's call")
+	}
+}
+
+// A kept observation is old when it is written at last. It must not replace the
+// last_seen that a principal acting as that peer has stored meanwhile, whether it
+// is written as it is or a failed push has taken over its last_seen.
+func TestKeptObservationLeavesNewerLastSeen(t *testing.T) {
+	for _, push := range []bool{false, true} {
+		env := testhub.Start(t)
+		ctx := context.Background()
+		prn, secret := env.NewPrincipal("host")
+		p, _, err := env.Hub.AddPeer(ctx, "session", "owned", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, _ := env.NewPeer("session", "other")
+		env.Hub.StreamOpened(ctx, p)
+		env.Now.Advance(time.Minute)
+		refuseReachWrites(t, env, func() { env.Hub.StreamClosed(ctx, p) })
+
+		env.Now.Advance(time.Hour)
+		acted := env.Now.Now()
+		// Unlike a send, this stores last_seen without observing reachability.
+		if resp, raw := env.Do(secret, "POST", "/v1/groups?as="+p, map[string]any{"members": []string{other}}); resp.StatusCode != 201 {
+			t.Fatalf("create a group as the peer = %d %s", resp.StatusCode, raw)
+		}
+		wantStored(t, env, p, "connected", "call", acted, "after creating a group")
+		env.Now.Advance(time.Minute)
+		if push {
+			env.Hub.ObservePush(ctx, p, false)
+			wantStored(t, env, p, "unreachable", "push", acted, "after a failed push")
+			continue
+		}
+		env.Hub.TouchReachability(ctx, other, "reachable")
+		wantStored(t, env, p, "reachable", "call", acted, "after another peer's call")
+	}
+}
+
+// Callers that wait for the same write return after its one failure. Each
+// trying again would make them wait out a held write lock one after another.
+func TestWaitingCallersShareOneFailure(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	var peers []string
+	for _, name := range []string{"a", "b", "c", "d"} {
+		p, _ := env.NewPeer("session", name)
+		peers = append(peers, p)
+	}
+	var logs t1HubLog
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	refuseReachWrites(t, env, func() {
+		release := env.Hub.HoldReachWrites()
+		var wg sync.WaitGroup
+		for _, p := range peers {
+			wg.Go(func() { env.Hub.TouchReachability(ctx, p, "reachable") })
+			waitReach(t, env, p, "reachable")
+		}
+		release()
+		wg.Wait()
+	})
+	if n := strings.Count(logs.String(), "hub: write reachability"); n != 1 {
+		t.Errorf("four callers waiting together made %d failed writes, want 1:\n%s", n, logs.String())
+	}
+}
+
+// The end of a request must not cancel its write, which carries the
+// observations of other peers too.
+func TestCancelledRequestStillWritesReachability(t *testing.T) {
+	env := testhub.Start(t)
+	p, _ := env.NewPeer("session", "hung-up")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after a cancelled request")
+}
+
+// A stream that closes before its opening is written replaces the opening, even
+// when the row still holds a fresh "reachable". Skipping the close as a repeat of
+// that row would leave the opening to be written, and no stream to end it.
+func TestCloseReplacesAnUnwrittenOpening(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "blink")
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	stored := env.Now.Now()
+	release := env.Hub.HoldReachWrites()
+	var wg sync.WaitGroup
+	wg.Go(func() { env.Hub.StreamOpened(ctx, p) })
+	waitReach(t, env, p, "connected")
+	env.Now.Advance(time.Second)
+	wg.Go(func() { env.Hub.StreamClosed(ctx, p) })
+	waitReach(t, env, p, "reachable")
+	release()
+	wg.Wait()
+	wantStored(t, env, p, "reachable", "call", stored, "after the stream closed")
 }
 
 // While one peer's write waits for the database, a peer with nothing to write
@@ -331,8 +484,24 @@ func TestDrainingStreamsAreWrittenOnce(t *testing.T) {
 	}); n != 1 {
 		t.Errorf("EndStreams made %d commits, want 1", n)
 	}
-	for _, p := range []string{a, b, still} {
-		wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after EndStreams")
-	}
+	wantStored(t, env, a, "reachable", "call", seen, "a, closed during the drain")
+	wantStored(t, env, b, "reachable", "call", seen, "b, closed during the drain")
+	wantStored(t, env, still, "reachable", "call", env.Now.Now(), "a stream open to the end")
 	wantStored(t, env, pushed, "unreachable", "push", seen, "a peer without a stream")
+}
+
+// A stream whose opening could not be written still leaves its closing time at
+// shutdown, although its row never said "connected".
+func TestEndStreamsStoresFailedObservations(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "unlucky")
+	refuseReachWrites(t, env, func() { env.Hub.StreamOpened(ctx, p) })
+	env.Now.Advance(time.Hour)
+	env.Hub.DrainStreams()
+	env.Hub.StreamClosed(ctx, p)
+	if err := env.Hub.EndStreams(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after EndStreams")
 }

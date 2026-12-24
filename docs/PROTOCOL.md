@@ -1034,7 +1034,7 @@ Historical SET intent already discarded by normalization cannot be reconstructed
 
 Push-only peers such as dots and Grok Bots are `reachable`/`unreachable`, never `offline` [T14].
 
-The hub stores a change of reachability before it answers the call that caused it. A call that only repeats the stored observation is stored when `last_seen` is at least 10 seconds old, so `last_seen` may lag the newest call by up to 10 seconds, here and in everything that reads it.
+The hub stores a change of reachability before it answers the call that caused it. A call that only repeats the stored observation is stored when `last_seen` is at least 10 seconds old, so `last_seen` may lag the newest call by up to 10 seconds, here and in everything that reads it. An observation whose write fails, for example because the database stayed locked, is kept and stored with the hub's next reachability write, whichever peer causes it.
 
 **Fan-out.** Presence Events go only to peers that opt in: `subscribe_presence: all | teams | none`, default `teams` [T14]. A peer sets its own value with `PATCH /v1/peers/me` or `vecnet presence subscribe <all|teams|none>` [R22].
 
@@ -2016,7 +2016,7 @@ hub `last_seen` in the redemption transaction without changing reachability.
 Authorized peer actions (including principal-as-peer sends, presence, reactions,
 groups and avatars) likewise record hub `last_seen` inside their writer
 transaction, and accepted delivery pushes record it with their result. The
-idle sweep snapshots the peers with an open stream or an observation still being
+idle sweep snapshots the peers with an open stream or an observation not yet
 written, releases the stream lock, and then reads persisted activity in its own
 IMMEDIATE transaction, so authenticated requests never wait for a sweep: an
 observation or action committed before that transaction protects the peer, and a

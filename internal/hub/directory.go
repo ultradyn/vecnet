@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -263,6 +264,7 @@ const ReachabilityWriteInterval = 10 * time.Second
 type reachMark struct {
 	value, via string
 	seen       time.Time
+	failed     bool // its write failed; the next write, whoever makes it, includes it
 }
 
 // covers reports whether m, as stored, makes writing next unnecessary. A
@@ -282,8 +284,9 @@ func (m reachMark) covers(next reachMark) bool {
 // (EffectiveReachability). While the peer has an open stream it stays
 // "connected" whatever else is observed. "reachable" and "connected" also
 // set last_seen. A change is written before this returns; a repeat within
-// ReachabilityWriteInterval is not written. Failures are logged, never
-// returned: an observation must not fail the request that made it.
+// ReachabilityWriteInterval is not written. A failed write is logged, never
+// returned: an observation must not fail the request that made it. It stays
+// queued for the next write.
 func (h *Hub) TouchReachability(ctx context.Context, peerID, value string) {
 	if peerID == "" || !reachabilities[value] {
 		slog.Error("hub: bad reachability observation", "peer", peerID, "value", value)
@@ -371,43 +374,57 @@ func (h *Hub) writeReach(ctx context.Context, peers []string) {
 	// The batch carries other callers' observations, so the end of this
 	// caller's request must not cancel it.
 	ctx = context.WithoutCancel(ctx)
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		for p, m := range batch {
-			var seen any
-			if !m.seen.IsZero() {
-				seen = envelope.FormatTime(m.seen)
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE peers SET reachability = ?, reach_via = ?, last_seen = COALESCE(?, last_seen) WHERE peer_id = ?`,
-				m.value, nullIfEmpty(m.via), seen, p); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	err := h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
 	if err != nil {
 		slog.Error("hub: write reachability", "peers", slices.Sorted(maps.Keys(batch)), "err", err)
 	}
 	h.reachMu.Lock()
 	defer h.reachMu.Unlock()
 	for p, m := range batch {
-		if h.reachUnwritten[p] == m {
-			delete(h.reachUnwritten, p)
-		}
-		if err == nil {
-			h.reachStored[p] = m
-		} else {
+		newest := h.reachUnwritten[p] == m
+		if err != nil {
 			delete(h.reachStored, p)
+			if newest {
+				m.failed = true
+				h.reachUnwritten[p] = m
+			}
+			continue
+		}
+		h.reachStored[p] = m
+		if newest {
+			delete(h.reachUnwritten, p)
 		}
 	}
 }
 
+// storeReach writes batch in tx. An observation can be old by now, after a wait
+// or a failed write, so it leaves alone a newer last_seen, which the peer's own
+// actions store too. A last_seen ahead of the clock is not newer: the clock went
+// back.
+func (h *Hub) storeReach(ctx context.Context, tx *sql.Tx, batch map[string]reachMark) error {
+	now := h.nowStr()
+	for p, m := range batch {
+		var seen any
+		if !m.seen.IsZero() {
+			seen = envelope.FormatTime(m.seen)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE peers SET reachability = ?1, reach_via = ?2,
+			last_seen = CASE WHEN last_seen > ?3 AND last_seen <= ?4 THEN last_seen ELSE COALESCE(?3, last_seen) END WHERE peer_id = ?5`,
+			m.value, nullIfEmpty(m.via), seen, now, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // takeReach returns what the caller, whose turn it is, has to write: nothing
-// when an earlier turn dealt with all of peers, else every queued observation
+// when an earlier turn wrote all of peers or failed to, so that callers do not
+// wait out a held write lock one after another; else every queued observation
 // that the stored one does not cover by now.
 func (h *Hub) takeReach(peers []string) map[string]reachMark {
 	h.reachMu.Lock()
 	defer h.reachMu.Unlock()
-	if !slices.ContainsFunc(peers, func(p string) bool { _, ok := h.reachUnwritten[p]; return ok }) {
+	if !slices.ContainsFunc(peers, func(p string) bool { m, ok := h.reachUnwritten[p]; return ok && !m.failed }) {
 		return nil
 	}
 	maps.DeleteFunc(h.reachUnwritten, func(p string, m reachMark) bool { return h.reachStored[p].covers(m) })
@@ -416,7 +433,8 @@ func (h *Hub) takeReach(peers []string) map[string]reachMark {
 
 // activePeers are the peers the idle sweep must leave alone whatever their
 // stored last_seen says: those with an open stream, and those with an
-// observation still waiting to be written, such as a stream that just closed.
+// observation not yet written, such as a stream that just closed or whose
+// closing write failed.
 func (h *Hub) activePeers() map[string]bool {
 	h.reachMu.Lock()
 	defer h.reachMu.Unlock()
@@ -481,14 +499,33 @@ func (h *Hub) DrainStreams() {
 	h.draining = true
 }
 
-// EndStreams stores every connected peer as reachable, last seen now. It is
-// the hub's last reachability write, after the server has stopped: a restart
-// resets "connected" but cannot know when the streams ended, and the idle
-// sweep, the send warning and the call window all count from last_seen.
+// EndStreams stores the observations not yet written, then every peer still
+// connected as reachable, last seen now. It is the hub's last reachability
+// write, after the server has stopped: a restart resets "connected" but cannot
+// know when the streams ended, and the idle sweep, the send warning and the call
+// window all count from last_seen. Nothing repeats this write, so it waits for a
+// held write lock until ctx ends, past the store's busy timeout.
 func (h *Hub) EndStreams(ctx context.Context) error {
-	if _, err := h.DB.ExecContext(ctx,
-		`UPDATE peers SET reachability = 'reachable', reach_via = 'call', last_seen = ? WHERE reachability = 'connected'`, h.nowStr()); err != nil {
-		return fmt.Errorf("hub: end streams: %w", err)
+	for {
+		err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+			// Copied under the write lock, so that background work still ending
+			// cannot store a newer observation in between.
+			h.reachMu.Lock()
+			unwritten := maps.Clone(h.reachUnwritten)
+			h.reachMu.Unlock()
+			if err := h.storeReach(ctx, tx, unwritten); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx,
+				`UPDATE peers SET reachability = 'reachable', reach_via = 'call', last_seen = ? WHERE reachability = 'connected'`, h.nowStr())
+			return err
+		})
+		if err == nil {
+			return nil
+		}
+		var code interface{ Code() int }
+		if ctx.Err() != nil || !errors.As(err, &code) || code.Code()&255 != 5 { // SQLITE_BUSY
+			return fmt.Errorf("hub: end streams: %w", err)
+		}
 	}
-	return nil
 }
