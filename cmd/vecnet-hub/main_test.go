@@ -23,6 +23,7 @@ import (
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/prefs"
+	"github.com/XertroV/vecnet/internal/selfupdate"
 	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -200,6 +201,62 @@ func TestInitPrintsSecretOnce(t *testing.T) {
 	}
 }
 
+// Init, first or repeated, runs against the data directory of a live hub. It must
+// not run startup recovery, which would mark streaming peers as merely
+// reachable, release dispatch claims and record its own default retention
+// policy over the serving hub's.
+func TestInitPreservesLiveState(t *testing.T) {
+	dir := t.TempDir()
+	prepareHubSchema(t, dir)
+	cfg := hub.DefaultConfig()
+	cfg.AckedEventRetention = 90 * 24 * time.Hour
+	h, db, err := openHub(dir, "", false, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	a, _, err := h.AddPeer(ctx, "session", "streaming", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.StreamOpened(ctx, a)
+	defer h.StreamClosed(ctx, a)
+	state := func() string {
+		t.Helper()
+		var reach, retention string
+		if err := db.QueryRow(`SELECT reachability FROM peers WHERE peer_id=?`, a).Scan(&reach); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT COALESCE(group_concat(key || '=' || value, char(10)), '') FROM (SELECT key, value FROM meta WHERE key LIKE '%retention%' ORDER BY key)`).Scan(&retention); err != nil {
+			t.Fatal(err)
+		}
+		return reach + "\n" + retention
+	}
+	before := state()
+	if !strings.HasPrefix(before, "connected\n") || !strings.Contains(before, "retention") {
+		t.Fatalf("fixture state = %q", before)
+	}
+	for _, step := range []struct{ name, want string }{{"first", "operator peer:   peer_"}, {"second", "already initialised: operator peer peer_"}} {
+		if step.name == "second" {
+			// A hub with R2 storage can have this preference; init has no R2 settings.
+			if _, err := db.Exec(`INSERT INTO hub_preferences(key, value_json, updated_at, updated_by) VALUES ('blobs.expiry', '"1d"', ?, 'operator')`, envelope.FormatTime(time.Now())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out bytes.Buffer
+		if err := runInit(dir, "Someone", &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out.String(), step.want) {
+			t.Errorf("%s init printed %q, want %q", step.name, out.String(), step.want)
+		}
+		if after := state(); after != before {
+			t.Errorf("%s init changed live state\nbefore: %s\nafter:  %s", step.name, before, after)
+		}
+	}
+}
+
 // Cancel the same lifecycle context that SIGTERM cancels on Unix and a console
 // interrupt cancels on Windows. Sending SIGTERM to a Windows process is not a
 // graceful shutdown, and bootHub deliberately runs the hub in-process.
@@ -283,6 +340,135 @@ func testRestartShutdown(t *testing.T, getenv func(string) string, extra []strin
 	if elapsed := time.Since(started); elapsed >= ShutdownGrace {
 		t.Fatalf("shutdown took %v", elapsed)
 	}
+}
+
+// streamingHub boots a hub on dir with four peers, each reading its event
+// stream. ended receives the result of each stream; db is a second connection
+// to the hub's database.
+func streamingHub(t *testing.T, ctx context.Context, dir string) (boot *bootedHub, db *store.DB, peers []string, ended chan error) {
+	t.Helper()
+	h, setup, err := openHub(dir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrets []string
+	for i := range 4 {
+		p, token, err := h.AddPeer(ctx, "session", fmt.Sprintf("reader%d", i), "")
+		var secret string
+		if err == nil {
+			_, secret, err = h.Auth.Enrol(ctx, token)
+		}
+		if err != nil {
+			setup.Close()
+			t.Fatal(err)
+		}
+		peers, secrets = append(peers, p), append(secrets, secret)
+	}
+	setup.Close()
+	boot = bootHub(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dir}, noEnv)
+	ended = make(chan error, len(secrets))
+	for _, secret := range secrets {
+		req, _ := http.NewRequestWithContext(ctx, "GET", boot.base+"/v1/events?after=head", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Accept", "text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		go func() {
+			_, err := io.Copy(io.Discard, resp.Body)
+			ended <- err
+		}()
+	}
+	if db, err = store.Open(filepath.Join(dir, "hub.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return boot, db, peers, ended
+}
+
+// wantSeenAtStop checks that shutdown stored the end of every peer's stream.
+func wantSeenAtStop(t *testing.T, db *store.DB, peers []string, stopping time.Time) {
+	t.Helper()
+	for _, p := range peers {
+		var reach, via, seen string
+		if err := db.QueryRow(`SELECT reachability, reach_via, last_seen FROM peers WHERE peer_id=?`, p).Scan(&reach, &via, &seen); err != nil {
+			t.Fatal(err)
+		}
+		at, err := envelope.ParseTime(seen)
+		if err != nil || reach != "reachable" || via != "call" || at.Before(stopping) {
+			t.Errorf("after shutdown: %s/%s last_seen %s (%v), want reachable/call at or after %s", reach, via, seen, err, envelope.FormatTime(stopping))
+		}
+	}
+}
+
+// Shutdown closes every stream at once. The closing writes must not hold the
+// streams open, one disk sync or lock wait each, and the last_seen they carry
+// must still be stored before the hub exits: idle auto-archive reads it. Here
+// another connection holds the write lock for longer than the busy timeout.
+func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), ShutdownGrace+20*time.Second)
+	defer cancel()
+	boot, db, peers, ended := streamingHub(t, ctx, t.TempDir())
+	lock, err := db.BeginTx(ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	stopping := time.Now().UTC().Truncate(time.Millisecond)
+	stopped := make(chan error, 1)
+	go func() { stopped <- boot.stop() }()
+	// A stream that waited for its write would last the 5 s busy timeout.
+	late := time.After(4 * time.Second)
+	for range peers {
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Fatalf("stream end: %v", err)
+			}
+		case <-late:
+			t.Fatal("a stream stayed open while the database was locked")
+		}
+	}
+	time.Sleep(time.Until(stopping.Add(6 * time.Second)))
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	wantSeenAtStop(t, db, peers, stopping)
+}
+
+// Background work can hold the write lock until it is cancelled, so shutdown
+// must cancel it before the last reachability write, not after.
+func TestShutdownStopsBackgroundWorkBeforeTheLastWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*ShutdownGrace+20*time.Second)
+	defer cancel()
+	// The update service carries the hub's background context and WaitGroup.
+	var background *selfupdate.Service
+	withServeHook(t, func(c *serveConfig) {
+		c.UpdateSetup = func(s *selfupdate.Service) { background = s }
+	})
+	boot, db, peers, _ := streamingHub(t, ctx, t.TempDir())
+	locked := make(chan error, 1)
+	background.Go(func() {
+		tx, err := db.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+		locked <- err
+		if err == nil {
+			<-background.Context.Done()
+			tx.Rollback()
+		}
+	})
+	if err := <-locked; err != nil {
+		t.Fatal(err)
+	}
+	stopping := time.Now().UTC().Truncate(time.Millisecond)
+	if err := boot.stop(); err != nil {
+		t.Fatal(err)
+	}
+	wantSeenAtStop(t, db, peers, stopping)
 }
 
 func TestRestartRetryFlag(t *testing.T) {
@@ -887,7 +1073,7 @@ func TestEventsRefreshIntervalFlagAndEnv(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			// runInit still creates the operator through production startup.
+			// runInit still creates the operator through the production command.
 			prepareHubSchema(t, dir)
 			var out bytes.Buffer
 			if err := runInit(dir, "Max", &out); err != nil {

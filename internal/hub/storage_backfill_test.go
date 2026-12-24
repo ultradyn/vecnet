@@ -263,7 +263,13 @@ func TestBackfillRealReaderCheckpointPressure(t *testing.T) {
 				t.Fatal(err)
 			}
 			guardExec(t, env, `INSERT INTO events(owner,type,at,data) VALUES (?,'presence',?,'{}')`, guardB, guardAt)
+			// The probe gets at most 50 ms. On a slow machine it can run out of time
+			// before it sees the reader, which is a yield and not the answer.
 			p := slice(t, h, hub.BackfillLimits{Rows: 1})
+			for end := time.Now().Add(30 * time.Second); p.PausedReason == "lock_pressure" && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+				p = slice(t, h, hub.BackfillLimits{Rows: 1})
+			}
 			if p.PausedReason != "wal_pressure" || p.Converted != 0 || p.AvailableBytes != 1<<40 || p.WALBytes != 0 {
 				t.Fatalf("reader did not pause the checkpoint probe: %+v", p)
 			}
@@ -281,7 +287,7 @@ func TestBackfillRealReaderCheckpointPressure(t *testing.T) {
 			// Reader relief permits work again, but does not guarantee a disk
 			// checkpoint completes within the next bounded probe. Require eventual
 			// conversion, allowing only the documented transient pressure yields.
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			retry := time.NewTicker(10 * time.Millisecond)
 			defer retry.Stop()
@@ -301,7 +307,7 @@ func TestBackfillRealReaderCheckpointPressure(t *testing.T) {
 				}
 				select {
 				case <-ctx.Done():
-					t.Fatalf("reader relief did not resume within 5 s: %+v", p)
+					t.Fatalf("reader relief did not resume within 30 s: %+v", p)
 				case <-retry.C:
 				}
 			}
