@@ -74,6 +74,14 @@ try {
   // The last page hides Load more: focus goes on to the first row it brought.
   await quiet(); await more.focus(); await page.keyboard.press('Enter'); await more.waitFor({ state: 'hidden' });
   assert(await focused() === await rows.nth(250).getAttribute('data-thread-id') + ' checkbox', 'the last Load more dropped focus: ' + await focused());
+  // A rename reaches the rows by itself, though it changes no thread.
+  const person = page.locator(`.thread-results a[href="#peer/${demo.peers.codex.id}"]`).first();
+  assert(await person.textContent() !== 'renamed-peer', 'the rename step needs another name to start from');
+  await quiet(); await person.focus();
+  const lists = () => countRequests(req => list(new URL(req.url()))), before = lists();
+  assert((await asPeer('operator', 'PATCH', `/v1/admin/peers/${demo.peers.codex.id}`, { name: 'renamed-peer' })).ok, 'rename failed');
+  await page.waitForFunction(() => document.activeElement.textContent === 'renamed-peer');
+  assert(lists() === before, 'a rename loaded the thread list');
   const search = page.getByRole('searchbox', { name: 'Search thread titles' });
   await page.getByRole('combobox', { name: 'Thread state' }).selectOption('all');
   await page.getByRole('combobox', { name: 'Participant', exact: true }).fill(demo.peers['browse-10'].id);

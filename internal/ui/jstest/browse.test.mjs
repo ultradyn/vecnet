@@ -91,7 +91,9 @@ async function threadsPage(threads, fn, { query, now = Date.now, nameOf = id => 
  const restore = installDom(), acks = [], calls = [];
  const api = { adminPeers: async () => ({ peers: [] }), ack: async c => { acks.push(c); }, threads: async q => { calls.push(q); return threads(q, calls.length); } };
  const store = createStore({ api, now, random: () => 0.5, sleep: async () => {} }), root = new El('div');
- const off = mount(root, { api, store, me: 'peer_me', nameOf, replaceRoute() {}, query });
+ const shell = store.resource('peers', async () => ({ peers: [] })); let watching = 0;
+ const peers = { ...shell, subscribe: fn => { const stop = shell.subscribe(fn); watching++; return () => { watching--; stop(); }; } };
+ const off = mount(root, { api, store, me: 'peer_me', nameOf, peers, replaceRoute() {}, query });
  const pump = polls => {
   const stop = new AbortController();
   api.events = async () => { if (polls.length) return polls.shift(); stop.abort(); return { events: [], next_cursor: 'end' }; };
@@ -100,6 +102,7 @@ async function threadsPage(threads, fn, { query, now = Date.now, nameOf = id => 
  const button = text => root.querySelectorAll('button').find(b => b.textContent === text);
  try { await fn({ root, store, api, acks, calls, pump, button, rows: () => root.querySelectorAll('tr').filter(r => r.getAttribute('data-thread-id')), text: () => root.textContent }); }
  finally { off(); restore(); }
+ assert.equal(watching, 0, 'unmount leaves the shell directory');
 }
 const threadRow = (id, extra = {}) => ({ thread: { thread_id: id, title: 'Title ' + id, participants: ['peer_a'], message_count: 1 }, last_message_at: '2026-11-15T01:00:00Z', ...extra });
 const messageIn = thread => ({ type: 'delivery', data: { message: { thread_id: thread } } });
@@ -305,6 +308,18 @@ test('Enter held down never presses a confirm button', async () => {
    assert.equal(stopped({ key: 'Enter', repeat: false }), 0); assert.equal(stopped({ key: 'Tab', repeat: true }), 0);
   }
  });
+});
+test('a rename redraws the names in the rows without a threads load', async () => {
+ let names = {};
+ await threadsPage(threadHub(3).threads, async p => {
+  await p.store.settled();
+  const person = id => inRow(p, id).tr.querySelectorAll('a')[1], row = inRow(p, 't1');
+  row.act.focus(); row.act.on.click({}); await settle(p, 'peers');
+  assert.equal(inRow(p, 't1').tr, row.tr, 'the same directory again redraws nothing'); assert.equal(row.act.textContent, 'Confirm archive');
+  person('t1').focus(); names = { peer_a: 'Renamed' }; await settle(p, 'peers');
+  assert.equal(p.calls.length, 1); assert.deepEqual(p.rows().map(r => r.querySelectorAll('a')[1].textContent), ['Renamed', 'Renamed', 'Renamed']);
+  assert.equal(document.activeElement, person('t1'));
+ }, { nameOf: id => names[id] || id });
 });
 test('a control that a load disables or hides gets focus back, or the status line does', async () => {
  const hub = threadHub(100); let gate = null;

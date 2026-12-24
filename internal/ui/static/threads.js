@@ -1,5 +1,5 @@
 // Full operator thread browser; requests stay server-filtered and cursor-bounded.
-import { h, chip, peerLink, confirmButton, keepFocus, put } from './dom.js';
+import { h, chip, peerLink, confirmButton, keepFocus, put, setText } from './dom.js';
 import { ago, title } from './format.js';
 import { bulkArchive, createThreadList, participantID, visibleSelection } from './threads-model.js';
 export function mount(root, ctx) {
@@ -74,7 +74,7 @@ export function mount(root, ctx) {
  }
  function draw(v) {
   more.hidden = !v.next; more.disabled = v.stale || v.loading || busy;
-  status.textContent = [participantError, busy ? 'Updating threads…' : v.loading ? 'Loading threads…' : `${v.rows.length} threads loaded`, v.error, ...failures.map(f => `${f.id}: ${f.error}`)].filter(Boolean).join(' · ');
+  setText(status, [participantError, busy ? 'Updating threads…' : v.loading ? 'Loading threads…' : `${v.rows.length} threads loaded`, v.error, ...failures.map(f => `${f.id}: ${f.error}`)].filter(Boolean).join(' · '));
   retry.hidden = !v.error || !!participantError;
   empty.textContent = v.error ? 'Threads could not be loaded. Retry, or change the filters.' : v.loading ? 'Loading…' : 'No threads match. Try another title, participant or state.';
   const rows = v.rows.map(drawRow), shown = new Set(v.rows.map(r => r.thread.thread_id));
@@ -94,5 +94,8 @@ export function mount(root, ctx) {
  });
  const off = updates.subscribe(() => {});
  const offPeers = directoryResource.subscribe(() => { options.replaceChildren(...directoryOptions()); });
- return () => { alive = false; clearTimeout(timer); list.close(); off(); offPeers(); selected.clear(); drawn.clear(); };
+ // The names in the rows come from the shell's directory (ctx.nameOf).
+ let named = ctx.peers?.get();
+ const offNames = ctx.peers?.subscribe(() => { if (ctx.peers.get() !== named) { named = ctx.peers.get(); render(); } });
+ return () => { alive = false; clearTimeout(timer); list.close(); off(); offPeers(); offNames?.(); selected.clear(); drawn.clear(); };
 }
