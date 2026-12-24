@@ -51,15 +51,8 @@ type eventFields struct {
 	// senderName is a delivery's send-time sender_info.name (PROTOCOL §2.2
 	// step 12), preferred over the cached directory; "" when absent.
 	senderName string
-	// truncated marks a delivery whose content.text is the hub's spill
-	// preview (PROTOCOL §2.2 step 6): the whole text is the spill
-	// attachment. spillSHA is that attachment's sha256 and spillCut the
-	// bytes of the whole text beyond the preview; both are zero when the
-	// reference is missing or unusable, while truncated stays set so the
-	// monitor line still marks the cut.
-	truncated bool
-	spillSHA  string
-	spillCut  int64
+	// cut is a delivery's spillMark: "" unless text is only a preview.
+	cut string
 }
 
 // nameOf is the display name for f's sender: the delivery's own
@@ -102,9 +95,11 @@ func eventFieldsOf(ev envelope.Event) eventFields {
 			if d.Message.SenderInfo != nil {
 				f.senderName = d.Message.SenderInfo.Name
 			}
-			if f.truncated = d.Message.Content.Truncated; f.truncated {
-				f.spillSHA, f.spillCut = spillRef(ev.Data, f.text)
+			atts := make([]envelope.Attachment, len(d.Message.Attachments))
+			for i, raw := range d.Message.Attachments {
+				_ = json.Unmarshal(raw, &atts[i]) // a malformed one is no spill
 			}
+			f.cut = spillMark(d.Message.Content, atts)
 		}
 	case "receipt":
 		var r envelope.Receipt
@@ -142,38 +137,25 @@ func eventFieldsOf(ev envelope.Event) eventFields {
 	return f
 }
 
-// spillRef finds a spilled delivery's full-text attachment in a delivery
-// event's data (PROTOCOL §2.2 step 6): the hub appends it last and names it
-// message.md, while a peer's own attachment may share the name, so the
-// search starts from the end. preview is the event's content.text. It
-// returns the attachment's sha256 and how many bytes of the whole text lie
-// beyond the preview, or "" and 0 when no such attachment exists or its
-// hash is not a valid sha256 — only a non-conforming hub sends those, and
-// an unusable reference is never embedded in a line.
-func spillRef(data json.RawMessage, preview string) (sha string, cut int64) {
-	var d struct {
-		Message struct {
-			Attachments []struct {
-				Name   string `json:"name"`
-				SHA256 string `json:"sha256"`
-				Size   int64  `json:"size"`
-			} `json:"attachments"`
-		} `json:"message"`
+// spillMark is the marker for a text the hub spilled (PROTOCOL §2.2 step 6),
+// or "" for a whole one. A spilled content.text is a ~4 KiB preview: the
+// marker says how many bytes of the full text lie beyond it and names the
+// attachment that holds it, which the reader fetches with the same profile
+// via `blob get` (the guide's monitor and file sections). The hub appends
+// that attachment last, without a blob id. A peer's own message.md is never
+// taken for it, and only a valid sha256 is printed; without a usable
+// reference the marker still says that the text was cut.
+func spillMark(c envelope.Content, atts []envelope.Attachment) string {
+	if !c.Truncated {
+		return ""
 	}
-	if json.Unmarshal(data, &d) != nil {
-		return "", 0
-	}
-	for i := len(d.Message.Attachments) - 1; i >= 0; i-- {
-		a := d.Message.Attachments[i]
-		if a.Name != spillName {
-			continue
+	if n := len(atts); n > 0 {
+		a, preview := atts[n-1], int64(len(c.Text))
+		if a.Name == spillName && a.BlobID == "" && a.Size > preview && blob.ValidSHA(a.SHA256) {
+			return fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", a.Size-preview, a.SHA256)
 		}
-		if !blob.ValidSHA(a.SHA256) {
-			return "", 0
-		}
-		return a.SHA256, max(a.Size-int64(len(preview)), 0)
 	}
-	return "", 0
+	return " …[truncated by the hub]"
 }
 
 // flatten puts untrusted text on one safe terminal line: CRLF and every
@@ -246,39 +228,21 @@ func monitorLine(ev envelope.Event, names map[string]string) string {
 	if name := peerName(f.nameOf(names)); name != "" {
 		text = name + ": " + text
 	}
-	if f.truncated {
-		text += spillMark(f)
-	}
-	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text), " ")
-}
-
-// spillMark is the monitor line's marker for a hub-spilled delivery
-// (PROTOCOL §2.2 step 6): content.text is the hub's ~4 KiB preview, not the
-// whole message, and the marker says how many bytes of the full text lie
-// beyond it and names the spill blob, which the reader fetches with the
-// same profile via `blob get` (the guide's monitor and file sections). The
-// hash is 64 lowercase hex characters (spillRef validates it), so the
-// marker itself stays one safe terminal line; a truncated delivery without
-// a usable reference still says the text was cut rather than passing the
-// preview off as the whole message.
-func spillMark(f eventFields) string {
-	if f.spillSHA == "" {
-		return " …[truncated by the hub]"
-	}
-	return fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", f.spillCut, f.spillSHA)
+	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text+f.cut), " ")
 }
 
 // inboxLine is the human line of `inbox` and plain `watch`:
 // "<cursor> <type> <thread_id> <from> <message_id> <delivery_id> <text>",
 // with from rendered as name(peer_id) when known (a delivery's
-// sender_info.name, else the cached directory) and text on one line.
+// sender_info.name, else the cached directory) and text on one line, marked
+// by spillMark when it is only the hub's preview.
 func inboxLine(ev envelope.Event, names map[string]string) string {
 	f := eventFieldsOf(ev)
 	from := f.sender
 	if name := peerName(f.nameOf(names)); name != "" && f.sender != "hub" {
 		from = name + "(" + f.sender + ")"
 	}
-	text := unbidi(flatten(f.text))
+	text := unbidi(flatten(f.text)) + f.cut
 	if labels := eventBlobLabels(ev); labels != "" {
 		text += " " + labels
 	}

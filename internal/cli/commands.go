@@ -1970,7 +1970,7 @@ func (a *app) cmdThread(args []string) error {
 				from = name + "(" + m.Sender + ")" // the send-time name, as in inbox lines
 			}
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, flatten(m.Content.Text))
+		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, flatten(m.Content.Text)+spillMark(m.Content, m.Attachments))
 		for _, label := range blobLabels(m.Attachments, body.BlobStates) {
 			fmt.Fprintln(a.stdout, label)
 		}
