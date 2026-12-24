@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -557,6 +559,55 @@ func TestEnrollmentAcceptsActiveRuntimeOfAnotherBuild(t *testing.T) {
 			if !active && (got.State != "pending" || got.Reason != kept.Error()) {
 				t.Fatalf("enrollment accepted a stopped runtime: %#v", got)
 			}
+		})
+	}
+}
+
+// The retry that enrollment prints is `vecnet repair`, which would downgrade here.
+func TestPendingEnrollmentSaysThatRepairReplacesRuntime(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	for _, tc := range []struct {
+		name          string
+		kept, expired bool
+	}{{"kept runtime", true, false}, {"own runtime", false, false}, {"expired binding", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+				t.Fatal(err)
+			}
+			// Logical time counts only the waits, not a slow disk.
+			synctest.Test(t, func(t *testing.T) {
+				transport := http.DefaultTransport
+				http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					f.server.Config.Handler.ServeHTTP(w, req)
+					return w.Result(), nil
+				})
+				t.Cleanup(func() { http.DefaultTransport = transport })
+				f.now = time.Now().UTC()
+				if tc.expired {
+					f.now = f.now.Add(-48 * time.Hour)
+				}
+				f.bind("p", bindT1)
+				f.env["CODEX_THREAD_ID"] = bindT1
+				t.Chdir(t.TempDir())
+				a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error {
+					if tc.kept {
+						return &localruntime.KeptError{Installed: localruntime.Result{Version: "0.3.0"}, Running: "0.2.9", Active: true}
+					}
+					return nil
+				}}
+				localPolicyVersion(t, "0.2.9")
+				intent := prepareEnrollmentFixture(t, a, "p")
+				commitEnrollmentFixture(t, a, intent, "peer_A")
+				got := a.reconcileLocalEnrollment(*intent)
+				if got.State != "pending" || !tc.expired && !strings.HasPrefix(got.Reason, "connector status unavailable") || tc.expired && got.Reason != codexNoActiveBinding {
+					t.Fatalf("%#v", got)
+				}
+				if hint := strings.Contains(got.Reason, "`vecnet repair` with this CLI (0.2.9) would replace the delivery runtime in use (0.3.0)"); hint != (tc.kept && !tc.expired) {
+					t.Fatalf("reason=%q", got.Reason)
+				}
+			})
 		})
 	}
 }

@@ -186,14 +186,15 @@ func (a *app) ensureLocalRuntime(ctx context.Context, automatic bool) error {
 	return err
 }
 
-// Enrollment needs a running delivery runtime, not this copy's.
-func (a *app) ensureEnrollmentRuntime(ctx context.Context) error {
+// Enrollment needs a running delivery runtime, not this copy's. It returns the
+// one that another build keeps, or nil.
+func (a *app) ensureEnrollmentRuntime(ctx context.Context) (*localruntime.KeptError, error) {
 	err := a.ensureLocalRuntime(ctx, true)
 	var kept *localruntime.KeptError
 	if errors.As(err, &kept) && kept.Active {
-		return nil
+		return kept, nil
 	}
-	return err
+	return nil, err
 }
 
 // codexNoActiveBinding is reportCodexSetup's reason when no binding for the
@@ -202,8 +203,18 @@ const codexNoActiveBinding = "no matching active binding; run codex setup"
 
 func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	result := localSetupResult{State: "pending"}
+	var kept *localruntime.KeptError
 	fail := func(err error) localSetupResult {
 		result.Reason = err.Error()
+		// `vecnet repair` is the retry that enrollment prints. It cannot renew an
+		// expired binding with any CLI, so that reason stays as it is.
+		if kept != nil && result.State == "pending" && result.Reason != codexNoActiveBinding {
+			installed := kept.Installed.Version
+			if installed == "" {
+				installed = "no recorded version"
+			}
+			result.Reason += "; `vecnet repair` with this CLI (" + localSoftwareVersion() + ") would replace the delivery runtime in use (" + installed + "), so retry with the CLI that installed it"
+		}
 		r.State = result.State
 		r.Reason = result.Reason
 		r.UpdatedAt = time.Now().UTC()
@@ -287,7 +298,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	worker.stderr = io.Discard
 	// Saved setup is addressed to this original root. It never follows the
 	// conversation that happens to run repair, and never passes --renew.
-	if err := worker.ensureEnrollmentRuntime(ctx); err != nil {
+	if kept, err = worker.ensureEnrollmentRuntime(ctx); err != nil {
 		return fail(err)
 	}
 	if err := worker.retireEmptyLegacySources(); err != nil {

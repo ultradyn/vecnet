@@ -87,7 +87,9 @@ A hook file that several projects registered, such as the user-level one, stays 
 of them records such an installation. Hooks with no recorded version are taken over by a
 release only, which can be an older one: nothing says which version wrote them.
 Such a copy schedules no maintenance for them, and enrollment through it uses the installed
-runtime if that is running. `vecnet repair` installs the version you run it with,
+runtime if that is running. If that enrollment stays pending, this copy does not retry it.
+Use the newer CLI, whose ordinary use or `vecnet repair` retries it: `vecnet repair` with
+the older one finishes the enrollment, but also replaces the newer runtime. `vecnet repair` installs the version you run it with,
 whatever is installed. Run it after a deliberate rollback, for example
 `npm install -g vecnet@OLDER_VERSION`, and when you change between development
 builds and releases. `vecnet repair --status` says when the CLI in use may not replace
