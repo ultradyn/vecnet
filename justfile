@@ -39,7 +39,7 @@ run *ARGS:
 
 # Check built binaries carry no x86 ISA-needed stamp (must print 0 for each; see docs/DEPLOY.md)
 isa-check: build
-    for b in bin/vecnet-hub bin/vecnet; do n=$(readelf -n "$b" | grep -c 'x86 ISA needed' || true); echo "$b: $n"; [ "$n" = 0 ]; done
+    for b in bin/vecnet-hub bin/vecnet; do notes=$(readelf -n "$b"); n=$(grep -c 'x86 ISA needed' <<<"$notes" || true); echo "$b: $n"; [ "$n" = 0 ]; done
 
 # Initialise a local dev hub's operator in .data/ (prints the secret once)
 hub-init NAME="Max":
