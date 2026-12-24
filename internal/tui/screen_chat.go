@@ -987,8 +987,60 @@ func (s *chatScreen) commandDetach(m *Model, args []string) tea.Cmd {
 	return nil
 }
 
-// commandMsg is :msg <peer-prefix> <text>. The prefix matches a peer's name,
-// case-insensitively, or its id; the send names the peer by id (§2.2 step 2).
+// chatPeerFor is the peer arg names, or why it names none: an exact id, then an
+// exact name, then a prefix of one name or id. Names ignore case. A disabled or
+// archived peer answers only to its full id, and its exact name is refused
+// rather than read as a prefix, which could send the text to somebody else.
+func chatPeerFor(peers []opapi.PeerRow, arg string) (id, name, why string) {
+	lower := strings.ToLower(arg)
+	var exact, retired, prefixed, hidden []opapi.PeerRow
+	for _, row := range peers {
+		// An agent may pick a name that is spelled as another peer's id.
+		if row.Peer.PeerID == arg {
+			return arg, Clean(row.Peer.Name), ""
+		}
+		gone := row.Disabled || row.ArchivedAt != nil
+		has := strings.ToLower(Clean(row.Peer.Name))
+		switch {
+		case has == lower && gone:
+			retired = append(retired, row)
+		case has == lower:
+			exact = append(exact, row)
+		case !strings.HasPrefix(has, lower) && !strings.HasPrefix(row.Peer.PeerID, arg):
+		case gone:
+			hidden = append(hidden, row)
+		default:
+			prefixed = append(prefixed, row)
+		}
+	}
+	list := func(rows []opapi.PeerRow, sep string, text func(opapi.Peer) string) string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = text(row.Peer)
+		}
+		return strings.Join(out, sep)
+	}
+	switch {
+	case len(exact) > 1:
+		return "", "", "ambiguous name " + arg + ": " + list(exact, ", ", func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" })
+	case len(exact) == 1:
+		prefixed = exact
+	case len(retired) > 0:
+		// The id comes early and the name not at all: the row is cut at the
+		// terminal's width, and no screen shows an id to copy.
+		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(p opapi.Peer) string { return p.PeerID })
+	case len(prefixed) > 1:
+		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", func(p opapi.Peer) string { return Clean(p.Name) })
+	case len(prefixed) == 0 && len(hidden) > 0:
+		return "", "", "no peer matches " + arg + "; a disabled or archived peer needs its full id"
+	case len(prefixed) == 0:
+		return "", "", "no peer matches " + arg
+	}
+	return prefixed[0].Peer.PeerID, Clean(prefixed[0].Peer.Name), ""
+}
+
+// commandMsg is :msg <peer-prefix> <text>. The send names the peer by id (§2.2
+// step 2).
 func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 	if len(args) < 2 {
 		return s.refuseMsg(m, args, "usage: msg <peer-prefix> <text>")
@@ -996,22 +1048,11 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 	if m.stopped() {
 		return s.refuseMsg(m, args, m.Conn+": restart with a valid profile")
 	}
-	prefix := strings.ToLower(args[0])
-	var ids, names []string
-	for _, row := range m.Data.Peers {
-		name := Clean(row.Peer.Name)
-		if strings.HasPrefix(strings.ToLower(name), prefix) || strings.HasPrefix(row.Peer.PeerID, args[0]) {
-			ids, names = append(ids, row.Peer.PeerID), append(names, name)
-		}
+	id, peer, why := chatPeerFor(m.Data.Peers, args[0])
+	if why != "" {
+		return s.refuseMsg(m, args, why)
 	}
-	switch len(ids) {
-	case 0:
-		return s.refuseMsg(m, args, "no peer matches "+args[0])
-	case 1:
-	default:
-		return s.refuseMsg(m, args, fmt.Sprintf("ambiguous prefix %s: %s", args[0], strings.Join(names, ", ")))
-	}
-	attempt := chatNewAttempt{peer: ids[0], text: strings.Join(args[1:], " "), prio: m.Prio}
+	attempt := chatNewAttempt{peer: id, text: strings.Join(args[1:], " "), prio: m.Prio}
 	// Each attempt keeps its key until it lands, so an unchanged retry of any
 	// held line is the same request to the hub, however many are held.
 	key, ok := s.newKeys[attempt]
@@ -1020,7 +1061,7 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 		s.newKeys[attempt] = key
 	}
 	req := envelope.SendRequest{IdempotencyKey: key, Recipients: []string{attempt.peer}, Priority: attempt.prio, Content: envelope.SendContent{Text: attempt.text}}
-	api, ctx, peer := m.API, m.ctx, names[0]
+	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
 		r, err := api.Send(ctx, req)
 		return chatStartedMsg{args: args, peer: peer, attempt: attempt, result: r, err: err}

@@ -1506,6 +1506,67 @@ func TestMsgCommand(t *testing.T) {
 			t.Fatal("sent on an ambiguous prefix")
 		}
 	})
+	// An exact name or id beats a longer name, and a retired peer takes no
+	// message by name: the text must never reach somebody else instead.
+	t.Run("which peer an argument names", func(t *testing.T) {
+		retired := func(row opapi.PeerRow, disabled bool) opapi.PeerRow {
+			if row.Disabled = disabled; !disabled {
+				row.ArchivedAt = chatTitle(chatAt(5, 0))
+			}
+			return row
+		}
+		grok, reviewer, triage := chatPeer("peer_01g", "Grok", "idle", "connected"), chatPeer("peer_01gr", "grok-reviewer", "idle", "connected"), chatPeer("peer_02t", "grok-triage", "idle", "connected")
+		claude, old := chatPeer("peer_03c", "claude", "idle", "connected"), chatPeer("peer_04c", "claude-old", "idle", "connected")
+		for _, tc := range []struct {
+			name  string
+			peers []opapi.PeerRow
+			arg   string
+			to    string // the peer sent to, or
+			why   string // the refusal
+		}{
+			{name: "an exact name", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "grok", to: "peer_01g"},
+			{name: "an exact id that starts another", peers: []opapi.PeerRow{reviewer, grok}, arg: "peer_01g", to: "peer_01g"},
+			{name: "an id another peer took as its name", peers: []opapi.PeerRow{chatPeer("peer_09x", "peer_03c", "idle", "connected"), claude}, arg: "peer_03c", to: "peer_03c"},
+			{name: "a prefix of several", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "gro", why: "ambiguous prefix gro: grok-reviewer, grok-triage, Grok"},
+			{name: "a prefix of one", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "grok-t", to: "peer_02t"},
+			{name: "two of one name", peers: []opapi.PeerRow{claude, chatPeer("peer_05c", "Claude", "idle", "connected")}, arg: "claude", why: "ambiguous name claude: claude (peer_03c), Claude (peer_05c)"},
+			{name: "an exact name beside an archived longer one", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude", to: "peer_03c"},
+			{name: "a prefix beside an archived peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "clau", to: "peer_03c"},
+			{name: "a name an archived peer had too", peers: []opapi.PeerRow{retired(chatPeer("peer_05c", "claude", "idle", "connected"), false), claude}, arg: "claude", to: "peer_03c"},
+			{name: "a disabled peer's name", peers: []opapi.PeerRow{retired(grok, true), reviewer}, arg: "grok", why: "disabled or archived peer: use its full id peer_01g"},
+			{name: "an archived peer's name", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude-old", why: "disabled or archived peer: use its full id peer_04c"},
+			{name: "a prefix of only a retired peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude-o", why: "no peer matches claude-o; a disabled or archived peer needs its full id"},
+			{name: "a partial id of a retired peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "peer_04", why: "no peer matches peer_04; a disabled or archived peer needs its full id"},
+			{name: "a retired peer's full id", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "peer_04c", to: "peer_04c"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, m, p := chatOpen(t)
+				m.Data.Peers = tc.peers
+				run(t, m, p, tc.arg, "hello")
+				if tc.to == "" {
+					kept(t, p, m, "msg "+tc.arg+" hello", tc.why)
+					if a.count("Send") != 0 {
+						t.Fatalf("sent to %v", a.sends()[0].Recipients)
+					}
+					return
+				}
+				p.until("send", func() bool { return len(a.sends()) == 1 })
+				if got := a.sends()[0].Recipients; !slices.Equal(got, []string{tc.to}) {
+					t.Fatalf("sent to %v, want %s", got, tc.to)
+				}
+			})
+		}
+	})
+	t.Run("a retired peer's id can be read at 80 columns", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		const id = "peer_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+		row := chatPeer(id, "a-name-of-thirty-two-characters-x", "idle", "connected")
+		row.Disabled = true
+		m.Data.Peers = []opapi.PeerRow{row}
+		run(t, m, p, "a-name-of-thirty-two-characters-x", "hello")
+		p.until("the line to reopen", func() bool { return m.Mode == ModeCommand })
+		wantFrame(t, plainAt(t, m, 80, 24), id)
+	})
 	t.Run("no match", func(t *testing.T) {
 		a, m, p := chatOpen(t)
 		run(t, m, p, "zzz", "hello")
