@@ -634,6 +634,22 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 			t.Fatalf("thread %q, marks asked %v", m.CurrentThread, chatOf(m).readAsk)
 		}
 	})
+	t.Run("a click that lists Other Threads opens the first", func(t *testing.T) {
+		m := newTestModel(t, newFake(), newClock())
+		m.Tab = tabChat
+		m.Data.Inbox.Me.PeerID = chatOp
+		m.Data.MineKnown, m.Data.OthersKnown = true, true
+		m.Data.Others.Threads = []opapi.ThreadRow{sideThreadRow(chatOther, "elsewhere", []string{chatCodex}, chatAt(7, 0))}
+		chatOf(m).othersOpen = false
+		plainAt(t, m, 140, 42)
+		if m.CurrentThread != "" {
+			t.Fatalf("thread %q opened from a collapsed section", m.CurrentThread)
+		}
+		clickHit(t, m, "other-toggle")
+		if m.CurrentThread != chatOther {
+			t.Fatalf("thread %q, want %q", m.CurrentThread, chatOther)
+		}
+	})
 	t.Run("an idle screen starts nothing", func(t *testing.T) {
 		_, m, p := chatOpen(t)
 		p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })

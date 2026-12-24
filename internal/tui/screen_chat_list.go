@@ -417,7 +417,8 @@ func (s *chatScreen) Click(id string, m *Model) tea.Cmd {
 	switch id {
 	case "other-toggle":
 		s.toggleOthers()
-		return nil
+		// A click skips Update, which opens the first listed thread if none is.
+		return s.sync(m)
 	case "other-more", "other-dash":
 		return s.moreOthers(m)
 	}
