@@ -36,6 +36,10 @@ The text is the same frame Claude Code receives: a trust sentence, reply/ack hin
 
 On a fresh profile, the first run does not dump the backlog. It prints a count and points at `vecnet --net P inbox`. The hook claims and shows deliveries but never acks them; run `vecnet --net P ack <cursor>`.
 
+### Paused profile
+
+The hook stops delivering while its state names a delivery with no record of being displayed, or one still claimed for Codex. The extension then shows the hook's own line, `profile P is paused: …`, as a pi warning before the prompt's run. It appears once per session. It is not stored in the session and the model never sees it. An extension written by an earlier version shows nothing: rerun the installer, then `/reload`. To get the profile going again, follow [Paused profile](claude-code.md#paused-profile) in the Claude Code guide, which covers both reasons.
+
 ### The hook protocol
 
 The extension spawns `vecnet hook --client pi --profile P --event E` without a shell and writes one JSON line on stdin:
@@ -44,7 +48,7 @@ The extension spawns `vecnet hook --client pi --profile P --event E` without a s
 {"event":"user-prompt","session_id":"019a…","session_file":"/home/u/.pi/agent/sessions/…/….jsonl","pid":12345,"mode":"tui"}
 ```
 
-The hook answers `{"additionalContext":"…","admitted":true}` for delivery or `{"additionalContext":"…","admitted":false}` for a refusal notice. An admitted prompt can have empty context; only explicit admission lets the extension inject carried inbox messages. Silent runs print nothing. The hook always exits 0.
+The hook answers `{"additionalContext":"…","admitted":true}` for delivery or `{"additionalContext":"…","admitted":false}` for a refusal notice. An admitted prompt can have empty context; only explicit admission lets the extension inject carried inbox messages. Silent runs print nothing. The hook always exits 0. Diagnostics go to stderr; the extension reads them only for the paused line above and drops the rest.
 
 ## Session identity: `PI_SESSION_ID` and `PI_SESSION_FILE`
 

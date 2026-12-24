@@ -196,7 +196,7 @@ vecnet --net P inbox
 
 ### Paused profile
 
-If the debug log says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with `vecnet --net P inbox` records it. If it is already acked, that command no longer lists it, so start before it instead. `e1.0` comes before every delivery:
+If the hook's stderr (Claude Code's debug log) says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with `vecnet --net P inbox` records it. If it is already acked, that command no longer lists it, so start before it instead. `e1.0` comes before every delivery:
 
 ```sh
 vecnet --net P inbox --since e1.0
