@@ -224,13 +224,17 @@ func (m *Model) viewTop(w int) string {
 		write(th.Fill(theme.Tab).Render("prefs"))
 	}
 	apr, dlq := len(m.Data.Inbox.Approvals), len(m.Data.Inbox.DeadLetters)
+	aprText, dlqText := fmt.Sprintf("apr %d", apr), fmt.Sprintf("dlq %d", dlq)
+	if !m.inboxKnown() { // a zero would read as nothing waiting
+		aprText, dlqText = "apr ?", "dlq ?"
+	}
 	// Display order after the profile: conn, apr, dlq, cuts, clock.
 	// The connection state stays, as it did before the profile took the hub's
 	// old slot. Cuts, the clock, dlq and apr give way first.
 	extras := []string{
 		th.OnBar(theme.Conn(m.Conn)).Render(m.Conn),
-		th.OnBar(theme.Count(apr, theme.Warn)).Render(fmt.Sprintf("apr %d", apr)),
-		th.OnBar(theme.Count(dlq, theme.Error)).Render(fmt.Sprintf("dlq %d", dlq)),
+		th.OnBar(theme.Count(apr, theme.Warn)).Render(aprText),
+		th.OnBar(theme.Count(dlq, theme.Error)).Render(dlqText),
 		muted.Render(fmt.Sprintf("cuts/24h %d", m.Data.Cuts.Total)),
 		th.OnBar(theme.Text).Render(m.HubNow().In(m.loc).Format("15:04:05")),
 	}

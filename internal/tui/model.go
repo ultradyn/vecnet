@@ -259,6 +259,10 @@ func (m *Model) View() tea.View {
 // now. Countdowns use it, because the client's clock may be minutes out.
 func (m *Model) HubNow() time.Time { return m.Now().Add(m.hubOffset) }
 
+// inboxKnown reports whether an inbox has ever loaded. Until then its empty
+// lists and zero counts say nothing. The hub puts now in every snapshot.
+func (m *Model) inboxKnown() bool { return m.Data.Inbox.Now != "" }
+
 // noteHubNow takes the offset from a snapshot received at the client time at.
 // An unreadable now keeps the last good offset.
 func (m *Model) noteHubNow(now string, at time.Time) {

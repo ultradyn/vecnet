@@ -582,7 +582,16 @@ func (s *inboxScreen) View(m *Model, w, h int) string {
 	}
 	listBody := s.viewRows(rows, at, peers, m, leftW-2, listH-2)
 	s.noteListHits(m, rows, leftW, listH, h)
-	list := PaneRich(m.th, inboxTitle(m.th, len(rows), m.Data.Inbox.Unread, counts["APR"], counts["DLQ"]), leftW, listH, true, listBody)
+	title := inboxTitle(m.th, len(rows), m.Data.Inbox.Unread, counts["APR"], counts["DLQ"])
+	if m.Data.Errs["inbox"] != nil {
+		bad := m.th.Fg(theme.Error)
+		if m.inboxKnown() {
+			title = bad.Render("inbox load failed, showing the last data") + PaneTitle(m.th, true).Render(" · ") + title
+		} else {
+			title = bad.Render("inbox load failed")
+		}
+	}
+	list := PaneRich(m.th, title, leftW, listH, true, listBody)
 	events := Pane(m.th, "your event log  GET /v1/events -f · not messages, never replied to", leftW, h-listH, false, s.viewInboxLog(peers, m, leftW-2, h-listH-2))
 	var row *inboxRow
 	if at < len(rows) {
@@ -896,6 +905,8 @@ func inboxDetail(th *theme.Theme, fixed, body []string, h int, where string) []s
 func (s *inboxScreen) viewDetail(row *inboxRow, peers inboxPeers, m *Model, w, h int) string {
 	var lines []string
 	switch {
+	case row == nil && m.Data.Errs["inbox"] != nil:
+		lines = dashFailure(m.th, "inbox", m.Data.Errs["inbox"], w, h, false)
 	case row == nil:
 		lines = []string{m.th.Fg(theme.Muted).Render("nothing waiting on you")}
 	case row.apr != nil:
