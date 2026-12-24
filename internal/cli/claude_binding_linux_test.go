@@ -170,6 +170,22 @@ type claudeTree struct {
 // accepted-from) unix socket.
 func (f *claudeRegFixture) startTree(name string) *claudeTree {
 	f.t.Helper()
+	return f.startTreeUnder(name)
+}
+
+// startNamespacedTree is startTree inside a pid namespace of its own, sharing
+// every file with this one, as a container with the same home does.
+func (f *claudeRegFixture) startNamespacedTree(name string) *claudeTree {
+	f.t.Helper()
+	wrapper := []string{"bwrap", "--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--die-with-parent"}
+	if out, err := exec.Command(wrapper[0], append(wrapper[1:], "true")...).CombinedOutput(); err != nil {
+		f.t.Skipf("cannot make a pid namespace here: %v %s", err, out)
+	}
+	return f.startTreeUnder(name, wrapper...)
+}
+
+func (f *claudeRegFixture) startTreeUnder(name string, wrapper ...string) *claudeTree {
+	f.t.Helper()
 	tr := &claudeTree{f: f, name: name}
 	tr.socket = filepath.Join(f.dir, name+".sock")
 	ln, err := net.Listen("unix", tr.socket)
@@ -195,7 +211,8 @@ func (f *claudeRegFixture) startTree(name string) *claudeTree {
 		f.t.Fatal(err)
 	}
 	identity := filepath.Join(f.dir, name+"-identity.json")
-	tr.cmd = exec.Command(os.Args[0], "-test.run=^TestClaudeHelperProcess$")
+	argv := append(wrapper, os.Args[0], "-test.run=^TestClaudeHelperProcess$")
+	tr.cmd = exec.Command(argv[0], argv[1:]...)
 	tr.cmd.Env = append(os.Environ(), "VECNET_CLAUDE_HELPER_ROLE=claude", "VECNET_CLAUDE_IDENTITY="+identity)
 	var out, errs bytes.Buffer
 	tr.cmd.Stdout, tr.cmd.Stderr = &out, &errs
@@ -613,6 +630,127 @@ func TestClaudeRegistrationHookMakesRoomInFullRegistry(t *testing.T) {
 	f.assertPassive()
 }
 
+// A pid number means nothing in another pid namespace: a live owner looks
+// dead from a container that shares the home, and the other way round.
+func TestClaudeRegistrationKeepsOwnerInAnotherNamespace(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	outer := f.startTree("outer")
+	outer.sessionRecord(outer.pid, "S1", outer.socket)
+	inner := f.startNamespacedTree("inner")
+	inner.sessionRecord(inner.pid, "S2", inner.socket)
+
+	outer.hookRegister(t, "p", "S1", nil)
+	base := f.registryBytes()
+	refuseReg(t, inner.reg(f.scope("p"), inner.root("S2"), nil), "cannot be stolen")
+	// Resuming the owner's conversation in there does not take the row either.
+	resume := inner.root("S1")
+	resume.ConfigRoot = outer.configRoot
+	outer.sessionRecord(inner.pid, "S1", inner.socket)
+	refuseReg(t, inner.reg(f.scope("p"), resume, nil), "previous process fenced")
+	if !bytes.Equal(base, f.registryBytes()) {
+		t.Fatal("a refused takeover rewrote the registry")
+	}
+
+	if err := os.Remove(f.registryPath()); err != nil {
+		t.Fatal(err)
+	}
+	inner.hookRegister(t, "p", "S2", nil)
+	base = f.registryBytes()
+	refuseReg(t, outer.reg(f.scope("p"), outer.root("S1"), nil), "cannot be stolen")
+	if !bytes.Equal(base, f.registryBytes()) {
+		t.Fatal("a refused takeover rewrote the registry")
+	}
+
+	// The initial namespace sees every process, so there the exit is provable.
+	if claudePIDNamespace() == claudeInitialPIDNamespace {
+		inner.kill()
+		deadline := time.Now().Add(20 * time.Second)
+		for !claudeProcessAbsent(inner.pid, inner.start) {
+			if time.Now().After(deadline) {
+				t.Fatal("the exited owner is still reported as present")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		outer.hookRegister(t, "p", "S1", nil)
+		if rows := f.storedRows(t); len(rows) != 1 || rows[0].PID != outer.pid {
+			t.Fatalf("the exited owner kept its row: %+v", rows)
+		}
+	}
+	f.assertPassive()
+}
+
+// A full registry never drops a row whose owner lives in another pid
+// namespace, even when that row is the oldest.
+func TestClaudeRegistrationFullRegistryKeepsOtherNamespaces(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	outer := f.startTree("outer")
+	outer.sessionRecord(outer.pid, "S1", outer.socket)
+	outer.hookRegister(t, "p", "S1", nil)
+	inner := f.startNamespacedTree("inner")
+	inner.sessionRecord(inner.pid, "S2", inner.socket)
+
+	var doc claudeBindingsFile
+	if err := json.Unmarshal(f.registryBytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	filler := claudeFullDocument(t).Bindings[1:]
+	for i := range filler {
+		filler[i].UpdatedAt = time.Now().UTC().Add(time.Hour)
+	}
+	doc.Bindings = append(doc.Bindings, filler...)
+	if err := f.app().writeClaudeBindingsDocument(doc); err != nil {
+		t.Fatal(err)
+	}
+	// The other rows come from an earlier boot, so one of those makes room.
+	inner.hookRegister(t, "r", "S2", nil)
+	rows := f.storedRows(t)
+	if len(rows) != claudeBindingsMax || rows[0].PID != outer.pid || rows[0].SessionID != "S1" {
+		t.Fatalf("a live owner lost its row to another namespace: %+v", rows)
+	}
+	f.assertPassive()
+}
+
+// The rules above without a second namespace, for machines that cannot make
+// one: the generation names the owner's namespace, and any other observer
+// must be able to see every process.
+func TestClaudeProcessFencedAcrossNamespaces(t *testing.T) {
+	self := claudePIDNamespace()
+	if len(self) != 8 {
+		t.Fatalf("this process's pid namespace is unknown: %q", self)
+	}
+	generation, err := claudeGeneration()
+	if err != nil || !claudeToken.MatchString(generation) || !strings.HasSuffix(generation, self) {
+		t.Fatalf("generation %q does not name namespace %s: %v", generation, self, err)
+	}
+	live := claudeBinding{Generation: generation, claudeRoot: claudeRoot{PID: os.Getpid(), ProcessStart: procStart(os.Getpid()), BootID: claudeBootID()}}
+	gone := live
+	gone.ProcessStart = "12"
+	const elsewhere = "0badcafe"
+	foreign := func(b claudeBinding) claudeBinding {
+		b.Generation = b.Generation[:24] + elsewhere
+		return b
+	}
+	rebooted := foreign(live)
+	rebooted.BootID = "01234567-89ab-cdef-0123-456789abcdef"
+	for _, c := range []struct {
+		name, from string
+		row        claudeBinding
+		want       bool
+	}{
+		{"live owner here", self, live, false},
+		{"exited owner here", self, gone, true},
+		{"exited owner, seen from a container", elsewhere, gone, false},
+		{"exited owner, own namespace unknown", "", gone, false},
+		{"live owner elsewhere, seen from the host", claudeInitialPIDNamespace, foreign(live), false},
+		{"exited owner elsewhere, seen from the host", claudeInitialPIDNamespace, foreign(gone), true},
+		{"owner from an earlier boot", elsewhere, rebooted, true},
+	} {
+		if got := claudeProcessFencedFrom(c.from, c.row); got != c.want {
+			t.Errorf("%s: gone=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestClaudeRegistrationFencesResumeAndClear(t *testing.T) {
 	f := newClaudeRegFixture(t)
 	a := f.startTree("a")
@@ -796,10 +934,12 @@ func TestClaudeRegistrationRejectsUnsafeRegistryAndPIDReuse(t *testing.T) {
 	c := f.startTree("c")
 	a.kill()
 	checkUnchanged("dead process", c.reg(f.scope("p"), a.root("S1"), nil), "live")
-	if !claudeProcessFenced(a.pid, a.start, f.boot) {
+	owner := f.storedRows(t)[0]
+	if !claudeProcessFenced(owner) {
 		t.Fatal("dead process was not reported fenced")
 	}
-	if !claudeProcessFenced(a.pid, "424242", f.boot) {
+	owner.PID, owner.ProcessStart = os.Getpid(), "424242"
+	if !claudeProcessFenced(owner) {
 		t.Fatal("reused pid start was not reported fenced")
 	}
 	f.assertPassive()

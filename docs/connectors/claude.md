@@ -34,7 +34,11 @@ mismatched evidence leaves the root `blocked` or unregistered; nothing is
 guessed. The Claude build itself is not checked while build gating is
 parked. A new conversation takes over a recipient's registration only when the
 process that held it is provably gone (pid, start time and boot id); a live or
-unknown owner keeps it. Registration requires the
+unknown owner keeps it. An owner in another pid namespace, such as a container
+that shares your home directory, is unknown to every session except one running
+directly on the host. If a removed container still holds the registration, a
+session on the host can take it over, and so can any session after a reboot.
+Registration requires the
 session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
 legacy path. `CLAUDE_CODE_VERSION` is ignored.

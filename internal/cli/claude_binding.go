@@ -249,12 +249,18 @@ func claudeRootShape(r claudeRoot) error {
 	return nil
 }
 
+// claudeGeneration mints the token that fences later writers. Its last digits
+// name the pid namespace the owner's pid belongs to, where the platform knows
+// one: the row schema is strict, so an older vecnet would refuse the whole
+// document over a new field.
 func claudeGeneration() (string, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(token[:]), nil
+	namespace := claudePIDNamespace()
+	generation := hex.EncodeToString(token[:])
+	return generation[:len(generation)-len(namespace)] + namespace, nil
 }
 
 // claudeBindingKey is the stable opaque local key for one
@@ -699,21 +705,20 @@ func claudeMakeRoom(doc *claudeBindingsFile) error {
 	if len(doc.Bindings) < claudeBindingsMax {
 		return nil
 	}
-	oldest := -1
-	for i, b := range doc.Bindings {
-		if slices.ContainsFunc(doc.Canary, func(c claudeScope) bool { return claudeSameRecipient(c, b.claudeScope) }) ||
-			!claudeProcessFenced(b.PID, b.ProcessStart, b.BootID) {
+	order := make([]int, len(doc.Bindings))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(i, j int) int { return doc.Bindings[i].UpdatedAt.Compare(doc.Bindings[j].UpdatedAt) })
+	for _, i := range order {
+		b := doc.Bindings[i]
+		if slices.ContainsFunc(doc.Canary, func(c claudeScope) bool { return claudeSameRecipient(c, b.claudeScope) }) || !claudeProcessFenced(b) {
 			continue
 		}
-		if oldest < 0 || b.UpdatedAt.Before(doc.Bindings[oldest].UpdatedAt) {
-			oldest = i
-		}
+		doc.Bindings = slices.Delete(doc.Bindings, i, i+1)
+		return nil
 	}
-	if oldest < 0 {
-		return usageErr(fmt.Sprintf("claude registry is full: %d recipients are registered and none can be dropped; exit a Claude session that uses another profile, then try again", claudeBindingsMax))
-	}
-	doc.Bindings = slices.Delete(doc.Bindings, oldest, oldest+1)
-	return nil
+	return usageErr(fmt.Sprintf("claude registry is full: %d recipients are registered and none can be dropped; exit a Claude session that uses another profile, then try again", claudeBindingsMax))
 }
 
 // claudeRegisterTransition applies the ownership rules under the lock.
@@ -797,14 +802,14 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 	case b.ConfigRoot == root.ConfigRoot && b.SessionID == root.SessionID && !sameProcess:
 		// --resume: same conversation, fresh process and endpoint; the old
 		// owner must be fenced first.
-		if !claudeProcessFenced(b.PID, b.ProcessStart, b.BootID) {
-			return claudeBinding{}, "", usageErr("claude resume requires the previous process fenced; it is still live")
+		if !claudeProcessFenced(b) {
+			return claudeBinding{}, "", usageErr("claude resume requires the previous process fenced; it is still live, or cannot be checked from here")
 		}
 		b.claudeRoot = root
 	case b.ConfigRoot != root.ConfigRoot || b.SessionID != root.SessionID:
 		// A new conversation: live or unknown owners keep the recipient.
-		if !claudeProcessFenced(b.PID, b.ProcessStart, b.BootID) {
-			return claudeBinding{}, "", usageErr("claude recipient is already registered through another live root; it cannot be stolen")
+		if !claudeProcessFenced(b) {
+			return claudeBinding{}, "", usageErr("claude recipient is already registered through another root that is live, or cannot be checked from here; it cannot be stolen")
 		}
 		b.claudeScope, b.claudeRoot = scope, root
 	default:
