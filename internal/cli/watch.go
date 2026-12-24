@@ -956,11 +956,12 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 			reason = re.Reason
 		}
 		later, warned := errMoveUnavailable, n.NoticeID
-		if adoptErr != nil || errors.Is(err, errMoveUnsaved) {
+		unread := adoptErr != nil && errors.Is(err, errMoveOvertaken)
+		if unread {
+			reason = adoptErr.Error()
+		}
+		if unread || errors.Is(err, errMoveUnsaved) {
 			later, warned = errMoveUnsaved, n.NoticeID+" unsaved"
-			if !errors.Is(err, errMoveUnsaved) {
-				reason = adoptErr.Error() // the refusal may only mean that another process followed
-			}
 			reason += "; the watch tries again"
 		}
 		transient := later == errMoveUnsaved || re != nil && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")

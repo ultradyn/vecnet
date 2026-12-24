@@ -178,7 +178,7 @@ func (a *app) ensureRelayPin(name string, c *client) {
 
 type relocationError struct {
 	Code, Reason string
-	Err          error // errMoveUnsaved, or nil for a refusal
+	Err          error // errMoveUnsaved, errMoveOvertaken, or nil for any other refusal
 }
 
 func (e *relocationError) Error() string {

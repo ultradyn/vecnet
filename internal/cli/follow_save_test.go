@@ -275,3 +275,39 @@ func TestFollowKeepsPinFoundLater(t *testing.T) {
 		t.Fatalf("config changed: %s", hub)
 	}
 }
+
+// A refusal that no other process can explain ends the watch even when the pins
+// cannot be read: retrying would hide a bad signature.
+func TestWatchRefusalStandsWhenPinsAreBusy(t *testing.T) {
+	h := newMovingHubs(t)
+	bad := h.notice
+	bad.Message = "changed after signing"
+	good := h.notice
+	pins := h.pins(t)
+	// A directory in the place of the lock file fails every lock at once.
+	if err := cliFixtureMkdirAll(pins+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	follow := func(n envelope.HubNotice) error {
+		cfg, err := loadConfig(h.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &watcher{a: &app{ctx: context.Background(), getenv: h.env, stdout: new(bytes.Buffer), stderr: new(bytes.Buffer)}, c: newClient(h.from, "secret"), name: "p", profile: cfg.Profiles["p"]}
+		return w.followNotice(n, false)
+	}
+	var re *relocationError
+	if err := follow(bad); !errors.As(err, &re) || re.Reason != "invalid moving notice signature" {
+		t.Errorf("bad signature: %v", err)
+	}
+	if err := follow(good); !errors.Is(err, errMoveUnsaved) {
+		t.Errorf("busy pins: %v", err)
+	}
+	// Another process followed this notice, which only the pins can tell.
+	if err := writePins(pins, map[string]pinRecord{"p": {Hub: h.to, LastMove: &moveRecord{From: h.from, To: h.to, NoticeID: good.NoticeID, IssuedAt: good.IssuedAt}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := follow(good); !errors.Is(err, errMoveUnsaved) {
+		t.Errorf("overtaken with busy pins: %v", err)
+	}
+}

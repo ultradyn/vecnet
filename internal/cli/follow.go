@@ -34,6 +34,10 @@ func movedNotice(err error) (envelope.HubNotice, bool) {
 // be read or written, or changed meanwhile, so the same follow can succeed later.
 var errMoveUnsaved = errors.New("hub move not saved")
 
+// errMoveOvertaken marks a refusal that another process causes by following the
+// same move first.
+var errMoveOvertaken = errors.New("hub move already made")
+
 var (
 	errPinsChanged     = errors.New("pins changed while verifying")
 	errProfilesChanged = errors.New("profiles changed while verifying")
@@ -49,6 +53,9 @@ func localFileError(err error) bool {
 func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.HubNotice) (string, error) {
 	refuse := func(reason string) (string, error) {
 		return "", &relocationError{Code: "relocation_unverified", Reason: reason}
+	}
+	overtaken := func(reason string) error {
+		return &relocationError{Code: "relocation_unverified", Reason: reason, Err: errMoveOvertaken}
 	}
 	failed := func(err error, reason string) (string, error) {
 		switch {
@@ -121,7 +128,7 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		return e != nil || !issued.After(last)
 	}
 	if replay(records[name]) {
-		return refuse("moving notice was already followed")
+		return "", overtaken("moving notice was already followed")
 	}
 	_, _, err = verifyHub(ctx, next, pin, allow)
 	if err != nil {
@@ -153,11 +160,11 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		edits[name], snapshots[name] = nil, p
 	}
 	if current, ok := snapshots[name]; !ok || current != p {
-		return refuse("profile changed while verifying; retry the command")
+		return "", overtaken("profile changed while verifying; retry the command")
 	}
 	err = a.updatePins(func(current map[string]pinRecord) error {
 		if replay(current[name]) {
-			return fmt.Errorf("moving notice was already followed")
+			return overtaken("moving notice was already followed")
 		}
 		if !reflect.DeepEqual(records, current) {
 			return errPinsChanged
@@ -189,6 +196,9 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		}
 		return nil
 	})
+	if errors.Is(err, errMoveOvertaken) {
+		return "", err
+	}
 	if err != nil {
 		return failed(err, err.Error())
 	}
