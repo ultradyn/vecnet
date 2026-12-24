@@ -296,6 +296,12 @@ func chatSeed() *chatAPI {
 // chatModel opens the chat tab on the real screens, at the shot size.
 func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	t.Helper()
+	return chatStart(t, a, clock, a.threads.Threads[0].Thread.ThreadID)
+}
+
+// chatStart is chatModel on any API whose first listed thread is first.
+func chatStart(t *testing.T, a API, clock *testClock, first string) (*Model, *pump) {
+	t.Helper()
 	m := newTestModel(t, a, clock)
 	p := newPump(t, m)
 	p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
@@ -304,7 +310,6 @@ func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	p.until("live", func() bool { return m.Conn == ConnLive })
 	p.idle()
 	p.press("2")
-	first := a.threads.Threads[0].Thread.ThreadID
 	p.until("first thread", func() bool {
 		st := m.Data.Thread[first]
 		return m.CurrentThread == first && st != nil && !st.Loading
@@ -633,10 +638,16 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 		p.until("the other thread", func() bool { return m.CurrentThread == chatOther && chatOf(m).readTo[chatOther] != "" })
 		arrive(t, a, m, p, "msg_01elsewhere")
 		plainAt(t, m, 140, 42)
-		clickHit(t, m, "thread:"+chatHark)
-		if m.CurrentThread != chatHark || !asked(m) {
-			t.Fatalf("thread %q, marks asked %v", m.CurrentThread, chatOf(m).readAsk)
+		h, ok := hitByID(m, "thread:"+chatHark)
+		if !ok {
+			t.Fatal("the thread is not listed")
 		}
+		// The click loads the thread again, and that load brings the mark.
+		p.send(tea.MouseClickMsg{X: h.x, Y: h.y, Button: tea.MouseLeft})
+		if m.CurrentThread != chatHark || asked(m) {
+			t.Fatalf("thread %q, marks asked %v before the load", m.CurrentThread, chatOf(m).readAsk)
+		}
+		p.until("the mark", func() bool { return chatOf(m).readTo[chatHark] == "msg_01elsewhere" })
 	})
 	t.Run("a click that lists Other Threads opens the first", func(t *testing.T) {
 		m := newTestModel(t, newFake(), newClock())

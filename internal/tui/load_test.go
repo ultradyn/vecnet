@@ -199,3 +199,149 @@ func TestStatusHubMoved(t *testing.T) {
 		refuseFrame(t, frame, "valid profile", "(+1 more)")
 	})
 }
+
+// A reconnect, a cursor reset and ctrl+l reload the thread on screen, not every
+// thread opened in the session. A held one may then be behind: it is marked
+// read only once the load that opening it starts has landed.
+func TestReloadAllLoadsOnlyTheCurrentThread(t *testing.T) {
+	for _, how := range []string{"reconnect", "ctrl+l", "reset"} {
+		t.Run(how, func(t *testing.T) {
+			a := pageSeed(5, 1)
+			status := make(chan string)
+			batch := make(chan opclient.Batch)
+			a.tail = func(ctx context.Context, handle func(opclient.Batch) error, report func(string)) error {
+				report("live")
+				for {
+					select {
+					case s := <-status:
+						report(s)
+					case b := <-batch:
+						if err := handle(b); err != nil {
+							t.Error(err)
+						}
+						report("live")
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+			m, p := newPageModel(t, a, newClock())
+			p.press("]")
+			p.settled()
+			p.press("[")
+			p.settled()
+			held := func() string {
+				msgs := m.Data.Thread[chatOther].Messages
+				return msgs[len(msgs)-1].MessageID
+			}
+			if n := len(m.Data.Thread); n != 2 || chatOf(m).readTo[chatOther] != held() {
+				t.Fatalf("%d threads held, the other read to %q", n, chatOf(m).readTo[chatOther])
+			}
+			a.append(chatOther, 6) // its event is lost in the outage
+			a.reset()
+			switch how {
+			case "reconnect":
+				status <- "offline"
+				p.until("offline", func() bool { return m.Conn == ConnOffline })
+				status <- "live"
+				p.until("live", func() bool { return m.Conn == ConnLive })
+			case "ctrl+l":
+				p.press("ctrl+l")
+			case "reset":
+				batch <- opclient.Batch{Cursor: "e9.1", Reset: true}
+			}
+			p.until("the reload", func() bool { return a.count("Audit") > 0 && a.count("Matrix") > 0 })
+			p.settled()
+			counts, matrix := a.requests()
+			if counts["Thread"] != 1 || counts["History"] != 1 || matrix[0].thread != chatHark {
+				t.Fatalf("requests %v, matrix %v: want one load, of the current thread", counts, matrix)
+			}
+
+			release := a.hold("History")
+			p.press("]")
+			if chatOf(m).readAsk[chatOther] != "" {
+				t.Fatal("asked to mark a thread read before its reload")
+			}
+			p.until("the reload of the held thread", func() bool { return a.count("History") == 2 })
+			p.send(chatWakeMsg{})
+			if got := a.reads(); len(got) != 0 || held() == pageID(6) {
+				t.Fatalf("marked %v read while its reload runs, newest held %s", got, held())
+			}
+			release()
+			p.settled()
+			if got := a.reads(); !slices.Equal(got, []string{chatOther}) || held() != pageID(6) {
+				t.Fatalf("marked %v read, newest held %s", got, held())
+			}
+		})
+	}
+}
+
+// Nothing marks a thread read while the client may be missing messages of it:
+// a load failed, or the tail is away.
+func TestMarkReadWaitsForACompleteLoad(t *testing.T) {
+	// arrive puts a message on the hub while another tab shows, so that the
+	// thread has something to mark when it is on screen again.
+	setup := func(t *testing.T) (*pageAPI, *Model, *pump) {
+		a := pageSeed(5, 1)
+		m, p := newPageModel(t, a, newClock())
+		p.press("3")
+		a.append(chatHark, 6)
+		p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+		p.settled()
+		a.append(chatHark, 7)
+		a.reset()
+		return a, m, p
+	}
+	t.Run("a failed load", func(t *testing.T) {
+		a, _, p := setup(t)
+		a.fail("History", &opclient.Error{Status: 500, Code: "internal", Message: "no"})
+		p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+		p.settled()
+		p.press("2")
+		p.settled()
+		if got := a.reads(); len(got) != 0 {
+			t.Fatalf("marked %v read after a failed load", got)
+		}
+		a.fail("History", nil)
+		p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+		p.settled()
+		if got := a.reads(); len(got) != 1 {
+			t.Fatalf("%d marks once the load has landed", len(got))
+		}
+	})
+	t.Run("the tail away", func(t *testing.T) {
+		a, m, p := setup(t)
+		p.send(tailStatusMsg{status: "offline"})
+		p.press("2")
+		p.settled()
+		if got := a.reads(); len(got) != 0 {
+			t.Fatalf("marked %v read while disconnected", got)
+		}
+		p.send(tailStatusMsg{status: "live"})
+		p.settled()
+		msgs := m.Data.Thread[chatHark].Messages
+		if got := a.reads(); len(got) != 1 || msgs[len(msgs)-1].MessageID != pageID(7) {
+			t.Fatalf("%d marks after the reconnect, newest held %s", len(got), msgs[len(msgs)-1].MessageID)
+		}
+	})
+	t.Run("opened from the inbox", func(t *testing.T) {
+		a, m, p := setup(t)
+		a.mu.Lock()
+		a.inbox.Deliveries = []opapi.InboxDelivery{{DeliveryID: "dly_1", MessageID: pageID(7), ThreadID: chatHark, Sender: chatCodex, Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}
+		a.mu.Unlock()
+		p.send(reloadMsg{tags: []string{"inbox"}})
+		p.settled()
+		p.press("1")
+		release := a.hold("History")
+		p.press("enter")
+		p.until("the load", func() bool { return a.count("History") == 1 })
+		if got := a.reads(); m.CurrentThread != chatHark || m.Tab != tabChat || len(got) != 0 {
+			t.Fatalf("tab %d, thread %q, marked %v read before the thread loaded", m.Tab, m.CurrentThread, got)
+		}
+		release()
+		p.settled()
+		if got := a.reads(); len(got) != 1 {
+			t.Fatalf("%d marks once the thread is loaded", len(got))
+		}
+	})
+}

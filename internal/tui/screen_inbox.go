@@ -344,7 +344,8 @@ func inboxNoResume(health string) string {
 	return "no resume here: it would not help this subscription"
 }
 
-// open shows the item's thread on the chat tab and marks it read.
+// open shows the item's thread on the chat tab, which marks it read once it
+// has loaded.
 func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 	thread := ""
 	switch {
@@ -358,16 +359,7 @@ func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 		m.Toast("a subscription has no thread to open", true)
 		return nil
 	}
-	opened := m.OpenThread(thread)
-	if m.stopped() {
-		return opened
-	}
-	api := m.API
-	action := inboxAction{key: "read:" + thread, verb: "mark read", tags: []string{"inbox", threadPrefix + thread}}
-	return tea.Batch(opened, s.start(action, m, func(ctx context.Context) error {
-		_, err := api.ReadThread(ctx, thread)
-		return err
-	}))
+	return m.OpenThread(thread)
 }
 
 // toggleTarget is Task 14's rule: idle and working swap, and anything else,

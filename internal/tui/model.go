@@ -193,18 +193,21 @@ func (m *Model) Init() tea.Cmd {
 }
 
 // shown is the shell state the chat screen acts on: it opens and marks read the
-// thread on display, and waits for help or the command line to close.
+// thread on display while the tail is live, and waits for help or the command
+// line to close.
 type shown struct {
-	tab         int
-	thread      string
-	mode        Mode
-	help, prefs bool
+	tab               int
+	thread            string
+	mode              Mode
+	help, prefs, live bool
 }
 
-func (m *Model) shown() shown { return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn} }
+func (m *Model) shown() shown {
+	return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn, m.Conn == ConnLive}
+}
 
-// Update routes one message. The keys and clicks that change what is shown
-// reach no other screen, so a change is followed by a chatWakeMsg.
+// Update routes one message. What changes the shell's state reaches no screen
+// by itself, so a change is followed by a chatWakeMsg.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	before := m.shown()
 	cmd := m.route(msg)
@@ -326,7 +329,9 @@ func (m *Model) OpenThread(id string) tea.Cmd {
 	if m.Data.Thread[id] == nil {
 		m.Data.Thread[id] = &ThreadState{Loading: true}
 	}
-	return m.Reload(threadPrefix + id)
+	// Started here, not through Reload: a thread held from before may be
+	// behind, and must not pass for up to date until this load is in.
+	return m.startLoads([]string{threadPrefix + id}, nil)
 }
 
 // quit ends the program and every request and tail it started.

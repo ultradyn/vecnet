@@ -362,7 +362,7 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 		}
 	}
 	st := m.Data.Thread[m.CurrentThread]
-	if st == nil || st.Loading || len(st.Messages) == 0 {
+	if !m.upToDate(m.CurrentThread) || len(st.Messages) == 0 {
 		return nil
 	}
 	id, last := m.CurrentThread, st.Messages[len(st.Messages)-1].MessageID

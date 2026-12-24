@@ -62,7 +62,8 @@ type ThreadState struct {
 	rewind, rewinds int
 }
 
-// TagAll asks Reload for every resource and every opened thread. The other tags
+// TagAll asks Reload for every resource and the current thread. Another opened
+// thread is loaded again when it is next opened. The other tags
 // are resource keys: opapi.Tags' "inbox", "threads", "peers", "notices" and
 // "thread:<id>", and the untagged "subs", "cuts", "health", "audit" and "counters".
 const TagAll = "all"
@@ -130,6 +131,14 @@ func (m *Model) Reload(tags ...string) tea.Cmd {
 	return func() tea.Msg { return reloadMsg{tags: tags} }
 }
 
+// upToDate reports whether an opened thread holds everything the hub has told
+// this client of: its last load landed, no other is running, and the tail is
+// live. The hub's read mark covers the whole thread, so it waits for this.
+func (m *Model) upToDate(id string) bool {
+	key := threadPrefix + id
+	return m.Conn == ConnLive && m.Data.Thread[id] != nil && !m.inflight[key] && m.Data.Errs[key] == nil
+}
+
 // firstLoading reports whether the first load is still open.
 func (m *Model) firstLoading() bool { return len(m.first) > 0 }
 
@@ -164,8 +173,8 @@ func (m *Model) expand(tags []string) []string {
 				add("mine")
 				add("other")
 			}
-			for id := range m.Data.Thread {
-				add(threadPrefix + id)
+			if m.Data.Thread[m.CurrentThread] != nil {
+				add(threadPrefix + m.CurrentThread)
 			}
 		case strings.HasPrefix(tag, threadPrefix):
 			if m.Data.Thread[strings.TrimPrefix(tag, threadPrefix)] != nil {
@@ -387,12 +396,10 @@ func (m *Model) onTick() tea.Cmd {
 	if now.Sub(m.lastSlow) >= m.slowEvery && m.Conn == ConnLive {
 		m.lastSlow = now
 		tags := slices.Clone(slowKeys)
-		for id, st := range m.Data.Thread {
-			if slices.ContainsFunc(st.Messages, func(msg envelope.Message) bool {
-				return slices.ContainsFunc(msg.Attachments, func(att envelope.Attachment) bool { return att.BlobID != "" })
-			}) {
-				tags = append(tags, threadPrefix+id)
-			}
+		if st := m.Data.Thread[m.CurrentThread]; st != nil && slices.ContainsFunc(st.Messages, func(msg envelope.Message) bool {
+			return slices.ContainsFunc(msg.Attachments, func(att envelope.Attachment) bool { return att.BlobID != "" })
+		}) {
+			tags = append(tags, threadPrefix+m.CurrentThread)
 		}
 		for key := range m.Data.Errs {
 			tags = append(tags, key)
@@ -709,9 +716,10 @@ func (m *Model) onTailStatus(status string) tea.Cmd {
 	case "restarting":
 		m.Conn = ConnRestarting
 	}
-	// Coming back refetches what the outage or restart may have hidden.
+	// Coming back refetches what the outage or restart may have hidden. The
+	// loads start here, so upToDate is false from the moment the tail is live.
 	if (prev == ConnOffline || prev == ConnRestarting) && m.Conn == ConnLive {
-		return m.Reload(TagAll)
+		return m.startLoads([]string{TagAll}, nil)
 	}
 	return nil
 }
@@ -755,7 +763,8 @@ func (m *Model) onTailBatch(msg tailBatchMsg) tea.Cmd {
 	}
 	if msg.batch.Reset {
 		// A purged cursor skipped events, reactions among them, which change
-		// held messages in place: every held thread is fetched again whole.
+		// held messages in place: every held thread's next load fetches it
+		// again whole.
 		for id := range m.Data.Thread {
 			m.rewindAll(id)
 		}
