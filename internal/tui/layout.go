@@ -40,6 +40,21 @@ func fit(s string, w int) string {
 	return s
 }
 
+// fitEnd cuts the start of plain text so that its end shows in w cells. A cut
+// inside a two-cell character comes out a cell too wide, so it moves on until
+// the text fits.
+func fitEnd(s string, w int) string {
+	width := lipgloss.Width(s)
+	if width <= w {
+		return s
+	}
+	out := s
+	for cut := width - w + 1; cut <= width && lipgloss.Width(out) > w; cut++ {
+		out = ansi.TruncateLeft(s, cut, "…")
+	}
+	return out
+}
+
 // block makes styled text exactly w by h cells, so a screen cannot push the
 // bars out of place whatever it returns.
 func block(s string, w, h int) string {
@@ -488,7 +503,7 @@ func (m *Model) viewCommandLine(w int) string {
 	case m.confirmQuit:
 		return fit(th.Fg(theme.Warn).Render("quit and lose this draft? y/n"), w)
 	case m.Mode == ModeCommand:
-		return fit(th.Fg(theme.Accent).Render(":")+th.Fg(theme.Text).Render(Clean(m.Input)), w)
+		return fit(th.Fg(theme.Accent).Render(":")+th.Fg(theme.Text).Render(fitEnd(Clean(m.Input), w-1)), w)
 	case m.toast.text != "":
 		if m.toast.bad {
 			return fit(th.Fg(theme.Error).Render(m.toast.text), w)

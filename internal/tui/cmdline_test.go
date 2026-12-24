@@ -530,6 +530,47 @@ func TestCommandPasteKeepsWordsApart(t *testing.T) {
 	}
 }
 
+// The end of a long line stays in view: it is what the operator is typing.
+func TestCommandLineShowsItsEnd(t *testing.T) {
+	last := func(t *testing.T, m *Model, w, h int) string {
+		t.Helper()
+		frame := plainAt(t, m, w, h)
+		assertFrame(t, frame, w, h)
+		lines := strings.Split(frame, "\n")
+		return strings.TrimRight(lines[len(lines)-1], " ")
+	}
+	for _, tc := range []struct{ name, text string }{
+		{"ASCII", "msg codex " + strings.Repeat("alpha beta ", 17) + "ZEBRA"},
+		{"wide", "msg codex " + strings.Repeat("字", 120) + "END"},
+		{"wide, one cell on", "msg codex x" + strings.Repeat("字", 120) + "END"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p, _ := cmdModel(t, newClock())
+			p.press(":")
+			typeText(p, tc.text)
+			for _, size := range [][2]int{{80, 24}, {140, 42}} {
+				line := last(t, m, size[0], size[1])
+				if !strings.HasPrefix(line, ":…") || !strings.HasSuffix(line, tc.text[len(tc.text)-5:]) {
+					t.Errorf("at %d columns the line is %q", size[0], line)
+				}
+			}
+			// One more key shows.
+			p.press("Q")
+			if line := last(t, m, 80, 24); !strings.HasSuffix(line, "Q") {
+				t.Errorf("the key typed last is not shown: %q", line)
+			}
+		})
+	}
+	t.Run("a line that just fits is whole", func(t *testing.T) {
+		m, p, _ := cmdModel(t, newClock())
+		p.press(":")
+		typeText(p, strings.Repeat("x", 79))
+		if line := last(t, m, 80, 24); line != ":"+strings.Repeat("x", 79) {
+			t.Errorf("line %q", line)
+		}
+	})
+}
+
 func TestHelpGolden(t *testing.T) {
 	m, p, _ := cmdModel(t, newClock())
 	p.press("?")
