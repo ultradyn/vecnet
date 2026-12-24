@@ -342,10 +342,7 @@ func TestEnrollmentAcceptsActiveRuntimeOfAnotherBuild(t *testing.T) {
 			writeSetupStatus(t, f)
 			kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.3.0"}, Running: "0.2.9", Active: active}
 			a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return kept }}
-			intent, err := a.prepareLocalEnrollment("p")
-			if err != nil {
-				t.Fatal(err)
-			}
+			intent := prepareEnrollmentFixture(t, a, "p")
 			commitEnrollmentFixture(t, a, intent, "peer_A")
 			got := a.reconcileLocalEnrollment(*intent)
 			if active && got.State != "ready" {
@@ -645,10 +642,7 @@ func TestEnrollmentForMissingDirectoryWaitsForExplicitRepair(t *testing.T) {
 	writeSetupStatus(t, f)
 	runs := 0
 	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localLauncherTasks: func(context.Context) ([]string, error) { return nil, nil }, localRuntime: func(context.Context) error { runs++; return nil }}
-	intent, err := a.prepareLocalEnrollment("p")
-	if err != nil {
-		t.Fatal(err)
-	}
+	intent := prepareEnrollmentFixture(t, a, "p")
 	commitEnrollmentFixture(t, a, intent, "peer_A")
 	if err := os.Chdir(elsewhere); err != nil {
 		t.Fatal(err)
@@ -728,10 +722,7 @@ func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	}
 	enroll := func() []byte {
 		t.Helper()
-		intent, err := a.prepareLocalEnrollment("p")
-		if err != nil {
-			t.Fatal(err)
-		}
+		intent := prepareEnrollmentFixture(t, a, "p")
 		commitEnrollmentFixture(t, a, intent, "peer_A")
 		if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" {
 			t.Fatalf("%#v", got)

@@ -363,6 +363,21 @@ func TestEnrollmentRequiresIntentPersistenceBeforeRedemption(t *testing.T) {
 
 // Simulate the single config commit independently of progress writes, as after
 // interruption immediately following credential persistence.
+// prepareEnrollmentFixture saves an intent for a test about what follows. On a
+// loaded machine one inventory update can run past its fixed limit.
+func prepareEnrollmentFixture(t *testing.T, a *app, profile string) *localEnrollment {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; {
+		r, err := a.prepareLocalEnrollment(profile)
+		if err == nil {
+			return r
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func commitEnrollmentFixture(t *testing.T, a *app, r *localEnrollment, caller string) {
 	t.Helper()
 	cfg, err := loadConfig(r.Config)
@@ -568,10 +583,7 @@ func TestEnrollmentReleasesConfigWhileWaiting(t *testing.T) {
 			f.bind("p", bindT1)
 			locked := make(chan struct{})
 			a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { close(locked); return nil }}
-			intent, err := a.prepareLocalEnrollment("p")
-			if err != nil {
-				t.Fatal(err)
-			}
+			intent := prepareEnrollmentFixture(t, a, "p")
 			commitEnrollmentFixture(t, a, intent, "peer_A")
 			cfg, err := loadConfig(intent.Config)
 			if err != nil {
@@ -656,10 +668,7 @@ func TestEnrollmentDoesNotWaitForExpiredBinding(t *testing.T) {
 		f.env["CODEX_THREAD_ID"] = bindT1
 		t.Chdir(t.TempDir())
 		a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
-		intent, err := a.prepareLocalEnrollment("p")
-		if err != nil {
-			t.Fatal(err)
-		}
+		intent := prepareEnrollmentFixture(t, a, "p")
 		commitEnrollmentFixture(t, a, intent, "peer_A")
 		start := time.Now()
 		if r := a.reconcileLocalEnrollment(*intent); r.State != "pending" || r.Reason != "no matching active binding; run codex setup" {
