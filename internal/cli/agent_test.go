@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -762,7 +763,7 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 		if len(got) != 1 || got[0] != "req-deadline-1" {
 			t.Fatalf("posts = %v, want one attempt with the exposed id", got)
 		}
-		if code == 0 || out.Len() != 0 {
+		if code != 3 || out.Len() != 0 {
 			t.Fatalf("deadline submit: exit %d stdout %q", code, out.String())
 		}
 		errs := errb.String()
@@ -776,6 +777,91 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 		} {
 			if !strings.Contains(errs, want) {
 				t.Fatalf("recovery instructions missing %q\n%s", want, errs)
+			}
+		}
+	})
+
+	// A replay never repeats the one-time invitation, so a submit whose answer
+	// was lost with its connection is left to the operator.
+	t.Run("a connection lost after the submit prints recovery and is not retried", func(t *testing.T) {
+		h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+		var mu sync.Mutex
+		var posted []string
+		h.onAny = func(r *http.Request, w http.ResponseWriter, body []byte) bool {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/agents" {
+				return false
+			}
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			id, _ := payload["request_id"].(string)
+			mu.Lock()
+			posted = append(posted, id)
+			attempt := len(posted)
+			mu.Unlock()
+			if attempt == 1 {
+				panic(http.ErrAbortHandler) // drops the connection without an answer
+			}
+			res := createdResult(payload, "peer_committed", "")
+			res["status"] = "replayed"
+			writeAgentResult(w, http.StatusOK, res)
+			return true
+		}
+		u := agentOperator(t, h.srv.URL)
+		code, out, errs := u.run("agent", "add", "--kind", "session", "--name", "Cut", "--request-id", "req-cut-1")
+		mu.Lock()
+		got := append([]string(nil), posted...)
+		mu.Unlock()
+		if len(got) != 1 || got[0] != "req-cut-1" {
+			t.Fatalf("posts = %v, want one attempt with the exposed id", got)
+		}
+		if code != 3 || out != "" {
+			t.Fatalf("cut submit: exit %d stdout %q", code, out)
+		}
+		for _, want := range []string{"was not answered", "may already be committed", "agent status", "--request-id 'req-cut-1'"} {
+			if !strings.Contains(errs, want) {
+				t.Fatalf("recovery instructions missing %q\n%s", want, errs)
+			}
+		}
+	})
+
+	// A gateway status is retried, and it can follow a commit as well. The
+	// answer is then a replay, which leaves out what the hub shows only once.
+	t.Run("a replay says that the one-time output is gone", func(t *testing.T) {
+		grokbot := []string{"--url", "https://api2.cursor.sh/automations/webhook/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+			"--key-file", writeModeFile(t, "key", "crsr_replayed\n", 0o600)}
+		const newLink = "its one-time link code is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' agent link 'peer_committed'`"
+		for _, tt := range []struct {
+			kind, auth, want string
+			flags            []string
+		}{
+			{"session", "pending", "its one-time invitation is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' peer invite 'peer_committed'`", nil},
+			{"dot", "pending", newLink, nil},
+			{"session", "verified", "", nil}, // already connected
+			{"grokbot", "unlinked", newLink, grokbot},
+			{"grokbot", "verified", "", grokbot},
+			{"grokbot", "unlinked", "", append([]string{"--skip-mcp"}, grokbot...)}, // signs in with a bearer
+		} {
+			h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+			var posts atomic.Int32
+			h.onPost = func(n int, body map[string]any, w http.ResponseWriter) {
+				if posts.Add(1) == 1 {
+					writeHubProblem(w, http.StatusBadGateway, "unavailable", "lost response")
+					return
+				}
+				res := createdResult(body, "peer_committed", "")
+				res["status"], res["auth_state"] = "replayed", tt.auth
+				writeAgentResult(w, http.StatusOK, res)
+			}
+			u := agentOperator(t, h.srv.URL)
+			code, out, errs := u.run(append([]string{"--json", "agent", "add", "--kind", tt.kind, "--name", "Lost"}, tt.flags...)...)
+			if code != 0 || posts.Load() != 2 || !strings.Contains(out, "peer_committed") {
+				t.Fatalf("%s: exit %d after %d posts\n%s\n%s", tt.kind, code, posts.Load(), out, errs)
+			}
+			if tt.want == "" && strings.Contains(errs, "not shown again") || !strings.Contains(errs, tt.want) {
+				t.Errorf("%s, %s: stderr %q, want %q", tt.kind, tt.auth, errs, tt.want)
+			}
+			if len(h.paths("/v1/admin/dot-links")) != 0 {
+				t.Errorf("%s, %s: a replay asked for a link code", tt.kind, tt.auth)
 			}
 		}
 	})

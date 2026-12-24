@@ -157,6 +157,22 @@ try {
     await page.locator('#main').evaluate(el => { el.scrollTop = 0; });
     await shot('pv-success');
 
+    // The Presence section counts its ages every second. Text selected there
+    // stays selected, and a reload leaves focus on a thread link.
+    const age = () => pv.locator('.pv-presence dl [data-live]').first().textContent();
+    await pv.locator('.pv-threads a.tl').first().focus();
+    const link = await page.evaluateHandle(() => document.activeElement);
+    await page.evaluate(() => { const r = document.createRange(); r.selectNodeContents(document.querySelector('.pv-presence dt')); getSelection().removeAllRanges(); getSelection().addRange(r); });
+    const aged = await age(), agedReads = countRequests('/v1/admin/peers');
+    assert((await asPeer('grok', 'POST', '/v1/presence', { state: 'working', at: new Date().toISOString() })).ok, 'presence for another peer');
+    for (const t = Date.now(); await age() === aged || countRequests('/v1/admin/peers') === agedReads;) {
+      assert(Date.now() - t < 60000, 'the Presence ages stopped, or the page did not reload');
+      await page.waitForTimeout(200);
+    }
+    await quiet();
+    assert(await page.evaluate(() => getSelection().toString()) === 'Presence', 'the age tick dropped the selected text');
+    assert(await link.evaluate(el => el === document.activeElement), 'a reload dropped focus from a thread link');
+
     // A peer with a route and delivery trouble (grok-triage).
     await route('#peer/' + id('triage'));
     await pv.locator('.pv-head h1', { hasText: 'grok-triage' }).waitFor();

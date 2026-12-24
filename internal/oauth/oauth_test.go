@@ -64,6 +64,7 @@ type tokens struct {
 	RefreshToken string `json:"refresh_token"`
 	Scope        string `json:"scope"`
 	Error        string `json:"error"`
+	Description  string `json:"error_description"`
 	status       int
 	header       http.Header
 }
@@ -1833,6 +1834,105 @@ func TestLinkCodeEndsPreviousAccount(t *testing.T) {
 	}
 }
 
+// Only a code or refresh token that was really spent is audited as reuse when
+// it is presented again. A newer link code, an archived peer and reuse
+// elsewhere in the family also end unspent ones, and a client that goes on
+// retrying one of those is not a stolen login.
+func TestOnlySpentGrantsAuditedAsReuse(t *testing.T) {
+	const (
+		tries       = 3
+		revokedText = "was revoked; authorize again"
+		spentText   = "was already used"
+	)
+	relink := func(t *testing.T, env *testhub.Env, peer string) {
+		t.Helper()
+		b := newBrowser(t, env)
+		if got := b.exchange(b.code(verifierA, linkCode(t, env, peer)), verifierA); got.status != http.StatusOK {
+			t.Fatalf("relink: %d %s", got.status, got.Error)
+		}
+	}
+	archive := func(t *testing.T, env *testhub.Env, peer string) {
+		t.Helper()
+		if resp, body := env.Do(env.OperatorSecret, "POST", "/v1/admin/peers/"+peer+"/archive", nil); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("archive: %d %s", resp.StatusCode, body)
+		}
+	}
+	rotate := func(t *testing.T, b *browser, rt string) string {
+		t.Helper()
+		got := b.refresh(rt)
+		if got.status != http.StatusOK {
+			t.Fatalf("refresh: %d %s", got.status, got.Error)
+		}
+		return got.RefreshToken
+	}
+	// Each case ends a grant and returns the call that presents it again.
+	for name, c := range map[string]struct {
+		end  func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens
+		rows int
+		text string
+	}{
+		"unspent refresh token, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			relink(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, 0, revokedText},
+		"unspent refresh token, peer archived": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			archive(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, 0, revokedText},
+		"unspent refresh token, family reused": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			latest := rotate(t, b, rt)
+			wantError(t, b.refresh(rt), "invalid_grant")
+			return func() tokens { return b.refresh(latest) }
+		}, 0, revokedText},
+		"unspent code, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			code := b.code(verifierB, "")
+			relink(t, env, peer)
+			return func() tokens { return b.exchange(code, verifierB) }
+		}, 0, revokedText},
+		"spent refresh token": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			rotate(t, b, rt)
+			return func() tokens { return b.refresh(rt) }
+		}, tries, spentText},
+		"spent refresh token, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			rotate(t, b, rt)
+			relink(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, tries, spentText},
+		"spent code, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			code := b.code(verifierB, "")
+			if got := b.exchange(code, verifierB); got.status != http.StatusOK {
+				t.Fatalf("exchange: %d %s", got.status, got.Error)
+			}
+			relink(t, env, peer)
+			return func() tokens { return b.exchange(code, verifierB) }
+		}, tries, spentText},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			b, peer, tok := login(t, env)
+			present := c.end(t, env, b, peer, tok.RefreshToken)
+			audited := func() (n int) {
+				t.Helper()
+				if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'oauth_token_reuse'`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := audited()
+			for range tries {
+				got := present()
+				wantError(t, got, "invalid_grant")
+				if !strings.HasSuffix(got.Description, c.text) {
+					t.Errorf("error_description = %q, want it to end %q", got.Description, c.text)
+				}
+			}
+			if n := audited() - before; n != c.rows {
+				t.Errorf("%d presentations added %d oauth_token_reuse rows, want %d", tries, n, c.rows)
+			}
+		})
+	}
+}
+
 // A token whose row lacks the scope is refused on every call, whatever else
 // about it is good (PROTOCOL §4.5).
 func TestScopeCheckedOnEveryCall(t *testing.T) {
@@ -2151,17 +2251,43 @@ func TestCIMDFetchesCapped(t *testing.T) {
 func TestReturningPrincipalWarnedOfNewClient(t *testing.T) {
 	const warning = "You have not approved this application"
 	env := testhub.Start(t)
-	b, _, _ := login(t, env)
+	b, peer, _ := login(t, env)
 	if _, page := b.authorize(b.query(verifierB)); strings.Contains(page, warning) {
 		t.Fatalf("warned on the client it approved:\n%s", page)
 	}
 	c := &browser{t: t, env: env, client: register(t, env, chatgptRedirect), redirect: chatgptRedirect, cookie: b.cookie}
-	if _, page := c.authorize(c.query(verifierB)); !strings.Contains(page, warning) {
+	_, page := c.authorize(c.query(verifierB))
+	if !strings.Contains(page, warning) {
 		t.Fatalf("no warning for another client:\n%s", page)
 	}
+	// A wrong link code brings the form back, still able to approve the peer
+	// it names, so it still warns.
+	resp, retry := c.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(retry, "That link code is not valid.") || !strings.Contains(retry, peer) {
+		t.Fatalf("retry page: %d\n%s", resp.StatusCode, retry)
+	}
+	if !strings.Contains(retry, warning) {
+		t.Fatalf("no warning on the retry page:\n%s", retry)
+	}
+	// So does the page for a form that showed another peer.
+	first := &browser{t: t, env: env, client: c.client, redirect: chatgptRedirect}
+	_, page = first.authorize(first.query(verifierB))
+	first.cookie = b.cookie
+	resp, changed := first.consent(sealedRequest(t, page), "")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(changed, "The peer this browser would approve changed.") || !strings.Contains(changed, warning) {
+		t.Fatalf("refreshed page: %d\n%s", resp.StatusCode, changed)
+	}
+	_, page = b.authorize(b.query(verifierB))
+	if _, retry := b.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN"); strings.Contains(retry, warning) {
+		t.Fatalf("retry page warned on the client it approved:\n%s", retry)
+	}
 	n := newBrowser(t, env)
-	if _, page := n.authorize(n.query(verifierB)); strings.Contains(page, warning) {
+	_, page = n.authorize(n.query(verifierB))
+	if strings.Contains(page, warning) {
 		t.Fatalf("warned at a first login:\n%s", page)
+	}
+	if _, retry := n.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN"); strings.Contains(retry, warning) {
+		t.Fatalf("retry page warned at a first login:\n%s", retry)
 	}
 }
 

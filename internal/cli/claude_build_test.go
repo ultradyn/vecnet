@@ -125,6 +125,12 @@ func TestClaudeExeDigestsCacheDocument(t *testing.T) {
 		t.Fatalf("seeded lookup failed: %q %v", got, ok)
 	}
 
+	// The stores below must not be skipped because a slow runner needs longer
+	// than the product limit.
+	storeBudget := claudeExeDigestsStoreBudget
+	claudeExeDigestsStoreBudget = 20 * time.Second
+	t.Cleanup(func() { claudeExeDigestsStoreBudget = storeBudget })
+
 	// One more identity evicts the oldest row, never the newer ones.
 	fresh := "99:99:99:99:99"
 	if err := a.claudeExeDigestStore(ctx, fresh, sha(99), time.Now().UTC()); err != nil {

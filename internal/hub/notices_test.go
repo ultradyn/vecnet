@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/hubid"
+	"github.com/XertroV/vecnet/internal/hubnotice"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -337,6 +339,68 @@ func TestNoticeDefaults(t *testing.T) {
 				t.Fatalf("expiry: %s", n.ExpiresAt)
 			}
 		})
+	}
+}
+
+// A client refuses the page of its log that holds a notice with a URL it does
+// not accept, so the hub must not append one (PROTOCOL §21.2).
+func TestPostNoticeRefusesURLsClientsRefuse(t *testing.T) {
+	e := testhub.Start(t)
+	for _, tc := range []struct {
+		name, own, next string // next "" posts a maintenance notice
+		field           string // "" is accepted
+	}{
+		{"https", "https://hub.example", "https://next.example", ""},
+		{"LAN http", "https://hub.example", "http://192.168.1.5:8080", ""},
+		{"public http", "https://hub.example", "http://hub.example.com", "new_url"},
+		{"public http from a LAN hub", "http://127.0.0.1:45752", "http://hub.example.com", "new_url"},
+		{"unspecified", "https://hub.example", "http://0.0.0.0:8080", "new_url"},
+		{"hub on public http", "http://hub.example.com", "", ""},
+		{"hub on public http moves to https", "http://hub.example.com", "https://next.example", ""},
+		{"hub on public http moves to public http", "http://hub.example.com", "http://next.example.com", ""},
+		{"hub on public http moves to an unspecified address", "http://hub.example.com", "http://0.0.0.0:8080", "new_url"},
+		{"hub on the unspecified IPv4 address", "http://0.0.0.0:8080", "", "hub"},
+		{"hub on the unspecified IPv6 address", "http://[::]:8080", "", "hub"},
+		{"hub on an unspecified address moves", "http://0.0.0.0:8080", "https://next.example", "hub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.Hub.Cfg.PublicURL = tc.own
+			r := hub.NoticeRequest{Kind: "maintenance", Message: "hello"}
+			if tc.next != "" {
+				r.Kind, r.NewURL = "moving", tc.next
+			}
+			before := len(noticeEvents(t, e, e.OperatorPeer))
+			n, err := e.Hub.PostNotice(context.Background(), auth.Caller{Kind: "operator"}, r)
+			if tc.field == "" {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				if err := hubnotice.ValidateNotice(n, strings.HasPrefix(tc.own, "http://hub.example.com")); err != nil {
+					t.Fatalf("clients of this hub refuse %+v", n)
+				}
+				return
+			}
+			var api *hub.APIError
+			if !errors.As(err, &api) || api.Status != 422 || api.Code != "invalid_value" || api.Details["field"] != tc.field {
+				t.Fatalf("err = %v, want 422 invalid_value on %s", err, tc.field)
+			}
+			if tc.field == "hub" && !strings.Contains(api.Message, "--public-url") {
+				t.Fatalf("message %q does not name --public-url", api.Message)
+			}
+			if after := len(noticeEvents(t, e, e.OperatorPeer)); after != before {
+				t.Fatalf("a refused notice appended %d events", after-before)
+			}
+		})
+	}
+}
+
+// A relocated hub announces the --relocated-to it was started with, public
+// http included: refusing it would keep the hub from starting (PROTOCOL §21.4).
+func TestEnsureMovingNoticeAcceptsPublicHTTP(t *testing.T) {
+	e := testhub.Start(t)
+	n, err := e.Hub.EnsureMovingNotice(context.Background(), "http://hub.example.com")
+	if err != nil || n.NewURL != "http://hub.example.com" {
+		t.Fatalf("EnsureMovingNotice = %+v, %v", n, err)
 	}
 }
 

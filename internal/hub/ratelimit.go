@@ -19,9 +19,10 @@ const (
 )
 
 // checkRate enforces peerID's per-peer limits at now (PROTOCOL §16.2): the
-// messages it sent in the last 60 s against peers.sends_per_min, and, when
-// the send would create a thread, the threads it created in the last hour
-// against peers.threads_per_hour. Exceeding either is 429 rate_limited.
+// messages it sent, sends loop control refused and reaction changes of the
+// last 60 s against peers.sends_per_min, and, when the send would create a
+// thread, the threads it created in the last hour against
+// peers.threads_per_hour. Exceeding either is 429 rate_limited.
 // details carries limit, max and retry_after_seconds (the HTTP layer adds
 // Retry-After) and message repeats them: the whole seconds until enough of
 // the window's entries age out to admit one more. Windows use the hub clock
@@ -37,9 +38,10 @@ func (h *Hub) checkRate(ctx context.Context, tx *sql.Tx, peerID string, newThrea
 }
 
 // rateVerdict runs the two windows of PROTOCOL §16.2 for actor, a peer or a
-// source, against its limits: messages in the last 60 s, then, when the send
-// would create a thread, threads created in the last hour. what is the scope
-// named in the error message ("per-peer" or "per-source").
+// source, against its limits: stored messages and reaction_ops rows (reaction
+// changes and refused sends) in the last 60 s, then, when the send would
+// create a thread, threads created in the last hour. what is the scope named
+// in the error message ("per-peer" or "per-source").
 func rateVerdict(ctx context.Context, tx *sql.Tx, what, actor string, perMin, perHour int, newThread bool, now time.Time) (*APIError, error) {
 	retry, err := windowRetry(ctx, tx,
 		`SELECT created_at FROM messages WHERE sender = ?1 AND kind != 'reaction' AND created_at > ?2 UNION ALL SELECT at AS created_at FROM reaction_ops WHERE peer_id = ?1 AND at > ?2 ORDER BY created_at`,

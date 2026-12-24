@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -84,6 +87,42 @@ func (h *Hub) prepareNotice(r NoticeRequest) (envelope.HubNotice, error) {
 	return n, nil
 }
 
+// checkNoticeURLs refuses a notice whose hub or new_url clients refuse: such
+// a client reads nothing at or after that event (PROTOCOL §21.2). Clients of a
+// hub on public http have opted in to it, so that hub may name another one.
+// EnsureMovingNotice skips this check: a relocated hub must start with the
+// --relocated-to it was given.
+func checkNoticeURLs(n envelope.HubNotice) error {
+	if unspecifiedHost(n.Hub) {
+		return invalidValue("hub", "the hub's public URL is an unspecified address, which clients cannot use; restart the hub with --public-url set to the address clients use")
+	}
+	if n.NewURL == "" {
+		return nil
+	}
+	if unspecifiedHost(n.NewURL) {
+		return invalidValue("new_url", "new_url is an unspecified address, which clients cannot use; give the new hub's own address")
+	}
+	err := hubid.CheckHubURL(n.NewURL)
+	if errors.Is(err, hubid.ErrPlainHTTP) && errors.Is(hubid.CheckHubURL(n.Hub), hubid.ErrPlainHTTP) {
+		return nil
+	}
+	if err != nil {
+		return invalidValue("new_url", "new_url is plain http on a public host, which clients refuse; use https")
+	}
+	return nil
+}
+
+// unspecifiedHost reports a URL whose host is 0.0.0.0 or ::, which is what a
+// hub listening on every interface calls itself without a --public-url.
+func unspecifiedHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	a, err := netip.ParseAddr(strings.TrimSuffix(u.Hostname(), "."))
+	return err == nil && a.Unmap().IsUnspecified()
+}
+
 // PostNotice atomically replaces the same kind and appends each change to
 // every enabled peer's durable log. Readers wake only after commit.
 func (h *Hub) PostNotice(ctx context.Context, c auth.Caller, r NoticeRequest) (envelope.HubNotice, error) {
@@ -92,6 +131,9 @@ func (h *Hub) PostNotice(ctx context.Context, c auth.Caller, r NoticeRequest) (e
 	}
 	n, err := h.prepareNotice(r)
 	if err != nil {
+		return envelope.HubNotice{}, err
+	}
+	if err := checkNoticeURLs(n); err != nil {
 		return envelope.HubNotice{}, err
 	}
 	err = h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.insertNotice(ctx, tx, n, "operator") })
