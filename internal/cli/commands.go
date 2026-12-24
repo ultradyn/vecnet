@@ -33,6 +33,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/XertroV/vecnet/internal/buildinfo"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/hubnotice"
@@ -195,6 +196,8 @@ admin (operator credential):
        a conflict is not retried, and --confirm-risk names each required risk
   tui                                                 the operator's terminal client
 
+  --version | version                                 print the version
+
 flags may appear anywhere; "--" ends flag parsing, so text that looks like a
 flag is sent as is: vecnet send PEER --wake -- -h
 
@@ -227,6 +230,10 @@ func RunContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	if len(rest) == 0 {
 		fmt.Fprint(stderr, usageText)
 		return exitUsage
+	}
+	if len(rest) == 1 && (rest[0] == "--version" || rest[0] == "version") {
+		fmt.Fprintln(stdout, "vecnet "+buildinfo.Current().Version)
+		return exitOK
 	}
 	return a.exit(a.runCommand(rest))
 }
