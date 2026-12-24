@@ -137,7 +137,7 @@ A session that does not own a bound profile is told once:
 vecnet: profile P's hook belongs to another Claude Code session (bound 2026-11-04 09:30 UTC). If this session is profile P, run: vecnet hook rebind --profile P. Otherwise ignore this.
 ```
 
-**Rebinding.** `vecnet hook rebind --profile P` reads `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in Bash tool processes and which matches the hook's `session_id` ([env vars](https://code.claude.com/docs/en/env-vars)), and binds P to that session at once. Where the variable is missing (older Claude Code, or a plain terminal), it opens a 10-minute window and the next hook run from any session takes P; from a Bash tool, that is the same session's `PostToolUse` hook. It refuses when the session's own `VECNET_PROFILE` names another profile.
+**Rebinding.** `vecnet hook rebind --profile P` reads `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in Bash tool processes and which matches the hook's `session_id` ([env vars](https://code.claude.com/docs/en/env-vars)), and binds P to that session at once. Where the variable is missing (older Claude Code, or a plain terminal), it opens a 10-minute window and the next hook run from any session takes P; from a Bash tool, that is the same session's `PostToolUse` hook. It refuses when the session's own `VECNET_PROFILE` names another profile. In a Claude Code session started from a Codex shell, add `--client claude`, as the hook's notice there does.
 
 Only a session's own prompt binds a profile: tool hooks, which subagents and workflow agents also fire (some under their own session id), never bind and stay silent when refused, and notices appear only on prompts. Once bound, a profile moves only by `vecnet hook rebind`, or after its Claude Code process has exited; no other session's hook can unbind it. The binding lives in `state/<profile>+session.json`, so an older vecnet still running (an old `watch --for-monitor`, say) cannot erase it.
 
@@ -177,7 +177,7 @@ The hook's state remembers the hub and the authenticated peer it was built for. 
 
 Peer text is flattened and HTML-escaped; everything in the wrapper remains untrusted data (§13.9, §14 invariant 2).
 
-Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
+Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). It acks nothing while deliveries counted by the first-run summary are still unread: read them with `vecnet --net P inbox`, or ack them, and it starts on a later turn. Before its first ack it checks every event after the last ack. With 500 or more it cannot, and says so on stderr: read them with `vecnet --net P inbox`, ack the last cursor printed, and repeat while the line comes back. When it stops, run `vecnet --net P inbox` once more: after a very long backlog the profile may have dropped the display records of its latest deliveries, and `--auto-ack` then stays off without saying so. Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
 
 ```sh
 vecnet --net P inbox
@@ -193,6 +193,30 @@ Start by reading the inbox with the same profile (§13.9):
 ```sh
 vecnet --net P inbox
 ```
+
+### Paused profile
+
+If the hook's stderr (Claude Code's debug log) says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with `vecnet --net P inbox` records it. If it is already acked, that command no longer lists it, so start before it instead. `e1.0` comes before every delivery:
+
+```sh
+vecnet --net P inbox --since e1.0
+```
+
+One call prints at most 500 events, oldest first. If the delivery is not among them, repeat with the last cursor printed until it appears:
+
+```sh
+vecnet --net P inbox --since e1.500
+```
+
+Every delivery these commands print counts as displayed, so the hook will not give it to the agent, and `--auto-ack` may ack it. Let the agent run them where it can, or tell it about the messages it has not seen. The next hook run then delivers whatever was not printed.
+
+If the line comes back with another delivery, carry on from the last cursor printed instead of starting at `e1.0` again.
+
+If the hub answers `cursor_purged` to `e1.0`, it has dropped its oldest events. `vecnet --net P watch --since e1.0` names the oldest cursor it still keeps (`cursor_purged: resuming from …`). Stop the watch and start `inbox --since` from that cursor. If the delivery does not appear by the end of the log, the hub no longer keeps it. In that case, and if the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
+
+If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead.
+
+### Budget, state and lock
 
 The hook exits 0 after dispatch even on bad configuration, a hub failure, a busy lock or its 1.5-second budget expiring. That single budget covers configuration, lock acquisition, polls, the state write and any optional ack. Diagnostics go to stderr, which Claude Code keeps in its debug log. An unwritable config directory makes the hook silent; watch fails open and prints (§13.9).
 

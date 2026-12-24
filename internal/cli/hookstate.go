@@ -43,7 +43,11 @@ type hookState struct {
 	PollCursor string      `json:"poll_cursor,omitempty"`
 	Shown      []string    `json:"shown"`
 	// Displayed is positive output/receipt proof. Shown may be only a reservation.
-	Displayed        []string  `json:"displayed,omitempty"`
+	Displayed []string `json:"displayed,omitempty"`
+	// BacklogClear is proof that no undisplayed delivery lies between the hub's
+	// acked cursor and PollCursor, so --auto-ack may ack. Absent, as in a state
+	// written before this field, means not proved.
+	BacklogClear     bool      `json:"backlog_clear,omitempty"`
 	LastPostToolPoll time.Time `json:"last_post_tool_poll,omitzero"`
 	hookBinding      `json:"-"`
 }
@@ -89,8 +93,14 @@ func (s *hookState) recordDisplay(deliveryID string) {
 	}
 	s.Displayed = slices.DeleteFunc(s.Displayed, func(id string) bool { return id == deliveryID })
 	s.Displayed = append(s.Displayed, deliveryID)
-	if len(s.Displayed) > shownWindow {
-		s.Displayed = s.Displayed[len(s.Displayed)-shownWindow:]
+	if n := len(s.Displayed) - shownWindow; n > 0 {
+		// A dropped id left in Shown would read as reserved but never printed,
+		// which stops the hook for good. One still claimed must stay.
+		dropped := s.Displayed[:n]
+		s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool {
+			return slices.Contains(dropped, id) && !slices.ContainsFunc(s.Claims, func(r claimRef) bool { return r.ID == id })
+		})
+		s.Displayed = s.Displayed[n:]
 	}
 }
 
@@ -266,7 +276,7 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "last_post_tool_poll"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -377,6 +387,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.PollCursor, s.Shown, s.Caller, s.Cred = "", nil, "", ""
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
+		s.BacklogClear = false
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {
@@ -399,8 +410,9 @@ func (a *app) resolveIdentity(c *client, s *hookState) hookIdentity {
 	return id
 }
 
-// whoami is the authenticated subject: the peer id, or the principal id for
-// a principal credential; "" when the hub cannot say (PROTOCOL §2.10).
+// whoami is the authenticated subject: the peer id, the principal id for a
+// principal credential, or monitorOperatorCaller for the operator, who has no
+// id; "" when the hub cannot say (PROTOCOL §2.10).
 func (a *app) whoami(c *client) string {
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
 	defer cancel()
@@ -413,7 +425,9 @@ func (a *app) whoami(c *client) string {
 		return ""
 	}
 	subject := me.PrincipalID
-	if me.Kind == "peer" {
+	if me.Kind == "operator" {
+		return monitorOperatorCaller
+	} else if me.Kind == "peer" {
 		subject = me.PeerID
 	} else if me.Kind != "principal" {
 		return ""

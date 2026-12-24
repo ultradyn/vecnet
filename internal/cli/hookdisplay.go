@@ -15,7 +15,7 @@ import (
 var errDisplayDeferred = errors.New("monitor display deferred")
 var hookCredentialPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
-// This monitor-only subject is outside hookID's peer/principal grammar.
+// The operator's subject is outside hookID's peer/principal grammar.
 const monitorOperatorCaller = "role:operator"
 
 // displayState runs inside update's lock. update deliberately recovers broken

@@ -14,9 +14,6 @@ import (
 // next hook run from any session takes the binding; from Bash that is the
 // same session's PostToolUse right after this command.
 func (a *app) cmdHookRebind(args []string) error {
-	if isCodexEnvironment(a.getenv) {
-		return usageErr("Codex does not use next-hook rebind; use vecnet codex bind with an exact thread and --expect-generation for an ownership handoff")
-	}
 	o, err := parseFlags("hook rebind", args, map[string]flagKind{"profile": strFlag, "client": strFlag})
 	if err != nil {
 		return err
@@ -30,6 +27,16 @@ func (a *app) cmdHookRebind(args []string) error {
 	// take the window and record its process identity.
 	session := hookSession(a.getenv("CLAUDE_CODE_SESSION_ID"))
 	piSession := hookSession(a.getenv("PI_SESSION_ID"))
+	// A client started from a Codex shell inherits its variables, so only a
+	// named client is taken at its word, and only for its own session.
+	if isCodexEnvironment(a.getenv) {
+		switch {
+		case o.str("client") == "":
+			return usageErr("Codex does not use next-hook rebind; use vecnet codex bind with an exact thread and --expect-generation for an ownership handoff. In a Claude Code or pi session started from a Codex shell, add --client claude or --client pi")
+		case o.str("client") == "claude" && session == "":
+			return usageErr("hook rebind --client claude: CLAUDE_CODE_SESSION_ID is not set; run from the Claude Code session's Bash tool")
+		}
+	}
 	switch o.str("client") {
 	case "pi":
 		if piSession == "" {
