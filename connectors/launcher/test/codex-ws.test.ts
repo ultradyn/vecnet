@@ -182,6 +182,31 @@ test('messages over maxMessageBytes close the connection', { timeout: 5000 }, as
   }
 });
 
+// Counted copies, not a time limit: the old cost only showed on large pages.
+test('receiving a large message copies each byte a fixed number of times', { timeout: 20000 }, async t => {
+  const size = 16 * 1024 * 1024, s = await wireServer(t), c = await connectUnixWebSocket(s.path, { ...opts, maxMessageBytes: size }); t.after(() => c.close());
+  const q = messages(c), bytes = Buffer.concat([frame(1, Buffer.alloc(size, 120)), frame(1, 'after')]);
+  let copied = 0; const concat = Buffer.concat;
+  t.mock.method(Buffer, 'concat', (list: readonly Uint8Array[], total?: number) => { const out = concat(list, total); copied += out.length; return out; });
+  s.write(bytes);
+  assert.equal((await q.next()).length, size); assert.equal(await q.next(), 'after');
+  assert.ok(copied < 3 * size, `copied ${(copied / size).toFixed(1)} times the message`);
+});
+
+test('an oversized message can be skipped without closing', { timeout: 5000 }, async t => {
+  const s = await wireServer(t), starts: string[] = [];
+  const c = await connectUnixWebSocket(s.path, { ...opts, maxMessageBytes: 1000, skipOversized: start => { starts.push(start); return !start.startsWith('stop'); } }); t.after(() => c.close());
+  const q = messages(c), end = closed(c);
+  const big = frame(1, 'one' + 'x'.repeat(200_000));
+  s.write(big.subarray(0, 5)); s.write(big.subarray(5, 70_000)); s.write(Buffer.concat([big.subarray(70_000), frame(1, 'next')]));
+  assert.equal(await q.next(), 'next');
+  // The limit is passed by a later fragment, with a ping between the rest.
+  s.write(Buffer.concat([frame(1, 'two' + 'y'.repeat(900), false), frame(0, 'y'.repeat(900), false), frame(9, 'alive'), frame(0, 'y'), frame(1, 'last')]));
+  assert.equal(await q.next(), 'last'); assert.equal((await s.frames.next()).data.toString(), 'alive');
+  assert.deepEqual(starts.map(x => x.slice(0, 4)), ['onex', 'twoy']); assert.ok(starts.every(x => x.length <= 256));
+  s.write(frame(1, 'stop' + 'z'.repeat(2000))); assert.match(await end, /maxMessageBytes/);
+});
+
 test('fake unloads 60 s after its last subscriber leaves', { timeout: 5000 }, async t => {
   const { f, r, clock } = await fake(t);
   f.setThread({ id: 't', status: { type: 'idle' } }); f.attachOther('t');

@@ -53,6 +53,7 @@ const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && 
 const timeout = 5000, blockedMs = 600_000;
 /** Codex's own code for "Server overloaded; retry later." */
 const overloaded = -32001;
+const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 
 /** One serial delivery lane. Only Go renders peer input and claims delivery ids. */
 export function createEngine(b: Binding, d: EngineDeps): Engine {
@@ -86,6 +87,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
   let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, warmCheck: { cancel(): void } | undefined;
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
+  let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0;
   const completionRows = new Set<string>();
@@ -93,7 +95,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const receiptClears = new Map<string, { row: InflightRow; confirmed: boolean }>();
   let settlementRetry: { cancel(): void } | undefined, settlementRetryIndex = 0;
   const children = new Set<ChildProcess>();
-  const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>();
+  const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>(), unreadable = new Set<string>();
   const receipts = new Set<string>(), waitingRetry = new Map<string, Batch>(), waitForIdle = new Set<string>();
   const blockedRequests = new Map<string | number, { method: string; at: number; logged: boolean }>();
   let waitingSince: number | undefined, blockedLogged = false;
@@ -190,7 +192,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       } catch (e) { scheduleSettlementRetry(); throw e; }
     }
     kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key);
+    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key); scanRetryIndex = 0;
     const pending = receiptClears.get(r.key);
     if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
     settlementProofs.delete(r.key);
@@ -343,6 +345,20 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(historyRetryIndex++, 4)];
     historyRetry = clock.timer(ms, () => { historyRetry = undefined; enqueue(push); });
   }
+  /** A failed history read proves nothing, so the row stays unresolved. These
+   * reads can be tens of megabytes: repeat them after minutes, not seconds. */
+  function scheduleScanRetry() {
+    if (!running || scanRetry) return;
+    const minutes = [1, 2, 4, 8, 15][Math.min(scanRetryIndex++, 4)];
+    scanRetry = clock.timer(minutes * 60_000, () => {
+      scanRetry = undefined;
+      enqueue(async () => {
+        if (!rpc || !rootVerified) return;
+        for (const r of rows()) if (r.state === 'unresolved' && !waitingRetry.has(r.key)) await scan(r);
+        await verifyWatch(); arm(0);
+      });
+    });
+  }
   function scheduleWarmCheck(ms = Math.max(1, resumeAt + 2001 - clock.now())) {
     if (!running || warmCheck) return;
     warmCheck = clock.timer(ms, () => {
@@ -459,6 +475,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         await recoverClaims();
         if (!running) return;
         for (const r of rows()) if (!waitingRetry.has(r.key) && (completionRows.has(r.key) || r.state === 'unresolved')) {
+          if (unreadable.has(r.key)) { completionRows.delete(r.key); continue; } // Left to the slower scan retry.
           completionRows.add(r.key);
           await scan(r); // Only existing history/receipt proof permits settlement.
           if (!running) return;
@@ -589,10 +606,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
-    let cursor: string | undefined, reached = false, inProgress = false;
+    let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
+    const page = () => call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
     try {
-      for (let page = 0; page < 20; page++) {
-        const result = await call('thread/turns/list', buildTurnsPage(b.threadId, cursor));
+      for (let turns = 0; turns < 100; turns += limit) {
+        // Turns that are too large together may each fit alone.
+        const result = await page().catch(e => { if (limit === 1 || !tooLarge(e)) throw e; limit = 1; return page(); });
         // A subscription receipt can settle this row while the scan awaits I/O.
         if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
         if (!Array.isArray(result.data)) break;
@@ -611,7 +630,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (typeof result.nextCursor !== 'string') break;
         cursor = result.nextCursor;
       }
-    } catch { /* A partial scan never proves absence. */ }
+      unreadable.delete(r.key); scanRetryIndex = 0;
+    } catch (e) { // A partial scan never proves absence.
+      if (tooLarge(e) && !unreadable.has(r.key)) { unreadable.add(r.key); log.warn('codex_history_too_large', { threadId: b.threadId }); }
+      if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.
+    }
     if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
     if (reached && !inProgress) { await releaseInflight(r); return; }
     r.state = 'unresolved'; write(r);
@@ -909,13 +932,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
-      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel();
+      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel();
       cancelCompletionRecovery();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.

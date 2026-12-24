@@ -30,6 +30,15 @@ legacy/mismatched rows are quarantined instead of released through a replacement
 profile. An uncertain send is reconciled against exact-thread receipts before
 retry. Accepted, presented, processed and acknowledged are distinct states.
 
+A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
+and then every 15 seconds. This covers a hub that cannot answer, a guard that
+fails while ownership is unchanged, and a send Codex rejects. Codex's overload
+error is retried until it clears; any other rejection gets three retries and then
+waits for the next message or status change. Only a hub answer that names another
+identity disables the binding. When history is too large to read, an uncertain
+send stays unresolved, the connection stays open, and the read is repeated after
+1, 2, 4, 8 and then every 15 minutes.
+
 `hook --release` reports both `released` and `remaining`. An accepted claim with
 `remaining > 0` retains its recovery rows; `released: 0` alone does not prove
 cleanup. `remaining: 0` confirms cleanup even after a crash between the release
@@ -77,9 +86,9 @@ On 2026-11-15, read-only probes of Codex `0.169.0` passed initialization,
 exact-root reads and summary-history reads through both adapters. A disposable
 root also passed resume-policy validation, untrusted model-context delivery,
 turn completion and exact client-message receipt recovery. These checks do not
-cover every launcher mode or the full enrollment path. Full history remains
-bounded by the existing 4 MiB transport limit: one existing root's latest full
-turn exceeded 27 MB and could not be read through that limit.
+cover every launcher mode or the full enrollment path. One existing root's latest
+full turn exceeded 27 MB. Receipt recovery reads full turns and accepts replies up
+to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
 
 ## Lifecycle and limits
 

@@ -522,6 +522,59 @@ for (const stage of ['claiming:', 'inflight:']) test(`a wake released because th
   assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+const MiB = 1024 * 1024, fullReads = (h: RecoveryHarness) => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as any).itemsView === 'full');
+/** An accepted start whose receipt was missed, then one more turn with this much output. */
+async function missedReceipt(h: RecoveryHarness, outputs: number[]) {
+  h.fake.withholdNextItem(); await h.wake(); assert.equal(h.sends().length, 1);
+  const key = h.rows()[0].key; h.disconnect(); await h.sync();
+  h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  for (const bytes of outputs) { h.fake.addTurns(threadId, 1); h.fake.setOutput(threadId, bytes); }
+}
+
+test('a receipt behind a 5 MiB turn is found after a reconnect', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); await missedReceipt(h, [5 * MiB]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 2); assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+  assert.equal(h.opens, opens + 1, 'one reconnect is enough'); assert.equal(h.releases().length, 0);
+});
+
+test('a steer into a 5 MiB turn is recovered by a restarted connector', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const key = h.rows()[0].key;
+  await h.engine.stop(); h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1); h.fake.setOutput(threadId, 5 * MiB);
+  const opens = h.opens; await h.restart();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer', 'turn/steer']); assert.equal(h.opens, opens + 1);
+});
+
+test('a history page over the transport limit is read one turn at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [MiB / 2, MiB / 2, MiB / 2]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.deepEqual(fullReads(h).map(r => (r.params as any).limit), [5, 1, 1, 1, 1]);
+  assert.equal(h.rows().length, 0); assert.equal(h.opens, opens + 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a turn too large to read keeps the connection and the unresolved row, and is retried slowly', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [2 * MiB]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.equal(h.engine.state(), 'ready'); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.equal(h.engine.state(), 'ready'); assert.equal(h.opens, opens + 1, 'the connection is kept');
+  assert.equal(h.rows()[0].state, 'unresolved'); assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 0);
+  // Each scan asks for five turns, then one: at once, then after 1, 2, 4, 8 and 15 minutes.
+  assert.ok(fullReads(h).length <= 12, `got ${fullReads(h).length} full reads in 30 minutes`);
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_delivery_unresolved').length, 1);
+  h.fake.setOutput(threadId, 1024); for (let i = 0; i < 16; i++) await h.tick(minute);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(h.sends().length, 2, 'the waiting wake is sent once the receipt is found');
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
 test('launcher binding can ensure a thread after a closed broadcast', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let ensures = 0;
   const h = await harness(t, { binding: { origin: 'launcher', attended: true } });

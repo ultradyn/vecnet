@@ -30,7 +30,8 @@ test('F2 terminal-only completion drains queued wake_idle exactly once after an 
           receipts: receiptSettles(h).length,
           attempt: rows[0] && existsSync(h.plan.trace + '.pending') ? JSON.parse(readFileSync(h.plan.trace + '.pending', 'utf8')).attempt : undefined };
       }
-      const result = await rpc.call<T>(method, params, ms);
+      // The engine does not ask for turns; this test also checks them.
+      const result = await rpc.call<T>(method, method === 'thread/read' ? { ...params as object, includeTurns: true } : params, ms);
       if (method === 'thread/read') {
         const thread = (result as { thread: { status: unknown; turns: { status: string }[] } }).thread;
         reads.push({ status: thread.status, terminal: thread.turns.at(-1)?.status }); order.push('read');

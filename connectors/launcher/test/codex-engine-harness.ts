@@ -47,7 +47,7 @@ function parseTraceRecords(text: string): TraceRecord[] {
 }
 
 type Item = { id: string; priority: string; value?: string };
-async function harness(t: TestContext, options: { binding?: Partial<Binding>; status?: unknown; wrap?: (rpc: CodexRpc) => CodexRpc; seed?: InflightRow; claiming?: string; unreachable?: boolean; refusedVersion?: boolean; releaseFailure?: boolean; history?: number; coldResumeIdleDelayMs?: number; source?: unknown; authority?: Partial<Owner>; legacySeed?: boolean; verifyFailure?: boolean; parentThreadId?: string | null; homeAlias?: boolean } = {}) {
+async function harness(t: TestContext, options: { binding?: Partial<Binding>; status?: unknown; wrap?: (rpc: CodexRpc) => CodexRpc; seed?: InflightRow; claiming?: string; unreachable?: boolean; refusedVersion?: boolean; releaseFailure?: boolean; history?: number; coldResumeIdleDelayMs?: number; source?: unknown; authority?: Partial<Owner>; legacySeed?: boolean; verifyFailure?: boolean; parentThreadId?: string | null; homeAlias?: boolean; maxMessageBytes?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'vn-e-')), clock = fakeClock(), log = memoryLog();
   let activity = 0, pendingRpcs = 0, pendingHooks = 0, watchArms = 0;
   const timer = clock.timer;
@@ -97,7 +97,7 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   let opens = 0, current: CodexRpc | undefined;
   const deps: EngineDeps = { clock, log, kv, vecnetBin: bin, env, euid: (process.geteuid?.() ?? -1), debounceMs: 1, minGapMs: 5,
     openRpc: async o => { opens++; if (options.unreachable) throw new CodexRpcError(-1, 'unreachable');
-      const rpc = await openCodexRpc(o); current = rpc;
+      const rpc = await openCodexRpc({ ...o, ...(options.maxMessageBytes ? { maxMessageBytes: options.maxMessageBytes } : {}) }); current = rpc;
       const observed: CodexRpc = { ...rpc,
         async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
           pendingRpcs++; activity++;
