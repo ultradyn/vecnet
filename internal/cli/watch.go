@@ -1112,8 +1112,16 @@ func (w *watcher) stream() error {
 	if resume {
 		req.Header.Set("Last-Event-ID", w.cursor)
 	}
+	// The silence limit covers the wait for headers too: a proxy can hold the
+	// request without answering it. The client has no timeout of its own,
+	// because that would also cut a live stream.
+	headers := time.AfterFunc(watchSilence, cancel)
 	resp, err := w.c.send(req)
+	headers.Stop()
 	if err != nil {
+		if ctx.Err() != nil && w.a.ctx.Err() == nil {
+			return fmt.Errorf("the hub did not answer the event stream request within %v", watchSilence)
+		}
 		return err
 	}
 	defer func() { cancel(); resp.Body.Close() }()
