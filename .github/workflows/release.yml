@@ -79,6 +79,9 @@ jobs:
         id: go-cache
         uses: actions/cache/restore@v4
         timeout-minutes: 1
+        env:
+          # Give up on a stalled download after 15 s per 128 MiB and compile cold.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '0.25'
         with:
           path: |
             ${{ runner.temp }}/ci-go-cache/build
@@ -239,6 +242,9 @@ jobs:
         id: go-cache
         uses: actions/cache/restore@v4
         timeout-minutes: 1
+        env:
+          # Give up on a stalled download after 15 s per 128 MiB and compile cold.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '0.25'
         with:
           path: |
             ${{ runner.temp }}/ci-go-cache/build

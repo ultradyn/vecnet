@@ -333,6 +333,12 @@ every cold dependency and compilation stage. Reuse replaces no build, compile,
 discovery or native execution command. Strict overall <300s and every-step <60s
 acceptance, including restores, remains mandatory for warm and cold runs.
 
+A restore that fails logs a warning, and the job compiles everything. A stalled
+download used to hang until the 60s step guard failed the run, because the
+action waits 10 minutes by default. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give
+up after 15s for each 128 MiB part, also with a warning. That run is then slower
+than a cold one by those seconds and must still meet both limits.
+
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
 and reaped on early success/failure, deadline or cancellation. Windows creates

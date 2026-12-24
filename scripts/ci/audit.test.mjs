@@ -246,3 +246,14 @@ test('each Go cache is built from nothing, saved once, and holds no vecnet packa
  assert.equal(field(proof,'key'),field(steps[save],'key'));
  assert.equal(field(proof,'fail-on-cache-miss'),'true');
 });
+
+test('a stalled Go cache download is given up in time to compile without it',()=>{
+ const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('uses: actions/cache/restore@'));
+ assert.equal(steps.length,2);
+ for(const step of steps){
+  const seconds=60*Number(field(step,'SEGMENT_DOWNLOAD_TIMEOUT_MINS')?.replaceAll("'",''));
+  // The limit is per 128 MiB, and the largest entry so far, 308 MB, has three parts.
+  assert.ok(seconds>=10&&3*seconds<=50,`${seconds}s per part must leave time to unpack within the 60s step`);
+  assert.equal(field(step,'timeout-minutes'),'1');
+ }
+});
