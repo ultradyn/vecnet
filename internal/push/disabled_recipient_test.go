@@ -18,8 +18,8 @@ func (f *fixture) coordinate() {
 	}
 }
 
-// An operator who disables or archives a peer stops its host from receiving
-// message bodies, whichever claim query serves its route (PROTOCOL §3.6).
+// The host of a disabled or archived peer must not receive message bodies,
+// whichever claim query serves its route (PROTOCOL §3.6).
 func TestPushHeldForDisabledRecipient(t *testing.T) {
 	routes := map[string]func(t *testing.T, f *fixture){
 		"http":                       func(t *testing.T, f *fixture) { f.addRoute(always(200)) },

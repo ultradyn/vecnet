@@ -34,8 +34,8 @@ func coverGrokbotFollowers(ctx context.Context, tx *sql.Tx, route, recipient, re
 const earlierPushPending = `EXISTS(SELECT 1 FROM deliveries p WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
  AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)`
 
-// recipientEnabled keeps d queued while an operator has its recipient disabled or
-// archived (PROTOCOL §3.6). Enabling an archived peer clears only disabled.
+// recipientEnabled keeps d queued while its recipient is disabled or archived
+// (PROTOCOL §3.6). Enabling an archived peer clears only disabled.
 const recipientEnabled = `EXISTS(SELECT 1 FROM peers q WHERE q.peer_id=d.recipient AND q.disabled=0 AND q.archived_at IS NULL)`
 
 // Candidate discovery includes held opted-in arrivals for attachment, but only
