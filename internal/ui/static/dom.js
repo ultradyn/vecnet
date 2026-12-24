@@ -96,7 +96,9 @@ export function idText(id, cls) {
 
 // copyText puts text on the clipboard. The async Clipboard API needs a secure
 // context, and a hub on the LAN is plain http, so a hidden textarea and
-// execCommand stand in. Focus goes back where it was.
+// execCommand stand in. An open dialog leaves the rest of the page inert, so
+// the textarea goes inside it. execCommand answers true with nothing selected,
+// so the copy counts only if the textarea took focus. Focus goes back after.
 export async function copyText(text) {
   try {
     if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
@@ -107,10 +109,12 @@ export async function copyText(text) {
   const back = document.activeElement;
   const ta = h('textarea', { class: 'copybuf', readonly: true, 'aria-hidden': 'true', tabindex: '-1' });
   ta.value = text;
-  document.body.append(ta);
+  const dialog = (back && back.closest && back.closest('dialog[open]')) || [...document.querySelectorAll('dialog[open]')].pop();
+  (dialog || document.body).append(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
   let ok = false;
-  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  try { ok = document.activeElement === ta && document.execCommand('copy'); } catch { ok = false; }
   ta.remove();
   if (back && back.focus) back.focus();
   return ok;
