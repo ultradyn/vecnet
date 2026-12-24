@@ -1,4 +1,5 @@
 # Changelog
+- 2026-12-25: Tests only. The two slowest CLI tests on Windows no longer start Git and write to disk for every case, which leaves the release CI more room on a slow runner.
 - 2026-12-24: Tests only. Eight launcher tests and one hook test that could fail or hang on slow runners now have enough real time or wait for the event they check, and five slow Go tests write far less to disk.
 - 2026-12-24: The background repair that an ordinary command can start no longer runs in your current directory. On Windows that directory could not be deleted or renamed until the repair ended (internal/cli/localrepair.go).
 - 2026-12-24: Tests and release CI only. `just ln-check` reaches its unit tests again, and tests that failed on slow runners now wait for the event they check instead of a short time limit. Large test databases no longer hold up the disk for the tests beside them, and a failed cleanup in a Windows launcher test names the step and the file. A new push to a pull request replaces its running check instead of waiting behind it; pushes to master and tags are never cancelled by another commit (.github/workflows/release.yml, scripts/ci, internal/testhub).
