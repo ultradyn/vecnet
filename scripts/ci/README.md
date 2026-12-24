@@ -392,6 +392,10 @@ The npm helper shares a38s internal deadline across lookup/upload/verification;
 after one successful upload it polls only registry visibility for at most5s,
 within that deadline. Publication is never retried. No retries mask failures.
 
+After "Re-run failed jobs" GitHub takes some seconds to list the jobs carried
+into the new attempt. The audit reads a list that is still short again, for at
+most 10s, which counts against the run. It refuses a list that stays short.
+
 ## npm publication recovery
 
 Immediately after a successful upload, before any visibility request, the

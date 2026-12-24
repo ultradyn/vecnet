@@ -1,6 +1,10 @@
 package tui
 
-import tea "charm.land/bubbletea/v2"
+import (
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+)
 
 // updateKey is the single place a key is routed. See Mode for who gets what.
 func (m *Model) updateKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -76,6 +80,10 @@ func (m *Model) updatePaste(msg tea.PasteMsg) tea.Cmd {
 	}
 	return nil
 }
+
+// pasteBreaks writes every pasted line break as \n. tmux sends a bare \r for
+// each one, which Clean and CleanBody drop as a control.
+var pasteBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 func (m *Model) reloadAll() tea.Cmd {
 	if m.stopped() {

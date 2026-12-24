@@ -211,13 +211,14 @@ func TestHookPiProcess(t *testing.T) {
 	if os.Getenv("HH_PI_CHILD") == "" {
 		return
 	}
+	hookBudgetFromParent()
 	os.Exit(RunContext(context.Background(), append([]string{"hook", "--client", "pi"}, strings.Fields(os.Getenv("HH_PI_ARGS"))...), strings.NewReader(os.Getenv("HH_PI_STDIN")), os.Stdout, os.Stderr, os.Getenv))
 }
 
 // piRun spawns the hook directly (no shell), as the pi extension does.
 func piRun(t *testing.T, env map[string]string, stdin, args string) (string, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+hookChildStart)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookPiProcess$")
 	for _, entry := range os.Environ() {
@@ -227,7 +228,7 @@ func piRun(t *testing.T, env map[string]string, stdin, args string) (string, str
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
-	cmd.Env = append(cmd.Env, "HH_PI_CHILD=1", "HH_PI_ARGS="+args, "HH_PI_STDIN="+stdin, "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Env = append(cmd.Env, "HH_PI_CHILD=1", "HH_PI_ARGS="+args, "HH_PI_STDIN="+stdin, hookBudgetEnv+"="+hookBudget.String(), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
