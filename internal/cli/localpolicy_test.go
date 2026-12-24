@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -372,6 +373,77 @@ func TestReplacedSharedHooksStayOpenToReleases(t *testing.T) {
 	localPolicyVersion(t, "0.3.0")
 	if localHookFiles(projects)[path].kept {
 		t.Fatalf("the next release may not maintain the hooks: %#v", projects)
+	}
+}
+
+// A newer CLI can install hooks while an older one's automatic pass is under way.
+// Hook installation does not take the repair lock.
+func TestBackgroundRepairLeavesHooksInstalledMeanwhile(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in a later project", true: "while the pass waits for the file"}[waiting], func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			paths := map[string]string{}
+			for _, name := range []string{"1-done", "2-busy", "3-later"} {
+				worker := *a
+				worker.localProjectRoot = filepath.Join(filepath.Dir(root), name)
+				if err := cliFixtureMkdir(worker.localProjectRoot, 0700); err != nil {
+					t.Fatal(err)
+				}
+				paths[name] = localPolicyHook(t, &worker, worker.localProjectRoot, "0.2.8")
+			}
+			unlock, err := lockPath(t.Context(), paths["2-busy"]+".vecnet.lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock = sync.OnceFunc(unlock)
+			defer unlock()
+			localPolicyVersion(t, "0.2.9")
+			localPolicyBudget(t)
+			done := make(chan error, 1)
+			go func() { done <- a.cmdLocalRepair([]string{"--background"}) }()
+			for applied := ""; applied != "0.2.9"; time.Sleep(time.Millisecond) {
+				projects, err := a.localProjects()
+				if err != nil {
+					t.Fatal(err)
+				}
+				applied = projects[0].AppliedVersion
+				select {
+				case err := <-done:
+					t.Fatalf("repair did not wait for the hook file in use: %v", err)
+				default:
+				}
+			}
+			name, hooks := "3-later", localPolicyCopyHooks(t)
+			if waiting {
+				// Written before the pass read it, recorded before the lock is released.
+				name, hooks = "2-busy", localPolicyHooks
+			} else if err := os.WriteFile(paths[name], []byte(hooks), 0600); err != nil {
+				t.Fatal(err)
+			}
+			localPolicySetup(t, func() error {
+				return a.registerLocalArtifactForProject(filepath.Dir(paths[name]), paths[name], "codex-hooks", "0.3.0", time.Now())
+			})
+			unlock()
+			if err := <-done; err != nil {
+				t.Fatalf("hooks of a newer CLI failed the repair: %v", err)
+			}
+			if raw, err := os.ReadFile(paths[name]); err != nil || string(raw) != hooks {
+				t.Fatalf("0.2.9 replaced hooks that 0.3.0 installed meanwhile: %s %v", raw, err)
+			}
+			projects, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range projects {
+				want := "0.2.9"
+				if p.Root == filepath.Dir(paths[name]) {
+					want = "0.3.0"
+				}
+				if p.Artifacts[0].Version != want || p.Status != "ready" {
+					t.Fatalf("%s: records %s, %s, want %s", p.Root, p.Artifacts[0].Version, p.Status, want)
+				}
+			}
+		})
 	}
 }
 

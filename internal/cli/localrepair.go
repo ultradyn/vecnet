@@ -370,6 +370,11 @@ type localHookFile struct {
 	older bool // some project records an older release
 }
 
+// keeps reports that an automatic repair must leave the file with content raw.
+func (f localHookFile) keeps(raw []byte) bool {
+	return f.kept || f.own && codexHooksOfOtherCopy(raw, localBinary())
+}
+
 func localHookFiles(projects []localProject) map[string]localHookFile {
 	rows := map[string][]localArtifact{}
 	for _, p := range projects {
@@ -619,7 +624,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 					reported[art.Path] = true
 					continue
 				}
-				if temporary != "" || automatic && files[art.Path].own && codexHooksOfOtherCopy(raw, localBinary()) {
+				if temporary != "" || automatic && files[art.Path].keeps(raw) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
 					continue
 				}
@@ -627,7 +632,21 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 				worker.localProjectRoot = p.Root
 				worker.stdout = io.Discard
 				worker.stderr = io.Discard
-				if e = worker.installCodexHooksExpected(art.Path, localBinary(), opts{vals: map[string][]string{"write": {}}}, hookDigest(raw)); e != nil {
+				row := art
+				e = worker.installCodexHooksExpected(art.Path, localBinary(), opts{vals: map[string][]string{"write": {}}}, hookDigest(raw), func() error {
+					if !automatic {
+						return nil
+					}
+					// A newer CLI may have installed hooks since this pass began.
+					var err error
+					row, err = a.hooksInstalledMeanwhile(p.Root, art)
+					return err
+				})
+				if e == errHooksKept {
+					completed[art.Path] = localArtifactRepair{Before: row, After: row}
+					continue
+				}
+				if e != nil {
 					status = "deferred"
 					why = e.Error()
 					continue
@@ -664,6 +683,30 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 	}
 	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
+}
+
+// hooksInstalledMeanwhile reads the inventory again for one hook file. It returns
+// errHooksKept with the project's present row when an automatic pass must leave it.
+func (a *app) hooksInstalledMeanwhile(root string, art localArtifact) (localArtifact, error) {
+	projects, err := a.localProjects()
+	if err != nil {
+		return art, err
+	}
+	raw, err := readLocalHooks(art.Path)
+	if err != nil {
+		return art, err
+	}
+	if !localHookFiles(projects)[art.Path].keeps(raw) {
+		return art, nil
+	}
+	for _, p := range projects {
+		for _, row := range p.Artifacts {
+			if p.Root == root && row.Path == art.Path {
+				art = row
+			}
+		}
+	}
+	return art, errHooksKept
 }
 
 // claimLocalHooks records this CLI in every project's row that would keep it from

@@ -1239,15 +1239,25 @@ func hookDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)
 // The backup carries the exact preimage and the expected postimage hash. A
 // rollback never overwrites changes made since installation, including modes.
 func (a *app) installCodexHooks(path, bin string, o opts) error {
-	if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
+	err := a.installCodexHooksExpected(path, bin, o, "", func() error {
+		if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
+			return errHooksKept
+		}
+		return nil
+	})
+	if err == errHooksKept {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 		return nil
 	}
-	return a.installCodexHooksExpected(path, bin, o, "")
+	return err
 }
 
+var errHooksKept = errors.New("hooks belong to a build that this one may not replace unasked")
+
 // An unattended repair carries the inspected preimage through lock acquisition.
-func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string) error {
+// check, if not nil, runs under the lock and stops the installation with its
+// error: an installer records its hooks before it releases the lock.
+func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
 	target, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -1274,6 +1284,11 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 			return err
 		}
 		defer unlock()
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	before, err := os.ReadFile(target)
 	existed := err == nil

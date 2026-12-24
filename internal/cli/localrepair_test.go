@@ -617,7 +617,7 @@ func TestManagedHookRepairRejectsConcurrentUserEdit(t *testing.T) {
 	if err := cliFixtureWriteFile(path, changed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := a.installCodexHooksExpected(path, "vecnet", opts{vals: map[string][]string{"write": {}}}, hookDigest(before))
+	err := a.installCodexHooksExpected(path, "vecnet", opts{vals: map[string][]string{"write": {}}}, hookDigest(before), nil)
 	if err == nil || !strings.Contains(err.Error(), "changed before migration") {
 		t.Fatalf("unattended repair lost inspected preimage: %v", err)
 	}
