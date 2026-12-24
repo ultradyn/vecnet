@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ func (b *relayBuffer) String() string {
 // of the hub: its minutes pass at once, and exactly.
 type bubbleRelay struct {
 	t         *testing.T
+	relay     *mcpRelay
 	out, errs relayBuffer
 	stdin     *io.PipeWriter
 	signal    context.CancelFunc
@@ -49,7 +51,18 @@ type bubbleRelay struct {
 	calls []string // "method id" of each POST
 }
 
-func startBubbleRelay(t *testing.T, hub func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error)) *bubbleRelay {
+type relayWriter func([]byte) (int, error)
+
+func (f relayWriter) Write(p []byte) (int, error) { return f(p) }
+
+type bubbleHub func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error)
+
+func startBubbleRelay(t *testing.T, hub bubbleHub) *bubbleRelay {
+	t.Helper()
+	return startBubbleRelayOn(t, hub, func(s *bubbleRelay) io.Writer { return &s.out })
+}
+
+func startBubbleRelayOn(t *testing.T, hub bubbleHub, stdout func(*bubbleRelay) io.Writer) *bubbleRelay {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	reader, writer := io.Pipe()
@@ -66,9 +79,9 @@ func startBubbleRelay(t *testing.T, hub func(ctx context.Context, msg mcpRelayMe
 		s.mu.Unlock()
 		return hub(req.Context(), msg)
 	})
-	r := &mcpRelay{a: &app{ctx: ctx, stdin: reader, stdout: &s.out, stderr: &s.errs}, c: c}
+	s.relay = &mcpRelay{a: &app{ctx: ctx, stdin: reader, stdout: stdout(s), stderr: &s.errs}, c: c}
 	go func() {
-		s.err = r.run()
+		s.err = s.relay.run()
 		close(s.done)
 	}()
 	t.Cleanup(func() { cancel(); writer.Close(); <-s.done })
@@ -355,6 +368,26 @@ func TestMCPRelayInputAheadIsBounded(t *testing.T) {
 	})
 }
 
+// The hub acknowledges the subscription only after stdin ended: nobody is
+// left to hear from it.
+func TestMCPRelayListenAcknowledgedAfterInputEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			time.Sleep(3 * time.Second)
+			return bubbleStream(ctx, bubbleAck(msg)), nil
+		})
+		s.send(1, "subscriptions/listen", `{}`)
+		s.stdin.Close()
+		time.Sleep(3 * time.Second)
+		if !s.ended() || s.err != nil {
+			t.Fatalf("the subscription outlived its acknowledgement: %v", s.err)
+		}
+		if out := s.out.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, "acknowledged") {
+			t.Fatalf("stdout = %s", out)
+		}
+	})
+}
+
 func TestMCPRelaySignalEndsListen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
@@ -487,6 +520,105 @@ func TestMCPRelayCancelsListen(t *testing.T) {
 		listening(`"1"`)
 		if strings.Contains(s.out.String(), `"error"`) {
 			t.Fatalf("stdout = %s", s.out.String())
+		}
+	})
+}
+
+// Frames of a cancelled stream that are still under way come out before the
+// next line is served, so they cannot pass for those of the id's next stream.
+func TestMCPRelayCancelWaitsForOldStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const late = `{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"vecnet://late"}}`
+		streams := 0
+		s := startBubbleRelay(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			streams++
+			if streams > 1 {
+				return bubbleStream(ctx, bubbleAck(msg)), nil
+			}
+			reader, writer := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(writer, bubbleAck(msg))
+				<-ctx.Done()
+				time.Sleep(time.Second)
+				_, _ = io.WriteString(writer, "data: "+late+"\n\n")
+				writer.CloseWithError(ctx.Err())
+			}()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
+		})
+		s.send(1, "subscriptions/listen", `{}`)
+		synctest.Wait()
+		if _, err := io.WriteString(s.stdin, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		s.send(1, "subscriptions/listen", `{}`)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		lines := strings.Split(strings.TrimSpace(s.out.String()), "\n")
+		if len(lines) != 3 || lines[1] != late || !strings.Contains(lines[2], "acknowledged") {
+			t.Fatalf("stdout = %s", s.out.String())
+		}
+	})
+}
+
+// A client may use the id again as soon as it reads the final answer.
+func TestMCPRelayListenIDFreeAtFinalAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open := -1
+		s := startBubbleRelayOn(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			return bubbleStream(ctx, bubbleAck(msg)+`data: {"jsonrpc":"2.0","id":1,"result":{}}`+"\n\n"), nil
+		}, func(s *bubbleRelay) io.Writer {
+			return relayWriter(func(p []byte) (int, error) {
+				if bytes.Contains(p, []byte(`"result"`)) {
+					s.relay.listenMu.Lock()
+					open = len(s.relay.listeners)
+					s.relay.listenMu.Unlock()
+				}
+				return s.out.Write(p)
+			})
+		})
+		s.send(1, "subscriptions/listen", `{}`)
+		synctest.Wait()
+		if open != 0 {
+			t.Fatalf("open subscriptions at the final answer = %d; stdout %s", open, s.out.String())
+		}
+	})
+}
+
+// Subscriptions and requests write at the same time, to a stdout that lets
+// others run in the middle of a line: each line must still come out whole.
+func TestMCPRelayWritesWholeLines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hint = `data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"vecnet://inbox"}}` + "\n\n"
+		s := startBubbleRelayOn(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+			if msg.Method == "subscriptions/listen" {
+				return bubbleStream(ctx, bubbleAck(msg)+strings.Repeat(hint, 50)), nil
+			}
+			return bubbleAnswer(msg), nil
+		}, func(s *bubbleRelay) io.Writer {
+			return relayWriter(func(p []byte) (int, error) {
+				_, _ = s.out.Write(p[:len(p)/2])
+				for range 20 {
+					runtime.Gosched()
+				}
+				_, _ = s.out.Write(p[len(p)/2:])
+				return len(p), nil
+			})
+		})
+		for id := 1; id <= 3; id++ {
+			s.send(id, "subscriptions/listen", `{}`)
+		}
+		for id := 4; id <= 53; id++ {
+			s.send(id, "ping", `{}`)
+		}
+		synctest.Wait()
+		lines := strings.Split(strings.TrimSpace(s.out.String()), "\n")
+		for _, line := range lines {
+			if !json.Valid([]byte(line)) {
+				t.Fatalf("mixed line: %s", line)
+			}
+		}
+		if len(lines) != 3*51+50 {
+			t.Fatalf("lines = %d, want %d", len(lines), 3*51+50)
 		}
 	})
 }
