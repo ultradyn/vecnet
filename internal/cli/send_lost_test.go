@@ -332,9 +332,12 @@ func TestSendLostAnswerThenMove(t *testing.T) {
 			key := origin.Hub.IdentityKey()
 			var movedTo *testhub.Env
 			var front *httptest.Server
+			var mu sync.Mutex // the repeat arrives on a second connection
 			posts := 0
 			front = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				defer mu.Unlock()
 				switch r.URL.Path {
 				case "/v1/hub/identity":
 					sig, err := key.SignChallenge(front.URL, r.URL.Query().Get("challenge"))
