@@ -342,6 +342,29 @@ func TestInboxLoadFails(t *testing.T) {
 			wantFrame(t, plainAt(t, m, 140, 42), "apr ?", "dlq ?")
 		}
 	})
+	// The hub can refuse the credential before the first reload is handled. No
+	// load runs then, so none has failed.
+	t.Run("never loaded", func(t *testing.T) {
+		for _, done := range []error{opclient.ErrUnauthorized, opclient.ErrDisabled} {
+			m := newTestModel(t, inboxSeed(), newClock())
+			p := newPump(t, m)
+			_ = m.Init() // not run, so that the tail ends first
+			p.send(tailDoneMsg{err: done})
+			p.send(reloadMsg{tags: []string{TagAll}})
+			if m.firstLoading() || m.Data.Errs["inbox"] != nil {
+				t.Fatalf("first load %v, error %v", m.first, m.Data.Errs["inbox"])
+			}
+			for _, size := range sizes {
+				frame := plainAt(t, m, size[0], size[1])
+				assertFrame(t, frame, size[0], size[1])
+				wantFrame(t, frame, "valid profile")
+				if n := strings.Count(frame, "inbox not loaded"); n != 2 {
+					t.Fatalf("%v: said %d times, want in the title and in the detail pane:\n%s", done, n, frame)
+				}
+				refuseFrame(t, frame, append(claims, "load failed")...)
+			}
+		}
+	})
 	t.Run("then loads", func(t *testing.T) {
 		f := inboxSeed()
 		f.fail("Inbox", boom)
