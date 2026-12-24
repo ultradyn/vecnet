@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -819,6 +820,36 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 		for _, want := range []string{"was not answered", "may already be committed", "agent status", "--request-id 'req-cut-1'"} {
 			if !strings.Contains(errs, want) {
 				t.Fatalf("recovery instructions missing %q\n%s", want, errs)
+			}
+		}
+	})
+
+	// A gateway status is retried, and it can follow a commit as well. The
+	// answer is then a replay, which leaves out what the hub shows only once.
+	t.Run("a replay says that the one-time output is gone", func(t *testing.T) {
+		for _, tt := range []struct{ kind, auth, want string }{
+			{"session", "pending", "its one-time invitation is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' peer invite 'peer_committed'`"},
+			{"dot", "pending", "its one-time link code is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' agent link 'peer_committed'`"},
+			{"session", "verified", ""}, // already connected
+		} {
+			h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+			var posts atomic.Int32
+			h.onPost = func(n int, body map[string]any, w http.ResponseWriter) {
+				if posts.Add(1) == 1 {
+					writeHubProblem(w, http.StatusBadGateway, "unavailable", "lost response")
+					return
+				}
+				res := createdResult(body, "peer_committed", "")
+				res["status"], res["auth_state"] = "replayed", tt.auth
+				writeAgentResult(w, http.StatusOK, res)
+			}
+			u := agentOperator(t, h.srv.URL)
+			code, out, errs := u.run("--json", "agent", "add", "--kind", tt.kind, "--name", "Lost")
+			if code != 0 || posts.Load() != 2 || !strings.Contains(out, "peer_committed") {
+				t.Fatalf("%s: exit %d after %d posts\n%s\n%s", tt.kind, code, posts.Load(), out, errs)
+			}
+			if tt.want == "" && strings.Contains(errs, "not shown again") || !strings.Contains(errs, tt.want) {
+				t.Errorf("%s, %s: stderr %q, want %q", tt.kind, tt.auth, errs, tt.want)
 			}
 		}
 	})

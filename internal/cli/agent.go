@@ -154,6 +154,7 @@ func (a *app) agentAdd(o opts) error {
 	}
 	if res.Status != "created" {
 		res.HumanOutput = ""
+		a.noteAgentReplay(spec, res)
 	}
 	mode := credentialModeLine(spec.SubmitAction, inputs["skip_mcp"] == true)
 	keepHuman := res.HumanOutput != ""
@@ -256,6 +257,34 @@ func (a *app) agentRecoveryHint(id string) string {
 		return fmt.Sprintf("`vecnet agent status %s` or the same agent add with --request-id %s; pass the original --net selection", id, id)
 	}
 	return fmt.Sprintf("`vecnet --net %s agent status %s` or the same agent add with --net %s --request-id %s", qp, qid, qp, qid)
+}
+
+// noteAgentReplay says how to replace the one-time output, which a replay
+// leaves out. The first answer may have been lost behind a gateway status that
+// postAgent retried. A connected peer no longer needs it.
+func (a *app) noteAgentReplay(spec onboarding.KindSpec, res onboarding.SubmitResult) {
+	what, command := "invitation", "peer invite"
+	switch spec.SubmitAction {
+	case onboarding.ActionInvite:
+	case onboarding.ActionOAuthLink:
+		what, command = "link code", "agent link"
+	default:
+		return
+	}
+	peer, ok := shellQuote(res.PeerID)
+	if !ok || res.PeerID == "" || res.AuthState == onboarding.AuthVerified {
+		return
+	}
+	vecnet, selection := "vecnet", ""
+	if profile := a.namedProfile(); profile != "" {
+		if qp, ok := shellQuote(profile); ok {
+			vecnet += " --net " + qp
+		} else {
+			selection = "; pass the original --net selection"
+		}
+	}
+	fmt.Fprintf(a.stderr, "request_id %s was already committed, and its one-time %s is not shown again; if you do not have it, issue a new one with `%s %s %s`%s\n",
+		res.RequestID, what, vecnet, command, peer, selection)
 }
 
 // shellQuote returns a single-quoted POSIX word. Control characters are
