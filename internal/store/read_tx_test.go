@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/store"
 )
@@ -136,6 +138,7 @@ func TestReadTxRefusesWritesAndLeavesTheConnectionWritable(t *testing.T) {
 type readTxFaults struct {
 	maintenanceConnector
 	opened       int
+	loseBegin    bool // the transaction begins, and only the answer is lost
 	failRollback bool
 }
 
@@ -153,8 +156,19 @@ type readTxFaultConn struct {
 	faults *readTxFaults
 }
 
+// The real driver has these two, and without them database/sql closes the
+// connection of every canceled transaction itself.
+func (c readTxFaultConn) ResetSession(ctx context.Context) error {
+	return c.Conn.(driver.SessionResetter).ResetSession(ctx)
+}
+func (c readTxFaultConn) IsValid() bool { return c.Conn.(driver.Validator).IsValid() }
+
 func (c readTxFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	tx, err := c.maintenanceConn.BeginTx(ctx, opts)
+	if err == nil && c.faults.loseBegin {
+		c.faults.loseBegin = false
+		return nil, errors.New("injected begin failure")
+	}
 	return readTxFaultTx{tx, c.faults}, err
 }
 
@@ -173,7 +187,7 @@ func (tx readTxFaultTx) Rollback() error {
 
 func TestReadTxDiscardsAConnectionItCannotReset(t *testing.T) {
 	ctx := context.Background()
-	for _, step := range []string{"PRAGMA query_only=ON", "PRAGMA query_only=OFF", "rollback"} {
+	for _, step := range []string{"PRAGMA query_only=ON", "begin", "PRAGMA query_only=OFF", "rollback", "rollback after a cancellation"} {
 		t.Run(step, func(t *testing.T) {
 			independent, path := openUnsyncedFixture(t)
 			failing := true
@@ -186,7 +200,8 @@ func TestReadTxDiscardsAConnectionItCannotReset(t *testing.T) {
 			}
 			faults := &readTxFaults{
 				maintenanceConnector: maintenanceConnector{driver: independent.Driver(), dsn: "file:" + path + unsyncedParams},
-				failRollback:         step == "rollback",
+				loseBegin:            step == "begin",
+				failRollback:         strings.HasPrefix(step, "rollback"),
 			}
 			if step == "PRAGMA query_only=ON" {
 				faults.after = fail // it took effect, and only the answer was lost
@@ -198,9 +213,23 @@ func TestReadTxDiscardsAConnectionItCannotReset(t *testing.T) {
 			pool.SetMaxOpenConns(1)
 			db := &store.DB{DB: pool}
 
-			if err := db.ReadTx(ctx, func(tx *sql.Tx) error { counterRows(t, tx); return nil }); err == nil {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if err := db.ReadTx(ctx, func(tx *sql.Tx) error {
+				counterRows(t, tx)
+				if step != "rollback after a cancellation" {
+					return nil
+				}
+				cancel()
+				// database/sql rolls back on its own now. Wait until it has.
+				for tx.QueryRow(`SELECT 1`).Err() != sql.ErrTxDone {
+					time.Sleep(time.Millisecond)
+				}
+				return ctx.Err()
+			}); err == nil {
 				t.Fatal("ReadTx hid the failure")
 			}
+			ctx = context.Background()
 			if err := insertCounter(ctx, db, "after"); err != nil {
 				t.Fatalf("write after the failure: %v", err)
 			}
@@ -208,6 +237,28 @@ func TestReadTxDiscardsAConnectionItCannotReset(t *testing.T) {
 				t.Fatalf("opened %d connections, want a second one in place of the first", faults.opened)
 			}
 		})
+	}
+}
+
+// The reset has a context of its own: with the caller's, every read that ends
+// early would close its connection.
+func TestReadTxKeepsConnectionsOfCanceledReads(t *testing.T) {
+	independent, path := openUnsyncedFixture(t)
+	faults := &readTxFaults{maintenanceConnector: maintenanceConnector{driver: independent.Driver(), dsn: "file:" + path + unsyncedParams}}
+	pool := sql.OpenDB(faults)
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	db := &store.DB{DB: pool}
+	const reads = 40
+	for range reads {
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := db.ReadTx(ctx, func(tx *sql.Tx) error { counterRows(t, tx); cancel(); return ctx.Err() }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadTx err = %v, want context.Canceled", err)
+		}
+	}
+	// Some are given up all the same, when database/sql rolls back first.
+	if faults.opened > reads/2 {
+		t.Fatalf("%d canceled reads opened %d connections", reads, faults.opened)
 	}
 }
 

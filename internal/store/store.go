@@ -234,19 +234,18 @@ func (db *DB) ReadTx(ctx context.Context, fn func(tx *sql.Tx) error) (err error)
 		discard() // the pragma may have taken effect, as in ReadSnapshot
 		return fmt.Errorf("store: read-only: %w", err)
 	}
-	var tx *sql.Tx
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		discard() // the transaction may have begun, with only the answer lost
+		return fmt.Errorf("store: read begin: %w", err)
+	}
 	defer func() {
 		// ctx may be done by now, and the connection still has to be reset.
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		var rollbackErr error
-		if tx != nil {
-			// ErrTxDone: database/sql rolls back by itself when ctx ends, and
-			// conn.Close waits for that.
-			if rollbackErr = tx.Rollback(); errors.Is(rollbackErr, sql.ErrTxDone) {
-				rollbackErr = nil
-			}
-		}
+		// ErrTxDone counts as a failure: database/sql has rolled back by itself
+		// because ctx ended, and does not say whether that worked.
+		rollbackErr := tx.Rollback()
 		_, resetErr := conn.ExecContext(cleanup, "PRAGMA query_only=OFF")
 		if failed := errors.Join(rollbackErr, resetErr); failed != nil {
 			discard()
@@ -255,8 +254,5 @@ func (db *DB) ReadTx(ctx context.Context, fn func(tx *sql.Tx) error) (err error)
 			}
 		}
 	}()
-	if tx, err = conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}); err != nil {
-		return fmt.Errorf("store: read begin: %w", err)
-	}
 	return fn(tx)
 }
