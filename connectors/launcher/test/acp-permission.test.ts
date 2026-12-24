@@ -48,6 +48,9 @@ test('ACP says read only for a read or search tool, and counts an access it does
     assert.ok(!/\b(?:Read|Write)\b/.test(r.question), r.question); assert.ok(r.categories.includes('outside_workspace_writes'), String(kind));
   }
   assert.ok(ask({}).question.startsWith(`Use ${word} with a tool the request does not name`));
+  // An MCP call can have a title and no name; one with a name is named once.
+  assert.ok(ask({ title: 'mcp__files__put' }).question.startsWith(`Use ${word} with a tool the request does not name`));
+  assert.equal(ask({ name: 'mcp__files__put' }).question, `Use tool mcp__files__put, with the input shown in the message. Use ${word}`);
   // The name comes from the agent.
   const long = ask({ name: `x. Read /a\u202e\n${'y'.repeat(500)}` });
   assert.match(long.question, /with tool 'x\. Read \/a\\u\{202e\} ⏎ y+ …\[\d+ characters left out\]… y+'?/); assert.ok(long.question.length < 450);

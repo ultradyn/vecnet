@@ -261,7 +261,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
         list = next; last = p.access; shown++;
       }
       if (shown < paths.length) { list += ` and ${paths.length - shown} more`; shortened = true; }
-      if (accessUnknown && full.kind !== 'mcp_tool' && paths.some(p=>p.access === 'write'))
+      if (accessUnknown && !(full.kind === 'mcp_tool' && tool !== undefined) && paths.some(p=>p.access === 'write'))
         list += ` with ${tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`}`;
       say.push(list);
     } else if (full.kind === 'edit') say.push('Change files the request does not name');
