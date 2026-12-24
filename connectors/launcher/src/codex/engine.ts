@@ -87,7 +87,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
   let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, warmCheck: { cancel(): void } | undefined;
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
-  let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0;
+  let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0, scanRetryAt = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
   const completionRows = new Set<string>();
@@ -353,6 +353,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function scheduleScanRetry() {
     if (!running || scanRetry) return;
     const minutes = [1, 2, 4, 8, 15][Math.min(scanRetryIndex++, 4)];
+    scanRetryAt = clock.now() + minutes * 60_000;
     scanRetry = clock.timer(minutes * 60_000, () => {
       scanRetry = undefined;
       enqueue(async () => {
@@ -413,9 +414,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (s === 'waiting_approval' || s === 'waiting_input') {
       if (waitingSince === undefined) { waitingSince = clock.now(); blockedLogged = false; }
     } else { waitingSince = undefined; blockedLogged = false; }
-    // The turn that kept a send uncertain may just have ended. Look again soon
-    // in case its turn/completed is missed, unless the history is too large.
-    if (schedule && s === 'idle' && before !== 'idle' && unresolved().some(r => !unreadable.has(r.key))) {
+    // The turn that kept a send uncertain may just have ended. Look again within
+    // a minute in case its turn/completed is missed, unless history is too large.
+    if (schedule && s === 'idle' && before !== 'idle' && (!scanRetry || scanRetryAt > clock.now() + 60_000) && unresolved().some(r => !unreadable.has(r.key))) {
       scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; scheduleScanRetry();
     }
     if (schedule && (s === 'idle' || (before !== s && s === 'turn_running'))) arm(0);

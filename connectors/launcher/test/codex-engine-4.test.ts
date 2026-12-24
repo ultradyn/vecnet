@@ -608,6 +608,24 @@ for (const missed of ['a hub error', 'a lost notice'] as const) test(`an uncerta
   await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2, 'later wakes are sent');
 });
 
+test('turns that keep ending cannot postpone the scan for an uncertain wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let reads = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      if (method === 'thread/turns/list' && (params as any).itemsView === 'full' && !(params as any).cursor) reads++;
+      return rpc.call<T>(method, params, ms);
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (m !== 'turn/completed') fn(m, p); }); } }) });
+  h.fake.withholdNextItem(); await h.wake(); await h.engine.stop();
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 101);
+  await h.restart(); reads = 0;
+  for (let i = 0; i < 20; i++) {
+    h.fake.setThread({ id: threadId, status: active, activeTurnId: `busy-${i}` }); await h.sync(); await h.tick(15_000);
+    h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(15_000);
+  }
+  assert.ok(reads >= 4 && reads <= 10, `got ${reads} reads in ten minutes of short turns`);
+});
+
 for (const why of ['the receipt is over 100 turns back', 'reads time out'] as const) test(`history that cannot settle a send because ${why} is read minutes apart`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let slow = false, reads = 0;
   const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
