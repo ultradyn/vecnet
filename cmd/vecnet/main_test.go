@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/blobclient"
 	"github.com/XertroV/vecnet/internal/opclient"
 )
 
@@ -307,8 +308,9 @@ func TestSlowUploadOutlivesHTTP2Pings(t *testing.T) {
 }
 
 // stuckListener accepts connections that stop reading once an upload has begun,
-// as a link does that is slower than the client. What the client can still
-// write is then all in the kernel's buffers.
+// as a link does that is slower than the client. What the client still takes
+// from the upload then waits in the kernel's buffers or in the frame being
+// written.
 type stuckListener struct {
 	net.Listener
 	stuck func() // called when a connection stops reading
@@ -327,11 +329,13 @@ func (l stuckListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.(*net.TCPConn).SetReadBuffer(stuckAfter) // keep the queue on the client's side
+	c.(*net.TCPConn).SetReadBuffer(64 << 10) // keep the queue on the client's side
 	return &stuckConn{Conn: c, left: stuckAfter, stuck: l.stuck, closed: make(chan struct{})}, nil
 }
 
-const stuckAfter = 64 << 10
+// net/http writes at most 512 KiB as one frame. Stopping late in the first one
+// lets its rest fit in the kernel's buffers, so that a second frame waits too.
+const stuckAfter = 384 << 10
 
 func (c *stuckConn) Read(p []byte) (int, error) {
 	if c.left <= 0 {
@@ -349,7 +353,8 @@ func (c *stuckConn) Close() error {
 	return c.Conn.Close()
 }
 
-// countingReader counts the zeros it has handed out.
+// countingReader counts the zeros it has handed out. What a Read returns
+// includes the frame being written, so that is counted too.
 type countingReader struct{ n atomic.Int64 }
 
 func (r *countingReader) Read(p []byte) (int, error) {
@@ -358,66 +363,84 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// With a large window and small frames only the send buffer bounds what a PING
-// waits behind on this side. At uplinkRate that may take half the reply limit;
-// the rest is for the link's own buffers, which hold more of the upload.
-func TestUploadQueueIsShortEnoughForHTTP2Pings(t *testing.T) {
-	const window = 64 << 20
-	var protocols http.Protocols
-	protocols.SetUnencryptedHTTP2(true)
-	tcp, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stuck := make(chan struct{})
-	ln := stuckListener{tcp, sync.OnceFunc(func() { close(stuck) })}
-	proto := make(chan string, 1)
-	srv := &http.Server{
-		Protocols: &protocols,
-		HTTP2:     &http.HTTP2Config{MaxReceiveBufferPerConnection: window, MaxReceiveBufferPerStream: window, MaxReadFrameSize: 16 << 10},
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			proto <- r.Proto
-			<-r.Context().Done()
-		}),
-	}
-	go srv.Serve(ln)
-	defer srv.Close()
-	tr := shippedTransport(t)
-	tr.Protocols = &protocols
-	defer tr.CloseIdleConnections()
+func (r *countingReader) Seek(int64, int) (int64, error) { return 0, nil }
 
-	ctx, cancel := context.WithCancel(t.Context())
-	body := new(countingReader)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+tcp.Addr().String(), io.LimitReader(body, window))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ended := make(chan error, 1)
-	go func() {
-		resp, err := tr.RoundTrip(req)
-		if err == nil {
-			resp.Body.Close()
-		}
-		ended <- err
-	}()
-	defer func() { cancel(); <-ended }()
-	select {
-	case <-stuck:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the upload did not start")
-	}
-	if got := <-proto; got != "HTTP/2.0" {
-		t.Fatalf("the upload used %s", got)
-	}
-	sent := body.n.Load()
-	for last := int64(-1); sent != last; sent = body.n.Load() {
-		last = sent
-		time.Sleep(time.Second)
-	}
-	queued, limit := sent-stuckAfter, int64(uplinkRate*http2PingReply/time.Second/2)
-	t.Logf("queued %d bytes", queued)
-	if queued > limit {
-		t.Fatalf("%d bytes wait to be sent, %d s at %d bytes a second; want at most half of %s", queued, queued/uplinkRate, uplinkRate, http2PingReply)
+// With a large window and large frames only the client bounds what a PING waits
+// behind on this side. At uplinkRate that may take half the reply limit; the
+// rest is for the link's own buffers, which hold more of the upload.
+func TestUploadQueueIsShortEnoughForHTTP2Pings(t *testing.T) {
+	const window, frame = 64 << 20, 1<<24 - 1 // the largest frame there is, which nginx announces
+	const size = 24 << 20
+	for name, upload := range map[string]func(ctx context.Context, base string, body io.ReadSeeker) error{
+		"operator client": func(ctx context.Context, base string, body io.ReadSeeker) error {
+			_, err := opclient.New(base, "secret").Upload(ctx, body, size, "text/plain", "f")
+			return err
+		},
+		"blob client": func(ctx context.Context, base string, body io.ReadSeeker) error {
+			_, err := blobclient.New(base, nil, nil, nil).Upload(ctx, body, size, "text/plain", "")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var protocols http.Protocols
+			protocols.SetUnencryptedHTTP2(true)
+			tcp, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stuck := make(chan struct{})
+			ln := stuckListener{tcp, sync.OnceFunc(func() { close(stuck) })}
+			proto := make(chan string, 1)
+			srv := &http.Server{
+				Protocols: &protocols,
+				HTTP2:     &http.HTTP2Config{MaxReceiveBufferPerConnection: window, MaxReceiveBufferPerStream: window, MaxReadFrameSize: frame},
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPut {
+						http.NotFound(w, r) // no capabilities: a hub that stores blobs itself
+						return
+					}
+					proto <- r.Proto
+					<-r.Context().Done()
+				}),
+			}
+			go srv.Serve(ln)
+			defer srv.Close()
+			tr := shippedTransport(t)
+			tr.Protocols = &protocols
+			old := http.DefaultTransport
+			http.DefaultTransport = tr
+			defer func() {
+				http.DefaultTransport = old
+				tr.CloseIdleConnections()
+			}()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			body := new(countingReader)
+			ended := make(chan error, 1)
+			go func() { ended <- upload(ctx, "http://"+tcp.Addr().String(), body) }()
+			defer func() { cancel(); <-ended }()
+			select {
+			case <-stuck:
+			case err := <-ended:
+				ended <- err
+				t.Fatalf("the upload ended early: %v", err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the upload did not start")
+			}
+			if got := <-proto; got != "HTTP/2.0" {
+				t.Fatalf("the upload used %s", got)
+			}
+			sent := body.n.Load()
+			for last := int64(-1); sent != last; sent = body.n.Load() {
+				last = sent
+				time.Sleep(time.Second)
+			}
+			queued, limit := sent-stuckAfter, int64(uplinkRate*http2PingReply/time.Second/2)
+			t.Logf("queued %d bytes", queued)
+			if queued > limit {
+				t.Fatalf("%d bytes wait to be sent, %d s at %d bytes a second; want at most half of %s", queued, queued/uplinkRate, uplinkRate, http2PingReply)
+			}
+		})
 	}
 }
 
