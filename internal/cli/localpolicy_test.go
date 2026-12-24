@@ -8,12 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/localruntime"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const localPolicyHooks = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/other/vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
@@ -327,6 +329,120 @@ func TestEnrollmentAcceptsActiveRuntimeOfAnotherBuild(t *testing.T) {
 	}
 }
 
+// localPolicyWorktree runs the test as a CLI built in a git worktree.
+func localPolicyWorktree(t *testing.T) string {
+	t.Helper()
+	exe := filepath.Join(filepath.VolumeName(os.TempDir())+string(filepath.Separator), "opt", "repo", ".worktrees", "wip", platform.Exe("vecnet"))
+	previous := localExecutable
+	localExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { localExecutable = previous })
+	return exe
+}
+
+func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
+	const working = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --client codex --event user-prompt","timeout":5}]}]}}`
+	const outdated = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vecnet hook --profile p --event user-prompt","timeout":5}]}]}}`
+	for _, tc := range []struct {
+		name, hooks string
+		args        []string
+		wantErr     string
+	}{
+		{name: "automatic", hooks: working, args: []string{"--background"}},
+		{name: "automatic with outdated hooks", hooks: outdated, args: []string{"--background"}},
+		{name: "explicit", hooks: working},
+		{name: "explicit with outdated hooks", hooks: outdated, wantErr: "installed CLI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			path := filepath.Join(root, "hooks.json")
+			if err := cliFixtureWriteFile(path, []byte(tc.hooks), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.registerLocalArtifact(path, "codex-hooks", "0.2.8", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			localPolicyVersion(t, "0.2.9")
+			localPolicyWorktree(t)
+			err := a.cmdLocalRepair(tc.args)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("repair error=%v, want %q", err, tc.wantErr)
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) != tc.hooks {
+				t.Fatalf("hooks now call a build that will disappear: %s %v", raw, err)
+			}
+			projects, err := a.localProjects()
+			if err != nil || projects[0].Artifacts[0].Version != "0.2.8" || projects[0].AppliedVersion != "" {
+				t.Fatalf("hooks recorded as updated: %#v %v", projects, err)
+			}
+			report := localPolicyReport(t, a)
+			if !strings.Contains(report.Reason, "worktree") {
+				t.Fatalf("report does not say why hooks were left: %#v", report)
+			}
+			// Nothing of this copy was installed, so it must not hold off others.
+			if report.Version != "" || report.BinarySHA256 != "" {
+				t.Fatalf("temporary copy claimed the installation: %#v", report)
+			}
+		})
+	}
+}
+
+func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, root, _ := localRegistryFixture(t)
+		localPolicyHook(t, a, root, "0.2.8")
+		// Setup writes hooks too, so it waits for an installed copy.
+		if err := a.saveLocalEnrollment(localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: "pending", UpdatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		localPolicyVersion(t, "0.2.9")
+		installed := localExecutable
+		localPolicyWorktree(t)
+		starts := 0
+		a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+		a.localStartup([]string{"peers"})
+		if starts != 0 {
+			t.Fatal("scheduled a repair that must leave the hooks alone")
+		}
+		localExecutable = installed
+		a.localStartup([]string{"peers"})
+		if starts != 1 {
+			t.Fatalf("installed copy started %d repairs, want 1", starts)
+		}
+	})
+}
+
+func TestBackgroundRepairFromWorktreeLeavesSavedSetup(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	record := localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: "pending", Reason: "waiting", UpdatedAt: time.Now().UTC()}
+	if err := a.saveLocalEnrollment(record); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyWorktree(t)
+	if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := a.localEnrollments(); err != nil || len(records) != 1 || records[0].State != "pending" || records[0].Reason != "waiting" {
+		t.Fatalf("temporary copy ran saved setup: %#v %v", records, err)
+	}
+}
+
+func TestRepairChildSharesTemporaryDirectory(t *testing.T) {
+	a, _, home := localRegistryFixture(t)
+	a.getenv = func(k string) string { return map[string]string{"HOME": home, "TMPDIR": "/private/tmp"}[k] }
+	previous := localScheduleBudgetOverride
+	localScheduleBudgetOverride = 10 * time.Second
+	t.Cleanup(func() { localScheduleBudgetOverride = previous })
+	var env []string
+	a.localRepairStart = func(cmd *exec.Cmd) error { env = cmd.Env; return nil }
+	a.scheduleLocalRepair()
+	if len(env) == 0 {
+		t.Fatal("no repair started")
+	}
+	if !slices.Contains(env, "TMPDIR=/private/tmp") {
+		t.Fatalf("child judges temporary executables by another directory: %v", env)
+	}
+}
+
 // Enrollment installs hooks as a side effect, so it follows the same rule.
 func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	localSetupPlainDirectoryGit(t)
@@ -381,6 +497,15 @@ func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	if raw := enroll(); !bytes.Equal(raw, before) {
 		t.Fatalf("enrollment replaced hooks of a newer build: %s", raw)
 	}
+	t.Run("worktree build", func(t *testing.T) {
+		if err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		localPolicyWorktree(t)
+		if raw := enroll(); !bytes.Equal(raw, before) {
+			t.Fatalf("enrollment pointed working hooks at a build that will disappear: %s", raw)
+		}
+	})
 	if err := os.Remove(newer); err != nil {
 		t.Fatal(err)
 	}

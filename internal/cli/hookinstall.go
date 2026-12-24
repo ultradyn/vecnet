@@ -134,10 +134,31 @@ func defaultBin(exe string) (bin, warning string) {
 	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "vecnet", "executable is temporary; using vecnet from PATH"
 	}
-	if strings.Contains(filepath.ToSlash(absolute), "/.worktrees/") {
-		return absolute, "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+	if inWorktree(absolute) {
+		return absolute, worktreeBinWarning
 	}
 	return absolute, ""
+}
+
+const worktreeBinWarning = "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+
+// inWorktree recognizes the usual worktree directories by name and any other
+// linked worktree by its .git file.
+func inWorktree(path string) bool {
+	if slash := filepath.ToSlash(path); strings.Contains(slash, "/.worktrees/") || strings.Contains(slash, "/.claude/worktrees/") {
+		return true
+	}
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if st, err := os.Lstat(filepath.Join(dir, ".git")); err == nil && st.Mode().IsRegular() {
+			return true
+		}
+		if filepath.Dir(dir) == dir {
+			return false
+		}
+	}
 }
 
 func (a *app) cmdHookInstall(args []string) error {
@@ -231,8 +252,8 @@ func (a *app) cmdHookInstall(args []string) error {
 		if bin == "" {
 			return usageErr("hook install: --bin must not be empty")
 		}
-		if strings.Contains(filepath.ToSlash(bin), "/.worktrees/") {
-			a.warn("executable is in a worktree; the path will disappear when the worktree is cleaned up")
+		if inWorktree(bin) {
+			a.warn("%s", worktreeBinWarning)
 		}
 	} else {
 		exe, err := os.Executable()

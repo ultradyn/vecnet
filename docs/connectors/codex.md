@@ -92,6 +92,14 @@ being maintained. CLI versions from before this rule do not follow it: one ordin
 command with such a copy can still replace a newer runtime and hooks, so remove old
 copies.
 
+Repair never points registered hooks at a build that will disappear: one under the
+temporary directory, under `.worktrees/` or `.claude/worktrees/`, or in any other
+linked git worktree. Ordinary use of such a build leaves hooks and saved enrollments
+alone. An explicit repair with it still updates the managed runtime, which keeps a
+private copy, and reports hooks that need the installed CLI. If hooks call a
+development build that you have since deleted, run `vecnet repair` with the installed
+CLI.
+
 Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update
 command finishing does not prove all installations or sessions are ready.

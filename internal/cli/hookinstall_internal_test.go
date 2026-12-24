@@ -68,6 +68,7 @@ func TestHookInstallRefusesTempBinary(t *testing.T) {
 	for _, tc := range []struct{ exe, want, warning string }{
 		{filepath.Join(os.TempDir(), "go-build123", "exe", bin), "vecnet", "temporary"},
 		{filepath.Join(opt, "project", ".worktrees", "x", "bin", bin), filepath.Join(opt, "project", ".worktrees", "x", "bin", bin), "worktree"},
+		{filepath.Join(opt, "project", ".claude", "worktrees", "x", bin), filepath.Join(opt, "project", ".claude", "worktrees", "x", bin), "worktree"},
 		{filepath.Join(opt, "bin", bin), filepath.Join(opt, "bin", bin), ""},
 		{filepath.Join(opt, "bin", "other"), "vecnet", ""},
 		{filepath.Join(filepath.Clean(os.TempDir())+"-other", bin), filepath.Join(filepath.Clean(os.TempDir())+"-other", bin), ""},
@@ -75,6 +76,29 @@ func TestHookInstallRefusesTempBinary(t *testing.T) {
 		got, warning := defaultBin(tc.exe)
 		if got != tc.want || (tc.warning == "" && warning != "") || (tc.warning != "" && !strings.Contains(warning, tc.warning)) {
 			t.Errorf("defaultBin(%q)=(%q,%q), want (%q, %q)", tc.exe, got, warning, tc.want, tc.warning)
+		}
+	}
+}
+
+func TestDefaultBinRecognizesLinkedWorktree(t *testing.T) {
+	root := t.TempDir()
+	temporary := filepath.Join(root, "tmp")
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, temporary)
+	}
+	linked, checkout := filepath.Join(root, "linked"), filepath.Join(root, "checkout")
+	for _, dir := range []string{temporary, filepath.Join(linked, "bin"), filepath.Join(checkout, ".git"), filepath.Join(checkout, "bin")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(linked, ".git"), []byte("gitdir: "+filepath.ToSlash(checkout)+"/.git/worktrees/linked\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]string{linked: "worktree", checkout: ""} {
+		exe := filepath.Join(dir, "bin", platform.Exe("vecnet"))
+		if got, warning := defaultBin(exe); got != exe || (warning == "") != (want == "") || !strings.Contains(warning, want) {
+			t.Errorf("defaultBin(%q)=(%q,%q), want warning %q", exe, got, warning, want)
 		}
 	}
 }

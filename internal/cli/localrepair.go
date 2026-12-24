@@ -59,13 +59,29 @@ func localMaintenanceCommand(args []string) bool {
 	}
 	return false
 }
+
+// localExecutable is os.Executable outside tests of where the CLI runs from.
+var localExecutable = os.Executable
+
 func localBinary() string {
-	exe, err := os.Executable()
+	exe, err := localExecutable()
 	if err != nil {
 		return "vecnet"
 	}
 	bin, _ := defaultBin(exe)
 	return bin
+}
+
+// localTemporary says why the running executable will disappear, or is empty.
+// Hooks must not be pointed at such a copy by a repair.
+func localTemporary() string {
+	exe, err := localExecutable()
+	if err != nil {
+		return ""
+	}
+	_, warning := defaultBin(exe)
+	why, _, _ := strings.Cut(warning, ";")
+	return why
 }
 func (a *app) localStartup(args []string) {
 	if !localMaintenanceCommand(args) || a.getenv("VECNET_LOCAL_MAINTENANCE") == "0" {
@@ -113,6 +129,7 @@ func (a *app) localStartup(args []string) {
 	if err != nil {
 		return
 	}
+	temporary := localTemporary() != ""
 	pending, managed := false, false
 	for _, p := range projects {
 		if ctx.Err() != nil {
@@ -125,7 +142,7 @@ func (a *app) localStartup(args []string) {
 				pending = true
 				break
 			}
-			if !localBuildReplaceable(art.Version) {
+			if !localBuildReplaceable(art.Version) || temporary && art.Kind == "codex-hooks" {
 				continue
 			}
 			mine, managed = true, true
@@ -139,7 +156,7 @@ func (a *app) localStartup(args []string) {
 	}
 	records, _ := worker.localEnrollments()
 	for _, r := range records {
-		if localEnrollmentRetryable(r.State) {
+		if !temporary && localEnrollmentRetryable(r.State) {
 			pending = true
 		}
 	}
@@ -194,7 +211,7 @@ func (a *app) scheduleLocalRepair() {
 	// Repair works from absolute paths and outlives this command. On Windows the
 	// caller could not delete its own directory while the child ran there.
 	cmd.Dir = string(filepath.Separator)
-	for _, k := range []string{"HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PATH", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "VECNET_NODE", "CODEX_HOME"} {
+	for _, k := range []string{"HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "TMPDIR", "PATH", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "VECNET_NODE", "CODEX_HOME"} {
 		if v := a.getenv(k); v != "" {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -258,6 +275,13 @@ func codexHookOwners(raw []byte, bin string) []codexHookOwner {
 	}
 	return owners
 }
+
+// codexHooksWork reports that raw's vecnet handlers are up to date and none
+// names a missing executable.
+func codexHooksWork(raw []byte, bin string) bool {
+	owners := codexHookOwners(raw, bin)
+	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.current || o.gone() })
+}
 func hasOwnedCodexHooks(raw []byte, bin string) bool { return len(codexHookOwners(raw, bin)) > 0 }
 
 // gone reports that the handler names an executable that no longer exists.
@@ -287,6 +311,9 @@ func (a *app) enrollmentKeepsHooks(path, bin string) bool {
 	}
 	if path, err = platform.Canonical(path); err != nil {
 		return false
+	}
+	if localTemporary() != "" && codexHooksWork(raw, bin) {
+		return true
 	}
 	projects, err := a.localProjects()
 	if err != nil {
@@ -367,9 +394,13 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
 	if err != nil {
 		return err
 	}
+	temporary := localTemporary()
+	leave := func(art localArtifact) bool {
+		return automatic && (!localBuildReplaceable(art.Version) || temporary != "" && art.Kind == "codex-hooks")
+	}
 	var failures []error
 	for _, p := range projects {
-		if automatic && len(p.Artifacts) > 0 && !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return localBuildReplaceable(art.Version) }) {
+		if len(p.Artifacts) > 0 && !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return !leave(art) }) {
 			continue
 		}
 		status, why := "ready", ""
@@ -385,7 +416,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
 				if a.ctx.Err() != nil {
 					return a.ctx.Err()
 				}
-				if automatic && !localBuildReplaceable(art.Version) {
+				if leave(art) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
 					continue
 				}
@@ -425,7 +456,12 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) error {
 					why = "managed hook path changed or is a symlink"
 					continue
 				}
-				if automatic && art.Version == localSoftwareVersion() && codexHooksOfOtherCopy(raw, localBinary()) {
+				if temporary != "" && !codexHooksWork(raw, localBinary()) {
+					status = "deferred"
+					why = "managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI"
+					continue
+				}
+				if temporary != "" || automatic && art.Version == localSoftwareVersion() && codexHooksOfOtherCopy(raw, localBinary()) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
 					continue
 				}
@@ -565,8 +601,12 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if err := a.repairRegisteredProjects(runtimeErr, automatic); err != nil {
 		failures = append(failures, err)
 	}
-	if err := a.retryLocalEnrollments(); err != nil {
-		failures = append(failures, err)
+	temporary := localTemporary()
+	// Setup installs hooks, so an unattended retry waits for an installed copy.
+	if !automatic || temporary == "" {
+		if err := a.retryLocalEnrollments(); err != nil {
+			failures = append(failures, err)
+		}
 	}
 	if err := a.retryClaudeEnrollments(); err != nil {
 		failures = append(failures, err)
@@ -574,6 +614,11 @@ func (a *app) cmdLocalRepair(args []string) error {
 	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().UTC()}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
+	}
+	if temporary != "" {
+		// A copy that will disappear must not hold off the installed one.
+		result.Version, result.BinarySHA256 = "", ""
+		result.Reason = "registered hooks were left alone, because the running " + temporary
 	}
 	if len(failures) > 0 {
 		result.State = "pending"
