@@ -84,14 +84,14 @@ test('archived admin peers remain valid participants', () => {
 
 // The threads page over the real store, with the event pump running against a
 // scripted hub: each entry of polls answers one /v1/events call, then it stops.
-async function threadsPage(threads, fn, { query } = {}) {
+async function threadsPage(threads, fn, { query, now = Date.now, nameOf = id => id } = {}) {
  const { installDom, El } = await import('./activity-dom-fixture.mjs');
  const { createStore } = await import('../static/store.js');
  const { mount } = await import('../static/threads.js');
  const restore = installDom(), acks = [], calls = [];
  const api = { adminPeers: async () => ({ peers: [] }), ack: async c => { acks.push(c); }, threads: async q => { calls.push(q); return threads(q, calls.length); } };
- const store = createStore({ api, random: () => 0.5, sleep: async () => {} }), root = new El('div');
- const off = mount(root, { api, store, me: 'peer_me', nameOf: id => id, replaceRoute() {}, query });
+ const store = createStore({ api, now, random: () => 0.5, sleep: async () => {} }), root = new El('div');
+ const off = mount(root, { api, store, me: 'peer_me', nameOf, replaceRoute() {}, query });
  const pump = polls => {
   const stop = new AbortController();
   api.events = async () => { if (polls.length) return polls.shift(); stop.abort(); return { events: [], next_cursor: 'end' }; };
@@ -225,6 +225,84 @@ test('a thread event keeps every loaded row and its tick', async () => {
   p.root.querySelectorAll('input').find(i => i.getAttribute('aria-label') === 'Select all loaded threads').on.change({ target: { checked: true } });
   await p.pump([{ events: [messageIn('t3')], next_cursor: '1' }]); await p.store.settled();
   assert.equal(p.rows().length, 250);
-  assert.equal(p.rows().filter(r => r.querySelector('input').getAttribute('checked') !== null).length, 250);
+  assert.equal(p.rows().filter(r => r.querySelector('input').checked).length, 250);
+ });
+});
+
+// A row's controls: its checkbox, thread link and Archive button.
+const inRow = (p, id) => { const tr = p.rows().find(r => r.getAttribute('data-thread-id') === id); return tr && { tr, box: tr.querySelector('input'), link: tr.querySelector('a'), act: tr.querySelector('button') }; };
+const tick = (row, checked) => { row.box.checked = checked; row.box.on.change({ target: row.box }); };
+const settle = async (p, ...tags) => { p.store.invalidate(...tags); await p.store.settled(); };
+
+test('ticking a row keeps its node and focus, and updates only the selection controls', async () => {
+ await threadsPage(threadHub(3).threads, async p => {
+  await p.store.settled();
+  const row = inRow(p, 't1'), all = p.root.querySelectorAll('input').find(i => i.getAttribute('aria-label') === 'Select all loaded threads');
+  assert.equal(p.button('Archive selected').disabled, true);
+  row.box.focus(); tick(row, true);
+  assert.equal(document.activeElement, row.box); assert.equal(inRow(p, 't1').tr, row.tr);
+  assert.equal(all.indeterminate, true); assert.equal(p.button('Archive selected').disabled, false);
+  tick(inRow(p, 't0'), true); tick(inRow(p, 't2'), true); assert.equal(all.checked, true); assert.equal(all.indeterminate, false);
+  all.checked = false; all.on.change({ target: all });
+  assert.equal(p.rows().some(r => r.querySelector('input').checked), false); assert.equal(p.button('Unarchive selected').disabled, true);
+ });
+});
+test('an event in another thread leaves a row armed and focused while its age moves', async t => {
+ t.mock.timers.enable({ apis: ['setTimeout'] });
+ const hub = threadHub(3); let now = Date.parse('2026-11-15T01:05:00Z'), names = {};
+ await threadsPage(hub.threads, async p => {
+  await p.store.settled();
+  const row = inRow(p, 't1'); assert.match(row.tr.textContent, /5m ago/);
+  row.act.focus(); row.act.on.click({}); assert.equal(row.act.textContent, 'Confirm archive');
+  now += 60000; hub.ids = ['t2', 'new', 't0', 't1']; await settle(p, 'threads');
+  assert.deepEqual(p.rows().map(r => r.getAttribute('data-thread-id')), hub.ids);
+  assert.equal(inRow(p, 't1').tr, row.tr); assert.equal(document.activeElement, row.act);
+  assert.equal(row.act.textContent, 'Confirm archive'); assert.match(row.tr.textContent, /6m ago/);
+  names = { peer_a: 'Renamed' }; await settle(p, 'threads');
+  assert.match(inRow(p, 't1').tr.textContent, /Renamed/, 'a rename redraws the row');
+  assert.equal(document.activeElement, inRow(p, 't1').act);
+  hub.ids = ['t0']; await settle(p, 'threads'); hub.ids = ['t0', 't1']; await settle(p, 'threads');
+  assert.equal(inRow(p, 't1').act.textContent, 'Archive', 'a row that left comes back unarmed');
+ }, { now: () => now, nameOf: id => names[id] || id });
+});
+test('a row that is rebuilt and moved keeps focus on the same control', async () => {
+ const rows = ['t0', 't1', 't2'].map(id => threadRow(id));
+ await threadsPage(async () => ({ threads: rows, next: null }), async p => {
+  await p.store.settled();
+  for (const [control, n] of [['link', 2], ['box', 3], ['act', 4]]) {
+   const before = inRow(p, 't2'); before[control].focus();
+   rows.splice(rows.findIndex(r => r.thread.thread_id === 't2'), 1); rows.unshift(threadRow('t2')); rows[0].thread.message_count = n;
+   await settle(p, 'threads');
+   const after = inRow(p, 't2'); assert.notEqual(after.tr, before.tr); assert.equal(p.rows()[0], after.tr);
+   assert.equal(document.activeElement, after[control], control);
+   rows.push(rows.shift()); await settle(p, 'threads'); assert.equal(document.activeElement, after[control], control + ' after a move');
+  }
+ });
+});
+test('when the focused row leaves, focus goes to the row after it, the one before, then the status line', async () => {
+ const hub = threadHub(3);
+ await threadsPage(hub.threads, async p => {
+  await p.store.settled();
+  inRow(p, 't1').act.focus();
+  hub.ids = ['t0', 't2']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't2').act);
+  hub.ids = ['t0']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't0').act);
+  hub.ids = []; await settle(p, 'threads'); assert.equal(document.activeElement.getAttribute('role'), 'status'); assert.match(p.text(), /No threads match/);
+ });
+});
+test('a control that a load disables or hides gets focus back, or the status line does', async () => {
+ const hub = threadHub(100); let gate = null;
+ await threadsPage(async q => { await gate; return hub.threads(q); }, async p => {
+  await p.store.settled();
+  const more = p.button('Load more'); let open;
+  more.focus(); gate = new Promise(resolve => { open = resolve; });
+  p.store.invalidate('threads'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(more.disabled, true); document.activeElement = null; // the browser drops focus from a disabled button
+  open(); await p.store.settled(); assert.equal(document.activeElement, more);
+  more.on.click({}); document.activeElement = null; await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.rows().length, 100); assert.equal(more.hidden, true); assert.equal(document.activeElement.getAttribute('role'), 'status');
+  p.root.querySelector('select').focus(); await settle(p, 'threads'); assert.equal(document.activeElement.tag, 'select');
+  hub.threads = async () => { throw Error('down'); }; await settle(p, 'threads'); p.button('Retry').focus();
+  p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement, p.button('Retry'), 'a retry that fails keeps focus');
+  hub.threads = threadHub(3).threads; p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement.getAttribute('role'), 'status');
  });
 });

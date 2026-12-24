@@ -161,3 +161,63 @@ export function peerLink(id, text, { nested = false, cls = '' } = {}) {
     ? h('span', { class: c, 'data-peer': id, title, text: label })
     : h('a', { class: c, href, title, text: label });
 }
+
+// put makes nodes the children of box, in order. A node that stays in place is
+// never detached: removing or moving a focused one takes its focus away.
+export function put(box, nodes) {
+  const keep = new Set(nodes);
+  for (const old of [...box.childNodes]) if (!keep.has(old)) old.remove();
+  nodes.forEach((node, i) => {
+    const at = box.childNodes[i] || null;
+    if (at === node) return;
+    if (box.moveBefore && node.parentNode === box) box.moveBefore(node, at);
+    else box.insertBefore(node, at);
+  });
+}
+
+const controls = box => [...box.querySelectorAll('a, button, input, select, [tabindex]')];
+const rowsOf = box => [...box.querySelectorAll('[data-row]')];
+const rowId = row => row.getAttribute('data-row');
+// Controls with one key do the same thing. A copy button's id is the text
+// beside it, as its label changes once used.
+const controlKey = el => el.localName + ' ' + (el.getAttribute('href') || el.getAttribute('data-dly') || (el.classList.contains('cpy') ? el.parentNode.textContent : el.getAttribute('aria-label') || el.textContent));
+
+// spot describes a control in box well enough to find its replacement.
+function spot(box, el) {
+  let row = el.closest('[data-row]');
+  if (row === box || !box.contains(row)) row = null;
+  const near = controls(row || box), key = controlKey(el);
+  return { el, key, nth: near.filter(e => controlKey(e) === key).indexOf(el), nthOfTag: near.filter(e => e.localName === el.localName).indexOf(el), row: row && rowId(row), rows: row ? rowsOf(box).map(rowId) : [] };
+}
+// The control itself, else the same one in its rebuilt row, else its like in
+// the next row that is still there, or the one before.
+function find(box, at) {
+  if (box.contains(at.el)) return at.el;
+  const same = scope => { const all = controls(scope).filter(e => controlKey(e) === at.key); return all[at.nth] || all.at(-1); };
+  if (at.row === null) return same(box);
+  const rows = new Map(rowsOf(box).map(r => [rowId(r), r])), i = at.rows.indexOf(at.row);
+  const row = rows.get([at.row, ...at.rows.slice(i + 1), ...at.rows.slice(0, i).reverse()].find(id => rows.has(id)));
+  if (!row) return null;
+  const like = controls(row).filter(e => e.localName === at.el.localName);
+  return (rowId(row) === at.row && same(row)) || like[at.nthOfTag] || like.at(-1);
+}
+
+// keepFocus runs draw, which changes nodes inside box, and leaves keyboard
+// focus where it was (find). Rows are elements with a data-row id. fallback
+// takes the focus when nothing is left to hold it. With no fallback, a control
+// that draw disabled, as a load does, is focused again by the draw that
+// enables it, unless focus has gone elsewhere by then.
+const waiting = new WeakMap(); // box → the spot of its disabled control
+export function keepFocus(box, draw, fallback) {
+  const free = el => !el || el === document.body;
+  const active = document.activeElement;
+  const at = free(active) ? waiting.get(box) : active !== box && box.contains(active) ? spot(box, active) : null;
+  waiting.delete(box);
+  draw();
+  const now = document.activeElement;
+  if (!at || (!free(now) && now !== at.el)) return;
+  let to = find(box, at);
+  if (to && to.disabled && !fallback) { waiting.set(box, at); return; }
+  if (!to || to.disabled || to.closest('[hidden]')) to = fallback;
+  if (to && to !== now) to.focus({ preventScroll: true });
+}

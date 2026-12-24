@@ -20,7 +20,36 @@ try {
    await page.getByRole('button', { name: 'Load more', exact: true }).click();
    await page.waitForFunction(n => document.querySelectorAll('.thread-results tbody tr').length === n, n);
   }
-  await page.getByRole('checkbox', { name: 'Select all loaded threads' }).check();
+  // Keyboard: Space ticks a row and stays on it.
+  const focused = () => page.evaluate(() => { const a = document.activeElement; return [a.closest('[data-thread-id]')?.dataset.threadId ?? '', a.textContent || a.type || a.localName].join(' '); });
+  const all = page.getByRole('checkbox', { name: 'Select all loaded threads' }), third = await rows.nth(2).getAttribute('data-thread-id');
+  await rows.nth(2).getByRole('checkbox').focus(); await page.keyboard.press('Space');
+  assert(await focused() === third + ' checkbox', 'ticking a row dropped focus: ' + await focused());
+  assert(await rows.locator('input:checked').count() === 1 && await all.evaluate(el => el.indeterminate), 'Space did not tick the row');
+  await page.keyboard.press('Space');
+  // A message in another thread moves that thread to the top. The armed row
+  // keeps its node, so its button stays armed and focused.
+  const other = await rows.nth(9).getAttribute('data-thread-id'), armed = page.locator(`[data-thread-id="${third}"]`);
+  await armed.getByRole('button').focus(); await page.keyboard.press('Enter');
+  assert(await focused() === third + ' Confirm archive', 'Archive did not arm: ' + await focused());
+  const posted = await asPeer('operator', 'POST', '/v1/messages', { idempotency_key: 'threads-up', thread_id: other, priority: 'hold', content: { text: 'Moves this thread up.' } });
+  assert(posted.ok, 'message in another thread failed: ' + posted.status);
+  await page.waitForFunction(id => document.querySelector('.thread-results tbody tr').dataset.threadId === id, other);
+  assert(await focused() === third + ' Confirm archive', 'an event in another thread disarmed or blurred the row: ' + await focused());
+  await armed.getByRole('button', { name: 'Archive', exact: true }).waitFor(); // it disarms by itself
+  // The focused row leaves: its place is taken by the next row's button.
+  const after = await page.evaluate(id => document.querySelector(`[data-thread-id="${id}"]`).nextElementSibling.dataset.threadId, third);
+  await page.keyboard.press('Enter'); await page.keyboard.press('Enter');
+  await armed.waitFor({ state: 'detached' });
+  assert(await focused() === after + ' Archive', 'archiving the focused row dropped focus: ' + await focused());
+  // Load more is disabled while a load runs, which drops focus from it.
+  const more = page.getByRole('button', { name: 'Load more', exact: true });
+  await more.focus();
+  const again = page.waitForResponse(r => list(new URL(r.url())));
+  assert((await asPeer('operator', 'POST', `/v1/admin/threads/${third}/unarchive`)).ok, 'unarchive failed'); await again;
+  await armed.waitFor();
+  await page.waitForFunction(() => document.activeElement.textContent === 'Load more');
+  await all.check();
   const originalIDs = await rows.evaluateAll(xs => xs.map(x => x.dataset.threadId));
   const reload = page.waitForResponse(r => { const u = new URL(r.url()); return list(u) && u.searchParams.get('limit') === '50' && u.searchParams.has('cursor'); });
   const archived = await asPeer('operator', 'POST', `/v1/admin/threads/${originalIDs[0]}/archive`);
