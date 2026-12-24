@@ -87,9 +87,11 @@ type mcpRelay struct {
 	listeners map[string]*mcpListener
 	grace     *time.Timer
 	listening sync.WaitGroup
-	// waitMu guards waitCursor, the cursor of the last wake a wait returned.
+	// waitMu guards waitCursor, the cursor of the last wake a wait returned
+	// since the last ack, and waitAcks, which counts the acks.
 	waitMu     sync.Mutex
 	waitCursor string
+	waitAcks   int
 	// waitCtx ends every pending vecnet_wait at stdin EOF; waits tracks the
 	// goroutines so the relay cannot exit around a live connection, and
 	// waitLive counts them against mcpWaitMaxConcurrent.
@@ -831,6 +833,13 @@ func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, em
 				if r.agy {
 					payload = mcpAppendWaitTool(payload, reply.Result)
 				}
+			case "tools/call":
+				if r.agy && r.ackedWaitScope(raw, reply.Result) {
+					r.waitMu.Lock()
+					r.waitCursor = "" // the hub's acked cursor is the place now
+					r.waitAcks++
+					r.waitMu.Unlock()
+				}
 			case "resources/list":
 				if r.a.as != "" {
 					bound, err := r.boundResources(payload)
@@ -1364,6 +1373,31 @@ func (r *mcpRelay) waitRequest(msg mcpRelayMessage) (bool, error) {
 	return true, nil
 }
 
+// ackedWaitScope reports whether raw, a tools/call the hub answered with
+// result, acknowledged the event stream that vecnet_wait reads. The hub keeps
+// one acked cursor per scope, and a peer credential has only one scope,
+// whether or not the call names the peer.
+func (r *mcpRelay) ackedWaitScope(raw []byte, result json.RawMessage) bool {
+	var call struct {
+		Params struct {
+			Name      string `json:"name"`
+			Arguments struct {
+				Peer string `json:"peer"`
+			} `json:"arguments"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(raw, &call) != nil || call.Params.Name != "vecnet_ack" {
+		return false
+	}
+	var outcome struct {
+		IsError bool `json:"isError"`
+	}
+	if json.Unmarshal(result, &outcome) != nil || outcome.IsError {
+		return false
+	}
+	return call.Params.Arguments.Peer == r.a.as || strings.HasPrefix(strings.TrimSpace(r.c.secret), "vn_peer_")
+}
+
 // waitReply runs one vecnet_wait to its wake, deadline or terminal hub
 // answer, then emits the JSON-RPC response through the serialized writer.
 // The notice text carries only the profile name: no ids, senders or bodies.
@@ -1373,12 +1407,7 @@ func (r *mcpRelay) waitReply(id json.RawMessage, timeout time.Duration) {
 	expired := make(chan struct{})
 	timer := time.AfterFunc(timeout, func() { close(expired); cancel() })
 	defer timer.Stop()
-	status, cursor, err := r.wait(ctx)
-	if status == "message_available" && cursor != "" {
-		r.waitMu.Lock()
-		r.waitCursor = cursor // opaque cursors: the most recently received wins
-		r.waitMu.Unlock()
-	}
+	status, err := r.wait(ctx)
 	// After stdin EOF nothing is ever answered, whichever of EOF or the
 	// deadline the wait observed first — so check shutdown before the
 	// deadline, or a select over both could answer a gone client.
@@ -1410,27 +1439,34 @@ func (r *mcpRelay) waitReply(id json.RawMessage, timeout time.Duration) {
 // wait observes the profile's event stream until a wake delivery, the
 // deadline or a terminal hub answer. Transient stream failures reconnect
 // with bounded backoff until the deadline.
-func (r *mcpRelay) wait(ctx context.Context) (string, string, error) {
+func (r *mcpRelay) wait(ctx context.Context) (string, error) {
 	pause := r.sleep
 	if pause == nil {
 		pause = sleepCtx
 	}
 	for failures := 0; ; {
 		if ctx.Err() != nil {
-			return "timeout", "", nil
+			return "timeout", nil
 		}
 		r.waitMu.Lock()
-		after := r.waitCursor
+		after, acks := r.waitCursor, r.waitAcks
 		r.waitMu.Unlock()
-		// The first wait omits after=: the hub starts at the owner's acked
-		// cursor, so an unacked wake backlog wakes at once.
+		// The first wait, and the first after an ack, omits after=: the hub
+		// starts at the owner's acked cursor, so an unacked wake backlog
+		// wakes at once.
 		woke, cursor, err := r.waitStream(ctx, after)
 		if woke {
-			return "message_available", cursor, nil
+			r.waitMu.Lock()
+			// A stream opened before an ack may report what the ack covered.
+			if cursor != "" && r.waitAcks == acks {
+				r.waitCursor = cursor // opaque cursors: the most recently received wins
+			}
+			r.waitMu.Unlock()
+			return "message_available", nil
 		}
 		if ctx.Err() == nil && err != nil {
 			if terminal(err) {
-				return "", "", err
+				return "", err
 			}
 			if _, purged := oldestCursor(err); purged {
 				// The cursor this relay resumed from is gone from the hub's
@@ -1441,11 +1477,11 @@ func (r *mcpRelay) wait(ctx context.Context) (string, string, error) {
 			}
 		}
 		if ctx.Err() != nil {
-			return "timeout", "", nil
+			return "timeout", nil
 		}
 		failures++
 		if !pause(ctx, reconnectDelay(failures)) {
-			return "timeout", "", nil
+			return "timeout", nil
 		}
 	}
 }
