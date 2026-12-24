@@ -30,6 +30,8 @@ export interface WsOptions {
   skipOversized?: (start: string) => boolean;
 }
 const startBytes = 256;
+// Each kept fragment costs far more than one byte, so bytes alone are no limit.
+const maxFragments = 65_536;
 
 /** Minimal RFC 6455 client over a socket or a binary stdio tunnel. Discovery
  * and JSON-RPC belong to the caller. Only GET / is ever used, never shutdown. */
@@ -190,7 +192,9 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
         if (op === 10) continue;
         if (op === 1 && fin) text(payload);
         else {
-          fragments.push(payload); fragmentBytes += length; fragmenting = !fin;
+          if (length) fragments.push(payload);
+          if (fragments.length > maxFragments) { protocol('WebSocket too many fragments', 1009); return; }
+          fragmentBytes += length; fragmenting = !fin;
           if (fin) { const complete = Buffer.concat(fragments, fragmentBytes); fragments = []; fragmentBytes = 0; text(complete); }
         }
       }

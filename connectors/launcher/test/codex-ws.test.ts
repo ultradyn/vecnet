@@ -193,6 +193,14 @@ test('receiving a large message copies each byte a fixed number of times', { tim
   assert.ok(copied < 3 * size, `copied ${(copied / size).toFixed(1)} times the message`);
 });
 
+test('small fragments of one message cannot grow memory without limit', { timeout: 20000 }, async t => {
+  const s = await wireServer(t), c = await connectUnixWebSocket(s.path, { ...opts, maxMessageBytes: 1024 * 1024 }); t.after(() => c.close());
+  const q = messages(c), end = closed(c), many = (data: string) => Buffer.concat(Array(70_000).fill(frame(0, data, false)));
+  s.write(Buffer.concat([frame(1, 'a', false), many(''), frame(0, 'b')]));
+  assert.equal(await q.next(), 'ab', 'empty fragments are allowed and not kept');
+  s.write(Buffer.concat([frame(1, 'a', false), many('x')])); assert.match(await end, /fragments/);
+});
+
 test('an oversized message can be skipped without closing', { timeout: 5000 }, async t => {
   const s = await wireServer(t), starts: string[] = [];
   const c = await connectUnixWebSocket(s.path, { ...opts, maxMessageBytes: 1000, skipOversized: start => { starts.push(start); return !start.startsWith('stop'); } }); t.after(() => c.close());
