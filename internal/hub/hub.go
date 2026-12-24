@@ -292,14 +292,27 @@ func (h *Hub) nowStr() string { return envelope.FormatTime(h.Now()) }
 const operatorPeerSQL = `SELECT p.peer_id FROM peers p JOIN credentials c ON c.subject_id = p.prn_id AND c.kind = 'operator'
 	WHERE p.kind = 'operator' ORDER BY p.peer_id LIMIT 1`
 
-// OperatorPeer returns the operator peer's id, or "" before EnsureOperator has
-// run. It only reads, so unlike New it is safe beside a serving hub.
-func OperatorPeer(ctx context.Context, db *store.DB) (peerID string, err error) {
+// InitOperator is EnsureOperator on a store alone. Unlike New it runs no startup
+// recovery and records no retention policy, so it is safe beside a serving hub.
+func InitOperator(ctx context.Context, db *store.DB, name string) (peerID, secret string, created bool, err error) {
+	// Look first: the serving hub's stored preferences may need settings, such
+	// as R2, that this process does not have.
 	err = db.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("hub: find operator: %w", err)
+	if err == nil {
+		return peerID, "", false, nil
 	}
-	return peerID, nil
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, fmt.Errorf("hub: find operator: %w", err)
+	}
+	log, err := eventlog.New(db)
+	if err != nil {
+		return "", "", false, fmt.Errorf("hub: %w", err)
+	}
+	h := &Hub{DB: db, Log: log, Cfg: DefaultConfig(), Now: time.Now}
+	if h.Preferences, err = newProductionPreferences(h); err != nil {
+		return "", "", false, err
+	}
+	return h.EnsureOperator(ctx, name)
 }
 
 // EnsureOperator creates the operator principal, its operator peer

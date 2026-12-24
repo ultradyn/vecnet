@@ -372,36 +372,20 @@ func openHub(dataDir, publicURL string, allowPrivateEgress bool, bootstrap ...hu
 // later run prints "already initialised" and the existing peer id, never a
 // secret.
 func runInit(dataDir, name string, w io.Writer) error {
-	ctx := context.Background()
-	already := func(peer string) error {
-		_, err := fmt.Fprintf(w, "already initialised: operator peer %s (rotate the credential to get a new secret)\n", peer)
-		return err
-	}
-	// Look before building a Hub: as in runIdentity, startup recovery would
-	// reset the live state of a hub that is serving this directory.
+	// Do not call openHub here: as in runIdentity, startup recovery would reset
+	// the live state of a hub that is serving this directory.
 	db, err := openStore(dataDir)
 	if err != nil {
 		return err
 	}
-	peer, err := hub.OperatorPeer(ctx, db)
-	db.Close()
-	if err != nil {
-		return err
-	}
-	if peer != "" {
-		return already(peer)
-	}
-	h, db, err := openHub(dataDir, "", false)
-	if err != nil {
-		return err
-	}
 	defer db.Close()
-	peer, secret, created, err := h.EnsureOperator(ctx, name)
+	peer, secret, created, err := hub.InitOperator(context.Background(), db, name)
 	if err != nil {
 		return err
 	}
 	if !created {
-		return already(peer)
+		_, err = fmt.Fprintf(w, "already initialised: operator peer %s (rotate the credential to get a new secret)\n", peer)
+		return err
 	}
 	_, err = fmt.Fprintf(w, "operator peer:   %s\noperator secret: %s\n\nThe secret is shown once. Store it now.\n", peer, secret)
 	return err

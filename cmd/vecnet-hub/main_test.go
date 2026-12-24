@@ -201,23 +201,34 @@ func TestInitPrintsSecretOnce(t *testing.T) {
 	}
 }
 
-// A second init, run against the data directory of a live hub, only looks: it
-// must not run startup recovery, which would mark streaming peers as merely
+// Init, first or repeated, runs against the data directory of a live hub. It must
+// not run startup recovery, which would mark streaming peers as merely
 // reachable, release dispatch claims and record its own default retention
 // policy over the serving hub's.
-func TestSecondInitPreservesLiveState(t *testing.T) {
-	e := testhub.StartWith(t, func(c *hub.Config) { c.AckedEventRetention = 90 * 24 * time.Hour })
+func TestInitPreservesLiveState(t *testing.T) {
+	dir := t.TempDir()
+	prepareHubSchema(t, dir)
+	cfg := hub.DefaultConfig()
+	cfg.AckedEventRetention = 90 * 24 * time.Hour
+	h, db, err := openHub(dir, "", false, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	ctx := context.Background()
-	a, _ := e.NewPeer("session", "streaming")
-	e.Hub.StreamOpened(ctx, a)
-	defer e.Hub.StreamClosed(ctx, a)
+	a, _, err := h.AddPeer(ctx, "session", "streaming", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.StreamOpened(ctx, a)
+	defer h.StreamClosed(ctx, a)
 	state := func() string {
 		t.Helper()
 		var reach, retention string
-		if err := e.Hub.DB.QueryRow(`SELECT reachability FROM peers WHERE peer_id=?`, a).Scan(&reach); err != nil {
+		if err := db.QueryRow(`SELECT reachability FROM peers WHERE peer_id=?`, a).Scan(&reach); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Hub.DB.QueryRow(`SELECT COALESCE(group_concat(key || '=' || value, char(10)), '') FROM (SELECT key, value FROM meta WHERE key LIKE '%retention%' ORDER BY key)`).Scan(&retention); err != nil {
+		if err := db.QueryRow(`SELECT COALESCE(group_concat(key || '=' || value, char(10)), '') FROM (SELECT key, value FROM meta WHERE key LIKE '%retention%' ORDER BY key)`).Scan(&retention); err != nil {
 			t.Fatal(err)
 		}
 		return reach + "\n" + retention
@@ -226,15 +237,23 @@ func TestSecondInitPreservesLiveState(t *testing.T) {
 	if !strings.HasPrefix(before, "connected\n") || !strings.Contains(before, "retention") {
 		t.Fatalf("fixture state = %q", before)
 	}
-	var out bytes.Buffer
-	if err := runInit(e.Hub.Cfg.DataDir, "Someone else", &out); err != nil {
-		t.Fatal(err)
-	}
-	if want := "already initialised: operator peer " + e.OperatorPeer; !strings.HasPrefix(out.String(), want) {
-		t.Errorf("second init printed %q, want %q", out.String(), want)
-	}
-	if after := state(); after != before {
-		t.Errorf("second init changed live state\nbefore: %s\nafter:  %s", before, after)
+	for _, step := range []struct{ name, want string }{{"first", "operator peer:   peer_"}, {"second", "already initialised: operator peer peer_"}} {
+		if step.name == "second" {
+			// A hub with R2 storage can have this preference; init has no R2 settings.
+			if _, err := db.Exec(`INSERT INTO hub_preferences(key, value_json, updated_at, updated_by) VALUES ('blobs.expiry', '"1d"', ?, 'operator')`, envelope.FormatTime(time.Now())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out bytes.Buffer
+		if err := runInit(dir, "Someone", &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out.String(), step.want) {
+			t.Errorf("%s init printed %q, want %q", step.name, out.String(), step.want)
+		}
+		if after := state(); after != before {
+			t.Errorf("%s init changed live state\nbefore: %s\nafter:  %s", step.name, before, after)
+		}
 	}
 }
 
@@ -1052,7 +1071,7 @@ func TestEventsRefreshIntervalFlagAndEnv(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			// runInit still creates the operator through production startup.
+			// runInit still creates the operator through the production command.
 			prepareHubSchema(t, dir)
 			var out bytes.Buffer
 			if err := runInit(dir, "Max", &out); err != nil {
