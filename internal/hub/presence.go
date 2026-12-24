@@ -1,13 +1,13 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
@@ -105,11 +105,7 @@ func (h *Hub) SetPresence(ctx context.Context, c auth.Caller, asPeer string, p P
 		}
 		quota := p.Quota
 		if quota == nil {
-			dec := json.NewDecoder(bytes.NewReader([]byte(quotaRaw)))
-			dec.UseNumber()
-			if err := dec.Decode(&quota); err != nil {
-				return fmt.Errorf("hub: stored quota: %w", err)
-			}
+			quota = StoredQuota(quotaRaw)
 		}
 		location := p.Location
 		if location == "" && loc.Valid && !p.ClearLocation {
@@ -249,6 +245,19 @@ func presenceSubscribers(ctx context.Context, tx *sql.Tx, peer string) ([]string
 		return nil, fmt.Errorf("hub: presence subscribers: %w", err)
 	}
 	return out, nil
+}
+
+// StoredQuota decodes a peers.quota column. A value the hub would refuse today
+// (PROTOCOL §2.6) reads as empty: kept, it would fail every later report of the
+// peer, and Go clients cannot decode a peer list that holds it.
+func StoredQuota(raw string) map[string]any {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var quota map[string]any
+	if dec.Decode(&quota) != nil || quota == nil || !envelope.WithinLimits(quota) {
+		return map[string]any{}
+	}
+	return quota
 }
 
 // jsonEqual compares a stored JSON text with freshly encoded JSON by value.

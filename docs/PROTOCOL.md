@@ -123,6 +123,8 @@ All endpoints are under the hub's public HTTPS origin. Bodies are JSON unless st
 
 Request: a `SendRequest` [SCH]. Requires `idempotency_key`, `priority`, `content`, and at least one of `thread_id` / `recipients`. A body that repeats a member name in any object is 400 `invalid_body` with `details.path` naming the repeat, before any other check: the caps and the schema must judge the same value that is stored.
 
+**Value limits.** A number that a finite 64-bit float cannot hold, has an exponent beyond ±400 or is written with more than 400 characters is 400 `invalid_body` anywhere in the body, including free-form objects such as `metadata` and `job_request.input`. Large integers such as 9007199254740993 are accepted and kept digit for digit. The same limits apply to presence reports (section 2.6) and MCP arguments (section 4).
+
 The hub MUST:
 
 1. Set `sender` from the authenticated credential, plus `as` when the credential is a principal; ignore any body-supplied sender [ENV §7].
