@@ -817,32 +817,44 @@ func unknownDeadLetter(dly string) *APIError {
 	return e
 }
 
+func expiredDeadLetter(dly, expires string) *APIError {
+	e := E(http.StatusUnprocessableEntity, "expired", "this delivery has expired and can no longer be sent; discard it and send the message again")
+	e.Details["delivery_id"] = dly
+	e.Details["expires_at"] = expires
+	return e
+}
+
 // RetryDeadLetter re-queues dead letter dly for push now (PROTOCOL §5.5,
 // R18): same delivery_id, the attempt counter continues, and a fresh budget
 // of PushAttempts attempts. It goes to the route its recipient has now, which
 // may not be the one that refused it. A delivery that is not a dead letter is
-// 404 not_found. Callers kick the push worker.
+// 404 not_found; one past its expires_at is 422 expired and stays a dead
+// letter. Callers kick the push worker.
 func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 	var notify []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		now := h.nowStr()
-		var recipient string
+		var recipient, expires string
 		err := tx.QueryRowContext(ctx,
-			`UPDATE deliveries SET state = 'queued', attempts_left = ?, next_attempt_at = ?, held = 0, updated_at = ?
-			 WHERE dly_id = ? AND state = 'dead_letter' RETURNING recipient`, PushAttempts, now, now, dly).Scan(&recipient)
+			`SELECT recipient, expires_at FROM deliveries WHERE dly_id = ? AND state = 'dead_letter'`, dly).Scan(&recipient, &expires)
 		if errors.Is(err, sql.ErrNoRows) {
 			return unknownDeadLetter(dly)
 		}
 		if err != nil {
-			return fmt.Errorf("hub: retry dead letter: %w", err)
+			return fmt.Errorf("hub: find dead letter: %w", err)
+		}
+		if expires <= now { // ClaimDue would never take it
+			return expiredDeadLetter(dly, expires)
 		}
 		// Before invalidateGrokbotDelivery, which reads the route from the row.
 		route, _, err := routeFor(ctx, tx, recipient)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET route_id = ? WHERE dly_id = ?`, route, dly); err != nil {
-			return fmt.Errorf("hub: route retried dead letter: %w", err)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE deliveries SET state = 'queued', route_id = ?, attempts_left = ?, next_attempt_at = ?, held = 0, updated_at = ?
+			 WHERE dly_id = ?`, route, PushAttempts, now, now, dly); err != nil {
+			return fmt.Errorf("hub: retry dead letter: %w", err)
 		}
 		if err := supersedeRequeuedReaction(ctx, tx, dly, now); err != nil {
 			return err

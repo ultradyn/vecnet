@@ -151,7 +151,7 @@ The hub MUST:
 | `not_replyable` | 422 [§17.4] | `in_reply_to` names a Message of kind `reaction` |
 | `max_depth_exceeded` | 422 [T16] | Reply depth would exceed `max_depth` |
 | `thread_budget_exhausted` | 422 [T16] | Thread budget is 0 |
-| `expired` | 422 [T16] | Parent `expires_at` has passed |
+| `expired` | 422 [T16] | Parent `expires_at` has passed; on a dead-letter retry, the Delivery's own (section 5.5) |
 | `scope_denied` | 403 [R02] | Send scopes forbid a recipient |
 | `unknown_recipient` | 404 [R02] | Id not enrolled / not a group |
 | `name_not_an_address` | 422 [R02] | Display name in `recipients` |
@@ -945,7 +945,7 @@ Each stream owner's log is appended in message creation order with a strictly in
 
 ### 5.5 Dead letters
 
-The sender gets a `receipt` with `state: dead_letter`. The operator sees every dead letter in the dashboard and CLI and may retry or discard; nothing is auto-deleted [T10]. An operator retry keeps the same `delivery_id`, continues the `attempt` counter, grants a fresh budget of 8 attempts [R18], and goes to the route the recipient has now.
+The sender gets a `receipt` with `state: dead_letter`. The operator sees every dead letter in the dashboard and CLI and may retry or discard; nothing is auto-deleted [T10]. An operator retry keeps the same `delivery_id`, continues the `attempt` counter, grants a fresh budget of 8 attempts [R18], and goes to the route the recipient has now. A dead letter past its `expires_at` can no longer be sent (section 5.1): the retry is 422 `expired`, with `details {delivery_id, expires_at}`, and it stays listed until it is discarded.
 
 ### 5.6 Jobs
 

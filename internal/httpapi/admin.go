@@ -666,7 +666,8 @@ func (s *server) adminDeadLetters(w http.ResponseWriter, r *http.Request) {
 }
 
 // adminRetryDeadLetter is POST /v1/admin/dead-letters/{dly}/retry: 204; the
-// delivery is queued for push now and the push worker is kicked.
+// delivery is queued for push now and the push worker is kicked. One past its
+// expires_at is 422 expired.
 func (s *server) adminRetryDeadLetter(w http.ResponseWriter, r *http.Request) {
 	if err := readNoBody(r); err != nil {
 		writeError(w, err)
