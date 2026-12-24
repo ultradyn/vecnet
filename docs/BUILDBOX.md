@@ -7,7 +7,7 @@ Run tests and gates on a LAN build box instead of xsm. `just bb <command…>`, f
 3. installs the pinned toolchain on first use (about a minute, once per box);
 4. runs the command there under `build2` (8 GiB RAM, no swap, 4 CPUs), with output streamed;
 5. pulls back `SHOTS_DIR` and any source files the command wrote;
-6. exits with the command's status.
+6. exits with the command's status, or with 74 when the command succeeded but the files it wrote could not be pulled back.
 
 ```sh
 just bb go test -count=1 ./...
@@ -112,7 +112,7 @@ Environment forwarded: `CGO_ENABLED CC CXX GOFLAGS GORACE GOEXPERIMENT GODEBUG U
 ## Coming back
 
 - **SHOTS_DIR**: a new local path (relative to the worktree root or absolute) maps to a unique `<lane>/shots/capture-…` on the box. Existing local destinations are refused without deletion. After a successful command, rsync copies into fresh `.shots-transfer.*` staging beside the destination; only a successful transfer promotes it to the requested path and prints `captures: PATH`. Transfer failure returns nonzero; failed staging remains for inspection, with no completed destination. A failed remote command is not handed off. Remote generations remain until lane cleanup.
-- **Files the command wrote** (goldens with `UPDATE_GOLDEN=1`, a `go.sum`): pulled back when their content differs, unless the local copy changed during the run (it is then left alone, with a message). `BB_PULLBACK=0` turns this off. `just ui-shots` creates fresh ignored output by default; `.scratch/` is excluded from automatic source-file pull-back, so pass a new `SHOTS_DIR` explicitly as above to retrieve captures. Individual screen helpers and standalone index checks retain the `.scratch/evidence/ui` default. Box shots use the same Inter and JetBrains Mono as xsm, so layout and line breaks match. The pixels still differ, because the box has different font rasterisation and fallback fonts (DejaVu, where xsm has Noto). Keep historical committed PNGs; publish exactly the completed local `captures: PATH` with `just evidence-publish PATH` and commit a verified public receipt (see [the evidence guide](EVIDENCE.md)). `just check-evidence` rejects staged new or modified evidence media while allowing removals and application assets.
+- **Files the command wrote** (goldens with `UPDATE_GOLDEN=1`, a `go.sum`): pulled back when their content differs, unless the local copy changed during the run (it is then left alone, with a message). If the transfer fails, the files are still in `<lane>/src/` on the box, and `just bb` exits 74 unless the command itself failed. The next run's sync overwrites them there, so copy them by hand first or run the command again. `BB_PULLBACK=0` turns this off. `just ui-shots` creates fresh ignored output by default; `.scratch/` is excluded from automatic source-file pull-back, so pass a new `SHOTS_DIR` explicitly as above to retrieve captures. Individual screen helpers and standalone index checks retain the `.scratch/evidence/ui` default. Box shots use the same Inter and JetBrains Mono as xsm, so layout and line breaks match. The pixels still differ, because the box has different font rasterisation and fallback fonts (DejaVu, where xsm has Noto). Keep historical committed PNGs; publish exactly the completed local `captures: PATH` with `just evidence-publish PATH` and commit a verified public receipt (see [the evidence guide](EVIDENCE.md)). `just check-evidence` rejects staged new or modified evidence media while allowing removals and application assets.
 
 ## First-run bootstrap
 
