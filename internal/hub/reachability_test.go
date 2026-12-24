@@ -256,6 +256,47 @@ func TestCloseReplacesAnUnwrittenOpening(t *testing.T) {
 	wantStored(t, env, p, "reachable", "call", stored, "after the stream closed")
 }
 
+// A stream may close while the write of its opening waits for the database. The
+// end of that write, good or bad, must not lose the close.
+func TestCloseDuringTheOpeningWrite(t *testing.T) {
+	for name, refused := range map[string]bool{"written": false, "refused": true} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			ctx := context.Background()
+			peer, _ := env.NewPeer("session", "blink")
+			other, _ := env.NewPeer("session", "other")
+			tx, err := env.Hub.DB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var wg sync.WaitGroup
+			wg.Go(func() { env.Hub.StreamOpened(ctx, peer) })
+			waitReach(t, env, peer, "connected")
+			time.Sleep(300 * time.Millisecond) // the opening has left the queue and waits for the write lock
+			env.Now.Advance(time.Second)
+			wg.Go(func() { env.Hub.StreamClosed(ctx, peer) })
+			waitReach(t, env, peer, "reachable")
+			if refused {
+				if _, err := tx.Exec(`CREATE TRIGGER refuse_peers BEFORE UPDATE ON peers BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			wg.Wait()
+			if refused {
+				archiveExec(t, env, `DROP TRIGGER refuse_peers`)
+				env.Hub.TouchReachability(ctx, other, "reachable")
+			}
+			if v, _, _ := storedReach(t, env, peer); v != "reachable" {
+				t.Fatalf("the row says %s with no stream open", v)
+			}
+		})
+	}
+}
+
 // While one peer's write waits for the database, a peer with nothing to write
 // is not held up.
 func TestFreshCallDoesNotWaitForAnotherPeersWrite(t *testing.T) {

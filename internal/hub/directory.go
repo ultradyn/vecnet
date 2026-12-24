@@ -376,7 +376,9 @@ func (h *Hub) writeReach(ctx context.Context, peers []string) {
 	ctx = context.WithoutCancel(ctx)
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
 	if err != nil {
-		slog.Error("hub: write reachability", "peers", slices.Sorted(maps.Keys(batch)), "err", err)
+		// Failed observations stay queued, so a full list would grow with every call.
+		ids := slices.Sorted(maps.Keys(batch))
+		slog.Error("hub: write reachability", "peers", len(ids), "first", ids[:min(3, len(ids))], "err", err)
 	}
 	h.reachMu.Lock()
 	defer h.reachMu.Unlock()
