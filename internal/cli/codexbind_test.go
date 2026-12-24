@@ -280,6 +280,24 @@ func TestCodexBindTTL(t *testing.T) {
 		f.rejected("idle-dormant", "--net", "r", "bind", "--thread", bindID(3), "--idle-dormant", duration)
 	}
 }
+
+// The connector keys a disabled binding on both values, so this is the bind
+// that enables it again.
+func TestCodexBindNewGenerationForSameThread(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	first := f.entries()[0]
+	f.now = f.now.Add(time.Hour)
+	f.bind("p", bindT1)
+	f.bind("p", bindT1, "--renew")
+	if same := f.entries()[0]; !bytes.Equal(first["generation"], same["generation"]) || !bytes.Equal(first["created_at"], same["created_at"]) {
+		t.Fatal("a plain bind or a renewal started a new generation")
+	}
+	f.bind("p", bindT1, "--expect-generation", bindValue[string](t, first, "generation"))
+	if next := f.entries()[0]; bytes.Equal(first["generation"], next["generation"]) || bytes.Equal(first["created_at"], next["created_at"]) {
+		t.Fatal("--expect-generation kept the old generation")
+	}
+}
 func TestCodexBindRenew(t *testing.T) {
 	f := newBindFixture(t)
 	f.bind("p", bindT1, "--ttl", "168h", "--idle-dormant", "6h")

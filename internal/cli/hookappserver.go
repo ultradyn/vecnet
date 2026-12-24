@@ -107,8 +107,9 @@ func (a *app) appServerBound(s *hookState) {
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
-	// The engine disables a refused binding until it is bound again, so a hub
-	// that could not answer must say retry. Nothing is claimed or released yet.
+	// The engine disables a refused binding until it has a new generation, which
+	// a plain bind or --renew does not give it. So a hub that could not answer
+	// must say retry. Nothing is claimed or released yet.
 	retry := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"retry\":true}\n")) }
 	authority, unlock, ownerErr := a.lockCodexOwner()
 	if ownerErr != nil {
@@ -118,7 +119,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	defer unlock()
 	owner, ownerErr := a.codexOwner(o, hookNow(), o.has("release"))
 	if ownerErr != nil {
-		refuse()
+		// A binding that only expired still has its owner, and can be renewed.
+		if _, e := a.codexOwner(o, hookNow(), true); e == nil {
+			retry()
+		} else {
+			refuse()
+		}
 		return hookResult{}
 	}
 	release := o.has("release")
@@ -230,6 +236,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	hubFailed := false
 	poll := func(after string) (pollBody, error) {
 		body, e := a.poll(c, after, 0)
+		if e == nil && body.NextCursor == "" {
+			// Saving it would restart at the head of the log, past waiting wakes.
+			e = errors.New("hub answered without a cursor")
+		}
 		hubFailed = e != nil && !hookPurged(e)
 		afterPoll()
 		if _, err := a.codexOwner(o, hookNow()); err != nil {

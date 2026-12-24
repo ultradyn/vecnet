@@ -112,6 +112,10 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			fmt.Fprint(w, "garbage")
 			return
 		}
+		if f.failure == "no cursor" {
+			fmt.Fprint(w, "{}")
+			return
+		}
 		if f.purged[after] {
 			w.WriteHeader(409)
 			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.0"}}}`)
@@ -594,7 +598,7 @@ func TestHookAppServerRefusesChangedIdentity(t *testing.T) {
 }
 
 // A hub that cannot answer proves nothing about identity. Refusing would make
-// the engine disable the binding until someone binds it again.
+// the engine disable the binding until it has a new generation.
 func TestHookAppServerHubFailureAsksForRetry(t *testing.T) {
 	for _, tc := range []struct{ name, identity string }{
 		{"server error", "outage"},
@@ -632,7 +636,7 @@ func TestHookAppServerHubFailureAsksForRetry(t *testing.T) {
 // The identity check can pass just before the event log fails. An empty answer
 // would read as "no wake waiting" and leave the wake for some later event.
 func TestHookAppServerEventFailureAsksForRetry(t *testing.T) {
-	for _, failure := range []string{"500", "garbage"} {
+	for _, failure := range []string{"500", "garbage", "no cursor"} {
 		t.Run(failure, func(t *testing.T) {
 			f := newAppHookFixture(t)
 			f.add(t, "wake", "one", "")
@@ -646,6 +650,31 @@ func TestHookAppServerEventFailureAsksForRetry(t *testing.T) {
 			got, _, _ = f.run(t, "c2", "wake")
 			appHookIDs(t, got, "dly_1")
 		})
+	}
+}
+
+// The binding can expire between the engine's own check and this one. Nobody
+// changed, and a renewal keeps the generation, so a refusal would outlive it.
+func TestHookAppServerExpiredClaimAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	before := f.bytes(t)
+	f.updateOwner(t, func(b *codexBinding) {
+		b.CreatedAt, b.ExpiresAt = time.Now().Add(-time.Hour), time.Now().Add(-time.Millisecond)
+	})
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+		t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+	}
+	f.updateOwner(t, func(b *codexBinding) { b.ExpiresAt = time.Now().Add(time.Hour) })
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+	f.updateOwner(t, func(b *codexBinding) {
+		b.ExpiresAt = time.Now().Add(-time.Millisecond)
+		b.Generation = strings.Repeat("b", 32)
+	})
+	if got, out, _ = f.run(t, "c3", "wake"); got.Refused != "identity_changed" || got.Retry {
+		t.Fatalf("expired binding with another generation: %q", out)
 	}
 }
 
