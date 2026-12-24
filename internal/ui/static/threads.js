@@ -68,8 +68,7 @@ export function mount(root, ctx) {
  function render() {
   if (!alive) return;
   const v = list.state();
-  // While it loads, Load more is only disabled: focus waits for it.
-  keepFocus(page, () => draw(v), v.loading || busy ? null : status);
+  keepFocus(page, () => draw(v), status, v.loading || busy);
  }
  function draw(v) {
   more.hidden = !v.next; more.disabled = v.loading || busy;

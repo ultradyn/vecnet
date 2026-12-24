@@ -91,11 +91,22 @@ try {
     await shot('12-dash-success');
 
     // The peers tag reloads the dashboard: a quota change is directory_updated.
+    // Sections without that peer's quota keep their nodes, and focus stays.
     const peerReads = countRequests('/v1/admin/peers');
+    await sec('threads').locator('tbody a.tl').first().focus();
+    const kept = await page.evaluateHandle(() => ({ link: document.activeElement, tables: [...document.querySelectorAll('.dash-threads table, .dash-health table, .dash-dead table')] }));
     const posted = await asPeer('codex', 'POST', '/v1/presence', { state: 'working', at: new Date().toISOString(), quota: { weekly_remaining_pct: 44 } });
     assert(posted.ok, `presence for codex: ${posted.status}`);
     await peerRow('codex-hark').locator('td', { hasText: /^44%$/ }).waitFor();
     assert(countRequests('/v1/admin/peers') > peerReads, 'peers tag did not reload the dashboard');
+    await ctx.quiet();
+    assert(await kept.evaluate(k => document.activeElement === k.link), 'a dashboard reload dropped focus from a thread link');
+    assert(await kept.evaluate(k => k.tables.length > 2 && k.tables.every(t => t.isConnected)), 'a peer change redrew sections it is not in');
+    // A message changes that thread's row: the link is drawn again, focused.
+    const top = await page.evaluate(() => document.activeElement.getAttribute('href'));
+    assert((await asPeer('operator', 'POST', '/v1/messages', { idempotency_key: 'dash-focus', thread_id: top.split('/')[1], priority: 'hold', content: { text: 'Redraws the row.' } })).ok, 'message for the focused row');
+    await kept.evaluate(k => new Promise(resolve => { const wait = () => (k.link.isConnected ? requestAnimationFrame(wait) : resolve()); wait(); }));
+    assert(await page.evaluate(() => document.activeElement.matches('.dash-threads a.tl') && document.activeElement.getAttribute('href')) === top, 'a redrawn thread row dropped focus');
 
     // Phone width: dead letter cells break between words, never one letter per
     // line, and each audit entry keeps time, actor and action inside the box

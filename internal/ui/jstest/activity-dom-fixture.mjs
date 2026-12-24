@@ -14,7 +14,7 @@ function detach(node) {
 }
 function classList(el) {
   const has = () => el.className.split(/\s+/).filter(Boolean), set = cs => { el.className = [...new Set(cs)].join(' '); };
-  return { contains: c => has().includes(c), add: (...cs) => set([...has(), ...cs]), remove: (...cs) => set(has().filter(c => !cs.includes(c))) };
+  return { contains: c => has().includes(c), add: (...cs) => set([...has(), ...cs]), remove: (...cs) => set(has().filter(c => !cs.includes(c))), toggle: (c, on = !has().includes(c)) => set([...has().filter(x => x !== c), ...(on ? [c] : [])]) };
 }
 export class El {
   constructor(tag, ns = null) { this.tag = tag; this.namespaceURI = ns; this.attrs = {}; this.kids = []; this.on = {}; this.className = ''; this.parentNode = null; }

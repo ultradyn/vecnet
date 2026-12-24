@@ -151,6 +151,7 @@ try {
     assert(await page.locator('dialog.mx').getAttribute('data-probe') === 'kept', 'the dialog was rebuilt instead of refreshed');
     await page.locator('dialog.mx .mx-detail dd', { hasText: 'processed' }).waitFor();
     assert((await page.locator('dialog.mx .mx-detail').textContent()).includes(target.delivery_id), 'selection lost on refresh');
+    assert(await focused(cell), 'the redrawn cell lost keyboard focus');
     await shot('11-matrix-success');
     ok('a receipt from asPeer recolours its cell while open');
     await page.getByRole('button', { name: 'Close' }).click();

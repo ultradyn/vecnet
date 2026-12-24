@@ -204,11 +204,11 @@ function find(box, at) {
 
 // keepFocus runs draw, which changes nodes inside box, and leaves keyboard
 // focus where it was (find). Rows are elements with a data-row id. fallback
-// takes the focus when nothing is left to hold it. With no fallback, a control
-// that draw disabled, as a load does, is focused again by the draw that
-// enables it, unless focus has gone elsewhere by then.
+// takes the focus when nothing is left to hold it. While busy, a control that
+// draw disabled is focused again by the draw that enables it, unless focus has
+// gone elsewhere by then.
 const waiting = new WeakMap(); // box → the spot of its disabled control
-export function keepFocus(box, draw, fallback) {
+export function keepFocus(box, draw, fallback = null, busy = !fallback) {
   const free = el => !el || el === document.body;
   const active = document.activeElement;
   const at = free(active) ? waiting.get(box) : active !== box && box.contains(active) ? spot(box, active) : null;
@@ -217,7 +217,43 @@ export function keepFocus(box, draw, fallback) {
   const now = document.activeElement;
   if (!at || (!free(now) && now !== at.el)) return;
   let to = find(box, at);
-  if (to && to.disabled && !fallback) { waiting.set(box, at); return; }
+  if (to && to.disabled && busy) { waiting.set(box, at); return; }
   if (!to || to.disabled || to.closest('[hidden]')) to = fallback;
   if (to && to !== now) to.focus({ preventScroll: true });
+}
+
+export function setText(el, text) { if (el.textContent !== clean(text)) el.textContent = clean(text); }
+
+// sign is what a drawn node shows, as text to compare. An element with
+// data-live holds only text that moves by itself, such as an age: its words
+// and title stay out of the comparison and are collected to update in place.
+function sign(node, live) {
+  if (!node.attributes) return JSON.stringify(node.textContent);
+  const moving = node.getAttribute('data-live') !== null;
+  if (moving) live.push(node);
+  const attrs = [...node.attributes].filter(a => !moving || a.name !== 'title').map(a => a.name + '=' + JSON.stringify(a.value));
+  return '<' + node.localName + ' ' + attrs.join(' ') + '>' + (moving ? '' : [...node.childNodes].map(n => sign(n, live)).join('')) + '</>';
+}
+
+// redraw makes kids, drawn afresh, the content of box, but keeps each node it
+// drew there before that shows the same. Comparing what is drawn covers every
+// name in it, whichever resource the name came from. A kept node keeps its
+// listeners, so they may use only what it shows. own are nodes the caller
+// keeps and updates itself; they follow the kids.
+const last = new WeakMap(); // box → the kids drawn there: { key, node, live }
+export function redraw(box, kids, own = []) {
+  const before = [...(last.get(box) || [])];
+  const now = kids.map(node => {
+    const live = [], key = sign(node, live), i = before.findIndex(k => k.key === key);
+    if (i < 0) return { key, node, live };
+    const [kept] = before.splice(i, 1);
+    live.forEach((el, n) => {
+      const old = kept.live[n], title = el.getAttribute('title') || '';
+      setText(old, el.textContent);
+      if ((old.getAttribute('title') || '') !== title) old.setAttribute('title', title);
+    });
+    return kept;
+  });
+  last.set(box, now);
+  keepFocus(box, () => put(box, [...now.map(k => k.node), ...own]));
 }

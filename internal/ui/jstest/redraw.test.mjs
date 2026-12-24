@@ -1,0 +1,168 @@
+// What a live update may touch: the dashboard, the peer page and the delivery
+// matrix over the real store. A reload that changes nothing leaves every node
+// alone, ages still move, and a real change keeps keyboard focus.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mount as mountDash } from '../static/dash.js';
+import { mount as mountPeer } from '../static/peer.js';
+import { openMatrix } from '../static/matrix.js';
+import { createStore } from '../static/store.js';
+import { El, installDom, peer } from './activity-dom-fixture.mjs';
+
+const START = Date.parse('2026-11-15T01:05:00Z'), AT = '2026-11-15T01:00:00Z';
+const thread = (id, participants = ['peer_a'], n = 1) => ({ thread: { thread_id: id, title: 'Title ' + id, participants, message_count: n }, last_message_at: AT });
+const failed = (id, thread_id) => ({ delivery_id: id, recipient: 'peer_a', thread_id, last_status: 500, last_error: 'down', updated_at: AT });
+
+function hub() {
+  const data = {
+    peers: [{ ...peer('peer_a', 'alpha'), credential: 'active', presence_at: AT }, peer('peer_b', 'beta')],
+    threads: [thread('thr_1', ['peer_a', 'peer_b']), thread('thr_2', ['peer_a'])],
+    health: { blocked: [], failed: [failed('dly_1', 'thr_1'), failed('dly_2', 'thr_2')] },
+    audit: [30, 20, 10].map(id => ({ id, at: AT, actor: 'peer_a', action: 'thread.create', target_ids: [] })), next: '10',
+  };
+  // Every answer is a new object, as from the wire.
+  const answer = v => JSON.parse(JSON.stringify(v));
+  const api = {
+    activityStats: async () => { throw new Error('off'); }, counters: async () => ({}), principals: async () => ({ principals: [] }),
+    adminPeers: async () => answer({ peers: data.peers }), threads: async () => answer({ threads: data.threads, next: null }),
+    deliveryHealth: async () => answer(data.health), deadLetters: async () => ({}), loopCuts: async () => ({}),
+    audit: async q => { await data.gate; return answer(q.before ? { entries: [{ ...data.audit[0], id: q.before - 1 }], next: String(q.before - 1) } : { entries: data.audit, next: data.next }); },
+    subscriptions: async () => [], routes: async () => ({ routes: [] }),
+  };
+  return { data, api };
+}
+async function page(mount, extra, fn) {
+  const restore = installDom(), { setInterval, clearInterval } = globalThis, timers = [];
+  globalThis.setInterval = (run, ms) => timers.push({ run, ms }); globalThis.clearInterval = () => {};
+  const { data, api } = hub(), clock = { now: START }, names = {};
+  const store = createStore({ api, now: () => clock.now }), root = new El('main');
+  const stop = mount(root, { api, store, me: 'peer_op', nameOf: id => names[id] || id, nav() {}, ...extra });
+  const every = ms => timers.filter(t => t.ms === ms).forEach(t => t.run());
+  const reload = async () => { store.invalidate('peers', 'threads', 'subs'); await store.settled(); };
+  const at = (sel, tag) => root.querySelector(sel).querySelectorAll(tag);
+  try { await store.settled(); await fn({ root, store, data, clock, names, every, reload, at }); }
+  finally { stop(); restore(); Object.assign(globalThis, { setInterval, clearInterval }); }
+}
+const focus = el => { el.focus(); assert.equal(document.activeElement, el); return el; };
+const link = (els, href, nth = 0) => els.filter(e => e.getAttribute('href') === href)[nth];
+const rowOf = el => el.closest('[data-row]').getAttribute('data-row');
+
+test('a dashboard reload that changes nothing leaves the sections alone while ages move', async () => {
+  await page(mountDash, {}, async ({ root, clock, reload, at }) => {
+    const nodes = () => ['table', 'a', 'button', 'time'].flatMap(tag => root.querySelectorAll(tag)), before = nodes();
+    const copy = at('#d-threads', 'button')[0];
+    assert.match(root.querySelector('#d-threads').textContent, /5m ago/);
+    copy.classList.add('done'); copy.setAttribute('aria-label', 'Copied'); focus(copy);
+    clock.now += 60000; await reload();
+    assert.deepEqual(nodes().map((n, i) => n === before[i]), before.map(() => true));
+    assert.equal(document.activeElement, copy); assert.equal(copy.getAttribute('aria-label'), 'Copied');
+    assert.match(root.querySelector('#d-threads').textContent, /6m ago/); assert.match(root.querySelector('#d-peers').textContent, /6m ago/);
+  });
+});
+
+test('a dashboard section that changes keeps focus on the same control of the same row', async () => {
+  await page(mountDash, {}, async ({ root, data, reload, at }) => {
+    const threadsBefore = at('#d-threads', 'table')[0], healthBefore = at('#d-health', 'table')[0];
+    // peer_a is linked from both rows, and the new row puts a third link first.
+    focus(link(at('#d-threads', 'a'), '#peer/peer_a', 1));
+    data.threads.unshift(thread('thr_0', ['peer_a'])); await reload();
+    assert.notEqual(at('#d-threads', 'table')[0], threadsBefore); assert.equal(at('#d-health', 'table')[0], healthBefore, 'other sections stay');
+    assert.equal(document.activeElement, link(at('#d-threads', 'a'), '#peer/peer_a', 2)); assert.equal(rowOf(document.activeElement), 'thr_2');
+    focus(at('#d-threads', 'button')[1]); data.threads[1].thread.message_count = 7; await reload();
+    assert.equal(document.activeElement, at('#d-threads', 'button')[1]);
+    focus(link(at('#d-peers', 'a'), '#peer/peer_b')); data.peers[1].peer.presence = 'working'; await reload();
+    assert.equal(document.activeElement, link(at('#d-peers', 'a'), '#peer/peer_b'));
+    focus(link(at('.dash-kpis', 'a'), '#inbox')); data.health.failed.pop(); await reload();
+    assert.equal(document.activeElement, link(at('.dash-kpis', 'a'), '#inbox')); assert.match(document.activeElement.textContent, /attention1/);
+    focus(link(at('#d-audit', 'a'), '#peer/peer_a', 1)); data.audit.unshift({ ...data.audit[0], id: 40 }); await reload();
+    assert.equal(rowOf(document.activeElement), '20');
+  });
+});
+
+test('a rename redraws the sections that show the name, whichever directory it came from', async () => {
+  await page(mountDash, {}, async ({ root, data, names, reload }) => {
+    data.threads[0].thread.participants.push('peer_gone'); await reload();
+    data.peers[0].peer.name = 'renamed'; names.peer_gone = 'remembered'; await reload();
+    for (const id of ['#d-threads', '#d-health', '#d-audit']) assert.match(root.querySelector(id).textContent, /renamed/, id);
+    assert.match(root.querySelector('#d-threads').textContent, /remembered/);
+    data.threads[0].thread.title = 'New title'; await reload();
+    assert.match(root.querySelector('#d-health').textContent, /New title/, 'a thread title drawn outside its own section');
+  });
+});
+
+test('Older gets its focus back once its page has loaded, unless focus has moved on', async () => {
+  await page(mountDash, {}, async ({ data, at }) => {
+    const button = text => at('#d-audit', 'button').find(b => b.textContent === text), turn = () => new Promise(resolve => setImmediate(resolve));
+    const older = async during => {
+      let open; data.gate = new Promise(resolve => { open = resolve; });
+      button('Older').on.click({}); assert.equal(button('Older').disabled, true);
+      during(); open(); await turn(); assert.equal(button('Older').disabled, false);
+    };
+    focus(button('Older')); await older(() => assert.equal(document.activeElement, null));
+    assert.equal(document.activeElement, button('Older'));
+    await older(() => focus(button('Latest'))); assert.equal(document.activeElement, button('Latest'));
+  });
+});
+
+test('a peer page reload or age tick leaves its nodes alone; a change keeps focus', async () => {
+  const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
+  await page(mountPeer, extra, async ({ root, data, clock, every, reload, at }) => {
+    const facts = at('.pv-presence', 'dl')[0], main = [...root.querySelector('.pv-main').childNodes], table = at('.pv-threads', 'table')[0];
+    assert.match(facts.textContent, /5m ago/);
+    const copy = focus(at('.pv-main', 'button')[0]);
+    clock.now += 60000; every(1000); assert.match(at('.pv-presence', 'dl')[0].textContent, /6m ago/); assert.equal(at('.pv-presence', 'dl')[0], facts);
+    await reload();
+    assert.deepEqual([...root.querySelector('.pv-main').childNodes].map((n, i) => n === main[i]), main.map(() => true));
+    assert.equal(at('.pv-threads', 'table')[0], table); assert.match(table.textContent, /6m ago/); assert.equal(document.activeElement, copy);
+    data.peers[0].peer.name = 'renamed'; await reload();
+    assert.match(root.querySelector('.pv-main').textContent, /renamed/); assert.equal(document.activeElement, at('.pv-main', 'button')[0]);
+    focus(link(at('.pv-threads', 'a'), '#thread/thr_2')); data.threads.unshift(thread('thr_0', ['peer_a'])); await reload();
+    assert.equal(document.activeElement, link(at('.pv-threads', 'a'), '#thread/thr_2'));
+    focus(link(at('.pv-health', 'a'), '#thread/thr_1')); data.health.failed[1].last_error = 'refused'; await reload();
+    assert.equal(document.activeElement, link(at('.pv-health', 'a'), '#thread/thr_1'));
+  });
+});
+
+// The matrix needs a dialog, a location and element styles on top.
+class DialogEl extends El {
+  constructor(tag) { super(tag); this.style = { setProperty() {} }; this.isConnected = true; this.scrollTop = this.scrollLeft = 0; }
+  get dataset() { return { dly: this.attrs['data-dly'] }; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  replaceChildren(...xs) { super.replaceChildren(...xs); this.scrollTop = this.scrollLeft = 0; }
+}
+test('the delivery matrix keeps the focused cell, the scroll and its Retry button', async () => {
+  const restore = installDom(), { window, location } = globalThis;
+  Object.assign(document, { createElement: tag => new DialogEl(tag), body: new DialogEl('body'), getElementById: () => null });
+  Object.assign(globalThis, { window: { addEventListener() {}, removeEventListener() {} }, location: { hash: '#thread/thr_1' } });
+  const cell = (recipient, id) => ({ recipient, delivery_id: id, state: 'accepted', display: 'accepted', attempt: 1, updated_at: AT });
+  const row = n => ({ message_id: 'msg_' + n, sender: 'peer_a', created_at: AT, excerpt: 'text ' + n, cells: [cell('peer_b', 'dly_' + n), cell('peer_c', 'dly_c' + n)] });
+  const data = { rows: [row(1), row(2)], error: null };
+  const api = { matrix: async () => { await data.gate; if (data.error) throw data.error; return JSON.parse(JSON.stringify({ recipients: ['peer_b', 'peer_c'], rows: data.rows, next_after: data.next || null })); } };
+  const store = createStore({ api, now: () => START }), names = {};
+  try {
+    openMatrix('thr_1', { api, store, nameOf: id => names[id] || id, nav() {} });
+    await store.settled();
+    const dialog = document.body.querySelector('dialog'), scroll = dialog.querySelector('.mx-scroll'), detail = dialog.querySelector('.mx-detail');
+    const cells = () => dialog.querySelectorAll('.mx-b').filter(b => b.dataset.dly), at = id => cells().find(b => b.dataset.dly === id);
+    const reload = async () => { store.invalidate('thread:thr_1'); await store.settled(); };
+    assert.equal(cells().length, 4);
+    const grid = dialog.querySelector('.mx-grid'), hint = detail.children[0];
+    focus(at('dly_c1')); await reload();
+    assert.equal(dialog.querySelector('.mx-grid'), grid, 'the same answer again redraws nothing'); assert.equal(detail.children[0], hint);
+    at('dly_c1').on.click({}); await reload();
+    assert.equal(dialog.querySelector('.mx-grid'), grid, 'nor does a selected cell'); assert.equal(at('dly_c1').classList.contains('on'), true);
+    scroll.scrollTop = 120; scroll.scrollLeft = 30;
+    data.rows.push(row(3)); await reload();
+    assert.notEqual(dialog.querySelector('.mx-grid'), grid); assert.equal(document.activeElement, at('dly_c1')); assert.equal(at('dly_c1').classList.contains('on'), true);
+    assert.deepEqual([scroll.scrollTop, scroll.scrollLeft], [120, 30]);
+    data.error = Object.assign(new Error('temporarily down'), { status: 503, code: 'unavailable' }); await reload();
+    const retry = () => dialog.querySelectorAll('button').find(b => b.textContent === 'Retry');
+    focus(retry()).on.click({}); await store.settled(); assert.equal(document.activeElement, retry(), 'a retry that fails keeps focus');
+    data.error = null; retry().on.click({}); await store.settled();
+    assert.equal(retry(), undefined); assert.equal(document.activeElement, scroll, 'focus stays in the dialog');
+  } finally {
+    document.body.querySelector('dialog')?.querySelector('.mx-x').on.click?.({});
+    restore(); Object.assign(globalThis, { window, location });
+  }
+});
