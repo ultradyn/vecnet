@@ -116,7 +116,9 @@ subagent may carry its parent's `session_id`, and SessionStart also runs for
 subagents. Neither event nor ID alone proves that hook output reaches the root.
 Async hooks also cannot wake an idle conversation. Delivery therefore goes through
 the exact-thread app-server connector, not additionalContext on a lifecycle hook.
-A legacy hook recognized as running in Codex also stays silent. Even without a
+A legacy hook recognized as running in Codex also stays silent. Claude Code, agy
+and pi sessions started from a Codex shell inherit its variables but keep their
+own delivery: their hooks prove their own session. Even without a
 client marker, lifecycle hooks and `hook rebind` cannot use a registered Codex
 recipient (including aliases) or its delivery-state file. They take the same
 ownership lock through output, commit and automatic acknowledgement. Expiry does

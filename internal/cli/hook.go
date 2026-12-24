@@ -417,7 +417,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// Codex lifecycle input shares the root session ID with children. No
 	// lifecycle event proves where additionalContext will be consumed. Keep
 	// these hooks signal-only; delivery goes to an explicitly bound RPC thread.
-	if o.str("client") == "codex" || isCodexEnvironment(a.getenv) {
+	if o.str("client") == "codex" {
 		return hookResult{}
 	}
 	agy := o.str("client") == "agy"
@@ -483,6 +483,12 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return hookResult{}
 		}
 		if ctx.Err() != nil {
+			return hookResult{}
+		}
+		// Every client started from a Codex shell inherits its variables. Claude
+		// Code exports the session id it also sends on stdin; a Codex hook's
+		// payload names a Codex thread instead, and stays signal-only.
+		if own := a.getenv("CLAUDE_CODE_SESSION_ID"); isCodexEnvironment(a.getenv) && (own == "" || input.SessionID != own) {
 			return hookResult{}
 		}
 		session = input.SessionID
@@ -551,6 +557,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	hint := newHookHintMCP(name, a.as, a.getenv("VECNET_CONFIG"), mcp)
 	if pi {
 		hint.rebind += " --client pi"
+	} else if !agy && isCodexEnvironment(a.getenv) {
+		hint.rebind += " --client claude" // unnamed, rebind refuses here
 	}
 	path, e := statePath(a.getenv, name, a.as)
 	if e != nil {
