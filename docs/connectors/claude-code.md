@@ -177,7 +177,7 @@ The hook's state remembers the hub and the authenticated peer it was built for. 
 
 Peer text is flattened and HTML-escaped; everything in the wrapper remains untrusted data (§13.9, §14 invariant 2).
 
-Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). It acks nothing while deliveries counted by the first-run summary are still unread: read them with `vecnet --net P inbox`, or ack them, and it starts on a later turn. Before its first ack it checks every event after the last ack. With 500 or more it cannot, and says so on stderr: read them with `vecnet --net P inbox`, ack the last cursor printed, and repeat while the line comes back. Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
+Showing a delivery leaves it unacked. After handling it, ack explicitly; `--auto-ack` is an opt-in hook flag that acks the last processed cursor (§13.9, §2.4). It acks nothing while deliveries counted by the first-run summary are still unread: read them with `vecnet --net P inbox`, or ack them, and it starts on a later turn. Before its first ack it checks every event after the last ack. With 500 or more it cannot, and says so on stderr: read them with `vecnet --net P inbox`, ack the last cursor printed, and repeat while the line comes back. When it stops, run `vecnet --net P inbox` once more: after a very long backlog the profile may have dropped the display records of its latest deliveries, and `--auto-ack` then stays off without saying so. Replace the example cursor `e1.123` with the actual one from the inbox or the hook's `cursor=` field; cursors are opaque (§1.3):
 
 ```sh
 vecnet --net P inbox
@@ -208,7 +208,9 @@ One call prints at most 500 events, oldest first. If the delivery is not among t
 vecnet --net P inbox --since e1.500
 ```
 
-The next hook run then continues where it stopped.
+Every delivery these commands print counts as displayed, so the hook will not give it to the agent, and `--auto-ack` may ack it. Let the agent run them where it can, or tell it about the messages it has not seen. The next hook run then delivers whatever was not printed.
+
+If the line comes back with another delivery, carry on from the last cursor printed instead of starting at `e1.0` again.
 
 If the hub answers `cursor_purged` to `e1.0`, it has dropped its oldest events. `vecnet --net P watch --since e1.0` names the oldest cursor it still keeps (`cursor_purged: resuming from …`). Stop the watch and start `inbox --since` from that cursor. If the delivery does not appear by the end of the log, the hub no longer keeps it. In that case, and if the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
 

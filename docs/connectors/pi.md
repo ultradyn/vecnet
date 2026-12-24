@@ -38,7 +38,7 @@ On a fresh profile, the first run does not dump the backlog. It prints a count a
 
 ### Paused profile
 
-The hook stops delivering while its state names a delivery with no record of being displayed, or one still claimed for Codex. The extension then shows the hook's own line, `profile P is paused: …`, as a pi warning before the prompt's run. It appears once per session. It is not stored in the session and the model never sees it. An extension written by an earlier version shows nothing: rerun the installer, then `/reload`. To get the profile going again, follow [Paused profile](claude-code.md#paused-profile) in the Claude Code guide, which covers both reasons.
+The hook stops delivering while its state names a delivery with no record of being displayed, or one still claimed for Codex. The extension then shows the hook's own line, `profile P is paused: …`, as a pi warning before the prompt's run. It appears once per session. It is not stored in the session and the model never sees it. An extension written by an earlier version shows nothing: rerun the installer, then `/reload`. To get the profile going again, follow [Paused profile](claude-code.md#paused-profile) in the Claude Code guide, which covers both reasons. Messages its commands print count as displayed, so pi's agent will not get them from the hook.
 
 ### The hook protocol
 
