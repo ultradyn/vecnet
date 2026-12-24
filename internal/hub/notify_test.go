@@ -7,12 +7,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
 	"github.com/XertroV/vecnet/internal/webhook"
 )
@@ -312,5 +315,96 @@ func TestNotifyRouteReadFailureIsLogged(t *testing.T) {
 	sent := mustSend(t, env, aSec, req("n-1", env.OperatorPeer))
 	if got := logs.String(); !strings.Contains(got, "hub: operator notifications") || !strings.Contains(got, sent.MessageID) {
 		t.Fatalf("the failed read of the notification routes left no log line for %s:\n%s", sent.MessageID, got)
+	}
+}
+
+// hangingReceiver takes notification webhooks and answers none of them until
+// release. arrived is the number it has taken.
+func hangingReceiver(t *testing.T) (url string, arrived func() int, release func()) {
+	t.Helper()
+	var n atomic.Int32
+	open := make(chan struct{})
+	release = sync.OnceFunc(func() { close(open) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		n.Add(1)
+		select {
+		case <-open:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		release()
+		srv.Close()
+	})
+	return srv.URL, func() int { return int(n.Load()) }, release
+}
+
+// waitNotified waits until count reaches want.
+func waitNotified(t *testing.T, what string, count func() int, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); count() < want; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s got %d notifications, want %d", what, count(), want)
+		}
+	}
+}
+
+// alertEvent is a dead_letter alert as the push worker hands it to Notify.
+func alertEvent(i int) envelope.Event {
+	return envelope.Event{Cursor: "e1." + strconv.Itoa(i+1), Type: "receipt", At: "2026-01-01T00:00:00.000Z", Data: json.RawMessage(`{}`)}
+}
+
+// A URL that never answers uses up its own slots only: the other URL still
+// gets every alert.
+func TestNotifyHangingRouteKeepsToItsOwnLimit(t *testing.T) {
+	env := testhub.Start(t)
+	stuckURL, stuck, release := hangingReceiver(t)
+	healthy := newNotifyReceiver(t)
+	putNotify(t, env,
+		map[string]string{"url": stuckURL, "filter": "all"},
+		map[string]string{"url": healthy.srv.URL, "filter": "all"})
+	const events = hub.MaxNotifyInFlight + 8
+	for i := range events {
+		env.Hub.Notify(context.Background(), alertEvent(i), hub.NotifyDeadLetters)
+		// One at a time, so the healthy URL never reaches a limit itself.
+		waitNotified(t, "the healthy URL", func() int { return len(healthy.Hits()) }, i+1)
+	}
+	waitNotified(t, "the hanging URL", stuck, hub.MaxNotifyInFlight)
+	release()
+	env.Hub.WaitNotifies()
+	if n := stuck(); n != hub.MaxNotifyInFlight {
+		t.Errorf("the hanging URL got %d notifications, want its limit of %d", n, hub.MaxNotifyInFlight)
+	}
+	if n := env.Hub.NotifyRoutesBusy(); n != 0 {
+		t.Errorf("%d routes still counted as busy after every notification ended", n)
+	}
+}
+
+// One route takes a burst of MaxNotifyInFlight alerts; the next is dropped
+// and logged.
+func TestNotifyBurstToOneRoute(t *testing.T) {
+	env := testhub.Start(t)
+	url, arrived, release := hangingReceiver(t)
+	route := putNotify(t, env, map[string]string{"url": url, "filter": "all"})[url]
+	var logs t1HubLog
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	for i := range hub.MaxNotifyInFlight {
+		env.Hub.Notify(context.Background(), alertEvent(i), hub.NotifyDeadLetters)
+	}
+	if got := logs.String(); got != "" {
+		t.Fatalf("a burst within the limit was logged:\n%s", got)
+	}
+	env.Hub.Notify(context.Background(), alertEvent(hub.MaxNotifyInFlight), hub.NotifyDeadLetters)
+	if got := logs.String(); !strings.Contains(got, "hub: notification dropped") || !strings.Contains(got, route.ID) {
+		t.Fatalf("the notification past the limit left no log line for route %s:\n%s", route.ID, got)
+	}
+	waitNotified(t, "the URL", arrived, hub.MaxNotifyInFlight)
+	release()
+	env.Hub.WaitNotifies()
+	if n := arrived(); n != hub.MaxNotifyInFlight {
+		t.Fatalf("the URL got %d notifications, want %d", n, hub.MaxNotifyInFlight)
 	}
 }

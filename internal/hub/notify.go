@@ -42,9 +42,9 @@ const notifyPrefix ids.Prefix = "ntf"
 
 // Notification delivery limits.
 const (
-	// MaxNotifyInFlight bounds the notification goroutines; a notification
-	// that finds them all busy is dropped (logged), never queued, so the
-	// caller never blocks.
+	// MaxNotifyInFlight bounds the notifications in flight to one route, so a
+	// URL that never answers cannot use up another's share. A notification
+	// past it is dropped (logged), never queued, so the caller never blocks.
 	MaxNotifyInFlight = 32
 	// NotifyTimeout is the per-request timeout of a notification POST, the
 	// egress total every other outbound path has.
@@ -144,8 +144,8 @@ func (h *Hub) SetNotifyRoutes(ctx context.Context, specs []NotifyRouteSpec) ([]N
 
 // Notify POSTs ev as JSON to every notify route whose filter is class or
 // "all", signed with that route's whsec_ (Standard Webhooks, webhook-id =
-// ev.Cursor). It is fire-and-forget: each POST runs in its own goroutine,
-// bounded by MaxNotifyInFlight (beyond it the notification is dropped and
+// ev.Cursor). It is fire-and-forget: each POST runs in its own goroutine, at
+// most MaxNotifyInFlight per route (beyond it the notification is dropped and
 // logged), retried 3 times over 30 s on a non-2xx or network error, and
 // never blocks the caller beyond reading the routes.
 //
@@ -201,19 +201,37 @@ func (h *Hub) notify(ctx context.Context, ev envelope.Event, classes ...string) 
 		id = ids.New(notifyPrefix)
 	}
 	for _, r := range routes {
-		select {
-		case h.notifySem <- struct{}{}:
-		default:
+		if !h.beginNotify(r.ID) {
 			slog.Warn("hub: notification dropped, too many in flight", "route", r.ID, "type", ev.Type)
 			continue
 		}
-		h.notifyWG.Add(1)
 		go func() {
-			defer h.notifyWG.Done()
-			defer func() { <-h.notifySem }()
+			defer h.endNotify(r.ID)
 			h.postNotify(ctx, r, id, body, reactionDeliveryID)
 		}()
 	}
+}
+
+// beginNotify claims one of routeID's MaxNotifyInFlight slots; endNotify
+// gives it back.
+func (h *Hub) beginNotify(routeID string) bool {
+	h.notifyMu.Lock()
+	defer h.notifyMu.Unlock()
+	if h.notifyBusy[routeID] >= MaxNotifyInFlight {
+		return false
+	}
+	h.notifyBusy[routeID]++
+	h.notifyWG.Add(1)
+	return true
+}
+
+func (h *Hub) endNotify(routeID string) {
+	h.notifyMu.Lock()
+	defer h.notifyMu.Unlock()
+	if h.notifyBusy[routeID]--; h.notifyBusy[routeID] == 0 {
+		delete(h.notifyBusy, routeID) // the route may be gone by now
+	}
+	h.notifyWG.Done()
 }
 
 // postNotify sends one notification, retrying per NotifyRetry.

@@ -187,8 +187,9 @@ type Hub struct {
 	draining       bool                 // DrainStreams ran
 	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
-	notifySem chan struct{}  // bounds notification goroutines (MaxNotifyInFlight)
-	notifyWG  sync.WaitGroup // notification goroutines in flight
+	notifyMu   sync.Mutex     // guards notifyBusy
+	notifyBusy map[string]int // notify route → its notifications in flight; absent when none
+	notifyWG   sync.WaitGroup // notification goroutines in flight
 
 	notifyClientOnce sync.Once
 	notifyClient     *http.Client // the default NotifyClient, built once
@@ -259,7 +260,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 		return nil, fmt.Errorf("hub: reset dispatch claims: %w", err)
 	}
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
-		streams: map[string]int{}, notifySem: make(chan struct{}, MaxNotifyInFlight)}
+		streams: map[string]int{}, notifyBusy: map[string]int{}}
 	if err := h.loadIdentity(context.Background()); err != nil {
 		return nil, err
 	}
