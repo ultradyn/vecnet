@@ -1093,6 +1093,135 @@ test('signing out forgets failed replies, also one that fails afterwards', async
   assert.equal((await open()).text(), '');
 });
 
+test('signing out forgets a reply that failed after leaving and was not looked at again', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('Failed before.');
+  first.send();
+  first.leave();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  forgetDrafts();
+  assert.equal((await open()).text(), '');
+});
+
+test('a failed reply waits while another is being sent, or a file is in the box', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.leave();
+  const back = await open();
+  back.write('Two.');
+  back.send();
+  back.write('');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(back.text(), '', 'the box of a reply in flight was filled');
+  back.attach('run.log');
+  await settle();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.text(), '', 'the failed reply took a file that is not its own');
+  back.leave();
+  assert.equal((await open()).text(), 'One.');
+});
+
+test('a reply that fails under other text is kept, and comes back after the next one', async t => {
+  const { sends, toasts, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'Two.');
+  assert.equal(first.banner(), '', 'the text in the box did not fail');
+  assert.match(toasts[0][0], /not sent.*unavailable: try again.*comes back after your next reply/i);
+  first.leave();
+  const back = await open();
+  assert.equal(back.text(), 'Two.');
+  back.send();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.text(), 'One.');
+  assert.match(back.banner(), /unavailable/);
+  back.send();
+  assert.deepEqual(sends[2].body, sends[0].body);
+});
+
+for (const file of [null, 'run.log']) {
+  test('a reply ' + (file ? 'with a file ' : '') + 'that fails after its box was emptied is back in it', async t => {
+    const { sends, toasts, first, settle } = await replies(t);
+    first.write('One.');
+    if (file) { first.attach(file); await settle(); }
+    first.send();
+    first.write('');
+    sends[0].reject(refused(503, 'unavailable'));
+    await settle();
+    assert.equal(first.text(), 'One.');
+    assert.match(first.banner(), /unavailable/);
+    assert.deepEqual(toasts, []);
+    first.send();
+    assert.deepEqual(sends[1].body, sends[0].body);
+  });
+}
+
+test('a reply that fails does not take a file added to its emptied box', async t => {
+  const { sends, first, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('');
+  first.attach('next.log');
+  await settle();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), '');
+  first.send();
+  assert.equal(sends[1].body.content.text, '');
+  sends[1].resolve({});
+  await settle();
+  assert.equal(first.text(), 'One.');
+});
+
+test('text added to a reply in flight stays with it when it fails', async t => {
+  const { sends, toasts, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('One. Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'One. Two.');
+  assert.match(first.banner(), /unavailable/);
+  assert.deepEqual(toasts, []);
+  first.write('');
+  first.leave();
+  assert.equal((await open()).text(), '', 'the first text came back as well');
+});
+
+test('files stay in the box with the text there when the reply they went out with fails', async t => {
+  const { sends, first, settle } = await replies(t);
+  first.write('One.');
+  first.attach('run.log');
+  await settle();
+  first.send();
+  first.write('Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'Two.');
+  assert.match(first.banner(), /unavailable/);
+  assert.equal(first.root.querySelectorAll('.up-chip').length, 1);
+});
+
+test('text typed over a reply in flight is no retry of it', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  first.leave();
+  const back = await open();
+  back.write('One.');
+  back.send();
+  assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+});
+
 for (const late of [false, true]) {
   test('a reply with files that fails ' + (late ? 'after' : 'before') + ' leaving keeps its text and asks for the files again', async t => {
     const { sends, toasts, first, open, settle } = await replies(t);

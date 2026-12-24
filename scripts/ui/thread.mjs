@@ -697,12 +697,21 @@ try {
     settled();
     await openThread(hosting);
     assert(await ta.inputValue() === lateText, 'a reply that failed after leaving is not in the box');
-    // Signing out forgets both kinds: one kept already, one still in flight.
+    // Signing out forgets all three: a draft, a reply that failed and waits
+    // behind it, and one still in flight.
+    const oneAnswer = () => page.waitForEvent('requestfinished', req => req.method() === 'POST' && req.url().endsWith('/v1/messages'));
+    land = later();
+    settled = await awaySend(lateText);
+    await ta.fill('Typed after it.');
     await inbox();
+    let answered = oneAnswer();
+    land();
+    await answered;
+    settled();
     await openThread(hark);
     land = later();
     settled = await awaySend('In flight at sign-out.');
-    const answered = page.waitForEvent('requestfinished', req => req.method() === 'POST' && req.url().endsWith('/v1/messages'));
+    answered = oneAnswer();
     await page.locator('#signout').click();
     await page.locator('#secret').waitFor();
     land();

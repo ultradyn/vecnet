@@ -332,9 +332,17 @@ export function mount(root, ctx) {
       if (e.status === 401) return;
       const err = sendError(e);
       if (!err.keepKey) S.pending = null;
-      S.banner = err; // the text and the chips stay on every failure
       if (err.kind === 'budget') store.invalidate(tag, 'threads'); // refresh the stale budget
-      if (gone) failedLate(draft, err);
+      // The text and the chips stay on every failure. With another draft in the box
+      // the reply waits as a late one does, unless its own chips are still there.
+      const other = (ta.value.trim() && !ta.value.startsWith(text)) || (!ta.value.trim() && atts.items().length > 0);
+      if (gone || (other && !files.length)) {
+        failedLate(draft, err);
+        S.pending = null;
+      } else {
+        if (!ta.value.trim()) { ta.value = text; counter(ta); }
+        S.banner = err;
+      }
     } finally {
       S.sending = false;
       btn.disabled = false;
@@ -352,11 +360,11 @@ export function mount(root, ctx) {
     return { text, banner, ...(pending && { pending, replyTo, prio, prioManual: S.prioManual }) };
   }
 
-  // failedLate: the view closed while this reply was in flight, so its text is
-  // in no box. It waits for this thread's next empty one.
+  // failedLate: the view closed, or other text took the box, while this reply was
+  // in flight, so its text is in no box. It waits for this thread's next empty one.
   function failedLate(draft, err) {
     const keep = era === mountEra && !!draft.text;
-    toast('Reply not sent: ' + sentence(err.text) + (draft.files.length ? FILES_GONE : '') + (keep ? ' Its text is kept in its thread.' : ''), true);
+    toast('Reply not sent: ' + sentence(err.text) + (draft.files.length ? FILES_GONE : '') + (!keep ? '' : gone ? ' Its text is kept in its thread.' : ' Its text comes back after your next reply.'), true);
     if (!keep) return;
     failed.push({ threadId, ...keptReply(draft, S.pending, { ...err, text: 'This reply was not sent. ' + err.text }) });
     takeFailed();
