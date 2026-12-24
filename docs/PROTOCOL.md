@@ -178,7 +178,7 @@ Successful sends may include `warnings`, an optional array of advisory response 
 
 Credential sends also return one `recipient_not_seen` warning per resolved agent recipient whose hub-observed `last_seen` is strictly older than `presence.send_warning_after` (default 3600 seconds). This live operator preference is in `notifications_presence`: whole seconds in 60..31536000, or 0 to disable. It is independent of self-reported presence TTLs. Bootstrap with `--send-warning-after` / `VECNET_SEND_WARNING_AFTER`; stored preferences take precedence. Registry version 4 invalidates preference ETags from the older key set.
 
-Each warning carries `code`, `message`, `recipient`, `last_seen`, `age_seconds`, and `threshold_seconds`. The message reports elapsed whole minutes and confirms the send succeeded. For a never-seen peer, staleness starts at enrollment; `last_seen` is omitted and the message explicitly says it has never been seen. Active monitor/SSE connections suppress this warning even when opened before the threshold; authenticated calls and outgoing messages refresh last-seen activity. Incoming message delivery alone does not refresh it. Operator and source targets are excluded. Group/team fanout and replies use the same unique resolved recipients. Existing rapid-thread warnings are preserved, and idempotent replays keep the original last-seen warning snapshot. When no valid activity or enrollment timestamp is available, no age-based warning is emitted. The advisory does not alter delivery or require a pre-send directory lookup.
+Each warning carries `code`, `message`, `recipient`, `last_seen`, `age_seconds`, and `threshold_seconds`. The message reports elapsed whole minutes and confirms the send succeeded. For a never-seen peer, staleness starts at enrollment; `last_seen` is omitted and the message explicitly says it has never been seen. Active monitor/SSE connections suppress this warning even when opened before the threshold; authenticated calls and outgoing messages refresh last-seen activity (calls to within 10 seconds, section 8). Incoming message delivery alone does not refresh it. Operator and source targets are excluded. Group/team fanout and replies use the same unique resolved recipients. Existing rapid-thread warnings are preserved, and idempotent replays keep the original last-seen warning snapshot. When no valid activity or enrollment timestamp is available, no age-based warning is emitted. The advisory does not alter delivery or require a pre-send directory lookup.
 
 Each response delivery may additionally include `recipient_name`, the destination peer's public display name captured by the existing route lookup in the send transaction. It is receipt metadata only: canonical `recipient`, routing, stored/pushed Delivery and Message bytes are unchanged. The idempotency response preserves that name across renames; a fresh send uses the current name. Old stored responses and older hubs may omit it. CLI send/reply text lists every actual destination as a safely quoted, sanitized name beside its full canonical peer ID, including group fan-out and current thread participants for replies; missing/empty names show “name unavailable” without a directory request or send retry. JSON exposes the optional name as data. Names remain display labels, never addresses; discover IDs with `vecnet peers`/`vecnet_peers`. Ambiguous display-name input remains deferred.
 
@@ -1033,6 +1033,8 @@ Historical SET intent already discarded by normalization cannot be reconstructed
 | `unknown` | No observation |
 
 Push-only peers such as dots and Grok Bots are `reachable`/`unreachable`, never `offline` [T14].
+
+The hub stores a change of reachability before it answers the call that caused it. A call that only repeats the stored observation is stored when `last_seen` is at least 10 seconds old, so `last_seen` may lag the newest call by up to 10 seconds, here and in everything that reads it.
 
 **Fan-out.** Presence Events go only to peers that opt in: `subscribe_presence: all | teams | none`, default `teams` [T14]. A peer sets its own value with `PATCH /v1/peers/me` or `vecnet presence subscribe <all|teams|none>` [R22].
 
@@ -2014,11 +2016,13 @@ hub `last_seen` in the redemption transaction without changing reachability.
 Authorized peer actions (including principal-as-peer sends, presence, reactions,
 groups and avatars) likewise record hub `last_seen` inside their writer
 transaction, and accepted delivery pushes record it with their result. The
-idle sweep snapshots open streams, releases the stream lock, and then reads
-persisted activity in its own IMMEDIATE transaction, so authenticated requests
-never wait for a sweep: an observation or action committed before that
-transaction protects the peer, and a sweep committed first wins. No action takes
-the stream lock while holding the writer transaction.
+idle sweep snapshots the peers with an open stream or an observation still being
+written, releases the stream lock, and then reads persisted activity in its own
+IMMEDIATE transaction, so authenticated requests never wait for a sweep: an
+observation or action committed before that transaction protects the peer, and a
+sweep committed first wins. A repeated call may leave the persisted `last_seen` up
+to 10 seconds old (section 8), so a peer can be archived that much early. No
+action takes the stream lock while holding the writer transaction.
 The exact manual archive effects (credential, OAuth token, enrol-token and
 link-code revocation, directory removal and notification) run in the same
 transaction. Each archival audits `peer_archive`, actor `hub`, detail

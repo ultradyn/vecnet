@@ -25,3 +25,16 @@ func (p *Preferences) SubscriberCount() int {
 	defer p.subMu.Unlock()
 	return len(p.subscribers)
 }
+
+// ReachQueued is the reachability of peerID that waits to be written, or "".
+func (h *Hub) ReachQueued(peerID string) string {
+	h.reachMu.Lock()
+	defer h.reachMu.Unlock()
+	return h.reachUnwritten[peerID].value
+}
+
+// HoldReachWrites makes every reachability write wait until release runs.
+func (h *Hub) HoldReachWrites() (release func()) {
+	h.reachTurn.Lock()
+	return h.reachTurn.Unlock
+}

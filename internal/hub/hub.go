@@ -180,8 +180,11 @@ type Hub struct {
 
 	linkGuard linkGuard // refused link codes (DotLinkFailed)
 
-	reachMu sync.Mutex     // serialises reachability writes with streams
-	streams map[string]int // peer → open SSE streams
+	reachMu        sync.Mutex           // guards the three maps below; never held across a database call
+	streams        map[string]int       // peer → open SSE streams
+	reachUnwritten map[string]reachMark // peer → newest observation not yet written
+	reachStored    map[string]reachMark // peer → observation last written; absent when unknown
+	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
 	notifySem chan struct{}  // bounds notification goroutines (MaxNotifyInFlight)
 	notifyWG  sync.WaitGroup // notification goroutines in flight

@@ -1,0 +1,276 @@
+package hub_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/testhub"
+)
+
+// storedReach is peer's row as written, before any read-time decay.
+func storedReach(t *testing.T, env *testhub.Env, peer string) (value, via, lastSeen string) {
+	t.Helper()
+	if err := env.Hub.DB.QueryRow(`SELECT reachability, COALESCE(reach_via, ''), COALESCE(last_seen, '') FROM peers WHERE peer_id = ?`, peer).
+		Scan(&value, &via, &lastSeen); err != nil {
+		t.Fatal(err)
+	}
+	return value, via, lastSeen
+}
+
+func wantStored(t *testing.T, env *testhub.Env, peer, value, via string, seen time.Time, when string) {
+	t.Helper()
+	gotValue, gotVia, gotSeen := storedReach(t, env, peer)
+	if want := envelope.FormatTime(seen); gotValue != value || gotVia != via || gotSeen != want {
+		t.Fatalf("%s: stored %s/%s at %s, want %s/%s at %s", when, gotValue, gotVia, gotSeen, value, via, want)
+	}
+}
+
+// PROTOCOL §8: a repeat of the stored observation under 10 s after it was
+// written costs no commit, so a poll does not wait on the disk.
+func TestRepeatCallIsNotWrittenWithinTenSeconds(t *testing.T) {
+	env := testhub.Start(t)
+	p, sec := env.NewPeer("session", "poller")
+	call := func() { env.Do(sec, "GET", "/v1/peers/me", nil) }
+
+	call()
+	first := env.Now.Now()
+	wantStored(t, env, p, "reachable", "call", first, "first call")
+	if n := env.Commits(t, func() {
+		for range 9 {
+			env.Now.Advance(time.Second)
+			call()
+		}
+		env.Now.Advance(999 * time.Millisecond)
+		call()
+	}); n != 0 {
+		t.Errorf("ten repeat calls within 10 s made %d commits, want 0", n)
+	}
+	wantStored(t, env, p, "reachable", "call", first, "9.999 s after the first call")
+
+	env.Now.Advance(time.Millisecond)
+	if n := env.Commits(t, call); n != 1 {
+		t.Errorf("a call 10 s after the last write made %d commits, want 1", n)
+	}
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "10 s after the first call")
+
+	env.Now.Advance(-time.Hour)
+	call()
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after the clock went back")
+}
+
+// A different value, or the same value from another kind of observation, is
+// written at once however recent the last write is.
+func TestChangedObservationIsWrittenAtOnce(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "changer")
+	start := env.Now.Now()
+	step := func(value, via string, seen time.Time, when string, observe func()) {
+		t.Helper()
+		env.Now.Advance(time.Millisecond)
+		observe()
+		wantStored(t, env, p, value, via, seen, when)
+	}
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	step("reachable", "call", at(1), "call", func() { env.Hub.TouchReachability(ctx, p, "reachable") })
+	step("unreachable", "push", at(1), "failed push", func() { env.Hub.ObservePush(ctx, p, false) })
+	step("reachable", "push", at(3), "accepted push", func() { env.Hub.ObservePush(ctx, p, true) })
+	step("reachable", "call", at(4), "call after a push", func() { env.Hub.TouchReachability(ctx, p, "reachable") })
+	step("connected", "call", at(5), "stream opened", func() { env.Hub.StreamOpened(ctx, p) })
+	step("connected", "call", at(5), "call during the stream", func() { env.Hub.TouchReachability(ctx, p, "reachable") })
+	step("reachable", "call", at(7), "stream closed", func() { env.Hub.StreamClosed(ctx, p) })
+}
+
+// A write that failed is not a stored observation: the next call writes.
+func TestFailedReachabilityWriteIsRetried(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "unlucky")
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	stored := env.Now.Now()
+
+	archiveExec(t, env, `CREATE TRIGGER refuse_peers BEFORE UPDATE ON peers BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	env.Now.Advance(10 * time.Second)
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	wantStored(t, env, p, "reachable", "call", stored, "refused write")
+
+	archiveExec(t, env, `DROP TRIGGER refuse_peers`)
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "the call after a refused write")
+}
+
+// While one peer's write waits for the database, a peer with nothing to write
+// is not held up.
+func TestFreshCallDoesNotWaitForAnotherPeersWrite(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	fresh, _ := env.NewPeer("session", "fresh")
+	due, _ := env.NewPeer("session", "due")
+	env.Hub.TouchReachability(ctx, fresh, "reachable")
+
+	tx, err := env.Hub.DB.BeginTx(ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	wrote := make(chan struct{})
+	go func() { defer close(wrote); env.Hub.TouchReachability(ctx, due, "reachable") }()
+	waitReach(t, env, due, "reachable")
+
+	done := make(chan struct{})
+	go func() { defer close(done); env.Hub.TouchReachability(ctx, fresh, "reachable") }()
+	select {
+	case <-done:
+	case <-wrote:
+		t.Fatal("the due write finished while the write lock was held")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a fresh call waited for another peer's write")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	<-wrote
+	wantStored(t, env, due, "reachable", "call", env.Now.Now(), "after the lock was released")
+}
+
+// Observations that wait for the database share one commit, so a slow disk or
+// a held write lock is not paid once per peer.
+func TestWaitingObservationsShareOneCommit(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	var peers []string
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		p, _ := env.NewPeer("session", name)
+		peers = append(peers, p)
+	}
+	n := env.Commits(t, func() {
+		release := env.Hub.HoldReachWrites()
+		var wg sync.WaitGroup
+		for _, p := range peers {
+			wg.Go(func() { env.Hub.TouchReachability(ctx, p, "reachable") })
+			waitReach(t, env, p, "reachable")
+		}
+		release()
+		wg.Wait()
+	})
+	if n != 1 {
+		t.Errorf("five waiting observations made %d commits, want 1", n)
+	}
+	for _, p := range peers {
+		wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after the shared write")
+	}
+}
+
+// Observations of one peer that wait together leave the newest one stored,
+// whichever caller gets to write first.
+func TestNewestWaitingObservationWins(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "reconnector")
+	env.Hub.StreamOpened(ctx, p)
+	release := env.Hub.HoldReachWrites()
+	var wg sync.WaitGroup
+	env.Now.Advance(time.Second)
+	wg.Go(func() { env.Hub.StreamClosed(ctx, p) })
+	waitReach(t, env, p, "reachable")
+	env.Now.Advance(time.Second)
+	wg.Go(func() { env.Hub.ObservePush(ctx, p, false) })
+	waitReach(t, env, p, "unreachable")
+	release()
+	wg.Wait()
+	// The failed push sets no last_seen, but must not lose the closing stream's.
+	wantStored(t, env, p, "unreachable", "push", env.Now.Now().Add(-time.Second), "after both writes")
+}
+
+// The idle sweep must not archive a peer whose stream has closed but whose
+// closing last_seen is not stored yet.
+func TestIdleSweepSparesPeerWithUnwrittenClose(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "long-stream")
+	env.Hub.StreamOpened(ctx, p)
+	env.Now.Advance(72 * time.Hour)
+
+	release := env.Hub.HoldReachWrites()
+	closed := make(chan struct{})
+	go func() { defer close(closed); env.Hub.StreamClosed(ctx, p) }()
+	waitReach(t, env, p, "reachable")
+	n, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now())
+	release()
+	<-closed
+	if err != nil || n != 0 {
+		t.Fatalf("sweep during the closing write archived %d (%v), want 0", n, err)
+	}
+	wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after the stream closed")
+}
+
+// A call the hub did not write still protects the peer: the sweep sees a
+// last_seen at most ReachabilityWriteInterval old.
+func TestIdleSweepAfterUnwrittenCall(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	p, _ := env.NewPeer("session", "caller")
+	env.Hub.TouchReachability(ctx, p, "reachable")
+	env.Now.Advance(hub.ReachabilityWriteInterval - time.Millisecond)
+	env.Hub.TouchReachability(ctx, p, "reachable") // not written
+	last := env.Now.Now()
+	after := 48 * time.Hour // the agents.auto_archive_after default
+	for _, tc := range []struct {
+		idle time.Duration
+		want int
+	}{{after - hub.ReachabilityWriteInterval, 0}, {after + time.Millisecond, 1}} {
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, last.Add(tc.idle)); err != nil || n != tc.want {
+			t.Fatalf("sweep %v after the last call archived %d (%v), want %d", tc.idle, n, err, tc.want)
+		}
+	}
+}
+
+// Streams, calls and pushes racing over the same peers leave each row at the
+// state the last of them left, with nothing queued.
+func TestConcurrentObservationsSettle(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, _ := env.NewPeer("session", "a")
+	b, _ := env.NewPeer("session", "b")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 25 {
+				p := []string{a, b}[i%2]
+				env.Hub.StreamOpened(ctx, p)
+				env.Hub.TouchReachability(ctx, p, "reachable")
+				env.Hub.ObservePush(ctx, p, i%3 == 0)
+				env.Now.Advance(time.Second)
+				env.Hub.StreamClosed(ctx, p)
+			}
+		})
+	}
+	wg.Wait()
+	for _, p := range []string{a, b} {
+		env.Hub.TouchReachability(ctx, p, "reachable")
+		if env.Hub.ReachQueued(p) != "" {
+			t.Errorf("%s still has an unwritten observation", p)
+		}
+		if value, via, _ := storedReach(t, env, p); value != "reachable" || via != "call" {
+			t.Errorf("%s stored %s/%s, want reachable/call", p, value, via)
+		}
+	}
+	env.Hub.StreamOpened(ctx, a)
+	wantStored(t, env, a, "connected", "call", env.Now.Now(), "a stream after the race")
+}
+
+// waitReach waits until the observation of peer waiting to be written is value.
+func waitReach(t *testing.T, env *testhub.Env, peer, value string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for env.Hub.ReachQueued(peer) != value {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued observation of %s = %q, want %q", peer, env.Hub.ReachQueued(peer), value)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
@@ -249,6 +251,28 @@ func (h *Hub) notifyEnabled(ctx context.Context) {
 	}
 }
 
+// ReachabilityWriteInterval is how far the stored last_seen may lag: an
+// observation that repeats the stored one is written again only when
+// last_seen is this old (PROTOCOL §8). It stays well under the 60 s minimum of
+// presence.send_warning_after, the finest reader of last_seen.
+const ReachabilityWriteInterval = 10 * time.Second
+
+// reachMark is one observation of a peer: the reachability value, the kind of
+// observation that made it (via: "call", "push", or "" for none) and the
+// last_seen it sets, zero for an observation that leaves last_seen alone.
+type reachMark struct {
+	value, via string
+	seen       time.Time
+}
+
+// covers reports whether m, as stored, makes writing next unnecessary. A
+// clock that went backwards covers nothing.
+func (m reachMark) covers(next reachMark) bool {
+	age := next.seen.Sub(m.seen)
+	return m.value == next.value && m.via == next.via && !next.seen.IsZero() &&
+		age >= 0 && age < ReachabilityWriteInterval
+}
+
 // TouchReachability records a hub observation of peerID from an inbound
 // connection (PROTOCOL §8): "reachable" (an authenticated inbound call),
 // "connected" (a stream opened), "unreachable" (a failed or dead-lettered
@@ -257,8 +281,9 @@ func (h *Hub) notifyEnabled(ctx context.Context) {
 // here decays to "unknown" ReachabilityCallWindow after last_seen
 // (EffectiveReachability). While the peer has an open stream it stays
 // "connected" whatever else is observed. "reachable" and "connected" also
-// set last_seen. Failures are logged, never returned: an observation must
-// not fail the request that made it.
+// set last_seen. A change is written before this returns; a repeat within
+// ReachabilityWriteInterval is not written. Failures are logged, never
+// returned: an observation must not fail the request that made it.
 func (h *Hub) TouchReachability(ctx context.Context, peerID, value string) {
 	if peerID == "" || !reachabilities[value] {
 		slog.Error("hub: bad reachability observation", "peer", peerID, "value", value)
@@ -272,8 +297,9 @@ func (h *Hub) TouchReachability(ctx context.Context, peerID, value string) {
 		via = ""
 	}
 	h.reachMu.Lock()
-	defer h.reachMu.Unlock()
-	h.touchLocked(ctx, peerID, value, via)
+	due := h.queueReachLocked([]string{peerID}, value, via)
+	h.reachMu.Unlock()
+	h.writeReach(ctx, due)
 }
 
 // ObservePush records a push result for peerID (PROTOCOL §8): accepted
@@ -289,39 +315,131 @@ func (h *Hub) ObservePush(ctx context.Context, peerID string, accepted bool) {
 		value = "reachable"
 	}
 	h.reachMu.Lock()
-	defer h.reachMu.Unlock()
-	h.touchLocked(ctx, peerID, value, "push")
+	due := h.queueReachLocked([]string{peerID}, value, "push")
+	h.reachMu.Unlock()
+	h.writeReach(ctx, due)
 }
 
-// touchLocked writes the observation and the kind of observation that made
-// it (via: "call", "push", or "" for none); h.reachMu held.
-func (h *Hub) touchLocked(ctx context.Context, peerID, value, via string) {
-	if h.streams[peerID] > 0 {
-		value, via = "connected", "call"
+// queueReachLocked queues the observation of each peer it has to be written
+// for and returns those peers, for writeReach; h.reachMu held.
+func (h *Hub) queueReachLocked(peers []string, value, via string) (due []string) {
+	if h.reachUnwritten == nil {
+		h.reachUnwritten, h.reachStored = map[string]reachMark{}, map[string]reachMark{}
 	}
-	var err error
-	if value == "connected" || value == "reachable" {
-		_, err = h.DB.ExecContext(ctx, `UPDATE peers SET reachability = ?, reach_via = ?, last_seen = ? WHERE peer_id = ?`,
-			value, nullIfEmpty(via), h.nowStr(), peerID)
-	} else {
-		_, err = h.DB.ExecContext(ctx, `UPDATE peers SET reachability = ?, reach_via = ? WHERE peer_id = ?`,
-			value, nullIfEmpty(via), peerID)
+	// Round drops the monotonic reading, which stands still while a host sleeps.
+	now := h.Now().Round(0)
+	for _, p := range peers {
+		m := reachMark{value: value, via: via}
+		if h.streams[p] > 0 {
+			m.value, m.via = "connected", "call"
+		}
+		queued, waiting := h.reachUnwritten[p]
+		if m.value == "connected" || m.value == "reachable" {
+			m.seen = now
+		} else {
+			m.seen = queued.seen
+		}
+		// While an observation waits, the row is about to change: this one
+		// replaces it rather than being compared with the old row.
+		if !waiting && h.reachStored[p].covers(m) {
+			continue
+		}
+		h.reachUnwritten[p] = m
+		due = append(due, p)
 	}
+	return due
+}
+
+// writeReach returns once the queued observations of peers are written, or
+// their write has failed. Callers take turns, so an older observation never
+// lands after a newer one, and whoever has the turn writes everything queued
+// in one transaction. h.reachMu is not held while the database is busy, so a
+// caller with nothing to write never waits here.
+func (h *Hub) writeReach(ctx context.Context, peers []string) {
+	if len(peers) == 0 {
+		return
+	}
+	h.reachTurn.Lock()
+	defer h.reachTurn.Unlock()
+	batch := h.takeReach(peers)
+	if len(batch) == 0 {
+		return
+	}
+	// The batch carries other callers' observations, so the end of this
+	// caller's request must not cancel it.
+	ctx = context.WithoutCancel(ctx)
+	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		for p, m := range batch {
+			var seen any
+			if !m.seen.IsZero() {
+				seen = envelope.FormatTime(m.seen)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE peers SET reachability = ?, reach_via = ?, last_seen = COALESCE(?, last_seen) WHERE peer_id = ?`,
+				m.value, nullIfEmpty(m.via), seen, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		slog.Error("hub: touch reachability", "peer", peerID, "err", err)
+		slog.Error("hub: write reachability", "peers", slices.Sorted(maps.Keys(batch)), "err", err)
 	}
+	h.reachMu.Lock()
+	defer h.reachMu.Unlock()
+	for p, m := range batch {
+		if h.reachUnwritten[p] == m {
+			delete(h.reachUnwritten, p)
+		}
+		if err == nil {
+			h.reachStored[p] = m
+		} else {
+			delete(h.reachStored, p)
+		}
+	}
+}
+
+// takeReach returns what the caller, whose turn it is, has to write: nothing
+// when an earlier turn dealt with all of peers, else every queued observation
+// that the stored one does not cover by now.
+func (h *Hub) takeReach(peers []string) map[string]reachMark {
+	h.reachMu.Lock()
+	defer h.reachMu.Unlock()
+	if !slices.ContainsFunc(peers, func(p string) bool { _, ok := h.reachUnwritten[p]; return ok }) {
+		return nil
+	}
+	maps.DeleteFunc(h.reachUnwritten, func(p string, m reachMark) bool { return h.reachStored[p].covers(m) })
+	return maps.Clone(h.reachUnwritten)
+}
+
+// activePeers are the peers the idle sweep must leave alone whatever their
+// stored last_seen says: those with an open stream, and those with an
+// observation still waiting to be written, such as a stream that just closed.
+func (h *Hub) activePeers() map[string]bool {
+	h.reachMu.Lock()
+	defer h.reachMu.Unlock()
+	active := make(map[string]bool, len(h.streams)+len(h.reachUnwritten))
+	for id, n := range h.streams {
+		if n > 0 {
+			active[id] = true
+		}
+	}
+	for id := range h.reachUnwritten {
+		active[id] = true
+	}
+	return active
 }
 
 // StreamOpened marks peerID connected for the life of an open SSE stream;
 // pair every call with StreamClosed.
 func (h *Hub) StreamOpened(ctx context.Context, peerID string) {
 	h.reachMu.Lock()
-	defer h.reachMu.Unlock()
 	if h.streams == nil {
 		h.streams = map[string]int{}
 	}
 	h.streams[peerID]++
-	h.touchLocked(ctx, peerID, "connected", "call")
+	due := h.queueReachLocked([]string{peerID}, "connected", "call")
+	h.reachMu.Unlock()
+	h.writeReach(ctx, due)
 }
 
 // StreamClosed ends one stream of peerID; when it was the last, the peer
@@ -329,11 +447,12 @@ func (h *Hub) StreamOpened(ctx context.Context, peerID string) {
 // ReachabilityCallWindow).
 func (h *Hub) StreamClosed(ctx context.Context, peerID string) {
 	h.reachMu.Lock()
-	defer h.reachMu.Unlock()
 	if h.streams[peerID] <= 1 {
 		delete(h.streams, peerID)
 	} else {
 		h.streams[peerID]--
 	}
-	h.touchLocked(ctx, peerID, "reachable", "call")
+	due := h.queueReachLocked([]string{peerID}, "reachable", "call")
+	h.reachMu.Unlock()
+	h.writeReach(ctx, due)
 }
