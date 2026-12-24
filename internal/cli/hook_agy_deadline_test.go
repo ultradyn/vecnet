@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,4 +139,43 @@ func TestHookAgyOneAnswerAtTheDeadline(t *testing.T) {
 		}
 	}
 	t.Logf("%d of 80 runs printed the delivery", full)
+}
+
+// The notice to a refused conversation is given once. A run that reaches it
+// after {} was answered must leave it for the next prompt.
+func TestHookAgyLateNoticeIsNotRecorded(t *testing.T) {
+	env, path, _ := agyHub(t)
+	noVecnetProfile(env)
+	seedSession(t, path, boundTo("conv-owner"))
+	const budget = 200 * time.Millisecond
+	setHookBudget(t, budget)
+	oldNow := hookNow
+	t.Cleanup(func() { hookNow = oldNow })
+	// The second clock read is under the state lock, just before the notice.
+	var reads atomic.Int32
+	hookNow = func() time.Time {
+		if reads.Add(1) == 2 {
+			time.Sleep(2 * budget)
+		}
+		return time.Now()
+	}
+	prompt := func() io.Reader { return strings.NewReader(agyStdin("PreInvocation", "conv-2", 0, "hello")) }
+	if out, _ := runAgyHook(t, env, prompt(), "--profile", "p"); out != "{}\n" || reads.Load() != 2 {
+		t.Fatalf("out=%q reads=%d, want {} while the run holds the lock", out, reads.Load())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	unlock, err := lockPath(ctx, path+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := readHookState(t, path)
+	unlock()
+	if len(s.Noticed) != 0 {
+		t.Fatalf("recorded a notice that was not printed: %q", s.Noticed)
+	}
+	hookNow, hookBudget = oldNow, 15*time.Second
+	if out, _ := runAgyHook(t, env, prompt(), "--profile", "p"); !strings.Contains(out, "belongs to another agy conversation") {
+		t.Fatalf("the next prompt was not told: %q", out)
+	}
 }

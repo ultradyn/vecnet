@@ -730,7 +730,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		return ctx.Err()
 	}
 	unconfirmed := func() error {
-		fmt.Fprintf(a.stderr, "vecnet: hook: the hub could not confirm which peer profile %s is; its messages wait for the next run, or run `%s inbox`\n", hint.profile, hint.cmd)
+		fmt.Fprintf(a.stderr, "vecnet: hook: the hub could not confirm which peer profile %s is; its messages wait for the next run, or run `%s inbox`.%s\n", hint.profile, hint.cmd, hint.config)
 		return errDisplayDeferred
 	}
 	unproved := func(s *hookState, id string) error {

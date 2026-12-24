@@ -31,7 +31,7 @@ func (a *app) cmdHookRebind(args []string) error {
 	// named client is taken at its word, and only for its own session.
 	if isCodexEnvironment(a.getenv) {
 		switch {
-		case !o.has("client"):
+		case o.str("client") == "":
 			return usageErr("Codex does not use next-hook rebind; use vecnet codex bind with an exact thread and --expect-generation for an ownership handoff. In a Claude Code or pi session started from a Codex shell, add --client claude or --client pi")
 		case o.str("client") == "claude" && session == "":
 			return usageErr("hook rebind --client claude: CLAUDE_CODE_SESSION_ID is not set; run from the Claude Code session's Bash tool")

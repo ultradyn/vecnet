@@ -95,6 +95,7 @@ func TestHookRebindUnderCodexShell(t *testing.T) {
 		{"claude", map[string]string{"CLAUDE_CODE_SESSION_ID": "S2"}, []string{"--client", "claude"}, ""},
 		{"claude without its session", nil, []string{"--client", "claude"}, "CLAUDE_CODE_SESSION_ID is not set"},
 		{"unnamed", nil, nil, "vecnet codex bind"},
+		{"empty name under a claude shell", map[string]string{"CLAUDE_CODE_SESSION_ID": "S2"}, []string{"--client", ""}, "add --client claude"},
 		{"unnamed under a claude shell", map[string]string{"CLAUDE_CODE_SESSION_ID": "S2"}, nil, "add --client claude"},
 	} {
 		for _, key := range codexShellVars {
@@ -130,7 +131,7 @@ func TestHookRebindUnderCodexShell(t *testing.T) {
 func TestHookNoticeUnderCodexShell(t *testing.T) {
 	env, path, _ := agyHub(t)
 	noVecnetProfile(env)
-	seedSession(t, path, func(s *hookState) { boundTo("S1")(s); s.Proc = currentProc(func(string) string { return "" }) })
+	seedSession(t, path, boundTo("S1"))
 	env["CODEX_THREAD_ID"], env["CLAUDE_CODE_SESSION_ID"] = "01234567-89ab-cdef-0123-456789abcdef", "S2"
 	out, _ := runHookAs(t, env, "S2", "p")
 	if ctx := contextOf(t, out); !strings.Contains(ctx, "run: vecnet hook rebind --profile p --client claude.") {
