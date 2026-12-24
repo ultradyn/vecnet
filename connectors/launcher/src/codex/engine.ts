@@ -723,7 +723,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
       catch {
-        if (!verifyOwner(env, owner, d.euid, clock.now())) {
+        // Expiry is not a new owner: reason() reports it, and a renewal ends it.
+        if (!verifyOwner(env, owner, d.euid, -Infinity)) {
           ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return;
         }
         // No turn RPC ran, so this attempt is unsent even if the guard died

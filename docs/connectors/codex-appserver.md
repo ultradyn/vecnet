@@ -31,14 +31,14 @@ profile. An uncertain send is reconciled against exact-thread receipts before
 retry. Accepted, presented, processed and acknowledged are distinct states.
 
 A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
-and then every 15 seconds, but not within 5 seconds of the last send. This covers a hub that cannot answer, a guard that
-fails while ownership is unchanged, and a send Codex rejects. Codex's overload
-error is retried until it clears; other rejections get three retries and then wait
-for the next message or status change. A steer that missed its turn waits for idle,
-and a closing thread waits to be loaded again. When history cannot settle an
-uncertain send, the send stays unresolved and the connection stays open. The
-history is read again when a turn ends, and after 1, 2, 4, 8 and then every 15
-minutes.
+and then every 15 seconds, but not within 5 seconds of the last send. This covers
+a hub that cannot answer, a guard that fails while ownership is unchanged, and a
+send Codex rejects. Codex's overload error is retried until it clears; other
+rejections get three retries and then wait for the next message or status change.
+A steer that missed its turn waits for idle, and a closing thread waits to be
+loaded again. When history cannot settle an uncertain send, the send stays
+unresolved and the connection stays open. The history is read again when a turn
+ends, and after 1, 2, 4, 8 and then every 15 minutes.
 
 A hub error never disables the binding. A hub answer that names another identity
 stops delivery at once. If the send guard sees it first, the status is

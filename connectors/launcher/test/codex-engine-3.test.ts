@@ -562,6 +562,21 @@ test('an identity change found by the guard stops delivery at once', { skip: pro
   assert.equal(deliveryGuards(h).length, 1, 'no further send is attempted');
 });
 
+test('a binding that expires while the guard starts delivers again once renewed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } }), kvSet = h.kv.set;
+  let writes = 0;
+  // The second write of the row is the last step before the guard starts.
+  h.kv.set = (key, value) => {
+    kvSet(key, value);
+    if (key.startsWith('inflight:') && ++writes === 2) { h.plan.guardFailure = 'refuse'; h.save(); h.clock.advance(hour); }
+  };
+  await h.wake(); assert.equal(deliveryGuards(h).length, 1); assert.equal(h.sends().length, 0);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  assert.equal(h.rows().length, 0, 'the unsent claim is released'); assert.deepEqual(claimReservations(h), {});
+  h.binding.expiresAt = 100 * hour; h.plan.guardFailure = ''; h.save(); h.engine.setOverLimit(false); await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: true }); await h.tick(15_000); assert.equal(h.sends().length, 1);
+});
+
 test('a guard lost before the send releases the wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let h: Awaited<ReturnType<typeof harness>>, armed = false;
   h = await harness(t);
