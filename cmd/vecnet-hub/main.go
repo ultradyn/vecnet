@@ -428,8 +428,9 @@ func hubConfigURL(flagName, raw string) error {
 // platform kills the process.
 const ShutdownGrace = 10 * time.Second
 
-// endStreamsGrace bounds the last reachability write, which follows
-// ShutdownGrace; the two together also stay below kill_timeout.
+// endStreamsGrace is what the last reachability write has left when the server
+// used all of ShutdownGrace. The write must end by the sum of the two, which
+// also stays below kill_timeout.
 const endStreamsGrace = 2 * time.Second
 
 type serveConfig struct {
@@ -622,11 +623,19 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	httpapi.ConfigureServer(srv)
 	srv.RegisterOnShutdown(closeStop)
 
-	// Background work stops after the HTTP server, before the store closes.
+	// On every way out, after the HTTP server has stopped and before the store
+	// closes: background work is cancelled first, because it may hold the write
+	// lock that the last reachability write needs.
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	var bg sync.WaitGroup
+	var endBy time.Time
 	defer func() {
 		bgCancel()
+		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
+		defer cancel()
+		if err := h.EndStreams(endCtx); err != nil {
+			slog.Error("vecnet-hub: last reachability write", "err", err)
+		}
 		bg.Wait()
 	}()
 	if target == "" {
@@ -639,15 +648,6 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		}
 	}
 
-	// On every way out: after the server has stopped, before the store closes.
-	defer func() {
-		endCtx, cancel := context.WithTimeout(context.Background(), endStreamsGrace)
-		defer cancel()
-		if err := h.EndStreams(endCtx); err != nil {
-			slog.Error("vecnet-hub: last reachability write", "err", err)
-		}
-	}()
-
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("vecnet-hub listening", "addr", addr, "public_url", publicURL)
@@ -658,11 +658,14 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 
 	restarting := false
 	select {
-	case err := <-errc:
-		return err
+	case err = <-errc:
 	case <-ctx.Done():
 	case <-restartc:
 		restarting = true
+	}
+	endBy = time.Now().Add(ShutdownGrace + endStreamsGrace)
+	if err != nil {
+		return err
 	}
 	// The grace period stays under Fly's kill_timeout (fly.toml).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), ShutdownGrace)

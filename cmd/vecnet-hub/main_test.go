@@ -23,6 +23,7 @@ import (
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/prefs"
+	"github.com/XertroV/vecnet/internal/selfupdate"
 	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -322,31 +323,31 @@ func testRestartShutdown(t *testing.T, getenv func(string) string, extra []strin
 	}
 }
 
-// Shutdown closes every stream at once. The closing writes must not hold the
-// streams open, one disk sync or lock wait each, and the last_seen they carry
-// must still be stored before the hub exits: idle auto-archive reads it.
-func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
-	dir := t.TempDir()
-	h, db, err := openHub(dir, "", false)
+// streamingHub boots a hub on dir with four peers, each reading its event
+// stream. ended receives the result of each stream; db is a second connection
+// to the hub's database.
+func streamingHub(t *testing.T, ctx context.Context, dir string) (boot *bootedHub, db *store.DB, peers []string, ended chan error) {
+	t.Helper()
+	h, setup, err := openHub(dir, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), ShutdownGrace+20*time.Second)
-	defer cancel()
-	secrets := map[string]string{}
+	var secrets []string
 	for i := range 4 {
 		p, token, err := h.AddPeer(ctx, "session", fmt.Sprintf("reader%d", i), "")
+		var secret string
 		if err == nil {
-			_, secrets[p], err = h.Auth.Enrol(ctx, token)
+			_, secret, err = h.Auth.Enrol(ctx, token)
 		}
 		if err != nil {
-			db.Close()
+			setup.Close()
 			t.Fatal(err)
 		}
+		peers, secrets = append(peers, p), append(secrets, secret)
 	}
-	db.Close()
-	boot := bootHub(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dir}, noEnv)
-	ended := make(chan error, len(secrets))
+	setup.Close()
+	boot = bootHub(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dir}, noEnv)
+	ended = make(chan error, len(secrets))
 	for _, secret := range secrets {
 		req, _ := http.NewRequestWithContext(ctx, "GET", boot.base+"/v1/events?after=head", nil)
 		req.Header.Set("Authorization", "Bearer "+secret)
@@ -355,18 +356,42 @@ func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		t.Cleanup(func() { resp.Body.Close() })
 		go func() {
 			_, err := io.Copy(io.Discard, resp.Body)
 			ended <- err
 		}()
 	}
-
-	db, err = store.Open(filepath.Join(dir, "hub.db"))
-	if err != nil {
+	if db, err = store.Open(filepath.Join(dir, "hub.db")); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
+	return boot, db, peers, ended
+}
+
+// wantSeenAtStop checks that shutdown stored the end of every peer's stream.
+func wantSeenAtStop(t *testing.T, db *store.DB, peers []string, stopping time.Time) {
+	t.Helper()
+	for _, p := range peers {
+		var reach, via, seen string
+		if err := db.QueryRow(`SELECT reachability, reach_via, last_seen FROM peers WHERE peer_id=?`, p).Scan(&reach, &via, &seen); err != nil {
+			t.Fatal(err)
+		}
+		at, err := envelope.ParseTime(seen)
+		if err != nil || reach != "reachable" || via != "call" || at.Before(stopping) {
+			t.Errorf("after shutdown: %s/%s last_seen %s (%v), want reachable/call at or after %s", reach, via, seen, err, envelope.FormatTime(stopping))
+		}
+	}
+}
+
+// Shutdown closes every stream at once. The closing writes must not hold the
+// streams open, one disk sync or lock wait each, and the last_seen they carry
+// must still be stored before the hub exits: idle auto-archive reads it. Here
+// another connection holds the write lock for longer than the busy timeout.
+func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), ShutdownGrace+20*time.Second)
+	defer cancel()
+	boot, db, peers, ended := streamingHub(t, ctx, t.TempDir())
 	lock, err := db.BeginTx(ctx, nil) // the DSN makes this take the write lock
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +402,7 @@ func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
 	go func() { stopped <- boot.stop() }()
 	// A stream that waited for its write would last the 5 s busy timeout.
 	late := time.After(4 * time.Second)
-	for range secrets {
+	for range peers {
 		select {
 		case err := <-ended:
 			if err != nil {
@@ -387,22 +412,44 @@ func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
 			t.Fatal("a stream stayed open while the database was locked")
 		}
 	}
+	time.Sleep(time.Until(stopping.Add(6 * time.Second)))
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	for p := range secrets {
-		var reach, via, seen string
-		if err := db.QueryRow(`SELECT reachability, reach_via, last_seen FROM peers WHERE peer_id=?`, p).Scan(&reach, &via, &seen); err != nil {
-			t.Fatal(err)
+	wantSeenAtStop(t, db, peers, stopping)
+}
+
+// Background work can hold the write lock until it is cancelled, so shutdown
+// must cancel it before the last reachability write, not after.
+func TestShutdownStopsBackgroundWorkBeforeTheLastWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*ShutdownGrace+20*time.Second)
+	defer cancel()
+	// The update service carries the hub's background context and WaitGroup.
+	var background *selfupdate.Service
+	withServeHook(t, func(c *serveConfig) {
+		c.UpdateSetup = func(s *selfupdate.Service) { background = s }
+	})
+	boot, db, peers, _ := streamingHub(t, ctx, t.TempDir())
+	locked := make(chan error, 1)
+	background.Go(func() {
+		tx, err := db.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+		locked <- err
+		if err == nil {
+			<-background.Context.Done()
+			tx.Rollback()
 		}
-		at, err := envelope.ParseTime(seen)
-		if err != nil || reach != "reachable" || via != "call" || at.Before(stopping) {
-			t.Errorf("after shutdown: %s/%s last_seen %s (%v), want reachable/call at or after %s", reach, via, seen, err, envelope.FormatTime(stopping))
-		}
+	})
+	if err := <-locked; err != nil {
+		t.Fatal(err)
 	}
+	stopping := time.Now().UTC().Truncate(time.Millisecond)
+	if err := boot.stop(); err != nil {
+		t.Fatal(err)
+	}
+	wantSeenAtStop(t, db, peers, stopping)
 }
 
 func TestRestartRetryFlag(t *testing.T) {
