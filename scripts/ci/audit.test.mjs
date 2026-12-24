@@ -158,10 +158,7 @@ test('the Go cache workflow runs only for a push to master or by hand on master'
  assert.doesNotMatch(text,/cache-mode/);
  assert.ok(jobs.size);
  for(const [name,job] of jobs){
-  const guard=job.match(/^    if: (.+)$/m)?.[1];
-  assert.ok(guard,`job ${name} must have a guard`);
-  assert.equal(condition(guard,{github:{ref:'refs/heads/master'}}),true);
-  for(const ref of ['refs/heads/topic','refs/tags/master','refs/pull/1/merge'])assert.equal(condition(guard,{github:{ref}}),false,`job ${name} must refuse ${ref}`);
+  assert.equal(job.match(/^    if: (.+)$/m)?.[1],"github.ref == 'refs/heads/master'",`the guard of job ${name}`);
  }
  assert.equal(field(text,'group'),'go-cache-${{ github.ref }}');
  assert.equal(field(text,'cancel-in-progress'),'false');
@@ -190,7 +187,13 @@ test('the Go cache workflow uses only the default branch source and holds no sec
  const {text,steps}=saver();
  assert.deepEqual([...text.matchAll(/^ *permissions:.*\n((?: +.+\n)*)/gm)].map(m=>m[0]),['permissions:\n  contents: read\n']);
  assert.doesNotMatch(text,/secrets|github\.token|_TOKEN|head_sha|head_ref|pull_request/);
- assert.doesNotMatch(text,/github\.event/,'nothing in this workflow depends on the event');
+ // Nothing in this workflow may depend on the event or pass on the job's token.
+ assert.deepEqual([...new Set([...text.matchAll(/\$\{\{\s*(.+?)\s*\}\}/g)].map(m=>m[1]))].sort(),[
+  'env.CI_GO_CACHE_ROLE','env.GOARCH','env.GOOS','github.ref','github.sha',"hashFiles('**/*.go')","hashFiles('go.mod', 'go.sum')",
+  'matrix.goarch','matrix.goos','matrix.platform','matrix.role','runner.arch','runner.os','runner.temp','steps.go-cache.outputs.cache-primary-key',
+ ]);
+ // An opening without its end on the same line would escape the list above.
+ assert.equal(text.split('${{').length,text.split(/\$\{\{.+?\}\}/).length);
  const used=steps.map(step=>step.match(/^(?: {8})?uses: (.+)$/m)?.[1]).filter(Boolean);
  assert.deepEqual([...new Set(used)].sort(),['actions/cache/restore@v4','actions/cache/save@v4','actions/checkout@v5','actions/setup-node@v6']);
  const checkouts=steps.filter(step=>step.includes('uses: actions/checkout@'));
