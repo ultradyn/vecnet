@@ -133,6 +133,64 @@ test('hosted, from the operator history page: hosted bytes with an origin_url fe
   assert.deepEqual(api.calls, [sha('a')]);
 });
 
+// lost is a fetch that never got its answer; the hub may give it later.
+const lost = status => Object.assign(new Error('try again'), { status, code: status ? 'unavailable' : 'network' });
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+for (const status of [0, 429, 500, 503]) {
+  test('a fetch that failed with status ' + status + ' is made again after 10 s, not before', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { api, URL, cache, ready } = setup();
+    cache.state(att('a'));
+    api.fail(sha('a'), lost(status));
+    await settle();
+    assert.equal(cache.state(att('a')).state, 'chip');
+    assert.equal(ready(), 1);
+    t.mock.timers.tick(9000);
+    for (let i = 0; i < 5; i++) cache.state(att('a'));
+    assert.equal(api.calls.length, 1, 'a draw asked again at once');
+    t.mock.timers.tick(1000);
+    assert.equal(api.calls.length, 2);
+    assert.equal(cache.state(att('a')).state, 'chip', 'the chip stays until the image is there');
+    api.settle(sha('a'), new Blob(['png'], { type: 'image/png' }));
+    await settle();
+    assert.deepEqual(cache.state(att('a')), { state: 'ok', url: URL.created[0].url });
+    assert.equal(ready(), 2);
+    t.mock.timers.tick(600000);
+    assert.equal(api.calls.length, 2);
+  });
+}
+
+test('an answer that will not change is not asked for again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { api, cache } = setup(async () => { throw new Error('cannot decode'); });
+  const cases = ['a', 'b', 'c', 'd', 'e', 'f'];
+  for (const c of cases) cache.state(att(c, c === 'f' ? { media_type: 'image/svg+xml' } : {}));
+  api.fail(sha('a'), lost(404));
+  api.fail(sha('b'), lost(410));
+  api.settle(sha('c'), new Blob(['<html>'], { type: 'text/html' }));
+  api.settle(sha('d'), { type: 'image/png', size: THUMB_MAX + 1 });
+  api.settle(sha('e'), new Blob(['png'], { type: 'image/png' }));
+  api.settle(sha('f'), new Blob(['<svg/>'], { type: 'image/svg+xml' }));
+  await settle();
+  cache.broken(sha('e'));
+  t.mock.timers.tick(600000);
+  await settle();
+  for (const c of cases) assert.equal(cache.state(att(c, c === 'f' ? { media_type: 'image/svg+xml' } : {})).state, 'chip', c);
+  assert.equal(api.calls.length, cases.length);
+});
+
+test('release stops a fetch that was to be made again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { api, cache } = setup();
+  cache.state(att('a'));
+  api.fail(sha('a'), lost(0));
+  await settle();
+  cache.release();
+  t.mock.timers.tick(600000);
+  assert.equal(api.calls.length, 1);
+});
+
 test('one fetch per sha256 across repeated state() calls', async () => {
   const { api, URL, cache, ready } = setup();
   // Two messages may attach the same bytes under different names.
@@ -148,9 +206,9 @@ test('one fetch per sha256 across repeated state() calls', async () => {
   assert.equal(URL.created.length, 1);
   assert.equal(cache.stats.fetches, 1);
   assert.equal(ready(), 1);
-  // A failed fetch is not retried for the life of the cache either.
+  // Nor does a draw ask again for one that failed.
   cache.state(att('b'));
-  api.fail(sha('b'), Object.assign(new Error('unreachable'), { status: 0, code: 'network' }));
+  api.fail(sha('b'), lost(404));
   await tick();
   cache.state(att('b'));
   assert.deepEqual(api.calls, [sha('a'), sha('b')]);

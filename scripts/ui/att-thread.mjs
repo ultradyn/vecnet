@@ -42,6 +42,7 @@ try {
     const thr = demo.threads.ticket18;
     // Chromium logs every non-2xx fetch and every aborted request; these are provoked on purpose.
     allowConsole(/status of 429/);
+    allowConsole(/status of 503/);
     allowConsole(/net::ERR_FAILED/);
     let dialogs = 0;
     page.on('dialog', d => { dialogs++; d.dismiss().catch(() => {}); });
@@ -204,6 +205,24 @@ try {
     await thumb.waitFor();
     assert(await imgLoaded(thumb), 'the thumbnail did not come back');
     assert(blobGets(pngUp.sha256) === 2, 'returning to the thread did not fetch the thumbnail again');
+
+    // A hub that is away for a moment: the picture and the sender's avatar come
+    // by themselves once it is back, with no redraw of the thread to help.
+    const lateUp = await upload(png(64, 48, () => hex('#34d399')), 'image/png');
+    const isImage = url => url.pathname === '/v1/blobs/' + lateUp.sha256 || /^\/v1\/peers\/[^/]+\/avatar$/.test(url.pathname);
+    const away = route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
+    await page.route(isImage, away);
+    const avatarUp = await fetch(demo.url + '/v1/peers/me/avatar', { method: 'PUT', headers: { Authorization: 'Bearer ' + demo.peers.codex.secret, 'Content-Type': 'image/png' }, body: chart });
+    assert(avatarUp.ok, `avatar: ${avatarUp.status}`);
+    const lateMsg = await api('POST', '/v1/messages', { idempotency_key: 'att-thread-late', thread_id: thr, priority: 'hold', content: { text: 'Sent while the hub restarts.' },
+      attachments: [{ sha256: lateUp.sha256, size: lateUp.size, media_type: 'image/png', name: 'late.png' }] }, 'codex');
+    const late = msgEl(lateMsg.message_id);
+    await late.locator('.att', { hasText: 'late.png' }).waitFor();
+    await late.locator('.av:not(.pic)').waitFor();
+    await page.unroute(isImage, away);
+    await late.locator('button.thumb img').waitFor({ timeout: 45000 });
+    await late.locator('.av.pic img').waitFor({ timeout: 45000 });
+    assert(blobGets(lateUp.sha256) <= 3, `the picture was fetched ${blobGets(lateUp.sha256)} times`);
 
     // Paste a screenshot into the reply; the upload is held to show progress.
     const reply = 'Here is what I see on my side.';
@@ -421,5 +440,5 @@ try {
     assert(dialogs === 0, 'an attachment ran script');
     assert(await page.evaluate(() => window.__domImageSources.length > 0 && window.__domImageSources.every(src => window.__urlBlobs.get(src)?.type !== 'image/svg+xml')), 'an SVG object URL ever entered the DOM');
   });
-  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
+  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
 } finally { await cleanBuild(); }

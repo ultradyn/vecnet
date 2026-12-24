@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStore, DELIVERY_STATE } from '../static/store.js';
+import { createAvatarCache } from '../static/avatar-model.js';
 import { mountAside } from '../static/thread-aside.js';
 import { forgetDrafts, mount } from '../static/thread.js';
 import { El, installDom } from './thread-dom-fixture.mjs';
@@ -299,6 +300,32 @@ test('attachments redraw when the hub hosts them, a picture arrives, or an R2 fi
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   assert.ok(v.node(1).querySelector('button.thumb img'));
   unmoved(v, [three]);
+});
+
+test('a picture and an avatar that failed to load come without a redraw once the hub is back', async t => {
+  const sha = 'a'.repeat(64);
+  let up = false, face = null;
+  const load = async (type = 'image/png') => { if (!up) throw e503(); return new Blob(['x'], { type }); };
+  const avatars = createAvatarCache({ api: { avatar: () => load() }, URL });
+  t.after(() => avatars.release());
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [{ sha256: sha, name: 'shot.png', media_type: 'image/png', size: 10 }] }), msg(2)],
+    extra: { blob: () => load() }, shell: { avatars, avatarOf: () => face },
+  });
+  const settle = async () => { for (let i = 0; i < 8; i++) await turn(); };
+  const seen = () => [!!v.node(1).querySelector('button.thumb img'), v.list.querySelectorAll('.av.pic').length];
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  v.hub.hosted = { msg_1: [sha] }; // both images are first asked for here
+  face = 'b'.repeat(64);
+  await reload(v, TAG);
+  await settle();
+  assert.deepEqual(seen(), [false, 0]);
+  up = true;
+  await reload(v, 'peers', TAG);
+  assert.deepEqual(seen(), [false, 0]);
+  t.mock.timers.tick(10000);
+  await settle();
+  assert.deepEqual(seen(), [true, 2]);
 });
 
 test('a kept R2 chip follows its deadline and its checksum', async t => {

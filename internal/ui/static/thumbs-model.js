@@ -5,6 +5,8 @@
 // bytes. Served types/sizes are checked too; SVG is rasterized off-DOM first.
 // Only raster object URLs may be handed to the view.
 
+import { mayWork, retryIn } from './avatar-model.js';
+
 export const THUMB_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 export const THUMB_MAX = 10 << 20;
 export const SVG_MAX = 2 << 20;
@@ -31,11 +33,12 @@ export function eligible(att, hosted) {
   return !att.origin_url;
 }
 
-// createThumbCache fetches each sha256 at most once while it lives, and calls
-// onReady once per settled fetch so the view can draw again. broken(sha256)
+// createThumbCache fetches each sha256 once while it lives, and again only
+// after a failure that may pass (mayWork). It calls onReady when a settled
+// fetch changed what state() says, so the view can draw again. broken(sha256)
 // marks an image that failed to decode; release() revokes every URL it made.
 export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
-  const entries = new Map(); // sha256 -> { state: loading|ok|chip, url }
+  const entries = new Map(); // sha256 -> { state: loading|ok|chip, url, tries, timer }
   const stats = { fetches: 0, created: 0, revoked: 0 };
   const controller = new AbortController();
   let dead = false;
@@ -47,9 +50,8 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
     stats.revoked++;
   };
 
-  function fetchOne(sha, svg) {
-    const e = { state: 'loading', url: null };
-    entries.set(sha, e);
+  function fetchOne(sha, svg, e) {
+    const was = e.state;
     stats.fetches++;
     let p;
     try { p = Promise.resolve(api.blob(sha, undefined, { signal: controller.signal })); } catch (err) { p = Promise.reject(err); }
@@ -70,15 +72,21 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
       } else {
         e.state = 'chip';
       }
-    }).catch(() => {
-      if (!dead) e.state = 'chip';
-    }).then(() => { if (!dead) onReady(); });
+    }).catch(err => {
+      if (dead) return;
+      e.state = 'chip';
+      if (mayWork(err)) e.timer = setTimeout(() => fetchOne(sha, svg, e), retryIn(e.tries++));
+    }).then(() => { if (!dead && e.state !== was) onReady(); });
   }
 
   function state(att, hosted) {
     if (dead || !eligible(att, hosted)) return NONE;
-    if (!entries.has(att.sha256)) fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE);
-    const e = entries.get(att.sha256);
+    let e = entries.get(att.sha256);
+    if (!e) {
+      e = { state: 'loading', url: null, tries: 0, timer: 0 };
+      entries.set(att.sha256, e);
+      fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, e);
+    }
     return { state: e.state, url: e.state === 'ok' ? e.url : null };
   }
 
@@ -93,7 +101,7 @@ export function createThumbCache({ api, URL, rasterize, onReady = () => {} }) {
     if (dead) return;
     dead = true;
     controller.abort();
-    for (const e of entries.values()) revoke(e);
+    for (const e of entries.values()) { clearTimeout(e.timer); revoke(e); }
     entries.clear();
   }
 
