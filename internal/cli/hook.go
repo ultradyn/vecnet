@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -30,6 +31,9 @@ const (
 	hookMaxUnits      = 6000
 	hookPostToolEvery = 5 * time.Second
 	hookPageLimit     = 500
+	// hookAnswerGrace is what agy's {} may take once hookBudget is spent. The
+	// installed 5 s timeout leaves room for it.
+	hookAnswerGrace = 100 * time.Millisecond
 	// hookPipeAtomicBytes is Linux PIPE_BUF: a pipe write of at most this
 	// many bytes is all or nothing.
 	hookPipeAtomicBytes = 4096
@@ -308,25 +312,39 @@ func (a *app) cmdHook(args []string) (err error) {
 	worker := *a
 	stdout, stderr := a.stdout, a.stderr
 	nowTime, afterPoll := hookNow, hookAfterPoll
-	publish := func(data []byte) error { return hookWrite(ctx, stdout, data) }
+	write := func(ctx context.Context, data []byte) error { return hookWrite(ctx, stdout, data) }
 	limit := 0
 	// A native pipe gets an all-or-nothing write, so the output is capped at
 	// the atomic write size; an expired deadline then emits nothing at all.
-	if write, ok := hookAtomicPipe(stdout); ok {
-		publish = func(data []byte) error { return write(ctx, data) }
-		limit = hookPipeAtomicBytes
+	if pipe, ok := hookAtomicPipe(stdout); ok {
+		write, limit = pipe, hookPipeAtomicBytes
 	}
+	publish := func(data []byte) error { return write(ctx, data) }
 	done := make(chan hookResult, 1)
 	// agy requires JSON on stdout whenever the hook exits 0, so a silent agy
-	// run still answers {} (hook_agy.go). The Claude and Codex paths print
-	// nothing, exactly as before.
-	agy := hookAgyClient(args)
-	run := publish
-	var emitted bool
-	if agy {
+	// run still answers {} (hook_agy.go), also when the budget ran out. The
+	// Claude and Codex paths print nothing.
+	run, answer := publish, func() {}
+	if hookAgyClient(args) {
+		// Exactly one of the worker and the fallback may write. A worker that
+		// lost must fail, or it would record deliveries it never printed.
+		var answered atomic.Bool
 		run = func(data []byte) error {
-			emitted = true
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !answered.CompareAndSwap(false, true) {
+				return errHookAnswered
+			}
 			return publish(data)
+		}
+		answer = func() {
+			if !answered.CompareAndSwap(false, true) {
+				return
+			}
+			grace, cancel := context.WithTimeout(context.Background(), hookAnswerGrace)
+			defer cancel()
+			_ = write(grace, agyHookOutput(""))
 		}
 	}
 	// Local filesystem reads cannot take a context. Supervise the complete
@@ -347,15 +365,14 @@ func (a *app) cmdHook(args []string) (err error) {
 	var result hookResult
 	select {
 	case <-ctx.Done():
+		answer()
 		return nil
 	case result = <-done:
 	}
 	if len(result.diagnostics) > 0 {
 		_ = hookWrite(ctx, stderr, result.diagnostics)
 	}
-	if agy && !emitted {
-		_ = publish(agyHookOutput(""))
-	}
+	answer()
 	return nil
 }
 
@@ -932,6 +949,7 @@ func backlogDisplayed(events []envelope.Event, known ...[]string) bool {
 
 var errHookRateLimited = errors.New("hook poll rate limited")
 var errHookForeign = errors.New("hook state bound to another session")
+var errHookAnswered = errors.New("hook already answered")
 
 // hookStdin reads Claude Code's hook input. A terminal (a manual run) is
 // not read, so the hook does not wait for input that never comes.
