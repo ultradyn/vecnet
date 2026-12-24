@@ -155,7 +155,7 @@ export function mount(root, ctx) {
   // Reply attachments: an upload's change draws again.
   const atts = createAttachments({ api, onChange: () => render(), now: () => store.hubNow() });
   // An image that arrives changes its own node (thumbs.js), no message's key.
-  const thumbs = createThumbs({ api, scroller, onGrow: above => { if (S.pinned) toBottom(); else if (above) scrolls().scrollTop += above; } });
+  const thumbs = createThumbs({ api, scroller, onResize: above => { if (S.pinned) toBottom(); else if (above) scrolls().scrollTop += above; } });
   // R2 references for the Files panel beside this thread (thread-aside.js):
   // blob id -> { att, state } from the loaded history. Messages carry the
   // recorded class, deadline and trust; the hub's projection says the rest.

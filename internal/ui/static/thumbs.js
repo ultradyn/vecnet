@@ -84,11 +84,12 @@ export async function shrink(blob) {
 }
 
 // scroller is the element that scrolls the thread, unless its CSS leaves that
-// to the page. onGrow(above) follows an image that took the place of a chip; any
-// other has the size of its placeholder. above is how far one over the top of
-// the view pushed down what is read there. Chromium makes up for that itself
-// where the column scrolls (above is then 0), but not where the page does.
-export function createThumbs({ api, scroller, onGrow = () => {} }) {
+// to the page. onResize(above) follows an image that took the place of a chip, or
+// a chip that of an image or its placeholder; the last two have one size. above
+// is how far those over the top of the view moved what is read there. Chromium
+// often makes up for that itself (above is then 0), but not where the page
+// scrolls, nor with the view's top between two messages.
+export function createThumbs({ api, scroller, onResize = () => {} }) {
   let dead = false, viewer = null, io = null;
   const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, shrink, onReady: swap });
   const drawn = new Map(); // each image's node on the page -> [att, hosted]
@@ -135,19 +136,19 @@ export function createThumbs({ api, scroller, onGrow = () => {} }) {
 
   function swap(sha) {
     if (dead) return;
-    let grew = false, above = 0;
+    let resized = false, above = 0;
     for (const [n, at] of [...drawn]) {
       if (at[0].sha256 !== sha) continue;
       forget(n);
       if (!n.isConnected) continue;
       const now = render(...at), row = n.parentNode, end = () => row.getBoundingClientRect().bottom;
-      const taller = n.matches('.att') && now.matches('.thumb'), was = taller && end();
+      const other = n.matches('.att') !== now.matches('.att'), was = other && end();
       n.replaceWith(now);
-      grew ||= taller;
-      if (taller && was <= Math.max(0, scroller.getBoundingClientRect().top)) above += end() - was;
+      resized ||= other;
+      if (other && was <= Math.max(0, scroller.getBoundingClientRect().top)) above += end() - was;
     }
     sync();
-    if (grew) onGrow(above);
+    if (resized) onResize(above);
   }
 
   // A decode error is the last check: bytes typed as an image that are not one.

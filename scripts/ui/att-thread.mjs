@@ -470,7 +470,7 @@ try {
   // A long thread of pictures: only those within about a screen of the view are
   // fetched, four at a time, and one that arrives changes nothing around it.
   await withDemo({}, async ({ page, shot, demo, asPeer, quiet, ignore, allowConsole }) => {
-    allowConsole(/status of 503/);
+    allowConsole(/status of (404|503)/);
     const N = 40, live = new Set(), asked = [];
     let peak = 0, thread, last;
     const isBlob = req => req.method() === 'GET' && new URL(req.url()).pathname.startsWith('/v1/blobs/');
@@ -494,10 +494,14 @@ try {
     // Every picture waits here until the test lets it through.
     let gate = Promise.resolve(), open = () => {};
     const close = () => { gate = new Promise(resolve => { open = resolve; }); };
-    const refused = new Set();
+    const refused = new Set(), gone = new Map();
     await page.route('**/v1/blobs/*', async route => {
+      const sha = new URL(route.request().url()).pathname.slice(10);
       await gate;
-      if (refused.has(new URL(route.request().url()).pathname.slice(10))) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
+      if (gone.has(sha)) {
+        await gone.get(sha);
+        await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unknown_blob', message: 'no such blob', details: {} } }) });
+      } else if (refused.has(sha)) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
       else await route.continue();
     });
     const unheld = ignore(isBlob);
@@ -619,6 +623,35 @@ try {
       await late.locator('button.thumb img').waitFor({ timeout: 45000 });
       const after = await place();
       assert(Math.abs(after.top - before.top) <= 1, `${width} px: a late picture moved the text being read: ${JSON.stringify({ before, after })}`);
+    }
+    // The other way round, a picture that is gone: its chip is lower than the
+    // placeholder. The view's top is just under the picture, in its message's
+    // padding, where the browser does not make up for the change.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      let tell;
+      gone.set(shas[N - 4], new Promise(resolve => { tell = resolve; }));
+      await go('#thread/' + thread);
+      const lost = page.locator(`[id="m-${ids[N - 4]}"]`);
+      await lost.locator('.thumb.wait').waitFor();
+      await page.locator(`[id="m-${ids[N - 1]}"] button.thumb img`).waitFor();
+      const place = () => page.evaluate(([above, read]) => ({ above: document.getElementById('m-' + above).querySelector('.atts').getBoundingClientRect().bottom, top: Math.round(document.getElementById('m-' + read).getBoundingClientRect().top) }), [ids[N - 4], ids[N - 3]]);
+      await page.evaluate(read => {
+        document.getElementById('m-' + read).scrollIntoView({ block: 'start' });
+        const m = document.getElementById('main'), s = getComputedStyle(m).overflowY === 'visible' ? document.scrollingElement : m;
+        s.scrollTop -= 8;
+      }, ids[N - 3]);
+      await page.waitForTimeout(500);
+      const before = await place(), edge = await page.evaluate(() => Math.max(0, document.getElementById('main').getBoundingClientRect().top));
+      assert(before.above <= edge && before.top > edge && before.top < edge + 40, `${width} px: the view does not start just under the picture: ${JSON.stringify({ edge, before })}`);
+      tell();
+      await lost.locator('.att', { hasText: `p${N - 4}.png` }).waitFor();
+      await page.waitForTimeout(200);
+      const after = await place();
+      assert(Math.abs(after.top - before.top) <= 1, `${width} px: a picture that is gone moved the text being read: ${JSON.stringify({ before, after })}`);
+      gone.clear();
     }
     // The window narrows with the thread open: the page scrolls now, not the column.
     await page.setViewportSize({ width: 1440, height: 900 });
