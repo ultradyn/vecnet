@@ -131,7 +131,9 @@ func (a *app) codexTransferClaims(b codexBinding) error {
 		return nil
 	}
 	return codexUpdateState(a.ctx, path, false, func(s *hookState) error {
-		if s.Hub != "" && (s.Hub != b.Hub || s.Caller != b.Caller || s.As != b.As) {
+		// The hub may differ: a monitor moves the state with the hub, and the
+		// generation below still names exactly this binding's claims.
+		if s.Hub != "" && (s.Caller != b.Caller || s.As != b.As) {
 			return usageErr("delivery state identity changed; explicit recovery required")
 		}
 		kept := make([]claimRef, 0, len(s.Claims))

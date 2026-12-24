@@ -25,6 +25,11 @@ var hookBudget = 1500 * time.Millisecond
 var hookNow = time.Now
 var hookAfterPoll = func() {}
 
+// hookWorker marks the start of the goroutine that does a hook's work; the result
+// marks its end. It can outlive the hook, which matters only to tests: the
+// program exits.
+var hookWorker = func() (end func()) { return func() {} }
+
 const (
 	hookTextRunes     = 300
 	hookMaxItems      = 8
@@ -349,7 +354,9 @@ func (a *app) cmdHook(args []string) (err error) {
 	}
 	// Local filesystem reads cannot take a context. Supervise the complete
 	// operation so blocked config, cache or stdin I/O cannot hold up a turn.
+	end := hookWorker()
 	go func() {
+		defer end()
 		var result hookResult
 		var diagnostics bytes.Buffer
 		worker.stderr = &diagnostics

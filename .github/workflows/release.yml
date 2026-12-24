@@ -79,6 +79,9 @@ jobs:
         id: go-cache
         uses: actions/cache/restore@v4
         timeout-minutes: 1
+        env:
+          # Give up on a stalled download after 15 s per 128 MiB and compile cold.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '0.25'
         with:
           path: |
             ${{ runner.temp }}/ci-go-cache/build
@@ -87,6 +90,14 @@ jobs:
           restore-keys: |
             go-compile-v1-${{ runner.os }}-${{ runner.arch }}-go1.27.4-${{ env.GOOS }}-${{ env.GOARCH }}-${{ env.CI_GO_CACHE_ROLE }}-${{ hashFiles('go.mod', 'go.sum') }}-
             go-compile-v1-${{ runner.os }}-${{ runner.arch }}-go1.27.4-${{ env.GOOS }}-${{ env.GOARCH }}-${{ env.CI_GO_CACHE_ROLE }}-
+      # A restore that fails while unpacking exits 0 and leaves part of the files.
+      # Go makes module directories read-only, so rm alone cannot remove them.
+      - name: Remove a Go cache that was not restored completely
+        if: steps.go-cache.outputs.cache-matched-key == ''
+        timeout-minutes: 1
+        run: |
+          if [ -d "$RUNNER_TEMP/ci-go-cache" ]; then chmod -R u+w "$RUNNER_TEMP/ci-go-cache"; fi
+          rm -rf "$RUNNER_TEMP/ci-go-cache"
       - name: Cold dependency stage 1 of 4
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-go 0
@@ -239,6 +250,9 @@ jobs:
         id: go-cache
         uses: actions/cache/restore@v4
         timeout-minutes: 1
+        env:
+          # Give up on a stalled download after 15 s per 128 MiB and compile cold.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '0.25'
         with:
           path: |
             ${{ runner.temp }}/ci-go-cache/build
@@ -247,6 +261,14 @@ jobs:
           restore-keys: |
             go-compile-v1-${{ runner.os }}-${{ runner.arch }}-go1.27.4-${{ env.GOOS }}-${{ env.GOARCH }}-${{ env.CI_GO_CACHE_ROLE }}-${{ hashFiles('go.mod', 'go.sum') }}-
             go-compile-v1-${{ runner.os }}-${{ runner.arch }}-go1.27.4-${{ env.GOOS }}-${{ env.GOARCH }}-${{ env.CI_GO_CACHE_ROLE }}-
+      # A restore that fails while unpacking exits 0 and leaves part of the files.
+      # Go makes module directories read-only, so rm alone cannot remove them.
+      - name: Remove a Go cache that was not restored completely
+        if: steps.go-cache.outputs.cache-matched-key == ''
+        timeout-minutes: 1
+        run: |
+          if [ -d "$RUNNER_TEMP/ci-go-cache" ]; then chmod -R u+w "$RUNNER_TEMP/ci-go-cache"; fi
+          rm -rf "$RUNNER_TEMP/ci-go-cache"
       - name: Cold dependency stage 1 of 4
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-go 0

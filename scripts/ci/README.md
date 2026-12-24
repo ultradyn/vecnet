@@ -295,27 +295,60 @@ schema `go-compile-v1`, Linux host OS/architecture, exact Go 1.27.4, target
 GOOS/GOARCH, target versus tests role, `go.mod`/`go.sum` hash and checked-out
 Go source hash. The first fallback retains the full dependency prefix for
 source edits; a second fallback drops only the dependency hash so updates reuse
-standard-library and other unchanged build objects. Go module download/build
-validates input versions and checksums, and Go checks actual changed inputs,
-including embedded files, before reuse. The source hash is deliberately coarse;
-it does not replace Go input validation. Neither fallback crosses compiler,
-host, target or role boundaries.
+standard-library and other unchanged build objects. Go checks actual changed
+inputs, including embedded files, before it reuses a build object. It does not
+check a restored module against `go.sum` again. The source hash is deliberately
+coarse; it does not replace Go input validation. Neither fallback crosses
+compiler, host, target or role boundaries.
 
-Release producers restore existing remote snapshots only; their private caches
-remain writable for the current job. They publish no new snapshots and have no
-automatic cache-save post step. A 315 MB save stalled past the 60s guard after
-the required Windows ARM test bundle had uploaded, blocking its consumers;
-optional cache persistence must not delay required artifact delivery. Reuse
-replaces no build, compile, discovery or native execution command. Native
-consumers, assembly, publication and source/artifact validation are unchanged.
+Release producers only restore; their private caches remain writable for the
+current job. A 315 MB save in the Release run once stalled past the 60s guard
+after the required Windows ARM test bundle had uploaded, and blocked its
+consumers. `.github/workflows/go-cache.yml` therefore saves the entries in a run
+of its own, on each push to master that changes a file the key hashes or the
+workflow itself, which holds the Go version in the key. It can also be started by
+hand on master. A slow or failed save there cannot fail a Release run directly.
+It shares the runners with the Release run for the same push and can delay it by
+some seconds, so it runs one job at a time, the `tests` role first.
 
-Existing snapshots can become less useful as inputs diverge, and repository
-cache quota/eviction can remove them. A miss still runs every cold dependency and
-compilation stage. Cold-cache and aging-snapshot performance require actual
-hosted evidence: strict overall <300s and every-step <60s acceptance, including
-restores, remains mandatory. Existing PR-merge-ref snapshots cannot be reused
-on master; a warm PR run establishes neither master/tag cache state nor timing.
-Restore failures remain hard CI failures with no acceptance bypass.
+Each entry is built from an empty cache, so entries do not grow from one to the
+next. If the exact key exists already, the job stops. A `tests` entry holds the
+dependency stages and the six bundle compile groups. A `target` entry holds the
+dependency stages only. A release build can therefore take three things from the
+cache: the compiled standard library, compiled dependencies and dependency
+source. It compiles every vecnet package itself.
+
+Every pull request and every release build reads these entries, and nothing
+checks them again, so the workflow must never check out, build or run anything
+from a pull request. Only a push to master or a start by hand on master runs it,
+and it checks out `github.sha`. GitHub lets those two events write the cache of
+master and gives events that outsiders can cause, `workflow_run` among them, a
+read-only token. Do not lift that with `cache-mode`: release builds read the result.
+`audit.test.mjs` fails if one of these rules is dropped, if the workflow gets a
+key that the test does not list, or if the cache keys, paths or checkout lists
+differ from the restore steps in `release.yml`. Change both files together.
+
+One set of seven entries takes about 1.6 GB (about 278 MB for each `tests` entry
+and 195 MB for each `target` entry), and a master commit that changes Go source
+adds a set. GitHub keeps 10 GB per repository, about six sets, and deletes the entries
+that were used longest ago first; it also deletes any entry unused for 7 days.
+Restores take the newest match, so the old sets go first. A miss still runs
+every cold dependency and compilation stage. Reuse replaces no build, compile,
+discovery or native execution command. Strict overall <300s and every-step <60s
+acceptance, including restores, remains mandatory for warm and cold runs.
+
+A restore that fails logs a warning and exits 0, also when it has unpacked only
+part of the archive. The action names a matched key only after a complete restore,
+so without one the next step removes the cache directory and the job compiles
+everything. An entry that is damaged fails this way in every run until it is
+deleted from the repository's caches.
+
+By default the action waits 10 minutes for a stalled download, so the 60s step
+guard would fail the run. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give up after
+15s for each 128 MiB part, also with a warning. That run is then slower than a
+cold one by those seconds and must still meet both limits. The setting covers only
+the download. If the cache service does not answer the key lookup or the size
+request before it, the step still ends at its 60s limit and the run fails.
 
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
@@ -358,6 +391,10 @@ npm publication additionally has a40s cap and GitHub Release creation a14s cap.
 The npm helper shares a38s internal deadline across lookup/upload/verification;
 after one successful upload it polls only registry visibility for at most5s,
 within that deadline. Publication is never retried. No retries mask failures.
+
+After "Re-run failed jobs" GitHub takes some seconds to list the jobs carried
+into the new attempt. The audit reads a list that is still short again, for at
+most 10s, which counts against the run. It refuses a list that stays short.
 
 ## npm publication recovery
 
