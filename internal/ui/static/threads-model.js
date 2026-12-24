@@ -9,19 +9,35 @@ export function threadQuery(filters = {}, me, cursor) {
  return q;
 }
 export function createThreadList(api, me, changed = () => {}) {
- let generation = 0, alive = true, filters = {}, value = { rows: [], next: null, loading: false, error: null };
+ let generation = 0, alive = true, filters = {}, drop = () => {}, value = { rows: [], next: null, loading: false, error: null, cause: null };
+ // Resolves to whether the list now shows this load's answer or failure. A
+ // load that is replaced resolves false at once, without waiting for the hub.
+ // cause keeps the error itself: the store reads its status to decide on a retry.
  async function request(append, depth = 50) {
-  const token = ++generation;
-  value = { ...value, loading: true, error: null }; changed();
+  const token = ++generation; drop();
+  const dropped = new Promise(resolve => { drop = resolve; });
+  value = { ...value, loading: true }; changed();
   try {
-   const page = await api.threads({ ...threadQuery(filters, me, append ? value.next : null), limit: depth });
-   if (!alive || token !== generation) return;
+   const page = await Promise.race([api.threads({ ...threadQuery(filters, me, append ? value.next : null), limit: depth }), dropped]);
+   if (!alive || token !== generation) return false;
    const rows = [...(append ? value.rows : []), ...(page.threads || [])];
-   value = { rows: [...new Map(rows.map(r => [r.thread.thread_id, r])).values()], next: page.next || null, loading: false, error: null };
-  } catch (e) { if (alive && token === generation) value = { ...value, loading: false, error: e.message || String(e) }; }
-  if (alive && token === generation) changed();
+   value = { rows: [...new Map(rows.map(r => [r.thread.thread_id, r])).values()], next: page.next || null, loading: false, error: null, cause: null };
+  } catch (e) {
+   if (!alive || token !== generation) return false;
+   value = { ...value, loading: false, error: e.message || String(e), cause: e };
+  }
+  changed();
+  return true;
  }
- return { state: () => value, load: next => { filters = { ...next }; return request(false); }, refresh: () => request(false, Math.min(200, Math.max(50, value.rows.length))), more: () => value.next && !value.loading ? request(true) : Promise.resolve(), close: () => { alive = false; ++generation; } };
+ return {
+  state: () => value,
+  load: next => { filters = { ...next }; return request(false); },
+  refresh: () => request(false, Math.min(200, Math.max(50, value.rows.length))),
+  more: () => value.next && !value.loading ? request(true) : Promise.resolve(false),
+  // The filters changed: nothing running, and no earlier failure, is about them.
+  cancel: () => { ++generation; drop(); value = { ...value, error: null, cause: null }; },
+  close: () => { alive = false; ++generation; drop(); },
+ };
 }
 export async function bulkArchive(api, ids, archive) {
  const failures = [];

@@ -1,9 +1,20 @@
 import { assert, cleanBuild, withDemo } from './lib.mjs';
 try {
- await withDemo({ many: true }, async ({ page, shot, demo, countRequests, asPeer }) => {
+ await withDemo({ many: true }, async ({ page, shot, demo, countRequests, asPeer, fail, allowConsole }) => {
+  // The first load fails, as during a hub restart. Nothing about threads
+  // changes afterwards: the list must come back on the hub's next answer.
+  allowConsole(/status of 503/);
+  const list = u => u.pathname === '/v1/admin/threads' && !u.searchParams.has('exclude_participant');
+  await fail(list, 503, 'unavailable', 'Hub restarting');
   await page.goto(demo.url + '/ui/#threads');
-  const rows = page.locator('.thread-results tbody tr');
+  const rows = page.locator('.thread-results tbody tr'), retry = page.locator('.thread-browser').getByRole('button', { name: 'Retry', exact: true });
+  await retry.waitFor();
+  assert(await page.getByText('No threads match.', { exact: false }).count() === 0, 'an outage reads as no matching threads');
+  await shot('threads-unavailable');
+  await page.unroute(list);
+  assert((await asPeer('codex', 'POST', '/v1/presence', { state: 'working', at: new Date().toISOString() })).ok, 'presence for codex');
   await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 50);
+  assert(await retry.isHidden(), 'Retry stayed after the list loaded');
   await page.getByRole('button', { name: 'Load more', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 100);
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).check();

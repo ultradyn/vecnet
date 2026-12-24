@@ -80,3 +80,91 @@ test('background thread refresh keeps loaded depth and selection contains only r
 test('archived admin peers remain valid participants', () => {
  assert.equal(participantID('peer_retired', [{ peer: { peer_id: 'peer_retired', name: 'retired' }, disabled: true, archived_at: 'now' }]), 'peer_retired');
 });
+
+
+// The threads page over the real store, with the event pump running against a
+// scripted hub: each entry of polls answers one /v1/events call, then it stops.
+async function threadsPage(threads, fn, { query } = {}) {
+ const { installDom, El } = await import('./activity-dom-fixture.mjs');
+ const { createStore } = await import('../static/store.js');
+ const { mount } = await import('../static/threads.js');
+ const restore = installDom(), acks = [], calls = [];
+ const api = { adminPeers: async () => ({ peers: [] }), ack: async c => { acks.push(c); }, threads: async q => { calls.push(q); return threads(q, calls.length); } };
+ const store = createStore({ api, random: () => 0.5, sleep: async () => {} }), root = new El('div');
+ const off = mount(root, { api, store, me: 'peer_me', nameOf: id => id, replaceRoute() {}, query });
+ const pump = polls => {
+  const stop = new AbortController();
+  api.events = async () => { if (polls.length) return polls.shift(); stop.abort(); return { events: [], next_cursor: 'end' }; };
+  return store.pump(stop.signal);
+ };
+ const button = text => root.querySelectorAll('button').find(b => b.textContent === text);
+ try { await fn({ root, store, api, acks, calls, pump, button, rows: () => root.querySelectorAll('tr').filter(r => r.getAttribute('data-thread-id')), text: () => root.textContent }); }
+ finally { off(); restore(); }
+}
+const threadRow = (id, extra = {}) => ({ thread: { thread_id: id, title: 'Title ' + id, participants: ['peer_a'], message_count: 1 }, last_message_at: '2026-11-15T01:00:00Z', ...extra });
+const messageIn = thread => ({ type: 'delivery', data: { message: { thread_id: thread } } });
+
+test('the threads page loads by itself once the hub answers again, and offers Retry until then', async () => {
+ const { APIError } = await import('../static/api.js');
+ let down = true;
+ await threadsPage(async () => { if (down) throw new APIError(0, 'network', 'hub unreachable'); return { threads: [threadRow('thr_1')], next: null }; }, async p => {
+  await p.store.settled();
+  assert.match(p.text(), /hub unreachable/); assert.doesNotMatch(p.text(), /No threads match/);
+  assert.equal(p.button('Retry').hidden, false);
+  p.button('Retry').on.click({}); await p.store.settled();
+  assert.equal(p.calls.length, 2, 'Retry asks again'); assert.equal(p.button('Retry').hidden, false);
+  down = false; await p.pump([{ events: [], next_cursor: '1' }]); await p.store.settled();
+  assert.equal(p.rows().length, 1); assert.doesNotMatch(p.text(), /hub unreachable/); assert.equal(p.button('Retry').hidden, true);
+ });
+});
+test('a failed filter change is retried with the new filter', async () => {
+ const { APIError } = await import('../static/api.js');
+ await threadsPage(async (q, n) => { if (n === 2) throw new APIError(503, 'unavailable', 'temporarily down'); return { threads: [threadRow(q.archived ? 'thr_old' : 'thr_open')], next: null }; }, async p => {
+  await p.store.settled();
+  p.root.querySelector('select').on.change({ target: { value: 'archived' } }); await p.store.settled();
+  assert.match(p.text(), /temporarily down/);
+  await p.pump([{ events: [], next_cursor: '1' }]); await p.store.settled();
+  assert.deepEqual(p.calls.map(q => q.archived), [false, true, true]);
+  assert.deepEqual(p.rows().map(r => r.getAttribute('data-thread-id')), ['thr_old']); assert.doesNotMatch(p.text(), /temporarily down/);
+ });
+});
+test('a filter change does not wait for the load it replaces, nor report its failure', async () => {
+ const pending = [];
+ await threadsPage(() => new Promise((resolve, reject) => pending.push({ resolve, reject })), async p => {
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  await turn(); assert.equal(p.calls.length, 1);
+  p.root.querySelector('select').on.change({ target: { value: 'archived' } }); await turn();
+  assert.equal(p.calls.length, 2, 'the new filter is asked for at once'); assert.equal(p.calls[1].archived, true);
+  pending[0].reject(new Error('old failure')); await turn();
+  assert.doesNotMatch(p.text(), /old failure/);
+  pending[1].resolve({ threads: [threadRow('thr_old')], next: null }); await p.store.settled();
+  assert.equal(p.calls.length, 2); assert.equal(p.rows().length, 1); assert.doesNotMatch(p.text(), /old failure/);
+ });
+});
+test('a threads load that may pass holds the ack; a refusal does not', async () => {
+ const { APIError } = await import('../static/api.js');
+ const batch = () => [{ events: [], next_cursor: '1' }, { events: [messageIn('thr_1')], next_cursor: '2' }, { events: [], next_cursor: '3' }];
+ await threadsPage(async () => { throw new APIError(400, 'invalid', 'bad query'); }, async p => {
+  await p.store.settled(); await p.pump(batch());
+  assert.deepEqual(p.acks, ['2']); assert.ok(p.calls.length <= 6, 'a refused list is not asked for in a loop: ' + p.calls.length);
+ });
+ await threadsPage(async (q, n) => { if (n > 1 && n < 5) throw new APIError(503, 'unavailable', 'temporarily down'); return { threads: [threadRow('thr_1')], next: null }; }, async p => {
+  await p.store.settled();
+  let shownAtAck = null; p.api.ack = async c => { p.acks.push(c); shownAtAck = shownAtAck ?? p.calls.length; };
+  await p.pump(batch()); await p.store.settled();
+  assert.deepEqual(p.acks, ['2']); assert.equal(shownAtAck, 5, 'acked only once the list loaded');
+  assert.equal(p.rows().length, 1); assert.doesNotMatch(p.text(), /temporarily down/);
+ });
+});
+test('a failed Load more recovers without a thread event', async () => {
+ const { APIError } = await import('../static/api.js');
+ const page = (from, n) => Array.from({ length: n }, (_, i) => threadRow('thr_' + (from + i)));
+ let down = false;
+ await threadsPage(async q => { if (down) throw new APIError(503, 'unavailable', 'temporarily down'); return { threads: page(q.cursor ? 50 : 0, q.limit), next: 'more' }; }, async p => {
+  await p.store.settled(); assert.equal(p.rows().length, 50);
+  down = true; p.button('Load more').on.click({}); await new Promise(resolve => setImmediate(resolve)); await p.store.settled();
+  assert.match(p.text(), /temporarily down/); assert.equal(p.rows().length, 50);
+  down = false; await p.pump([{ events: [], next_cursor: '1' }]); await p.store.settled();
+  assert.doesNotMatch(p.text(), /temporarily down/);
+ });
+});
