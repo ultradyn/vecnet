@@ -402,3 +402,90 @@ func TestAddRouteLeavesSentWakesAlone(t *testing.T) {
 		t.Errorf("the new receiver got %d pushes, want only %s", len(hits), waiting)
 	}
 }
+
+// A retried dead letter goes to the route its recipient has now, however the
+// operator replaced the one that refused it.
+func TestRetriedDeadLetterUsesTheCurrentRoute(t *testing.T) {
+	add := func(f *fixture) (string, *receiver) { return f.routeTo("peer", f.b, always(http.StatusOK)) }
+	for name, replace := range map[string]func(f *fixture, dly, old string) (string, *receiver){
+		"removed, then added": func(f *fixture, _, old string) (string, *receiver) {
+			f.removeRoute(old)
+			return add(f)
+		},
+		"added, then removed": func(f *fixture, _, old string) (string, *receiver) {
+			next, rcv := add(f)
+			f.removeRoute(old)
+			return next, rcv
+		},
+		"added beside the old one": func(f *fixture, _, _ string) (string, *receiver) { return add(f) },
+		// What a hub without this fix has left behind.
+		"already without a route": func(f *fixture, dly, _ string) (string, *receiver) {
+			next, rcv := add(f)
+			f.exec(`UPDATE deliveries SET route_id = NULL WHERE dly_id = ?`, dly)
+			return next, rcv
+		},
+		"removed": func(f *fixture, _, old string) (string, *receiver) {
+			f.removeRoute(old)
+			return "", nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, nil)
+			old, oldRcv := f.routeTo("peer", f.b, always(http.StatusNotFound))
+			dly := f.wake()
+			f.step()
+			if r := f.row(dly); r.State != "dead_letter" {
+				t.Fatalf("delivery = %+v, want a dead letter", r)
+			}
+			next, rcv := replace(f, dly, old)
+			if err := f.env.Hub.RetryDeadLetter(f.ctx, dly); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.routeOf(dly); got != next {
+				t.Errorf("route after the retry = %q, want %q", got, next)
+			}
+			f.step()
+			if n := len(oldRcv.Hits()); n != 1 {
+				t.Errorf("the route that refused it got %d pushes, want only the first", n)
+			}
+			if rcv == nil {
+				if r := f.row(dly); r.State != "queued" {
+					t.Errorf("delivery without a route = %+v, want it queued to be pulled", r)
+				}
+				return
+			}
+			if n := len(rcv.Hits()); n != 1 || f.row(dly).State != "accepted" {
+				t.Errorf("the current receiver got %d pushes, delivery %+v; want 1, accepted", n, f.row(dly))
+			}
+		})
+	}
+}
+
+// The retry ends the wait of the Grok Bot route it will use, not of the route
+// that refused the delivery.
+func TestRetriedDeadLetterEndsTheWaitOfItsNewRoute(t *testing.T) {
+	f := setup(t, always(http.StatusNotFound))
+	dly := f.wake()
+	f.step()
+	routine, err := f.env.Hub.AddGrokbotRouteWithTransport(f.ctx, "peer", f.b,
+		"https://api2.cursor.sh/automations/webhook/00000000-0000-0000-0000-000000000000", grokKey, hub.GrokbotTransportRecipientDrainV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const later = "2099-01-01T00:00:00.000Z"
+	for _, route := range []string{f.route, routine} {
+		f.exec(`INSERT INTO grokbot_wakes(route_id, recipient, phase, retry_at, failure_ordinal) VALUES (?, ?, 'waiting', ?, 5)`, route, f.b, later)
+	}
+	if err := f.env.Hub.RetryDeadLetter(f.ctx, dly); err != nil {
+		t.Fatal(err)
+	}
+	for route, want := range map[string]string{f.route: later, routine: ""} {
+		var got string
+		if err := f.env.Hub.DB.QueryRow(`SELECT retry_at FROM grokbot_wakes WHERE route_id = ? AND recipient = ?`, route, f.b).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("wait of %s = %q, want %q", route, got, want)
+		}
+	}
+}

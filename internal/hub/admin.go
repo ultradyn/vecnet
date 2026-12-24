@@ -819,20 +819,30 @@ func unknownDeadLetter(dly string) *APIError {
 
 // RetryDeadLetter re-queues dead letter dly for push now (PROTOCOL §5.5,
 // R18): same delivery_id, the attempt counter continues, and a fresh budget
-// of PushAttempts attempts. A delivery that is not a dead letter is 404
-// not_found. Callers kick the push worker.
+// of PushAttempts attempts. It goes to the route its recipient has now, which
+// may not be the one that refused it. A delivery that is not a dead letter is
+// 404 not_found. Callers kick the push worker.
 func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 	var notify []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		now := h.nowStr()
-		res, err := tx.ExecContext(ctx,
+		var recipient string
+		err := tx.QueryRowContext(ctx,
 			`UPDATE deliveries SET state = 'queued', attempts_left = ?, next_attempt_at = ?, held = 0, updated_at = ?
-			 WHERE dly_id = ? AND state = 'dead_letter'`, PushAttempts, now, now, dly)
+			 WHERE dly_id = ? AND state = 'dead_letter' RETURNING recipient`, PushAttempts, now, now, dly).Scan(&recipient)
+		if errors.Is(err, sql.ErrNoRows) {
+			return unknownDeadLetter(dly)
+		}
 		if err != nil {
 			return fmt.Errorf("hub: retry dead letter: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return unknownDeadLetter(dly)
+		// Before invalidateGrokbotDelivery, which reads the route from the row.
+		route, _, err := routeFor(ctx, tx, recipient)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET route_id = ? WHERE dly_id = ?`, route, dly); err != nil {
+			return fmt.Errorf("hub: route retried dead letter: %w", err)
 		}
 		if err := supersedeRequeuedReaction(ctx, tx, dly, now); err != nil {
 			return err

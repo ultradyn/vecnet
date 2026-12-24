@@ -945,7 +945,7 @@ Each stream owner's log is appended in message creation order with a strictly in
 
 ### 5.5 Dead letters
 
-The sender gets a `receipt` with `state: dead_letter`. The operator sees every dead letter in the dashboard and CLI and may retry or discard; nothing is auto-deleted [T10]. An operator retry keeps the same `delivery_id`, continues the `attempt` counter, and grants a fresh budget of 8 attempts [R18].
+The sender gets a `receipt` with `state: dead_letter`. The operator sees every dead letter in the dashboard and CLI and may retry or discard; nothing is auto-deleted [T10]. An operator retry keeps the same `delivery_id`, continues the `attempt` counter, grants a fresh budget of 8 attempts [R18], and goes to the route the recipient has now.
 
 ### 5.6 Jobs
 
