@@ -157,7 +157,7 @@ func TestJPEGBytesMatchesDecoder(t *testing.T) {
 	} {
 		for _, sof := range []byte{0xc0, 0xc1, 0xc2} {
 			t.Run(name+map[byte]string{0xc0: " baseline", 0xc1: " extended", 0xc2: " progressive"}[sof], func(t *testing.T) {
-				j.sof, j.w, j.h = sof, 1001, 777
+				j.sof, j.w, j.h = sof, 601, 433
 				data := j.full()
 				var err error
 				got := allocated(func() { _, err = jpeg.Decode(bytes.NewReader(data)) })
@@ -206,7 +206,7 @@ func TestJPEGBytesUnreadableHeader(t *testing.T) {
 
 // Ordinary photos still fit: 16 MP baseline, 12 MP progressive gray, 8 MP
 // progressive 4:2:0 and 4 MP progressive 4:4:4.
-func TestNormalizeAcceptsOrdinaryJPEGs(t *testing.T) {
+func TestDecodeBytesAcceptsOrdinaryJPEGs(t *testing.T) {
 	for name, j := range map[string]testJPEG{
 		"baseline 4:4:4":    {sof: 0xc0, w: 4096, h: 4096, ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: jfif()},
 		"baseline 4:2:0":    {sof: 0xc0, w: 4096, h: 4096, ids: ycc, hv: []byte{0x22, 0x11, 0x11}, before: jfif()},
@@ -215,7 +215,7 @@ func TestNormalizeAcceptsOrdinaryJPEGs(t *testing.T) {
 		"progressive 4:4:4": {sof: 0xc2, w: 2048, h: 2048, ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: jfif()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Normalize(j.full()); err != nil {
+			if _, err := DecodeBytes(j.stub()); err != nil {
 				t.Fatal(err)
 			}
 		})
