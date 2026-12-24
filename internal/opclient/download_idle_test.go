@@ -97,6 +97,39 @@ func TestBlobDownloadKeepsCallerCancellation(t *testing.T) {
 	})
 }
 
+// brokenBody sends its text and then fails as a lost connection does.
+type brokenBody struct {
+	io.Reader
+	err error
+}
+
+func (b brokenBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		err = b.err
+	}
+	return n, err
+}
+func (brokenBody) Close() error { return nil }
+
+func TestBlobDownloadCutOffSaysTryAgain(t *testing.T) {
+	lost := errors.New("http2: client connection lost")
+	// With a limit of 4 bytes the loss is met by the read that looks for more.
+	for _, max := range []int64{100, 4} {
+		c := New("https://hub.example", "secret")
+		c.uploadHC.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Header: http.Header{}, Body: brokenBody{strings.NewReader("part"), lost}, Request: r}, nil
+		})
+		data, _, err := c.Blob(t.Context(), "hash", max)
+		if data != nil || !errors.Is(err, lost) {
+			t.Fatalf("limit %d: got %q, error %v, want the lost connection", max, data, err)
+		}
+		if !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "http2") {
+			t.Errorf("limit %d: error %q does not say what to do", max, err)
+		}
+	}
+}
+
 func TestDirectDownloadHasAnIdleLimitOnly(t *testing.T) {
 	const id = "blo_00000000000000000000000001"
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Repeat("x", 90))))

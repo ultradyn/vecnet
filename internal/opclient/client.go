@@ -512,6 +512,15 @@ func (l *idleLimit) outcome(err error) error {
 	return err
 }
 
+// cutOff describes a body that ended early. Go's own text for that names a
+// protocol detail and no next step; a cancellation stays as it is.
+func (l *idleLimit) cutOff(err error) error {
+	if l.ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("the download was cut off (%w); try again", httpdiag.TransportError(err))
+}
+
 // Blob enforces max even when the server sends a chunked response or lies
 // about Content-Length. It never returns partial bytes as a successful blob.
 func (c *Client) Blob(ctx context.Context, sha string, max int64) ([]byte, string, error) {
@@ -551,7 +560,7 @@ func (c *Client) blob(idle *idleLimit, sha string, max int64) ([]byte, string, e
 	}
 	data, err := io.ReadAll(io.LimitReader(body, max))
 	if err != nil {
-		return nil, "", err
+		return nil, "", idle.cutOff(err)
 	}
 	var extra [1]byte
 	n, err := io.ReadFull(body, extra[:])
@@ -559,7 +568,7 @@ func (c *Client) blob(idle *idleLimit, sha string, max int64) ([]byte, string, e
 		return tooLarge()
 	}
 	if err != nil && err != io.EOF {
-		return nil, "", err
+		return nil, "", idle.cutOff(err)
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
