@@ -61,6 +61,7 @@ func TestHookCodexOwnRunStaysSilent(t *testing.T) {
 		{"no claude session exported", "", sessionStdin("S1"), nil},
 		{"payload without a session", "S1", sessionStdin(""), nil},
 		{"manual run", "S1", "", nil},
+		{"manual run, no claude session exported", "", "", nil},
 		{"codex named", "S1", sessionStdin("S1"), []string{"--client", "codex"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

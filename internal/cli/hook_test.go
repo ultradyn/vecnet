@@ -737,6 +737,70 @@ func TestHookAutoAckChecksUnprovedBacklog(t *testing.T) {
 	}
 }
 
+// The marker is proof, so neither a run whose caller the hub could not confirm
+// nor a check that another run overtook may set it.
+func TestHookBacklogClearNeedsProof(t *testing.T) {
+	t.Run("first run, caller unconfirmed", func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		h := newIdentityHub("peer_A")
+		h.next["head"], h.next[""] = "e1.5", "e1.5"
+		env, path := hookFixtureRaw(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/peers/me" && down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			h.serve(w, r)
+		})
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("state=%+v, want the cursor seeded and no marker", s)
+		}
+		// The same first run with a confirmed caller does set it.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		down.Store(false)
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || !s.BacklogClear {
+			t.Fatalf("state=%+v, want the marker", s)
+		}
+	})
+	t.Run("cursor moved during the check", func(t *testing.T) {
+		var acks atomic.Int32
+		var move atomic.Bool
+		move.Store(true)
+		var path string
+		env, statePath := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/ack":
+				acks.Add(1)
+				fmt.Fprint(w, `{}`)
+			case r.URL.Query().Get("after") == "":
+				if move.Load() {
+					if err := (stateFile{path}).update(r.Context(), func(s *hookState) error { s.PollCursor = "e1.7"; return nil }); err != nil {
+						t.Error(err)
+					}
+				}
+				hookPage(w, nil, "e1.5")
+			default:
+				hookPage(w, nil, r.URL.Query().Get("after"))
+			}
+		})
+		path = statePath
+		seedHook(t, path, "e1.5")
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if s := readHookState(t, path); acks.Load() != 0 || s.PollCursor != "e1.7" || s.BacklogClear {
+			t.Fatalf("acks=%d state=%+v, want the overtaken check dropped", acks.Load(), s)
+		}
+		move.Store(false)
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if s := readHookState(t, path); acks.Load() != 1 || !s.BacklogClear {
+			t.Fatalf("acks=%d state=%+v, want the next run to ack", acks.Load(), s)
+		}
+	})
+}
+
 // With 500 or more events after the acked cursor the check cannot finish, even
 // when every delivery was displayed. The hook says so, and the commands it
 // names get --auto-ack going again.
