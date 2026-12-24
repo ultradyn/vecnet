@@ -261,7 +261,12 @@ func TestWatchOnceWaitsPastAWakeShownElsewhere(t *testing.T) {
 	go func() {
 		done <- RunContext(ctx, []string{"watch", "--once", "--for-monitor", "--since", "e1.0"}, strings.NewReader(""), out, errs, func(k string) string { return f.env[k] })
 	}()
-	stream := <-f.open
+	var stream displayStream
+	select {
+	case stream = <-f.open:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("watch did not open its stream: %s", errs.String())
+	}
 	first := wake(1, "shown by the hook")
 	f.mu.Lock()
 	f.evs = []envelope.Event{first}

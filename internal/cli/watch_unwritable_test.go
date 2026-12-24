@@ -370,3 +370,42 @@ func TestWatchMovingNoticeWithUnsavedKey(t *testing.T) {
 		})
 	}
 }
+
+// Once another command has saved the key this watch only held, the watch is
+// back to the ordinary rules and saves the next rotation.
+func TestWatchSavesRotationAfterTheHeldKeyWasStored(t *testing.T) {
+	fastWatchBackoff(t)
+	first, second := testIdentityKey(t, "1"), testIdentityKey(t, "2")
+	at := envelope.FormatTime(time.Now())
+	hub := newPinHub(t, first, nil)
+	env := hookTestEnv(t)
+	getenv := func(k string) string { return env[k] }
+	conf := env["VECNET_CONFIG"]
+	if err := cliFixtureMkdirAll(filepath.Dir(conf), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(conf, []byte(fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = \"vn_peer_test\"\n", hub.URL)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	readOnlyDir(t, filepath.Dir(conf))
+	out, errs, stop := runNoticeWatch(t, getenv)
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 1") }, 10*time.Second)
+	if !strings.Contains(errs.String(), "cannot save the hub's key") {
+		t.Fatalf("stderr = %q", errs.String())
+	}
+	if err := cliFixtureChmod(filepath.Dir(conf), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := pinRun(getenv, "peers"); code != 0 {
+		t.Fatalf("peers: exit %d: %s", code, errs)
+	}
+	hub.end <- struct{}{}
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 2") }, 10*time.Second)
+	hub.serve(second, &envelope.HubKeyPrevious{Pubkey: first.Pubkey(), RotatedAt: at, Endorsement: first.Endorse(second.Pubkey(), at)})
+	hub.end <- struct{}{}
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 3") }, 10*time.Second)
+	stop()
+	if cfg, err := loadConfig(conf); err != nil || cfg.Profiles["p"].HubPubkey != second.Pubkey() {
+		t.Fatalf("rotation was not saved: %+v, %v", cfg.Profiles["p"], err)
+	}
+}

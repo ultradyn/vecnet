@@ -154,7 +154,8 @@ func (f stateFile) probe() error {
 		return err
 	}
 	tmp.Close()
-	return os.Remove(tmp.Name())
+	_ = os.Remove(tmp.Name()) // a virus scanner can hold a new file open on Windows
+	return nil
 }
 
 // displayUnrecorded is displayFor for a state that cannot be written. It

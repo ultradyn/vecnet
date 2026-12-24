@@ -704,6 +704,9 @@ func (w *watcher) verifyConnection() error {
 // endorsed rotation of the stored pin.
 func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error {
 	if stored == key {
+		if w.heldPin.hub == hub {
+			w.heldPin.key, w.heldPin.stored = key, stored
+		}
 		return nil
 	}
 	if w.heldPin.hub == hub && w.heldPin.stored != stored {
