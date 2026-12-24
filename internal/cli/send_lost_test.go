@@ -322,26 +322,14 @@ func TestSendLostAnswerThenMove(t *testing.T) {
 			if err := cliFixtureWriteFile(u.conf, append(conf, fmt.Sprintf("hub_pubkey = %q\n", key.Pubkey())...), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			run := func(args ...string) (int, string, string) {
-				var out, errs bytes.Buffer
-				code := cli.Run(args, strings.NewReader("once"), &out, &errs, u.getenv)
-				return code, out.String(), errs.String()
-			}
 			text := "once"
 			if stdin {
 				text = "-"
 			}
-			code, out, errs := run("send", b, text, "--hold")
-			if stdin {
-				// The text is gone, so the command cannot repeat itself.
-				hint := hintedKey.FindStringSubmatch(errs)
-				if code != 1 || hint == nil || !strings.Contains(errs, mayBeCommitted) {
-					t.Fatalf("exit %d %q %q", code, out, errs)
-				}
-				code, out, errs = run("send", b, text, "--hold", "--idempotency-key", hint[1])
-			}
-			if code != 0 || strings.Contains(errs, mayBeCommitted) || messageCount(t, movedTo) != 1 {
-				t.Fatalf("exit %d with %d messages at the new address, want 1: %q %q", code, messageCount(t, movedTo), out, errs)
+			var out, errs bytes.Buffer
+			code := cli.Run([]string{"send", b, text, "--hold"}, strings.NewReader("once"), &out, &errs, u.getenv)
+			if code != 0 || strings.Contains(errs.String(), mayBeCommitted) || messageCount(t, movedTo) != 1 {
+				t.Fatalf("exit %d with %d messages at the new address, want 1: %q %q", code, messageCount(t, movedTo), out.String(), errs.String())
 			}
 		})
 	}

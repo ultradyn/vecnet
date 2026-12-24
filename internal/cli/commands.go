@@ -578,7 +578,7 @@ func (a *app) dispatch(cmd string, args []string) error {
 	if followErr != nil {
 		return followErr
 	}
-	if a.stdinConsumed {
+	if a.stdinConsumed && a.lostSend == nil { // a lost send keeps its text
 		return usageErr("hub followed; re-run the command (stdin was consumed)")
 	}
 	return a.dispatchOnce(cmd, a.withRetainedRequestID(cmd, args))
