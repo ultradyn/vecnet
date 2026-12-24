@@ -401,12 +401,14 @@ func TestBackgroundRepairLeavesHooksInstalledMeanwhile(t *testing.T) {
 			localPolicyBudget(t)
 			done := make(chan error, 1)
 			go func() { done <- a.cmdLocalRepair([]string{"--background"}) }()
-			for applied := ""; applied != "0.2.9"; time.Sleep(time.Millisecond) {
-				projects, err := a.localProjects()
+			// The backup of the first file shows that the pass has read its rows.
+			// Reading the inventory here would make its replacement fail on Windows.
+			for working := false; !working; time.Sleep(time.Millisecond) {
+				entries, err := os.ReadDir(filepath.Dir(paths["1-done"]))
 				if err != nil {
 					t.Fatal(err)
 				}
-				applied = projects[0].AppliedVersion
+				working = slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.Contains(e.Name(), ".vecnet-backup-") })
 				select {
 				case err := <-done:
 					t.Fatalf("repair did not wait for the hook file in use: %v", err)
