@@ -253,13 +253,20 @@ func principalLimitsTx(ctx context.Context, tx *sql.Tx, prn string, createsPerHo
 	if err != nil {
 		return l, fmt.Errorf("hub: principal limits: %w", err)
 	}
-	if err := json.Unmarshal([]byte(kinds), &l.Kinds); err != nil {
-		return l, fmt.Errorf("hub: principal kinds: %w", err)
+	l.Kinds, err = principalKinds(kinds)
+	return l, err
+}
+
+// principalKinds decodes a stored kinds list; never nil on success.
+func principalKinds(raw string) ([]string, error) {
+	kinds := []string{}
+	if err := json.Unmarshal([]byte(raw), &kinds); err != nil {
+		return nil, fmt.Errorf("hub: principal kinds: %w", err)
 	}
-	if l.Kinds == nil {
-		l.Kinds = []string{}
+	if kinds == nil {
+		kinds = []string{}
 	}
-	return l, nil
+	return kinds, nil
 }
 
 func principalPeerCap(ctx context.Context, tx *sql.Tx, prn string, limit int) (*APIError, error) {
@@ -471,39 +478,73 @@ func (h *Hub) Principals(ctx context.Context) ([]PrincipalInfo, error) {
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		byID := make(map[string]*PrincipalInfo, len(out))
 		for i := range out {
-			p := &out[i]
-			p.Limits, err = principalLimitsTx(ctx, tx, p.PrincipalID, preferenceNumber(snapshot, "provisioning.creates_per_hour"))
-			if err != nil {
-				return err
-			}
-			rows, err := tx.QueryContext(ctx, `SELECT mode,target_id FROM principal_default_scopes WHERE prn_id = ? ORDER BY mode,target_id`, p.PrincipalID)
-			if err != nil {
-				return fmt.Errorf("hub: principal default scopes: %w", err)
-			}
-			for rows.Next() {
-				var mode, id string
-				if err := rows.Scan(&mode, &id); err != nil {
-					rows.Close()
-					return err
-				}
-				if mode == "allow" {
-					p.DefaultAllow = append(p.DefaultAllow, id)
-				} else {
-					p.DefaultDeny = append(p.DefaultDeny, id)
-				}
-			}
-			if err := rows.Close(); err != nil {
-				return err
-			}
-			if err := rows.Err(); err != nil {
-				return err
-			}
+			out[i].Limits = PrincipalLimits{CreatesPerHour: preferenceNumber(snapshot, "provisioning.creates_per_hour"), Kinds: []string{}}
+			byID[out[i].PrincipalID] = &out[i]
 		}
-		return nil
+		if err := principalsLimits(ctx, tx, byID); err != nil {
+			return err
+		}
+		return principalsDefaultScopes(ctx, tx, byID)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// principalsLimits sets Limits of each principal that has a limits row.
+func principalsLimits(ctx context.Context, tx *sql.Tx, byID map[string]*PrincipalInfo) error {
+	rows, err := tx.QueryContext(ctx, `SELECT prn_id,max_peers,creates_per_hour,kinds FROM principal_limits`)
+	if err != nil {
+		return fmt.Errorf("hub: principal limits: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prn, kinds string
+		var l PrincipalLimits
+		if err := rows.Scan(&prn, &l.MaxPeers, &l.CreatesPerHour, &kinds); err != nil {
+			return fmt.Errorf("hub: principal limits: %w", err)
+		}
+		if l.Kinds, err = principalKinds(kinds); err != nil {
+			return err
+		}
+		if p := byID[prn]; p != nil {
+			p.Limits = l
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("hub: principal limits: %w", err)
+	}
+	return nil
+}
+
+// principalsDefaultScopes fills the default scopes of each principal, in the
+// order of their target ids.
+func principalsDefaultScopes(ctx context.Context, tx *sql.Tx, byID map[string]*PrincipalInfo) error {
+	rows, err := tx.QueryContext(ctx, `SELECT prn_id,mode,target_id FROM principal_default_scopes ORDER BY prn_id,mode,target_id`)
+	if err != nil {
+		return fmt.Errorf("hub: principal default scopes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prn, mode, id string
+		if err := rows.Scan(&prn, &mode, &id); err != nil {
+			return fmt.Errorf("hub: principal default scopes: %w", err)
+		}
+		p := byID[prn]
+		if p == nil {
+			continue // the table has no foreign key to principals
+		}
+		if mode == "allow" {
+			p.DefaultAllow = append(p.DefaultAllow, id)
+		} else {
+			p.DefaultDeny = append(p.DefaultDeny, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("hub: principal default scopes: %w", err)
+	}
+	return nil
 }
