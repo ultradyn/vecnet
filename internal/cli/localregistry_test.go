@@ -335,8 +335,13 @@ func TestLocalRegistryInterprocessUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { unlock() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	// Stop stuck workers just before go test would end the whole process.
+	if limit, ok := t.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(ctx, limit.Add(-5*time.Second))
+		defer cancel()
+	}
 	const workers = 6
 	const concurrent = 2
 	cmds := make([]*exec.Cmd, workers)

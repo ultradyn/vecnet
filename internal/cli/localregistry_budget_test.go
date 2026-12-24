@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -43,13 +44,20 @@ func TestLocalRegistryFixtureOutlastsProductBudget(t *testing.T) {
 }
 
 // The limit is the update's own: the caller's context has no deadline here.
+// Logical time makes the wait exact on any runner.
 func TestLocalInventoryHeldLockEndsAtBudget(t *testing.T) {
-	a, _, home := localRegistryFixture(t)
-	defer holdLocalInventory(t, a)()
-	setLocalInventoryBudget(t, 50*time.Millisecond)
-	_, err := a.observeLocalProject("v1", localRegistryNow())
-	deadlineErrorsRequireLabel(t, err, context.DeadlineExceeded, "local inventory update")
-	if _, err := os.Stat(localRegistryInventory(home)); !os.IsNotExist(err) {
-		t.Fatalf("a timed-out update published the inventory: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		a, _, home := localRegistryFixture(t)
+		defer holdLocalInventory(t, a)()
+		setLocalInventoryBudget(t, localInventoryBudgetProduct)
+		start := time.Now()
+		_, err := a.observeLocalProject("v1", localRegistryNow())
+		if elapsed := time.Since(start); elapsed != localInventoryBudgetProduct {
+			t.Fatalf("the update ended after %s, want %s", elapsed, localInventoryBudgetProduct)
+		}
+		deadlineErrorsRequireLabel(t, err, context.DeadlineExceeded, "local inventory update")
+		if _, err := os.Stat(localRegistryInventory(home)); !os.IsNotExist(err) {
+			t.Fatalf("a timed-out update published the inventory: %v", err)
+		}
+	})
 }
