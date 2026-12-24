@@ -683,7 +683,7 @@ for (const [op, prefix, nth] of [
   if (rejected) h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
   h.fake.withholdNextItem(); // Its receipt comes after the reply.
   const original = h.kv[op] as (key: string, value: string) => void;
-  h.kv[op] = (key: string, value = '') => { if (key.startsWith(prefix) && ++calls === nth) throw new Error('disk full'); original(key, value); };
+  h.kv[op] = (key: string, value: string = '') => { if (key.startsWith(prefix) && ++calls === nth) throw new Error('disk full'); original(key, value); };
   const run = async (seconds: number) => { for (let i = 0; i < seconds; i++) { await h.tick(1000); if (h.engine.state() === 'connecting') await eventually(() => h.engine.state() !== 'connecting'); } };
   await h.wake(); await run(20);
   h.fake.recordLater(h.rows()[0].key, h.clock.now()); await h.tick(); await run(20);

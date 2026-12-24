@@ -32,7 +32,7 @@ for (const seed of seeds) test(`wakes survive random faults (seed ${seed})`, { t
   const random = randomFrom(seed), pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)];
   const accepted = new Map<string, number>(), steps: string[] = [], held: string[] = [];
   let reply = '', refusals = 0, rejects = 0, turns = 0, holding = false, ledger = false, during: { method: string; run(): void } | undefined;
-  let state: 'idle' | 'active' | 'approval' | 'unloaded' = pick(['idle', 'active']);
+  let state = pick<'idle' | 'active' | 'approval' | 'unloaded'>(['idle', 'active']);
   const h: RecoveryHarness = await harness(t, { status: state === 'idle' ? { type: 'idle' } : active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
     if (method === 'thread/resume' && refusals > 0) { refusals--; throw new CodexRpcError(-32001, 'Server overloaded; retry later.'); }
     const how = method.startsWith('turn/') ? reply : ''; if (how) reply = '';
