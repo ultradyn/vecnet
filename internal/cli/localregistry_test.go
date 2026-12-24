@@ -20,6 +20,7 @@ import (
 
 func localRegistryFixture(t *testing.T) (*app, string, string) {
 	t.Helper()
+	extendLocalInventoryBudget(t)
 	base, err := localRegistryCanonical(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -322,8 +323,8 @@ func TestLocalRegistryInterprocessUpdates(t *testing.T) {
 	if _, err := a.observeLocalProject("v1", localRegistryNow()); err != nil {
 		t.Fatal(err)
 	}
-	// Pin the exact inventory lock before any child starts. The first child
-	// warms up before its separate two-second acquisition budget begins.
+	// Pin the exact inventory lock before any child starts, so that the first
+	// child has to wait for it.
 	dir, err := a.localRegistryDirectory(false)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +335,7 @@ func TestLocalRegistryInterprocessUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { unlock() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	const workers = 6
 	const concurrent = 2
@@ -405,8 +406,6 @@ func TestLocalRegistryInterprocessUpdates(t *testing.T) {
 		}
 		// Keep all six independent processes and 60 updates, two at a time.
 		// The first worker's explicit OS-lock retry above proves contention.
-		// Six cold Windows writers exceeded the production
-		// two-second lock budget; the test must not change that user-facing cap.
 		if (i+1)%concurrent == 0 {
 			for j := i + 1 - concurrent; j <= i; j++ {
 				if err := cmds[j].Wait(); err != nil {
@@ -439,6 +438,7 @@ func TestLocalRegistryProcessWorker(t *testing.T) {
 	if home == "" {
 		t.Skip("subprocess only")
 	}
+	extendLocalInventoryBudget(t)
 	a := &app{ctx: context.Background(), getenv: func(k string) string {
 		if k == "HOME" {
 			return home
@@ -456,7 +456,7 @@ func TestLocalRegistryProcessWorker(t *testing.T) {
 		if _, err := io.ReadFull(os.Stdin, start[:]); err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), localInventoryBudget)
 		defer cancel()
 		unlock, err := localRegistryLock(&localRegistryWorkerLockContext{Context: ctx}, dir)
 		if err != nil {

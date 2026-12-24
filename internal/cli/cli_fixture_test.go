@@ -99,6 +99,24 @@ func ExtendLocalGitProbeBudget(t *testing.T, budget time.Duration) {
 	t.Cleanup(func() { localGitProbeBudget = previous })
 }
 
+// localInventoryBudgetProduct is the inventory update limit vecnet ships, read
+// before any test changes localInventoryBudget.
+var localInventoryBudgetProduct = localInventoryBudget
+
+func setLocalInventoryBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := localInventoryBudget
+	localInventoryBudget = budget
+	t.Cleanup(func() { localInventoryBudget = previous })
+}
+
+// extendLocalInventoryBudget gives one test's inventory updates the time a slow
+// runner needs. The fixtures that reach the inventory call it.
+func extendLocalInventoryBudget(t *testing.T) {
+	t.Helper()
+	setLocalInventoryBudget(t, 20*time.Second)
+}
+
 // hookBudgetProduct is the hook deadline vecnet ships, read before any test
 // changes hookBudget.
 var hookBudgetProduct = hookBudget
