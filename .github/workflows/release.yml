@@ -474,6 +474,10 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=1 scripts/codex-busy-rpc-tap.test.mjs scripts/codex-busy-fly-smoke.test.mjs scripts/codex-isolation-smoke.test.mjs
+      - name: Test the web UI
+        if: runner.os == 'Linux'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/
       - name: Test Windows artifact evidence helper
         timeout-minutes: 1
         if: runner.os == 'Windows'

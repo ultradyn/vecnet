@@ -169,6 +169,19 @@ const block=(text,name)=>text.match(new RegExp(`^ *${name}: \\|\\n((?: {12}.+\\n
 const condition=(text,values)=>new Function(...Object.keys(values),`return ${text.replace(/^\$\{\{(.+)\}\}$/,'$1')}`)(...Object.values(values));
 const saver=()=>{const text=workflowText('go-cache.yml'),jobs=jobsOf(text);return {text,jobs,steps:[...jobs.values()].flatMap(stepsOf)};};
 
+test('the web UI tests run in the Linux Node job and nowhere else',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),shared=jobs.get('test-node-linux');
+ assert.match(shared,/^    steps: &node-steps$/m);
+ const steps=stepsOf(shared).filter(step=>step.includes('internal/ui/jstest'));
+ assert.equal(steps.length,1);
+ assert.equal(field(steps[0],'run'),'node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/');
+ assert.equal(field(steps[0],'timeout-minutes'),'1');
+ // The Windows Node jobs reuse these steps, and the UI is the same on every platform.
+ for(const [os,runs] of [['Linux',true],['Windows',false]])assert.equal(condition(field(steps[0],'if'),{runner:{os}}),runs,os);
+ assert.ok(block(shared,'sparse-checkout').split(/\s+/).includes('internal'),'the job must check out the UI and its tests');
+ assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
+});
+
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
  const {text,jobs}=saver();
  const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];

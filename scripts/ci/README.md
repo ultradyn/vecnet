@@ -228,6 +228,11 @@ registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
 other worker and propagate. E2E files retain original whole-file grouping.
 
+The web UI tests (`internal/ui/jstest/`) run as one step of the Linux Node job.
+The Windows Node jobs share its step list but skip that step: the UI is plain
+JavaScript and the same on every platform. It needs no job of its own, so the
+job count is unchanged.
+
 Four independent target builds produce exact-source/version/toolchain/hash
 receipts and all eight CLI/hub binaries. Node/E2E reuse those fresh matching
 artifacts instead of repeating Go setup/builds. `build.mjs --assemble DIR`
