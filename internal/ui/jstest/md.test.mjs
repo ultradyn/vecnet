@@ -30,6 +30,20 @@ test('headings, rules, fences, lists and quotes', () => {
   assert.ok(q.kids.every(k => k.t !== 'quote'), 'quotes do not nest');
 });
 
+test('a heading loses its closing marks and nothing else', () => {
+  const head = s => { const b = only(s); return b.t === 'h' ? [b.level, b.kids.map(k => k.v).join('')] : b.t; };
+  assert.deepEqual(head('# a # b ## \t'), [1, 'a # b']);
+  assert.deepEqual(head('   ### a#b'), [3, 'a#b']);
+  assert.deepEqual(head('# #'), [1, '']);
+  assert.deepEqual(head('#\t'), [1, '']);
+  assert.deepEqual(head('## # #x'), [2, '# #x']);
+  assert.deepEqual(head('#a'), 'p');
+  assert.deepEqual(head('    # a'), 'p');
+  assert.deepEqual(head('# a\u2028b'), 'p', 'a line separator inside it');
+  assert.deepEqual(parse('text\n# a').map(b => b.t), ['p', 'h'], 'a heading ends a paragraph');
+  assert.equal(only('text\n#a').t, 'p');
+});
+
 test('inline code, emphasis, escapes, snake_case', () => {
   assert.deepEqual(inline('a `x*y*` b'), [{ t: 'text', v: 'a ' }, { t: 'code', v: 'x*y*' }, { t: 'text', v: ' b' }]);
   assert.deepEqual(inline('``a`b``'), [{ t: 'code', v: 'a`b' }]);
@@ -61,6 +75,12 @@ test('bare URLs autolink and drop trailing punctuation', () => {
   assert.equal(links[0].kids[0].v, 'https://xsm.hornbill-boa.ts.net:29044');
   assert.ok(out.some(k => k.t === 'text' && k.v.startsWith(', then (')));
   assert.equal(inline('nothttps://e.com').filter(k => k.t === 'a').length, 0);
+  // A closing paren stays only when it closes one inside the URL, also among other trailing marks.
+  for (const [text, href] of [['https://e.com/a(b).)', 'https://e.com/a(b)'], ['https://e.com/a(b.).)', 'https://e.com/a(b.)'], ['https://e.com/a).).', 'https://e.com/a'], ['https://e.com/((a)', 'https://e.com/((a)']]) {
+    const [a, rest] = inline(text);
+    assert.equal(a.href, href, text);
+    assert.equal(a.kids[0].v + (rest ? rest.v : ''), text, text);
+  }
 });
 
 test('a mailto link whose escapes do not decode stays as typed', () => {
@@ -100,7 +120,9 @@ test('past MD_LIMIT the rest is plain text', () => {
 });
 
 test('pathological input stays fast', () => {
-  for (const s of ['<'.repeat(1 << 20), '<a '.repeat(1 << 18) + '>', '*'.repeat(1 << 20), '[' .repeat(1 << 20), '*a '.repeat(1 << 18), '[a](' .repeat(1 << 18), '`'.repeat(1 << 20), 'http'.repeat(1 << 18), '_a'.repeat(1 << 19)]) {
+  for (const s of ['<'.repeat(1 << 20), '<a '.repeat(1 << 18) + '>', '*'.repeat(1 << 20), '[' .repeat(1 << 20), '*a '.repeat(1 << 18), '[a](' .repeat(1 << 18), '`'.repeat(1 << 20), 'http'.repeat(1 << 18), '_a'.repeat(1 << 19),
+    '# ' + '#'.repeat(60000) + 'x', '# a' + ' '.repeat(60000) + 'x', 'a\n# ' + '#'.repeat(60000) + 'x', ('https://e.com/' + ')'.repeat(2027) + ' ').repeat(31),
+    ('https://e.com/' + '.'.repeat(1000) + ')'.repeat(1027) + ' ').repeat(2)]) {
     const t0 = performance.now();
     parse(s);
     const ms = performance.now() - t0;

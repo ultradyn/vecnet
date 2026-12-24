@@ -51,7 +51,7 @@ export function parse(text) {
 }
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-const HEAD = /^ {0,3}(#{1,3})[ \t]+(.*?)[ \t#]*$/;
+const HEAD = /^ {0,3}(#{1,3})[ \t]+/;
 const BULLET = /^ {0,3}[-*+][ \t]+(.*)$/;
 const NUM = /^ {0,3}(\d{1,9})[.)][ \t]+(.*)$/;
 const QUOTE = /^ {0,3}>[ ]?(.*)$/;
@@ -61,6 +61,17 @@ const RULE = /^ {0,3}([-*_])([ \t]*\1){2,}[ \t]*$/;
 function closesFence(line, mark) {
   const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
   return !!m && m[1][0] === mark[0] && m[1].length >= mark.length;
+}
+
+// heading splits a heading line into its level and text, or returns null. The
+// closing marks come off from the end: a regex for them retries at every
+// position of a long run of spaces or #.
+function heading(line) {
+  const m = HEAD.exec(line);
+  if (!m || /[\u2028\u2029]/.test(line)) return null;
+  let end = line.length;
+  while (end > m[0].length && ' \t#'.includes(line[end - 1])) end--;
+  return { level: m[1].length, text: line.slice(m[0].length, end) };
 }
 
 function parseBlocks(lines, allowQuote) {
@@ -78,7 +89,7 @@ function parseBlocks(lines, allowQuote) {
       out.push({ t: 'code', v: body.join('\n') });
       continue;
     }
-    if ((m = HEAD.exec(line))) { out.push({ t: 'h', level: m[1].length, kids: inline(m[2]) }); i++; continue; }
+    if ((m = heading(line))) { out.push({ t: 'h', level: m.level, kids: inline(m.text) }); i++; continue; }
     if (RULE.test(line)) { out.push({ t: 'hr' }); i++; continue; }
     if (allowQuote && QUOTE.test(line)) {
       const body = [];
@@ -101,7 +112,7 @@ function parseBlocks(lines, allowQuote) {
       continue;
     }
     const para = [];
-    while (i < lines.length && lines[i].trim() && !FENCE.test(lines[i]) && !HEAD.test(lines[i]) && !(allowQuote && QUOTE.test(lines[i])) && !(para.length && (BULLET.test(lines[i]) || NUM.test(lines[i])))) para.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !FENCE.test(lines[i]) && !heading(lines[i]) && !(allowQuote && QUOTE.test(lines[i])) && !(para.length && (BULLET.test(lines[i]) || NUM.test(lines[i])))) para.push(lines[i++]);
     out.push({ t: 'p', kids: inlineLines(para) });
   }
   return out;
@@ -209,7 +220,18 @@ function link(s, i, find) {
   return { end: end + 1, node: { t: 'a', href: ok.href, host: ok.host, kids: label ? inline(label, DEPTH) : [{ t: 'text', v: ok.href }] } };
 }
 
-const TRAIL = /[.,;:!?'"*_~]+$/;
+// trimUrl drops trailing punctuation, and a closing paren unless it closes one
+// inside the URL.
+const TRAIL = '.,;:!?\'"*_~';
+function trimUrl(url) {
+  let end = url.length, open = url.split('(').length - url.split(')').length;
+  for (; end > 0; end--) {
+    const c = url[end - 1];
+    if (c === ')' && open < 0) open++;
+    else if (!TRAIL.includes(c)) break;
+  }
+  return url.slice(0, end);
+}
 
 // autolink splits plain text around bare http(s) URLs.
 function autolink(s, out) {
@@ -219,9 +241,7 @@ function autolink(s, out) {
     if (j === -1) break;
     const m = /^https?:\/\/[^\s<>"'`]+/.exec(s.slice(j, j + HREF));
     if (!m || (j > 0 && /[\w/]/.test(s[j - 1]))) { pushText(out, s.slice(i, j + 4)); i = j + 4; continue; }
-    let url = m[0].replace(TRAIL, '');
-    // A closing paren belongs to the URL only when it opened one inside it.
-    while (url.endsWith(')') && (url.split('(').length < url.split(')').length)) url = url.slice(0, -1).replace(TRAIL, '');
+    const url = trimUrl(m[0]);
     const ok = safeHref(url);
     if (!ok) { pushText(out, s.slice(i, j + url.length)); i = j + url.length; continue; }
     pushText(out, s.slice(i, j));
