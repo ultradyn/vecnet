@@ -351,3 +351,44 @@ func TestLocalRegistryNamedStateReservesCaseFoldedInventoryNames(t *testing.T) {
 		t.Fatal("reserved name created state")
 	}
 }
+
+// A file that another command replaces while it is opened is not unsafe.
+func TestLocalStateReadsWhileReplaced(t *testing.T) {
+	a, _, _ := localRegistryFixture(t)
+	if err := a.writeLocalState("repair-status.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := a.writeLocalState("repair-status.json", []byte("{}")); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	for range 20000 {
+		if _, err := a.readLocalState("repair-status.json"); err != nil {
+			t.Errorf("read of a replaced file: %v", err)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// A second name still is.
+	path := filepath.Join(filepath.Dir(localRegistryInventory(a.getenv("HOME"))), "repair-status.json")
+	if err := os.Link(path, path+".copy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.readLocalState("repair-status.json"); err == nil {
+		t.Fatal("read a file with a second name")
+	}
+}

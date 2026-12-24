@@ -117,16 +117,24 @@ func localRegistryFile(dir *os.File, name string, flags int) (*os.File, error) {
 	if !localRegistryName(name) {
 		return nil, fmt.Errorf("invalid local state file name")
 	}
-	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
-	if err := localRegistryCheck(f, false, true); err != nil {
+	for tries := 1; ; tries++ {
+		fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+		err = localRegistryCheck(f, false, true)
+		if err == nil {
+			return f, nil
+		}
+		// Without a name left, the file was replaced after it was opened.
+		var st unix.Stat_t
+		replaced := unix.Fstat(int(f.Fd()), &st) == nil && st.Nlink == 0
 		f.Close()
-		return nil, err
+		if !replaced || tries == 100 {
+			return nil, err
+		}
 	}
-	return f, nil
 }
 func localRegistryLock(ctx context.Context, dir *os.File) (func(), error) {
 	return localRegistryNamedLock(ctx, dir, "inventory.lock")
