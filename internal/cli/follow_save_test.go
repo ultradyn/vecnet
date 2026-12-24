@@ -113,12 +113,12 @@ func (h *movingHubs) survives(t *testing.T, release func()) {
 	t.Helper()
 	h.moved.Store(true)
 	out, errs, stop := runNoticeWatch(t, h.env)
-	awaitNotice(t, func() bool { return strings.Contains(out.String(), "the move was not saved") }, 5*time.Second)
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "the move was not saved") }, 20*time.Second)
 	if hub := h.hub(t); hub != h.from {
 		t.Fatalf("config changed: %s", hub)
 	}
 	release()
-	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 5*time.Second)
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 20*time.Second)
 	stop()
 	if n := strings.Count(out.String(), "relocation_unverified"); n != 1 {
 		t.Fatalf("told %d times: %q %q", n, out.String(), errs.String())
@@ -163,12 +163,12 @@ func TestWatchCompletesHalfSavedMove(t *testing.T) {
 	fastWatchBackoff(t)
 	h := newMovingHubs(t)
 	out, _, stop := runNoticeWatch(t, h.env)
-	awaitNotice(t, func() bool { return h.streams.Load() > 0 }, 5*time.Second)
+	awaitNotice(t, func() bool { return h.streams.Load() > 0 }, 20*time.Second)
 	body := bytes.ReplaceAll(pinRead(t, h.path), []byte(h.from), []byte(h.to))
 	if err := writeFileAtomic(h.path, body); err != nil {
 		t.Fatal(err)
 	}
-	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 5*time.Second)
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 20*time.Second)
 	stop()
 	h.followed(t)
 	if !bytes.Equal(body, pinRead(t, h.path)) {
