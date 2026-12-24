@@ -72,7 +72,8 @@ func (h *Hub) ProjectEventBlobStates(ctx context.Context, caller auth.Caller, ev
 	out := append([]envelope.Event(nil), events...)
 	for i := range out {
 		out[i].BlobStates = nil
-		if out[i].Type != "delivery" {
+		// Quotes inside a JSON string are escaped, so only a member name matches.
+		if out[i].Type != "delivery" || !bytes.Contains(out[i].Data, []byte(`"blob_id"`)) {
 			continue
 		}
 		// UseNumber: one metadata number outside float64 range, stored by an
