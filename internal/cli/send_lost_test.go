@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +274,51 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 			t.Fatalf("exit %d %q", code, errs)
 		}
 	})
+	for name, interrupt := range map[string]bool{"refused, then no connection": false, "refused, then interrupted while dialling": true} {
+		t.Run(name, func(t *testing.T) {
+			var posts, lateDials atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/messages" {
+					http.NotFound(w, r)
+					return
+				}
+				posts.Add(1)
+				writeHubProblem(w, 503, "blob_unavailable", "refused")
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// Every request dials, and no dial succeeds after the refusal.
+			transport := &http.Transport{DisableKeepAlives: true, DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				if posts.Load() == 0 {
+					return new(net.Dialer).DialContext(dialCtx, network, addr)
+				}
+				lateDials.Add(1)
+				if interrupt {
+					cancel()
+					<-dialCtx.Done()
+					return nil, dialCtx.Err()
+				}
+				return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("connection refused")}
+			}}
+			old := http.DefaultTransport
+			http.DefaultTransport = transport
+			defer func() { http.DefaultTransport = old }()
+
+			want, message := 3, "vecnet: network"
+			if interrupt {
+				want, message = 1, "vecnet: interrupted"
+			}
+			var out, errs bytes.Buffer
+			code := cli.RunContext(ctx, []string{"send", peer, "text", "--hold"}, strings.NewReader(""), &out, &errs, profileUser(t, srv.URL, "synthetic-secret").getenv)
+			if code != want || !strings.Contains(errs.String(), message) || posts.Load() != 1 || lateDials.Load() != 1 {
+				t.Fatalf("exit %d, %d posts, %d dials after the refusal: %q", code, posts.Load(), lateDials.Load(), errs.String())
+			}
+			if strings.Contains(errs.String(), mayBeCommitted) || hintedKey.MatchString(errs.String()) {
+				t.Fatalf("a refused send is called committed: %q", errs.String())
+			}
+		})
+	}
 }
 
 // A hub that moves between the lost answer and the repeat holds the message
