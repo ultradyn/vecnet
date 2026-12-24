@@ -3,10 +3,12 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,4 +146,69 @@ func TestMCPRelaySignalEndsRelayWithStuckStdout(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a client that stopped reading stdout kept the signalled relay alive")
 	}
+}
+
+// The old session stays gone, so only a later recovery can repair the relay:
+// one failed private initialize must not leave it without session headers.
+func TestMCPRelayRecoversAfterFailedReinit(t *testing.T) {
+	for name, status := range map[string]int{"proxy": http.StatusServiceUnavailable, "rate-limit": http.StatusTooManyRequests, "no-version": http.StatusOK} {
+		t.Run(name, func(t *testing.T) {
+			var inits atomic.Int32
+			server := relayFake(t, func(w http.ResponseWriter, r *http.Request) {
+				req := relayRequest(t, r)
+				if string(req["method"]) == `"initialize"` {
+					switch n := inits.Add(1); {
+					case n != 2:
+						w.Header().Set("Mcp-Session-Id", fmt.Sprintf("session-%d", n))
+						relayResult(w, req["id"], map[string]any{"protocolVersion": "2025-11-25"})
+					case status == http.StatusOK:
+						relayResult(w, req["id"], map[string]any{})
+					default:
+						w.WriteHeader(status)
+					}
+					return
+				}
+				session := r.Header.Get("Mcp-Session-Id")
+				switch {
+				case session == "" || r.Header.Get("MCP-Protocol-Version") == "":
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":{"code":"bad_request","message":"no session"}}`)
+				case session != "session-3":
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, `{"error":{"code":"session_not_found","message":"gone"}}`)
+				default:
+					relayResult(w, req["id"], map[string]any{"ok": true})
+				}
+			})
+			replies := relayOK(t, profileUser(t, server.URL, "relay-test-secret"), []string{
+				relayInit("2025-11-25"),
+				relayCall(2, "vecnet_peers", map[string]any{}),
+				relayCall(3, "vecnet_peers", map[string]any{}),
+				relayLine(4, "tools/call", map[string]any{"name": "vecnet_peers"}),
+			})
+			relayIDs(t, replies, 1, 2, 3, 4)
+			if replies[1].Error == nil {
+				t.Fatalf("call 2 was answered without a session: %+v", replies[1])
+			}
+			for _, r := range replies[2:] {
+				if r.Error != nil || string(r.Result) != `{"ok":true}` {
+					t.Fatalf("call after the failed initialize: %+v", r.Error)
+				}
+			}
+			if n := inits.Load(); n != 3 {
+				t.Fatalf("initializes = %d, want 3", n)
+			}
+		})
+	}
+}
+
+func TestMCPRelayOverlongLine(t *testing.T) {
+	server := relayFake(t, func(w http.ResponseWriter, r *http.Request) {
+		relayResult(w, relayRequest(t, r)["id"], map[string]any{"ok": true})
+	})
+	code, out, errs := relayRun(t, profileUser(t, server.URL, "relay-test-secret"), relayLine(1, "ping", nil)+"\n"+strings.Repeat("x", 300<<10)+"\n")
+	if code != 1 || !strings.Contains(errs, "mcp: cannot read input") {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	relayIDs(t, relayReplies(t, out), 1)
 }

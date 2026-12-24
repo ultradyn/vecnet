@@ -418,14 +418,19 @@ func (r *mcpRelay) exchangeAttempt(raw []byte, msg mcpRelayMessage, emit bool, s
 	err = r.post(wire, msg, emit, st)
 	var hub *hubError
 	if msg.Method != "initialize" && len(r.initialize) > 0 && errors.As(err, &hub) && hub.Status == 404 && hub.Code == "session_not_found" {
+		session, version := r.session, r.version
 		r.session, r.version = "", ""
 		var init mcpRelayMessage
 		_ = json.Unmarshal(r.initialize, &init)
-		if err := r.post(r.initialize, init, false, nil); err != nil {
-			return err
+		err := r.post(r.initialize, init, false, nil)
+		if err == nil && r.version == "" {
+			err = errors.New("relay reinitialization failed")
 		}
-		if r.version == "" {
-			return errors.New("relay reinitialization failed")
+		if err != nil {
+			// With the lost session named again, the next request gets the
+			// same 404 and recovery runs again; without it, only 400s.
+			r.session, r.version = session, version
+			return err
 		}
 		// A restarted hub may advertise different identity properties.
 		// Recheck the caller's original arguments under its new catalog.
