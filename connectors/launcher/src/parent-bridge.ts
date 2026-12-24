@@ -17,7 +17,8 @@ import { redactCommandText, redactText } from './redact.ts';
 export interface ParentBridgeDeps {
   ledger: Ledger; outbox: Outbox; clock: Clock; log: Log; cfg: LauncherConfig; self: string; home: string;
   dir: Pick<Directory, 'operatorPeerId' | 'isOperator' | 'name'>;
-  route(p: LaunchPermission, job: JobRow): ApprovalRoute;
+  /** requested: the paths before links were followed, which p does not keep. */
+  route(p: LaunchPermission, job: JobRow, requested: string[]): ApprovalRoute;
 }
 export interface ParentBridge {
   /** workspaceRoot may be a function: it is read when each prompt arrives, so a session's worktree recorded after launch applies. */
@@ -226,7 +227,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const initial = finishPermission(canonical,context);
     // Route on the complete request, never the published copy: shortening to
     // the 6 KiB cap can drop a privileged command suffix or a sensitive path.
-    const route = deps.route(canonical,job);
+    const route = deps.route(canonical,job,req.permission.paths?.map(p=>p.path) ?? []);
     const withEscalate = route.to !== 'operator' && route.escalateOption;
     // Normalize labels using local surrogate IDs, then restore the opaque IDs.
     // The launcher control gets a distinct ID even if a backend uses 'escalate'.

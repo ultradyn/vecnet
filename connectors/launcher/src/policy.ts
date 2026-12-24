@@ -4,6 +4,7 @@ import { parseDuration } from './config.ts';
 import type { ApprovalCategory, Ceiling, LauncherConfig } from './config.ts';
 import type { LaunchRequest } from './contract/launch-input.ts';
 import type { Directory } from './directory.ts';
+import { absolutePath, canonical } from './contract/permission.ts';
 
 // Task 9 is not a dependency of Task 10. This structural seam is exactly its
 // planned Ledger.counts contract and accepts the real ledger without adaptation.
@@ -102,24 +103,27 @@ function within(root: string, path: string): boolean {
   const rel = relative(root,path);
   return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\'));
 }
-export function classifyPermission(p: LaunchPermission, home: string): ApprovalCategory[] {
+// A root and the place it really is: /home, ~/.ssh or ~/.config can be a link.
+function withTarget(root: string): string[] {
+  try { return [root,canonical(root)]; } catch { return [root]; }
+}
+/** requested: the paths as the backend gave them. p holds only where they lead, which can be outside ~/.config. */
+export function classifyPermission(p: LaunchPermission, home: string, requested: string[] = []): ApprovalCategory[] {
   const categories: ApprovalCategory[] = [p.kind];
   if (p.outside_workspace === true && p.paths?.some(path => ['write','delete','move'].includes(path.access))) categories.push('outside_workspace_writes');
   const command = [...(p.command?.line === undefined ? [] : [p.command.line]),...p.command?.argv ?? []];
   // A command nobody could read may be a privileged one.
   const unread = !command.length && (p.kind === 'exec' || p.command !== undefined);
   const privilegedCommand = unread || command.some(word => PRIVILEGED_COMMANDS.has(basename(word)) || mentionsPrivileged(word));
-  const roots = ['/etc','/usr',resolve(home,'.ssh'),resolve(home,'.config')];
-  const privilegedPath = p.paths?.some(p => {
-    const expanded = p.path.startsWith('~/') ? resolve(home,p.path.slice(2)) : p.path;
-    return isAbsolute(expanded) && roots.some(root => within(root,resolve(expanded)));
-  });
+  const roots = ['/etc','/usr',resolve(home,'.ssh'),resolve(home,'.config')].flatMap(withTarget);
+  const privilegedPath = [...p.paths?.map(entry => entry.path) ?? [],...requested]
+    .some(path => roots.some(root => within(root,resolve(absolutePath(path,p.workspace_root,home)))));
   if (privilegedCommand || privilegedPath) categories.push('privileged_exec');
   if (p.fidelity.kind === 'reported' || (p.fidelity.command === 'none' && p.fidelity.paths === 'none')) categories.push('unverifiable');
   return categories;
 }
-export function routeApproval(p: LaunchPermission, job: { requester: string; policyKey: string }, dir: Directory, cfg: LauncherConfig, home: string): ApprovalRoute {
-  const categories = classifyPermission(p,home), principal = dir.createdBy(job.requester);
+export function routeApproval(p: LaunchPermission, job: { requester: string; policyKey: string }, dir: Directory, cfg: LauncherConfig, home: string, requested: string[] = []): ApprovalRoute {
+  const categories = classifyPermission(p,home,requested), principal = dir.createdBy(job.requester);
   for (const relay of Object.values(cfg.relays)) {
     if (relay.peers?.includes(job.requester) || (principal !== undefined && relay.principals.includes(principal))) return {
       to:'relay',escalateOption:relay.escalate_option,escalateToOperator:relay.escalate_to_operator,

@@ -13,7 +13,7 @@ export function hasShellOperators(line: string): boolean { return /[;|&`<>()\r\n
 // Keep .. until native realpath has followed symlinks. Resolve the nearest
 // existing ancestor too: a not-yet-created file beneath a
 // symlink must not look confined just because realpath(file) returns ENOENT.
-function canonical(path: string, depth = 0): string {
+export function canonical(path: string, depth = 0): string {
   if (depth > 128) throw new PermissionRefused('cannot resolve permission path');
   const absolute = isAbsolute(path) ? path : `${process.cwd()}/${path}`;
   try { return realpathSync.native(absolute); }
@@ -59,6 +59,11 @@ function truncateJSONText(s: string, budget: number): string {
   }
   return s.slice(0,lo).replace(/[\uD800-\uDBFF]$/,'');
 }
+/** A requested path with ~ expanded, relative to the workspace. Its links and .. are left for canonical. */
+export function absolutePath(p: string, root: string, home: string): string {
+  const expanded = p === '~' ? home : (/^~[\\/]/.test(p)) ? `${home}/${p.slice(2)}` : p;
+  return isAbsolute(expanded) ? expanded : `${root}/${expanded}`;
+}
 export interface PermissionContext {
   machineId: string; jobId: string; permissionMode: PermissionMode; preset: string;
   backend: string; workspaceRoot: string; home: string;
@@ -71,10 +76,7 @@ export interface PermissionContext {
  */
 export function canonicalPermission(draft: PermissionDraft, ctx: PermissionContext): LaunchPermission {
   const root = canonical(ctx.workspaceRoot);
-  function path(p: string): string {
-    const expanded = p === '~' ? ctx.home : (/^~[\\/]/.test(p)) ? `${ctx.home}/${p.slice(2)}` : p;
-    return canonical(isAbsolute(expanded) ? expanded : `${root}/${expanded}`);
-  }
+  const path = (p: string) => canonical(absolutePath(p,root,ctx.home));
   const paths = draft.paths?.map(p => { const full = path(p.path); return { ...p, path: full, in_workspace: within(root,full) }; });
   const command = draft.command && { ...draft.command,
     ...(draft.command.cwd === undefined ? {} : { cwd: path(draft.command.cwd) }),
