@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -372,13 +373,12 @@ type watcher struct {
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission
 	prepareDisplayPending bool
-	displayMovedFrom      *hookIdentity // exact scope before an existing verified follow transition
-	initialized           bool          // names, notices and hook identity fetched from the current hub
-	announceMove          bool          // print the hub_moved line after the next verified connection
-	pin                   string        // the key the current hub last proved ("" while unpinned)
-	unverifiedWarned      bool          // the unpinned-identity warning is printed once per watch
-	followWarned          string        // the notice whose unreachable destination was reported
-	followAttempts        int           // consecutive scheduled follows that found the destination unreachable
+	initialized           bool   // names, notices and hook identity fetched from the current hub
+	announceMove          bool   // print the hub_moved line after the next verified connection
+	pin                   string // the key the current hub last proved ("" while unpinned)
+	unverifiedWarned      bool   // the unpinned-identity warning is printed once per watch
+	followWarned          string // the notice whose unreachable destination was reported
+	followAttempts        int    // consecutive scheduled follows that found the destination unreachable
 
 	// Reconnect reporting (PROTOCOL §13.1): quiet for brief outages.
 	now       func() time.Time
@@ -418,8 +418,8 @@ func (w *watcher) pause(d time.Duration) bool {
 var moveJitter = func() time.Duration { return rand.N(30*time.Second + 1) }
 
 // watchStartRetry is the retry before the hub names one; watchMinBackoff is
-// where the reconnect backoff starts and the floor of a restart-grace retry.
-// Tests shorten both.
+// where the reconnect backoff and the retries of a held-back delivery start,
+// and the floor of a restart-grace retry. Tests shorten both.
 var (
 	watchStartRetry = watchDefaultRetry
 	watchMinBackoff = time.Second
@@ -755,10 +755,6 @@ func (w *watcher) adoptFollowed(n *envelope.HubNotice) bool {
 // identity are refetched, and the move announced, only after the next
 // verified connection.
 func (w *watcher) switchHub(hub string) {
-	if w.deferred == nil && w.identity != nil && w.identity.Caller != "" && w.identity.Hub == normalizeHub(w.c.base) {
-		old := *w.identity
-		w.displayMovedFrom = &old
-	}
 	w.c.base = strings.TrimRight(hub, "/")
 	w.stopMoveTimer()
 	w.move = nil
@@ -1312,9 +1308,8 @@ func (w *watcher) prepareDisplayState() {
 	}
 	ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
 	defer cancel()
-	if w.shown.prepareDisplay(ctx, w.identity, w.bootstrapDisplay, w.displayMovedFrom) == nil {
+	if w.shown.prepareDisplay(ctx, w.identity, w.bootstrapDisplay) == nil {
 		w.prepareDisplayPending, w.bootstrapDisplay = false, false
-		w.displayMovedFrom = nil
 	}
 }
 
@@ -1330,7 +1325,8 @@ func (w *watcher) retryDeferred() error {
 	if d == nil {
 		return errDisplayDeferred
 	}
-	for delay := time.Second; ; delay = min(delay*2, 15*time.Second) {
+	var told []error
+	for delay := watchMinBackoff; ; delay = min(delay*2, 15*time.Second) {
 		if !w.pause(delay) {
 			return w.a.ctx.Err()
 		}
@@ -1356,6 +1352,10 @@ func (w *watcher) retryDeferred() error {
 		w.prepareDisplayState()
 		if err := w.handle(d.kind, d.data, false); err != nil {
 			if errors.Is(err, errDisplayDeferred) {
+				if cause := deferralCause(err); w.a.ctx.Err() == nil && !slices.Contains(told, cause) {
+					fmt.Fprintln(w.a.stderr, w.heldBack(d, cause, err))
+					told = append(told, cause)
+				}
 				continue
 			}
 			return err
@@ -1365,6 +1365,70 @@ func (w *watcher) retryDeferred() error {
 		w.flushAck()
 		return nil
 	}
+}
+
+// deferralCause sorts a deferral by what ends it, so that each cause is told
+// once; errDisplayDeferred stands for any other failure.
+func deferralCause(err error) error {
+	for _, cause := range []error{errStateClaimed, errStateBusy, errStateUnverified, errStateOtherPeer,
+		errStateOtherHub, errStateUnnamed, errStateDamaged, os.ErrNotExist} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	var corrupt *usageError // updateMode's refusal of a file it cannot parse
+	if errors.As(err, &corrupt) {
+		return errStateDamaged
+	}
+	return errDisplayDeferred
+}
+
+// heldBack is the stderr line for a delivery that a retry could not print: why
+// it waits, and what ends the wait.
+func (w *watcher) heldBack(d *monitorDeferred, cause, err error) string {
+	const moveAway = "move that file to another directory and start the watch again"
+	path := "the delivery state"
+	if w.shown != nil {
+		path = w.shown.path
+	}
+	var why string
+	switch cause {
+	case errStateClaimed:
+		why = "it is still claimed for Codex and its receipt is not recorded; if it stays claimed, see \"Ownership and recovery\" in docs/connectors/codex.md"
+	case errStateBusy:
+		why = fmt.Sprintf("another vecnet process holds %s.lock; the watch goes on when that process finishes", path)
+	case errStateUnverified:
+		why = "the hub could not confirm which peer this profile is; the watch goes on when it does"
+	case errStateOtherPeer:
+		why = fmt.Sprintf("%s belongs to another peer; if this profile has the right credential, %s", path, moveAway)
+	case errStateOtherHub:
+		why = fmt.Sprintf("%s was saved for another hub or credential; start the watch again", path)
+	case errStateUnnamed:
+		why = fmt.Sprintf("%s does not say which hub and peer it belongs to; %s", path, moveAway)
+	case errStateDamaged:
+		why = fmt.Sprintf("%s cannot be read as vecnet state; %s", damagedStateFile(path), moveAway)
+	case os.ErrNotExist:
+		why = fmt.Sprintf("%s was removed while the watch ran; start the watch again", path)
+	default:
+		why = fmt.Sprintf("%s cannot be updated (%s); the watch goes on when it can", path,
+			strings.TrimPrefix(err.Error(), errDisplayDeferred.Error()+": "))
+	}
+	var ev envelope.Event
+	_ = json.Unmarshal([]byte(d.data), &ev)
+	hint := newHookHint(w.name, w.a.as, w.a.getenv("VECNET_CONFIG"))
+	return unbidi(flatten(fmt.Sprintf("vecnet: watch: delivery %s is held back: %s. Until then, read new messages with `%s inbox`.%s",
+		hookSafeID(eventFieldsOf(ev).deliveryID), why, hint.cmd, hint.config)))
+}
+
+// damagedStateFile is the file to blame when the state at path is refused as
+// damaged: the hook binding beside it when that does not parse, else path.
+func damagedStateFile(path string) string {
+	var b hookBinding
+	raw, err := os.ReadFile(bindingPath(path))
+	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &b) != nil) {
+		return bindingPath(path)
+	}
+	return path
 }
 
 // wakePriority reports whether a delivery's message priority (wake or

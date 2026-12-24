@@ -249,8 +249,13 @@ func (f *displayFixture) delivery() envelope.Event {
 
 func (f *displayFixture) watch(t *testing.T, output io.Writer, autoAck bool, selectedAs ...string) (displayStream, func() int) {
 	t.Helper()
+	return f.watchErr(t, output, new(hookWatchOutput), autoAck, selectedAs...)
+}
+
+// watchErr is watch with its stderr kept in errs.
+func (f *displayFixture) watchErr(t *testing.T, output io.Writer, errs *hookWatchOutput, autoAck bool, selectedAs ...string) (displayStream, func() int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	errs := new(hookWatchOutput)
 	done := make(chan int, 1)
 	args := []string{"watch", "--for-monitor", "--since", "e1.0"}
 	if len(selectedAs) != 0 && selectedAs[0] != "" {
