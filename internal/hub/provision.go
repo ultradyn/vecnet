@@ -443,7 +443,7 @@ func (h *Hub) SetPrincipalDefaultScopes(ctx context.Context, prnID string, allow
 // rate counts retain moved peers; active and disabled counts require ownership.
 func (h *Hub) Principals(ctx context.Context) ([]PrincipalInfo, error) {
 	out := []PrincipalInfo{}
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
 		if err != nil {
 			return err
