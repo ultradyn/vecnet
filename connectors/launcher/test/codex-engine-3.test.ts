@@ -529,6 +529,49 @@ test('handoff after a successful poll fences the actual send', { skip: process.p
   assert.ok(h.rows().some(r => r.deliveries.includes('handoff')), 'retain recovery evidence');
 });
 
+for (const failure of ['refuse', 'after-marker'] as const) test(`a guard that fails (${failure}) while ownership holds is retried without another event`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  h.plan.guardFailure = failure; h.save(); await h.wake();
+  assert.equal(deliveryGuards(h).length, 1); assert.equal(h.sends().length, 0);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(h.rows().length, 0, 'an unsent claim is released'); assert.deepEqual(claimReservations(h), {});
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  assert.ok(deliveryGuards(h).length <= 8, `guards back off to one per 15 s, got ${deliveryGuards(h).length}`);
+  assert.equal(h.sends().length, 0);
+  h.plan.guardFailure = ''; h.save(); await h.tick(15_000);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.deepEqual(Object.keys((h.sends()[0].params as any).additionalContext), ['vecnet_w1']);
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 2, 'later wakes are sent');
+});
+
+test('an identity change found by the guard stops delivery at once', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  h.plan.guardFailure = 'identity'; h.save(); await h.wake();
+  assert.equal(deliveryGuards(h).length, 1);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  assert.equal(h.rows().length, 1, 'the claim is kept until it can be released');
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  assert.equal(h.engine.liveness().live, false); assert.equal(h.sends().length, 0);
+  assert.equal(deliveryGuards(h).length, 1, 'no further send is attempted');
+});
+
+test('a guard lost before the send releases the wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let h: Awaited<ReturnType<typeof harness>>, armed = false;
+  h = await harness(t);
+  const kvSet = h.kv.set;
+  // The second write of a sending row follows the guard's ready line. Another
+  // client's approval prompt then closes the window between guard and send.
+  h.kv.set = (key, value) => {
+    kvSet(key, value);
+    if (armed && key.startsWith('inflight:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'approval' }); }
+  };
+  h.plan.guardFailure = 'finish'; h.save(); armed = true; await h.wake();
+  assert.equal(h.sends().length, 0); assert.equal(h.rows().length, 0, 'the unsent claim is released'); assert.deepEqual(claimReservations(h), {});
+  h.plan.guardFailure = ''; h.save(); h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(1000);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('unmatched authority refuses watch before any poll', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { authority: { generation: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } });
   assert.equal(h.records().filter(r => !r.ack && (r.argv.includes('watch') || r.argv.includes('hook'))).length, 0);

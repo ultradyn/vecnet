@@ -272,7 +272,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(deliveryRetryIndex++, 4)];
     deliveryRetry = clock.timer(ms, () => {
       deliveryRetry = undefined;
-      enqueue(async () => { await recoverClaims(); arm(0); });
+      // A failed check may have stopped the watch; the heartbeat is a minute away.
+      enqueue(async () => { await recoverClaims(); if (!watchStopped) await verifyWatch(); arm(0); });
     });
   }
   async function releaseUnsentClaim(claim: string) {
@@ -665,8 +666,21 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       r.attempt = randomBytes(16).toString('hex'); write(r);
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
-      catch { ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return; }
-      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) { await guard.finish('rejected'); await releaseInflight(r); return; }
+      catch {
+        if (!verifyOwner(env, owner, d.euid, clock.now())) {
+          ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return;
+        }
+        // No turn RPC ran, so this attempt is unsent even if the guard died
+        // after writing its marker. Releasing settles that marker as rejected.
+        // The guard may also have seen another identity: verify that again now.
+        log.warn('codex_guard_failed', { threadId: b.threadId });
+        await verifyAdmission(true); await releaseInflight(r); scheduleDeliveryRetry(); return;
+      }
+      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) {
+        // The release settles this attempt itself when the guard is already gone.
+        try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
+        await releaseInflight(r); return;
+      }
       write(r);
       try {
         lastPush = clock.now();

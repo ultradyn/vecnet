@@ -14,6 +14,9 @@ appendFileSync(plan.trace, JSON.stringify({ argv, env: process.env }) + '\n');
 const flag = (s: string) => argv[argv.indexOf(s) + 1];
 const marker = plan.trace + '.pending';
 const lock = plan.trace + '.lock';
+// The hub names another caller from the guard on. A file, because editing the
+// plan would also change the engine's config signature.
+const identityLost = plan.trace + '.identity-lost';
 const acceptedPath = plan.claims + '.accepted';
 const accepted = (): Record<string, boolean> => existsSync(acceptedPath) ? JSON.parse(readFileSync(acceptedPath, 'utf8')) : {};
 const accept = (claim: string) => writeFileSync(acceptedPath, JSON.stringify({ ...accepted(), [claim]: true }));
@@ -26,7 +29,7 @@ const matchesOwner = () => {
     o.hub === flag('--expect-hub') && o.caller === flag('--expect-caller');
 };
 if (argv.includes('codex') && argv.includes('verify')) {
-  if (!matchesOwner() || plan.verifyFailure) process.exitCode = 1;
+  if (!matchesOwner() || plan.verifyFailure || existsSync(identityLost)) process.exitCode = 1;
   else console.log(JSON.stringify({ verified: true }));
 } else if (argv.includes('codex') && (argv.includes('guard') || argv.includes('settle'))) {
   // Serialize independently spawned CLI processes, as the Go binding lock does.
@@ -37,23 +40,27 @@ if (argv.includes('codex') && argv.includes('verify')) {
     if (!matchesOwner() || !/^[a-f0-9]{32}$/.test(flag('--attempt'))) process.exitCode = 1;
     else if (argv.includes('settle')) {
       if (!['accepted', 'rejected'].includes(flag('--outcome'))) process.exitCode = 1;
-      else if (read().settleFailure) process.exitCode = 1;
+      else if (read().settleFailure || existsSync(identityLost)) process.exitCode = 1;
       else if (existsSync(marker)) {
         const pending = JSON.parse(readFileSync(marker, 'utf8'));
         if (pending.claim !== flag('--claim') || pending.owner.generation !== read().owner.generation || pending.attempt !== flag('--attempt')) process.exitCode = 1;
         else { if (flag('--outcome') === 'accepted') accept(flag('--claim')); unlinkSync(marker); }
       } else { /* Missing marker cannot accept another attempt's claim. */ }
     } else if (accepted()[flag('--claim')] || existsSync(marker) || !(JSON.parse(readFileSync(plan.claims, 'utf8'))[flag('--claim')]?.length)) process.exitCode = 1;
+    else if (plan.guardFailure === 'refuse') process.exitCode = 1;
+    else if (plan.guardFailure === 'identity') { writeFileSync(identityLost, ''); process.exitCode = 1; }
     else {
       const claim = flag('--claim');
       writeFileSync(marker, JSON.stringify({ owner: read().owner, claim, attempt: flag('--attempt') }));
+      // Killed before the engine could read the ready line.
+      if (plan.guardFailure === 'after-marker') { rmdirSync(lock); process.exit(1); }
       const reader = createInterface({ input: process.stdin });
       const outcome = new Promise<string>(resolve => { reader.once('line', resolve); reader.once('close', () => resolve('')); });
       acknowledge({ guardReady: claim });
       console.log(JSON.stringify({ ready: true }));
       const result = await outcome;
       reader.close();
-      if (read().guardFinishFailure) process.exitCode = 1;
+      if (read().guardFinishFailure || (plan.guardFailure === 'finish' && result === 'rejected')) process.exitCode = 1;
       else {
         if (result === 'accepted') accept(claim);
         if (result === 'accepted' || result === 'rejected') unlinkSync(marker);
@@ -89,7 +96,7 @@ if (argv.includes('codex') && argv.includes('verify')) {
   const nonce = flag('--claim');
   if (flag('--event') !== 'user-prompt' && !matchesOwner()) process.exit(1);
   if (argv.includes('--release')) {
-    if (plan.releaseFailure) process.exit(1);
+    if (plan.releaseFailure || existsSync(identityLost)) process.exit(1);
     if (plan.releaseRefused) { console.log(JSON.stringify({ refused: 'ownership_changed' })); process.exit(0); }
     const released = !accepted()[nonce] && !existsSync(marker) ? (claims[nonce]?.length ?? 0) : 0;
     if (released) delete claims[nonce];
