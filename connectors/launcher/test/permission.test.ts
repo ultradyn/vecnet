@@ -116,3 +116,12 @@ test('hasShellOperators: several lines, subshells and argv words that hold a scr
   // A command that gives neither form was not understood.
   assert.equal(flag({}),true);
 });
+test('finishPermission refuses a raw request nested over 64 levels, at any depth, without overflowing the stack',()=>{
+  const nested=(levels:number,wrap:(x:unknown)=>unknown=x=>[x])=>{let x:unknown='leaf';for(let i=0;i<levels;i++) x=wrap(x);return x;};
+  for(const wrap of [(x:unknown)=>[x],(x:unknown)=>({a:1,k:x})]) {
+    assert.deepEqual(validateLaunchPermission(finishPermission({...draft(),backend_raw:nested(64,wrap)},ctx)),[]);
+    for(const levels of [65,1100,1_000_000]) assert.throws(()=>finishPermission({...draft(),backend_raw:nested(levels,wrap)},ctx),{message:'backend permission nested too deeply'},`${levels}`);
+  }
+  const loop:Record<string,unknown>={};loop.self=loop;assert.throws(()=>finishPermission({...draft(),backend_raw:loop},ctx),{message:'backend permission nested too deeply'});
+  assert.equal(finishPermission({...draft(),backend_raw:Array(200_000).fill([[1]])},ctx).backend_raw_truncated,true,'width is not depth');
+});

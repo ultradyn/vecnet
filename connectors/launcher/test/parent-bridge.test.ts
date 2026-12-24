@@ -14,6 +14,7 @@ import { routeApproval } from '../src/policy.ts';
 import { finishPermission, validateLaunchPermission } from '../src/contract/permission.ts';
 import { parseQuestion, parseApprovalClosed } from '../src/contract/metadata.ts';
 import { createParentBridge } from '../src/parent-bridge.ts';
+import { permissionRequest } from '../src/backends/acp/permission.ts';
 import { threadDelivery } from './fixtures.ts';
 
 const timeoutAnswer = 'no answer from requester; use your best judgement and say what you assumed';
@@ -586,4 +587,13 @@ test('an operator answer that arrives before the send is recorded still decides;
 test('a requester answer that arrives before the send is recorded already decides',async t=>{
   const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal());
   assert.equal(await s.bridge.handleApprovalResponse(s.response(s.prompts()[0],'Allow once')),'consumed');assert.equal((await pending).optionId,'allow-once');
+});
+test('a request nested too deeply is refused with a logged code, and the next one still works',async t=>{
+  const s=setup(t);
+  for (const levels of [65,1_000_000]) {
+    const raw=JSON.parse(`{"sessionId":"s","toolCall":{"kind":"execute","rawInput":{"command":"ls","x":${'['.repeat(levels)}${']'.repeat(levels)}}},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}`);
+    await assert.rejects(async()=>s.hooks.onPermissionRequest(permissionRequest(raw,`deep-${levels}`),signal()),{message:'backend permission nested too deeply'});
+  }
+  assert.deepEqual(s.log.entries.map(e=>e.meta?.code),['backend permission nested too deeply','backend permission nested too deeply']);assert.equal(s.prompts().length,0);
+  const pending=s.hooks.onPermissionRequest(permission(),signal());assert.equal(s.prompts().length,1);s.bridge.abandonAll(s.job.jobId,'restart');await pending;
 });

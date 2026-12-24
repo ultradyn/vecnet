@@ -91,12 +91,24 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
     command,paths,
   };
 }
+const MAX_NESTING = 64;
+/** Whether x has more than MAX_NESTING objects and arrays inside each other. A loop, because the input can be deep enough to overflow the stack. */
+function tooDeep(x: unknown): boolean {
+  let level = [x];
+  for (let depth = 0; level.length; depth++) {
+    level = level.filter(v => v !== null && typeof v === 'object');
+    if (depth === MAX_NESTING) return level.length > 0;
+    level = level.flatMap(v => Object.values(v as object));
+  }
+  return false;
+}
 /** The published copy of a permission: redacted and bounded to 6 KiB. Never route on it. */
 export function finishPermission(draft: PermissionDraft, ctx: PermissionContext): LaunchPermission {
   return finishPermissions(draft,ctx).published;
 }
 /** finishPermission, and the same redacted copy before anything was shortened. */
 export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): { full: LaunchPermission; published: LaunchPermission } {
+  if (tooDeep(draft.backend_raw)) throw new PermissionRefused('backend permission nested too deeply');
   let raw: string;
   try { raw = JSON.stringify(draft.backend_raw); if (raw === undefined) throw new Error(); }
   catch { throw new PermissionRefused('backend permission must be JSON serialisable'); }
