@@ -324,13 +324,13 @@ from a pull request. Only a push to master or a start by hand on master runs it,
 and it checks out `github.sha`. GitHub lets those two events write the cache of
 master and gives events that outsiders can cause, `workflow_run` among them, a
 read-only token. Do not lift that with `cache-mode`: release builds read the result.
-`audit.test.mjs` fails if one of them is dropped, or if the keys, paths or
-checkout lists differ from the restore steps in `release.yml`. Change both files
-together.
+`audit.test.mjs` fails if one of these rules is dropped, if the workflow gets a
+key that the test does not list, or if the cache keys, paths or checkout lists
+differ from the restore steps in `release.yml`. Change both files together.
 
-One set of seven entries takes about 1.2 GB (measured for Windows x64: 200 MB for
-`tests`, 159 MB for `target`), and a master commit that changes Go source adds a
-set. GitHub keeps 10 GB per repository and deletes the entries
+One set of seven entries takes about 1.6 GB (about 278 MB for each `tests` entry
+and 195 MB for each `target` entry), and a master commit that changes Go source
+adds a set. GitHub keeps 10 GB per repository, about six sets, and deletes the entries
 that were used longest ago first; it also deletes any entry unused for 7 days.
 Restores take the newest match, so the old sets go first. A miss still runs
 every cold dependency and compilation stage. Reuse replaces no build, compile,
@@ -346,7 +346,9 @@ deleted from the repository's caches.
 By default the action waits 10 minutes for a stalled download, so the 60s step
 guard would fail the run. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give up after
 15s for each 128 MiB part, also with a warning. That run is then slower than a
-cold one by those seconds and must still meet both limits.
+cold one by those seconds and must still meet both limits. The setting covers only
+the download. If the cache service does not answer the key lookup or the size
+request before it, the step still ends at its 60s limit and the run fails.
 
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
