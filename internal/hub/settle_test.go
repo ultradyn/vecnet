@@ -10,14 +10,14 @@ import (
 )
 
 // The outcome of an attempt may be stored for as long as the stop that cut it
-// off has time, less the second its telemetry may take.
+// off has time, less a moment to finish the last write.
 func TestSettleContextEndsWithTheStop(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cause func() error
 		want  time.Duration
 	}{
-		"most of the stop is left":   {func() error { return hub.StopCause{By: time.Now().Add(10 * time.Second)} }, 8750 * time.Millisecond},
-		"the drain used up its time": {func() error { return hub.StopCause{By: time.Now().Add(2 * time.Second)} }, 750 * time.Millisecond},
+		"most of the stop is left":   {func() error { return hub.StopCause{By: time.Now().Add(10 * time.Second)} }, 9900 * time.Millisecond},
+		"the drain used up its time": {func() error { return hub.StopCause{By: time.Now().Add(2 * time.Second)} }, 1900 * time.Millisecond},
 		"no time was given":          {func() error { return nil }, 500 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {

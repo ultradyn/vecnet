@@ -187,6 +187,10 @@ type Hub struct {
 	draining       bool                 // DrainStreams ran
 	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
+	outcomeMu   sync.Mutex // guards outcomes
+	outcomes    []*outcome // waiting for storeOutcome
+	outcomeTurn sync.Mutex // held by the one caller storing outcomes; taken before outcomeMu
+
 	notifyMu     sync.Mutex         // guards notifyBusy and the closing of notifyStop
 	notifyBusy   map[string]int     // notify route → its notifications in flight; absent when none
 	notifyWG     sync.WaitGroup     // notification goroutines in flight

@@ -1130,6 +1130,214 @@ func TestStopWithLockedDatabaseKeepsTheClaim(t *testing.T) {
 	}
 }
 
+// A stop stores the outcome of every push in flight, however many there are and
+// however slow the disk: the cut-short ones are due at once after the restart,
+// and one the receiver has just accepted is not sent again. Stored one by one,
+// 40 of them would take 4 s here, and the stop has 3 s left.
+func TestStopStoresEveryOutcome(t *testing.T) {
+	const pushes = 40
+	for name, want := range map[string]string{"cut short": "queued", "just answered": "accepted"} {
+		t.Run(name, func(t *testing.T) {
+			var received, answered sync.WaitGroup
+			received.Add(pushes)
+			answered.Add(pushes)
+			release := make(chan struct{})
+			var once sync.Once
+			open := func() { once.Do(func() { close(release) }) }
+			f := setup(t, func(int, hit) reply {
+				received.Done()
+				<-release
+				return reply{Status: http.StatusOK}
+			})
+			t.Cleanup(open) // before the receiver's own cleanup waits for it
+			for range pushes {
+				f.wake()
+			}
+			fault := t1InterposePushSQL(t, f, "")
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			t.Cleanup(transport.CloseIdleConnections)
+			f.w = &push.Worker{Hub: f.env.Hub, Now: f.env.Now.Now, Interval: 10 * time.Millisecond, // a claim takes 16 at most
+				Client: &http.Client{Transport: t1RoundTrip(func(req *http.Request) (*http.Response, error) {
+					defer answered.Done()
+					return transport.RoundTrip(req)
+				})}}
+			ctx, cancel := context.WithCancelCause(f.ctx)
+			defer cancel(nil)
+			done := make(chan error, 1)
+			go func() { done <- f.w.Run(ctx) }()
+			received.Wait()
+			fault.commitDelay.Store(int64(100 * time.Millisecond))
+			if want == "accepted" {
+				open()
+				answered.Wait()
+			}
+			by := time.Now().Add(3 * time.Second)
+			cancel(hub.StopCause{By: by})
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not return after cancel")
+			}
+			if late := time.Since(by); late > 0 {
+				t.Errorf("the worker ended %v after the end of the stop", late)
+			}
+			var stored int
+			if err := f.env.Hub.DB.QueryRow(`SELECT count(*) FROM deliveries WHERE state = ?`, want).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != pushes {
+				t.Errorf("%d of %d pushes were stored as %s", stored, pushes, want)
+			}
+		})
+	}
+}
+
+// Outcomes stored together do not depend on each other: one that cannot be
+// stored is reported and left as it was, and the rest are kept.
+func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
+	f := setup(t, always(http.StatusOK))
+	for range 8 {
+		f.wake()
+	}
+	due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+	if err != nil || len(due) != 8 {
+		t.Fatalf("claimed %d, %v; want 8", len(due), err)
+	}
+	bad := due[3].DeliveryID
+	before := f.row(bad)
+	f.exec(`CREATE TRIGGER refuse BEFORE UPDATE ON deliveries WHEN NEW.dly_id = '` + bad + `' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	ctx, done := hub.SettleContext(f.ctx)
+	defer done()
+	errs := make([]error, len(due))
+	var wg sync.WaitGroup
+	for i, d := range due {
+		wg.Go(func() {
+			if i%2 == 0 {
+				errs[i] = f.env.Hub.RequeueCutShort(ctx, d, f.env.Now.Now())
+			} else {
+				errs[i] = f.env.Hub.PushResult(ctx, d, http.StatusOK, 0, nil, f.env.Now.Now())
+			}
+		})
+	}
+	time.Sleep(200 * time.Millisecond) // all of them are waiting for the lock
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	for i, d := range due {
+		got := f.row(d.DeliveryID)
+		switch {
+		case d.DeliveryID == bad:
+			if errs[i] == nil || !reflect.DeepEqual(got, before) {
+				t.Errorf("the refused outcome: error %v, delivery %+v; want an error, and %+v", errs[i], got, before)
+			}
+			if n := len(f.receiptsFor(f.a, bad)); n != 0 {
+				t.Errorf("the refused outcome left %d receipts", n)
+			}
+		case errs[i] != nil:
+			t.Errorf("outcome %d: %v", i, errs[i])
+		case i%2 == 0 && got.State != "queued", i%2 == 1 && got.State != "accepted":
+			t.Errorf("outcome %d left %+v", i, got)
+		}
+	}
+}
+
+// The end of a stop limits the wait for the write lock. An outcome that has the
+// lock by then is still stored.
+func TestOutcomeBeingStoredOutlivesTheLimit(t *testing.T) {
+	f := setup(t, always(http.StatusOK))
+	dly := f.wake()
+	d := f.claim(dly)
+	attempt, stop := context.WithCancelCause(f.ctx)
+	defer stop(nil)
+	settle, done := hub.SettleContext(attempt)
+	defer done()
+	t1InterposePushSQL(t, f, "").onSettlement = func() {
+		stop(hub.StopCause{By: time.Now()})
+		<-settle.Done()
+	}
+	if err := f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if settle.Err() == nil {
+		t.Fatal("the outcome was stored without the limit passing")
+	}
+	if r := f.row(dly); r.State != "accepted" {
+		t.Errorf("delivery = %+v, want accepted", r)
+	}
+}
+
+// Nor does the reachability that a push shows hold up a stop while the database
+// is locked: the hub's last write (EndStreams) stores it.
+// This runs in real time: SQLite's wait for a lock does not use the fake clock.
+func TestObservationDoesNotOutlastTheStop(t *testing.T) {
+	f := setup(t, nil)
+	attempt, stop := context.WithCancelCause(f.ctx)
+	settle, done := hub.SettleContext(attempt)
+	defer done()
+	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	start := time.Now()
+	stop(hub.StopCause{By: start.Add(time.Second)})
+	f.env.Hub.ObservePush(settle, f.b, true)
+	if took := time.Since(start); took > 3500*time.Millisecond {
+		t.Errorf("the observation held up a stop of 1 s for %v", took)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.env.Hub.EndStreams(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var reach string
+	if err := f.env.Hub.DB.QueryRow(`SELECT reachability FROM peers WHERE peer_id = ?`, f.b).Scan(&reach); err != nil {
+		t.Fatal(err)
+	}
+	if reach != "reachable" {
+		t.Errorf("reachability after the stop = %q, want reachable", reach)
+	}
+}
+
+// Statistics give way to outcomes: a stop that is nearly over records none.
+func TestStopNearlyOverSkipsStatistics(t *testing.T) {
+	for name, tc := range map[string]struct {
+		left time.Duration
+		want int
+	}{
+		"time enough":           {time.Hour, 1},
+		"the drain took it all": {2 * time.Second, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureSlog(t)
+			f := setup(t, always(http.StatusOK))
+			d := f.claim(f.wake())
+			ctx, cancel := context.WithCancelCause(f.ctx)
+			f.w = &push.Worker{Hub: f.env.Hub, Now: f.env.Now.Now, Client: &http.Client{Transport: t1RoundTrip(func(req *http.Request) (*http.Response, error) {
+				cancel(hub.StopCause{By: time.Now().Add(tc.left)})
+				return nil, context.Cause(req.Context())
+			})}}
+			f.w.Push(ctx, d)
+			if r := f.row(d.DeliveryID); r.State != "queued" {
+				t.Errorf("delivery = %+v, want it queued again", r)
+			}
+			if n := len(t1PushRows(t, f)); n != tc.want {
+				t.Errorf("%d attempts recorded, want %d", n, tc.want)
+			}
+			if strings.Contains(logs.String(), "telemetry failed") {
+				t.Errorf("a skipped record was logged as a failure: %s", logs)
+			}
+		})
+	}
+}
+
 // A delivery that was settled or claimed again while its push was in flight
 // is not queued a second time when the hub stops.
 func TestRequeueCutShortLeavesMovedDeliveries(t *testing.T) {

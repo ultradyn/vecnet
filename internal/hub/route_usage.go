@@ -25,8 +25,14 @@ type RouteAttemptObservation struct {
 }
 
 // NoteRouteAttempt is the best-effort boundary after authoritative settlement.
+// ctx is the attempt's: once a stop that is nearly over has ended it, nothing is
+// recorded.
 func (h *Hub) NoteRouteAttempt(ctx context.Context, a RouteAttemptObservation) {
 	if !a.Attempted {
+		return
+	}
+	var stop StopCause
+	if errors.As(context.Cause(ctx), &stop) && time.Until(stop.By) < statisticsReserve {
 		return
 	}
 	outcome, class := routeAttemptOutcome(a)

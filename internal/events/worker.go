@@ -545,8 +545,8 @@ func (w *Worker) post(ctx context.Context, s Subscription, r outboxRow, observat
 func (w *Worker) record(ctx context.Context, s Subscription, r outboxRow, status int, retryAfter time.Duration, netErr error) (delivered, stop bool, err error) {
 	now := w.now()
 	defer func() {
-		// Last, and only once the outcome is stored, as for a route's push:
-		// this write does not end with ctx, and could hold up a stop.
+		// Last, and only once the outcome is stored, as for a route's push: a
+		// stop may have time for one of the two writes only.
 		if err == nil {
 			w.Hub.ObservePush(ctx, s.PeerID, netErr == nil && status >= 200 && status < 300)
 		}

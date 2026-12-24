@@ -367,8 +367,11 @@ func (h *Hub) writeReach(ctx context.Context, peers []string) {
 		return
 	}
 	// The batch carries other callers' observations, so the end of this
-	// caller's request must not cancel it.
-	ctx = context.WithoutCancel(ctx)
+	// caller's request must not cancel it. A SettleContext outlives its attempt
+	// anyway, and ends in time for a stop.
+	if ctx.Value(attemptKey{}) == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
 	if err != nil {
 		// Failed observations stay queued, so a full list would grow with every call.

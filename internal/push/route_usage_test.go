@@ -543,6 +543,8 @@ type t1SQLFault struct {
 	begins, inserts, hits     int
 	deadline, mixedSettlement bool
 	settlementDelay           time.Duration
+	commitDelay               atomic.Int64 // a time.Duration: each commit holds the write lock for so long, as on a slow disk
+	onSettlement              func()       // runs inside the transaction that settles a delivery
 }
 
 type t1SQLConnector struct {
@@ -607,8 +609,11 @@ func (c *t1SQLConn) checkSettlement(q string) {
 func (c *t1SQLConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.checkSettlement(q)
 	upper := strings.ToUpper(strings.TrimSpace(q))
-	if strings.HasPrefix(upper, "UPDATE DELIVERIES") && c.fault.settlementDelay > 0 {
+	if strings.HasPrefix(upper, "UPDATE DELIVERIES") {
 		time.Sleep(c.fault.settlementDelay)
+		if c.fault.onSettlement != nil {
+			c.fault.onSettlement()
+		}
 	}
 	if strings.Contains(upper, "ROUTE_ATTEMPTS") {
 		c.fault.mu.Lock()
@@ -636,6 +641,7 @@ type t1SQLTx struct {
 
 func (tx *t1SQLTx) Commit() error {
 	defer func() { tx.conn.telemetry = false }()
+	time.Sleep(time.Duration(tx.conn.fault.commitDelay.Load()))
 	if tx.conn.telemetry && tx.conn.fault.stage == "commit" {
 		tx.conn.fault.mu.Lock()
 		tx.conn.fault.hits++

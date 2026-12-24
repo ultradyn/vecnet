@@ -191,7 +191,7 @@ func (h *Hub) DeferPush(ctx context.Context, d DueDelivery, next time.Time) erro
 // receiver did not fail. A delivery that moved on meanwhile is left alone.
 func (h *Hub) RequeueCutShort(ctx context.Context, d DueDelivery, now time.Time) error {
 	at := envelope.FormatTime(now)
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return h.storeOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE deliveries SET state = 'queued', next_attempt_at = ?1, updated_at = ?1
 		 WHERE dly_id = ?2 AND state = 'pushed' AND attempt = ?3`, at, d.DeliveryID, d.Attempt)
@@ -220,10 +220,16 @@ const (
 	// settleGrace is how long the outcome of an attempt may still take to store
 	// once the attempt was cancelled without a StopCause.
 	settleGrace = 500 * time.Millisecond
-	// settleReserve is the end of a stop's time that SettleContext leaves: 1 s
-	// for NoteRouteAttempt, which follows it, and some to spare.
-	settleReserve = 1250 * time.Millisecond
+	// settleReserve is the end of a stop's time that SettleContext leaves for a
+	// write that got the lock at the last moment.
+	settleReserve = 100 * time.Millisecond
+	// statisticsReserve is how much of a stop's time has to be left for route
+	// statistics to be written, one commit for each push. A full drain leaves
+	// less, and outcomes need that.
+	statisticsReserve = 3 * time.Second
 )
+
+type attemptKey struct{} // marks a SettleContext
 
 // SettleContext returns the context to store the outcome of an outbound attempt
 // with. It outlives attempt, which ends when the hub stops, but only for as long
@@ -232,7 +238,7 @@ const (
 // again when its lease lapses, an Events row at once, and New releases dispatch
 // claims.
 func SettleContext(attempt context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(attempt))
+	ctx, cancel := context.WithCancel(context.WithValue(context.WithoutCancel(attempt), attemptKey{}, true))
 	stop := context.AfterFunc(attempt, func() {
 		grace := settleGrace
 		var c StopCause
@@ -242,6 +248,68 @@ func SettleContext(attempt context.Context) (context.Context, context.CancelFunc
 		time.AfterFunc(grace, cancel)
 	})
 	return ctx, func() { stop(); cancel() }
+}
+
+// outcome is the outcome of one push, waiting to be stored.
+type outcome struct {
+	store func(ctx context.Context, tx *sql.Tx) error
+	done  bool // err is the result; both guarded by Hub.outcomeTurn
+	err   error
+}
+
+// storeOutcome returns once store has run in a committed transaction, or has
+// failed. Callers with a SettleContext take turns, and whoever has the turn stores
+// everything that waits in one transaction: a stop can cut off any number of
+// pushes at once, and has time for few commits. An outcome that fails is undone
+// alone. The end of ctx limits the wait for the write lock only, not a write that
+// has it.
+func (h *Hub) storeOutcome(ctx context.Context, store func(ctx context.Context, tx *sql.Tx) error) error {
+	if ctx.Value(attemptKey{}) == nil { // it may never end, and others must not wait for that
+		return h.DB.Tx(ctx, func(tx *sql.Tx) error { return store(ctx, tx) })
+	}
+	o := &outcome{store: store}
+	h.outcomeMu.Lock()
+	h.outcomes = append(h.outcomes, o)
+	h.outcomeMu.Unlock()
+
+	h.outcomeTurn.Lock()
+	defer h.outcomeTurn.Unlock()
+	if o.done {
+		return o.err
+	}
+	h.outcomeMu.Lock()
+	batch := h.outcomes
+	h.outcomes = nil
+	h.outcomeMu.Unlock()
+
+	write, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	unlimit := context.AfterFunc(ctx, cancel)
+	defer unlimit()
+	err := h.DB.Tx(write, func(tx *sql.Tx) error {
+		unlimit() // the lock is ours
+		for _, o := range batch {
+			if _, err := tx.ExecContext(write, `SAVEPOINT outcome`); err != nil {
+				return fmt.Errorf("hub: store outcome: %w", err)
+			}
+			if o.err = o.store(write, tx); o.err != nil {
+				if _, err := tx.ExecContext(write, `ROLLBACK TO outcome`); err != nil {
+					return o.err // the whole transaction is gone
+				}
+			}
+			if _, err := tx.ExecContext(write, `RELEASE outcome`); err != nil {
+				return fmt.Errorf("hub: store outcome: %w", err)
+			}
+		}
+		return nil
+	})
+	for _, o := range batch {
+		o.done = true
+		if err != nil {
+			o.err = err
+		}
+	}
+	return o.err
 }
 
 // pushOutcome classifies a push result (§3.3).
@@ -316,7 +384,7 @@ func (h *Hub) recordPushGated(ctx context.Context, d DueDelivery, outcome pushOu
 	var notify string
 	var alert *envelope.Event // dead_letter / push_conflict receipt for the operator's notify routes
 	applied := false
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.storeOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		notify, applied, alert = "", false, nil
 		if gate != nil {
 			ok, err := gate(tx)
