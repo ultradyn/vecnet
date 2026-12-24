@@ -556,6 +556,45 @@ for (const stage of ['claiming:', 'inflight:']) test(`a wake released because th
   assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let left = 0;
+  const h = await harness(t, { status: { type: 'notLoaded' }, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'thread/resume' && left > 0) { left--; throw error; }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await h.wake(); left = 2; // The status notice and the push it arms each try once.
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick();
+  assert.equal(left, 0); assert.equal(h.engine.subscribed(), false); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 1); assert.equal(h.fake.requests.filter(r => r.method === 'thread/resume').length, 1);
+});
+
+// The connector reloads bindings every ten seconds, so it can miss the expiry.
+for (const by of ['the heartbeat', 'a notice']) test(`a wake that met an expired binding is sent when ${by} subscribes after the renewal`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } });
+  h.clock.advance(hour - h.clock.now()); await h.sync(); await h.wake();
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' }); assert.equal(h.engine.subscribed(), false);
+  h.binding.expiresAt = 100 * hour; h.save();
+  if (by === 'a notice') { h.fake.notify('thread/name/updated', { threadId }); await h.sync(); } else await h.tick(minute);
+  assert.equal(h.engine.subscribed(), true); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 3; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'the wake is sent without another event');
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a wake is sent although the binding expired and was renewed while its push waited', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } }); h.deps.minGapMs = 5000;
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.clock.advance(hour - 3000 - h.clock.now()); await h.sync(); await h.wake(); assert.equal(h.sends().length, 1);
+  await h.tick(5000); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  h.binding.expiresAt = 100 * hour; h.save();
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 const MiB = 1024 * 1024, fullReads = (h: RecoveryHarness) => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as any).itemsView === 'full');
 /** An accepted start whose receipt was missed, then one more turn with this much output. */
 async function missedReceipt(h: RecoveryHarness, outputs: number[]) {

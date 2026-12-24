@@ -608,10 +608,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           return;
         }
         if (parseResumePolicy(result).asks && !b.attended) { policyDenied = true; await unsubscribe(); return; }
+        // A wake may have come while nothing was subscribed, and only a push looks for it.
+        if (connectionState === 'ready') arm(0); // connect() arms its own.
       } catch (e) {
         attaching = false;
         if (e instanceof CodexRpcError && /thread (?:is )?closing|thread not found/.test(e.message)) { cold = true; status = { type: 'notLoaded' }; }
-        else throw e;
+        else { scheduleDeliveryRetry(); throw e; }
       }
     }
     if (cold) await unsubscribe();
