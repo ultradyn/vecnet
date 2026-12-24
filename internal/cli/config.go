@@ -357,6 +357,21 @@ func tomlErrorLine(err error) int {
 // process has open: the hub issues the secret once.
 const enrolSaveLimit = 10 * time.Second
 
+// configWritable finds out before an invitation is redeemed whether the config
+// can be saved. A file that is only busy now does not count against it.
+func configWritable(path string) error {
+	if err := platform.Replaceable(path); err != nil {
+		return err
+	}
+	f, err := platform.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	_ = os.Remove(f.Name()) // a virus scanner can hold a new file open on Windows
+	return nil
+}
+
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {

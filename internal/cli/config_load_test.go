@@ -2,10 +2,13 @@ package cli
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -79,5 +82,23 @@ func TestRememberMessagesKeepsUnreadableCache(t *testing.T) {
 	}
 	if thread, _ := ch.threadOf("b"); thread != "thr_b" {
 		t.Error("remembering one message dropped the others")
+	}
+}
+
+// The hub issues the secret once, so a config that cannot be written is refused
+// while the invitation is still good.
+func TestEnrolChecksConfigBeforeRedeeming(t *testing.T) {
+	path, env := pinTestEnv(t, "")
+	// The lock file exists, so that only a new file is refused.
+	if err := cliFixtureWriteFile(path+".lock", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	readOnlyDir(t, filepath.Dir(path))
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	t.Cleanup(srv.Close)
+	code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+	if code != 1 || requests.Load() != 0 || !strings.Contains(errs, "invitation was not redeemed") || !strings.Contains(errs, filepath.Dir(path)) {
+		t.Fatalf("exit %d, %d requests, stderr %q", code, requests.Load(), errs)
 	}
 }

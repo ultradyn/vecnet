@@ -412,6 +412,7 @@ type watcher struct {
 type heldPin struct {
 	hub, key string
 	stored   string // the pin on disk that key was proved against ("" on first use)
+	why      string // what kept key from being saved
 }
 
 // heldKey returns the key held for hub, or "" when none is held or another pin
@@ -800,11 +801,14 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 		// A pin that cannot be read is not a missing one: do not trust anew.
 		return w.pinsUnread(e)
 	}
-	if !unwritable(err) {
+	why, next := "the config directory is not writable", "Make the config directory writable to save it"
+	if platform.Busy(err) {
+		why, next = "another program has the config or the saved hub keys open", "It saves the key at a later connection"
+	} else if !unwritable(err) {
 		return err
 	}
-	w.heldPin = heldPin{hub: hub, key: key, stored: stored}
-	w.tellPin(&w.heldPinTold, fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
+	w.heldPin = heldPin{hub: hub, key: key, stored: stored, why: why}
+	w.tellPin(&w.heldPinTold, fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. %s", err, next))
 	return nil
 }
 
@@ -992,7 +996,7 @@ func (w *watcher) refreshMoving() {
 	allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
 	if w.heldKey(own, stored) != "" {
 		// The key could not be saved, and a follow has to save the new hub.
-		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, "the config directory is not writable", allow))
+		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, w.heldPin.why, allow))
 		return
 	}
 	if pin == "" {

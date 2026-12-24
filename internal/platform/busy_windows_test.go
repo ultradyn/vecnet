@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,7 +113,8 @@ func TestReplaceGivesUpWithinItsLimit(t *testing.T) {
 	} {
 		waits := onBusy(t, func(int) {})
 		e := c.replace()
-		if !errors.Is(e, windows.ERROR_ACCESS_DENIED) && !errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+		// Not the denied access that Windows answers: nobody has to fix rights.
+		if !errors.Is(e, windows.ERROR_SHARING_VIOLATION) || errors.Is(e, os.ErrPermission) {
 			t.Fatalf("%s: error %v", name, e)
 		}
 		var link *os.LinkError
@@ -125,6 +127,32 @@ func TestReplaceGivesUpWithinItsLimit(t *testing.T) {
 	}
 	if raw, e := os.ReadFile(target); e != nil || string(raw) != "target" {
 		t.Fatalf("target: %q %v", raw, e)
+	}
+}
+
+// The error tells a file in use from missing rights, which Windows does not.
+func TestReplaceTellsBusyFromDenied(t *testing.T) {
+	next, target := busyFiles(t)
+	onBusy(t, func(int) {})
+	p, e := windows.UTF16PtrFromString(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, e := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Some versions of Windows replace a file whose reader allows deletion.
+	if e := Replace(next, target); e != nil && !Busy(e) {
+		t.Errorf("a reader that allows deletion: %v", e)
+	}
+	windows.CloseHandle(h)
+	dir := filepath.Join(filepath.Dir(target), "dir")
+	if e := os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := Replace(target, dir); e == nil || Busy(e) || !errors.Is(e, os.ErrPermission) {
+		t.Errorf("a directory in the way: %v", e)
 	}
 }
 
@@ -208,6 +236,30 @@ func TestReadReturnsAtOnce(t *testing.T) {
 	}
 	if len(*waits) != 0 {
 		t.Fatalf("waited %v", sum(*waits))
+	}
+}
+
+// So is a read-only target, and the error says that it is one.
+func TestReplaceReadOnlyTargetReturnsAtOnce(t *testing.T) {
+	next, target := busyFiles(t)
+	if e := Replaceable(target); e != nil {
+		t.Fatalf("an ordinary file: %v", e)
+	}
+	if e := os.Chmod(target, 0400); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { os.Chmod(target, 0600) })
+	waits := onBusy(t, func(int) {})
+	for name, e := range map[string]error{"Replace": Replace(next, target), "Replaceable": Replaceable(target)} {
+		if !errors.Is(e, os.ErrPermission) || !strings.Contains(e.Error(), "read-only") || !strings.Contains(e.Error(), target) {
+			t.Errorf("%s: %v", name, e)
+		}
+	}
+	if len(*waits) != 0 {
+		t.Fatalf("waited %v for a read-only file", sum(*waits))
+	}
+	if e := Replaceable(target + ".absent"); e != nil {
+		t.Fatalf("missing file: %v", e)
 	}
 }
 

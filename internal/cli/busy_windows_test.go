@@ -330,3 +330,71 @@ func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 		})
 	}
 }
+
+// A read-only config never becomes writable by waiting, so enrol says so while
+// the invitation is still good.
+func TestEnrolRefusesReadOnlyConfig(t *testing.T) {
+	path, env := pinTestEnv(t, "")
+	if err := os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0600) })
+	var redeemed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { redeemed.Add(1) }))
+	t.Cleanup(srv.Close)
+	waits := onBusy(t, func(int) {})
+	code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+	if code != 1 || redeemed.Load() != 0 || len(*waits) != 0 || !strings.Contains(errs, "read-only") || !strings.Contains(errs, "invitation was not redeemed") {
+		t.Fatalf("exit %d, redeemed %d, waited %d times: %s", code, redeemed.Load(), len(*waits), errs)
+	}
+}
+
+// A state file that is only busy asks nobody to fix access rights.
+func TestBusyDisplayStateNamesNoAccessRights(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "p.json")
+	id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+	f := stateFile{path}
+	if err := f.prepareDisplay(t.Context(), &id, true); err != nil {
+		t.Fatal(err)
+	}
+	onBusy(t, func(int) {})
+	var reader *os.File
+	err := f.displayFor(t.Context(), &id, "dly_1", false, func() (err error) {
+		reader, err = os.Open(path)
+		return err
+	})
+	reader.Close()
+	if !errors.Is(err, errWatchOutput) || strings.Contains(err.Error(), "fix the access") || !strings.Contains(err.Error(), "start the watch again") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+// Nor is it an outage of the hub when the key it proved cannot be saved yet.
+func TestWatchHoldsTheKeyWhilePinsAreBusy(t *testing.T) {
+	hub := newPinHub(t, testIdentityKey(t, "1"), nil)
+	w, pins, _, errs := provedWatch(t, hub, nil)
+	if err := writePins(pins, map[string]pinRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	onBusy(t, func(int) {})
+	for range 2 {
+		if err := w.verifyConnection(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := errs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "cannot save the hub's key") || strings.Contains(got, "writable") {
+		t.Fatalf("stderr = %q", got)
+	}
+	reader.Close()
+	if err := w.verifyConnection(); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := readPins(pins); err != nil || records["p"].Pubkey != hub.key.Load().Pubkey {
+		t.Fatalf("the key was not saved afterwards: %+v %v", records, err)
+	}
+}

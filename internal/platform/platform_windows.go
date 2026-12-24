@@ -395,7 +395,7 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 		return e
 	}
 	checked := false
-	e = whileBusy(new, limit, windows.FILE_ATTRIBUTE_DIRECTORY, func() error {
+	e = whileBusy(new, limit, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_READONLY, func() error {
 		if check != nil {
 			if e := check(); e != nil {
 				checked = !isBusy(e)
@@ -407,7 +407,43 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	if e == nil || checked {
 		return e
 	}
+	if errors.Is(e, windows.ERROR_ACCESS_DENIED) {
+		e = whyDenied(new, b, e)
+	}
 	return &os.LinkError{Op: "rename", Old: old, New: new, Err: e}
+}
+
+// whyDenied tells what kept path from being replaced. Windows denies access for
+// a read-only file and for one that another process has open, as it does for
+// missing rights. Only missing rights also deny an open for deletion.
+func whyDenied(path string, p *uint16, denied error) error {
+	if e := Replaceable(path); e != nil {
+		return errReadOnly
+	}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	h, e := windows.CreateFile(p, windows.DELETE, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if e == nil {
+		windows.CloseHandle(h)
+	}
+	if e == nil || errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+		return windows.ERROR_SHARING_VIOLATION
+	}
+	return denied
+}
+
+// Busy reports that a file could not be read or replaced because another program
+// had it open, which nobody has to repair.
+func Busy(e error) bool { return errors.Is(e, windows.ERROR_SHARING_VIOLATION) }
+
+var errReadOnly = fmt.Errorf("the file is read-only: %w", windows.ERROR_ACCESS_DENIED)
+
+// Replaceable reports a file that Replace can never replace. A file that is
+// missing, or only busy now, is no such file.
+func Replaceable(path string) error {
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_READONLY) && !hasAttribute(path, windows.FILE_ATTRIBUTE_DIRECTORY) {
+		return &os.PathError{Op: "replace", Path: path, Err: errReadOnly}
+	}
+	return nil
 }
 
 // Open is os.Open for a file that vecnet replaces. Windows refuses to open it

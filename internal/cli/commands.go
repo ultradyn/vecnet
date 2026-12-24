@@ -750,6 +750,9 @@ func (a *app) cmdEnrol(args []string) error {
 	if _, taken := cfg.Profiles[name]; taken && defaulted {
 		return usageErr(fmt.Sprintf("enrol: profile %q already exists in %s; pass --profile to choose another", name, path))
 	}
+	if err := configWritable(path); err != nil {
+		return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
+	}
 	// Persist the exact target before consuming a one-use invitation. A missing
 	// host identity is a capability limitation; persistence failures on a
 	// supported host must stop before redemption.

@@ -95,6 +95,13 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	return os.Rename(old, new)
 }
 
+// Replaceable knows of a cause on Windows only: here a rename does not ask for
+// the mode of the file it replaces.
+func Replaceable(path string) error { return nil }
+
+// Busy is false here: no open file stops a replacement.
+func Busy(e error) bool { return false }
+
 // Open and ReadFile retry on Windows only: here a replacement in progress
 // never refuses a reader.
 func Open(path string) (*os.File, error)   { return os.Open(path) }
