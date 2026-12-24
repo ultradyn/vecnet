@@ -271,6 +271,24 @@ func TestHeldDeliveryQueriesUseHeldIndex(t *testing.T) {
 	})
 }
 
+func TestThreadLimitUsesCreatorIndex(t *testing.T) {
+	f := newPlanFixture(t)
+	f.bothPlans(func(t *testing.T) {
+		f.rolledBack(func(tx *sql.Tx) error {
+			refused, err := rateVerdict(context.Background(), tx, "per-peer", "peer_1", 1000, 20, true, f.now)
+			if err == nil && refused == nil {
+				err = fmt.Errorf("100 new threads this hour passed a limit of 20")
+			}
+			return err
+		})
+		plan := f.explain(f.probe.find(t, "FROM threads WHERE created_by"))
+		wantPlan(t, "thread limit", plan, "USING COVERING INDEX threads_creator (created_by=? AND created_at>?)")
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("the thread limit sorts its rows:\n%s", plan)
+		}
+	})
+}
+
 // Pull-only peers keep whole threads queued without a route. The claim must
 // drop those rows before it looks for an earlier delivery in the thread.
 func TestClaimSkipsUnroutedBeforeOrdering(t *testing.T) {
