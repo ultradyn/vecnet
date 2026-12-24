@@ -328,19 +328,22 @@ func TestDialMovesPastSilentAddress(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	const up = "127.0.0.1"
 	silent := []string{"127.0.0.2", "127.0.0.3", "127.0.0.4"}
+	many := slices.Repeat([]string{up}, 24)
 	for _, tc := range []struct {
 		name    string
 		addrs   []string
 		timeout time.Duration
+		delay   time.Duration
 		ok      bool
 		took    time.Duration
 	}{
-		{"healthy first", []string{up, silent[0]}, 30 * time.Second, true, 0},
-		{"silent first", []string{silent[0], up}, 30 * time.Second, true, 5 * time.Second},
-		{"silent first, short timeout", []string{silent[0], up}, 3 * time.Second, true, 1500 * time.Millisecond},
-		{"three silent first", append(slices.Clone(silent), up), 12 * time.Second, true, 9 * time.Second},
-		{"only address silent", silent[:1], 30 * time.Second, false, 30 * time.Second},
-		{"last address silent", silent[:2], 30 * time.Second, false, 35 * time.Second},
+		{"healthy first", []string{up, silent[0]}, 30 * time.Second, 0, true, 0},
+		{"silent first", []string{silent[0], up}, 30 * time.Second, 0, true, 5 * time.Second},
+		{"silent first, short timeout", []string{silent[0], up}, 3 * time.Second, 0, true, 2 * time.Second},
+		{"three silent first", append(slices.Clone(silent), up), 12 * time.Second, 0, true, 9 * time.Second},
+		{"only address silent", silent[:1], 30 * time.Second, 0, false, 30 * time.Second},
+		{"last address silent", silent[:2], 30 * time.Second, 0, false, 35 * time.Second},
+		{"many distant addresses", many, 10 * time.Second, 1900 * time.Millisecond, true, 1900 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -352,7 +355,7 @@ func TestDialMovesPastSilentAddress(t *testing.T) {
 					return ips, nil
 				}}
 				start := time.Now()
-				c, err := egress.DialSilent(p, tc.timeout, silent...)(t.Context(), "tcp", "hooks.example:"+port)
+				c, err := egress.DialSlow(p, tc.timeout, tc.delay, silent...)(t.Context(), "tcp", "hooks.example:"+port)
 				if took := time.Since(start); took != tc.took {
 					t.Errorf("the dial took %v, want %v", took, tc.took)
 				}

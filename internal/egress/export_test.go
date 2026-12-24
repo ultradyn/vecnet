@@ -15,9 +15,19 @@ import (
 // silent addresses drop every packet: a connect to one ends only when its
 // time is up.
 func DialSilent(p Policy, timeout time.Duration, silent ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return DialSlow(p, timeout, 0, silent...)
+}
+
+// DialSlow is DialSilent where a connect to any other address takes delay.
+func DialSlow(p Policy, timeout, delay time.Duration, silent ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return p.dialContext(&net.Dialer{Timeout: timeout, ControlContext: func(ctx context.Context, network, address string, c syscall.RawConn) error {
 		if host, _, _ := net.SplitHostPort(address); slices.Contains(silent, host) {
 			<-ctx.Done()
+			return ctx.Err()
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
 			return ctx.Err()
 		}
 		return p.control(ctx, network, address, c)
