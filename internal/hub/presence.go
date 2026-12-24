@@ -254,7 +254,7 @@ func StoredQuota(raw string) map[string]any {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	var quota map[string]any
-	if dec.Decode(&quota) != nil || quota == nil || !envelope.WithinLimits(quota) {
+	if dec.Decode(&quota) != nil || quota == nil || !envelope.WithinLimits(quota, 1) {
 		return map[string]any{}
 	}
 	return quota

@@ -77,6 +77,9 @@ func (e *SchemaError) Error() string {
 // expands a number's exponent into digits and visits every item of an array
 // before it refuses either, so these are checked before it runs.
 const (
+	// MaxNesting is how many objects and arrays deep a document may go,
+	// counting the document itself.
+	MaxNesting = 256
 	// maxNumberText and maxNumberExponent leave room for every spelling of a
 	// float64 a client is likely to write.
 	maxNumberText     = 400
@@ -108,10 +111,10 @@ func SchemaJSON() []byte { return bytes.Clone(schemaJSON) }
 
 // ValidateValue checks v, a document decoded with jsonschema.UnmarshalJSON,
 // against sch. A violation is a *SchemaError naming the same deterministic
-// first violation Validate reports. A document over the number or array
-// length limits is refused before the schema library sees it.
+// first violation Validate reports. A document over the nesting, number or
+// array length limits is refused before the schema library sees it.
 func ValidateValue(sch *jsonschema.Schema, v any) error {
-	if loc, msg := overLimit([]*jsonschema.Schema{sch}, v); msg != "" {
+	if loc, msg := overLimit([]*jsonschema.Schema{sch}, v, 1); msg != "" {
 		slices.Reverse(loc)
 		return &SchemaError{Path: trustedPointer(sch, v, loc), Message: msg}
 	}
@@ -126,21 +129,25 @@ func ValidateValue(sch *jsonschema.Schema, v any) error {
 	return firstViolation(verr, sch, v)
 }
 
-// WithinLimits reports whether v, decoded with UseNumber, holds only numbers
-// Validate accepts. Values stored by an older hub may not.
-func WithinLimits(v any) bool {
-	_, msg := overLimit(nil, v)
+// WithinLimits reports whether v, decoded with UseNumber, keeps to the nesting
+// and number limits when it sits inside that many objects and arrays. Values
+// stored by an older hub may not.
+func WithinLimits(v any, inside int) bool {
+	_, msg := overLimit(nil, v, inside+1)
 	return msg == ""
 }
 
 // overLimit finds the first limit v breaks, taking object members in key order.
-// msg is "" when there is none. loc leads to the violation, innermost token
+// msg is "" when there is none. depth counts v itself. loc leads to the violation, innermost token
 // first: it is only built on the way out, so a deep document costs no paths.
-func overLimit(schemas []*jsonschema.Schema, v any) (loc []string, msg string) {
+func overLimit(schemas []*jsonschema.Schema, v any, depth int) (loc []string, msg string) {
 	switch v := v.(type) {
 	case json.Number:
 		return nil, numberOverLimit(string(v))
 	case []any:
+		if depth > MaxNesting {
+			return nil, nestingMessage
+		}
 		schemas = enforcedSchemas(schemas)
 		for _, s := range schemas {
 			if s.MaxItems != nil && len(v) > *s.MaxItems {
@@ -156,11 +163,14 @@ func overLimit(schemas []*jsonschema.Schema, v any) (loc []string, msg string) {
 					next = append(next, s.Items2020)
 				}
 			}
-			if loc, msg := overLimit(next, item); msg != "" {
+			if loc, msg := overLimit(next, item, depth+1); msg != "" {
 				return append(loc, strconv.Itoa(i)), msg
 			}
 		}
 	case map[string]any:
+		if depth > MaxNesting {
+			return nil, nestingMessage
+		}
 		schemas = enforcedSchemas(schemas)
 		for _, name := range slices.Sorted(maps.Keys(v)) {
 			var next []*jsonschema.Schema
@@ -169,13 +179,15 @@ func overLimit(schemas []*jsonschema.Schema, v any) (loc []string, msg string) {
 					next = append(next, child)
 				}
 			}
-			if loc, msg := overLimit(next, v[name]); msg != "" {
+			if loc, msg := overLimit(next, v[name], depth+1); msg != "" {
 				return append(loc, name), msg
 			}
 		}
 	}
 	return nil, ""
 }
+
+var nestingMessage = fmt.Sprintf("nested more than %d levels deep", MaxNesting)
 
 // numberOverLimit says which limit the JSON number n breaks, or "". ParseFloat
 // alone is not enough: it reads 1e-999999 as 0, which the library expands.

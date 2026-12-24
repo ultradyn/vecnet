@@ -34,6 +34,7 @@ func wantInvalidAt(t *testing.T, status int, r rpcResp, path string) {
 func TestToolArgumentsOutsideLimits(t *testing.T) {
 	env := testhub.Start(t)
 	a, secret := env.NewPeer("session", "a1")
+	deep := strings.Repeat("[", 1100) + strings.Repeat("]", 1100)
 	send := `{"idempotency_key":"k1","priority":"wake","content":{"text":"hi"},"recipients":["` + a + `"],`
 	for _, tc := range []struct{ tool, args, path string }{
 		{"vecnet_inbox", `{"limit":1e999999}`, "/limit"},
@@ -44,6 +45,9 @@ func TestToolArgumentsOutsideLimits(t *testing.T) {
 		{"vecnet_group_create", `{"members":` + repeatJSON("0", 125_000) + `}`, "/members"},
 		{"vecnet_presence", `{"state":"idle","at":"2026-01-01T00:00:00.000Z","capabilities":` + repeatJSON("0", 60_000) + `}`, "/capabilities"},
 		{"vecnet_presence", `{"state":"idle","at":"2026-01-01T00:00:00.000Z","quota":{"x":1e400}}`, "/quota/<unknown>"},
+		{"vecnet_presence", `{"state":"idle","at":"2026-01-01T00:00:00.000Z","quota":{"x":` + deep + `}}`, "/quota/<unknown>"},
+		{"vecnet_send", send + `"metadata":{"private-key":` + deep + `}}`, "/metadata/<unknown>"},
+		{"vecnet_send", send + `"job_request":{"version":1,"job_key":"k","operation":"o","instructions":"i","input":{"x":` + deep + `}}}`, "/job_request/input/<unknown>"},
 	} {
 		status, r := rpcVerbatim(t, env, secret, tc.tool, tc.args)
 		wantInvalidAt(t, status, r, tc.path)

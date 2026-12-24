@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -106,6 +108,88 @@ func TestSendRefusesNumbersOutsideLimits(t *testing.T) {
 	}
 }
 
+// nested is n arrays inside one another.
+func nested(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+
+func TestSendNestingLimit(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	b, _ := env.NewPeer("session", "b1")
+	send := func(key, field string) (*http.Response, []byte) {
+		return env.Do(secret, "POST", "/v1/messages",
+			`{"idempotency_key":"`+key+`","priority":"wake","content":{"text":"hi"},"recipients":["`+b+`"],`+field+`}`)
+	}
+	// The body and metadata objects are the first two levels.
+	most := envelope.MaxNesting - 2
+	if resp, raw := send("fits", `"metadata":{"a":`+nested(most)+`}`); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d levels = %d; %s", envelope.MaxNesting, resp.StatusCode, raw)
+	}
+	for _, n := range []int{most + 1, 900, 1100, 4000} {
+		resp, raw := send("deep", `"metadata":{"a":`+nested(n)+`}`)
+		wantRefusal(t, resp, raw, http.StatusBadRequest, "invalid_body", "/metadata/<unknown>")
+	}
+	resp, raw := send("deep", `"job_request":{"version":1,"job_key":"k","operation":"o","instructions":"i","input":{"a":`+nested(1100)+`}}`)
+	wantRefusal(t, resp, raw, http.StatusBadRequest, "invalid_body", "/job_request/input/<unknown>")
+	// The later member hides the deep one from every check that decodes the
+	// body into a map, so the walk over the raw text has to refuse it.
+	resp, raw = send("deep", `"metadata":{"a":`+nested(1100)+`},"metadata":{}`)
+	wantRefusal(t, resp, raw, http.StatusBadRequest, "invalid_body", "")
+	if n := count(t, env, `SELECT count(*) FROM messages`); n != 1 {
+		t.Fatalf("%d messages stored, want 1", n)
+	}
+}
+
+func TestSendDeepBodyIsCheap(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	for name, body := range map[string]string{
+		"objects": strings.Repeat(`{"kkkkkkkkkkkkkkkkkkkk":`, 9_990) + "1" + strings.Repeat("}", 9_990),
+		"escaped": strings.Repeat(`{"~~~~~~~~~~~~~~~~~~~~":`, 9_990) + "1" + strings.Repeat("}", 9_990),
+		"open":    strings.Repeat("[", 40_000),
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		resp, raw := env.Do(secret, "POST", "/v1/messages", body)
+		runtime.ReadMemStats(&after)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s = %d; %.200s", name, resp.StatusCode, raw)
+		}
+		if n := (after.TotalAlloc - before.TotalAlloc) >> 20; n > 64 {
+			t.Errorf("%s: refusing a %d-byte body allocated %d MB", name, len(body), n)
+		}
+	}
+}
+
+func TestSendRepeatedNamePath(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	for body, path := range map[string]string{
+		`{"priority":"wake","priority":"wake"}`:         "/priority",
+		`{"metadata":{"a/b":[1,{"~":{"x":1,"x":2}}]}}`:  "/metadata/a~1b/1/~0/x",
+		`{"content":{"text":"a"},"content":{"text":1}}`: "/content",
+	} {
+		resp, raw := env.Do(secret, "POST", "/v1/messages", body)
+		wantRefusal(t, resp, raw, http.StatusBadRequest, "invalid_body", path)
+	}
+}
+
+func TestPresenceNestingLimit(t *testing.T) {
+	env := testhub.Start(t)
+	a, secret := env.NewPeer("session", "a1")
+	most := envelope.MaxNesting - 2
+	mustPresence(t, env, secret, `,"quota":{"x":`+nested(most)+`}`)
+	kept := storedQuota(t, env, a)
+	for _, n := range []int{most + 1, 1100, 9000} {
+		resp, raw := postPresence(t, env, secret, `,"quota":{"x":`+nested(n)+`}`)
+		wantRefusal(t, resp, raw, http.StatusBadRequest, "invalid_body", "/quota/<unknown>")
+	}
+	// The deepest accepted quota is still there after a report without one.
+	mustPresence(t, env, secret, "")
+	if q := storedQuota(t, env, a); q != kept {
+		t.Fatalf("stored quota = %.80s, want %.80s", q, kept)
+	}
+}
+
 func TestPresenceRefusesNumbersOutsideLimits(t *testing.T) {
 	env := testhub.Start(t)
 	a, secret := env.NewPeer("session", "a1")
@@ -127,6 +211,7 @@ func TestHeartbeatClearsStoredQuotaOutsideLimits(t *testing.T) {
 	b, _ := env.NewPeer("session", "b1")
 	for name, quota := range map[string]string{
 		"number": `{"weekly_remaining_pct":40,"x":1e400}`,
+		"deep":   `{"weekly_remaining_pct":40,"x":` + nested(envelope.MaxNesting-1) + `}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			mustPresence(t, env, secret, `,"quota":{}`)

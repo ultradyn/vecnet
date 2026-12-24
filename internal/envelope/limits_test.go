@@ -110,6 +110,32 @@ func TestValidateArrayLimits(t *testing.T) {
 	}
 }
 
+func TestValidateNestingLimit(t *testing.T) {
+	nested := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+	for _, tc := range []struct {
+		def, body, path string
+		levels          int // of the document around the nested arrays
+	}{
+		{"sendRequest", sendBody(`"metadata":{"private-key":%s}`), "/metadata/<unknown>", 2},
+		{"sendRequest", sendBody(`"job_request":{"version":1,"job_key":"k","operation":"o","instructions":"i","input":{"x":%s}}`), "/job_request/input/<unknown>", 3},
+		{"sendRequest", sendBody(`"kind":"job_status","job_status":{"job_id":"job_01JD3Q5H0X2Z4B6D8F0H2K4M6P","sequence":1,"state":"running","output":{"x":%s}}`), "/job_status/output/<unknown>", 3},
+		{"presence", `{"peer_id":"peer_01JD3Q5H0X2Z4B6D8F0H2K4M6P","state":"idle","at":"2026-01-01T00:00:00.000Z","quota":{"x":%s}}`, "/quota/<unknown>", 2},
+	} {
+		most := envelope.MaxNesting - tc.levels
+		if err := envelope.Validate(tc.def, []byte(fmt.Sprintf(tc.body, nested(most)))); err != nil {
+			t.Errorf("%s: %d levels refused: %v", tc.path, envelope.MaxNesting, err)
+		}
+		for _, n := range []int{most + 1, 1100, 9000, 40_000} {
+			err := envelope.Validate(tc.def, []byte(fmt.Sprintf(tc.body, nested(n))))
+			if n == 40_000 { // the decoder stops at 10,000 levels, before any path is known
+				wantPath(t, err, "")
+				continue
+			}
+			wantPath(t, err, tc.path)
+		}
+	}
+}
+
 func TestValidateRefusalIsCheap(t *testing.T) {
 	big := func(n int) string {
 		return strings.TrimSuffix(strings.Repeat(`{"size":1e999999},`, n), ",")
