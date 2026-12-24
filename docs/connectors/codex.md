@@ -104,6 +104,13 @@ Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update
 command finishing does not prove all installations or sessions are ready.
 
+The inventory is private. On Linux and macOS, repair, enrollment and automatic
+maintenance refuse it when your home directory, `~/.local`, `~/.local/state` or
+`~/.local/state/vecnet` is writable by its group or others, or when
+`~/.local/state/vecnet/projects` is not mode 0700. A umask of 002 can create `~/.local`
+that way. The error names the directory and the `chmod` to run; ordinary commands print
+it as a warning, at most once a day.
+
 Maintenance does not recreate deleted projects. One with nothing installed is
 dropped from the inventory. One with managed files stays, and the repair report lists
 it under `deferred` without failing: restore the directory or forget it. A saved

@@ -93,6 +93,10 @@ func (a *app) localStartup(args []string) {
 	worker.ctx = ctx
 	p, err := worker.observeLocalProject(localSoftwareVersion(), time.Now())
 	if err != nil {
+		var unsafe *localUnsafeStateError
+		if errors.As(err, &unsafe) {
+			a.warnUnsafeLocalState(unsafe)
+		}
 		return
 	}
 	// Inventory is not an instruction to install. Adopt only recognized existing
@@ -185,6 +189,25 @@ func (a *app) localStartup(args []string) {
 	if pending {
 		a.scheduleLocalRepair()
 	}
+}
+
+// warnUnsafeLocalState says at most once a day per path that maintenance is
+// off. Without a stamp to remember that by, it stays quiet.
+func (a *app) warnUnsafeLocalState(unsafe *localUnsafeStateError) {
+	dir, err := cacheDir(a.getenv)
+	if err != nil {
+		return
+	}
+	stamp := filepath.Join(dir, "maintenance-warning-"+hookDigest([]byte(unsafe.path))[:16])
+	if raw, err := os.ReadFile(stamp); err == nil {
+		if warned, err := time.Parse(time.RFC3339Nano, string(raw)); err == nil && time.Since(warned) >= 0 && time.Since(warned) < 24*time.Hour {
+			return
+		}
+	}
+	if writeFileAtomic(stamp, []byte(time.Now().UTC().Format(time.RFC3339Nano))) != nil {
+		return
+	}
+	a.warn("automatic maintenance is off: %v", unsafe)
 }
 func (a *app) scheduleLocalRepair() {
 	exe, err := os.Executable()

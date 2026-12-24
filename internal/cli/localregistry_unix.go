@@ -28,14 +28,24 @@ func localRegistryCheck(f *os.File, directory, private bool) error {
 		return err
 	}
 	if int(st.Uid) != localRegistryEUID() {
-		return fmt.Errorf("unsafe local inventory: %s is owned by another user", f.Name())
+		return &localUnsafeStateError{path: f.Name(), problem: "is owned by another user; run vecnet as that user, or change the owner"}
 	}
+	special := info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0
 	if directory {
-		if !info.IsDir() || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || info.Mode().Perm()&0022 != 0 || private && info.Mode().Perm() != 0700 {
-			return fmt.Errorf("unsafe local inventory directory %s", f.Name())
+		problem, mode := "is writable by its group or others", "go-w"
+		if private {
+			problem, mode = "must be accessible only to you (0700)", "700"
 		}
-	} else if !info.Mode().IsRegular() || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || info.Mode().Perm() != 0600 || st.Nlink != 1 {
-		return fmt.Errorf("unsafe local inventory file %s: require a single-link, owner-only regular file (0600)", f.Name())
+		if !info.IsDir() || special || info.Mode().Perm()&0022 != 0 || private && info.Mode().Perm() != 0700 {
+			if special {
+				problem = "has a setuid, setgid or sticky bit"
+				// GNU chmod keeps a directory's setgid bit under a numeric mode.
+				mode = "ug-s,-t," + strings.Replace(mode, "700", "u=rwx,go=", 1)
+			}
+			return &localUnsafeStateError{path: f.Name(), problem: problem, fix: "chmod " + mode + " " + hookShellWord(f.Name())}
+		}
+	} else if !info.Mode().IsRegular() || special || info.Mode().Perm() != 0600 || st.Nlink != 1 {
+		return &localUnsafeStateError{path: f.Name(), problem: "must be a single-link, owner-only regular file (0600)"}
 	}
 	return nil
 }
