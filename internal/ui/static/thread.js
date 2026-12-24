@@ -102,13 +102,15 @@ export function mount(root, ctx) {
   }, { ignore: DELIVERY_STATE });
   // The shell loads the detail for the tab's title and shares it.
   const detail = ctx.threadDetail || store.resource(tag, () => api.thread(threadId), { ignore: DELIVERY_STATE });
-  // A message between other peers is no event to the operator: the matrix that
-  // a receipt reloads is where it first shows, unless a history load is on its way.
-  const matrix = store.resource(tag, async causes => {
-    const out = await loadMatrix(api, threadId), last = out.rows[out.rows.length - 1], had = msgs();
-    if (!gone && causes.has('receipt') && !history.loading() && last && had.length && !had.some(m => m.message_id === last.message_id)) {
-      history.reload('delivery');
-      detail.reload('delivery');
+  // A message between other peers is no event to the operator: the matrix, which
+  // receipts and acks reload, is where it first shows. The history and the
+  // detail then load too if they lack it, unless they are loading already. A
+  // message to or from the operator has its own event on the way.
+  const matrix = store.resource(tag, async () => {
+    const out = await loadMatrix(api, threadId), last = out.rows[out.rows.length - 1];
+    if (!gone && last && last.sender !== me && !(last.cells || []).some(c => c.recipient === me)) {
+      if (!history.loading() && history.get() && !msgs().some(m => m.message_id === last.message_id)) history.reload('delivery');
+      if (!detail.loading() && detail.get()?.row?.last_message_at < last.created_at) detail.reload('delivery');
     }
     return out;
   }, { afterAck: true });

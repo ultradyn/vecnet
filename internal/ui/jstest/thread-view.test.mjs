@@ -19,7 +19,7 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
     calls: { messages: [], matrix: 0, thread: 0 }, receipts: [],
   };
   const cell = (m, recipient) => ({ recipient, delivery_id: 'dly_' + m.message_id + '_' + recipient, display: 'accepted', state: 'accepted', read_at: read ? at(0) : null, ...(hub.deliveries.get(m.message_id + ' ' + recipient) || {}) });
-  const row = () => ({ thread: { thread_id: THREAD, title: hub.title, participants: [ME, A, B], message_count: hub.messages.length, budget_remaining: 400 }, archived_at: hub.archived });
+  const row = () => ({ thread: { thread_id: THREAD, title: hub.title, participants: [ME, A, B], message_count: hub.messages.length, budget_remaining: 400 }, archived_at: hub.archived, last_message_at: hub.messages.length ? hub.messages[hub.messages.length - 1].created_at : at(0) });
   const copy = v => JSON.parse(JSON.stringify(v));
   const api = {
     messages: async (id, { limit, after }) => {
@@ -28,7 +28,7 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
       const page = hub.messages.slice(from, from + limit), more = from + limit < hub.messages.length;
       return copy({ messages: page, next_after: more ? page[page.length - 1].message_id : null, hosted_blobs: hub.hosted, blob_states: hub.states });
     },
-    matrix: async () => { hub.calls.matrix++; return copy({ recipients: [ME, B], rows: hub.messages.map(m => ({ message_id: m.message_id, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: null }); },
+    matrix: async () => { hub.calls.matrix++; return copy({ recipients: [ME, B], rows: hub.messages.map(m => ({ message_id: m.message_id, created_at: m.created_at, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: null }); },
     thread: async () => { hub.calls.thread++; return copy({ row: row(), files: [], open_approvals: hub.approvals }); },
     peers: async () => copy({ peers: hub.peers }),
     myThreads: async () => copy({ threads: [row().thread] }),
@@ -550,22 +550,107 @@ test('a message between other peers, which is no event here, comes with the next
   assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
 });
 
-test('a receipt asks for no history that is already loading, nor for a view that is gone', async t => {
+// before runs fn as each request for what goes out: it may wait, throw or
+// change what the hub then answers.
+function before(v, what, fn) {
+  const real = v.ctx.api[what];
+  v.ctx.api[what] = async (...a) => { await fn(...a); return real(...a); };
+}
+const e503 = () => Object.assign(new Error('busy'), { status: 503 });
+const silent = (n, extra) => msg(n, { recipients: [B], ...extra }); // no event to the operator
+const shown = v => [nodes(v).map(el => el.id.slice(6)).join(), v.root.querySelector('.ids').textContent.split(' · ')[1]];
+
+// The next poll may park for WAIT seconds, so nothing but the pump's own retry
+// would ask again.
+for (const what of ['messages', 'thread']) {
+  test('a message between other peers comes with a receipt or an ack though the ' + what + ' request it needs fails', async t => {
+    const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A, B] })], sleep: turn });
+    let bad = 0;
+    before(v, what, () => { if (bad > 0) { bad--; throw e503(); } });
+    bad = 2;
+    v.hub.messages.push(silent(2));
+    await v.say(on('receipt'));
+    assert.deepEqual(shown(v), ['1,2', '2 messages']);
+    // This one lands as the operator's message is acked.
+    let once = true;
+    before(v, 'ack', () => { if (once) { once = false; v.hub.messages.push(silent(4)); bad = 2; } });
+    v.hub.messages.push(msg(3));
+    await v.say(arrival(msg(3)));
+    assert.deepEqual(shown(v), ['1,2,3,4', '4 messages']);
+    assert.equal(bad, 0);
+  });
+}
+
+test('a detail read before the last message is read again, so its count and open approvals are right', async t => {
+  const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A, B] })], sleep: turn });
+  v.store.setHubNow(at(60));
+  let land = null;
+  before(v, 'messages', async () => { if (land) { const fn = land; land = null; for (let i = 0; i < 5; i++) await turn(); fn(); } });
+  const ask = { approval_id: 'apr_1', question: 'Ship it?', options: ['yes', 'no'], expires_at: at(900) };
+  // The history is slower than the detail: it has the request, the detail not.
+  land = () => { v.hub.messages.push(silent(3, { kind: 'approval_request', approval_request: ask })); v.hub.approvals = [{ ...ask, message_id: 'msg_3', addressed_to_me: false }]; };
+  v.hub.messages.push(msg(2));
+  await v.say(arrival(msg(2)));
+  assert.deepEqual(shown(v), ['1,2,3', '3 messages']);
+  assert.match(v.node(3).querySelector('.apr').textContent, /expires in/);
+  // The same with a receipt alone, whose load can be behind: the next mends it.
+  land = () => { v.hub.messages.push(silent(5)); };
+  v.hub.messages.push(silent(4));
+  await v.say(on('receipt'));
+  await v.say(on('receipt'));
+  assert.deepEqual(shown(v), ['1,2,3,4,5', '5 messages']);
+  v.costs();
+  await v.say(on('receipt'));
+  assert.deepEqual(v.costs(), { messages: [], matrix: 1, thread: 0 });
+});
+
+test('a message between other peers that lands while the thread opens is not left out', async t => {
+  const v = await view(t);
+  v.off();
+  // The history has answered by the time it lands; the matrix has not.
+  before(v, 'matrix', async () => { for (let i = 0; i < 5; i++) await turn(); if (v.hub.messages.length === 3) v.hub.messages.push(silent(4)); });
+  const root = new El('div');
+  v.main.append(root);
+  const off = mount(root, v.ctx);
+  try {
+    await v.settled();
+    assert.deepEqual(shown({ root, list: root.querySelector('.msgs') }), ['1,2,3,4', '4 messages']);
+  } finally { off(); }
+});
+
+test('a message to or from the operator is fetched for its own event, not by the ack before it', async t => {
+  const v = await live(t, { sleep: turn });
+  let next = [msg(5), msg(6, { sender: ME, recipients: [A] })];
+  before(v, 'ack', () => { if (next.length) v.hub.messages.push(next.shift()); });
+  v.hub.messages.push(msg(4));
+  await v.say(arrival(msg(4)));
+  assert.deepEqual(v.costs(), { messages: ['msg_3'], matrix: 1, thread: 1 });
+  await v.say(arrival(msg(5)));
+  assert.deepEqual(v.costs(), { messages: ['msg_4'], matrix: 1, thread: 1 });
+  await v.say(on('operator_view', { reason: 'sent' }));
+  assert.deepEqual(v.costs(), { messages: [''], matrix: 1, thread: 1 });
+  assert.deepEqual(shown(v), ['1,2,3,4,5,6', '6 messages']);
+});
+
+test('a receipt asks for nothing that is already loading, nor for a view that is gone', async t => {
   let slow = '', land = () => {};
   const v = await live(t, { messages: [msg(1, { sender: ME, recipients: [A] })], sleep: turn });
-  for (const what of ['messages', 'matrix']) {
+  for (const what of ['messages', 'thread', 'matrix']) {
     const real = v.ctx.api[what];
     v.ctx.api[what] = async (...a) => { const out = await real(...a); if (what === slow) { slow = ''; await new Promise(resolve => { land = resolve; }); } return out; };
   }
-  slow = 'messages';
-  v.hub.messages.push(msg(2, { sender: ME, recipients: [A] }));
-  let said = v.say(on('operator_view', { reason: 'sent' }), on('receipt'));
-  for (let i = 0; i < 10; i++) await turn();
-  land();
-  await said;
-  assert.deepEqual(v.costs(), { messages: [''], matrix: 1, thread: 1 });
+  let said;
+  for (const [i, what] of ['messages', 'thread'].entries()) {
+    slow = what;
+    v.hub.messages.push(silent(2 + i));
+    said = v.say(on('operator_view', { reason: 'sent' }), on('receipt'));
+    for (let j = 0; j < 10; j++) await turn();
+    land();
+    await said;
+    assert.deepEqual(v.costs(), { messages: [''], matrix: 1, thread: 1 }, what);
+  }
   slow = 'matrix';
-  v.hub.messages.push(msg(3, { recipients: [B] }));
+  v.hub.messages.push(silent(4));
   said = v.say(on('receipt'));
   for (let i = 0; i < 10; i++) await turn();
   v.off();
