@@ -106,6 +106,12 @@ test('a thread that cannot be loaded says so, and the retry that works replaces 
 // The value lands while its load still counts as running, so the end of the
 // first load is news although no value changes with it. The history answers
 // last here: anything after it would draw again and hide a missed end.
+test('the messages show though the first delivery matrix load fails last', async t => {
+  const v = await view(t, { extra: { matrix: async () => { for (let i = 0; i < 8; i++) await turn(); throw e503(); } } });
+  assert.doesNotMatch(v.list.textContent, /Loading/);
+  assert.equal(nodes(v).length, 3);
+});
+
 test('a thread with no messages stops loading when its first load ends', async t => {
   const v = await view(t, { messages: [], extra: { messages: async () => { for (let i = 0; i < 5; i++) await turn(); return { messages: [], next_after: null, hosted_blobs: {}, blob_states: {} }; } } });
   assert.ok(v.ctx.threads.get());
@@ -180,6 +186,15 @@ test('a rename rebuilds the messages that name the peer, and no others', async t
   await reload(v, 'peers');
   assert.equal(v.node(1).querySelector('.kind').textContent, 'Launcher');
   unmoved(v, [two]);
+});
+
+test('a rename shows in the chip of a message that names the peer nowhere else', async t => {
+  const v = await view(t, { messages: [msg(1, { reactions: [{ emoji: '👍', peers: [B] }] }), msg(2)] });
+  const title = () => v.node(1).querySelector('.rx-chip').title;
+  assert.match(title(), /bob/);
+  v.hub.peers = v.hub.peers.map(p => (p.peer_id === B ? { ...p, name: 'robert' } : p));
+  await reload(v, 'peers');
+  assert.match(title(), /robert/);
 });
 
 test('receipts move on a message that is otherwise unchanged', async t => {
@@ -343,6 +358,16 @@ test('an open reaction picker stays open and expanded while other messages arriv
   assert.equal(document.activeElement, focused);
   assert.equal(v.node(2).querySelectorAll('.rx-btn').length, 1);
   unmoved(v, before);
+});
+
+test('an open picker takes the button of a kept message with it', async t => {
+  const v = await view(t);
+  const btn = () => document.getElementById('rx-btn-msg_2');
+  btn().click();
+  const first = btn();
+  v.hub.messages.unshift(msg(0));
+  await reload(v, TAG);
+  assert.notEqual(btn(), first, 'the picker is placed again only by a new button');
 });
 
 test('a new avatar and the end of the day redraw the messages they change', async t => {
