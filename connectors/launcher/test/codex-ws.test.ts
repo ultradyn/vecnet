@@ -215,6 +215,15 @@ test('an oversized message can be skipped without closing', { timeout: 5000 }, a
   s.write(frame(1, 'stop' + 'z'.repeat(2000))); assert.match(await end, /maxMessageBytes/);
 });
 
+test('a skipped message over 1 GiB closes the connection', { timeout: 5000 }, async t => {
+  const s = await wireServer(t), c = await connectUnixWebSocket(s.path, { ...opts, maxMessageBytes: 1000, skipOversized: () => true }); t.after(() => c.close());
+  const q = messages(c), end = closed(c), GiB = 1024 ** 3;
+  const head = (length: number) => { const h = Buffer.alloc(10); h[1] = 127; h.writeBigUInt64BE(BigInt(length), 2); return h; };
+  s.write(Buffer.concat([frame(1, 'x'.repeat(200_000)), frame(1, 'next')])); assert.equal(await q.next(), 'next');
+  // Neither fragment is over the limit alone. The second one's data never comes.
+  s.write(Buffer.concat([frame(1, 'x'.repeat(200_000), false), head(GiB - 100_000)])); assert.match(await end, /skipped message/);
+});
+
 test('fake unloads 60 s after its last subscriber leaves', { timeout: 5000 }, async t => {
   const { f, r, clock } = await fake(t);
   f.setThread({ id: 't', status: { type: 'idle' } }); f.attachOther('t');

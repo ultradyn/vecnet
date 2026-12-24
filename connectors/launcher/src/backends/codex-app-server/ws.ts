@@ -32,6 +32,8 @@ export interface WsOptions {
 const startBytes = 256;
 // Each kept fragment costs far more than one byte, so bytes alone are no limit.
 const maxFragments = 65_536;
+// A message that never ends would otherwise hold the connection for ever.
+const maxDiscardBytes = 1024 ** 3;
 
 /** Minimal RFC 6455 client over a socket or a binary stdio tunnel. Discovery
  * and JSON-RPC belong to the caller. Only GET / is ever used, never shutdown. */
@@ -49,7 +51,7 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
     // Chunks wait here until `needed` bytes are buffered. Joining on every
     // chunk would copy a large frame once per chunk.
     let chunks: Buffer[] = [], buffered = 0, needed = 0;
-    let discarding = false, discard = 0;
+    let discarding = false, discard = 0, discarded = 0;
     const listeners: ((text: string) => void)[] = [], closers: ((why: string) => void)[] = [];
     const queued: string[] = []; let queuedBytes = 0;
     const timeout = setTimeout(() => finish('WebSocket handshake timeout'), o.timeoutMs);
@@ -169,9 +171,11 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
           if (o.skipOversized && bytes.length < end) { needed = end; return; }
           const start = Buffer.concat([...fragments.slice(0, startBytes).map(f => f.subarray(0, startBytes)), bytes.subarray(at, end)]);
           if (!o.skipOversized?.(start.toString('latin1', 0, startBytes))) { protocol('WebSocket maxMessageBytes exceeded', 1009); return; }
-          discarding = true; fragments = []; fragmentBytes = 0;
+          discarding = true; discarded = fragmentBytes; fragments = []; fragmentBytes = 0;
         }
         if (!control && discarding) {
+          discarded += length;
+          if (discarded > maxDiscardBytes) { protocol('WebSocket skipped message too large', 1009); return; }
           bytes = bytes.subarray(at); discard = length; fragmenting = discarding = !fin; continue;
         }
         if (bytes.length < at + length) { needed = at + length; return; }
