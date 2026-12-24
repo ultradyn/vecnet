@@ -131,15 +131,42 @@ func setHookBudget(t *testing.T, budget time.Duration) {
 }
 
 // ExtendHookBudget gives one test's hook runs the time a slow runner needs.
-// The shared hook fixtures call it, so a test about the product deadline sets
+// The shared hook fixtures call it once their directory exists
+// (awaitHookWorkers), so a test about the product deadline sets
 // hookBudgetProduct after its fixture. Any other budget already set stays.
 // CI ends a test process after 50 s, so a stuck hook, or a stuck child with
 // hookChildStart added, must fail its own test before that.
 func ExtendHookBudget(t *testing.T) {
 	t.Helper()
+	awaitHookWorkers(t)
 	if hookBudget == hookBudgetProduct {
 		setHookBudget(t, 20*time.Second)
 	}
+}
+
+// awaitHookWorkers makes the test wait at its end for the hook goroutines it
+// started. A hook that ran out of time leaves one behind, which would still
+// write to the test's directories while they are removed. Call it after those
+// directories exist: cleanups run last in, first out. Calling it again is fine.
+func awaitHookWorkers(t *testing.T) {
+	t.Helper()
+	var workers sync.WaitGroup
+	previous := hookWorker
+	hookWorker = func() func() {
+		workers.Add(1)
+		end := previous()
+		return func() { end(); workers.Done() }
+	}
+	t.Cleanup(func() {
+		hookWorker = previous
+		ended := make(chan struct{})
+		go func() { workers.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Error("a hook goroutine was still running 10 s after the test")
+		}
+	})
 }
 
 // hookChildStart is what a hook child may take to start, on top of its budget.

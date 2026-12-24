@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,17 +39,23 @@ type claudeBuildFixture struct {
 	start string
 }
 
-// claudeBuildHashBudgetProduct is the hash budget vecnet ships, read before any
-// test changes claudeBuildHashBudget.
-var claudeBuildHashBudgetProduct = claudeBuildHashBudget
+// The hash budget and the digest store's limit that vecnet ships, read before
+// any test changes them.
+var (
+	claudeBuildHashBudgetProduct       = claudeBuildHashBudget
+	claudeExeDigestsStoreBudgetProduct = claudeExeDigestsStoreBudget
+)
 
 // startClaudeBuildFixture starts the helper from exe (the test binary when
-// empty) and waits for its identity row. It raises the hash budget: a slow
-// runner needs over a second to hash the test binary.
+// empty) and waits for its identity row. It raises both budgets: a slow runner
+// needs over a second to hash the test binary, and longer than the store's limit
+// to take its lock.
 func startClaudeBuildFixture(t *testing.T, exe string) *claudeBuildFixture {
 	t.Helper()
-	claudeBuildHashBudget = 20 * time.Second
-	t.Cleanup(func() { claudeBuildHashBudget = claudeBuildHashBudgetProduct })
+	claudeBuildHashBudget, claudeExeDigestsStoreBudget = 20*time.Second, 20*time.Second
+	t.Cleanup(func() {
+		claudeBuildHashBudget, claudeExeDigestsStoreBudget = claudeBuildHashBudgetProduct, claudeExeDigestsStoreBudgetProduct
+	})
 	d, err := canonicalCodexPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -309,18 +316,45 @@ func TestClaudeBuildCacheAvoidsRehash(t *testing.T) {
 	}
 }
 
-// The fixture raises claudeBuildHashBudget, so only this test notices a changed
-// product value.
-func TestClaudeBuildHashBudgetProductValue(t *testing.T) {
-	if claudeBuildHashBudgetProduct != time.Second {
-		t.Fatalf("claudeBuildHashBudget is %s, want 1s", claudeBuildHashBudgetProduct)
+// The fixture raises both budgets, so only this test notices a changed product
+// value.
+func TestClaudeBuildBudgetProductValues(t *testing.T) {
+	if claudeBuildHashBudgetProduct != time.Second || claudeExeDigestsStoreBudgetProduct != 250*time.Millisecond {
+		t.Fatalf("hash budget %s and store budget %s, want 1s and 250ms", claudeBuildHashBudgetProduct, claudeExeDigestsStoreBudgetProduct)
+	}
+}
+
+// A digest store whose lock is held gives up after the product limit.
+func TestClaudeExeDigestStoreHeldLockEndsAtBudget(t *testing.T) {
+	f := newClaudeBuildFixture(t)
+	a := f.app()
+	unlock, err := a.lockLocalState(context.Background(), claudeExeDigestsLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	claudeExeDigestsStoreBudget = claudeExeDigestsStoreBudgetProduct
+	start := time.Now()
+	err = a.claudeExeDigestStore(context.Background(), "1:2:3:4:5", strings.Repeat("a", 64), time.Now().UTC())
+	if elapsed := time.Since(start); err == nil || elapsed < claudeExeDigestsStoreBudget || elapsed > claudeExeDigestsStoreBudget+10*time.Second {
+		t.Fatalf("store under a held lock: %v after %s, want an error after %s", err, elapsed, claudeExeDigestsStoreBudget)
 	}
 }
 
 // A test about anything but the budget must pass on a runner that needs longer
 // than the product value for one hash.
 func TestClaudeBuildFixtureOutlastsProductBudget(t *testing.T) {
-	f := newClaudeBuildFixture(t)
+	// Its own copy: a go command that links or stamps the test binary during the
+	// long hash would change the file under the observation.
+	raw, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPath := filepath.Join(t.TempDir(), "claude-version-copy")
+	if err := os.WriteFile(copyPath, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := startClaudeBuildFixture(t, copyPath)
 	realHash := claudeBuildHash
 	claudeBuildHash = func(ctx context.Context, r io.Reader) (string, error) {
 		time.Sleep(claudeBuildHashBudgetProduct + 100*time.Millisecond)

@@ -300,7 +300,8 @@ func TestHookBlockedStderrReturnsWithinBudget(t *testing.T) {
 	setHookBudget(t, hookBudgetProduct)
 	start := time.Now()
 	code := RunContext(context.Background(), []string{"hook", "--event", "user-prompt"}, strings.NewReader(""), &out, hookBlockedWriter{release}, func(k string) string { return env[k] })
-	if elapsed := time.Since(start); code != 0 || elapsed > hookBudget+500*time.Millisecond {
+	// An early end would mean that nothing was written to stderr.
+	if elapsed := time.Since(start); code != 0 || elapsed < hookBudget || elapsed > hookBudget+500*time.Millisecond {
 		t.Fatalf("blocked stderr: exit=%d elapsed=%s", code, elapsed)
 	}
 }

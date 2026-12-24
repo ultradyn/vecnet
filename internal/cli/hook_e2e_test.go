@@ -23,8 +23,8 @@ import (
 
 func hookUser(t *testing.T, hub, secret string) *user {
 	t.Helper()
-	cli.ExtendHookBudget(t)
 	u := profileUser(t, hub, secret)
+	cli.ExtendHookBudget(t)
 	// Legacy-hook admission canonicalizes the shared per-user authority even
 	// for Claude fixtures. Never fall back to the build-box user's HOME.
 	if err := cliFixtureMkdirAll(u.env["HOME"], 0700); err != nil {

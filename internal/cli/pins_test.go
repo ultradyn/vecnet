@@ -129,7 +129,6 @@ func TestTOFUOldHub404(t *testing.T) {
 	}
 }
 func TestHookDoesNotTOFU(t *testing.T) {
-	ExtendHookBudget(t)
 	var calls, polls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/hub/identity" {
@@ -146,6 +145,7 @@ func TestHookDoesNotTOFU(t *testing.T) {
 	}))
 	defer srv.Close()
 	_, env := pinTestEnv(t, "[profiles.p]\nhub = \""+srv.URL+"\"\nsecret = \"secret\"\n")
+	ExtendHookBudget(t)
 	if code, _, _ := pinRun(env, "hook", "--event", "user-prompt"); code != 0 {
 		t.Fatalf("hook exit %d", code)
 	}

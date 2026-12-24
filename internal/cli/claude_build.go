@@ -117,11 +117,11 @@ const (
 	claudeExeDigestsLock = "claude-exe-digests"
 	claudeExeDigestsMax  = 16
 	claudeExeDigestsLim  = 64 << 10
-	// claudeExeDigestsStoreBudget bounds the store's lock wait: an
-	// contention-bound or slow lock skips the cache write and keeps the
-	// observation evidence.
-	claudeExeDigestsStoreBudget = 250 * time.Millisecond
 )
+
+// claudeExeDigestsStoreBudget bounds the store's lock wait: a contended or slow
+// lock skips the cache write and keeps the observation evidence.
+var claudeExeDigestsStoreBudget = 250 * time.Millisecond
 
 var (
 	claudeExeIdentityRE = regexp.MustCompile(`^[0-9]{1,20}(:[0-9]{1,20}){4}$`)
