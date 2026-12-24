@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { permissionRequest, CANCEL_OPTION } from '../src/backends/acp/permission.ts';
-import { finishPermission, validateLaunchPermission } from '../src/contract/permission.ts';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { approvalCard, canonical as canonicalPath, finishPermission, finishPermissions, validateLaunchPermission } from '../src/contract/permission.ts';
+import { classifyPermission } from '../src/policy.ts';
 
 function request(toolCall: Record<string, unknown> = {}) {
   return { sessionId: 'session', toolCall: { toolCallId: 'tool', ...toolCall }, options: [
@@ -26,6 +29,29 @@ for (const [toolKind, kind, access] of [['read', 'other', 'read'], ['edit', 'edi
     assert.equal(p.kind, kind); assert.equal(p.paths?.[0].access, access); assert.equal(p.fidelity.paths, 'reported');
   });
 }
+test('ACP says read only for a read or search tool, and counts an access it does not know as a write', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  const file = join(tmpdir(), 'outside-file'), shown = canonicalPath(file);
+  const ask = (tool: Record<string, unknown>) => {
+    const r = permissionRequest(request({ locations: [{ path: file }], ...tool }), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
+    return { access: r.permission.paths?.[0].access, question: approvalCard(finished, r.summary, r.options).question.replace(/^\[[^\]]*\] /, ''),
+      categories: classifyPermission(finished.published, ctx.home) };
+  };
+  const word = /[\s'",]/.test(shown) ? `'${shown}'` : shown;
+  for (const kind of ['read', 'search']) {
+    const r = ask({ kind, name: 'read_file' });
+    assert.equal(r.access, 'read'); assert.equal(r.question, `Read ${word}`); assert.ok(!r.categories.includes('outside_workspace_writes'));
+  }
+  for (const kind of ['other', 'think', 'execute', 'fetch', 'switch_mode', 'future', undefined, 7]) {
+    const r = ask({ kind, name: 'write_file', rawInput: { path: file, content: 'x' } });
+    assert.equal(r.access, 'write', String(kind)); assert.ok(r.question.includes(`Use ${word} with tool write_file`), r.question);
+    assert.ok(!/\b(?:Read|Write)\b/.test(r.question), r.question); assert.ok(r.categories.includes('outside_workspace_writes'), String(kind));
+  }
+  assert.ok(ask({}).question.startsWith(`Use ${word} with a tool the request does not name`));
+  // The name comes from the agent.
+  const long = ask({ name: `x. Read /a\u202e\n${'y'.repeat(500)}` });
+  assert.match(long.question, /with tool 'x\. Read \/a\\u\{202e\} ⏎ y+ …\[\d+ characters left out\]… y+'?/); assert.ok(long.question.length < 450);
+});
 test('ACP network/MCP mapping and bounded canonical permission use existing daemon contract', () => {
   const p = permissionRequest(request({ kind: 'fetch', rawInput: { url: 'https://example.invalid:8443/path' } }), 'request').permission;
   assert.deepEqual(p.host, { name: 'example.invalid', protocol: 'https', port: 8443 }); assert.equal(p.fidelity.host, 'reported');
@@ -58,7 +84,9 @@ test('ACP keeps command arguments, and claims no command it cannot fully read', 
   for (const args of [[], null, undefined]) assert.deepEqual(mapped({ command: 'git status', args }), { command: { line: 'git status' }, fidelity: 'line' });
   for (const raw of [{ command: 'rm', args: '-rf /' }, { command: 'rm', args: ['-rf', 1] }, { command: 'rm', args: { 0: '-rf' } }, { command: ['rm', 1] }, { command: [] }, { command: { line: 'rm' } }, { command: ' ' },
     // Two different commands: showing one would hide the other.
-    { command: 'ls', CommandLine: 'reboot' }, { command: 'ls', argv: ['reboot'] }, { command: 'rm a b', argv: ['rm', 'a b'] }]) {
+    { command: 'ls', CommandLine: 'reboot' }, { command: 'ls', argv: ['reboot'] }, { command: 'rm a b', argv: ['rm', 'a b'] },
+    // Joined into a line, the shell would act on these characters.
+    { command: ['echo', ';reboot'], CommandLine: 'echo ;reboot' }, { command: 'echo "a"', argv: ['echo', '"a"'] }, { command: 'ls *', argv: ['ls', '*'] }, { command: 'echo $HOME', argv: ['echo', '$HOME'] }]) {
     assert.deepEqual(mapped(raw), { command: {}, fidelity: 'none' }, JSON.stringify(raw));
   }
   assert.deepEqual(mapped({ command: 'git status', argv: ['git', 'status'] }), { command: { line: 'git status' }, fidelity: 'line' });

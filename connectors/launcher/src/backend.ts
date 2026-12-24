@@ -207,7 +207,7 @@ export interface LaunchPermission {
   };
   paths?: Array<{
     path: string;                  // absolute, after realpath where it exists
-    access: "read" | "write" | "delete" | "move";
+    access: "read" | "write" | "delete" | "move"; // "write" also when the backend does not say what the tool does with the path
     in_workspace: boolean;         // launcher-computed against the session's workspace root
   }>;
   host?: { name: string; protocol?: string; port?: number };

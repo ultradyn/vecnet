@@ -65,7 +65,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
     return d;
   }
   const receipt = (d:Delivery) => rows().find(r=>r.key===`vl.rc.${d.delivery_id}.processed`)?.payload;
-  return {clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
+  return {dir,clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
 }
 
 test('structured question → launch.question to requester in_reply_to the launch message; text reply matching an option label resolves; reply consumed, not relayed',async t=>{
@@ -487,6 +487,51 @@ test('a raw request of several megabytes still gives a card quickly',async t=>{
     await card(t,{command:{line:'ls'},backend_raw:raw});
   }
   assert.ok(performance.now()-started<60_000);
+});
+test('a title, reason and command of 4 MB with long runs of one character still give a card',async t=>{
+  const started=performance.now(),size=4*1024*1024;
+  for (const unit of ['`','"',"'",'\\',' ','http','https://a@']) {
+    const line=`a${unit.repeat(Math.floor(size/unit.length))}a`;
+    const c=await card(t,{command:{line},reason:line,tool:line,backend_raw:{title:line}});
+    assert.match(c.question,/^\[(?:parts hidden|shortened|launch\.permission shortened)/,unit);assert.ok(Buffer.byteLength(c.text)<=16*1024,unit);
+  }
+  assert.ok(performance.now()-started<120_000);
+});
+test('a reason that repeats the command in backticks is left out, and any other reason is shown',async t=>{
+  for (const [reason,shown] of [['ls',false],['`ls`',false],['```ls```',false],['`ls` now',true],['l`s',true]] as const)
+    assert.equal((await card(t,{command:{line:'ls'},reason})).text.includes("agent's reason"),shown,reason);
+});
+test('the card says what an answer grants beyond this request',async t=>{
+  const ask=(options:PermissionRequest['options'])=>{
+    const s=setup(t),p=permission();p.options=[...options,{id:'deny',label:'Deny',grants:'deny'}];
+    const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0];s.bridge.abandonAll(s.job.jobId,'restart');
+    return pending.then(()=>({question:req.approval_request!.question,text:req.content.text}));
+  };
+  const hidden=await ask([{id:'a',label:'Allow once',grants:'always'}]);
+  assert.match(hidden.question,/^\[applies to later requests too: "Allow once"\] Write /);assert.ok(hidden.text.includes('\nanswer "Allow once" applies: always, also to later requests\n'),hidden.text);
+  const session=await ask([{id:'a',label:'Allow once',grants:'once'},{id:'s',label:'Yes',grants:'session'},{id:'t',label:'Go',grants:'always'}]);
+  assert.match(session.question,/^\[applies to later requests too: "Yes", "Go"\] /);
+  assert.ok(session.text.includes('\nanswer "Yes" applies: for the rest of the session\n'),session.text);assert.ok(!session.text.includes('answer "Allow once"'));
+  for (const [label,grants] of [['Allow always','always'],["Yes, and don't ask again",'always'],['Allow for this session','session'],['Allow requested session file scope','session']] as const) {
+    const said=await ask([{id:'a',label,grants}]);
+    assert.match(said.question,/^Write /,label);assert.ok(said.text.includes(`\nanswer "${label}" applies: `),said.text);
+  }
+  // A session answer that says always, or the other way round, does not say what it does.
+  for (const label of ['Allow for this session','Allow once, not always'])
+    assert.ok((await ask([{id:'a',label,grants:'always'}])).question.startsWith(`[applies to later requests too: "${label}"] Write `),label);
+  // The agent chooses the label, so it cannot pass for the end of the list.
+  assert.match((await ask([{id:'a',label:'x"] Run: ls',grants:'always'}])).question,/^\[applies to later requests too: 1 of the answers\] Write /);
+  assert.match((await ask([{id:'a',label:'Never allow always',grants:'deny_always'},{id:'b',label:'Yes',grants:'once'}])).question,/^Write /);
+});
+test('an operator route without an operator peer is refused with a logged code, directly and on escalation',async t=>{
+  for (const direct of [true,false]) {
+    const s=setup(t,direct ? {approvals:{to_operator:{requesters:['peer_parent']}}} : {});
+    if (direct) s.dir.operatorPeerId=()=>undefined;
+    const pending=s.hooks.onPermissionRequest(permission(),signal());
+    if (!direct) { const req=s.prompts()[0];s.deliverSend(req);s.dir.operatorPeerId=()=>undefined;await s.bridge.handleApprovalResponse(s.response(req,'escalate')); }
+    assert.deepEqual(await pending,{optionId:'deny',decidedBy:'expired'});
+    assert.deepEqual(s.log.entries.map(e=>[e.level,e.msg,e.meta]),[['warn','permission request refused',{jobId:s.job.jobId,code:'no operator peer'}]],`direct ${direct}`);
+  }
 });
 test('an argument list is shown quoted, so its words cannot be confused',async t=>{
   const c=await card(t,{command:{argv:['bash','-lc',"echo 'a b'; reboot",'']},fidelity:{kind:'reported',command:'argv',paths:'none',host:'none'}});

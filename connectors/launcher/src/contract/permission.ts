@@ -177,7 +177,21 @@ const block = (s: string) => gaps(visible(s).replace(/\n(?:[ \t]*\n){9,}/g,run=>
 const quoted = (s: string) => `'${s.replaceAll("'","'\\''")}'`;
 const shownWord = (s: string) => { const line = oneLine(s); return /[\s'",]/.test(line) ? quoted(line) : line; };
 
-const QUESTION_MAX = 512, INLINE_TEXT = 4096, TEXT_MAX = 60 * 1024;
+// Loops, because /`+$/ takes quadratic time on a long run inside the text.
+function withoutBackticks(s: string): string {
+  let from = 0, to = s.length;
+  while (from < to && s[from] === '`') from++;
+  while (to > from && s[to - 1] === '`') to--;
+  return s.slice(from,to);
+}
+
+const QUESTION_MAX = 512, INLINE_TEXT = 4096, TEXT_MAX = 16 * 1024, RAW_MIN = 1024;
+/** What an answer allows beyond this request, and the label that says so itself. The agent can choose the label. */
+const LASTING: Partial<Record<Grant, { applies: string; said: RegExp }>> = {
+  session: { applies: 'for the rest of the session', said: /\bsession\b/i },
+  always: { applies: 'always, also to later requests', said: /\balways\b|\bdon['’]t ask again\b/i },
+};
+const saysGrant = (label: string, said: RegExp) => said.test(label) && !/\b(?:once|only|not|never)\b/i.test(label);
 const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
 /**
  * What the person who decides sees: the question, and the message text with the
@@ -187,6 +201,9 @@ const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
  */
 export function approvalCard({ full, published }: { full: LaunchPermission; published: LaunchPermission }, summary: string, offered: PermissionRequest['options']): { question: string; text: string } {
   const { command, host, tool } = full, order = Object.keys(VERBS);
+  // The adapter named the paths, but its tool kind does not say what happens to them.
+  const accessUnknown = full.fidelity.paths === 'reported' && full.kind !== 'edit';
+  const verb = (access: keyof typeof VERBS) => accessUnknown && access === 'write' ? 'Use' : VERBS[access];
   const paths = [...full.paths ?? []].sort((a,b)=>Number(a.in_workspace)-Number(b.in_workspace) || order.indexOf(a.access)-order.indexOf(b.access));
   const line = command?.line ?? command?.argv?.map(word=>/^[\w./:@%+,=-]+$/.test(word) ? word : quoted(word)).join(' ');
   const target = host && `${host.protocol ? `${host.protocol}://` : ''}${host.name}${host.port ? `:${host.port}` : ''}`;
@@ -196,17 +213,23 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   function bounded(s: string, max: number): string {
     const cut = cutMiddle(s,max,'bytes',utf8); textCut ||= cut !== s; return cut;
   }
-  const field = (name: string, value: string | undefined) => value === undefined ? [] : [`${name}: ${bounded(oneLine(value),1024)}`];
+  const field = (name: string, value: string | undefined) => value === undefined ? [] : [`${name}: ${bounded(oneLine(value),512)}`];
   const before = [...field('request',summary),...field('tool',tool),...field('runs in',command?.cwd),...field('connects to',target),
     ...(command?.line !== undefined && command.argv ? field('argument list',JSON.stringify(command.argv)) : [])];
   // A button holds 64 characters, and the rest of its label can be what it allows.
   const answers = offered.map(o=>({ label: optionLabel(o.label), button: published.options.find(p=>p.id===o.id)?.label }));
   const answerCut = answers.some(a=>a.button !== undefined && !a.button.startsWith(a.label)), answerLost = answers.some(a=>a.button === undefined);
-  const after = [...answers.flatMap(a=>a.button === a.label ? [] : field(a.button === undefined ? 'answer left out' : `answer "${a.button}"`,a.label)),
-    ...(full.reason === undefined || full.reason.replace(/^`+|`+$/g,'') === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
+  const lasting = published.options.flatMap(o=>{ const grant = LASTING[o.grants]; return grant ? [{ label: o.label, ...grant }] : []; });
+  const unsaid = lasting.filter(o=>!saysGrant(o.label,o.said)).map(o=>`"${o.label}"`);
+  // A label with other characters could pass for the end of the list in brackets.
+  const unsaidShown = unsaid.join(', ').length <= 140 && unsaid.every(label=>/^"[\p{L}\p{N} ,.'’…-]+"$/u.test(label)) ? unsaid.join(', ') : `${unsaid.length} of the answers`;
+  const answerLines = [...answers.flatMap(a=>a.button === a.label ? [] : field(a.button === undefined ? 'answer left out' : `answer "${a.button}"`,a.label)),
+    ...lasting.map(o=>`answer "${o.label}" applies: ${o.applies}`)].join('\n');
+  const after = [...(answerLines ? [bounded(answerLines,4096)] : []),
+    ...(full.reason === undefined || withoutBackticks(full.reason) === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
     `stays inside the workspace: ${full.outside_workspace === 'unknown' ? 'not known' : full.outside_workspace ? 'no' : 'yes'}`];
-  const pathLines = paths.map(p=>`${p.access}${p.in_workspace ? '' : ', outside the workspace'}: ${shownWord(p.path)}`).join('\n');
-  const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - 16 * 1024;
+  const pathLines = paths.map(p=>`${verb(p.access) === 'Use' ? 'access not stated, treated as write' : p.access}${p.in_workspace ? '' : ', outside the workspace'}: ${shownWord(p.path)}`).join('\n');
+  const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - RAW_MIN - 512 - utf8([...before,...after].join('\n'));
   const shownCommand = bounded(commandText,Math.max(room - utf8(pathLines),room / 2)), shownPaths = bounded(pathLines,room - utf8(shownCommand));
   let text = [...(line === undefined ? [] : [fence(shownCommand)]),
     `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
@@ -216,7 +239,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   const compact = JSON.stringify(full.backend_raw), rawRoom = INLINE_TEXT - utf8(text) - 128;
   const raw = block(compact.length > INLINE_TEXT ? compact : JSON.stringify(full.backend_raw,null,1));
   const rawShown = rawNeeded || utf8(raw) <= rawRoom;
-  if (rawShown) text += `\n\nRequest from the backend:\n${fence(bounded(raw,Math.max(rawRoom,1024)))}`;
+  if (rawShown) text += `\n\nRequest from the backend:\n${fence(bounded(raw,Math.max(rawRoom,RAW_MIN)))}`;
 
   const run = line === undefined ? '' : oneLine(line), parts = (p: LaunchPermission) => JSON.stringify([p.command,p.paths,p.host,p.tool,p.reason]);
   /** The question with each name in it cut to max characters; undefined when the command does not fit after them. */
@@ -233,11 +256,13 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
     if (paths.length) {
       let list = '', last = '', shown = 0;
       for (const p of paths) {
-        const next = `${list}${p.access === last ? ', ' : `${list && '. '}${VERBS[p.access]} `}${brief(shownWord(p.path),max)}`;
+        const next = `${list}${p.access === last ? ', ' : `${list && '. '}${verb(p.access)} `}${brief(shownWord(p.path),max)}`;
         if (shown && next.length > 2 * max) break;
         list = next; last = p.access; shown++;
       }
       if (shown < paths.length) { list += ` and ${paths.length - shown} more`; shortened = true; }
+      if (accessUnknown && full.kind !== 'mcp_tool' && paths.some(p=>p.access === 'write'))
+        list += ` with ${tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`}`;
       say.push(list);
     } else if (full.kind === 'edit') say.push('Change files the request does not name');
     if (line !== undefined) say.push(`Run${cwd === undefined ? '' : ` in ${brief(shownWord(cwd),max)}`}: `);
@@ -248,6 +273,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
       const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),...(full.redacted ? ['parts hidden'] : []),
         ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
         ...(rawShown ? [] : ['raw request not in the message']),...(answerCut ? ['answers shortened'] : []),...(answerLost ? ['answers left out'] : []),
+        ...(unsaid.length ? [`applies to later requests too: ${unsaidShown}`] : []),
         ...(parts(full) === parts(published) ? [] : ['launch.permission shortened'])];
       return `${flags.length ? `[${flags.join('; ')}] ` : ''}${say.join('. ')}`;
     }

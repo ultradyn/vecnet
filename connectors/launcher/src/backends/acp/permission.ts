@@ -12,8 +12,8 @@ const words = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 &&
 function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string[] } | undefined {
   const given = [raw.command, raw.CommandLine, raw.argv].filter(v => v !== undefined && v !== null);
   if (!given.length) return;
-  // Two forms are the same command only when joining the words loses nothing.
-  const text = (v: unknown) => words(v) && !v.some(word => !word || /\s/.test(word)) ? v.join(' ') : v;
+  // Two forms are the same command only when the shell would read the joined words as they are.
+  const text = (v: unknown) => words(v) && v.every(word => /^[\w./:@%+,=-]+$/.test(word)) ? v.join(' ') : v;
   const [first] = given, same = given.every(v => text(v) === text(first));
   if (!same || !(words(first) || typeof first === 'string' && first.trim())) return {};
   const args = raw.args ?? [];
@@ -39,12 +39,14 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
   const mcp = name?.startsWith('mcp__') || typeof tool.title === 'string' && tool.title.startsWith('mcp__');
   const kind: PermissionDraft['kind'] = mcp ? 'mcp_tool' : tool.kind === 'execute' ? 'exec' :
     ['edit', 'delete', 'move'].includes(String(tool.kind)) ? 'edit' : tool.kind === 'fetch' ? 'network' : 'other';
+  // The other kinds do not say what happens to a path, so it counts as a write.
+  const access = tool.kind === 'delete' || tool.kind === 'move' ? tool.kind : tool.kind === 'read' || tool.kind === 'search' ? 'read' : 'write';
   const command = commandOf(raw);
   const paths: NonNullable<PermissionDraft['paths']> = [];
   if (Array.isArray(tool.locations)) for (const value of tool.locations) {
     const location = object(value);
     if (typeof location.path !== 'string' || !isAbsolute(location.path)) throw new PermissionRefused('acp_permission_location');
-    paths.push({ path: location.path, access: tool.kind === 'delete' ? 'delete' : tool.kind === 'move' ? 'move' : tool.kind === 'edit' ? 'write' : 'read' });
+    paths.push({ path: location.path, access });
   }
   let host: PermissionDraft['host'];
   if (tool.kind === 'fetch' && typeof raw.url === 'string') {
