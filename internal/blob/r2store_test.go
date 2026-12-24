@@ -76,15 +76,20 @@ func r2TestAdapter(t *testing.T, object *R2Object, now *time.Time, handler http.
 // a checksum representation that SQLite cannot store. The S3 server is fake;
 // these checks are not provider acceptance.
 func TestR2HeadDownloadPersistedGrant(t *testing.T) {
+	// One migrated database serves every case. NORMAL skips the fsync per
+	// migration; the contract here is the schema, not durability.
+	db, err := store.OpenWithSynchronous(filepath.Join(t.TempDir(), "r2.db"), "normal")
+	if err != nil {
+		t.Fatal("temporary database setup failed")
+	}
+	defer db.Close()
 	for _, class := range []string{"1h", "keep"} {
 		for _, provider := range []bool{true, false} {
 			t.Run(class+"/provider_"+strconv.FormatBool(provider), func(t *testing.T) {
 				ctx := context.Background()
-				db, err := store.Open(filepath.Join(t.TempDir(), "r2.db"))
-				if err != nil {
-					t.Fatal("temporary database setup failed")
+				if _, err := db.ExecContext(ctx, `DELETE FROM blob_objects`); err != nil {
+					t.Fatal("previous grant not removed")
 				}
-				defer db.Close()
 				object := r2TestObject(t, class)
 				now := r2VectorNow
 				pref := class
@@ -95,7 +100,7 @@ func TestR2HeadDownloadPersistedGrant(t *testing.T) {
 				if object.ExpiresAt != nil {
 					expiry = object.ExpiresAt.Format(time.RFC3339Nano)
 				}
-				_, err = db.ExecContext(ctx, `INSERT INTO blob_objects
+				_, err := db.ExecContext(ctx, `INSERT INTO blob_objects
 					(blob_id,sha256,object_key,uploader,size,media_type,issued_at,upload_deadline,
 					retention_class,expiry_pref_value,expiry_pref_source,expiry_pref_revision,
 					expires_at,checksum_profile,expected_checksum,state)

@@ -510,7 +510,11 @@ test('control proxy carries real WebSocket bytes and joins child close after tra
   assert.equal(child!.stdout!.closed, true, 'exact child close follows stdout release');
 });
 
-test('Windows live connector exposes fatal helper loss only after fencing, and a replacement regains readiness', { skip: !windows, timeout: 15000 }, async t => {
+// Each live wait covers several real process starts, which took over 5 s on a
+// slow ARM64 runner.
+const LIVE_MS = 15_000;
+
+test('Windows live connector exposes fatal helper loss only after fencing, and a replacement regains readiness', { skip: !windows, timeout: 40_000 }, async t => {
   const started = performance.now();
   const phase = (name: string) => t.diagnostic(`fatal-helper phase=${name} elapsed_ms=${Math.round(performance.now() - started)}`);
   phase('fixture-start');
@@ -520,9 +524,9 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   const clock = fakeClock(Date.now()), log = memoryLog(), reports: { reason?: string }[] = [];
   const start = () => startCodexConnector({ env: s.env, log, clock, postRuntimeStatus: async (_b, snapshot) => { reports.push(snapshot); return true; } });
   const first = start(); onCleanup(t, 'stop first connector', () => first.stop());
-  await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'live bound watch and subscription');
+  await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'live bound watch and subscription', LIVE_MS);
   phase('first-subscribed');
-  clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'ready live binding before helper death');
+  clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'ready live binding before helper death', LIVE_MS);
   phase('first-ready');
   const oldSubscriber = s.fake.subscribers(s.id)[0], firstChildren = [...children]; assert.equal(helpers.length, 1);
   helpers[0].kill();
@@ -530,7 +534,7 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   assert.deepEqual(await first.stopped, { reason: 'status_lock_lost' }); // no explicit stop/signal
   phase('first-fenced');
   assert.equal(s.fake.subscribers(s.id).length, 0, 'fatal outcome waits for unsubscribe');
-  await until(() => firstChildren.every(c => c.exitCode !== null || c.signalCode !== null), 'owned children exit after fenced transport close');
+  await until(() => firstChildren.every(c => c.exitCode !== null || c.signalCode !== null), 'owned children exit after fenced transport close', LIVE_MS);
   phase('first-children-exited');
   assert.equal(reports.some(r => r.reason === 'stopped'), false, 'no offline report after singleton loss');
   const database = join(dirname(s.path), 'delivery.sqlite');
@@ -543,10 +547,10 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   const count = children.length; clock.advance(CODEX_RELOAD_MS * 2);
   assert.equal(children.length, count, 'old connector never self-revives without a singleton');
   const second = start(); onCleanup(t, 'stop second connector', () => second.stop());
-  await until(() => s.watches() === 2 && s.fake.subscribers(s.id).length === 1, 'replacement live binding');
+  await until(() => s.watches() === 2 && s.fake.subscribers(s.id).length === 1, 'replacement live binding', LIVE_MS);
   phase('replacement-subscribed');
   assert.notEqual(s.fake.subscribers(s.id)[0], oldSubscriber); assert.equal(helpers.length, 2);
-  clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'replacement readiness');
+  clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'replacement readiness', LIVE_MS);
   phase('replacement-ready');
   const replacementStatus = readFileSync(s.path + '.status.json', 'utf8');
   await first.stop(); assert.equal(readFileSync(s.path + '.status.json', 'utf8'), replacementStatus, 'old cleanup cannot delete successor readiness');
@@ -555,7 +559,7 @@ test('Windows live connector exposes fatal helper loss only after fencing, and a
   assert.equal(existsSync(s.path + '.status.json'), false); assert.equal(reports.at(-1)?.reason, 'stopped');
 });
 
-test('Windows standalone live runner exits 1 on actual helper death and restarts ready, normal stop remains exit 0', { skip: !windows, timeout: 15000 }, async t => {
+test('Windows standalone live runner exits 1 on actual helper death and restarts ready, normal stop remains exit 0', { skip: !windows, timeout: 40_000 }, async t => {
   const s = await liveBinding(t), pidFile = join(s.home, 'helper.pid');
   const children: childProcess.ChildProcess[] = [];
   const closed: Promise<unknown>[] = [];
@@ -573,7 +577,7 @@ test('Windows standalone live runner exits 1 on actual helper death and restarts
     const done = once(child, 'close'); closed.push(done); return { child, closed: done, stderr: () => stderr };
   }
   const first = launch();
-  await until(() => s.ready() && s.watches() === 1 || first.child.exitCode !== null, 'standalone live readiness');
+  await until(() => s.ready() && s.watches() === 1 || first.child.exitCode !== null, 'standalone live readiness', LIVE_MS);
   assert.equal(first.child.exitCode, null, first.stderr()); assert.ok(s.ready());
   const oldSubscriber = s.fake.subscribers(s.id)[0];
   process.kill(Number(readFileSync(pidFile, 'utf8')));
@@ -581,30 +585,30 @@ test('Windows standalone live runner exits 1 on actual helper death and restarts
   assert.match(first.stderr(), /codex_status_lock_lost/); assert.match(first.stderr(), /codex delivery: status lock lost/);
   assert.equal(s.fake.subscribers(s.id).length, 0, 'nonzero exit follows exact-root unsubscribe');
   const before = s.status().updated_at, second = launch();
-  await until(() => s.ready() && s.watches() === 2 && s.status().updated_at !== before || second.child.exitCode !== null, 'restarted standalone live readiness');
+  await until(() => s.ready() && s.watches() === 2 && s.status().updated_at !== before || second.child.exitCode !== null, 'restarted standalone live readiness', LIVE_MS);
   assert.equal(second.child.exitCode, null, second.stderr()); assert.ok(s.ready());
   assert.notEqual(s.fake.subscribers(s.id)[0], oldSubscriber);
   second.child.send('stop'); assert.deepEqual(await second.closed, [0, null], second.stderr());
   assert.equal(existsSync(s.path + '.status.json'), false, 'normal stop removes owned readiness');
 });
 
-test('Windows embedded live helper loss stops the launcher nonzero, then a fresh launcher becomes ready', { skip: !windows, timeout: 15000 }, async t => {
+test('Windows embedded live helper loss stops the launcher nonzero, then a fresh launcher becomes ready', { skip: !windows, timeout: 40_000 }, async t => {
   const s = await liveBinding(t), { helpers } = mockLiveProcesses(t, s.fake.socketPath);
   const previousExit = process.exitCode; onCleanup(t, 'restore exit code', () => { process.exitCode = previousExit; });
   // The harness owns its stop-before-delete callback, then its fake hub.
   const daemonCleanup: CleanupStep[] = [];
   onCleanup(t, 'clean up daemon', () => runCleanups(daemonCleanup, 'daemon fixture cleanup failed'));
   const h = await harness({ after: close => { daemonCleanup.push({ what: `harness hook ${daemonCleanup.length + 1}`, close: () => close!(t, () => {}) }); } }, { env: s.env });
-  await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'embedded live binding');
-  h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'embedded readiness');
+  await until(() => s.watches() === 1 && s.fake.subscribers(s.id).length === 1, 'embedded live binding', LIVE_MS);
+  h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'embedded readiness', LIVE_MS);
   helpers[0].kill(); await h.daemon.stopped; // no signal and no explicit stop
   assert.equal(process.exitCode, 1); assert.equal(s.fake.subscribers(s.id).length, 0);
   assert.ok(h.log.entries.some(e => e.msg === 'codex connector stopped' && e.meta?.reason === 'status_lock_lost'));
   assert.equal(h.presence().at(-1)?.state, 'offline', 'launcher cannot remain healthy-looking');
   process.exitCode = previousExit;
   await h.restart();
-  await until(() => s.watches() === 2 && s.fake.subscribers(s.id).length === 1, 'fresh embedded live binding');
-  h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'fresh embedded readiness');
+  await until(() => s.watches() === 2 && s.fake.subscribers(s.id).length === 1, 'fresh embedded live binding', LIVE_MS);
+  h.clock.advance(CODEX_RELOAD_MS); await until(s.ready, 'fresh embedded readiness', LIVE_MS);
   assert.equal(helpers.length, 2); await h.daemon.stop(); assert.equal(process.exitCode, previousExit);
 });
 
