@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,6 +30,23 @@ func claudeBootID() string {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// claudeBootTime is when this host booted, or the zero time when unknown.
+func claudeBootTime() time.Time {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "btime "); ok {
+			if at, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && at > 0 {
+				return time.Unix(at, 0)
+			}
+			break
+		}
+	}
+	return time.Time{}
 }
 
 // validateClaudeRoot proves the claimed root is anchored to this host:
@@ -244,22 +262,25 @@ func claudePIDNamespace() string {
 }
 
 // claudeProcessFenced reports whether the previous owner is provably gone:
-// a different boot, a dead pid, or a pid now belonging to a later process
-// (start identity). Unknown means not fenced.
+// a row from before this boot, a dead pid, or a pid now belonging to a later
+// process (start identity). Unknown means not fenced.
 func claudeProcessFenced(b claudeBinding) bool {
-	return claudeProcessFencedFrom(claudePIDNamespace(), b)
+	return claudeProcessFencedFrom(claudePIDNamespace(), claudeBootTime(), b)
 }
 
 // claudeProcessFencedFrom is claudeProcessFenced as seen from one pid
 // namespace. A container that shares the home shares the registry too, but the
 // owner's pid means nothing there: only the owner's own namespace can look the
-// pid up, and only the initial one can search every process for it.
-func claudeProcessFencedFrom(namespace string, b claudeBinding) bool {
+// pid up, and only the initial one can search every process for it. A container
+// or another machine may have a boot id of its own, so a different one proves a
+// reboot only for a row written before this host booted.
+func claudeProcessFencedFrom(namespace string, booted time.Time, b claudeBinding) bool {
 	if b.PID <= 1 || b.ProcessStart == "" || b.BootID == "" {
 		return false
 	}
-	if current := claudeBootID(); current != "" && current != b.BootID {
-		return true
+	if boot := claudeBootID(); boot != b.BootID {
+		// The pid belongs to another boot or machine, so it is not looked up.
+		return boot != "" && b.UpdatedAt.Before(booted)
 	}
 	if namespace == "" {
 		return false

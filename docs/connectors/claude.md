@@ -37,7 +37,11 @@ process that held it is provably gone (pid, start time and boot id); a live or
 unknown owner keeps it. An owner in another pid namespace, such as a container
 that shares your home directory, is unknown to every session except one running
 directly on the host. If a removed container still holds the registration, a
-session on the host can take it over, and so can any session after a reboot.
+session on the host can take it over, unless the container had a boot id of its
+own, and so can any session after the host reboots. When two machines, or a
+machine and a VM, share one home, the one that booted after the registration was
+written can take it from a live session on the other, so enrol a separate
+profile on each machine.
 Registration requires the
 session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
