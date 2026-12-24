@@ -331,6 +331,10 @@ func tomlErrorLine(err error) int {
 	return pe.Line
 }
 
+// enrolSaveLimit is how long an enrolment waits for a config file that another
+// process has open: the hub issues the secret once.
+const enrolSaveLimit = 10 * time.Second
+
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {
@@ -362,7 +366,7 @@ func saveConfigDurable(path string, c Config) error {
 	if err != nil {
 		return err
 	}
-	if err = platform.Replace(tmp, path); err != nil {
+	if err = platform.ReplaceWithin(tmp, path, enrolSaveLimit); err != nil {
 		return err
 	}
 	return platform.SyncDir(dir)

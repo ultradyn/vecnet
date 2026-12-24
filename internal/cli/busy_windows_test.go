@@ -5,8 +5,13 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,5 +133,43 @@ func TestReadersWaitForReplacement(t *testing.T) {
 			windows.CloseHandle(h)
 			t.Errorf("%s: waited %d times, want 2", name, len(*waits))
 		}
+	}
+}
+
+// The hub issues the secret once. A reader that holds the config for longer
+// than an ordinary save waits must not cost it.
+func TestEnrolOutlastsReaderOfConfig(t *testing.T) {
+	path, env := pinTestEnv(t, "[profiles.other]\nhub = \"http://hub\"\nsecret = \"kept\"\n")
+	var reader *os.File
+	var redeemed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/enrol" {
+			http.NotFound(w, r)
+			return
+		}
+		redeemed.Add(1)
+		var err error
+		if reader, err = os.Open(path); err != nil {
+			t.Error(err)
+		}
+		json.NewEncoder(w).Encode(map[string]string{"peer_id": "peer_x", "secret": "vn_issued_once", "name": "x"})
+	}))
+	t.Cleanup(srv.Close)
+	var waited time.Duration
+	var waits *[]time.Duration
+	waits = onBusy(t, func(attempt int) {
+		waited += (*waits)[attempt-1]
+		if waited > 9*time.Second {
+			reader.Close()
+		}
+	})
+	code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+	reader.Close()
+	if code != 0 || redeemed.Load() != 1 {
+		t.Fatalf("exit %d, redeemed %d, waited %v: %s", code, redeemed.Load(), waited, errs)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || cfg.Profiles["p"].Secret != "vn_issued_once" || cfg.Profiles["other"].Secret != "kept" {
+		t.Fatalf("profiles: %+v %v", cfg.Profiles, err)
 	}
 }
