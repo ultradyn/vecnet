@@ -611,7 +611,8 @@ func (st *Store) Pause(ctx context.Context, id string) error {
 }
 
 // Resume clears paused_reason and any backoff, the operator's nudge;
-// ErrNotFound when id has no row.
+// ErrNotFound when id has no row. Audited, with the pause it lifted, unless
+// there was nothing to clear.
 func (st *Store) Resume(ctx context.Context, id string) error {
 	var notify []string
 	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
@@ -643,7 +644,17 @@ func (st *Store) Resume(ctx context.Context, id string) error {
 		if err := clearBackoff(ctx, tx, id); err != nil {
 			return err
 		}
-		if st.hub != nil && (paused.Valid || attempts != 0 || next.Valid || pending) {
+		if !paused.Valid && attempts == 0 && !next.Valid && !pending {
+			return nil
+		}
+		var detail map[string]any
+		if paused.Valid {
+			detail = map[string]any{"reason": paused.String}
+		}
+		if err := audit.Record(ctx, tx, "operator", "subscription_resume", []string{id}, detail); err != nil {
+			return err
+		}
+		if st.hub != nil {
 			notify, err = st.hub.NoteOperatorSubscription(ctx, tx)
 			return err
 		}
