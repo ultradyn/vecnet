@@ -788,7 +788,9 @@ for (const why of ['the receipt is over 100 turns back', 'reads time out'] as co
   h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 101); slow = why === 'reads time out';
   await h.restart(); assert.deepEqual(h.rows().map(r => r.state), ['unresolved']);
   h.fake.notifySubscribers(threadId, 'turn/completed', { threadId, turn: { id: 'x', status: 'completed' } }); await h.sync();
-  reads = 0; for (let i = 0; i < 60; i++) await h.tick(1000);
+  reads = 0; for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.ok(reads <= 2, `the quick reads back off, got ${reads} in five seconds`);
+  for (let i = 0; i < 55; i++) await h.tick(1000);
   assert.ok(reads >= 2 && reads <= 6, `got ${reads} reads in the minute after a turn ended`);
   reads = 0; for (let i = 0; i < 30; i++) await h.tick(minute);
   assert.ok(reads >= 2 && reads <= 5, `got ${reads} reads in the next 30 minutes`);
