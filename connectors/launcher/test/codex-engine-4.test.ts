@@ -575,6 +575,29 @@ test('a turn too large to read keeps the connection and the unresolved row, and 
   assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
 });
 
+for (const waiting of [false, true]) test(`a turn list that lags behind an active thread is read again with backoff (${waiting ? 'waiting batch' : 'new wake'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let stale = false, reads = 0;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<any>(method, params, ms);
+    if (stale && method === 'thread/turns/list' && (params as any).limit === 1) { reads++; result.data = [{ id: 'previous', status: 'completed', items: [] }]; }
+    return result;
+  } }) });
+  if (waiting) {
+    // An approval prompt during the claim defers the steer and keeps its batch.
+    const kvSet = h.kv.set; let armed = true;
+    h.kv.set = (key, value) => {
+      kvSet(key, value);
+      if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' }); }
+    };
+    await h.wake(); assert.equal(h.rows().length, 1); assert.equal(h.sends().length, 0);
+    stale = true; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync();
+  } else { stale = true; await h.wake(); }
+  reads = 0; for (let i = 0; i < 120; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 0); assert.ok(reads >= 5 && reads <= 14, `expected backoff, got ${reads} reads in two minutes`);
+  stale = false; await h.tick(15_000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer'], 'the wake reaches the running turn');
+});
+
 test('launcher binding can ensure a thread after a closed broadcast', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let ensures = 0;
   const h = await harness(t, { binding: { origin: 'launcher', attended: true } });

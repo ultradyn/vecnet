@@ -781,9 +781,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           log.warn('codex_engine_operation_failed', { threadId: b.threadId });
           scheduleHistoryRetry(); return;
         }
-        historyRetry?.cancel(); historyRetry = undefined; historyRetryIndex = 0;
+        historyRetry?.cancel(); historyRetry = undefined;
         if (!liveness().live || proofBlocksDelivery()) return;
-        if (state === 'turn_running' && turn?.status !== 'inProgress') return;
+        // The list can still end at the previous turn. A long turn may bring no
+        // other event, so read it again.
+        if (state === 'turn_running' && turn?.status !== 'inProgress') { scheduleHistoryRetry(); return; }
+        historyRetryIndex = 0;
         r.method = state === 'idle' ? 'turn/start' : 'turn/steer';
         r.attemptTurnId = state === 'idle' ? null : turn!.id; r.priorTurnId = state === 'idle' ? turn?.id ?? null : null;
         await transmit(r, batch); return;
@@ -802,8 +805,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       log.warn('codex_engine_operation_failed', { threadId: b.threadId });
       scheduleHistoryRetry(); return;
     }
-    historyRetry?.cancel(); historyRetry = undefined; historyRetryIndex = 0;
-    if (!liveness().live || proofBlocksDelivery() || (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string'))) return;
+    historyRetry?.cancel(); historyRetry = undefined;
+    if (!liveness().live || proofBlocksDelivery()) return;
+    if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
+    historyRetryIndex = 0;
     if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
     const nonce = randomBytes(12).toString('hex');
     kv.set('claiming:' + nonce, JSON.stringify({ owner, threadId: b.threadId, at: clock.now() }));
