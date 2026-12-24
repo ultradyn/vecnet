@@ -86,7 +86,9 @@ type DueDelivery struct {
 // not past expires_at, has a route that answered its verification challenge
 // (§3.2), its next_attempt_at has come, and no earlier pushable delivery to
 // the same recipient in the same thread is still queued or pushed (§3.4).
-// Deliveries of peers without a route are never claimed.
+// Deliveries of peers without a route are never claimed, nor are those of
+// disabled or archived peers (§3.6). A drain-mode Grok claim gets that last
+// check in BeginGrokbotPOST instead.
 func (h *Hub) ClaimDue(ctx context.Context, now time.Time, limit int) ([]DueDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -176,6 +178,28 @@ func (h *Hub) DeferPush(ctx context.Context, d DueDelivery, next time.Time) erro
 		}
 		if n, err := res.RowsAffected(); err != nil {
 			return fmt.Errorf("hub: defer push: %w", err)
+		} else if n == 0 {
+			return nil
+		}
+		return supersedeRequeuedReaction(ctx, tx, d.DeliveryID, at)
+	})
+}
+
+// RequeueCutShort makes d, a webhook push the hub itself broke off, due again at
+// now. Unlike DeferPush it keeps attempt: the receiver may have seen that number,
+// so the retry must carry the next one. attempts_left is unchanged, since the
+// receiver did not fail. A delivery that moved on meanwhile is left alone.
+func (h *Hub) RequeueCutShort(ctx context.Context, d DueDelivery, now time.Time) error {
+	at := envelope.FormatTime(now)
+	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE deliveries SET state = 'queued', next_attempt_at = ?1, updated_at = ?1
+		 WHERE dly_id = ?2 AND state = 'pushed' AND attempt = ?3`, at, d.DeliveryID, d.Attempt)
+		if err != nil {
+			return fmt.Errorf("hub: requeue cut-short push: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("hub: requeue cut-short push: %w", err)
 		} else if n == 0 {
 			return nil
 		}

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -899,4 +900,52 @@ console.log(JSON.stringify({ content: result?.message?.content ?? null, sidecarL
 			t.Fatal("the expired sidecar was not dropped")
 		}
 	})
+}
+
+// A paused profile prints its reason only on the hook's stderr. The extension
+// shows that one line to the user, once a session and before the turn, and
+// keeps it out of the session and away from the model.
+func TestHookInstallPiExtensionShowsPause(t *testing.T) {
+	const line = "vecnet: hook: profile p is paused: delivery dly_1 has no record of being displayed; print it with `vecnet --net p inbox`"
+	script := "#!/bin/sh\nprintf '%s\\n' 'vecnet: hook: profile p bound to this pi session' '" + line + "' >&2\n"
+	run := piExtensionLab(t, script, `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[2]).href);
+const shown = [], sent = [], returned = [];
+const wire = () => {
+  const handlers = {};
+  mod.default({ on: (ev, fn) => { handlers[ev] = fn; }, sendMessage: (m) => sent.push(m) });
+  return handlers;
+};
+const manager = { getSessionId: () => "s", getSessionFile: () => "/s/s.jsonl", getEntries: () => [] };
+const ctx = (ui, mode = "tui") => ({ mode, ui, sessionManager: manager });
+const ui = { notify: (text, type) => shown.push([text, type]) };
+const prompt = async (h, c) => returned.push((await h.before_agent_start({ messageType: "user" }, c)) ?? null);
+let h = wire();
+h.tool_execution_end({}, ctx(ui)); // mid-turn: say nothing
+await new Promise((r) => setTimeout(r, 700));
+const midTurn = shown.length;
+// A ctx that pi has invalidated throws; the prompt must go on.
+await prompt(h, { mode: "tui", sessionManager: manager, get ui() { throw new Error("stale"); } });
+await prompt(h, ctx(ui));
+await prompt(h, ctx(ui));
+h = wire(); // a new session
+await prompt(h, ctx(ui));
+console.log(JSON.stringify({ midTurn, shown, sent, returned }));
+`)
+	var got struct {
+		MidTurn        int
+		Shown          [][]string
+		Sent, Returned []any
+	}
+	if err := json.Unmarshal([]byte(run), &got); err != nil {
+		t.Fatalf("harness output %q: %v", run, err)
+	}
+	want := []string{line, "warning"}
+	if got.MidTurn != 0 || len(got.Shown) != 2 || !slices.Equal(got.Shown[0], want) || !slices.Equal(got.Shown[1], want) {
+		t.Fatalf("midTurn=%d shown=%q, want the line once per session", got.MidTurn, got.Shown)
+	}
+	if len(got.Sent) != 0 || len(got.Returned) != 4 || slices.ContainsFunc(got.Returned, func(v any) bool { return v != nil }) {
+		t.Fatalf("the line reached the session: sent=%v returned=%v", got.Sent, got.Returned)
+	}
 }

@@ -124,12 +124,17 @@ func (a *app) displayInbox(c *client, profile string, events []envelope.Event, o
 	if len(eligible) == 0 {
 		return nil
 	}
+	shown := len(s.Shown)
 	for _, delivery := range eligible {
 		s.recordDisplay(delivery)
 	}
-	// Change only positive proof and exactly retired replay references. Preserve
-	// unknown fields as JSON values; never rewrite the separate session binding.
+	// Change only positive proof, the shown ids it dropped with old proof, and
+	// exactly retired replay references. Preserve unknown fields as JSON values;
+	// never rewrite the separate session binding.
 	fields[displayedKey], _ = json.Marshal(s.Displayed)
+	if len(s.Shown) != shown {
+		fields[fieldKey("shown")], _ = json.Marshal(s.Shown)
+	}
 	if retired {
 		if len(kept) == 0 {
 			delete(fields, replayKey)
