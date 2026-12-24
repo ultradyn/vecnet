@@ -251,6 +251,12 @@ Acceptance restores the same verified archive; the GitHub Release CLI uses
 explicit `GH_REPO` without requiring a checkout. Source producers retain all
 build and test inputs and the tag/master ancestry check.
 
+The installed package is tested in two files that run beside each other:
+`package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
+(launcher install). Each installs the tarball for itself. Both print the time of
+each phase to stderr as it ends, so a step that is cut off still shows how far it
+got and what was slow.
+
 The Linux build stages the already-pinned npm 12.0.1 package after packing
 vecnet. `npm-release` carries it as `npm-tool/npm.tgz` next to the exact
 vecnet tarball and `SHA256SUMS`, not inside either published payload. The
