@@ -168,6 +168,7 @@ type pinHub struct {
 	key     atomic.Pointer[envelope.HubIdentity] // Pubkey and Previous only
 	signer  atomic.Pointer[hubid.Key]
 	streams atomic.Int32
+	notice  atomic.Pointer[envelope.HubNotice] // the active notice, if any
 	end     chan struct{}
 }
 
@@ -190,7 +191,11 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 		case r.URL.Path == "/v1/peers":
 			fmt.Fprint(w, `{"peers":[]}`)
 		case r.URL.Path == "/v1/hub/notices":
-			fmt.Fprint(w, `{"notices":[]}`)
+			notices := []envelope.HubNotice{}
+			if n := h.notice.Load(); n != nil {
+				notices = append(notices, *n)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"notices": notices})
 		case r.URL.Path == "/v1/events" && r.Header.Get("Accept") == "text/event-stream":
 			n := h.streams.Add(1)
 			ev := hookEvent(int(n), fmt.Sprintf("delivery %d", n))
@@ -310,11 +315,58 @@ func TestWatchDoesNotTrustAnewWhenPinsAreUnreadable(t *testing.T) {
 	if err := os.Chmod(pins, 0); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	var out, errs hookWatchOutput
-	RunContext(ctx, []string{"watch"}, strings.NewReader(""), &out, &errs, getenv)
+	done := make(chan int, 1)
+	go func() {
+		done <- RunContext(ctx, []string{"watch"}, strings.NewReader(""), &out, &errs, getenv)
+	}()
+	waitHookOutput(t, &errs, "cannot read the saved hub keys")
+	time.Sleep(300 * time.Millisecond) // more attempts
+	cancel()
+	<-done
 	if n := hub.streams.Load(); n != 0 {
 		t.Fatalf("watch sent its credential past an unreadable pin: %d streams, stderr %q", n, errs.String())
+	}
+}
+
+// A follow rewrites the config, so a watch that could not save the hub's key
+// cannot follow either. It says that, and not that the hub or notice is bad.
+func TestWatchMovingNoticeWithUnsavedKey(t *testing.T) {
+	first, second := testIdentityKey(t, "1"), testIdentityKey(t, "2")
+	at := envelope.FormatTime(time.Now())
+	rotation := &envelope.HubKeyPrevious{Pubkey: first.Pubkey(), RotatedAt: at, Endorsement: first.Endorse(second.Pubkey(), at)}
+	for _, rotated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rotated=%t", rotated), func(t *testing.T) {
+			noMoveJitter(t)
+			key, body := first, ""
+			hub := newPinHub(t, first, nil)
+			if rotated {
+				key, body = second, fmt.Sprintf("hub_pubkey = %q\n", first.Pubkey())
+				hub.serve(second, rotation)
+			}
+			n := envelope.HubNotice{NoticeID: "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAV", Kind: "moving", Hub: hub.URL, NewURL: "http://127.0.0.1:9", Message: "move",
+				At: at, IssuedAt: at, ExpiresAt: envelope.FormatTime(time.Now().Add(time.Hour))}
+			if err := key.SignNotice(&n); err != nil {
+				t.Fatal(err)
+			}
+			hub.notice.Store(&n)
+			env := hookTestEnv(t)
+			conf := env["VECNET_CONFIG"]
+			if err := cliFixtureMkdirAll(filepath.Dir(conf), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(conf, []byte(fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = \"vn_peer_test\"\n", hub.URL)+body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			readOnlyDir(t, filepath.Dir(conf))
+			out, _, stop := runNoticeWatch(t, func(k string) string { return env[k] })
+			awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 1") }, 10*time.Second)
+			stop()
+			if strings.Count(out.String(), "relocation_unverified") != 1 || !strings.Contains(out.String(), "the config directory is not writable") {
+				t.Fatalf("stdout = %q", out.String())
+			}
+		})
 	}
 }

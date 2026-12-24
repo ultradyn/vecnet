@@ -928,6 +928,11 @@ func (w *watcher) refreshMoving() {
 	// runs the full follow checks and a refusal then ends the watch (§13.7).
 	pin, _ := w.a.effectivePin(w.name, w.profile)
 	allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
+	if w.heldPin.hub != "" && w.heldPin.hub == own && w.heldPin.key != pin {
+		// The key could not be saved, and a follow has to save the new hub.
+		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, "the config directory is not writable", allow))
+		return
+	}
 	if pin == "" {
 		// verifyConnection pins every hub that first use can pin, so an
 		// unpinned profile here names an alias or a pre-§21 hub: follow
