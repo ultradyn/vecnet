@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -41,8 +42,8 @@ const (
 	// maxAvatarDecodes bounds concurrent decodes.
 	maxAvatarDecodes = 2
 	// smallAvatarDecode is the avatar.DecodeBytes over which only one decode
-	// runs at a time: near avatar.MaxDecodedBytes one adds up to 140 MB to
-	// the hub's memory for a moment, and a Fly machine has 512 MB.
+	// runs at a time: the worst one, a WebP, adds about 330 MB to the hub's
+	// memory for a moment, and a Fly machine has 512 MB.
 	smallAvatarDecode = 8 << 20
 )
 
@@ -340,6 +341,10 @@ func avatarDecodeSlot(ctx context.Context, need int64) (release func(), err erro
 		return nil, ctx.Err()
 	}
 	return func() {
+		if large {
+			// Otherwise the next one's memory adds to what this one left.
+			runtime.GC()
+		}
 		<-avatarDecodes
 		if large {
 			<-largeAvatarDecode

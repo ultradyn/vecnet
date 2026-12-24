@@ -37,9 +37,10 @@ const (
 	MaxSide = 8192
 	// MaxPixels caps the declared canvas: 16 MP (4096×4096).
 	MaxPixels = 4096 * 4096
-	// MaxDecodedBytes caps what DecodeBytes may report: 64 MiB, so 16 MP at
-	// 4 bytes a pixel, but only 8 MP of 16-bit RGBA (8 bytes a pixel) and
-	// 4.4 MP of progressive 4:4:4 JPEG (15 bytes a pixel).
+	// MaxDecodedBytes caps the decoded picture, and for a JPEG all that its
+	// decoder allocates: 64 MiB, so 16 MP at 4 bytes a pixel, but only 8 MP
+	// at 16 bits a channel (8 bytes a pixel) and 4.4 MP of progressive 4:4:4
+	// JPEG (15 bytes a pixel).
 	MaxDecodedBytes = 64 << 20
 	// Size is the side of every stored avatar, in pixels.
 	Size = 128
@@ -114,9 +115,10 @@ func Sniff(data []byte) string {
 }
 
 // DecodeBytes makes the checks that need no decoding and returns the memory
-// the decoded image takes: for a JPEG all that its decoder allocates, for the
-// others the picture alone. Interlaced PNG and WebP decoders briefly hold up
-// to about as much again. Errors are as Normalize's.
+// that decoding takes: for a JPEG all that its decoder allocates, for the
+// others the picture, which interlaced PNG and WebP decoders briefly hold
+// about twice over. A WebP with lossless data counts webpTrees as well, so it
+// is over MaxDecodedBytes whatever its size. Errors are as Normalize's.
 func DecodeBytes(data []byte) (int64, error) {
 	_, need, err := inspect(data)
 	return need, err
@@ -148,14 +150,20 @@ func inspect(data []byte) (*decoder, int64, error) {
 	if cfg.Width > MaxSide || cfg.Height > MaxSide || px > MaxPixels {
 		return nil, 0, fmt.Errorf("%w: %dx%d", ErrDimensions, cfg.Width, cfg.Height)
 	}
-	need := px * bytesPerPixel(cfg.ColorModel)
-	if dec.name == "jpeg" {
+	need, trees := px*bytesPerPixel(cfg.ColorModel), int64(0)
+	switch dec.name {
+	case "jpeg":
 		need = jpegBytes(data, cfg.Width, cfg.Height)
+	case "webp":
+		trees, err = webpTreeBytes(data)
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %s: %w", ErrInvalid, dec.name, err)
 	}
 	if need > MaxDecodedBytes {
 		return nil, 0, fmt.Errorf("%w: %dx%d %s, %d bytes", ErrDecodedBytes, cfg.Width, cfg.Height, dec.name, need)
 	}
-	return dec, need, nil
+	return dec, need + trees, nil
 }
 
 // Normalize checks data and returns it as a Size×Size PNG. Errors wrap one
@@ -183,11 +191,13 @@ func Normalize(data []byte) (Result, error) {
 	return Result{PNG: out, SHA256: hex.EncodeToString(sum[:]), Format: dec.name}, nil
 }
 
-// bytesPerPixel is what one decoded image holds per pixel for model: 8 for
-// 16-bit colour, else at most 4 (RGBA, YCbCr, gray, paletted).
+// bytesPerPixel is what one decoded image holds per pixel for model: 8 at 16
+// bits a channel, else at most 4 (RGBA, YCbCr, gray, paletted). 16-bit gray is
+// 8 because a PNG with a transparent gray decodes to NRGBA64, and its config
+// does not tell.
 func bytesPerPixel(m color.Model) int64 {
 	switch m {
-	case color.RGBA64Model, color.NRGBA64Model:
+	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
 		return 8
 	}
 	return 4
