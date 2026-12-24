@@ -63,6 +63,15 @@ test('bare URLs autolink and drop trailing punctuation', () => {
   assert.equal(inline('nothttps://e.com').filter(k => k.t === 'a').length, 0);
 });
 
+test('a mailto link whose escapes do not decode stays as typed', () => {
+  for (const s of ['<mailto:%zz@example.com>', '[x](mailto:100%@a.b)', '<mailto:%ff@example.com>', '[x](mailto:%ff@example.com)', '<mailto:%zz>']) {
+    assert.deepEqual(parse('mail ' + s), [{ t: 'p', kids: [{ t: 'text', v: 'mail ' + s }] }], s);
+  }
+  assert.equal(inline('<mailto:a%2Bb@example.com>')[0].host, 'a+b@example.com', 'a good escape still decodes');
+  // The same address as a label is no name for the real host, so that shows.
+  assert.equal(needsHost(inline('[mailto:%zz@a](https://x.example)')[0]), true);
+});
+
 test('raw HTML stays text', () => {
   const out = inline('<script>alert(1)</script><img src=x onerror=alert(1)>');
   assert.deepEqual(out, [{ t: 'text', v: '<script>alert(1)</script><img src=x onerror=alert(1)>' }]);

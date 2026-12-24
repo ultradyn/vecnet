@@ -25,7 +25,8 @@ export function safeHref(raw) {
   try { u = new URL(s); } catch { return null; }
   if (!SCHEMES.has(u.protocol)) return null;
   if (u.protocol === 'mailto:') {
-    const addr = decodeURIComponent(u.pathname || '');
+    let addr; // the URL parser lets bad escapes through (%zz, or %ff: not UTF-8)
+    try { addr = decodeURIComponent(u.pathname || ''); } catch { return null; }
     if (!/^[^@\s]+@[^@\s]+$/.test(addr)) return null;
     return { href: u.href, host: addr };
   }
