@@ -355,6 +355,17 @@ cold one by those seconds and must still meet both limits. The setting covers on
 the download. If the cache service does not answer the key lookup or the size
 request before it, the step still ends at its 60s limit and the run fails.
 
+Artifact downloads stall now and then. `actions/download-artifact` is pinned to
+v8.0.2 because of that: after 30s without a byte it waits 5s and downloads the
+whole artifact again, which fits in the 60s step, and a wrong digest fails the
+step. The v5 used before reported such a transfer as a success with part of the
+files, and only warned about the digest. Two kinds of stall still end the step at
+its 60s limit and fail the run: a transfer that slows to a trickle, because every
+byte restarts the 30s, and a server that never answers the request. A limit for
+each whole attempt is not possible here. Most downloads run in jobs without a
+checkout, so none of our scripts is there yet, GitHub gives the artifact token to
+actions but not to commands, and step limits are whole minutes.
+
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
 and reaped on early success/failure, deadline or cancellation. Windows creates

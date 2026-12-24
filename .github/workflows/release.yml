@@ -156,7 +156,7 @@ jobs:
       - name: Extract Go with native tar (no .NET ZIP expansion)
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs extract
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-*
@@ -358,7 +358,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           name: go-tests-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
@@ -451,7 +451,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
@@ -540,7 +540,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
@@ -593,7 +593,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: npm-release
@@ -602,7 +602,7 @@ jobs:
       - name: Restore producer source for native package tests
         timeout-minutes: 1
         run: node dist/npm-source/restore-source.mjs restore dist/npm-source "${{ github.sha }}"
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: runner.os == 'Windows'
         timeout-minutes: 1
         with:
@@ -653,7 +653,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: npm-release

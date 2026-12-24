@@ -313,6 +313,17 @@ test('a stalled Go cache download is given up in time to compile without it',()=
  }
 });
 
+test('every artifact download retries a silent transfer and refuses a wrong digest',()=>{
+ const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('actions/download-artifact@'));
+ assert.equal(steps.length,7);
+ for(const step of steps){
+  // v5 reported a transfer that fell silent as a success, with part of the files, and only warned about a wrong digest.
+  assert.match(step,/uses: actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2$/m);
+  assert.equal(field(step,'timeout-minutes'),'1');
+  for(const name of ['digest-mismatch','skip-decompress','continue-on-error'])assert.equal(field(step,name),undefined,`${name} would weaken the check`);
+ }
+});
+
 test('a Go cache that was unpacked only in part is removed before the first compile',t=>{
  const producers=[...jobsOf(workflowText('release.yml')).values()].map(stepsOf).filter(steps=>steps.some(step=>step.includes('uses: actions/cache/restore@')));
  assert.equal(producers.length,2);
