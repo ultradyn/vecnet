@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -89,11 +90,26 @@ func writePins(path string, records map[string]pinRecord) error {
 	}
 	return writeFileAtomic(path, raw)
 }
-func (a *app) effectivePin(name string, p Profile) (pubkey, how string) {
-	var records map[string]pinRecord
-	if path, err := pinsPath(a.getenv); err == nil {
-		records, _ = readPins(path)
+
+// savedPins reads the pins. A caller that decides what a hub has to prove must
+// not take its error, which names the file, for "no pin".
+func (a *app) savedPins() (map[string]pinRecord, error) {
+	path, err := pinsPath(a.getenv)
+	if err != nil {
+		return nil, err
 	}
+	records, err := readPins(path)
+	if err != nil {
+		var file *os.PathError
+		if errors.As(err, &file) {
+			err = file.Err
+		}
+		return nil, fmt.Errorf("cannot read the saved hub keys in %s: %w", path, err)
+	}
+	return records, nil
+}
+func (a *app) effectivePin(name string, p Profile) (pubkey, how string) {
+	records, _ := a.savedPins()
 	return pinFrom(records, name, p)
 }
 
@@ -188,6 +204,13 @@ func (e *relocationError) Error() string {
 	return e.Code + ": " + e.Reason
 }
 func (e *relocationError) Unwrap() error { return e.Err }
+
+// identityAway reports that a hub gave verifyHub no identity to check, as in an
+// outage.
+func identityAway(err error) bool {
+	var re *relocationError
+	return errors.As(err, &re) && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
+}
 
 // verifyHub uses only public identity data. No redirects or bearer credentials
 // can escape to a candidate destination. An empty pin performs first-use proof.

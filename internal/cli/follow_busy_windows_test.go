@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
@@ -35,4 +37,13 @@ func TestWatchFollowOutlastsReader(t *testing.T) {
 			h.survives(t, func() { reader.Close() })
 		})
 	}
+}
+
+// The same for saved keys that cannot be read at all when the move falls due.
+func TestWatchDueMoveWithBusyPins(t *testing.T) {
+	onBusy(t, func(int) {})
+	dueMoveWithUnreadPins(t, func(pins string) (release func()) {
+		h := openExclusive(t, pins)
+		return func() { windows.CloseHandle(h) }
+	})
 }

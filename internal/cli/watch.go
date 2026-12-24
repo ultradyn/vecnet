@@ -395,6 +395,7 @@ type watcher struct {
 	pin                   string // the key the current hub last proved ("" while unpinned)
 	unverifiedWarned      bool   // the unpinned-identity warning is printed once per watch
 	followWarned          string // the notice whose unreachable destination was reported
+	unsavedWarned         string // the notice whose move was reported as not saved
 	followAttempts        int    // consecutive scheduled follows that found the destination unreachable
 
 	// Reconnect reporting (PROTOCOL §13.1): quiet for brief outages.
@@ -419,6 +420,18 @@ func (w *watcher) heldKey(hub, stored string) string {
 		return ""
 	}
 	return w.heldPin.key
+}
+
+// knownKey is the key that hub has to prove: the stored pin, the key held in its
+// place, or else the one this watch has proved. A watch never forgets that one.
+func (w *watcher) knownKey(hub, stored string) string {
+	if held := w.heldKey(hub, stored); held != "" {
+		return held
+	}
+	if stored == "" {
+		return w.pin
+	}
+	return stored
 }
 
 func (w *watcher) clock() time.Time {
@@ -643,11 +656,13 @@ func errDetail(err error) string {
 
 // attemptFailed reports a failed connection attempt.
 func (w *watcher) attemptFailed(err error) {
-	if errors.Is(err, errPinsUnreadable) {
-		w.reachable() // the hub proved its key, and savePin has named the file
-		return
+	switch {
+	case errors.Is(err, errPinsUnreadable):
+		w.reachable() // the hub answered, and pinsUnread has named the file
+	case errors.Is(err, errMoveUnsaved): // a local file as well, named already
+	default:
+		w.outage.failed(errDetail(err))
 	}
-	w.outage.failed(errDetail(err))
 }
 
 // Identity proofs are public and checked before any stream, replay or poll.
@@ -661,12 +676,15 @@ func (w *watcher) verifyConnection() error {
 	connected, ce := hubid.NormalizeURL(w.c.base)
 	if e == nil && ce == nil && expected != connected && p.Secret == w.c.secret {
 		adopted, err := w.adoptFollowed(nil)
-		if err == nil && !adopted && w.halfFollowed(p) {
-			err = w.followNotice(*w.move, false)
-			adopted = err == nil
-		}
 		if err != nil {
-			return err
+			w.tellPin(&w.pinsUnreadTold, err.Error()+"; the watch tries again")
+			return fmt.Errorf("%w: %w", errMoveUnsaved, err)
+		}
+		if !adopted && w.halfFollowed(p) {
+			if err := w.followNotice(*w.move, false); err != nil {
+				return err
+			}
+			adopted = true
 		}
 		if adopted {
 			connected = expected
@@ -676,18 +694,25 @@ func (w *watcher) verifyConnection() error {
 		return &relocationError{Code: "profile_changed", Reason: "watch profile changed; re-run the command"}
 	}
 	w.name, w.profile = name, p
-	stored, _ := w.a.effectivePin(name, p)
-	pin := stored
-	if held := w.heldKey(expected, stored); held != "" {
-		pin = held
+	allow := p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
+	records, unread := w.a.savedPins()
+	if unread != nil && p.HubPubkey == "" {
+		// There may be a pin that this hub does not prove, so the watch waits.
+		// The public request only tells whether the hub is away as well.
+		if _, _, err := verifyHubAt(w.a.ctx, p.Hub, "", allow, false); identityAway(err) && !w.legacyIdentity(p.Hub) {
+			return fmt.Errorf("hub identity unavailable")
+		}
+		return w.pinsUnread(unread)
 	}
+	stored, _ := pinFrom(records, name, p)
+	pin := w.knownKey(expected, stored)
 	// A pinned profile may name an alias of the hub (DEPLOY.md: enrol through
 	// vecnet.fly.dev pins the key from the enrol answer): prove the pinned key
 	// with a fresh challenge for the served public_url, and exit only on a key
 	// mismatch. Unpinned profiles and a just-followed hub keep the strict
 	// public_url check; follow targets and repoint always use it.
 	matchURL := pin == "" || w.announceMove
-	doc, _, err := verifyHubAt(w.a.ctx, p.Hub, pin, p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1", matchURL)
+	doc, _, err := verifyHubAt(w.a.ctx, p.Hub, pin, allow, matchURL)
 	if err != nil {
 		var re *relocationError
 		if !errors.As(err, &re) {
@@ -740,7 +765,7 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 	var err error
 	if stored == "" {
 		err = w.a.updatePins(func(records map[string]pinRecord) error {
-			current, _ := w.a.effectivePin(name, p)
+			current, _ := pinFrom(records, name, p)
 			if current != "" && current != key {
 				return fmt.Errorf("pin changed during identity verification")
 			}
@@ -770,18 +795,9 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 		w.heldPin = heldPin{}
 		return nil
 	}
-	path, e := pinsPath(w.a.getenv)
-	if e == nil {
-		_, e = readPins(path)
-	}
-	if e != nil && (stored == "" || !unwritable(err)) {
+	if _, e := w.a.savedPins(); e != nil && (stored == "" || !unwritable(err)) {
 		// A pin that cannot be read is not a missing one: do not trust anew.
-		var file *os.PathError
-		if errors.As(e, &file) {
-			e = file.Err
-		}
-		w.tellPin(&w.pinsUnreadTold, fmt.Sprintf("cannot read the saved hub keys in %s: %v; repair that file or its permissions, and the watch goes on", path, e))
-		return fmt.Errorf("%w: %v", errPinsUnreadable, e)
+		return w.pinsUnread(e)
 	}
 	if !unwritable(err) {
 		return err
@@ -789,6 +805,13 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 	w.heldPin = heldPin{hub: hub, key: key, stored: stored}
 	w.tellPin(&w.heldPinTold, fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
 	return nil
+}
+
+// pinsUnread names the saved keys that err kept from being read, once. The
+// watch tries again.
+func (w *watcher) pinsUnread(err error) error {
+	w.tellPin(&w.pinsUnreadTold, err.Error()+"; repair that file or its permissions, and the watch goes on")
+	return fmt.Errorf("%w: %v", errPinsUnreadable, err)
 }
 
 func (w *watcher) tellPin(told *bool, text string) {
@@ -963,9 +986,10 @@ func (w *watcher) refreshMoving() {
 	// A notice this watch cannot follow is printed once (w.move remembers it)
 	// and ignored: the hub still serves, and if it does relocate, the 410
 	// runs the full follow checks and a refusal then ends the watch (§13.7).
-	pin, _ := w.a.effectivePin(w.name, w.profile)
+	stored, _ := w.a.effectivePin(w.name, w.profile)
+	pin := w.knownKey(own, stored)
 	allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
-	if w.heldKey(own, pin) != "" {
+	if w.heldKey(own, stored) != "" {
 		// The key could not be saved, and a follow has to save the new hub.
 		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, "the config directory is not writable", allow))
 		return
@@ -1027,12 +1051,17 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 	var next string
 	var err error
 	own, _ := hubid.NormalizeURL(w.profile.Hub)
-	stored, _ := w.a.effectivePin(w.name, w.profile)
-	if held := w.heldKey(own, stored); held != "" && hubid.VerifyNotice(held, n) != nil {
+	records, unread := w.a.savedPins()
+	stored, _ := pinFrom(records, w.name, w.profile)
+	known := w.knownKey(own, stored)
+	switch {
+	case unread != nil:
+		err = &relocationError{Code: "relocation_unverified", Reason: "the move was not saved: " + unread.Error(), Err: errMoveUnsaved}
+	case known != stored && hubid.VerifyNotice(known, n) != nil:
 		// follow knows only the stored pin, and without one would trust the
 		// old hub's key anew.
 		err = &relocationError{Code: "relocation_unverified", Reason: "invalid moving notice signature"}
-	} else {
+	default:
 		next, err = w.a.follow(w.a.ctx, w.name, w.profile, n)
 	}
 	if err != nil {
@@ -1048,24 +1077,24 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 		if errors.As(err, &re) {
 			reason = re.Reason
 		}
-		later, warned := errMoveUnavailable, n.NoticeID
-		unread := adoptErr != nil && errors.Is(err, errMoveOvertaken)
-		if unread {
+		later, warned := errMoveUnavailable, &w.followWarned
+		undecided := adoptErr != nil && errors.Is(err, errMoveOvertaken)
+		if undecided {
 			reason = adoptErr.Error()
 		}
-		if unread || errors.Is(err, errMoveUnsaved) {
-			later, warned = errMoveUnsaved, n.NoticeID+" unsaved"
+		if undecided || errors.Is(err, errMoveUnsaved) {
+			later, warned = errMoveUnsaved, &w.unsavedWarned
 			reason += "; the watch tries again"
 		}
-		transient := later == errMoveUnsaved || re != nil && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
-		if !transient || w.followWarned != warned {
+		transient := later == errMoveUnsaved || identityAway(err)
+		if !transient || *warned != n.NoticeID {
 			allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
 			w.systemLine("relocation_unverified", relocationLine(n.NoticeID, n.NewURL, reason, allow))
 		}
 		if !transient {
 			return err
 		}
-		w.followWarned = warned
+		*warned = n.NoticeID
 		copy := n
 		if !scheduled {
 			if later == errMoveUnsaved {

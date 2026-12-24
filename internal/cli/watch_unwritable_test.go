@@ -383,6 +383,8 @@ type pinHub struct {
 	notice  atomic.Pointer[envelope.HubNotice] // the active notice, if any
 	events  atomic.Pointer[http.HandlerFunc]   // answers event requests instead, if set
 	down    atomic.Bool                        // every request is answered 503
+	legacy  atomic.Bool                        // the identity route answers 404
+	bearers atomic.Int32                       // requests that carried a credential
 	end     chan struct{}
 }
 
@@ -392,9 +394,14 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 	h.serve(key, previous)
 	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		events := h.events.Load()
+		if r.Header.Get("Authorization") != "" {
+			h.bearers.Add(1)
+		}
 		switch {
 		case h.down.Load():
 			http.Error(w, "away", http.StatusServiceUnavailable)
+		case r.URL.Path == "/v1/hub/identity" && h.legacy.Load():
+			http.NotFound(w, r)
 		case r.URL.Path == "/v1/events" && events != nil:
 			(*events)(w, r)
 		case r.URL.Path == "/v1/hub/identity":
