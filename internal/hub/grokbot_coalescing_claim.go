@@ -34,6 +34,10 @@ func coverGrokbotFollowers(ctx context.Context, tx *sql.Tx, route, recipient, re
 const earlierPushPending = `EXISTS(SELECT 1 FROM deliveries p WHERE p.recipient=d.recipient AND p.thr_id=d.thr_id AND p.event_seq<d.event_seq
  AND p.state IN ('queued','pushed') AND p.priority!='hold' AND p.held=0 AND p.route_id IS NOT NULL)`
 
+// recipientEnabled keeps d queued while an operator has its recipient disabled or
+// archived (PROTOCOL §3.6). Enabling an archived peer clears only disabled.
+const recipientEnabled = `EXISTS(SELECT 1 FROM peers q WHERE q.peer_id=d.recipient AND q.disabled=0 AND q.archived_at IS NULL)`
+
 // Candidate discovery includes held opted-in arrivals for attachment, but only
 // actual representatives pass the original cross-route thread-order predicate.
 // Ordinary routes are checked in full here: a row that is out of order or behind
@@ -53,6 +57,7 @@ const grokCandidateQuery = `SELECT d.dly_id,d.recipient,d.thr_id,d.route_id,r.ur
                  OR EXISTS(SELECT 1 FROM grokbot_legacy_claims l WHERE l.route_id=d.route_id AND l.recipient=d.recipient AND l.lease_until>?1))
                 AND EXISTS(SELECT 1 FROM grokbot_covers c WHERE c.route_id=d.route_id AND c.delivery_id=d.dly_id)))
       OR ((r.kind!='grokbot' OR r.grokbot_transport!='recipient_drain_v1') AND d.held=0 AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1)
+       AND ` + recipientEnabled + `
        AND NOT coalesce(w.lease_until>?1,0)
        AND NOT EXISTS(SELECT 1 FROM grokbot_legacy_claims l WHERE l.route_id=d.route_id AND l.recipient=d.recipient AND l.lease_until>?1)
        AND NOT ` + earlierPushPending + `))
@@ -230,6 +235,7 @@ func claimLegacyPushCandidates(ctx context.Context, tx *sql.Tx, now string, limi
  FROM deliveries d JOIN routes r ON r.route_id=d.route_id JOIN events e ON e.seq=d.event_seq
  WHERE d.route_id IS NOT NULL AND d.state IN ('queued','pushed') AND d.priority!='hold' AND d.held=0 AND r.verified_at IS NOT NULL
  AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=?1) AND d.expires_at>?1
+ AND `+recipientEnabled+`
  AND NOT `+earlierPushPending+`
  ORDER BY d.event_seq LIMIT ?2`, now, limit)
 	if err != nil {

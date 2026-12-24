@@ -711,6 +711,12 @@ Pushes to one peer within one thread are serialised: Delivery N+1 is not pushed 
 
 Rotating a route key issues a new `whsec_`; the old key stays valid for 24 h, and pushes during the overlap carry both signatures [T11].
 
+### 3.6 Disabled and archived recipients
+
+The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1).
+
+Enabling the peer makes its unexpired Deliveries due again, in thread order. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
+
 ---
 
 ## 4. MCP transport (`/mcp`)
@@ -1986,6 +1992,9 @@ public directory. Unarchive never revives credentials: it leaves the peer
 disabled and it must receive a new invite before use. The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
+
+Disabling or archiving a peer also holds its pushes until it is enabled again
+(section 3.6).
 
 #### Automatic peer and thread archival (2026-11-15)
 

@@ -86,7 +86,9 @@ type DueDelivery struct {
 // not past expires_at, has a route that answered its verification challenge
 // (§3.2), its next_attempt_at has come, and no earlier pushable delivery to
 // the same recipient in the same thread is still queued or pushed (§3.4).
-// Deliveries of peers without a route are never claimed.
+// Deliveries of peers without a route are never claimed, nor are those of
+// disabled or archived peers (§3.6). A drain-mode Grok claim gets that last
+// check in BeginGrokbotPOST instead.
 func (h *Hub) ClaimDue(ctx context.Context, now time.Time, limit int) ([]DueDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
