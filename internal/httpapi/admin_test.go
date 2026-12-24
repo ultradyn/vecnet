@@ -427,8 +427,11 @@ func TestRetryExpiredDeadLetterIsRefused(t *testing.T) {
 		if d := e.Error.Details; len(d) != 2 || d["delivery_id"] != late || d["expires_at"] != expires {
 			t.Errorf("details = %v, want delivery_id %s and expires_at %s", d, late, expires)
 		}
-		if m := e.Error.Message; !strings.Contains(m, "discard it") || !strings.Contains(m, "send the message again") {
-			t.Errorf("message %q does not name the next step", m)
+		// The TUI shows one line, "retry failed: " and this error, cut at the
+		// width of the terminal.
+		const step = "discard it and send the message again"
+		if m := e.Error.Message; !strings.HasPrefix(m, step) || len("retry failed: operator API 422 expired: "+step) > 80 {
+			t.Errorf("message %q does not name the next step within 80 columns", m)
 		}
 		if _, err := env.Hub.ExpireDeliveries(ctx, env.Now.Now()); err != nil {
 			t.Fatal(err)

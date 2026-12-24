@@ -818,7 +818,8 @@ func unknownDeadLetter(dly string) *APIError {
 }
 
 func expiredDeadLetter(dly, expires string) *APIError {
-	e := E(http.StatusUnprocessableEntity, "expired", "this delivery has expired and can no longer be sent; discard it and send the message again")
+	// The next step first: the TUI cuts the text at the width of the terminal.
+	e := E(http.StatusUnprocessableEntity, "expired", "discard it and send the message again; this delivery has expired")
 	e.Details["delivery_id"] = dly
 	e.Details["expires_at"] = expires
 	return e
