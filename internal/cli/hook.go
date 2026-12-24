@@ -739,7 +739,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			// so no command releases the claim.
 			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s is still claimed for Codex and its receipt was never recorded; to end the pause, see \"Ownership and recovery\" in docs/connectors/codex.md\n", hint.profile, hookSafeID(id))
 		} else {
-			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s has no record of being displayed; print it with `%s inbox`, or if it is already acked add --since <a cursor before it>.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.config)
+			// The state holds no cursor before the delivery, and inbox prints one
+			// page a call, so the reader has to page forward to it.
+			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s has no record of being displayed; print it with `%s inbox`, or if it is already acked with `%s inbox --since e1.0`. One call prints at most %d events: until the delivery appears, repeat with --since <the last cursor printed>.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.cmd, hookPageLimit, hint.config)
 		}
 		return errDisplayDeferred
 	}

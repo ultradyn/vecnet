@@ -194,13 +194,27 @@ Start by reading the inbox with the same profile (§13.9):
 vecnet --net P inbox
 ```
 
-If the debug log says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with the command above records it. If it is already acked, the inbox no longer lists it, so start from any cursor before it:
+### Paused profile
+
+If the debug log says `profile P is paused: delivery dly_… has no record of being displayed`, an earlier version printed that delivery without recording it, and the hook waits until it is recorded. Printing the delivery with `vecnet --net P inbox` records it. If it is already acked, that command no longer lists it, so start before it instead. `e1.0` comes before every delivery:
 
 ```sh
-vecnet --net P inbox --since e1.100
+vecnet --net P inbox --since e1.0
 ```
 
-The next hook run then continues where it stopped. If the hub no longer keeps that delivery (`cursor_purged`), and the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
+One call prints at most 500 events, oldest first. If the delivery is not among them, repeat with the last cursor printed until it appears:
+
+```sh
+vecnet --net P inbox --since e1.500
+```
+
+The next hook run then continues where it stopped.
+
+If the hub answers `cursor_purged` to `e1.0`, it has dropped its oldest events. `vecnet --net P watch --since e1.0` names the oldest cursor it still keeps (`cursor_purged: resuming from …`). Stop the watch and start `inbox --since` from that cursor. If the delivery does not appear by the end of the log, the hub no longer keeps it. In that case, and if the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
+
+If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead.
+
+### Budget, state and lock
 
 The hook exits 0 after dispatch even on bad configuration, a hub failure, a busy lock or its 1.5-second budget expiring. That single budget covers configuration, lock acquisition, polls, the state write and any optional ack. Diagnostics go to stderr, which Claude Code keeps in its debug log. An unwritable config directory makes the hook silent; watch fails open and prints (§13.9).
 

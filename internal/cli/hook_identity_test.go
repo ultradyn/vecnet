@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -206,6 +207,71 @@ func TestHookUnprovedReservationNamesRecovery(t *testing.T) {
 			out, errs = runHook(t, env, "--event", "user-prompt")
 			if out == "" || !strings.Contains(contextOf(t, out), "newer message") || errs != "" {
 				t.Fatalf("hook still stopped after the inbox read: out=%q stderr=%q", out, errs)
+			}
+		})
+	}
+}
+
+// One inbox call prints at most 500 events, so the recovery the hook names
+// must reach a delivery further back than that, whether it is acked or not.
+func TestHookUnprovedReservationFarBack(t *testing.T) {
+	const events, lost = 1200, 900
+	for _, tc := range []struct {
+		name  string
+		acked int
+		first []string // the reader's first command after inbox alone
+	}{
+		{"unacked", 0, []string{"inbox"}},
+		{"already acked", events, []string{"inbox", "--since", "e1.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				after := tc.acked
+				if raw := r.URL.Query().Get("after"); raw != "" {
+					if _, err := fmt.Sscanf(raw, "e1.%d", &after); err != nil {
+						t.Error(err)
+					}
+				}
+				var page []envelope.Event
+				for n := after + 1; n <= events+1 && len(page) < hookPageLimit; n++ {
+					ev := envelope.Event{Cursor: fmt.Sprintf("e1.%d", n), Type: "presence", Data: []byte(`{}`)}
+					if n == lost {
+						ev = hookEvent(n, "printed without proof")
+					} else if n == events+1 {
+						ev = hookEvent(n, "waiting message")
+					}
+					page = append(page, ev)
+				}
+				hookPage(w, page, fmt.Sprintf("e1.%d", after+len(page)))
+			})
+			id := fmt.Sprintf("dly_%d", lost)
+			seedHook(t, path, fmt.Sprintf("e1.%d", events), id)
+			_, errs := runHook(t, env, "--event", "user-prompt")
+			for _, want := range []string{id, "`vecnet --net p inbox`", "`vecnet --net p inbox --since e1.0`", "at most 500 events", "--since <the last cursor printed>"} {
+				if !strings.Contains(errs, want) {
+					t.Fatalf("stderr=%q lacks %q", errs, want)
+				}
+			}
+			for args, calls := tc.first, 1; ; calls++ {
+				var inbox bytes.Buffer
+				if code, errs := runDisplayInbox(t, env, &inbox, args...); code != 0 {
+					t.Fatalf("%v: exit=%d stderr=%q", args, code, errs)
+				}
+				if strings.Contains(inbox.String(), id) {
+					if calls < 2 {
+						t.Fatal("one call reached the delivery: the case proves nothing")
+					}
+					break
+				}
+				if calls == 5 {
+					t.Fatalf("%s not reached in %d calls", id, calls)
+				}
+				lines := strings.Split(strings.TrimSpace(inbox.String()), "\n")
+				last, _, _ := strings.Cut(lines[len(lines)-1], " ")
+				args = []string{"inbox", "--since", last}
+			}
+			if out, errs := runHook(t, env, "--event", "user-prompt"); out == "" || !strings.Contains(contextOf(t, out), "waiting message") || errs != "" {
+				t.Fatalf("still paused: out=%q stderr=%q", out, errs)
 			}
 		})
 	}

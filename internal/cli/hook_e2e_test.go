@@ -246,6 +246,38 @@ func TestHookAutoAckKeepsCountedBacklog(t *testing.T) {
 	}
 }
 
+// The recovery a paused hook names starts at e1.0. A real hub must accept
+// that as the start of the log, and a hub that dropped its oldest events must
+// name the cursor to use instead, as the Claude Code guide says.
+func TestHookRecoveryStartsBeforeEveryDelivery(t *testing.T) {
+	env := testhub.Start(t)
+	aID, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	a, b := hookUser(t, env.URL, aSec), hookUser(t, env.URL, bSec)
+	b.send(aID, "very first", "--wake")
+	b.send(aID, "second", "--wake")
+	a.mustRun("inbox", "--ack")
+	if out := a.mustRun("inbox"); strings.Contains(out, "very first") {
+		t.Fatalf("not acked: %q", out)
+	}
+	if out := a.mustRun("inbox", "--since", "e1.0"); !strings.Contains(out, "very first") {
+		t.Fatalf("e1.0 is not the start of the log: %q", out)
+	}
+	if _, err := env.Hub.DB.ExecContext(t.Context(), `INSERT INTO event_retention(owner, purged_through_seq, updated_at) VALUES (?, 1, '2026-12-01T00:00:00.000Z') ON CONFLICT(owner) DO UPDATE SET purged_through_seq = 1`, aID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := a.run("inbox", "--since", "e1.0"); code == 0 || !strings.Contains(errs, "cursor_purged") {
+		t.Fatalf("purged start: exit=%d stderr=%q", code, errs)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var out, errs bytes.Buffer
+	code := cli.RunContext(ctx, []string{"watch", "--once", "--since", "e1.0"}, strings.NewReader(""), &out, &errs, a.getenv)
+	if code != 0 || !strings.Contains(errs.String(), "cursor_purged: resuming from e1.1;") {
+		t.Fatalf("watch exit=%d out=%q stderr=%q, want the oldest cursor named", code, out.String(), errs.String())
+	}
+}
+
 // The hub names the operator by role, not by id. An operator profile's hook
 // must keep delivering, and a delivery its inbox printed counts as displayed.
 func TestHookOperatorProfileKeepsDelivering(t *testing.T) {
