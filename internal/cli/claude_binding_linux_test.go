@@ -717,6 +717,74 @@ func TestClaudeRegistrationRejectsUnsafeRegistryAndPIDReuse(t *testing.T) {
 	f.assertPassive()
 }
 
+// Claude Code creates its session rows under the user's umask, so umask 002
+// leaves them 0664. Such a row registers only while nobody else can reach
+// it; a sessions symlink is judged by the directory it leads to.
+func TestClaudeRegistrationSessionRowModes(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	a := f.startTree("a")
+	a.sessionRecord(a.pid, "S1", a.socket)
+	sessions := filepath.Join(a.configRoot, "sessions")
+	target := filepath.Join(f.dir, "shared-sessions")
+	row := strconv.Itoa(a.pid) + ".json"
+	for _, c := range []struct {
+		name           string
+		row, dir, root os.FileMode
+		link, want     bool
+	}{
+		{"private row", 0o600, 0o700, 0o700, false, true},
+		{"umask 022 row", 0o644, 0o755, 0o755, false, true},
+		{"umask 002 row", 0o664, 0o700, 0o700, false, true},
+		{"umask 000 row", 0o666, 0o700, 0o700, false, true},
+		{"private directory in an open root", 0o664, 0o700, 0o755, false, true},
+		{"open directory in a private root", 0o664, 0o775, 0o700, false, false},
+		{"open directory in an open root", 0o664, 0o755, 0o755, false, false},
+		{"traversable directory in an open root", 0o664, 0o710, 0o755, false, false},
+		{"linked umask 022 row", 0o644, 0o755, 0o700, true, true},
+		{"linked private directory", 0o664, 0o700, 0o700, true, true},
+		{"linked readable directory", 0o664, 0o755, 0o700, true, false},
+		{"linked open directory", 0o664, 0o777, 0o700, true, false},
+	} {
+		if c.link {
+			if err := os.Rename(sessions, target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, sessions); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for path, mode := range map[string]os.FileMode{filepath.Join(sessions, row): c.row, sessions: c.dir, a.configRoot: c.root} {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := a.reg(f.scope("p"), a.root("S1"), nil)
+		if r.OK != c.want {
+			t.Errorf("%s: registered=%v, want %v (%s)", c.name, r.OK, c.want, r.Err)
+		}
+		if !r.OK && !strings.Contains(r.Err, "session registry row") {
+			t.Errorf("%s: refused for another reason: %s", c.name, r.Err)
+		}
+		if c.link {
+			if err := os.Remove(sessions); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(target, sessions); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// The real SessionStart hook registers from a umask 002 row too.
+	b := f.startTree("b")
+	b.sessionRecord(b.pid, "S2", b.socket)
+	if err := os.Chmod(filepath.Join(b.configRoot, "sessions", strconv.Itoa(b.pid)+".json"), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	b.hookRegister(t, "r", "S2", nil)
+	f.assertPassive()
+}
+
 func TestClaudeRegistrationOptOutSurvivesRepair(t *testing.T) {
 	f := newClaudeRegFixture(t)
 	ctx := context.Background()

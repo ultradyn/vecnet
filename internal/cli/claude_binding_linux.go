@@ -103,17 +103,34 @@ func claudeConfigRootValid(path string, uid int) error {
 // own session registry under the config root must hold a private row for
 // the exact pid reporting this conversation (and endpoint, when it names
 // one). This is the "invocation targets its root" evidence.
+//
+// Claude Code creates the row under the user's umask, so umask 002 leaves it
+// group-writable. That is still private when only the user can enter the
+// directory that holds it. The sessions directory may be a symlink, so the
+// row is opened through the directory that was checked, never by path again.
 func claudeSessionRecordValid(root claudeRoot) error {
-	path := filepath.Join(root.ConfigRoot, "sessions", strconv.Itoa(root.PID)+".json")
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	const missing = "claude session registry has no row for this process under its config root"
+	dir, err := unix.Open(filepath.Join(root.ConfigRoot, "sessions"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return usageErr("claude session registry has no row for this process under its config root")
+		return usageErr(missing)
 	}
-	f := os.NewFile(uintptr(fd), path)
+	defer unix.Close(dir)
+	name := strconv.Itoa(root.PID) + ".json"
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return usageErr(missing)
+	}
+	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID || st.Mode&0o022 != 0 {
-		return usageErr("claude session registry row must be an owner-only regular file")
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID {
+		return usageErr("claude session registry row must be a regular file owned by this user")
+	}
+	if st.Mode&0o022 != 0 {
+		var holder unix.Stat_t
+		if err := unix.Fstat(dir, &holder); err != nil || int(holder.Uid) != root.UID || holder.Mode&0o077 != 0 {
+			return usageErr("claude session registry row is writable by other users; make the config root's sessions directory owner-only (chmod 700)")
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 64<<10+1))
 	if err != nil || len(raw) > 64<<10 {
