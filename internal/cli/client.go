@@ -244,6 +244,7 @@ func (c *client) newRequest(ctx context.Context, method, path string, q url.Valu
 	if length >= 0 {
 		req.ContentLength = length
 	}
+	blobclient.LimitBodyReads(req) // an avatar can be 2 MiB
 	if ct != "" {
 		req.Header.Set("Content-Type", ct)
 	}
