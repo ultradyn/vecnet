@@ -508,7 +508,25 @@ try {
       const m = document.getElementById('main'), box = getComputedStyle(m).overflowY === 'visible' ? { top: 0, bottom: innerHeight } : m.getBoundingClientRect(), h = (box.bottom - box.top) * margin;
       return shas.filter((s, i) => { const r = document.getElementById('m-' + ids[i]).querySelector('.thumb').getBoundingClientRect(); return r.bottom > box.top - h && r.top < box.bottom + h; });
     }, [shas, ids, margin]);
-    const settled = async () => { await page.waitForFunction(() => true); let n = -1; while (n !== asked.length || live.size) { n = asked.length; await page.waitForTimeout(250); } };
+    // moving lists the running animations, and how many of the placeholders far off have one.
+    const moving = () => page.evaluate(() => {
+      const on = document.getAnimations().filter(a => a.playState === 'running').map(a => a.effect.target);
+      const far = el => { const r = el.getBoundingClientRect(); return r.bottom < -1.2 * innerHeight || r.top > 2.2 * innerHeight; };
+      return { names: on.map(el => el.className), far: on.filter(far).length, waiting: document.querySelectorAll('.thumb.wait').length };
+    });
+    // settled: nothing is being fetched, and no picture near the view is still to be drawn.
+    const drawing = () => page.evaluate(() => {
+      const m = document.getElementById('main'), box = getComputedStyle(m).overflowY === 'visible' ? { top: 0, bottom: innerHeight } : m.getBoundingClientRect(), h = (box.bottom - box.top) * 0.9;
+      return [...document.querySelectorAll('.thumb.wait')].filter(el => { const r = el.getBoundingClientRect(); return r.bottom > box.top - h && r.top < box.bottom + h; }).length;
+    });
+    const settled = async () => {
+      const end = Date.now() + 60000;
+      for (let n = -1, left = 1; n !== asked.length || live.size || left; left = await drawing()) {
+        assert(Date.now() < end, `${left} pictures near the view did not come, ${live.size} are being fetched`);
+        n = asked.length;
+        await page.waitForTimeout(250);
+      }
+    };
 
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
@@ -522,6 +540,19 @@ try {
       await quiet();
       await page.waitForTimeout(300);
       assert(asked.length === 4, `${width} px: ${asked.length} pictures were asked for at once`);
+      // Placeholders near the view move, those far off do not, nor any for a
+      // reader who asked for less motion. None looks like something to click.
+      let still = await moving();
+      assert(still.names.length >= 4 && still.names.every(c => c === 'thumb wait') && still.far === 0 && still.waiting > still.names.length, `${width} px: placeholders that move: ${JSON.stringify(still)}`);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      still = await moving();
+      assert(still.names.length === 0, `${width} px: moving in spite of reduced motion: ${JSON.stringify(still)}`);
+      await page.emulateMedia({ reducedMotion: null });
+      const waiting = page.locator(`[id="m-${last.message_id}"] .thumb.wait`), look = () => waiting.evaluate(el => { const s = getComputedStyle(el); return s.cursor + ' ' + s.borderColor; });
+      const plain = await look();
+      await waiting.hover();
+      assert(await waiting.evaluate(el => el.matches(':hover')) && await look() === plain && plain.startsWith('default '), `${width} px: a placeholder looks clickable: ${plain} -> ${await look()}`);
+      await page.mouse.move(0, 0);
       // The reader selects text and holds a control in a message whose picture is on its way.
       const id = ids[N - 1], before = await page.evaluate(id => {
         const el = document.getElementById('m-' + id), range = document.createRange();
@@ -543,6 +574,8 @@ try {
         top: window.__scroller.scrollTop, height: window.__scroller.scrollHeight, text: String(getSelection()),
       }), id);
       assert(after.same && after.focus && after.text === before.text && after.top === before.top && after.height === before.height, `${width} px: an arriving picture disturbed the reader: ${JSON.stringify({ before, after })}`);
+      still = await moving();
+      assert(still.names.length === 0 && still.waiting > 0, `${width} px: moving though nothing loads: ${JSON.stringify(still)}`);
       const got = new Set(asked), inside = await near(0.9), outside = new Set(await near(1.1));
       assert(inside.length >= 4 && inside.every(s => got.has(s)), `${width} px: a picture within a screen of the view was not fetched`);
       assert(asked.every(s => outside.has(s)), `${width} px: a picture far from the view was fetched`);
@@ -554,10 +587,14 @@ try {
       await settled();
       assert(asked.length < N, `${width} px: jumping to the top fetched every picture`);
       assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
-      // Then read down to the end: each picture is fetched once in all.
+      // Then down to the end, too fast for some, and back up with a stop at every
+      // screen: each picture is fetched once in all.
       await page.evaluate(async () => { const s = window.__scroller; for (let y = 0; y < s.scrollHeight; y += 400) { s.scrollTop = y; await new Promise(r => setTimeout(r, 60)); } });
       await settled();
-      await page.evaluate(async () => { const s = window.__scroller; for (let y = s.scrollHeight; y > 0; y -= 400) { s.scrollTop = y; await new Promise(r => setTimeout(r, 60)); } });
+      for (let y = await page.evaluate(() => window.__scroller.scrollTop); y > 0; y -= 800) {
+        await page.evaluate(y => { window.__scroller.scrollTop = y; }, y);
+        await settled();
+      }
       await page.waitForFunction(n => document.querySelectorAll('button.thumb img').length === n, N);
       assert(asked.length === N && new Set(asked).size === N, `${width} px: ${asked.length} fetches for ${N} pictures`);
       assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
@@ -598,5 +635,5 @@ try {
     assert((await near(0.9)).every(s => got.has(s)), 'after narrowing, a picture within a screen of the view was not fetched');
     unheld();
   });
-  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, only pictures near the view fetched, four at a time, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
+  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, only pictures near the view fetched, four at a time, no placeholder moving once they are there, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
 } finally { await cleanBuild(); }

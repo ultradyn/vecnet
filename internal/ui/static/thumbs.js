@@ -95,7 +95,12 @@ export function createThumbs({ api, scroller, onGrow = () => {} }) {
   const near = new Set();  // those within a screen of the view, still to load
 
   function seen(entries) {
-    for (const e of entries) if (e.isIntersecting && drawn.has(e.target)) near.add(e.target); else near.delete(e.target);
+    for (const { target: n, isIntersecting } of entries) {
+      const on = isIntersecting && drawn.has(n);
+      if (on) near.add(n); else near.delete(n);
+      // A placeholder's animation costs a repaint a frame off screen too.
+      n.style.animationPlayState = on ? 'running' : 'paused';
+    }
     ask();
   }
 

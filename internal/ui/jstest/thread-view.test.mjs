@@ -332,6 +332,21 @@ test('a picture is fetched when it comes near the view, and its arrival leaves t
   assert.equal(io.targets.size, 0);
 });
 
+test('a placeholder moves only while it is near the view', async t => {
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [picture('a')] }), msg(2, { attachments: [picture('b')] })],
+    hosted: { msg_1: ['a'.repeat(64)], msg_2: ['b'.repeat(64)] },
+    extra: { blob: () => new Promise(() => {}) },
+  });
+  const [a, b] = v.list.querySelectorAll('.thumb.wait'), io = imageWatch(v, a), moving = () => [a, b].map(el => el.style.animationPlayState);
+  io.say(false, a);
+  io.say(true, b);
+  assert.deepEqual(moving(), ['paused', 'running']);
+  io.say(true, a);
+  io.say(false, b);
+  assert.deepEqual(moving(), ['running', 'paused']);
+});
+
 test('the margin is on whatever scrolls the thread: the column, or the page on a phone', async t => {
   const v = await view(t, { messages: [msg(1, { attachments: [picture('a')] })], hosted: { msg_1: ['a'.repeat(64)] }, extra: { blob: () => new Promise(() => {}) } });
   const wait = v.node(1).querySelector('.thumb.wait');
