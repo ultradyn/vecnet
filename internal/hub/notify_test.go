@@ -617,18 +617,25 @@ func TestEndNotifiesReleasesReactionClaim(t *testing.T) {
 
 // A reaction notification records its result in the database. A stop must not
 // wait there for a held write lock (5 s busy timeout) past its own deadline.
+// This runs in real time: SQLite's wait for a lock does not use synctest's clock.
 func TestEndNotifiesDoesNotWaitForTheDatabase(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newStopHub(t, neverAnswers)
-		s.react(t)
-		synctest.Wait()
-		lock, err := s.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer lock.Rollback()
-		if took := s.stop(); took > 2*time.Second {
-			t.Errorf("the stop took %v while the database was locked, want at most 2s", took)
-		}
-	})
+	f := newRX(t)
+	target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator", f.b))
+	url, arrived, release := hangingReceiver(t)
+	putNotify(t, f.env, map[string]string{"url": url, "filter": "wake"})
+	needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
+	waitNotified(t, "the URL", arrived, 1)
+	lock, err := f.env.Hub.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	release()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	f.env.Hub.EndNotifies(ctx)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the stop took %v while the database was locked", took)
+	}
 }
