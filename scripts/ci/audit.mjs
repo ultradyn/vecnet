@@ -57,6 +57,14 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
  }
  return {pass:!violations.length,elapsed,violations};
 }
+// GitHub adds the jobs carried into a "Re-run failed jobs" attempt over some
+// seconds, so read a list that is still short again, for at most 10s. The wait
+// counts against the run, and a list that stays short is refused by audit().
+export async function completeJobs(read,expected,pause=()=>new Promise(resolve=>setTimeout(resolve,2000))){
+ let jobs=read();
+ for(let again=0;again<5&&jobs.length<expected;again++){await pause();jobs=read();}
+ return jobs;
+}
 export function parseAttempt(value){
  const attempt=typeof value==='number'?value:/^\d+$/.test(value??'')?Number(value):NaN;
  if(!Number.isInteger(attempt)||attempt<1)throw new Error('invalid run attempt');
@@ -70,8 +78,11 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  // Audit exactly one attempt: an explicit one (the completed-run listener
  // passes its triggering attempt), preflight's own, or else the latest.
  const attempt=parseAttempt(attemptArg??(mode==='preflight'?process.env.GITHUB_RUN_ATTEMPT:api(`actions/runs/${id}`).run_attempt));
- const run=api(`actions/runs/${id}/attempts/${attempt}`);const jobs=[];
- for(let page=1;;page++){const data=api(`actions/runs/${id}/attempts/${attempt}/jobs?per_page=100&page=${page}`);jobs.push(...data.jobs);if(data.jobs.length<100)break;}
+ const run=api(`actions/runs/${id}/attempts/${attempt}`);
+ const jobs=await completeJobs(()=>{
+  const listed=[];
+  for(let page=1;;page++){const data=api(`actions/runs/${id}/attempts/${attempt}/jobs?per_page=100&page=${page}`);listed.push(...data.jobs);if(data.jobs.length<100)return listed;}
+ },releaseJobCount());
  // Preflight excludes only its own live job, located by its exact Actions name.
  const current=mode==='preflight'?jobs.find(j=>j.name==='accept'&&j.status==='in_progress'):undefined;
  if(mode==='preflight'&&!current)throw new Error('missing current acceptance job');

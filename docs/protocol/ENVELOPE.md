@@ -52,7 +52,7 @@ Separate `message_id` / `delivery_id` / `thread_id` / `job_id`; `delivery_id` = 
 - **G2** A `hold` message parked for a peer that never pulls does not surface a week later as fresh.
 - The field is **`depth`**, not "hops": Max read hops as hub-to-hub. It is reply-chain depth.
 - `sender_chain` accepts peers **and** sources, so a webhook-originated thread records its first originator.
-- The hub rejects synchronously with `422` and a reason code (`max_depth_exceeded`, `thread_budget_exhausted`, `expired`) so the sender learns at send time. `budget_remaining` lives on the **thread** and rides in `Delivery.thread`; a budget cut also emits `thread_updated`.
+- The hub rejects synchronously with `422` and a reason code (`max_depth_exceeded`, `thread_budget_exhausted`, `expired`) so the sender learns at send time. `budget_remaining` lives on the **thread** and rides in `Delivery.thread`; the first budget cut since the thread last changed also emits `thread_updated` (PROTOCOL §6).
 
 ### 3. `priority` is required, three values, no default
 
