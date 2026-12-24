@@ -578,7 +578,7 @@ func prefLine(d prefs.Descriptor) string {
 
 // prefText flattens operator-visible preference text. Descriptions and risk
 // messages are hub text and must not inject terminal controls.
-func prefText(s string) string { return unbidi(flatten(s)) }
+func prefText(s string) string { return displayText(s) }
 
 func prefLive(d prefs.Descriptor) string {
 	if d.Runtime == "live" && d.Editable && d.UnavailableReason == "" {

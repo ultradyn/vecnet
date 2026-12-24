@@ -183,6 +183,10 @@ func unbidi(s string) string {
 	}, s)
 }
 
+// displayText is untrusted text as terminal output shows it: one line, with
+// nothing invisible left in it.
+func displayText(s string) string { return unbidi(flatten(s)) }
+
 // firstRunes returns the first n characters of s.
 func firstRunes(s string, n int) string {
 	i := 0
@@ -204,7 +208,7 @@ func dash(s string) string {
 
 // peerName makes an untrusted display name safe for one output column.
 func peerName(name string) string {
-	return firstRunes(strings.ReplaceAll(unbidi(flatten(name)), " ", "_"), peerNameRunes)
+	return firstRunes(strings.ReplaceAll(displayText(name), " ", "_"), peerNameRunes)
 }
 
 // monitorLine is the `watch --for-monitor` line (PROTOCOL §13.7):
@@ -224,7 +228,7 @@ func peerName(name string) string {
 // spillMark, which names the spill blob the reader can still fetch whole.
 func monitorLine(ev envelope.Event, names map[string]string) string {
 	f := eventFieldsOf(ev)
-	text := unbidi(flatten(f.text))
+	text := displayText(f.text)
 	if name := peerName(f.nameOf(names)); name != "" {
 		text = name + ": " + text
 	}
@@ -242,7 +246,7 @@ func inboxLine(ev envelope.Event, names map[string]string) string {
 	if name := peerName(f.nameOf(names)); name != "" && f.sender != "hub" {
 		from = name + "(" + f.sender + ")"
 	}
-	text := unbidi(flatten(f.text)) + f.cut
+	text := displayText(f.text) + f.cut
 	if labels := eventBlobLabels(ev); labels != "" {
 		text += " " + labels
 	}

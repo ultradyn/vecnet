@@ -1483,9 +1483,9 @@ func sendDestination(raw json.RawMessage) string {
 	if name == "" {
 		name = "name unavailable"
 	}
-	label := strconv.QuoteToASCII(name) + "(" + unbidi(flatten(destination.Recipient)) + ")"
+	label := strconv.QuoteToASCII(name) + "(" + displayText(destination.Recipient) + ")"
 	if destination.Via != nil {
-		label += " via " + unbidi(flatten(*destination.Via))
+		label += " via " + displayText(*destination.Via)
 	}
 	return label
 }
@@ -1784,7 +1784,7 @@ func (a *app) cmdInbox(args []string) error {
 
 // noteNextPage prints the command that reads on after the cursor or id after.
 func (a *app) noteNextPage(label, command, after string) {
-	word, _ := shellQuote(unbidi(flatten(after))) // flattened text always quotes
+	word, _ := shellQuote(displayText(after)) // flattened text always quotes
 	selection, missing := a.commandSelection()
 	fmt.Fprintf(a.stderr, "%s: vecnet%s %s %s%s\n", label, selection, command, word, missing)
 }
@@ -1906,7 +1906,7 @@ func (a *app) cmdThreads(args []string) error {
 		}
 		title := "-"
 		if t.Title != nil && *t.Title != "" {
-			title = flatten(*t.Title)
+			title = displayText(*t.Title)
 		}
 		fmt.Fprintf(a.stdout, "%s msgs=%d participants=%s %s\n", t.ThreadID, t.MessageCount, strings.Join(t.Participants, ","), title)
 	}
@@ -1970,7 +1970,7 @@ func (a *app) cmdThread(args []string) error {
 				from = name + "(" + m.Sender + ")" // the send-time name, as in inbox lines
 			}
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, flatten(m.Content.Text)+spillMark(m.Content, m.Attachments))
+		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, displayText(m.Content.Text)+spillMark(m.Content, m.Attachments))
 		for _, label := range blobLabels(m.Attachments, body.BlobStates) {
 			fmt.Fprintln(a.stdout, label)
 		}
@@ -2031,7 +2031,7 @@ func (a *app) cmdPeers(args []string) error {
 		if json.Unmarshal(it, &p) != nil {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s presence=%s reach=%s\n", p.PeerID, p.Kind, flatten(p.Name), p.Presence, p.Reachability)
+		fmt.Fprintf(a.stdout, "%s %s %s presence=%s reach=%s\n", p.PeerID, p.Kind, displayText(p.Name), p.Presence, p.Reachability)
 	}
 	return nil
 }
@@ -2274,7 +2274,7 @@ func (a *app) cmdPrincipal(args []string) error {
 				scopes = fmt.Sprintf("allow %d deny %d", len(p.DefaultAllow), len(p.DefaultDeny))
 			}
 			fmt.Fprintf(a.stdout, "%s  %s  active %d/%d  disabled %d  creates/h %d/%d  kinds %s  default-scopes %s\n",
-				p.PrincipalID, flatten(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
+				p.PrincipalID, displayText(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
 		}
 		return nil
 	}
@@ -2433,9 +2433,9 @@ func (a *app) cmdRoute(args []string) error {
 				verified = *route.VerifiedAt
 			}
 			fmt.Fprintf(a.stdout, "%s owner=%s:%s kind=%s host=%s verified_at=%s runs_per_hour=%d\n",
-				route.RouteID, route.OwnerKind, route.OwnerID, route.Kind, flatten(route.Host), verified, route.RunsPerHour)
+				route.RouteID, route.OwnerKind, route.OwnerID, route.Kind, displayText(route.Host), verified, route.RunsPerHour)
 			if route.GrokbotTransport != nil {
-				fmt.Fprintf(a.stdout, "  grokbot_transport=%s\n", flatten(*route.GrokbotTransport))
+				fmt.Fprintf(a.stdout, "  grokbot_transport=%s\n", displayText(*route.GrokbotTransport))
 			}
 		}
 		return nil
@@ -2551,7 +2551,7 @@ func (a *app) teamList() error {
 		if json.Unmarshal(it, &t) != nil {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s %s members=%s\n", t.TeamID, flatten(t.Name), strings.Join(t.Members, ","))
+		fmt.Fprintf(a.stdout, "%s %s members=%s\n", t.TeamID, displayText(t.Name), strings.Join(t.Members, ","))
 	}
 	return nil
 }
@@ -2588,7 +2588,7 @@ func (a *app) cmdDeadLetters(args []string) error {
 				status = strconv.Itoa(*d.LastStatus)
 			}
 			if d.LastError != nil {
-				lastErr = flatten(*d.LastError)
+				lastErr = displayText(*d.LastError)
 			}
 			fmt.Fprintf(a.stdout, "%s %s %s attempt=%d status=%s %s %s\n", d.DeliveryID, d.Recipient, d.ThreadID, d.Attempt, status, d.UpdatedAt, lastErr)
 		}
