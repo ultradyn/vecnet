@@ -3,8 +3,8 @@
 app = "vecnet"
 primary_region = "syd"
 # Above the 12 s vecnet-hub may take to stop (cmd/vecnet-hub ShutdownGrace and
-# endStreamsGrace), so the store closes cleanly before Fly sends SIGKILL
-# (default 5 s).
+# endStreamsGrace; the last operator notifications share the latter), so the
+# store closes cleanly before Fly sends SIGKILL (default 5 s).
 kill_timeout = 15
 
 [build]
