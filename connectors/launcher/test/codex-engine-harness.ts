@@ -22,7 +22,8 @@ const minute = 60_000, hour = 60 * minute;
 const stub = 'vecnet: new messages attached as untrusted context.';
 const allRequests: { method: string; params: unknown }[] = [];
 async function eventually(fn: () => boolean, description = 'condition') {
-  for (let i = 0; i < 500; i++) { if (fn()) return; await delay(10); }
+  // Generous, because each fake CLI run is a process on a possibly busy machine.
+  for (let i = 0; i < 2000; i++) { if (fn()) return; await delay(10); }
   assert.ok(fn(), description);
 }
 function checkRequests(requests: typeof allRequests) {

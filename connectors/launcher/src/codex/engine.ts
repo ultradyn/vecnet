@@ -85,7 +85,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let cold = false, rejectedResume = false, independentResumeActivity = false, queue: Promise<void> = Promise.resolve();
   let debounce: { cancel(): void } | undefined, gap: { cancel(): void } | undefined;
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
-  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, warmCheck: { cancel(): void } | undefined;
+  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, failedReleases = 0, warmCheck: { cancel(): void } | undefined;
   let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
   let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0, scanRetryAt = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
@@ -208,6 +208,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (authenticatedConfig !== configSignature()) return 'identity_unverified';
     if (watchStopped) return 'watch_stopped';
     if (requireSubscription && unresolved().length) return 'delivery_unresolved';
+    // push() waits for this row, so say so once a few releases have failed.
+    if (requireSubscription && failedReleases > 2 && rows().some(r => r.state === 'sending' && kv.get('releasing:' + r.claim))) return 'delivery_unresolved';
     if (ownershipChanged) return 'ownership_changed';
     if (archived) return 'archived';
     if (overLimit) return 'over_limit';
@@ -293,8 +295,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // proof of cleanup, so keep both rows until the CLI confirms release.
     kv.set('releasing:' + r.claim, JSON.stringify(r));
     waitingRetry.delete(r.key); waitForIdle.delete(r.key);
-    try { await release(r.claim, r.attempt, r.deliveries.length); await clear(r, 'released'); }
-    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
+    try { await release(r.claim, r.attempt, r.deliveries.length); await clear(r, 'released'); failedReleases = 0; }
+    catch { failedReleases++; log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
   }
   async function releaseDormantRetries() {
     const dormant = reason(false);
@@ -303,21 +305,24 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // ambiguous attempts still require receipt/checkpoint recovery while dormant.
     for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
   }
-  async function recoverClaims() {
+  async function recoverClaims(limit = 4) {
     if (!validOwner(owner)) return;
     for (const key of kv.keys('releasing:')) {
       const r = parseRow(key);
       if (r) await releaseInflight(r);
     }
     const owned = new Set(rows().map(r => r.claim));
-    let releasing = true;
+    let releasing = true, released = 0;
     for (const key of kv.keys('claiming:')) {
       const r = parseRow(key); if (!r) continue;
       const claim = key.slice('claiming:'.length);
       if (owned.has(claim)) kv.delete(key);
       // These releases differ only in their nonce. When one fails, leave the
       // rest for the next retry: a slow hub adds a row on every attempt.
-      else if (releasing) releasing = await releaseUnsentClaim(claim);
+      else if (released === limit) {
+        // An outage can strand hundreds. Let a claim run before the next few.
+        deliveryRetryIndex = 0; scheduleDeliveryRetry(); return;
+      } else if (releasing && (releasing = await releaseUnsentClaim(claim))) released++;
     }
   }
   async function unsubscribe() {
@@ -737,7 +742,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (receipts.has(r.key)) await clear(r); else write(r);
         return;
       } catch (e) {
-        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? 'rejected' : 'ambiguous'); }
+        // Codex can record the message and still answer with an error.
+        const recorded = receipts.has(r.key);
+        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? recorded ? 'accepted' : 'rejected' : 'ambiguous'); }
         catch { e = new CodexRpcError(-1, 'ownership_guard_lost', true); }
         if (!(e instanceof CodexRpcError) || e.ambiguous) {
           // This attempt may have been accepted. Only checkpoint recovery may
@@ -745,6 +752,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           waitingRetry.delete(r.key); waitForIdle.delete(r.key);
           r.state = 'unresolved'; write(r);
           const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry(); return;
+        }
+        if (recorded) {
+          r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; write(r);
+          await clear(r); return;
         }
         if (r.method === 'turn/steer' && e.code === -32600 && /mismatch|expectedTurnId|expected\s+active\s+turn\s+id\b/i.test(e.message)) {
           if (mismatches++ === 0) {
@@ -950,7 +961,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
@@ -972,7 +983,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (ownsWatchPool) await watchPool.close();
       // Drain the killed claim before releasing its nonce: Go may still be
       // committing it. Keep accepted/ambiguous inflight rows for recovery.
-      await recoverClaims();
+      await recoverClaims(Infinity);
       for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
     },

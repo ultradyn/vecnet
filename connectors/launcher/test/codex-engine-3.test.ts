@@ -317,7 +317,12 @@ test('claims lost with their output cost two CLI runs per retry, however many ar
   // Seven retries fit in a minute of 1/2/4/8/15 s backoff: each releases once
   // and claims once, and the failed claim tries its own release.
   assert.ok(h.hooks().length - before <= 2 + 7 * 3, `got ${h.hooks().length - before} hook runs`);
+  // A longer outage strands more. They must not all go before the next claim.
+  for (let i = 0; i < 12; i++) h.kv.set(`claiming:stranded-${i}`, JSON.stringify({ owner: ownerOf(h.binding), threadId, at: 0 }));
+  const failed = h.hooks().length;
   h.plan.hookFailure = ''; h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
+  assert.equal(h.hooks().slice(failed).findIndex(r => r.argv.includes('--priorities')), 4, 'four releases, then a claim');
+  for (let i = 0; i < 10; i++) await h.tick(1000);
   assert.equal(h.sends().length, 1); assert.equal(h.kv.keys('claiming:').length, 0);
 });
 

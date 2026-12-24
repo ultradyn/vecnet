@@ -511,6 +511,28 @@ test('a persistent rejection stops after three retries until the next wake', { s
   assert.deepEqual(Object.keys((h.sends()[5].params as any).additionalContext), ['vecnet_w1', 'vecnet_w2']);
 });
 
+for (const status of [{ type: 'idle' }, active]) test(`an error after Codex recorded the ${status.type} message is not a rejection`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method.startsWith('turn/')) throw new CodexRpcError(-32603, 'internal error');
+    return result;
+  } }) });
+  await h.wake(); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'Codex already has the message'); assert.equal(h.rows().length, 0);
+  assert.equal(h.releases().length, 0); assert.equal(receiptSettles(h).length, 1);
+  assert.equal(existsSync(h.plan.trace + '.pending'), false); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a release that keeps failing is reported until it finishes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.plan.releaseFailure = true; h.save(); await h.wake();
+  assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed release is not worth reporting');
+  for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, 2);
+});
+
 // 'claiming:' is written before the claim runs and 'inflight:' before the guard.
 for (const stage of ['claiming:', 'inflight:']) test(`a wake released because the config changed after ${stage} is offered again`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), kvSet = h.kv.set;
