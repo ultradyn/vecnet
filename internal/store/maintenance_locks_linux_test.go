@@ -41,6 +41,9 @@ func holdsLock(t *testing.T, path string) bool {
 // it. Without them another SQLite process takes itself for the last user and
 // deletes the live WAL, and with it every later commit.
 func TestMaintainKeepsSQLiteFileLocks(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("needs /proc:", err)
+	}
 	db, path := openUnsyncedFixture(t)
 	freedPages(t, db)
 	files := []string{path, path + "-shm"}
