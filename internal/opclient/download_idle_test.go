@@ -130,6 +130,30 @@ func TestBlobDownloadCutOffSaysTryAgain(t *testing.T) {
 	}
 }
 
+func TestBlobDownloadLostBeforeHeadersSaysTryAgain(t *testing.T) {
+	lost := errors.New("http2: client connection lost")
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for name, opts := range map[string]BlobOptions{"hub": {}, "direct": {BlobID: "blo_00000000000000000000000001"}} {
+		t.Run(name, func(t *testing.T) {
+			c := New("https://hub.example", "secret")
+			c.uploadHC.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, lost })
+			_, _, err := c.BlobWithOptions(t.Context(), sha, 100, opts)
+			if !errors.Is(err, lost) || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "http2") {
+				t.Fatalf("error %v, want the lost connection and what to do", err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			c.uploadHC.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				cancel()
+				return nil, ctx.Err()
+			})
+			_, _, err = c.BlobWithOptions(ctx, sha, 100, opts)
+			if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "try again") {
+				t.Fatalf("error %v, want only the caller's cancellation", err)
+			}
+		})
+	}
+}
+
 func TestDirectDownloadHasAnIdleLimitOnly(t *testing.T) {
 	const id = "blo_00000000000000000000000001"
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Repeat("x", 90))))

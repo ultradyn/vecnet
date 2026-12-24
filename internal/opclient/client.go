@@ -521,6 +521,15 @@ func (l *idleLimit) cutOff(err error) error {
 	return fmt.Errorf("the download was cut off (%w); try again", httpdiag.TransportError(err))
 }
 
+// notStarted describes a transport failure before the headers. Its text can
+// hold a long URL, which the TUI cuts at the screen's edge, so that goes last.
+func (l *idleLimit) notStarted(err error) error {
+	if l.ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("the download did not start; try again (%w)", err)
+}
+
 // Blob enforces max even when the server sends a chunked response or lies
 // about Content-Length. It never returns partial bytes as a successful blob.
 func (c *Client) Blob(ctx context.Context, sha string, max int64) ([]byte, string, error) {
@@ -545,7 +554,7 @@ func (c *Client) blob(idle *idleLimit, sha string, max int64) ([]byte, string, e
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.uploadHC.Do(req)
 	if err != nil {
-		return nil, "", httpdiag.TransportError(err)
+		return nil, "", idle.notStarted(httpdiag.TransportError(err))
 	}
 	idle.Write(nil) // the headers arrived
 	resp, err = checkedResponse(resp)
@@ -642,6 +651,9 @@ func (t *blobTransport) outcome(err error) error {
 		}
 	}
 	if errors.As(err, &e) && e.HubTransport && t.failure != nil {
+		if t.idle != nil {
+			return t.idle.notStarted(t.failure)
+		}
 		return t.failure
 	}
 	return transferError(err)
