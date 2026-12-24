@@ -525,6 +525,71 @@ func TestClaudeRegistrationNeverStealsAcrossProfilesOrRoots(t *testing.T) {
 	f.assertPassive()
 }
 
+// Starting Claude again without --resume gives a new conversation. It takes
+// the registration over once the old process has exited, never before.
+func TestClaudeRegistrationReplacesExitedOwner(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	a := f.startTree("a")
+	a.sessionRecord(a.pid, "S1", a.socket)
+	first := a.hookRegister(t, "p", "S1", nil)
+
+	// b is the next session under the same config root, reaching the same
+	// recipient through the alias profile q.
+	b := f.startTree("b")
+	b.configRoot = a.configRoot
+	b.sessionRecord(b.pid, "S2", b.socket)
+	base := f.registryBytes()
+	refuseReg(t, b.reg(f.scope("q"), b.root("S2"), nil), "cannot be stolen")
+	if !bytes.Equal(base, f.registryBytes()) {
+		t.Fatal("a refused takeover rewrote the registry")
+	}
+
+	a.kill()
+	second := b.hookRegister(t, "q", "S2", nil)
+	if second.claudeScope != f.scope("q") || second.claudeRoot != b.root("S2") {
+		t.Fatalf("the takeover kept part of the old owner: %+v", second)
+	}
+	if second.Generation == first.Generation {
+		t.Fatal("the takeover kept the old generation")
+	}
+
+	// The same holds for a session under another config root.
+	c := f.startTree("c")
+	c.sessionRecord(c.pid, "S3", c.socket)
+	refuseReg(t, c.reg(f.scope("p"), c.root("S3"), nil), "cannot be stolen")
+	b.kill()
+	mustReg(t, c.reg(f.scope("p"), c.root("S3"), nil))
+	if rows := f.storedRows(t); len(rows) != 1 || rows[0].PID != c.pid {
+		t.Fatalf("expected one row owned by the last session: %+v", rows)
+	}
+	f.assertPassive()
+}
+
+// An exited owner's row is not a way around the rule that one process and one
+// conversation serve one recipient.
+func TestClaudeRegistrationTakeoverKeepsOtherOwners(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	a := f.startTree("a")
+	a.sessionRecord(a.pid, "S1", a.socket)
+	mustReg(t, a.reg(f.scope("p"), a.root("S1"), nil))
+	b := f.startTree("b")
+	b.sessionRecord(b.pid, "S2", b.socket)
+	mustReg(t, b.reg(f.scope("r"), b.root("S2"), nil))
+	a.kill()
+	base := f.registryBytes()
+	refuseReg(t, b.reg(f.scope("p"), b.root("S2"), nil), "claude process is already owned by another recipient")
+
+	b.kill()
+	c := f.startTree("c")
+	c.configRoot = b.configRoot
+	c.sessionRecord(c.pid, "S2", c.socket)
+	refuseReg(t, c.reg(f.scope("p"), c.root("S2"), nil), "claude conversation is already owned by another recipient")
+	if !bytes.Equal(base, f.registryBytes()) {
+		t.Fatal("a refused takeover rewrote the registry")
+	}
+	f.assertPassive()
+}
+
 func TestClaudeRegistrationFencesResumeAndClear(t *testing.T) {
 	f := newClaudeRegFixture(t)
 	a := f.startTree("a")

@@ -32,7 +32,9 @@ config root, and a private messaging socket of the right type). Other
 platforms stay on the legacy path and report `unsupported`, and missing or
 mismatched evidence leaves the root `blocked` or unregistered; nothing is
 guessed. The Claude build itself is not checked while build gating is
-parked. Registration requires the
+parked. A new conversation takes over a recipient's registration only when the
+process that held it is provably gone (pid, start time and boot id); a live or
+unknown owner keeps it. Registration requires the
 session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
 legacy path. `CLAUDE_CODE_VERSION` is ignored.
