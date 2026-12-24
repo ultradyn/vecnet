@@ -6,6 +6,19 @@ import { object } from './rpc.ts';
 export const CANCEL_OPTION = 'vl-acp-cancel';
 const grants: Record<string, Grant> = { allow_once: 'once', allow_always: 'always', reject_once: 'deny', reject_always: 'deny_always' };
 
+const words = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(word => typeof word === 'string');
+/** The command in a tool's raw input (agy names it CommandLine). One that cannot be
+ * read whole gives {}: a command with neither line nor argv, never a part of it. */
+function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string[] } | undefined {
+  const given = [raw.command, raw.CommandLine, raw.argv].filter(v => v !== undefined && v !== null);
+  if (!given.length) return;
+  const [first] = given, same = given.every(v => (words(v) ? v.join(' ') : v) === (words(first) ? first.join(' ') : first));
+  if (!same || !(words(first) || typeof first === 'string' && first.trim())) return {};
+  const args = raw.args ?? [];
+  if (Array.isArray(args) && !args.length) return words(first) ? { argv: first } : { line: first as string };
+  return words(args) ? { argv: [...(words(first) ? first : [first as string]), ...args] } : {};
+}
+
 /** ACP kind, command and locations are adapter-reported metadata, never a
  * sandbox boundary. Preserve raw params for the daemon's redaction/cap pass. */
 export function permissionRequest(params: unknown, requestId: string): PermissionRequest {
@@ -24,8 +37,7 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
   const mcp = name?.startsWith('mcp__') || typeof tool.title === 'string' && tool.title.startsWith('mcp__');
   const kind: PermissionDraft['kind'] = mcp ? 'mcp_tool' : tool.kind === 'execute' ? 'exec' :
     ['edit', 'delete', 'move'].includes(String(tool.kind)) ? 'edit' : tool.kind === 'fetch' ? 'network' : 'other';
-  const command = typeof raw.command === 'string' ? { line: raw.command } :
-    Array.isArray(raw.argv) && raw.argv.length > 0 && raw.argv.every(v => typeof v === 'string') ? { argv: raw.argv as string[] } : undefined;
+  const command = commandOf(raw);
   const paths: NonNullable<PermissionDraft['paths']> = [];
   if (Array.isArray(tool.locations)) for (const value of tool.locations) {
     const location = object(value);
@@ -43,7 +55,7 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     ...(paths.length ? { paths } : {}), ...(host ? { host } : {}),
     scope: options.some(o => o.grants === 'always') ? 'always' : 'once', options,
     backend_raw: params, ...(typeof tool.title === 'string' ? { reason: tool.title } : {}),
-    fidelity: { kind: 'reported', command: command && 'argv' in command ? 'argv' : command ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
+    fidelity: { kind: 'reported', command: command?.argv ? 'argv' : command?.line !== undefined ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
   };
   return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION };
 }

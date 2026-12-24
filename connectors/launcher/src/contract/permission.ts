@@ -8,7 +8,7 @@ import { readSchema, validateSchema } from './metadata.ts';
 
 const schema = readSchema('launch-permission');
 export function validateLaunchPermission(x: unknown): string[] { return validateSchema(schema, x); }
-export function hasShellOperators(line: string): boolean { return /[;|&`<>]|\$\(/.test(line); }
+export function hasShellOperators(line: string): boolean { return /[;|&`<>()\r\n]/.test(line); }
 
 // Keep .. until native realpath has followed symlinks. Resolve the nearest
 // existing ancestor too: a not-yet-created file beneath a
@@ -78,7 +78,8 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
   const paths = draft.paths?.map(p => { const full = path(p.path); return { ...p, path: full, in_workspace: within(root,full) }; });
   const command = draft.command && { ...draft.command,
     ...(draft.command.cwd === undefined ? {} : { cwd: path(draft.command.cwd) }),
-    shell_operators: hasShellOperators(draft.command.line ?? ''),
+    // A command the backend mapping could not read may hold anything.
+    shell_operators: (draft.command.line === undefined && !draft.command.argv?.length) || [draft.command.line ?? '',...draft.command.argv ?? []].some(hasShellOperators),
   };
   const outside = paths?.some(p=>!p.in_workspace) || (command?.cwd !== undefined && !within(root,command.cwd)) ? true :
     !command && draft.fidelity.paths === 'enforced' && paths !== undefined && paths.length > 0 && paths.every(p=>p.in_workspace) ? false : 'unknown';
@@ -226,7 +227,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
       say.push(list);
     } else if (full.kind === 'edit') say.push('Change files the request does not name');
     if (line !== undefined) say.push(`Run${cwd === undefined ? '' : ` in ${brief(shownWord(cwd),max)}`}: `);
-    else if (full.kind === 'exec') say.push('Run a command the request does not name');
+    else if (full.kind === 'exec' || command) say.push('Run a command the request does not name');
     else if (!say.length) say.push('Do something the request does not name');
     function start(): string {
       const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;

@@ -40,3 +40,27 @@ test('ACP malformed or future permission options fail closed, including local ca
   }
   assert.throws(() => permissionRequest(request({ locations: [{ path: '../escape' }] }), 'request'), /location/);
 });
+const mapped = (rawInput: Record<string, unknown>) => {
+  const p = permissionRequest(request({ kind: 'execute', rawInput }), 'request').permission;
+  return { command: p.command, fidelity: p.fidelity.command };
+};
+test('ACP maps the command of a request captured from agy', () => {
+  const rawInput = { CommandLine: 'echo acp-perm', WaitMsBeforeAsync: 3000, toolSummary: 'Permission probe' };
+  const r = permissionRequest({ sessionId: 'session', toolCall: { sessionUpdate: 'tool_call', toolCallId: 'tool', name: 'run_command', args: rawInput, status: 'pending',
+    kind: 'execute', title: 'echo acp-perm', rawInput }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] }, 'request');
+  assert.deepEqual(r.permission.command, { line: 'echo acp-perm' }); assert.equal(r.permission.fidelity.command, 'line'); assert.equal(r.permission.tool, 'run_command');
+});
+test('ACP keeps command arguments, and claims no command it cannot fully read', () => {
+  assert.deepEqual(mapped({ command: 'rm', args: ['-rf', '/home/x'] }), { command: { argv: ['rm', '-rf', '/home/x'] }, fidelity: 'argv' });
+  assert.deepEqual(mapped({ command: ['env', 'sudo', 'reboot'], cwd: '/w' }), { command: { argv: ['env', 'sudo', 'reboot'], cwd: '/w' }, fidelity: 'argv' });
+  assert.deepEqual(mapped({ command: ['env'], args: ['sudo'] }), { command: { argv: ['env', 'sudo'] }, fidelity: 'argv' });
+  assert.deepEqual(mapped({ argv: ['env'], args: ['sudo'] }), { command: { argv: ['env', 'sudo'] }, fidelity: 'argv' });
+  for (const args of [[], null, undefined]) assert.deepEqual(mapped({ command: 'git status', args }), { command: { line: 'git status' }, fidelity: 'line' });
+  for (const raw of [{ command: 'rm', args: '-rf /' }, { command: 'rm', args: ['-rf', 1] }, { command: 'rm', args: { 0: '-rf' } }, { command: ['rm', 1] }, { command: [] }, { command: { line: 'rm' } }, { command: ' ' },
+    // Two different commands: showing one would hide the other.
+    { command: 'ls', CommandLine: 'reboot' }, { command: 'ls', argv: ['reboot'] }]) {
+    assert.deepEqual(mapped(raw), { command: {}, fidelity: 'none' }, JSON.stringify(raw));
+  }
+  assert.deepEqual(mapped({ command: 'git status', argv: ['git', 'status'] }), { command: { line: 'git status' }, fidelity: 'line' });
+  assert.deepEqual(mapped({ note: 'x', args: ['y'] }), { command: undefined, fidelity: 'none' });
+});

@@ -105,8 +105,10 @@ function within(root: string, path: string): boolean {
 export function classifyPermission(p: LaunchPermission, home: string): ApprovalCategory[] {
   const categories: ApprovalCategory[] = [p.kind];
   if (p.outside_workspace === true && p.paths?.some(path => ['write','delete','move'].includes(path.access))) categories.push('outside_workspace_writes');
-  const argv0 = p.command?.argv?.length ? p.command.argv[0] : undefined;
-  const privilegedCommand = (argv0 !== undefined && PRIVILEGED_COMMANDS.has(basename(argv0))) || mentionsPrivileged(p.command?.line ?? '');
+  const command = [...(p.command?.line === undefined ? [] : [p.command.line]),...p.command?.argv ?? []];
+  // A command nobody could read may be a privileged one.
+  const unread = !command.length && (p.kind === 'exec' || p.command !== undefined);
+  const privilegedCommand = unread || command.some(word => PRIVILEGED_COMMANDS.has(basename(word)) || mentionsPrivileged(word));
   const roots = ['/etc','/usr',resolve(home,'.ssh'),resolve(home,'.config')];
   const privilegedPath = p.paths?.some(p => {
     const expanded = p.path.startsWith('~/') ? resolve(home,p.path.slice(2)) : p.path;

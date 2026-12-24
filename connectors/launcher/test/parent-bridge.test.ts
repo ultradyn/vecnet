@@ -521,3 +521,10 @@ test('a request the bridge refuses is logged with a code and without its content
   assert.deepEqual(s.log.entries.map(e=>[e.msg,e.meta]),[['permission request refused',{jobId:s.job.jobId,code:'invalid backend option ids'}]]);
   assert.equal(s.prompts().length,0);
 });
+test('a command the launcher could not read goes to the operator, and the card says it is not named',async t=>{
+  const fidelity={kind:'reported' as const,command:'none' as const,paths:'none' as const,host:'none' as const},config={approvals:{to_operator:{presets:['privileged']}}};
+  const c=await card(t,{kind:'mcp_tool',tool:'mcp__host__run',command:{},backend_raw:{command:'rm',args:'-rf /'},fidelity},config);
+  assert.deepEqual(c.req.recipients,['peer_operator']);assert.equal(c.question,'Use tool mcp__host__run, with the input shown in the message. Run a command the request does not name');
+  assert.match(c.text,/"args": "-rf \/"/);
+  assert.deepEqual((c.req.metadata!['launch.permission'] as {command:unknown}).command,{shell_operators:true});
+});

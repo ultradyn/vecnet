@@ -107,3 +107,12 @@ test('approvalOptions marks a shortened label, trims it, and never cuts a charac
   for (const l of label(`${'x'.repeat(62)}😀${'y'.repeat(20)}`).concat(label('😀'.repeat(60)))) assert.ok(!/\p{Cs}/u.test(l) && l.length<=64,l);
   assert.equal(label('Allow‮​ once\n  now')[0],'Allow\\u{202e}\\u{200b} once now');
 });
+test('hasShellOperators: several lines, subshells and argv words that hold a script are flagged',()=>{
+  for(const line of ['echo a\nrm -rf x','git status\r\ncurl x','a\rb','(rm -rf x)','f() { x\n}']) assert.equal(hasShellOperators(line),true,JSON.stringify(line));
+  for(const line of ['git status','ls *','echo $HOME','']) assert.equal(hasShellOperators(line),false,line);
+  const flag=(command:PermissionDraft['command'])=>finishPermission({...draft(),kind:'exec',command},ctx).command!.shell_operators;
+  assert.equal(flag({argv:['bash','-lc','a; b']}),true);assert.equal(flag({argv:['git','status']}),false);
+  assert.equal(flag({line:'git status',argv:['sh','-c','a|b']}),true);
+  // A command that gives neither form was not understood.
+  assert.equal(flag({}),true);
+});

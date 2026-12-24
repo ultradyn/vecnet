@@ -499,3 +499,16 @@ test('policies.default is a per-requester template: each default requester count
   assert.equal(accountKeyFor({key:principal,source:'principal'},sibling),principal);
   assert.equal(accountKeyFor({key:peer,source:'peer'},peer),peer);
 });
+
+test('classifyPermission and routeApproval: a privileged name in any argv word goes to the operator', async () => {
+  const a = await setup();
+  a.cfg.approvals.to_operator.presets = ['privileged'];
+  const to = (argv: string[]) => routeApproval(permission({kind:'exec',paths:[],command:{argv,shell_operators:false}}),{requester:peer,policyKey:'default'},a.dir,a.cfg,'/home/test').to;
+  for (const argv of [['env','sudo','reboot'],['bash','-lc','sudo reboot'],['sh','-c','true;/usr/bin/doas id'],['nohup','pkexec'],['xargs',"s''u"]]) assert.equal(to(argv),'operator',argv.join(' '));
+  for (const argv of [['git','status'],['echo','pseudo'],['cat','super.txt'],['cat','/tmp/sudoers']]) assert.equal(to(argv),'requester',argv.join(' '));
+  // A command that could not be read is treated as privileged; a call without one is not.
+  for (const p of [permission({kind:'exec',paths:[]}),permission({kind:'mcp_tool',paths:[],command:{shell_operators:true}}),permission({kind:'exec',paths:[],command:{argv:[],shell_operators:true}})]) {
+    assert.ok(classifyPermission(p,'/home/test').includes('privileged_exec'));
+  }
+  assert.equal(classifyPermission(permission({kind:'mcp_tool',paths:[]}),'/home/test').includes('privileged_exec'),false);
+});
