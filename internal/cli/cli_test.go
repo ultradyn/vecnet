@@ -1290,6 +1290,26 @@ func TestPrincipalListFlattensNames(t *testing.T) {
 	t.Fatalf("missing safe principal line starting %q in %q", wantPrefix, human)
 }
 
+// The hint for the next page of a thread runs as the same profile.
+func TestThreadMoreHintNamesTheProfile(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	bID, _ := env.NewPeer("session", "B")
+	a := profileUser(t, env.URL, aSec)
+	first := a.send(bID, "first", "--hold")
+	a.send("--thread", first.ThreadID, "second", "--hold")
+	code, out, errs := a.run("thread", first.ThreadID, "--limit", "1")
+	if want := "more: vecnet --net 'p' thread " + first.ThreadID + " --after '" + first.MessageID + "'\n"; code != 0 || errs != want {
+		t.Fatalf("exit %d, stderr %q, want %q", code, errs, want)
+	}
+	if !strings.Contains(out, "first") || strings.Contains(out, "second") {
+		t.Fatalf("thread --limit 1 = %q", out)
+	}
+	if out := a.mustRun(shellSplit(t, strings.TrimSpace(strings.TrimPrefix(errs, "more: vecnet ")))...); !strings.Contains(out, "second") {
+		t.Fatalf("the hinted command printed %q", out)
+	}
+}
+
 // TestThreadShowsSendTimeName: `vecnet thread` renders the sender as
 // name(peer_id) from each Message's sender_info, so a rename after the send
 // does not relabel old messages and no directory lookup is made.

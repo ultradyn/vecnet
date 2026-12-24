@@ -1708,8 +1708,12 @@ func (a *app) cmdInbox(args []string) error {
 		return err
 	}
 	evs, next := body.Events, body.NextCursor
-	if limit > 0 && len(evs) > limit {
-		evs = evs[:limit]
+	more := ""
+	switch {
+	case limit > 0 && len(evs) > limit:
+		evs, more = evs[:limit], "more"
+	case len(evs) >= hookPageLimit: // the hub's cap; the log may also end here
+		more = "there may be more"
 	}
 	if len(evs) > 0 {
 		next = evs[len(evs)-1].Cursor
@@ -1772,7 +1776,17 @@ func (a *app) cmdInbox(args []string) error {
 		}
 		fmt.Fprintf(a.stderr, "acked %s\n", next)
 	}
+	if more != "" {
+		a.noteNextPage(more, "inbox --since", next)
+	}
 	return nil
+}
+
+// noteNextPage prints the command that reads on after the cursor or id after.
+func (a *app) noteNextPage(label, command, after string) {
+	word, _ := shellQuote(unbidi(flatten(after))) // flattened text always quotes
+	selection, missing := a.commandSelection()
+	fmt.Fprintf(a.stderr, "%s: vecnet%s %s %s%s\n", label, selection, command, word, missing)
 }
 
 // ack posts cur to /v1/ack. The acked cursor is kept by the hub, per stream
@@ -1969,7 +1983,7 @@ func (a *app) cmdThread(args []string) error {
 		}
 	}
 	if body.NextAfter != nil {
-		fmt.Fprintf(a.stderr, "more: vecnet thread %s --after %s\n", o.pos[0], *body.NextAfter)
+		a.noteNextPage("more", "thread "+o.pos[0]+" --after", *body.NextAfter)
 	}
 	return nil
 }
