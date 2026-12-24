@@ -1003,6 +1003,24 @@ func TestClaudeRegistrationSessionRowModes(t *testing.T) {
 		}
 	}
 
+	// Under umask 002 Claude Code makes its config root 0775. The group could
+	// then replace the sessions directory, so the root stays refused, and the
+	// refusal says what to do.
+	if err := os.Chmod(filepath.Join(sessions, row), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(a.configRoot, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	refuseReg(t, a.reg(f.scope("p"), a.root("S1"), nil), "claude config root is writable by other users; run chmod go-w")
+	if err := os.Chmod(a.configRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustReg(t, a.reg(f.scope("p"), a.root("S1"), nil))
+
 	// The real SessionStart hook registers from a umask 002 row too.
 	b := f.startTree("b")
 	b.sessionRecord(b.pid, "S2", b.socket)

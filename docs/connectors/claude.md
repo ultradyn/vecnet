@@ -43,6 +43,12 @@ session host to supply `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` in the hook's
 environment, and a missing or malformed value leaves registration on the
 legacy path. `CLAUDE_CODE_VERSION` is ignored.
 
+The Claude config directory must not be writable by your group or by others.
+Under umask 002 Claude Code creates it group-writable (0775), and no session in
+it registers until you run `chmod go-w ~/.claude`, or the same on your
+`CLAUDE_CONFIG_DIR`. The session hook does not report this; `vecnet enrol` run
+inside the session does.
+
 Enrollment arms registration. Unlike Codex, it installs no hooks: the hooks
 that deliver on the legacy path are a separate step, run from the session's
 own project directory ([Connecting Claude Code](claude-code.md)):

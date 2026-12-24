@@ -93,8 +93,12 @@ func claudeConfigRootValid(path string, uid int) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return usageErr("claude config root must be a directory (no symlinks)")
 	}
-	if int(st.Uid) != uid || st.Mode&0o022 != 0 {
-		return usageErr("claude config root must be owner-only")
+	if int(st.Uid) != uid {
+		return usageErr("claude config root belongs to another OS user")
+	}
+	if st.Mode&0o022 != 0 {
+		// The runtime snapshot carries this text, so it never names the path.
+		return usageErr("claude config root is writable by other users; run chmod go-w on it (CLAUDE_CONFIG_DIR, or ~/.claude)")
 	}
 	return nil
 }
