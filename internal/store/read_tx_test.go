@@ -210,3 +210,26 @@ func TestReadTxDiscardsAConnectionItCannotReset(t *testing.T) {
 		})
 	}
 }
+
+// database/sql keeps 2 idle connections unless told otherwise, and closes the
+// rest as they are released.
+func TestOpenKeepsEveryPooledConnectionIdle(t *testing.T) {
+	ctx := context.Background()
+	db := openMigratedFixture(t)
+	var conns []*sql.Conn
+	for range db.Stats().MaxOpenConnections {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+	}
+	for _, conn := range conns {
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := db.Stats(); s.MaxIdleClosed != 0 || s.Idle != len(conns) {
+		t.Fatalf("after releasing %d connections: %d closed, %d idle; want all of them idle", len(conns), s.MaxIdleClosed, s.Idle)
+	}
+}
