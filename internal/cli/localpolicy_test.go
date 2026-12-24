@@ -285,6 +285,27 @@ func TestExplicitRepairReleasesSharedHooks(t *testing.T) {
 	}
 }
 
+// Another installer may have written the file since; its record must stand.
+func TestClaimLocalHooksLeavesChangedFile(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, "0.3.0", "0.3.0")
+	before, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.2.9")
+	if err := a.claimLocalHooks(path, hookDigest([]byte("what this CLI wrote"))); err != nil {
+		t.Fatal(err)
+	}
+	after, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(mustLocalJSON(after)) != string(mustLocalJSON(before)) {
+		t.Fatalf("claimed hooks that another build wrote:\n%#v\n%#v", before, after)
+	}
+}
+
 // Installing on request in one project moves the shared file for all of them.
 func TestHookInstallReleasesSharedHooks(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
