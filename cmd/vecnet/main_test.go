@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -177,13 +178,13 @@ func TestEnableHTTP2PingsLeavesOtherTransportsAlone(t *testing.T) {
 	enableHTTP2Pings(time.Second, time.Second)
 }
 
-// http2Shipped returns the HTTP/2 settings that a run of the program leaves on
-// the default transport.
-func http2Shipped(t *testing.T) *http.HTTP2Config {
+// shippedTransport returns a copy of the default transport as a run of the
+// program leaves it.
+func shippedTransport(t *testing.T) *http.Transport {
 	t.Helper()
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
-	tr := new(http.Transport)
+	tr := old.(*http.Transport).Clone()
 	http.DefaultTransport = tr
 	if code := run([]string{"help"}, new(bytes.Buffer), io.Discard, io.Discard, func(string) string { return "" }); code != 0 {
 		t.Fatalf("help: exit %d", code)
@@ -191,7 +192,7 @@ func http2Shipped(t *testing.T) *http.HTTP2Config {
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout == 0 {
 		t.Fatal("the program does not turn on HTTP/2 pings")
 	}
-	return tr.HTTP2
+	return tr
 }
 
 // slowUplink sends through a queue that empties at uplinkRate, as the kernel's
@@ -263,7 +264,7 @@ func (connListener) Addr() net.Addr { return &net.TCPAddr{} }
 // A PING waits behind the upload data already queued, so on a slow uplink a
 // healthy connection answers late.
 func TestSlowUploadOutlivesHTTP2Pings(t *testing.T) {
-	shipped := http2Shipped(t)
+	shipped := shippedTransport(t).HTTP2
 	synctest.Test(t, func(t *testing.T) {
 		const size = 4 << 20
 		var protocols http.Protocols
@@ -303,4 +304,133 @@ func TestSlowUploadOutlivesHTTP2Pings(t *testing.T) {
 			t.Fatalf("the upload took %s, so the uplink was not slow", took)
 		}
 	})
+}
+
+// stuckListener accepts connections that stop reading once an upload has begun,
+// as a link does that is slower than the client. What the client can still
+// write is then all in the kernel's buffers.
+type stuckListener struct {
+	net.Listener
+	stuck func() // called when a connection stops reading
+}
+
+type stuckConn struct {
+	net.Conn
+	left   int // bytes to read before it stops
+	stuck  func()
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l stuckListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c.(*net.TCPConn).SetReadBuffer(stuckAfter) // keep the queue on the client's side
+	return &stuckConn{Conn: c, left: stuckAfter, stuck: l.stuck, closed: make(chan struct{})}, nil
+}
+
+const stuckAfter = 64 << 10
+
+func (c *stuckConn) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		c.stuck()
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(p[:min(len(p), c.left)])
+	c.left -= n
+	return n, err
+}
+
+func (c *stuckConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// countingReader counts the zeros it has handed out.
+type countingReader struct{ n atomic.Int64 }
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	clear(p)
+	r.n.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// With a large window and small frames only the send buffer bounds what a PING
+// waits behind on this side. At uplinkRate that may take half the reply limit;
+// the rest is for the link's own buffers, which hold more of the upload.
+func TestUploadQueueIsShortEnoughForHTTP2Pings(t *testing.T) {
+	const window = 64 << 20
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := make(chan struct{})
+	ln := stuckListener{tcp, sync.OnceFunc(func() { close(stuck) })}
+	proto := make(chan string, 1)
+	srv := &http.Server{
+		Protocols: &protocols,
+		HTTP2:     &http.HTTP2Config{MaxReceiveBufferPerConnection: window, MaxReceiveBufferPerStream: window, MaxReadFrameSize: 16 << 10},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proto <- r.Proto
+			<-r.Context().Done()
+		}),
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+	tr := shippedTransport(t)
+	tr.Protocols = &protocols
+	defer tr.CloseIdleConnections()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	body := new(countingReader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+tcp.Addr().String(), io.LimitReader(body, window))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		ended <- err
+	}()
+	defer func() { cancel(); <-ended }()
+	select {
+	case <-stuck:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the upload did not start")
+	}
+	if got := <-proto; got != "HTTP/2.0" {
+		t.Fatalf("the upload used %s", got)
+	}
+	sent := body.n.Load()
+	for last := int64(-1); sent != last; sent = body.n.Load() {
+		last = sent
+		time.Sleep(time.Second)
+	}
+	queued, limit := sent-stuckAfter, int64(uplinkRate*http2PingReply/time.Second/2)
+	t.Logf("queued %d bytes", queued)
+	if queued > limit {
+		t.Fatalf("%d bytes wait to be sent, %d s at %d bytes a second; want at most half of %s", queued, queued/uplinkRate, uplinkRate, http2PingReply)
+	}
+}
+
+// The exit code and the agent add retry are chosen by the type of a dial error.
+func TestDialErrorKeepsItsType(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	_, err = (&http.Client{Transport: shippedTransport(t)}).Get("http://" + ln.Addr().String())
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "dial" {
+		t.Fatalf("error %v, want a failed dial", err)
+	}
 }

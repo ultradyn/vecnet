@@ -3,7 +3,9 @@
 package main
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -14,11 +16,15 @@ import (
 // A connection that receives nothing for http2PingAfter is sent a PING, and is
 // closed when no answer comes within http2PingReply. The first is above the
 // hub's 15 s stream heartbeat, so a live stream needs no pings. The second is
-// long because a PING waits behind the upload data already queued, which takes
-// over 30 s to send on a 24 kB/s uplink.
+// long because a PING waits behind the upload data already queued.
+// sendBuffer bounds that queue, which Linux otherwise grows to several MiB, over
+// a minute's worth on a slow uplink. Linux doubles the value, and the link's own
+// buffers add to the wait: at 256 KiB, a 44 kB/s upload over a link with a 1 MiB
+// buffer was still cut off.
 const (
 	http2PingAfter = 20 * time.Second
 	http2PingReply = 60 * time.Second
+	sendBuffer     = 128 << 10
 )
 
 func main() {
@@ -32,9 +38,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 
 // enableHTTP2Pings makes every client that uses the default transport drop a
 // dead HTTP/2 connection. Without it a timed-out request leaves the connection
-// in use, and each retry goes onto it. Call it before the first request.
+// in use, and each retry goes onto it. It also bounds what a PING waits behind.
+// Call it before the first request.
 func enableHTTP2Pings(after, reply time.Duration) {
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: after, PingTimeout: reply}
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if tcp, ok := c.(*net.TCPConn); ok && err == nil {
+				_ = tcp.SetWriteBuffer(sendBuffer) // without it the connection still works
+			}
+			return c, err
+		}
 	}
 }
