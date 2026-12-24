@@ -101,8 +101,8 @@ func (c *Client) TailWithAck(ctx context.Context, handle func(Batch) error, stat
 	cursor := ""
 	wait := 0
 	backoff := time.Second
-	// grace is what remains of a restart's allowance for an unreachable hub.
-	grace := time.Duration(0)
+	// graceUntil ends a restart's allowance for an unreachable hub.
+	var graceUntil time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -139,7 +139,7 @@ func (c *Client) TailWithAck(ctx context.Context, handle func(Batch) error, stat
 				wait = 0
 				report("restarting")
 				d := restartWait(page.Restarting.RetryAfterMS)
-				grace = d + restartGrace
+				graceUntil = time.Now().Add(d + restartGrace)
 				if err = c.pause(ctx, d); err != nil {
 					return err
 				}
@@ -161,7 +161,7 @@ func (c *Client) TailWithAck(ctx context.Context, handle func(Batch) error, stat
 					wait = 0
 				}
 				backoff = time.Second
-				grace = 0
+				graceUntil = time.Time{}
 				report("live")
 				continue
 			}
@@ -185,13 +185,11 @@ func (c *Client) TailWithAck(ctx context.Context, handle func(Batch) error, stat
 				}
 			}
 		}
-		if grace > 0 {
+		if time.Now().Before(graceUntil) {
 			// Still inside a restart: the hub is expected back, so this is
 			// neither offline nor a reason to back off further.
 			report("restarting")
-			d := time.Second
-			grace -= d
-			if err = c.pause(ctx, d); err != nil {
+			if err = c.pause(ctx, time.Second); err != nil {
 				return err
 			}
 			continue

@@ -218,7 +218,7 @@ If the line says that the delivery is still claimed for Codex, follow [Ownership
 
 ### Budget, state and lock
 
-The hook exits 0 after dispatch even on bad configuration, a hub failure, a busy lock or its 1.5-second budget expiring. That single budget covers configuration, lock acquisition, polls, the state write and any optional ack. Diagnostics go to stderr, which Claude Code keeps in its debug log. An unwritable config directory makes the hook silent; watch fails open and prints (§13.9).
+The hook exits 0 after dispatch even on bad configuration, a hub failure, a busy lock or its 1.5-second budget expiring. That single budget covers configuration, lock acquisition, polls, the state write and any optional ack. Diagnostics go to stderr, which Claude Code keeps in its debug log. An unwritable config directory makes the hook silent; watch prints without a record, warns once on stderr, and can show a delivery again (§13.9).
 
 Shown-state lives beside the resolved CLI config file at `<config dir>/state/<profile>.json`, or `<config dir>/state/<profile>@<as>.json` under `--as`. The config path comes from `VECNET_CONFIG`, then `XDG_CONFIG_HOME/vecnet/config.toml`, then `HOME/.config/vecnet/config.toml`. Key state by the resolved profile name, including the default profile, and the optional peer id. A profile or peer id outside `^[A-Za-z0-9._-]{1,64}$` becomes `x-` plus the first 16 hex characters of its SHA-256. Create the state directory as 0700 and write the file atomically as 0600; missing or corrupt state reads as empty (§13.9).
 

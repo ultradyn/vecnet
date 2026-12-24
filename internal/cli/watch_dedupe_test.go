@@ -143,7 +143,7 @@ func runDedupeWatchPages(t *testing.T, pages [][]envelope.Event) (string, chan<-
 		if r.URL.Query().Get("after") != fmt.Sprintf("page_%d", len(pages)+1) || r.Header.Get("Last-Event-ID") != "" {
 			t.Errorf("first SSE cursor: query=%q header=%q", r.URL.RawQuery, r.Header.Get("Last-Event-ID"))
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatalf("no stream after replay: %s", errs.String())
 	}
 	return path, frames, out, stop

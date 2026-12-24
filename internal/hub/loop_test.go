@@ -278,6 +278,238 @@ func TestBudgetExhaustedEmitsThreadUpdated(t *testing.T) {
 	}
 }
 
+// threadUpdates counts the thread_updated events about thr in peer's log.
+func threadUpdates(t *testing.T, env *testhub.Env, peer, thr string) int {
+	t.Helper()
+	return count(t, env, `SELECT count(*) FROM events WHERE owner = ? AND type = 'thread_updated' AND json_extract(data, '$.thread_id') = ?`, peer, thr)
+}
+
+// Only the first refusal after a thread runs out is announced to it. The next
+// announcement needs a change of the thread since the last refusal: a stored
+// message or an operator's patch. Every refusal keeps its audit row.
+func TestBudgetCutAnnouncedOncePerChange(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, aSec := env.NewPeer("session", "A")
+	b, bSec := env.NewPeer("session", "B")
+	m0 := mustSend(t, env, aSec, req("b0", b))
+	thr := m0.ThreadID
+	budget := func(n int) {
+		t.Helper()
+		if err := env.Hub.PatchThread(ctx, thr, hub.ThreadPatch{BudgetSet: true, Budget: &n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, cuts := 0, 0
+	refuse := func(secret string) {
+		t.Helper()
+		key++
+		cuts++
+		mustReject(t, env, secret, replyReq(fmt.Sprint("cut", key), thr, ""), http.StatusUnprocessableEntity, "thread_budget_exhausted")
+	}
+	want := 0
+	check := func(when string, more int) {
+		t.Helper()
+		want += more
+		for _, p := range []string{a, b} {
+			if n := threadUpdates(t, env, p, thr); n != want {
+				t.Fatalf("%s: %s has %d thread_updated events, want %d", when, p, n, want)
+			}
+		}
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE action = 'loop_cut'`); n != cuts || counter(t, env, "loop_cut") != cuts {
+			t.Fatalf("%s: loop_cut audit rows %d and counter %d, want %d", when, n, counter(t, env, "loop_cut"), cuts)
+		}
+	}
+
+	budget(1)
+	check("budget set to 1", 1)
+	mustSend(t, env, bSec, replyReq("last", thr, ""))
+	refuse(aSec)
+	check("first refusal", 1)
+	refuse(aSec)
+	refuse(bSec)
+	env.Now.Advance(48 * time.Hour)
+	refuse(env.OperatorSecret)
+	check("refused again, by anyone and at any time", 0)
+
+	// Another thread that runs out is announced on its own.
+	other := mustSend(t, env, env.OperatorSecret, req("o0", b)).ThreadID
+	if _, err := env.Hub.DB.Exec(`UPDATE threads SET budget_remaining = 0 WHERE thr_id = ?`, other); err != nil {
+		t.Fatal(err)
+	}
+	cuts++
+	mustReject(t, env, env.OperatorSecret, replyReq("o1", other, ""), http.StatusUnprocessableEntity, "thread_budget_exhausted")
+	if n := threadUpdates(t, env, b, other); n != 1 {
+		t.Fatalf("the other thread has %d thread_updated events, want 1", n)
+	}
+	refuse(env.OperatorSecret)
+	check("refused after a cut in another thread", 0)
+
+	budget(1)
+	check("budget raised", 1)
+	mustSend(t, env, env.OperatorSecret, replyReq("revive", thr, ""))
+	refuse(aSec)
+	check("first refusal after a stored message", 1)
+	refuse(aSec)
+	check("refused again", 0)
+
+	title := "renamed"
+	if err := env.Hub.PatchThread(ctx, thr, hub.ThreadPatch{TitleSet: true, Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	check("renamed", 1)
+	refuse(aSec)
+	check("first refusal after a rename", 1)
+
+	budget(5)
+	budget(0)
+	check("budget raised and taken away", 2)
+	refuse(aSec)
+	check("first refusal after a budget change", 1)
+
+	// A repeat appends nothing, so it wakes nobody.
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	woken := env.Hub.Log.Wait(waitCtx, []string{b})
+	refuse(aSec)
+	check("refused again", 0)
+	select {
+	case <-woken:
+		t.Fatal("a repeated refusal woke a participant")
+	default:
+	}
+}
+
+// Threads that ran out alike, one after another, are each announced.
+func TestBudgetCutAnnouncedInEachThread(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	var threads []string
+	for i := range 3 {
+		threads = append(threads, mustSend(t, env, aSec, req(fmt.Sprint("m", i), b)).ThreadID)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE threads SET budget_remaining = 0`); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		for i, thr := range threads {
+			mustReject(t, env, aSec, replyReq(fmt.Sprintf("cut%d-%d", round, i), thr, ""), http.StatusUnprocessableEntity, "thread_budget_exhausted")
+			for _, p := range []string{a, b} {
+				if n := threadUpdates(t, env, p, thr); n != 1 {
+					t.Fatalf("round %d: %s has %d thread_updated events about thread %d, want 1", round, p, n, i)
+				}
+			}
+		}
+	}
+}
+
+// A send refused for a bad value is not loop control, so it leaves the
+// sender's sends_per_min alone (PROTOCOL §16.2).
+func TestBadExpiryLeavesSendRate(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	env.SetLimits(a, 1, 20)
+	for i := range 3 {
+		far := req(fmt.Sprint("far", i), b)
+		far["expires_at"] = envelope.FormatTime(env.Now.Now().Add(400 * 24 * time.Hour))
+		mustReject(t, env, aSec, far, http.StatusUnprocessableEntity, "invalid_value")
+	}
+	mustSend(t, env, aSec, req("ok", b))
+}
+
+// A send that loop control refuses uses up sends_per_min whatever the reason,
+// for the sender's other threads too.
+func TestLoopCutsUseSendRate(t *testing.T) {
+	for _, tc := range []struct {
+		code  string
+		setup func(t *testing.T, env *testhub.Env, thr string)
+	}{
+		{"thread_budget_exhausted", func(t *testing.T, env *testhub.Env, thr string) {
+			zero := 0
+			if err := env.Hub.PatchThread(context.Background(), thr, hub.ThreadPatch{BudgetSet: true, Budget: &zero}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"max_depth_exceeded", nil},
+		{"expired", func(t *testing.T, env *testhub.Env, thr string) { env.Now.Advance(2 * time.Hour) }},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			env := testhub.Start(t)
+			a, aSec := env.NewPeer("session", "A")
+			b, bSec := env.NewPeer("session", "B")
+			fresh := req("m0", a)
+			fresh["max_depth"] = 1
+			fresh["expires_at"] = envelope.FormatTime(env.Now.Now().Add(time.Hour))
+			thr := mustSend(t, env, bSec, fresh).ThreadID
+			if tc.code == "max_depth_exceeded" {
+				mustSend(t, env, bSec, replyReq("m1", thr, ""))
+			}
+			if tc.setup != nil {
+				tc.setup(t, env, thr)
+			}
+			env.SetLimits(a, 3, 20)
+			for i := range 3 {
+				mustReject(t, env, aSec, replyReq(fmt.Sprint("r", i), thr, ""), http.StatusUnprocessableEntity, tc.code)
+			}
+			resp, details := mustReject(t, env, aSec, replyReq("r3", thr, ""), http.StatusTooManyRequests, "rate_limited")
+			if resp.Header.Get("Retry-After") != "60" || details["limit"] != "sends_per_min" {
+				t.Fatalf("Retry-After %q details %v, want 60 s for sends_per_min", resp.Header.Get("Retry-After"), details)
+			}
+			mustReject(t, env, aSec, req("elsewhere", b), http.StatusTooManyRequests, "rate_limited")
+			if n := counter(t, env, "loop_cut"); n != 3 {
+				t.Fatalf("counter loop_cut = %d, want 3", n)
+			}
+			env.Now.Advance(61 * time.Second)
+			mustSend(t, env, aSec, req("later", b))
+		})
+	}
+}
+
+func TestSourceLoopCutsUseSendRate(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	b, _ := env.NewPeer("session", "B")
+	src, _, _, err := env.Hub.AddSource(ctx, "github", "repo", b, nil, "hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingest := func(id string) (string, error) {
+		msg, _, err := env.Hub.IngestSource(ctx, hub.SourceMessage{SrcID: src, ProviderDeliveryID: id, OriginThreadID: "issue/1",
+			OriginEventID: id, EventName: "issues.opened", Summary: "event", Raw: []byte(`{}`), MediaType: "application/json"})
+		return msg, err
+	}
+	first, err := ingest("d0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var thr string
+	if err := env.Hub.DB.QueryRow(`SELECT thr_id FROM messages WHERE msg_id = ?`, first).Scan(&thr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE threads SET budget_remaining = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE sources SET sends_per_min = 3`); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"thread_budget_exhausted", "thread_budget_exhausted", "rate_limited", "rate_limited"} {
+		_, err := ingest(fmt.Sprint("d", i+1))
+		var apiErr *hub.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != want {
+			t.Fatalf("event %d: %v, want %s", i+1, err, want)
+		}
+	}
+	if n := threadUpdates(t, env, b, thr); n != 1 {
+		t.Fatalf("thread_updated events = %d, want 1", n)
+	}
+	// A redelivery of a stored event is still answered.
+	if again, err := ingest("d0"); err != nil || again != first {
+		t.Fatalf("redelivery = %q, %v; want %q", again, err, first)
+	}
+}
+
 func TestRateLimits(t *testing.T) {
 	env := testhub.Start(t)
 	a, aSec := env.NewPeer("session", "A")
