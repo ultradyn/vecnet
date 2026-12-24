@@ -34,8 +34,8 @@ const (
 // also the reason in the audit row of that cut.
 const codeBudgetExhausted = "thread_budget_exhausted"
 
-// cutError is a send rejection whose bookkeeping (counter, audit row,
-// thread_updated events) must commit although the send itself does not.
+// cutError is a send rejection whose bookkeeping (counter, audit row, rate
+// row, thread_updated events) must commit although the send itself does not.
 // Send commits the transaction and returns the wrapped *APIError.
 type cutError struct{ api *APIError }
 
