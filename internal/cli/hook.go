@@ -925,8 +925,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		if e != nil {
 			return hookResult{}
 		}
-		// Later runs meet the same full page, so without a word --auto-ack would
-		// stay off for good.
+		// Every later run meets the same full page, so --auto-ack stays off until
+		// someone acks.
 		if len(body.Events) >= hookPageLimit {
 			fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack acked nothing for profile %s: %d or more events follow the last ack, too many to check that every delivery was displayed; read them with `%s inbox`, then run `%s ack <the last cursor printed>`.%s\n", hint.profile, hookPageLimit, hint.cmd, hint.cmd, hint.config)
 			return hookResult{}
