@@ -70,7 +70,7 @@ work. Path aliases deduplicate; separate worktrees and non-Git directories remai
 supported. It contains no credentials or message bodies and grants no delivery
 ownership. Merely observing a directory does not install hooks there.
 
-First ordinary use after a CLI update, including npm updates and direct binary
+First ordinary use after an update to a newer release, by npm or direct binary
 replacement, schedules background maintenance with bounded startup work. This
 also adopts recognized legacy vecnet hooks on first use of an unrecorded project.
 Help, inventory inspection and delivery internals do not recursively run setup.
@@ -83,18 +83,18 @@ enrollments.
 Automatic maintenance only moves to a newer release. The managed runtime, hooks and
 launchers stay as they are when the CLI in use is an older release, a development
 build, another build of the installed version, or a release after a development build.
-Such a copy schedules no maintenance, and enrollment through it uses the installed
+Such a copy schedules no maintenance for them, and enrollment through it uses the installed
 runtime if that is running. `vecnet repair` installs the version you run it with,
 whatever is installed. Run it after a deliberate rollback, for example
 `npm install -g vecnet@OLDER_VERSION`, and when you change between development
-builds and releases. `vecnet repair --status` says when the CLI in use is not the one
-being maintained. CLI versions from before this rule do not follow it: one ordinary
+builds and releases. `vecnet repair --status` says when the CLI in use may not replace
+the installed runtime. CLI versions from before this rule do not follow it: one ordinary
 command with such a copy can still replace a newer runtime and hooks, so remove old
 copies.
 
 Repair never points registered hooks at a build that will disappear: one under the
-temporary directory, under `.worktrees/` or `.claude/worktrees/`, or in any other
-linked git worktree. Ordinary use of such a build leaves hooks and saved enrollments
+temporary directory, under `.worktrees/` or `.claude/worktrees/`, or below a directory
+with a `.git` file, as in any linked git worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved enrollments
 alone. An explicit repair with it still updates the managed runtime, which keeps a
 private copy, and reports hooks that need the installed CLI. If hooks call a
 development build that you have since deleted, run `vecnet repair` with the installed

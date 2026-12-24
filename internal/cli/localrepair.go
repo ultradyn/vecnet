@@ -155,7 +155,7 @@ func (a *app) localStartup(args []string) {
 				continue
 			}
 			managed = true
-			if art.Version != version && (!attempted || art.InstalledAt.After(last.AttemptedAt)) {
+			if art.Version != version && (!attempted || !art.InstalledAt.Before(last.AttemptedAt)) {
 				pending = true
 			}
 		}

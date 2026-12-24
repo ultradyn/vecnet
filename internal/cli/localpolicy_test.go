@@ -603,6 +603,25 @@ func TestLocalStartupLeavesLastingFailuresToPeriodicCheck(t *testing.T) {
 	}
 }
 
+// Windows can stamp an adoption and an earlier repair with the same time.
+func TestLocalStartupRepairsHooksAdoptedAtTheTimeOfTheLastAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, root, _ := localRegistryFixture(t)
+		localPolicyVersion(t, "0.2.9")
+		localPolicyHook(t, a, root, "legacy")
+		report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now()}
+		if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+			t.Fatal(err)
+		}
+		starts := 0
+		a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+		a.localStartup([]string{"peers"})
+		if starts != 1 {
+			t.Fatalf("started %d repairs, want 1", starts)
+		}
+	})
+}
+
 func TestEnrollmentForMissingDirectoryWaitsForExplicitRepair(t *testing.T) {
 	localSetupPlainDirectoryGit(t)
 	f := newBindFixture(t)
