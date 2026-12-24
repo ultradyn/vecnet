@@ -316,11 +316,22 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   });
 
   function matchesThread(d: Delivery, row: ApprovalRow): boolean {
-    return row.threadId !== null && d.message.thread_id===row.threadId;
+    // The operator can answer before the hub's reply to the opener names its thread.
+    if (row.threadId === null) return row.route==='operator' && d.message.sender===row.addressee;
+    return d.message.thread_id===row.threadId;
   }
-  function superseded(row: ApprovalRow, d: Delivery) {
-    const job=ledger.job(row.jobId);if (job) note(job,'superseded','This approval was superseded.');receipt(d);
+  /** Tells whoever sent d, where they sent it, that their answer changed nothing. Once per approval and person. */
+  function answerLost(row: ApprovalRow, d: Delivery, purpose: 'late' | 'superseded', text: string) {
+    // The hub refuses a reply to a message over 24 hours old, and the daemon
+    // ends a session whose job thread refuses a post as expired. The first
+    // message of the thread lives as long as the session.
+    const root=row.route==='operator' ? kv.get(`opener.${row.jobId}`) : ledger.job(row.jobId)?.launchMessageId;
+    const parent=clock.now()-row.createdAt<20*3600000 ? row.requestMessageId ?? root : root;
+    if (d.message.sender!=='hub') send({idempotency_key:`vl.nt.${purpose}.${row.approvalId}.${d.message.sender}`,kind:'message',priority:'wake',
+      thread_id:d.message.thread_id,...(parent ? {in_reply_to:parent} : {}),recipients:[d.message.sender],content:{text}},row.jobId);
+    receipt(d);
   }
+  function superseded(row: ApprovalRow, d: Delivery) { answerLost(row,d,'superseded','This approval was superseded. Your answer was not applied.'); }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
       return {onQuestion:(q,s)=>ask(job,q,s),
@@ -342,7 +353,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       const sender=d.message.sender;
       if (!(sender===row.addressee || (sender==='hub' && response.decision==='expired'))) {receipt(d,'not_relayed');return 'consumed';}
       if (row.state!=='open') {
-        if (row.state==='superseded' || row.state==='escalated') superseded(row,d);else receipt(d);
+        if (row.state==='superseded' || row.state==='escalated') superseded(row,d);
+        else if (row.state==='expired') answerLost(row,d,'late','Your answer was not applied. The request had expired, so the launcher had already denied it.');
+        else if (row.state==='abandoned') answerLost(row,d,'late','Your answer was not applied. The turn that asked had ended or the launcher had restarted, so the request was already denied.');
+        else receipt(d);
         return 'consumed';
       }
       if (response.decision==='expired' && sender==='hub') expire(row.approvalId);

@@ -528,3 +528,62 @@ test('a command the launcher could not read goes to the operator, and the card s
   assert.match(c.text,/"args": "-rf \/"/);
   assert.deepEqual((c.req.metadata!['launch.permission'] as {command:unknown}).command,{shell_operators:true});
 });
+
+type Setup=ReturnType<typeof setup>;
+const lateNotes=(s:Setup)=>s.sends().filter(r=>r.idempotency_key.startsWith('vl.nt.late.'));
+for (const to of ['requester','operator'] as const) for (const how of ['aborted','session ended','expired'] as const) test(`an answer after the request was ${how} tells the ${to} it was not applied, once`,async t=>{
+  const s=setup(t,to==='operator' ? {approvals:{to_operator:{requesters:['peer_parent']}}} : {}),controller=new AbortController();
+  const pending=s.hooks.onPermissionRequest(permission(),controller.signal),req=s.prompts()[0],sent=s.deliverSend(req),sender=to==='operator' ? 'peer_operator' : 'peer_parent';
+  if (how==='aborted') controller.abort();else if (how==='session ended') s.bridge.abandonAll(s.job.jobId,'session_ended');else s.clock.advance(to==='operator' ? 3600000 : 900000);
+  assert.equal((await pending).optionId,'deny');
+  const before=s.ledger.approval(req.approval_request!.approval_id),late=s.response(req,'Allow once',sender);
+  assert.equal(await s.bridge.handleApprovalResponse(late),'consumed');
+  const again=s.response(req,'Deny',sender);await s.bridge.handleApprovalResponse(again);
+  const notes=lateNotes(s);assert.equal(notes.length,1);
+  assert.deepEqual(notes[0].recipients,[sender]);assert.equal(notes[0].thread_id,sent.thread_id);assert.equal(notes[0].in_reply_to,sent.message_id);assert.equal(notes[0].kind,'message');
+  assert.match(notes[0].content.text,/^Your answer was not applied\./);assert.match(notes[0].content.text,how==='expired' ? /expired/ : /ended/);
+  assert.deepEqual(s.ledger.approval(req.approval_request!.approval_id),before);assert.ok(s.receipt(late));assert.ok(s.receipt(again));
+});
+for (const to of ['requester','operator'] as const) test(`a very late answer from the ${to} is told under a message the hub still accepts replies to`,async t=>{
+  const s=setup(t,to==='operator' ? {approvals:{to_operator:{requesters:['peer_parent']}}} : {}),pending=s.hooks.onPermissionRequest(permission('one'),signal()),opener=s.prompts()[0],sent=s.deliverSend(opener);
+  s.clock.advance(3600000);await pending;
+  const second=s.hooks.onPermissionRequest(permission('two'),signal()),req=s.prompts()[0];s.deliverSend(req);s.clock.advance(3600000);await second;
+  s.clock.advance(23*3600000);
+  await s.bridge.handleApprovalResponse(s.response(req,'Allow once',to==='operator' ? 'peer_operator' : 'peer_parent'));
+  assert.equal(lateNotes(s)[0].in_reply_to,to==='operator' ? sent.message_id : 'msg_launch');
+});
+test('a card the hub expires after an override posts no note to a person who did not answer',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0];
+  await s.bridge.handleThreadReply(s.reply(req,'','peer_operator',{'launch.decision':'Deny'}));await pending;
+  const before=s.sends().length,expired=s.response(req,'expired','hub');
+  assert.equal(await s.bridge.handleApprovalResponse(expired),'consumed');assert.equal(s.sends().length,before);assert.ok(s.receipt(expired));
+});
+test('a late answer from the hub or from someone else posts no note',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0];s.deliverSend(req);s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+  for (const [decision,sender] of [['expired','hub'],['Allow once','peer_intruder']]) assert.equal(await s.bridge.handleApprovalResponse(s.response(req,decision,sender)),'consumed');
+  assert.equal(lateNotes(s).length,0);
+});
+test('a late operator answer to a superseded card is told in the operator thread, not the job thread',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),parent=s.prompts()[0],override=s.reply(parent,'','peer_operator',{'launch.decision':'Deny'});
+  await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0],sent=s.deliverSend(operator);
+  await s.bridge.handleThreadReply(override);await pending;
+  await s.bridge.handleApprovalResponse(s.response(operator,'Allow once','peer_operator'));
+  const note=s.sends().find(r=>/superseded/.test(r.content.text))!;
+  assert.deepEqual(note.recipients,['peer_operator']);assert.equal(note.thread_id,sent.thread_id);assert.equal(note.in_reply_to,sent.message_id);
+});
+test('an operator answer that arrives before the send is recorded still decides; nobody else can use that window',async t=>{
+  const s=setup(t,{approvals:{to_operator:{requesters:['peer_parent']}}});
+  const first=s.hooks.onPermissionRequest(permission('one'),signal()),opener=s.prompts()[0],second=s.hooks.onPermissionRequest(permission('two'),signal());
+  assert.equal(s.ledger.approval(opener.approval_request!.approval_id)?.threadId,null);
+  for (const sender of ['peer_parent','peer_intruder','hub']) assert.equal(await s.bridge.handleApprovalResponse(s.response(opener,'Allow once',sender)),'unrelated',sender);
+  const early=s.response(opener,'Allow once','peer_operator');assert.equal(await s.bridge.handleApprovalResponse(early),'consumed');
+  assert.deepEqual(await first,{optionId:'allow-once',decidedBy:'peer_operator'});assert.deepEqual(s.receipt(early),{delivery_id:early.delivery_id,state:'processed'});
+  // The send is recorded later, and the queued prompt still replies to the opener.
+  const sent=s.deliverSend(opener,'thr_escalation'),next=s.prompts()[0];
+  assert.equal(next.thread_id,'thr_escalation');assert.equal(next.in_reply_to,sent.message_id);assert.equal(s.ledger.escalationThread(s.job.jobId),'thr_escalation');
+  s.bridge.abandonAll(s.job.jobId,'restart');await second;
+});
+test('a requester answer that arrives before the send is recorded already decides',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal());
+  assert.equal(await s.bridge.handleApprovalResponse(s.response(s.prompts()[0],'Allow once')),'consumed');assert.equal((await pending).optionId,'allow-once');
+});
