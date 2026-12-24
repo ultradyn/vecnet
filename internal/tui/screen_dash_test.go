@@ -132,6 +132,11 @@ func openDash(t *testing.T, f *dashAPI, clock *testClock) (*Model, *pump) {
 	p.run(m.Init())
 	p.until("first load", func() bool { return !m.firstLoading() })
 	p.until("live", func() bool { return m.Conn == ConnLive })
+	// The first inbox starts these two after the first load has ended, when
+	// nothing may be in flight for a moment.
+	p.until("the operator's threads and the others", func() bool {
+		return (m.Data.MineKnown || m.Data.Errs["mine"] != nil) && (m.Data.OthersKnown || m.Data.Errs["other"] != nil)
+	})
 	p.idle()
 	p.press("3")
 	return m, p

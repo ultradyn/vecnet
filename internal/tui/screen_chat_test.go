@@ -608,10 +608,14 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 		p.idle()
 	}
 	t.Run("what arrived behind something is marked read when it shows", func(t *testing.T) {
-		for _, b := range []struct{ name, open, close string }{{"another tab", "1", "2"}, {"help", "?", "x"}} {
+		for _, b := range []struct {
+			name  string
+			open  []string
+			close string
+		}{{"another tab", []string{"1"}, "2"}, {"help", []string{"?"}, "x"}, {"preferences", []string{":", "p", "r", "e", "f", "s", "enter"}, "2"}} {
 			a, m, p := chatOpen(t)
 			p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
-			p.press(b.open)
+			p.press(b.open...)
 			arrive(t, a, m, p, "msg_01behind")
 			if asked(m) {
 				t.Fatalf("marked read behind %s", b.name)
@@ -1779,7 +1783,7 @@ func TestMsgCommand(t *testing.T) {
 			{name: "beside its first word", peers: []opapi.PeerRow{claude, code}, line: "msg claude code the secret", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "another pair, listed the other way round", peers: []opapi.PeerRow{reviewer, grok}, line: "msg GROK Reviewer hi", why: "ambiguous name GROK: grok reviewer (peer_02g), grok (peer_01g)"},
 			{name: "three words", peers: []opapi.PeerRow{claude, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), claude (peer_03c)"},
-			{name: "every name the words spell", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude code review hi", why: "ambiguous name claude: Claude Code (peer_04c), claude code review (peer_05c), claude (peer_03c)"},
+			{name: "every name the words spell", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "the line ends with the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude code", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "two of the first word's name", peers: []opapi.PeerRow{claude, live("peer_06c", "Claude"), code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c), Claude (peer_06c)"},
 			{name: "a disabled peer's name is the first word", peers: []opapi.PeerRow{off, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_08c)"},

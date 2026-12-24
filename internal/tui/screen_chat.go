@@ -1019,6 +1019,9 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 		}
 		return strings.Join(out, sep)
 	}
+	// The longest first: it is the likeliest one, and the row is cut at the
+	// terminal's width.
+	slices.SortStableFunc(longer, func(a, b opapi.PeerRow) int { return len(b.Peer.Name) - len(a.Peer.Name) })
 	bare := func(p opapi.Peer) string { return Clean(p.Name) }
 	withID := func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" }
 	named := exact
