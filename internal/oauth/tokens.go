@@ -132,8 +132,8 @@ func (s *Server) exchangeCode(ctx context.Context, form url.Values) (*tokenRespo
 		}
 		now := s.now()
 		if used.Valid {
-			refused = badGrant("this code was already used")
-			return s.reuseDetected(ctx, tx, hash, prn, wantClient, now)
+			refused, err = s.refuseEnded(ctx, tx, "code", hash, prn, wantClient, now)
+			return err
 		}
 		exp, err := envelope.ParseTime(expires)
 		switch {
@@ -171,8 +171,8 @@ func (s *Server) exchangeCode(ctx context.Context, form url.Values) (*tokenRespo
 }
 
 // refresh rotates a refresh token: the old one is revoked, the new pair is
-// linked to it. Presenting a revoked one means two parties hold the family,
-// so all of it is revoked; that must commit, as in exchangeCode.
+// linked to it. Presenting one that was rotated means two parties hold the
+// family, so all of it is revoked; that must commit, as in exchangeCode.
 func (s *Server) refresh(ctx context.Context, form url.Values) (*tokenResponse, error) {
 	presented := form.Get("refresh_token")
 	if presented == "" {
@@ -226,8 +226,8 @@ func (s *Server) refresh(ctx context.Context, form url.Values) (*tokenResponse, 
 		}
 		now := s.now()
 		if revoked.Valid {
-			refused = badGrant("this refresh token was already used")
-			return s.reuseDetected(ctx, tx, hash, prn, wantClient, now)
+			refused, err = s.refuseEnded(ctx, tx, "refresh token", hash, prn, wantClient, now)
+			return err
 		}
 		exp, err := envelope.ParseTime(expires)
 		if err != nil {
@@ -287,6 +287,24 @@ func (s *Server) mintPair(ctx context.Context, tx *sql.Tx, clientID, prn, scope,
 		AccessToken: access, TokenType: "Bearer", ExpiresIn: int(s.AccessTTL.Seconds()),
 		RefreshToken: refresh, Scope: scope,
 	}, nil
+}
+
+// refuseEnded refuses a code or refresh token, named by what, that is already
+// used or revoked. It is reuse only if it was spent, which leaves a refresh
+// token descended from it; an access token does not show that, as every refresh
+// token has one from the start. An unspent one was ended by a newer link code,
+// an archived peer or reuse elsewhere in its family, which also ended all that
+// was issued with it. The text does not say which: anyone may hold the token.
+func (s *Server) refuseEnded(ctx context.Context, tx *sql.Tx, what, hash, prn, clientID string, now time.Time) (*tokenError, error) {
+	var spent bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM oauth_tokens WHERE rotated_from = ? AND kind = 'refresh')`, hash).Scan(&spent); err != nil {
+		return nil, fmt.Errorf("oauth: find spent grant: %w", err)
+	}
+	if !spent {
+		return badGrant("this " + what + " was revoked; authorize again"), nil
+	}
+	return badGrant("this " + what + " was already used"), s.reuseDetected(ctx, tx, hash, prn, clientID, now)
 }
 
 // reuseDetected answers a spent code or refresh token presented again: two

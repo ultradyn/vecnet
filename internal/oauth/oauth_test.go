@@ -64,6 +64,7 @@ type tokens struct {
 	RefreshToken string `json:"refresh_token"`
 	Scope        string `json:"scope"`
 	Error        string `json:"error"`
+	Description  string `json:"error_description"`
 	status       int
 	header       http.Header
 }
@@ -1828,6 +1829,105 @@ func TestLinkCodeEndsPreviousAccount(t *testing.T) {
 			var owner string
 			if err := env.Hub.DB.QueryRow(`SELECT prn_id FROM peers WHERE peer_id = ?`, peer).Scan(&owner); err != nil || owner != newPrn {
 				t.Fatalf("peer principal = %s (%v), want %s", owner, err, newPrn)
+			}
+		})
+	}
+}
+
+// Only a code or refresh token that was really spent is audited as reuse when
+// it is presented again. A newer link code, an archived peer and reuse
+// elsewhere in the family also end unspent ones, and a client that goes on
+// retrying one of those is not a stolen login.
+func TestOnlySpentGrantsAuditedAsReuse(t *testing.T) {
+	const (
+		tries       = 3
+		revokedText = "was revoked; authorize again"
+		spentText   = "was already used"
+	)
+	relink := func(t *testing.T, env *testhub.Env, peer string) {
+		t.Helper()
+		b := newBrowser(t, env)
+		if got := b.exchange(b.code(verifierA, linkCode(t, env, peer)), verifierA); got.status != http.StatusOK {
+			t.Fatalf("relink: %d %s", got.status, got.Error)
+		}
+	}
+	archive := func(t *testing.T, env *testhub.Env, peer string) {
+		t.Helper()
+		if resp, body := env.Do(env.OperatorSecret, "POST", "/v1/admin/peers/"+peer+"/archive", nil); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("archive: %d %s", resp.StatusCode, body)
+		}
+	}
+	rotate := func(t *testing.T, b *browser, rt string) string {
+		t.Helper()
+		got := b.refresh(rt)
+		if got.status != http.StatusOK {
+			t.Fatalf("refresh: %d %s", got.status, got.Error)
+		}
+		return got.RefreshToken
+	}
+	// Each case ends a grant and returns the call that presents it again.
+	for name, c := range map[string]struct {
+		end  func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens
+		rows int
+		text string
+	}{
+		"unspent refresh token, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			relink(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, 0, revokedText},
+		"unspent refresh token, peer archived": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			archive(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, 0, revokedText},
+		"unspent refresh token, family reused": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			latest := rotate(t, b, rt)
+			wantError(t, b.refresh(rt), "invalid_grant")
+			return func() tokens { return b.refresh(latest) }
+		}, 0, revokedText},
+		"unspent code, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			code := b.code(verifierB, "")
+			relink(t, env, peer)
+			return func() tokens { return b.exchange(code, verifierB) }
+		}, 0, revokedText},
+		"spent refresh token": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			rotate(t, b, rt)
+			return func() tokens { return b.refresh(rt) }
+		}, tries, spentText},
+		"spent refresh token, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			rotate(t, b, rt)
+			relink(t, env, peer)
+			return func() tokens { return b.refresh(rt) }
+		}, tries, spentText},
+		"spent code, relinked": {func(t *testing.T, env *testhub.Env, b *browser, peer, rt string) func() tokens {
+			code := b.code(verifierB, "")
+			if got := b.exchange(code, verifierB); got.status != http.StatusOK {
+				t.Fatalf("exchange: %d %s", got.status, got.Error)
+			}
+			relink(t, env, peer)
+			return func() tokens { return b.exchange(code, verifierB) }
+		}, tries, spentText},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			b, peer, tok := login(t, env)
+			present := c.end(t, env, b, peer, tok.RefreshToken)
+			audited := func() (n int) {
+				t.Helper()
+				if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'oauth_token_reuse'`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := audited()
+			for range tries {
+				got := present()
+				wantError(t, got, "invalid_grant")
+				if !strings.HasSuffix(got.Description, c.text) {
+					t.Errorf("error_description = %q, want it to end %q", got.Description, c.text)
+				}
+			}
+			if n := audited() - before; n != c.rows {
+				t.Errorf("%d presentations added %d oauth_token_reuse rows, want %d", tries, n, c.rows)
 			}
 		})
 	}
