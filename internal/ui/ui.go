@@ -93,13 +93,17 @@ func etags(files fs.FS) map[string]string {
 }
 
 // Handler serves the UI for requests whose path starts with /ui/. devDir ""
-// serves the embedded files, which a browser may keep but revalidates on each
-// load or reload (ETag and no-cache), so an unchanged file costs a 304 and an
-// updated hub shows. Going Back can skip that and show the files as kept.
-// Otherwise files are read from devDir on every request and never stored, so
-// edits show on refresh. Redirects and 404s are never stored either. Every
-// response, a 304 included, carries the CSP (with connect, the exact
-// direct-transfer origins; see Policy); directory listings are never served.
+// serves the embedded files. A browser may keep all but the page itself, and
+// revalidates them on each load or reload (ETag and no-cache), so an unchanged
+// file costs a 304 and an updated hub shows. The page is no-store, which also
+// keeps it out of the browser's back/forward cache: Back after Sign out must
+// not bring a signed-in page back. Back does not revalidate, so after a hub
+// update it shows the new page with the scripts and styles the browser kept,
+// until the next reload. With a devDir, files are read from it on every request
+// and never stored, so edits show on refresh. Redirects and 404s are never
+// stored either. Every response, a 304 included, carries the CSP (with connect,
+// the exact direct-transfer origins; see Policy); directory listings are never
+// served.
 func Handler(devDir string, connect ...string) http.Handler {
 	csp := Policy(connect...)
 	files := Files()
@@ -139,9 +143,9 @@ func Handler(devDir string, connect ...string) http.Handler {
 		if strings.HasSuffix(rest, ".js") {
 			h.Set("Content-Type", "text/javascript; charset=utf-8")
 		}
-		// The file server redirects index.html by name to /ui/, and answers
-		// If-None-Match itself, weak or strong, from the ETag set here.
-		if tag := tags[name]; tag != "" && rest != "index.html" {
+		// The file server answers If-None-Match itself, weak or strong, from
+		// the ETag set here. The page keeps no-store under both its names.
+		if tag := tags[name]; tag != "" && name != "index.html" {
 			h.Set("ETag", tag)
 			h.Set("Cache-Control", "no-cache")
 		}

@@ -93,20 +93,20 @@ func mustNotStore(t *testing.T, rec *httptest.ResponseRecorder, what string) {
 	}
 }
 
-// Every embedded file is stored by the browser and revalidated on each load:
-// its ETag is the content's hash, so a new handler (a restarted hub) answers
-// 304 for an unchanged file, and a changed one never matches.
+// Every embedded file but the page is stored by the browser and revalidated on
+// each load: its ETag is the content's hash, so a new handler (a restarted hub)
+// answers 304 for an unchanged file, and a changed one never matches.
 func TestEmbeddedFilesRevalidate(t *testing.T) {
 	first, restarted := Handler(""), Handler("")
 	names, err := fs.Glob(Files(), "*")
-	if err != nil || len(names) == 0 {
+	if err != nil || len(names) < 2 {
 		t.Fatalf("embedded files: %v, %v", names, err)
 	}
 	for _, name := range names {
-		path := "/ui/" + name
 		if name == "index.html" {
-			path = "/ui/"
+			continue // TestPageIsNotStored
 		}
+		path := "/ui/" + name
 		rec := get(first, http.MethodGet, path, "")
 		sum := sha256.Sum256(rec.Body.Bytes())
 		tag := `"` + hex.EncodeToString(sum[:]) + `"`
@@ -139,17 +139,43 @@ func TestEmbeddedFilesRevalidate(t *testing.T) {
 	}
 }
 
+// The page is never stored: a browser that may keep it brings the running page
+// back on Back, still signed in after Sign out. It answers in full even to a
+// browser that names its hash.
+func TestPageIsNotStored(t *testing.T) {
+	h := Handler("")
+	page, err := fs.ReadFile(Files(), "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(page)
+	tag := `"` + hex.EncodeToString(sum[:]) + `"`
+	for _, path := range []string{"/ui/", "/ui/?from=mail"} {
+		for _, inm := range []string{"", tag, "W/" + tag} {
+			for method, size := range map[string]int{http.MethodGet: len(page), http.MethodHead: 0} {
+				what := method + " " + path + " If-None-Match " + inm
+				rec := get(h, method, path, inm)
+				if rec.Code != http.StatusOK || rec.Body.Len() != size {
+					t.Errorf("%s = %d with %d bytes, want 200 with %d", what, rec.Code, rec.Body.Len(), size)
+				}
+				mustNotStore(t, rec, what)
+				mustSecure(t, rec, what)
+			}
+		}
+	}
+}
+
 // Redirects and 404s say nothing about a file's content, so they are never
 // stored, whatever the request claims to hold.
 func TestRedirectsAndNotFoundAreNotStored(t *testing.T) {
 	h := Handler("")
-	index := get(h, http.MethodGet, "/ui/", "").Header().Get("ETag")
+	tag := get(h, http.MethodGet, "/ui/app.js", "").Header().Get("ETag")
 	for path, code := range map[string]int{
 		"/ui": http.StatusMovedPermanently, "/ui/index.html": http.StatusMovedPermanently,
 		"/ui/nope.js": http.StatusNotFound, "/ui/sub/app.js": http.StatusNotFound,
 		"/ui/.hidden": http.StatusNotFound, "/ui/app.js/": http.StatusNotFound,
 	} {
-		for _, inm := range []string{"", "*", index} {
+		for _, inm := range []string{"", "*", tag} {
 			what := "GET " + path + " If-None-Match " + inm
 			rec := get(h, http.MethodGet, path, inm)
 			if rec.Code != code {
