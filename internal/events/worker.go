@@ -38,10 +38,11 @@ const (
 	// drainBudget stops a subscription starting a POST once it has been served
 	// this long, so a slow callback yields before the end of its batch.
 	drainBudget = ClientTimeout
-	// slotHold is how long a subscription being served by Run counts against
-	// stepParallel. After that it is waiting for its callback, and its slot goes
-	// to the next one, up to maxInFlight in all. It is under DefaultInterval, so
-	// the next pass finds the slot free.
+	// slotHold is how long a subscription that Run serves counts against
+	// stepParallel once it has read its log, a page of whole events. After that
+	// it is waiting for its callback, and its slot goes to the next one, up to
+	// maxInFlight in all. It is under DefaultInterval, so the next pass finds the
+	// slot free.
 	slotHold    = 500 * time.Millisecond
 	maxInFlight = 64
 
@@ -76,8 +77,8 @@ type Worker struct {
 	mu   sync.Mutex // one Step at a time
 
 	// flight holds the subscriptions being served, by Run or by Step, and when
-	// each began. The outbox has no claim of its own: two drains of one
-	// subscription would POST the same row twice.
+	// each began to send: zero while it reads its log. The outbox has no claim of
+	// its own: two drains of one subscription would POST the same row twice.
 	flightMu sync.Mutex
 	flight   map[string]time.Time
 	freed    chan struct{} // signalled when one leaves flight
@@ -114,8 +115,15 @@ func (w *Worker) begin(id string) bool {
 	if _, busy := w.flight[id]; busy {
 		return false
 	}
-	w.flight[id] = time.Now()
+	w.flight[id] = time.Time{}
 	return true
+}
+
+// sending notes that id has read its log.
+func (w *Worker) sending(id string) {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	w.flight[id] = time.Now()
 }
 
 func (w *Worker) end(id string) {
@@ -134,7 +142,7 @@ func (w *Worker) room() bool {
 	defer w.flightMu.Unlock()
 	held := 0
 	for _, since := range w.flight {
-		if time.Since(since) < slotHold {
+		if since.IsZero() || time.Since(since) < slotHold {
 			held++
 		}
 	}
@@ -235,6 +243,7 @@ func (w *Worker) serve(ctx context.Context, s Subscription) (int, error) {
 	if err := w.tail(ctx, s); err != nil {
 		return 0, err
 	}
+	w.sending(s.ID)
 	return w.drain(ctx, s)
 }
 
