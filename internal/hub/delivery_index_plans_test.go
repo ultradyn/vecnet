@@ -249,6 +249,28 @@ func TestOpenDeliveryQueriesUseOpenIndex(t *testing.T) {
 	})
 }
 
+func TestHeldDeliveryQueriesUseHeldIndex(t *testing.T) {
+	f := newPlanFixture(t)
+	ctx := context.Background()
+	f.bothPlans(func(t *testing.T) {
+		for name, release := range map[string]func() error{
+			"sweep":       func() error { return f.hub.releaseStaleHeld(ctx, f.now) },
+			"idle report": func() error { return f.hub.OnIdle(ctx, "peer_2") },
+		} {
+			f.exec(`UPDATE deliveries SET held=1 WHERE recipient='peer_2' AND state='queued'`)
+			if err := release(); err != nil {
+				t.Fatal(err)
+			}
+			var held int
+			if err := f.db.QueryRow(`SELECT count(*) FROM deliveries WHERE held=1`).Scan(&held); err != nil || held != 0 {
+				t.Fatalf("%s left %d deliveries held, err %v", name, held, err)
+			}
+			wantPlan(t, name+" release", f.explain(f.probe.find(t, "UPDATE deliveries SET held = 0")), "INDEX deliveries_held (recipient=?)")
+		}
+		wantPlan(t, "sweep probe", f.explain(f.probe.find(t, "FROM peers p", "d.held = 1")), "USING COVERING INDEX deliveries_held (recipient=?)")
+	})
+}
+
 // Pull-only peers keep whole threads queued without a route. The claim must
 // drop those rows before it looks for an earlier delivery in the thread.
 func TestClaimSkipsUnroutedBeforeOrdering(t *testing.T) {
