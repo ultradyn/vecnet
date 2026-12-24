@@ -64,7 +64,13 @@ import (
 // Raised to 800 KiB on 2026-11-20 for the hub update indicator (update.js,
 // update-model.js and its sidebar CSS, about 7.7 KB), measured at 805,697
 // bytes; next 16 KiB boundary, all files still counted.
-const uiMaxBytes = 800 << 10
+// Raised to 816 KiB on 2026-12-25 for the open thread's kept message nodes
+// and one load per event, measured at 822,019 bytes merged with the web UI
+// fixes; next 16 KiB boundary, all files still counted.
+// Lists that keep focus, depth and armed buttons across live updates (dom.js
+// redraw and keepFocus) add about 10 KB on merge, 832,292 bytes in all; both fit
+// the same 816 KiB cap.
+const uiMaxBytes = 816 << 10
 
 var (
 	scriptTag   = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)

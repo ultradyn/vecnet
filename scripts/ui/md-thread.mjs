@@ -45,7 +45,7 @@ try {
       return r.json();
     };
     const msgEl = id => page.locator(`[id="m-${id}"]`);
-    // Any resource notify rebuilds the .msg nodes, so measure the live node by
+    // An update can replace a .msg node, so measure the live node by
     // selector, once it has a layout box.
     const measure = sel => page.waitForFunction(sel => {
       const el = document.querySelector(sel), r = el && el.getBoundingClientRect();
@@ -129,7 +129,7 @@ try {
     assert(await agoOf(firstEl).getAttribute('datetime') === first.created_at, 'the ago label lost its datetime');
     // The tick rewrites a label only when it changes: watch the last one tick
     // over while the first (minutes old) is left alone.
-    // A rebuild (any resource notify) replaces the nodes; watch again if so.
+    // An update can replace the nodes; watch again if so.
     const quiet = await page.evaluate(async ([fid, hid]) => {
       for (let round = 0; round < 20; round++) {
         const f = document.querySelector(`[id="m-${fid}"] time.ago`), l = document.querySelector(`[id="m-${hid}"] time.ago`);
