@@ -3,12 +3,15 @@ package hub
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/audit"
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/prefs"
 )
 
@@ -26,6 +29,10 @@ const (
 	CounterLoopCut     = "loop_cut"
 	CounterRateLimited = "rate_limited"
 )
+
+// codeBudgetExhausted refuses a send into a thread whose budget is 0. It is
+// also the reason in the audit row of that cut.
+const codeBudgetExhausted = "thread_budget_exhausted"
 
 // cutError is a send rejection whose bookkeeping (counter, audit row,
 // thread_updated events) must commit although the send itself does not.
@@ -126,23 +133,68 @@ func (h *Hub) buildLoopSnapshot(snapshot prefs.Snapshot, parent *envelope.Messag
 }
 
 // checkBudget returns 422 thread_budget_exhausted when thr's
-// budget_remaining is 0 (nil means unlimited), after appending a
-// thread_updated Event carrying thr's ThreadSummary to every participant
-// inside tx (PROTOCOL §6). Hub-authored messages (R20) do not pass through
-// the send pipeline and so skip both this check and the decrement.
-func (h *Hub) checkBudget(ctx context.Context, tx *sql.Tx, thr *threadRow, now time.Time) (*APIError, error) {
+// budget_remaining is 0 (nil means unlimited). The first refusal since the
+// thread last changed also appends a thread_updated Event carrying thr's
+// ThreadSummary to every participant inside tx (PROTOCOL §6); notify is then
+// the peers to wake after commit. Hub-authored messages (R20) do not pass
+// through the send pipeline and so skip both this check and the decrement.
+func (h *Hub) checkBudget(ctx context.Context, tx *sql.Tx, thr *threadRow, now time.Time) (apiErr *APIError, notify []string, err error) {
 	if thr.isNew || thr.Budget == nil || *thr.Budget > 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	sum := thr.summary()
-	for _, p := range thr.participants {
-		if _, err := h.Log.Append(ctx, tx, p, "thread_updated", now, sum); err != nil {
-			return nil, err
+	announced, err := budgetCutAnnounced(ctx, tx, thr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !announced {
+		sum := thr.summary()
+		for _, p := range thr.participants {
+			if _, err := h.Log.Append(ctx, tx, p, "thread_updated", now, sum); err != nil {
+				return nil, nil, err
+			}
+		}
+		notify = thr.participants
+	}
+	e := E(http.StatusUnprocessableEntity, codeBudgetExhausted, "the thread's message budget is exhausted")
+	e.Details["thread_id"] = thr.ID
+	return e, notify, nil
+}
+
+// budgetCutAnnounced reports whether an earlier budget cut of thr still
+// describes it: no message was stored and no thread_patch was made since. The
+// audit row of a cut holds the message_count it saw, so the comparison needs
+// no clock. The time bound only keeps the walk of the (action, at) index
+// short. It comes from the latest message's id because ids and audit rows
+// both carry the wall clock, while created_at carries the hub's.
+func budgetCutAnnounced(ctx context.Context, tx *sql.Tx, thr *threadRow) (bool, error) {
+	latest, err := latestMessage(ctx, tx, thr.ID)
+	if err != nil {
+		return false, err
+	}
+	since := ""
+	if latest != nil {
+		if _, id, err := ids.Parse(latest.MessageID); err == nil {
+			since = envelope.FormatTime(id.Timestamp())
 		}
 	}
-	e := E(http.StatusUnprocessableEntity, "thread_budget_exhausted", "the thread's message budget is exhausted")
-	e.Details["thread_id"] = thr.ID
-	return e, nil
+	targets, err := json.Marshal([]string{thr.ID})
+	if err != nil {
+		return false, fmt.Errorf("hub: encode thread id: %w", err)
+	}
+	var announced bool
+	err = tx.QueryRowContext(ctx,
+		`SELECT NOT EXISTS (SELECT 1 FROM audit p WHERE p.action = 'thread_patch' AND p.at >= cut.at AND p.id > cut.id AND p.target_ids = ?2)
+		 FROM (SELECT id, at FROM audit WHERE action = ?1 AND at >= ?3 AND target_ids = ?2
+		         AND json_extract(detail, '$.reason') = ?4 AND json_extract(detail, '$.message_count') = ?5
+		       ORDER BY at DESC, id DESC LIMIT 1) cut`,
+		CounterLoopCut, string(targets), since, codeBudgetExhausted, thr.MessageCount).Scan(&announced)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("hub: last budget cut: %w", err)
+	}
+	return announced, nil
 }
 
 // countCut adds one to the dashboard counter name and appends an audit row

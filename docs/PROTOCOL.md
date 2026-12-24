@@ -978,7 +978,7 @@ The hub fills `loop` on every Message [ENV]:
 
 [T16, SCH, ENV §2]
 
-**Enforcement.** The hub rejects a send synchronously with 422 and a reason code when the reply's depth would exceed `max_depth` (`max_depth_exceeded`), when `expires_at` has passed (`expired`), or when the thread budget is exhausted (`thread_budget_exhausted`) [T16]. Each cut is an audit entry and a dashboard counter; a budget cut also emits `thread_updated` [T16].
+**Enforcement.** The hub rejects a send synchronously with 422 and a reason code when the reply's depth would exceed `max_depth` (`max_depth_exceeded`), when `expires_at` has passed (`expired`), or when the thread budget is exhausted (`thread_budget_exhausted`) [T16]. Each cut is an audit entry and a dashboard counter, and uses up the sender's sends-per-minute limit (§16.2). A budget cut also emits `thread_updated` to the thread's participants [T16], but only the first one after the thread runs out: a repeat emits nothing until a message other than a reaction has been stored in the thread or the operator has changed it (`PATCH /v1/admin/threads/{id}`) since the last budget cut.
 
 **Thread budget.** Default 500 messages per thread. `budget_remaining` lives on the thread and rides in every `Delivery.thread`; `null` means unlimited. Only the operator raises a budget [T16, SCH].
 
@@ -1584,6 +1584,8 @@ Depth exists to stop unsupervised bot-to-bot loops. A reply sent by a peer of ki
 ### 16.2 Per-peer rate limits [A2, extends §2.2, §6 and §12]
 
 The hub MUST enforce per-peer limits on `POST /v1/messages` and the MCP send tools: default **60 sends per minute** and **20 new threads per hour** per peer (a principal's peers are limited individually). Exceeding either returns **429 `rate_limited`** with `Retry-After` and `details` `{limit, max, retry_after_seconds}`. Limits are operator-adjustable per peer (`vecnet peer limits <peer> --sends-per-min N --threads-per-hour N`), and every rejection is an audit entry and a dashboard counter like a loop cut. Inbound webhook sources have their own per-source limit with the same defaults and the same error shape.
+
+A send that loop control refuses (§6: `max_depth_exceeded`, `expired`, `thread_budget_exhausted`) counts against sends per minute like a stored one, for sources too. A sender that keeps posting into an exhausted thread therefore gets 422 until its limit is used up and then 429 `rate_limited`, in its other threads as well, until the refused sends are more than 60 seconds old. Other refusals do not count.
 
 `message` repeats the tripped limit, so a caller that only reads the text can tell the two caps apart. Its form is `{scope} rate limit exceeded: {limit} {max} ({window}); retry in {when}`:
 
