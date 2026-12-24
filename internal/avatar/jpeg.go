@@ -25,9 +25,11 @@ type jpegComponent struct {
 	h, v int // sampling factors
 }
 
-// jpegBytes is what image/jpeg allocates to decode data, a JPEG declaring
+// jpegBytes is the memory image/jpeg holds to decode data, a JPEG declaring
 // w×h: the picture's planes, 256 bytes for each 8×8 block of a progressive
 // file's coefficients, and a second image when it converts CMYK, YCCK or RGB.
+// Short-lived garbage comes on top: the decoder allocates a little at every
+// restart marker, which adds up in a file with one after each block.
 // A header it cannot read is charged as the most expensive kind, a progressive
 // CMYK file. More than maxScans scans is an error.
 func jpegBytes(data []byte, w, h int) (int64, error) {

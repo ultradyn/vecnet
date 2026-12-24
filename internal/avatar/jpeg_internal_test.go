@@ -189,6 +189,7 @@ func TestJPEGBytesUnreadableHeader(t *testing.T) {
 		"short length":    {0xff, 0xdb, 0x00, 0x01},
 		"past the end":    {0xff, 0xdb, 0xff, 0xff},
 		"second frame":    segment(0xc0, 8, 0, 8, 0, 8, 1, 1, 0x11, 0),
+		"same size again": segment(0xc0, 8, 800>>8, 800&0xff, 800>>8, 800&0xff, 1, 1, 0x11, 0),
 		"end before scan": {0xff, 0xd9},
 	} {
 		j.after = after
@@ -203,6 +204,18 @@ func TestJPEGBytesUnreadableHeader(t *testing.T) {
 		if _, err := Normalize(j.stub()); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s at 800x800: err = %v; want ErrInvalid", name, err)
 		}
+	}
+}
+
+// Security: the decoder refuses a second frame only when it gets there, after
+// it has decoded the first, so a cheaper frame behind the scans must not lower
+// the charge.
+func TestJPEGBytesKeepsFirstFrame(t *testing.T) {
+	first := testJPEG{sof: 0xc2, w: 1000, h: 1000, ids: ycc, hv: []byte{0x11, 0x11, 0x11}, before: jfif()}
+	second := testJPEG{sof: 0xc0, w: 1000, h: 1000, ids: "\x01", hv: []byte{0x11}}
+	data := append(first.stub(), second.stub()[2:]...)
+	if got, err := jpegBytes(data, 1000, 1000); err != nil || got != 15*1000*1000 {
+		t.Errorf("charged %d bytes, err %v; want 15 a pixel, the first frame's", got, err)
 	}
 }
 

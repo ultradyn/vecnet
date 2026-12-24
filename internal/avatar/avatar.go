@@ -38,7 +38,7 @@ const (
 	// MaxPixels caps the declared canvas: 16 MP (4096×4096).
 	MaxPixels = 4096 * 4096
 	// MaxDecodedBytes caps the decoded picture, and for a JPEG all that its
-	// decoder allocates: 64 MiB, so 16 MP at 4 bytes a pixel, but only 8 MP
+	// decoder holds at once: 64 MiB, so 16 MP at 4 bytes a pixel, but only 8 MP
 	// at 16 bits a channel (8 bytes a pixel) and 4.4 MP of progressive 4:4:4
 	// JPEG (15 bytes a pixel).
 	MaxDecodedBytes = 64 << 20
@@ -115,7 +115,7 @@ func Sniff(data []byte) string {
 }
 
 // DecodeBytes makes the checks that need no decoding and returns the memory
-// that decoding takes: for a JPEG all that its decoder allocates, for the
+// that decoding takes: for a JPEG all that its decoder holds at once, for the
 // others the picture, which interlaced PNG and WebP decoders briefly hold
 // about twice over. A WebP with lossless data counts webpTrees as well, so it
 // is over MaxDecodedBytes whatever its size. Errors are as Normalize's.
