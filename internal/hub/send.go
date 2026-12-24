@@ -384,9 +384,12 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 		ok := found && mThr == thr.ID
 		if found && thr.isNew {
 			// A new thread may point at a message in another thread the
-			// sender can see (PROTOCOL §7).
-			if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
-				return nil, false, nil, err
+			// sender can see (PROTOCOL §7); the operator sees them all.
+			ok = snd.kind == "operator"
+			if !ok {
+				if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
+					return nil, false, nil, err
+				}
 			}
 		}
 		if !ok {
