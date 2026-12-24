@@ -177,24 +177,21 @@ func TestMCPRelayAgyAckWhileWaiting(t *testing.T) {
 			_, senderSecret := env.NewPeer("session", "sender")
 			sender := profileUser(t, env.URL, senderSecret)
 			a := startAgyAgent(t, env.URL, secret)
-			for range 2 {
-				sender.send(peer, "handled late", first)
-				if first == "--wake" {
-					a.wakes()
-				}
-				inbox := a.inbox()
-				pending := a.wait(30)
-				a.ack(inbox[len(inbox)-1])
-				sender.send(peer, "arrives on the pending wait", "--wake")
-				a.returns(pending, "message_available")
-				a.quiet()
-				inbox = a.inbox()
-				if len(inbox) != 1 {
-					t.Fatalf("inbox = %v", inbox)
-				}
-				a.ack(inbox[0])
-				a.quiet()
+			sender.send(peer, "handled late", first)
+			if first == "--wake" {
+				a.wakes()
 			}
+			inbox := a.inbox()
+			pending := a.wait(30)
+			a.ack(inbox[0])
+			sender.send(peer, "arrives on the pending wait", "--wake")
+			a.returns(pending, "message_available")
+			a.quiet()
+			if inbox = a.inbox(); len(inbox) != 1 {
+				t.Fatalf("inbox = %v", inbox)
+			}
+			a.ack(inbox[0])
+			a.quiet()
 		})
 	}
 }

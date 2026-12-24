@@ -329,41 +329,35 @@ func TestMCPRelayInputEndShowsBehindLongQueue(t *testing.T) {
 	})
 }
 
-// The relay does not read without end behind a stalled request, and loses
-// nothing of what it left in the pipe.
-func TestMCPRelayInputAheadIsBounded(t *testing.T) {
+// What waits behind a stalled request is bounded, in order and complete.
+func TestMCPRelayReadAheadIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		stalled := make(chan struct{})
-		s := startBubbleRelay(t, func(_ context.Context, msg mcpRelayMessage) (*http.Response, error) {
-			if msg.Method == "tools/call" {
-				<-stalled
-			}
-			return bubbleAnswer(msg), nil
-		})
-		s.send(1, "tools/call", `{"name":"vecnet_send"}`)
-		pad := strings.Repeat("x", 200<<10)
+		const size, count = 64 << 10, 400
+		in, out := make(chan []byte), make(chan []byte)
+		go mcpReadAhead(t.Context(), in, out)
 		var sent atomic.Int32
 		go func() {
-			for id := 2; id <= 101; id++ {
-				if _, err := fmt.Fprintf(s.stdin, `{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", id, pad); err != nil {
-					return
-				}
+			defer close(in)
+			for i := range count {
+				line := make([]byte, size)
+				copy(line, fmt.Sprintf("%d ", i))
+				in <- line
 				sent.Add(1)
 			}
-			s.stdin.Close()
 		}()
 		synctest.Wait()
-		if n := int(sent.Load()) * len(pad); n < mcpInputAhead*9/10 || n > mcpInputAhead*11/10 {
-			t.Errorf("read %d bytes ahead, want about %d", n, mcpInputAhead)
+		if n := sent.Load(); n < mcpInputAhead/size-1 || n > mcpInputAhead/size+1 {
+			t.Errorf("lines read ahead = %d, want about %d", n, mcpInputAhead/size)
 		}
-		close(stalled)
-		<-s.done
-		var want strings.Builder
-		for id := 1; id <= 101; id++ {
-			fmt.Fprintf(&want, `{"jsonrpc":"2.0","id":%d,"result":{}}`+"\n", id)
+		next := 0
+		for line := range out {
+			if len(line) != size || !bytes.HasPrefix(line, fmt.Appendf(nil, "%d ", next)) {
+				t.Fatalf("line %d has %d bytes and starts with %q", next, len(line), line[:8])
+			}
+			next++
 		}
-		if s.err != nil || s.out.String() != want.String() {
-			t.Fatalf("err %v, stdout %s", s.err, s.out.String())
+		if next != count {
+			t.Fatalf("lines = %d, want %d", next, count)
 		}
 	})
 }
