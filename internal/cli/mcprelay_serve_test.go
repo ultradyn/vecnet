@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/cli"
+	"github.com/XertroV/vecnet/internal/testhub"
 )
 
 // openRelay is a running `vecnet mcp` whose stdin stays open until the test
@@ -211,4 +212,45 @@ func TestMCPRelayOverlongLine(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errs)
 	}
 	relayIDs(t, relayReplies(t, out), 1)
+}
+
+// A real hub's subscription: calls are answered beside it, its hints arrive,
+// a cancelled one is closed on the hub, and the end of stdin ends the rest.
+func TestMCPRelayListenOnHub(t *testing.T) {
+	env := testhub.Start(t)
+	a, secret := env.NewPeer("session", "A")
+	_, bSecret := env.NewPeer("session", "B")
+	inbox := map[string]any{"notifications": map[string]any{"resourceSubscriptions": []string{"vecnet://peer/" + a + "/inbox"}}}
+	s := openRelayRun(t, profileUser(t, env.URL, secret))
+	// The hub allows 16 open subscriptions per credential.
+	for id := 1; id <= 16; id++ {
+		s.send(relayCurrent(id, "subscriptions/listen", inbox))
+		waitLine(t, &s.out, regexp.MustCompile(fmt.Sprintf(`acknowledged.*"io.modelcontextprotocol/subscriptionId":%d[,}]`, id)), 10*time.Second)
+	}
+	s.send(relayCurrent(20, "tools/call", map[string]any{"name": "vecnet_whoami", "arguments": map[string]any{}}))
+	waitLine(t, &s.out, regexp.MustCompile(`"id":20,"result"`), 10*time.Second)
+	profileUser(t, env.URL, bSecret).send(a, "hello", "--hold")
+	waitLine(t, &s.out, regexp.MustCompile(`notifications/resources/updated`), 10*time.Second)
+	s.send(relayCurrent(21, "subscriptions/listen", inbox))
+	waitLine(t, &s.out, regexp.MustCompile(`"id":21,.*too many open listen streams|too many open listen streams.*"id":21`), 10*time.Second)
+	s.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
+	// The hub notices the closed stream on its own time.
+	deadline := time.Now().Add(10 * time.Second)
+	for id := 22; ; id++ {
+		s.send(relayCurrent(id, "subscriptions/listen", inbox))
+		line := waitLine(t, &s.out, regexp.MustCompile(fmt.Sprintf(`"id":%d,|acknowledged.*"io.modelcontextprotocol/subscriptionId":%d[,}]`, id, id)), 10*time.Second)
+		if strings.Contains(line, "acknowledged") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the cancelled subscription still holds its place: %s", line)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.stdin.Close()
+	s.exits(5 * time.Second) // well inside the grace for ordinary requests
+	if s.errs.String() != "" {
+		t.Fatalf("stderr = %q", s.errs.String())
+	}
+	relayReplies(t, s.out.String())
 }

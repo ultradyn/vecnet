@@ -57,7 +57,12 @@ type mcpRelay struct {
 	tools      map[string][]string
 	now        func() time.Time
 	sleep      func(context.Context, time.Duration) bool
-	outage     reconnectStatus
+	outage     mcpOutage
+	// parent is set on the relay that carries one open subscription: that
+	// one has its own transport state and shares the parent's stdout and
+	// outage report. listener is the subscription.
+	parent   *mcpRelay
+	listener *mcpListener
 	// profile names this relay in vecnet_wait notices (config data, never
 	// peer-controlled).
 	profile string
@@ -65,15 +70,23 @@ type mcpRelay struct {
 	// installer's opt-in for the relay's agy extensions (vecnet_wait,
 	// toolSummary stripping). Every other relay forwards bytes unchanged.
 	agy bool
-	// emitMu serializes every JSON-RPC write: the stdin loop and vecnet_wait
-	// goroutines share stdout, and each message must be one locked write.
+	// emitMu serializes every JSON-RPC write: the stdin loop, subscriptions
+	// and vecnet_wait goroutines share stdout, and each message must be one
+	// locked write.
 	emitMu sync.Mutex
-	// open is done once the relay is stopping: no write starts after that.
-	// Nil never stops.
-	open context.Context
 	// inputErr is why stdin ended early; the reader sets it before it closes
 	// the line channel.
 	inputErr error
+	// requests is the context of everything sent for the client. It ends on
+	// a signal, and mcpInputGrace after stdin does. Nil means the app's own.
+	requests    context.Context
+	endRequests context.CancelFunc
+	// listenMu guards listeners (by request id) and grace, which is set once
+	// stdin has ended. listening tracks the subscriptions' goroutines.
+	listenMu  sync.Mutex
+	listeners map[string]*mcpListener
+	grace     *time.Timer
+	listening sync.WaitGroup
 	// waitMu guards waitCursor, the cursor of the last wake a wait returned.
 	waitMu     sync.Mutex
 	waitCursor string
@@ -112,20 +125,31 @@ func (a *app) cmdMCP(args []string) error {
 // use it up.
 const mcpStopLimit = 2 * time.Second
 
+// mcpInputGrace is how long the relay goes on after stdin ends while the hub
+// answers nothing: piped input ends before its requests are answered.
+const mcpInputGrace = 10 * time.Second
+
+// mcpInputAhead is how many lines are read ahead of the one being served, so
+// that the end of stdin shows although a request is stalled.
+const mcpInputAhead = 64
+
 // run serves stdin until it ends (exit 0) or a signal cancels the app's
 // context (also exit 0: the client or its supervisor asked for it).
 func (r *mcpRelay) run() error {
-	open, closeOutput := context.WithCancel(r.a.ctx)
-	defer closeOutput()
-	r.open = open
+	r.requests, r.endRequests = context.WithCancel(r.a.ctx)
+	defer r.endRequests()
 	r.waitCtx, r.waitCancel = context.WithCancel(r.a.ctx)
-	lines := make(chan []byte)
+	lines := make(chan []byte, mcpInputAhead)
 	// A read of stdin cannot be cancelled, so after a signal this goroutine
 	// stays blocked until the process exits.
 	go r.readInput(lines)
 	served := make(chan error, 1)
 	go func() {
 		err := r.serve(lines)
+		if err != nil {
+			r.endRequests()
+		}
+		r.listening.Wait()
 		r.stopWaits()
 		served <- err
 	}()
@@ -149,13 +173,14 @@ func (r *mcpRelay) run() error {
 // readInput sends each stdin line to serve, and closes lines at the end.
 func (r *mcpRelay) readInput(lines chan<- []byte) {
 	defer close(lines)
+	defer r.endInput()
 	scanner := bufio.NewScanner(r.a.stdin)
 	// Match the hub's 256 KiB request cap, with room for the line delimiter.
 	scanner.Buffer(make([]byte, 4096), mcpRelayMaxBodyBytes+2)
 	for scanner.Scan() {
 		select {
 		case lines <- append([]byte(nil), scanner.Bytes()...):
-		case <-r.open.Done():
+		case <-r.requests.Done():
 			return
 		}
 	}
@@ -222,13 +247,159 @@ func (r *mcpRelay) serve(lines <-chan []byte) error {
 			}
 			continue
 		}
+		if msg.Method == "subscriptions/listen" && len(msg.ID) > 0 {
+			if err := r.listen(raw, msg); err != nil {
+				if err := r.replyError(msg.ID, err); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if msg.Method == "notifications/cancelled" && r.cancelListen(msg.Params) {
+			continue
+		}
 		err = r.exchange(raw, msg, !response)
+		r.answered(err)
 		if err != nil && !response {
 			if err := r.replyError(msg.ID, err); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// mcpListener is one subscriptions/listen the client has not seen the end of.
+type mcpListener struct {
+	id     string
+	cancel context.CancelFunc
+	done   chan struct{}
+	// Guarded by the relay's listenMu. open: the hub acknowledged it with
+	// something to wait for. ended: the relay closed it, so it is not answered.
+	open, ended bool
+}
+
+// listen starts a subscription beside the stdin loop. What the relay itself
+// refuses is refused here, so that those answers keep the order of requests.
+func (r *mcpRelay) listen(raw []byte, msg mcpRelayMessage) error {
+	if r.a.as != "" {
+		if err := r.bindResource(msg); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithCancel(r.requests)
+	l := &mcpListener{id: mcpRequestID(msg.ID), cancel: cancel, done: make(chan struct{})}
+	r.listenMu.Lock()
+	if r.listeners[l.id] != nil {
+		r.listenMu.Unlock()
+		cancel()
+		return &mcpBindingError{"a subscription with this id is already open"}
+	}
+	if r.listeners == nil {
+		r.listeners = map[string]*mcpListener{}
+	}
+	r.listeners[l.id] = l
+	r.listenMu.Unlock()
+	child := &mcpRelay{a: r.a, c: r.c, session: r.session, version: r.version, discovered: r.discovered,
+		initialize: bytes.Clone(r.initialize), now: r.now, sleep: r.sleep, requests: ctx, parent: r, listener: l}
+	r.listening.Add(1)
+	go func() {
+		defer r.listening.Done()
+		defer close(l.done)
+		defer cancel()
+		err := child.exchange(raw, msg, true)
+		child.leaveOutage()
+		if ended := r.dropListener(l); err != nil && !ended {
+			_ = r.replyError(msg.ID, err)
+		}
+	}()
+	return nil
+}
+
+// cancelListen ends the subscription a notifications/cancelled names, and
+// reports whether there was one. Closing its stream is what tells the hub.
+func (r *mcpRelay) cancelListen(params json.RawMessage) bool {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return false
+	}
+	r.listenMu.Lock()
+	l := r.listeners[mcpRequestID(p.RequestID)]
+	if l == nil {
+		r.listenMu.Unlock()
+		return false
+	}
+	l.ended = true
+	delete(r.listeners, l.id)
+	r.listenMu.Unlock()
+	l.cancel()
+	// The id may be used again: nothing of the old stream may follow.
+	<-l.done
+	return true
+}
+
+// dropListener frees l's id and reports whether the relay closed l itself.
+func (r *mcpRelay) dropListener(l *mcpListener) bool {
+	r.listenMu.Lock()
+	defer r.listenMu.Unlock()
+	if r.listeners[l.id] == l {
+		delete(r.listeners, l.id)
+	}
+	return l.ended
+}
+
+// openListener records that the hub holds l's stream open from now on.
+func (r *mcpRelay) openListener(l *mcpListener) {
+	r.listenMu.Lock()
+	defer r.listenMu.Unlock()
+	l.open = true
+	if r.grace != nil {
+		l.ended = true
+		l.cancel()
+	}
+}
+
+// endInput runs once at the end of stdin. Subscriptions and waits have nobody
+// left to tell; a request still running, or a subscription the hub has not
+// answered yet, gets mcpInputGrace.
+func (r *mcpRelay) endInput() {
+	r.waitCancel()
+	r.listenMu.Lock()
+	defer r.listenMu.Unlock()
+	r.grace = time.AfterFunc(mcpInputGrace, r.endRequests)
+	for _, l := range r.listeners {
+		if l.open {
+			l.ended = true
+			l.cancel()
+		}
+	}
+}
+
+// answered restarts the grace after stdin's end when the hub answered a
+// request, so that a long piped script on a working hub is served in full.
+func (r *mcpRelay) answered(err error) {
+	var hub *hubError
+	if err != nil && !errors.As(err, &hub) {
+		return
+	}
+	r.listenMu.Lock()
+	defer r.listenMu.Unlock()
+	if r.grace != nil {
+		r.grace.Reset(mcpInputGrace)
+	}
+}
+
+// mcpRequestID is a JSON-RPC id as a map key: 1 and "1" are two ids, and the
+// escapes a string is written with do not matter.
+func mcpRequestID(id json.RawMessage) string {
+	var v any
+	if json.Unmarshal(id, &v) == nil {
+		if s, ok := v.(string); ok {
+			return `"` + s
+		}
+	}
+	return string(bytes.TrimSpace(id))
 }
 
 func (r *mcpRelay) rpcError(id json.RawMessage, code int, message string) error {
@@ -248,9 +419,12 @@ func (r *mcpRelay) emitValue(v any) error {
 }
 
 // emitJSON prints raw compactly on one line through the serialized writer:
-// the stdin loop and vecnet_wait goroutines share stdout, so every
-// JSON-RPC message is exactly one locked write.
+// the stdin loop, subscriptions and vecnet_wait goroutines share stdout, so
+// every JSON-RPC message is exactly one locked write.
 func (r *mcpRelay) emitJSON(raw []byte) error {
+	if r.parent != nil {
+		return r.parent.emitJSON(raw)
+	}
 	var b bytes.Buffer
 	if err := json.Compact(&b, raw); err != nil {
 		return err
@@ -258,8 +432,11 @@ func (r *mcpRelay) emitJSON(raw []byte) error {
 	b.WriteByte('\n')
 	r.emitMu.Lock()
 	defer r.emitMu.Unlock()
-	if r.open != nil && r.open.Err() != nil {
-		return r.open.Err()
+	// After a signal nothing is written. Only the app's own context will do
+	// here: a context derived from it can end after a request's does, and the
+	// request would then blame the hub.
+	if err := r.a.ctx.Err(); err != nil {
+		return err
 	}
 	_, err := r.a.stdout.Write(b.Bytes())
 	return err
@@ -311,26 +488,107 @@ type mcpResponseError struct{ err error }
 func (e *mcpResponseError) Error() string { return e.err.Error() }
 func (e *mcpResponseError) Unwrap() error { return e.err }
 
+// mcpDetailPause is the shortest pause between two retries of one request in
+// a long outage. With several subscriptions retrying, the outage's detail is
+// still printed no more often than one of them would.
+const mcpDetailPause = 16 * time.Second
+
+// mcpOutage is the relay's one outage report, shared by its subscriptions.
+type mcpOutage struct {
+	mu       sync.Mutex
+	status   reconnectStatus
+	failing  map[*mcpRelay]bool // subscriptions without a stream
+	detailed time.Time
+}
+
+// sharedOutage returns the relay's report locked; the caller unlocks it.
+func (r *mcpRelay) sharedOutage() *mcpOutage {
+	if r.parent != nil {
+		r = r.parent
+	}
+	r.outage.mu.Lock()
+	if r.outage.status.out == nil {
+		r.outage.status = reconnectStatus{out: r.a.stderr, name: "mcp", now: r.now}
+	}
+	return &r.outage
+}
+
+func (r *mcpRelay) failed(detail string) {
+	o := r.sharedOutage()
+	defer o.mu.Unlock()
+	if r.parent != nil {
+		if o.failing == nil {
+			o.failing = map[*mcpRelay]bool{}
+		}
+		o.failing[r] = true
+	}
+	if now := o.status.clock(); o.status.active && now.Sub(o.status.since) >= time.Minute {
+		if now.Sub(o.detailed) < mcpDetailPause {
+			detail = ""
+		} else {
+			o.detailed = now
+		}
+	}
+	o.status.failed(detail)
+}
+
+// live ends the outage unless some other subscription is still down: a
+// request that succeeds between its retries would otherwise start and end an
+// outage each time.
+func (r *mcpRelay) live() {
+	o := r.sharedOutage()
+	defer o.mu.Unlock()
+	delete(o.failing, r)
+	if len(o.failing) == 0 {
+		o.status.live()
+	}
+}
+
+// leaveOutage drops an ended subscription from the report. It says nothing
+// about the hub, so an outage already printed waits for the next success.
+func (r *mcpRelay) leaveOutage() {
+	o := r.sharedOutage()
+	defer o.mu.Unlock()
+	delete(o.failing, r)
+}
+
 type mcpExchange struct {
-	status                                *reconnectStatus
 	acked, resuming, completed, delivered bool
 	hadLive                               bool
 }
 
+// exchange forwards one message and relays its answer. All but a
+// subscription must be done within requestTimeout, retries included.
 func (r *mcpRelay) exchange(raw []byte, msg mcpRelayMessage, emit bool) error {
-	if r.outage.out == nil {
-		r.outage = reconnectStatus{out: r.a.stderr, name: "mcp", now: r.now}
+	ctx := r.requests
+	if ctx == nil {
+		ctx = r.a.ctx
 	}
-	st := &mcpExchange{status: &r.outage}
+	if r.parent == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+	}
+	return r.exchangeWithin(ctx, raw, msg, emit)
+}
+
+func (r *mcpRelay) exchangeWithin(ctx context.Context, raw []byte, msg mcpRelayMessage, emit bool) error {
+	st := &mcpExchange{}
 	for failures := 1; ; failures++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		st.hadLive = false
-		err := r.exchangeAttempt(raw, msg, emit, st)
+		err := r.exchangeAttempt(ctx, raw, msg, emit, st)
 		if err == nil {
-			st.status.live()
+			r.live()
 			return nil
 		}
-		if r.a.ctx.Err() != nil {
-			return r.a.ctx.Err()
+		if ctx.Err() != nil {
+			if st.completed {
+				return nil // answered; only the stream's end was missing
+			}
+			return ctx.Err()
 		}
 		var local *mcpResponseError
 		if errors.As(err, &local) {
@@ -358,7 +616,7 @@ func (r *mcpRelay) exchange(raw []byte, msg mcpRelayMessage, emit bool) error {
 		if errors.As(err, &hub) {
 			detail = fmt.Sprintf("hub answered HTTP %d", hub.Status)
 		}
-		st.status.failed(detail)
+		r.failed(detail)
 		// One-shot calls must release stdin for later requests. Only the
 		// explicit subscription owns an indefinite reconnecting lifetime.
 		if failures >= 3 && msg.Method != "subscriptions/listen" {
@@ -368,8 +626,8 @@ func (r *mcpRelay) exchange(raw []byte, msg mcpRelayMessage, emit bool) error {
 		if pause == nil {
 			pause = sleepCtx
 		}
-		if !pause(r.a.ctx, reconnectDelay(failures)) {
-			return r.a.ctx.Err()
+		if !pause(ctx, reconnectDelay(failures)) {
+			return ctx.Err()
 		}
 	}
 }
@@ -400,7 +658,7 @@ func mcpRetryable(msg mcpRelayMessage, err error, delivered bool) bool {
 // exchangeAttempt retries exactly once after session loss. The cached initialize
 // is sent privately; its response updates headers without duplicating the
 // client's original initialize response on stdout.
-func (r *mcpRelay) exchangeAttempt(raw []byte, msg mcpRelayMessage, emit bool, st *mcpExchange) error {
+func (r *mcpRelay) exchangeAttempt(ctx context.Context, raw []byte, msg mcpRelayMessage, emit bool, st *mcpExchange) error {
 	// Keep the client's raw request intact: a new catalog may remove a
 	// property that the previous catalog caused us to inject.
 	wire := raw
@@ -411,18 +669,18 @@ func (r *mcpRelay) exchangeAttempt(raw []byte, msg mcpRelayMessage, emit bool, s
 		}
 	}
 	if msg.Method == "tools/call" {
-		if wire, err = r.prepareCall(raw, msg); err != nil {
+		if wire, err = r.prepareCall(ctx, raw, msg); err != nil {
 			return err
 		}
 	}
-	err = r.post(wire, msg, emit, st)
+	err = r.post(ctx, wire, msg, emit, st)
 	var hub *hubError
 	if msg.Method != "initialize" && len(r.initialize) > 0 && errors.As(err, &hub) && hub.Status == 404 && hub.Code == "session_not_found" {
 		session, version := r.session, r.version
 		r.session, r.version = "", ""
 		var init mcpRelayMessage
 		_ = json.Unmarshal(r.initialize, &init)
-		err := r.post(r.initialize, init, false, nil)
+		err := r.post(ctx, r.initialize, init, false, nil)
 		if err == nil && r.version == "" {
 			err = errors.New("relay reinitialization failed")
 		}
@@ -435,11 +693,11 @@ func (r *mcpRelay) exchangeAttempt(raw []byte, msg mcpRelayMessage, emit bool, s
 		// A restarted hub may advertise different identity properties.
 		// Recheck the caller's original arguments under its new catalog.
 		if msg.Method == "tools/call" {
-			if wire, err = r.prepareCall(raw, msg); err != nil {
+			if wire, err = r.prepareCall(ctx, raw, msg); err != nil {
 				return err
 			}
 		}
-		return r.post(wire, msg, emit, st)
+		return r.post(ctx, wire, msg, emit, st)
 	}
 	return err
 }
@@ -448,25 +706,25 @@ func (r *mcpRelay) exchangeAttempt(raw []byte, msg mcpRelayMessage, emit bool, s
 // arguments.toolSummary is dropped, and a --as relay also binds identity
 // fields. The alias checks always see the caller's original params first.
 // A relay without the agy opt-in changes nothing here.
-func (r *mcpRelay) prepareCall(raw []byte, msg mcpRelayMessage) ([]byte, error) {
+func (r *mcpRelay) prepareCall(ctx context.Context, raw []byte, msg mcpRelayMessage) ([]byte, error) {
 	if r.a.as == "" {
 		if r.agy {
 			return mcpStripToolSummary(raw, msg), nil
 		}
 		return raw, nil
 	}
-	return r.bind(raw, msg)
+	return r.bind(ctx, raw, msg)
 }
 
-func (r *mcpRelay) post(raw []byte, msg mcpRelayMessage, emit bool, st *mcpExchange) error {
+func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, emit bool, st *mcpExchange) error {
 	// Binding can add bytes to a legal input line. Check the final body on
 	// every path, including unbound requests and session recovery posts.
 	if len(raw) > mcpRelayMaxBodyBytes {
 		return &mcpBindingError{"relay request exceeds 256 KiB"}
 	}
-	// MCP POST replies can be SSE streams. Their lifetime belongs to the
-	// caller and hub EOF, rather than the ordinary CLI request deadline.
-	req, err := r.c.newRequest(r.a.ctx, http.MethodPost, "/mcp", nil, rawBody{r: bytes.NewReader(raw), contentType: "application/json", length: int64(len(raw))})
+	// MCP POST replies can be SSE streams, whose lifetime belongs to ctx and
+	// hub EOF.
+	req, err := r.c.newRequest(ctx, http.MethodPost, "/mcp", nil, rawBody{r: bytes.NewReader(raw), contentType: "application/json", length: int64(len(raw))})
 	if err != nil {
 		return err
 	}
@@ -506,16 +764,21 @@ func (r *mcpRelay) post(raw []byte, msg mcpRelayMessage, emit bool, st *mcpExcha
 		}
 		if st != nil && msg.Method == "subscriptions/listen" && reply.Method == "notifications/subscriptions/acknowledged" {
 			st.hadLive = true
-			st.status.live()
+			r.live()
+			var p struct {
+				Meta          json.RawMessage `json:"_meta"`
+				Notifications struct {
+					URIs []string `json:"resourceSubscriptions"`
+				} `json:"notifications"`
+			}
+			invalid := json.Unmarshal(reply.Params, &p) != nil
+			// With nothing to wait for, the hub ends the stream by itself.
+			if r.parent != nil && (invalid || len(p.Notifications.URIs) > 0) {
+				r.parent.openListener(r.listener)
+			}
 			if st.acked {
 				if st.resuming && emit {
-					var p struct {
-						Meta          json.RawMessage `json:"_meta"`
-						Notifications struct {
-							URIs []string `json:"resourceSubscriptions"`
-						} `json:"notifications"`
-					}
-					if json.Unmarshal(reply.Params, &p) != nil {
+					if invalid {
 						return errors.New("invalid subscription acknowledgement")
 					}
 					slices.Sort(p.Notifications.URIs)
@@ -536,7 +799,10 @@ func (r *mcpRelay) post(raw []byte, msg mcpRelayMessage, emit bool, st *mcpExcha
 		}
 		final := bytes.Equal(bytes.TrimSpace(reply.ID), bytes.TrimSpace(msg.ID)) && len(reply.ID) > 0
 		if st != nil && final {
-			st.status.live()
+			r.live()
+			if r.parent != nil {
+				r.parent.dropListener(r.listener) // before the client can see the end
+			}
 		}
 		// Only a response to this request may populate cached transport state.
 		if bytes.Equal(bytes.TrimSpace(reply.ID), bytes.TrimSpace(msg.ID)) && len(reply.ID) > 0 && len(reply.Error) == 0 {
@@ -804,7 +1070,7 @@ func (r *mcpRelay) cacheTools(raw json.RawMessage) error {
 	return nil
 }
 
-func (r *mcpRelay) bind(raw []byte, msg mcpRelayMessage) ([]byte, error) {
+func (r *mcpRelay) bind(ctx context.Context, raw []byte, msg mcpRelayMessage) ([]byte, error) {
 	p, err := mcpRelayFields(msg.Params, "name", "arguments")
 	if err != nil {
 		return nil, &mcpBindingError{"invalid tools/call params"}
@@ -825,7 +1091,7 @@ func (r *mcpRelay) bind(raw []byte, msg mcpRelayMessage) ([]byte, error) {
 		list := []byte(`{"jsonrpc":"2.0","id":"vecnet-relay-tools","method":"tools/list","params":` + params + `}`)
 		var msg mcpRelayMessage
 		_ = json.Unmarshal(list, &msg)
-		if err := r.exchange(list, msg, false); err != nil {
+		if err := r.exchangeWithin(ctx, list, msg, false); err != nil {
 			return nil, err
 		}
 		if r.tools == nil {
