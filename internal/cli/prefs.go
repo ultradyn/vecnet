@@ -55,6 +55,10 @@ func (a *app) prefsList(args []string) error {
 	if err != nil {
 		return err
 	}
+	// On stderr, so --json output is only the snapshot.
+	if note := snap.SkippedNote(); note != "" {
+		fmt.Fprintf(a.stderr, "vecnet: %s\n", note)
+	}
 	if a.json {
 		return a.emitValue(snap)
 	}

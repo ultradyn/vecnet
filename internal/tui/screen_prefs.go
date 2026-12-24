@@ -53,6 +53,7 @@ func (s *prefsScreen) View(m *Model, w, h int) string {
 	m.addHit(m.hitX, m.hitY, w, h, hitScroll, "prefs.list")
 	th := m.th
 	muted := th.Fg(theme.Muted)
+	skipped := m.Data.Prefs.SkippedNote()
 	var body string
 	switch {
 	case m.Data.PrefsNote != "":
@@ -63,6 +64,11 @@ func (s *prefsScreen) View(m *Model, w, h int) string {
 		body = muted.Render("loading preferences")
 	case len(prefRows(m.Data.Prefs)) == 0:
 		body = muted.Render("no preferences")
+		if skipped != "" {
+			body = th.Fg(theme.Warn).Render(skipped)
+		}
+	case skipped != "":
+		body = s.list(m, w-2, h-4) + "\n\n" + th.Fg(theme.Warn).Render(skipped)
 	default:
 		body = s.list(m, w-2, h-2)
 	}

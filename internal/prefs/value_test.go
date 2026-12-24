@@ -238,6 +238,59 @@ func TestSnapshotWireDescriptorNames(t *testing.T) {
 	}
 }
 
+// A newer hub sends keys, and enum values on them, that this build does not
+// have. They are left out and counted; the settings it knows still load.
+func TestSnapshotSkipsUnknownKeys(t *testing.T) {
+	s, err := prefs.NewSnapshot(3, "", prefs.Definitions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		duration = `{"key":"retention.new_lane","type":"duration","value":60,"source":"default","origin":"","default":60}`
+		enum     = `{"key":"agents.new_mode","type":"enum","value":"fast","source":"default","origin":"","default":"slow","allowed_values":["fast","slow"]}`
+	)
+	with := func(rows ...string) []byte {
+		const open = `"preferences":[`
+		return []byte(strings.Replace(string(raw), open, open+strings.Join(rows, ",")+",", 1))
+	}
+	for _, tt := range []struct {
+		name string
+		body []byte
+		note string
+	}{
+		{"none", raw, ""},
+		{"duration", with(duration), "1 setting needs a newer vecnet"},
+		{"enum", with(enum), "1 setting needs a newer vecnet"},
+		{"both", with(duration, enum), "2 settings need a newer vecnet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got prefs.Snapshot
+			if err := json.Unmarshal(tt.body, &got); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(got.Descriptors()); n != len(prefs.Definitions()) {
+				t.Errorf("%d known settings, want %d", n, len(prefs.Definitions()))
+			}
+			if note := got.SkippedNote(); note != tt.note {
+				t.Errorf("note %q, want %q", note, tt.note)
+			}
+			if again, err := json.Marshal(got); err != nil || string(again) != string(raw) {
+				t.Errorf("re-encoded snapshot differs: %v", err)
+			}
+		})
+	}
+	for name, row := range map[string]string{"no key": `{"type":"int","value":1}`, "empty key": `{"key":""}`, "not an object": `7`, "key not text": `{"key":1}`} {
+		var got prefs.Snapshot
+		if err := json.Unmarshal(with(row), &got); !errors.Is(err, prefs.ErrInvalidBody) {
+			t.Errorf("%s: err = %v, want invalid_body", name, err)
+		}
+	}
+}
+
 func TestPatchErrorCodesAndLimits(t *testing.T) {
 	for _, tc := range []struct{ raw, code, field string }{
 		{`{"set":{"events.refresh_interval":"rejected-sensitive-value"}}`, prefs.CodeInvalidValue, "events.refresh_interval"},
