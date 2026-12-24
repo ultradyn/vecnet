@@ -34,10 +34,13 @@ var hookCredentialPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 // The operator's subject is outside hookID's peer/principal grammar.
 const monitorOperatorCaller = "role:operator"
 
+// confirmed reports whether the hub has named the caller.
+func (id *hookIdentity) confirmed() bool { return id != nil && id.Hub != "" && id.Caller != "" }
+
 // displayState runs inside update's lock. update deliberately recovers broken
 // state for ordinary hooks; a monitor must instead preserve that uncertainty.
 func (f stateFile) displayState(s *hookState, id *hookIdentity, fresh bool) error {
-	if id == nil || id.Hub == "" || id.Caller == "" {
+	if !id.confirmed() {
 		return errStateUnverified
 	}
 	raw, err := os.ReadFile(f.path)
@@ -100,6 +103,9 @@ func (f stateFile) prepareDisplay(ctx context.Context, id *hookIdentity, fresh b
 // publication with all hook/receipt/release writers. Reservations never prove
 // display and an unresolved claim cannot authorize a competing print.
 func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID string, replay bool, display func() error) error {
+	if !id.confirmed() { // the reason to give also when there is no state yet
+		return fmt.Errorf("%w: %w", errDisplayDeferred, errStateUnverified)
+	}
 	attempted := false
 	var outputErr error
 	err := f.updateMode(ctx, func(s *hookState) error {
@@ -130,7 +136,7 @@ func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID 
 			// could print again after an unsuccessful proof publication.
 			next := "start the watch again"
 			if unwritable(err) {
-				next = fmt.Sprintf("make %s writable and %s", filepath.Dir(f.path), next)
+				next = fmt.Sprintf("fix the access to %s and %s", deniedPath(err, filepath.Dir(f.path)), next)
 			}
 			return fmt.Errorf("%w: display state commit failed: %v; %s", errWatchOutput, err, next)
 		}
@@ -143,6 +149,24 @@ func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID 
 // read-only file system is not an fs.ErrPermission.
 func unwritable(err error) bool {
 	return errors.Is(err, fs.ErrPermission) || errors.Is(err, errReadOnlyFS)
+}
+
+// deniedPath is the path to fix after an unwritable err, or dir when err names
+// none. A path that is missing or out of reach stands for the directory above.
+func deniedPath(err error, dir string) string {
+	var at *fs.PathError
+	if !errors.As(err, &at) {
+		return dir
+	}
+	path := at.Path
+	for {
+		_, err := os.Lstat(path)
+		if parent := filepath.Dir(path); err != nil && parent != path {
+			path = parent
+			continue
+		}
+		return path
+	}
 }
 
 // probe creates and removes a file beside the state. In a read-only directory
@@ -166,7 +190,7 @@ func (f stateFile) probe() error {
 // state says about the delivery still counts when it can be read.
 func (f stateFile) displayUnrecorded(ctx context.Context, id *hookIdentity, deliveryID string, replay bool, display func() error) error {
 	hold := func(cause error) error { return fmt.Errorf("%w: %w", errDisplayDeferred, cause) }
-	if id == nil || id.Hub == "" || id.Caller == "" {
+	if !id.confirmed() {
 		return hold(errStateUnverified)
 	}
 	unavailable := func(err error) bool { return unwritable(err) || errors.Is(err, os.ErrNotExist) }

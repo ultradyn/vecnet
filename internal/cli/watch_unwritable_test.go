@@ -39,23 +39,24 @@ func readOnlyDir(t *testing.T, dir string) {
 func TestWatchPrintsWithoutWritableState(t *testing.T) {
 	for _, tc := range []struct {
 		name string
+		fix  string // the path the warning tells the user to fix, from the state directory
 		deny func(*testing.T, *displayFixture)
 	}{
 		// The lock opens here, so only the state write would fail.
-		{"state directory", func(t *testing.T, f *displayFixture) { readOnlyDir(t, filepath.Dir(f.path)) }},
-		{"no state directory", func(t *testing.T, f *displayFixture) {
+		{"state directory", ".", func(t *testing.T, f *displayFixture) { readOnlyDir(t, filepath.Dir(f.path)) }},
+		{"no state directory", "..", func(t *testing.T, f *displayFixture) {
 			if err := os.RemoveAll(filepath.Dir(f.path)); err != nil {
 				t.Fatal(err)
 			}
 			readOnlyDir(t, filepath.Dir(f.env["VECNET_CONFIG"]))
 		}},
-		{"lock file", func(t *testing.T, f *displayFixture) { readOnlyDir(t, f.path+".lock") }},
-		{"another peer's state", func(t *testing.T, f *displayFixture) {
+		{"lock file", "p.json.lock", func(t *testing.T, f *displayFixture) { readOnlyDir(t, f.path+".lock") }},
+		{"another peer's state", ".", func(t *testing.T, f *displayFixture) {
 			seedState(t, f.path, hookState{Hub: f.hub, Caller: "peer_other", Displayed: []string{"dly_1", "dly_2"}})
 			readOnlyDir(t, filepath.Dir(f.path))
 		}},
 		// As left by a run under another account.
-		{"closed state directory", func(t *testing.T, f *displayFixture) {
+		{"closed state directory", ".", func(t *testing.T, f *displayFixture) {
 			if runtime.GOOS == "windows" {
 				t.Skip("the fixture ACL denies only writes")
 			}
@@ -82,7 +83,7 @@ func TestWatchPrintsWithoutWritableState(t *testing.T) {
 			if strings.Count(out.String(), "live delivery") != 1 || strings.Count(out.String(), "second delivery") != 1 {
 				t.Fatalf("output = %q, stderr = %q", out.String(), errs.String())
 			}
-			if strings.Count(errs.String(), "\n") != 1 || !strings.Contains(errs.String(), "not writable") || !strings.Contains(errs.String(), "shown again") {
+			if strings.Count(errs.String(), "\n") != 1 || !strings.Contains(errs.String(), "not writable") || !strings.Contains(errs.String(), "shown again") || !strings.Contains(errs.String(), "fix the access to "+filepath.Join(filepath.Dir(f.path), tc.fix)+" to end that") {
 				t.Fatalf("want one warning, got %q", errs.String())
 			}
 			if after, _ := os.ReadFile(f.path); string(after) != string(before) {
@@ -228,6 +229,80 @@ func TestWatchRecordsAgainOnceStateIsWritable(t *testing.T) {
 	}
 }
 
+// Read-only state that a hub has not confirmed the caller for, or that cannot
+// vouch for this caller, holds a delivery back as writable state does.
+func TestReadOnlyStateHoldsBack(t *testing.T) {
+	id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+	for _, tc := range []struct {
+		name  string
+		id    hookIdentity
+		state hookState
+		want  error
+	}{
+		{"unverified", hookIdentity{Hub: id.Hub, Cred: id.Cred}, hookState{Hub: id.Hub, Caller: id.Caller}, errStateUnverified},
+		{"unnamed", id, hookState{Displayed: []string{"dly_1"}}, errStateUnnamed},
+		{"credential", id, hookState{Hub: id.Hub, Caller: id.Caller, Cred: "not a fingerprint"}, errStateDamaged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state", "p.json")
+			if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			seedState(t, path, tc.state)
+			readOnlyDir(t, filepath.Dir(path))
+			err := stateFile{path}.displayUnrecorded(t.Context(), &tc.id, "dly_1", false, func() error {
+				t.Error("the delivery was printed")
+				return nil
+			})
+			if !errors.Is(err, errDisplayDeferred) || !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// A monitor still connected to the old address after a repoint must not take
+// back the state that a hook has moved to the new one: the next hook would
+// drop its claims and display records.
+func TestWatchLeavesStateMovedToAnotherHub(t *testing.T) {
+	saved := stateReprobe
+	stateReprobe = 0
+	t.Cleanup(func() { stateReprobe = saved })
+	fastWatchBackoff(t)
+	f := newDisplayFixture(t)
+	f.pin(t)
+	readOnlyDir(t, filepath.Dir(f.path))
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	stream, stop := f.watchErr(t, out, errs, false)
+	if err := cliFixtureChmod(filepath.Dir(f.path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := os.ReadFile(f.env["VECNET_CONFIG"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHub := strings.Replace(f.hub, "127.0.0.1", "localhost", 1)
+	if err := cliFixtureWriteFile(f.env["VECNET_CONFIG"], []byte(strings.Replace(string(conf), f.hub, newHub, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next := hookIdentity{Hub: newHub, Caller: "peer_test", Cred: hookCredential("vn_peer_test")}
+	if err := (stateFile{f.path}).prepareDisplay(t.Context(), &next, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := (stateFile{f.path}).update(t.Context(), func(s *hookState) error {
+		s.Claims = []claimRef{{ID: "dly_9", Claim: "nonce"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stream.frames <- []envelope.Event{f.delivery()}
+	waitHookOutput(t, out, "live delivery")
+	stop()
+	if s := readHookState(t, f.path); s.Hub != newHub || len(s.Claims) != 1 {
+		t.Fatalf("state = %+v, want hub %s and its claim; stderr %q", s, newHub, errs.String())
+	}
+}
+
 // The check costs a file, so a burst of deliveries does not repeat it.
 func TestWatchProbesUnwritableStateNowAndThen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "p.json")
@@ -238,7 +313,7 @@ func TestWatchProbesUnwritableStateNowAndThen(t *testing.T) {
 	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred})
 	readOnlyDir(t, filepath.Dir(path))
 	now := time.Unix(1000, 0)
-	w := &watcher{a: &app{ctx: t.Context(), stderr: io.Discard}, forMonitor: true, shown: &stateFile{path}, identity: &id, now: func() time.Time { return now }}
+	w := &watcher{identityOff: true, a: &app{ctx: t.Context(), stderr: io.Discard}, forMonitor: true, shown: &stateFile{path}, identity: &id, now: func() time.Time { return now }}
 	w.probeState()
 	if err := cliFixtureChmod(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
@@ -273,7 +348,7 @@ func TestDisplayCommitFailureNamesItsCause(t *testing.T) {
 	if !errors.Is(err, errWatchOutput) || errors.Is(err, errDisplayDeferred) {
 		t.Fatalf("error = %v", err)
 	}
-	for _, want := range []string{"denied", "make " + filepath.Dir(path) + " writable", "start the watch again"} {
+	for _, want := range []string{"denied", "fix the access to " + filepath.Dir(path), "start the watch again"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want %q in it", err, want)
 		}
@@ -666,6 +741,68 @@ func TestWatchStoredPinReplacesTheHeldKey(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Once this watch itself saved a rotation of a key it only held, the held key
+// is gone: pinning the first key again refuses the hub.
+func TestWatchDropsTheHeldKeyItSaved(t *testing.T) {
+	first, second, third := testIdentityKey(t, "1"), testIdentityKey(t, "2"), testIdentityKey(t, "3")
+	at := envelope.FormatTime(time.Now())
+	rotated := func(from, to hubid.Key) *envelope.HubKeyPrevious {
+		return &envelope.HubKeyPrevious{Pubkey: from.Pubkey(), RotatedAt: at, Endorsement: from.Endorse(to.Pubkey(), at)}
+	}
+	pin := fmt.Sprintf("hub_pubkey = %q\n", first.Pubkey())
+	fastWatchBackoff(t)
+	hub := newPinHub(t, first, nil)
+	hub.serve(second, rotated(first, second))
+	conf, getenv := pinHubConfig(t, hub, pin)
+	readOnlyDir(t, filepath.Dir(conf))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	done := make(chan int, 1)
+	go func() { done <- RunContext(ctx, []string{"watch"}, strings.NewReader(""), out, errs, getenv) }()
+	waitHookOutput(t, out, "delivery 1")
+	waitHookOutput(t, errs, "cannot save the hub's key")
+	if err := cliFixtureChmod(filepath.Dir(conf), 0700); err != nil {
+		t.Fatal(err)
+	}
+	hub.serve(third, rotated(second, third))
+	hub.end <- struct{}{}
+	waitHookOutput(t, out, "delivery 2")
+	if cfg, err := loadConfig(conf); err != nil || cfg.Profiles["p"].HubPubkey != third.Pubkey() {
+		t.Fatalf("saved pin = %+v, %v; want %s", cfg.Profiles["p"], err, third.Pubkey())
+	}
+	hub.writeConfig(t, conf, pin)
+	hub.end <- struct{}{}
+	select {
+	case code := <-done:
+		if code != 1 || !strings.Contains(errs.String(), "hub_identity_changed") {
+			t.Fatalf("exit = %d, stderr = %q", code, errs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("watch went on past the pin: %q", out.String())
+	}
+}
+
+// A state directory that cannot be used at all ends the watch with its path
+// and the next step.
+func TestWatchNamesUnusableStatePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports a path below a file as missing")
+	}
+	f := newDisplayFixture(t)
+	dir := filepath.Join(filepath.Dir(f.env["VECNET_CONFIG"]), "state")
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := pinRun(func(k string) string { return f.env[k] }, "watch", "--for-monitor")
+	if code != 1 || !strings.Contains(errs, dir) || !strings.Contains(errs, "start the watch again") {
+		t.Fatalf("exit = %d, stderr = %q", code, errs)
 	}
 }
 

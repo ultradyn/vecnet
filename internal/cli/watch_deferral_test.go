@@ -178,6 +178,12 @@ func TestWatchDeferralNamesItsReason(t *testing.T) {
 		}, want: []string{"was removed", "start the watch again"}},
 		{name: "unverified", seed: func(_ *testing.T, f *displayFixture) { f.unverified.Store(true) },
 			want: []string{"could not confirm which peer"}},
+		{name: "unverified without a state", seed: func(t *testing.T, f *displayFixture) {
+			f.unverified.Store(true)
+			if err := os.Remove(f.path); err != nil {
+				t.Fatal(err)
+			}
+		}, want: []string{"could not confirm which peer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDisplayFixture(t)
@@ -185,7 +191,7 @@ func TestWatchDeferralNamesItsReason(t *testing.T) {
 				tc.seed(t, f)
 			}
 			before, err := os.ReadFile(f.path)
-			if err != nil {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
 			line := watchDeferral(t, f, func() {
@@ -196,8 +202,8 @@ func TestWatchDeferralNamesItsReason(t *testing.T) {
 			if missing := slices.IndexFunc(append(tc.want, "vecnet: watch: ", "dly_1", "read new messages with `vecnet --net p inbox`"), func(s string) bool { return !strings.Contains(line, s) }); missing >= 0 {
 				t.Fatalf("stderr = %q, want all of %q", line, tc.want)
 			}
-			if after, err := os.ReadFile(f.path); tc.block == nil && (err != nil || string(after) != string(before)) {
-				t.Fatalf("waiting changed the state: %s -> %s, %v", before, after, err)
+			if after, afterErr := os.ReadFile(f.path); tc.block == nil && ((afterErr == nil) != (err == nil) || string(after) != string(before)) {
+				t.Fatalf("waiting changed the state: %s, %v -> %s, %v", before, err, after, afterErr)
 			}
 		})
 	}

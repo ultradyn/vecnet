@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,7 +321,8 @@ func (a *app) cmdWatch(args []string) error {
 		case unwritable(err):
 			w.stateDenied = err
 		default:
-			return fmt.Errorf("watch: cannot locate the delivery state: %w", err)
+			config, _ := configPath(a.getenv) // connect has read it
+			return fmt.Errorf("watch: cannot keep the delivery state in %s: %w; move that away and start the watch again", filepath.Join(filepath.Dir(config), "state"), err)
 		}
 	}
 	// Without --since the first connect leaves out ?after=, so the hub
@@ -1487,7 +1489,9 @@ func (w *watcher) probeState() {
 // displayShared prints a delivery under the state shared with the hook, or
 // without a record of it where that state cannot be written.
 func (w *watcher) displayShared(deliveryID string, replay bool, display func() error) error {
-	if w.stateDenied != nil && w.clock().Sub(w.stateProbed) >= stateReprobe {
+	// After a repoint the state may already belong to the new hub's watch or
+	// hook. The next connection ends this watch; until then it only reads.
+	if w.stateDenied != nil && w.clock().Sub(w.stateProbed) >= stateReprobe && (w.identityOff || w.sameProfile()) {
 		w.probeState()
 	}
 	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error, display func() error) error {
@@ -1511,8 +1515,8 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 	unrecorded := func() error {
 		if !w.stateDeniedTold {
 			w.stateDeniedTold = true
-			fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; make the config directory writable to end that",
-				strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": ")))))
+			fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; fix the access to %s to end that",
+				strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": "), deniedPath(denied, "the config directory")))))
 		}
 		return display()
 	}
@@ -1520,6 +1524,13 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 		return unrecorded()
 	}
 	return try(w.shown.displayUnrecorded, unrecorded)
+}
+
+// sameProfile reports whether the config still names the hub and credential
+// that this watch is connected with.
+func (w *watcher) sameProfile() bool {
+	_, _, p, err := w.a.profileSelection()
+	return err == nil && p.Secret == w.c.secret && normalizeHub(p.Hub) == normalizeHub(w.c.base)
 }
 
 func (w *watcher) sharedDisplay() bool {
