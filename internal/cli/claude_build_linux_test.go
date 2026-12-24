@@ -38,10 +38,17 @@ type claudeBuildFixture struct {
 	start string
 }
 
+// claudeBuildHashBudgetProduct is the hash budget vecnet ships, read before any
+// test changes claudeBuildHashBudget.
+var claudeBuildHashBudgetProduct = claudeBuildHashBudget
+
 // startClaudeBuildFixture starts the helper from exe (the test binary when
-// empty) and waits for its identity row.
+// empty) and waits for its identity row. It raises the hash budget: a slow
+// runner needs over a second to hash the test binary.
 func startClaudeBuildFixture(t *testing.T, exe string) *claudeBuildFixture {
 	t.Helper()
+	claudeBuildHashBudget = time.Minute
+	t.Cleanup(func() { claudeBuildHashBudget = claudeBuildHashBudgetProduct })
 	d, err := canonicalCodexPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +306,30 @@ func TestClaudeBuildCacheAvoidsRehash(t *testing.T) {
 	}
 	if n := calls.Load(); n != 2 {
 		t.Fatalf("re-cached observation hashed again: %d calls total", n)
+	}
+}
+
+// The fixture raises claudeBuildHashBudget, so only this test notices a changed
+// product value.
+func TestClaudeBuildHashBudgetProductValue(t *testing.T) {
+	if claudeBuildHashBudgetProduct != time.Second {
+		t.Fatalf("claudeBuildHashBudget is %s, want 1s", claudeBuildHashBudgetProduct)
+	}
+}
+
+// A test about anything but the budget must pass on a runner that needs longer
+// than the product value for one hash.
+func TestClaudeBuildFixtureOutlastsProductBudget(t *testing.T) {
+	f := newClaudeBuildFixture(t)
+	realHash := claudeBuildHash
+	claudeBuildHash = func(ctx context.Context, r io.Reader) (string, error) {
+		time.Sleep(claudeBuildHashBudgetProduct + 100*time.Millisecond)
+		return realHash(ctx, r)
+	}
+	t.Cleanup(func() { claudeBuildHash = realHash })
+	ev, err := f.observe()
+	if err != nil || ev.SHA256 != claudeFileDigest(t, f.exe) {
+		t.Fatalf("the product budget ended the observation: %+v, %v", ev, err)
 	}
 }
 
