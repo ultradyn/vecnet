@@ -5,12 +5,12 @@
 // The checks run cheapest first, so hostile input costs little: the byte cap,
 // then a refusal of anything that is not one of the four raster formats (SVG
 // and other markup included), then image.DecodeConfig to read the declared
-// dimensions, which must fit MaxSide and MaxPixels before a single pixel is
-// decoded (a decompression bomb declares a huge canvas in a small file). Only
-// then is the image decoded (a GIF's first frame only), center-cropped to a
-// square, scaled with Catmull-Rom and re-encoded as PNG. Re-encoding drops
-// EXIF, XMP, ICC profiles, text chunks and anything appended after the image,
-// and makes the output deterministic, so its SHA-256 names it.
+// dimensions, which must fit MaxSide, MaxPixels and MaxDecodedBytes before a
+// single pixel is decoded (a decompression bomb declares a huge canvas in a
+// small file). Only then is the image decoded (a GIF's first frame only),
+// center-cropped to a square, scaled with Catmull-Rom and re-encoded as PNG.
+// Re-encoding drops EXIF, XMP, ICC profiles, text chunks and anything appended
+// after the image, and makes the output deterministic, so its SHA-256 names it.
 package avatar
 
 import (
@@ -37,9 +37,9 @@ const (
 	MaxSide = 8192
 	// MaxPixels caps the declared canvas: 16 MP (4096×4096).
 	MaxPixels = 4096 * 4096
-	// MaxDecodedBytes caps the memory one decoded image may take, from its
-	// declared size and colour model: 64 MiB, so 16 MP at 4 bytes a pixel
-	// but only 8 MP of 16-bit RGBA (8 bytes a pixel).
+	// MaxDecodedBytes caps what DecodeBytes may report: 64 MiB, so 16 MP at
+	// 4 bytes a pixel, but only 8 MP of 16-bit RGBA (8 bytes a pixel) and
+	// 4.4 MP of progressive 4:4:4 JPEG (15 bytes a pixel).
 	MaxDecodedBytes = 64 << 20
 	// Size is the side of every stored avatar, in pixels.
 	Size = 128
@@ -51,6 +51,9 @@ var (
 	ErrUnsupported = errors.New("avatar: not a PNG, JPEG, GIF or WebP image")
 	ErrDimensions  = errors.New("avatar: image dimensions exceed the pixel cap")
 	ErrInvalid     = errors.New("avatar: image could not be decoded")
+	// ErrDecodedBytes is the ErrDimensions of an image within the pixel cap
+	// that would take more than MaxDecodedBytes to decode.
+	ErrDecodedBytes = fmt.Errorf("%w: decoding would take too much memory", ErrDimensions)
 )
 
 // Formats are the accepted input formats, as image.DecodeConfig names them.
@@ -110,11 +113,19 @@ func Sniff(data []byte) string {
 	return ""
 }
 
-// Normalize checks data and returns it as a Size×Size PNG. Errors wrap one
-// of ErrTooLarge, ErrUnsupported, ErrDimensions or ErrInvalid.
-func Normalize(data []byte) (Result, error) {
+// DecodeBytes makes the checks that need no decoding and returns the memory
+// the decoded image takes: for a JPEG all that its decoder allocates, for the
+// others the picture alone. Interlaced PNG and WebP decoders briefly hold up
+// to about as much again. Errors are as Normalize's.
+func DecodeBytes(data []byte) (int64, error) {
+	_, need, err := inspect(data)
+	return need, err
+}
+
+// inspect finds data's decoder and what DecodeBytes reports.
+func inspect(data []byte) (*decoder, int64, error) {
 	if len(data) > MaxBytes {
-		return Result{}, ErrTooLarge
+		return nil, 0, ErrTooLarge
 	}
 	var dec *decoder
 	for i := range decoders {
@@ -124,18 +135,35 @@ func Normalize(data []byte) (Result, error) {
 		}
 	}
 	if dec == nil {
-		return Result{}, ErrUnsupported
+		return nil, 0, ErrUnsupported
 	}
 	cfg, err := dec.config(bytes.NewReader(data))
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %s header", ErrInvalid, dec.name)
+		return nil, 0, fmt.Errorf("%w: %s header", ErrInvalid, dec.name)
 	}
 	if cfg.Width < 1 || cfg.Height < 1 {
-		return Result{}, fmt.Errorf("%w: empty %s canvas", ErrInvalid, dec.name)
+		return nil, 0, fmt.Errorf("%w: empty %s canvas", ErrInvalid, dec.name)
 	}
 	px := int64(cfg.Width) * int64(cfg.Height)
-	if cfg.Width > MaxSide || cfg.Height > MaxSide || px > MaxPixels || px*bytesPerPixel(cfg.ColorModel) > MaxDecodedBytes {
-		return Result{}, fmt.Errorf("%w: %dx%d", ErrDimensions, cfg.Width, cfg.Height)
+	if cfg.Width > MaxSide || cfg.Height > MaxSide || px > MaxPixels {
+		return nil, 0, fmt.Errorf("%w: %dx%d", ErrDimensions, cfg.Width, cfg.Height)
+	}
+	need := px * bytesPerPixel(cfg.ColorModel)
+	if dec.name == "jpeg" {
+		need = jpegBytes(data, cfg.Width, cfg.Height)
+	}
+	if need > MaxDecodedBytes {
+		return nil, 0, fmt.Errorf("%w: %dx%d %s, %d bytes", ErrDecodedBytes, cfg.Width, cfg.Height, dec.name, need)
+	}
+	return dec, need, nil
+}
+
+// Normalize checks data and returns it as a Size×Size PNG. Errors wrap one
+// of ErrTooLarge, ErrUnsupported, ErrDimensions or ErrInvalid.
+func Normalize(data []byte) (Result, error) {
+	dec, _, err := inspect(data)
+	if err != nil {
+		return Result{}, err
 	}
 	src, err := dec.decode(bytes.NewReader(data))
 	if err != nil {
@@ -155,8 +183,8 @@ func Normalize(data []byte) (Result, error) {
 	return Result{PNG: out, SHA256: hex.EncodeToString(sum[:]), Format: dec.name}, nil
 }
 
-// bytesPerPixel is what a decoder allocates per pixel for model: 8 for
-// 16-bit colour, else at most 4 (RGBA, YCbCr, CMYK, gray, paletted).
+// bytesPerPixel is what one decoded image holds per pixel for model: 8 for
+// 16-bit colour, else at most 4 (RGBA, YCbCr, gray, paletted).
 func bytesPerPixel(m color.Model) int64 {
 	switch m {
 	case color.RGBA64Model, color.NRGBA64Model:

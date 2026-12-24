@@ -32,13 +32,18 @@ const (
 	AvatarFetchTimeout = 10 * time.Second
 	// avatarWindow is the rate-limit window.
 	avatarWindow = time.Hour
-	// maxAvatarDecodes bounds concurrent decodes: each holds up to
-	// avatar.MaxDecodedBytes (64 MiB) for a moment, and a Fly machine has
-	// 512 MB.
+	// maxAvatarDecodes bounds concurrent decodes.
 	maxAvatarDecodes = 2
+	// smallAvatarDecode is the avatar.DecodeBytes over which only one decode
+	// runs at a time: near avatar.MaxDecodedBytes one adds up to 140 MB to
+	// the hub's memory for a moment, and a Fly machine has 512 MB.
+	smallAvatarDecode = 8 << 20
 )
 
-var avatarDecodes = make(chan struct{}, maxAvatarDecodes)
+var (
+	avatarDecodes     = make(chan struct{}, maxAvatarDecodes)
+	largeAvatarDecode = make(chan struct{}, 1)
+)
 
 // avatarFields is the fields list of an avatar's directory_updated Event.
 var avatarFields = []string{"avatar"}
@@ -253,40 +258,78 @@ func currentAvatar(ctx context.Context, tx *sql.Tx, peerID string) (*string, err
 	return nullable(cur), nil
 }
 
-// normalizeAvatar runs avatar.Normalize under the decode bound and maps its
-// errors onto the wire (PROTOCOL §8.1).
-func normalizeAvatar(ctx context.Context, data []byte) (avatar.Result, error) {
-	if len(data) > avatar.MaxBytes {
-		return avatar.Result{}, avatarTooLarge()
+// avatarDecodeSlot waits until a decode of need bytes may run and returns the
+// function that gives its place back. A large decode queues for the large
+// place first, so it holds up no small one while it waits.
+func avatarDecodeSlot(ctx context.Context, need int64) (release func(), err error) {
+	large := need > smallAvatarDecode
+	if large {
+		select {
+		case largeAvatarDecode <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	select {
 	case avatarDecodes <- struct{}{}:
 	case <-ctx.Done():
-		return avatar.Result{}, ctx.Err()
+		if large {
+			<-largeAvatarDecode
+		}
+		return nil, ctx.Err()
 	}
+	return func() {
+		<-avatarDecodes
+		if large {
+			<-largeAvatarDecode
+		}
+	}, nil
+}
+
+// normalizeAvatar runs avatar.Normalize under the decode bounds and maps its
+// errors onto the wire (PROTOCOL §8.1).
+func normalizeAvatar(ctx context.Context, data []byte) (avatar.Result, error) {
+	need, err := avatar.DecodeBytes(data)
+	if err != nil {
+		return avatar.Result{}, avatarError(err)
+	}
+	release, err := avatarDecodeSlot(ctx, need)
+	if err != nil {
+		return avatar.Result{}, err
+	}
+	defer release()
 	res, err := avatar.Normalize(data)
-	<-avatarDecodes
+	if err != nil {
+		return avatar.Result{}, avatarError(err)
+	}
+	return res, nil
+}
+
+// avatarError is the APIError for an error of internal/avatar.
+func avatarError(err error) error {
 	switch {
-	case err == nil:
-		return res, nil
 	case errors.Is(err, avatar.ErrTooLarge):
-		return res, avatarTooLarge()
+		return avatarTooLarge()
 	case errors.Is(err, avatar.ErrUnsupported):
 		e := E(http.StatusUnsupportedMediaType, "unsupported_media_type", "an avatar must be a PNG, JPEG, GIF or WebP image")
 		e.Details["accepted"] = []string{"image/png", "image/jpeg", "image/gif", "image/webp"}
-		return res, e
+		return e
 	case errors.Is(err, avatar.ErrDimensions):
 		e := E(http.StatusUnprocessableEntity, "invalid_image", "image dimensions exceed the avatar pixel cap")
+		if errors.Is(err, avatar.ErrDecodedBytes) {
+			e.Message = fmt.Sprintf("decoding this image would take more than %d MiB of memory; send a smaller one", avatar.MaxDecodedBytes>>20)
+			e.Details["max_decoded_bytes"] = avatar.MaxDecodedBytes
+		}
 		e.Details["reason"] = "too_many_pixels"
 		e.Details["max_pixels"] = avatar.MaxPixels
 		e.Details["max_side"] = avatar.MaxSide
-		return res, e
+		return e
 	case errors.Is(err, avatar.ErrInvalid):
 		e := E(http.StatusUnprocessableEntity, "invalid_image", "the image could not be decoded")
 		e.Details["reason"] = "undecodable"
-		return res, e
+		return e
 	}
-	return res, err
+	return err
 }
 
 // avatarTooLarge is the 413 for an image over avatar.MaxBytes.

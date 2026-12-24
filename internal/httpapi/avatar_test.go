@@ -293,6 +293,27 @@ func TestAvatarPixelBomb(t *testing.T) {
 	}
 }
 
+// Security: an image within the pixel cap that would take too much memory to
+// decode is refused from its header, and the answer names that limit.
+func TestAvatarDecodeBudget(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	bomb := []byte{0xff, 0xd8, // a progressive JPEG of 3000x3000, no picture data
+		0xff, 0xc2, 0, 17, 8, 3000 >> 8, 3000 & 0xff, 3000 >> 8, 3000 & 0xff, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+		0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 0, 0}
+	resp, body := putAvatar(t, env, aSec, "/v1/peers/me/avatar", "image/jpeg", bytes.NewReader(bomb))
+	e := mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_image")
+	if e.Error.Details["reason"] != "too_many_pixels" || e.Error.Details["max_decoded_bytes"] != float64(avatar.MaxDecodedBytes) {
+		t.Fatalf("details = %v", e.Error.Details)
+	}
+	if !strings.Contains(e.Error.Message, "64 MiB") {
+		t.Fatalf("message %q does not name the limit", e.Error.Message)
+	}
+	if got := directoryAvatar(t, env, aSec, a); got != "" {
+		t.Fatalf("refused image was stored: %s", got)
+	}
+}
+
 // Security: SVG is never accepted, by declared type or by content.
 func TestAvatarRefusesSVG(t *testing.T) {
 	env := testhub.Start(t)
