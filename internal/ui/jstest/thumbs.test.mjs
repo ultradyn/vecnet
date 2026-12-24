@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
@@ -9,14 +9,17 @@ const MiB = 1 << 20;
 const sha = c => c.repeat(64);
 const att = (c, extra = {}) => ({ sha256: sha(c), size: 1234, media_type: 'image/png', name: c + '.png', ...extra });
 
-// fakeApi: every blob(sha) call parks until the test settles it.
+// fakeApi: every blob(sha) call parks until the test settles it, or it is aborted.
 function fakeApi() {
   const calls = [], waiting = new Map();
   return {
     calls,
-    blob(s) {
+    blob(s, id, { signal }) {
       calls.push(s);
-      return new Promise((resolve, reject) => waiting.set(s, { resolve, reject }));
+      return new Promise((resolve, reject) => {
+        waiting.set(s, { resolve, reject });
+        signal.addEventListener('abort', () => reject(lost(0)));
+      });
     },
     settle(s, blob) { waiting.get(s).resolve(blob); },
     fail(s, err) { waiting.get(s).reject(err); },
@@ -40,10 +43,14 @@ const lost = status => Object.assign(new Error('try again'), { status, code: sta
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
 
 const small = () => new Blob(['small'], { type: 'image/png' });
+// A cache with a fetch under way has a timer, which would keep the run alive.
+const made = [];
+afterEach(() => { for (const c of made.splice(0)) c.release(); });
 function setup(rasterize, shrink = async () => small()) {
   const api = fakeApi(), URL = fakeURL(), shrunk = [];
   let ready = 0;
   const cache = createThumbCache({ api, URL, rasterize, shrink: blob => { shrunk.push(blob); return shrink(blob); }, onReady: () => { ready++; } });
+  made.push(cache);
   // ask is one picture that came near the view, and what the cache then says of it.
   const ask = (a, hosted) => { cache.request([[a, hosted]]); return cache.state(a, hosted); };
   return { api, URL, cache, ask, shrunk, ready: () => ready };
@@ -556,9 +563,49 @@ test('a fetch made again waits for a free slot, and for its image to be near the
   assert.equal(api.calls.length, 6, 'two fetches of one image at once');
 });
 
+test('a fetch that never ends gives its slot back, and is made again like one that failed', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  const near = ['a', 'b', 'c', 'd', 'e'].map(c => [att(c)]);
+  cache.request(near);
+  t.mock.timers.tick(29000);
+  await settle();
+  assert.equal(api.calls.length, 4);
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.deepEqual(api.calls.slice(4), [sha('e')]);
+  assert.equal(cache.state(att('a')).state, 'retry');
+  await arrive(api, 'e');
+  assert.equal(cache.state(att('e')).state, 'ok');
+  t.mock.timers.tick(10000);
+  assert.deepEqual(api.calls.slice(5), ['a', 'b', 'c', 'd'].map(sha));
+  // Each further try has more time, or a slow line would never get an image.
+  t.mock.timers.tick(59000);
+  await arrive(api, 'a');
+  assert.equal(cache.state(att('a')).state, 'ok');
+});
+
+test('a large image has the time a slow line needs, and drawing it does not count', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let drawn;
+  const { api, cache, ask } = setup(undefined, () => new Promise(resolve => { drawn = () => resolve(small()); }));
+  const big = att('a', { size: THUMB_MAX });
+  ask(big);
+  t.mock.timers.tick(5 * 60000);
+  await settle();
+  assert.equal(cache.state(big).state, 'loading', '10 MiB was given up within 5 minutes');
+  await arrive(api, 'a');
+  t.mock.timers.tick(600000);
+  drawn();
+  await settle();
+  assert.equal(cache.state(big).state, 'ok');
+  assert.equal(api.calls.length, 1);
+});
+
 test('onReady names the image that changed', async () => {
   const api = fakeApi(), seen = [];
   const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small(), onReady: sha => seen.push(sha) });
+  made.push(cache);
   cache.request([[att('a')], [att('b')]]);
   await arrive(api, 'b');
   assert.deepEqual(seen, [sha('b')]);
