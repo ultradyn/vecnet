@@ -1,9 +1,9 @@
-import { nodeCommand } from './fixtures/platform.ts';
+import { nodeCommand, removeTree } from './fixtures/platform.ts';
 import { cliEnvironment, commandInvocation } from '../../hub-client/src/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ import type { Owner } from '../src/codex/ownership.ts';
 for (const outcome of ['accepted', 'rejected', 'ambiguous', 'lost'] as const) {
   test(`guard ${outcome} preserves the correct durable recovery state`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'vn-owner-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    t.after(() => removeTree(dir));
     const config = join(dir, 'config'), bin = join(dir, 'vecnet'), claims = join(dir, 'claims'), trace = join(dir, 'trace');
     const owner: Owner = { configPath: config, profile: 'p', as: '', hub: 'https://hub.invalid', caller: 'peer',
       codexHome: dir, threadId: '11111111-1111-4111-8111-111111111111', generation: 'a'.repeat(32) };

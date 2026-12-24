@@ -327,12 +327,7 @@ func TestCompactionPhysicalPageCapAcrossPointerMaps(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			// This disposable disk fixture tests page geometry, not power-loss durability.
-			path := filepath.Join(t.TempDir(), "hub.db")
-			db, err := store.OpenWithSynchronous(path, "normal")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { db.Close() })
+			db, path := openUnsyncedFixture(t)
 			freedPages(t, db)
 			pageSize := pragmaInt(t, db, "page_size")
 			pages := pragmaInt(t, db, "page_count")

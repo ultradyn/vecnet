@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { MAX_PRIVATE_BYTES } from '../../src/private-files.ts';
 import { cliEnvironment, commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
-import { symlink as nativeSymlink, lstat as lstatAsync } from 'node:fs/promises';
+import { symlink as nativeSymlink, lstat as lstatAsync, rm } from 'node:fs/promises';
 import { symlinkSync as nativeSymlinkSync, lstatSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import type { PathLike } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
@@ -74,4 +74,20 @@ export function makeOwnerPrivate(path: string): void {
   if (process.platform !== 'win32') { chmodSync(path, 0o600); return; }
   const result = spawnSync('icacls.exe', [path, '/remove:g', '*S-1-1-0'], { windowsHide: true, stdio: 'pipe' });
   if (result.status !== 0) throw new Error('test ACL reset failed');
+}
+
+/** Delete a fixture directory a child process ran from. Windows keeps an exited
+ * program's file, or a file being scanned, undeletable for a moment. One loop
+ * here bounds the wait: rm's own maxRetries applies again at every directory
+ * level. Promise rm names the locked file; rmSync names only the root. */
+export async function removeTree(path: string, waitMs = 5000): Promise<void> {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    try { return await rm(path, { recursive: true, force: true }); }
+    catch (error) {
+      const locked = ['EACCES', 'EBUSY', 'ENOTEMPTY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '');
+      if (!locked || Date.now() >= end) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 }

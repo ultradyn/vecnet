@@ -1,7 +1,8 @@
 import type { TestContext } from 'node:test';
-import { lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readlink, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
+import { removeTree } from './platform.ts';
 
 type RootEnv = Readonly<Partial<Pick<NodeJS.ProcessEnv, 'ACP_TEST_ROOT' | 'XDG_CACHE_HOME' | 'HOME'>>>;
 
@@ -56,7 +57,7 @@ export async function acpTestDir(t: Pick<TestContext, 'after'>, prefix: string, 
   const child = await mkdtemp(join(canonicalParent, prefix));
   t.after(async () => {
     try { await beforeRemove?.(); }
-    finally { await rm(child, { recursive: true, force: true }); }
+    finally { await removeTree(child); }
   });
   return child;
 }

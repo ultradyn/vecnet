@@ -78,6 +78,15 @@ test('durations: units in, whole seconds out; fractions and junk refused', () =>
   assert.equal(durationText(0), '0');
 });
 
+// The automatic archiving rows the shared fixture leaves out (internal/prefs/registry.go).
+const archiveRows = () => {
+  const base = { source: 'default', origin: '', min: 3600, max: 31536000, disabled_value: 0, description: '', group: 'agents_defaults', settable_by: 'operator', editable: true, runtime: 'live', danger: [] };
+  return [
+    { ...base, key: 'agents.auto_archive_after', type: 'duration', default: 172800, value: 172800, unit: 'seconds', label: 'Auto-archive idle agents after' },
+    { ...base, key: 'threads.auto_archive_share', type: 'int', default: 51, value: 51, min: 1, max: 100, unit: '%', label: 'Auto-archive threads when this % of agents are archived' },
+  ];
+};
+
 test('fields use the hub bounds: ranges, zero only where disabled, whole numbers only', () => {
   const rs = rows({ installed: true }), r = k => rs.find(x => x.key === k);
   assert.deepEqual(parseField(r('events.refresh_interval'), '10m'), { value: 600 });
@@ -94,6 +103,11 @@ test('fields use the hub bounds: ranges, zero only where disabled, whole numbers
   assert.ok(parseField(r('retention.archive_mode'), 'true').error);
   assert.equal(formatValue(r('retention.history'), 0), 'Forever');
   assert.equal(formatValue(r('retention.ack_events'), 0), 'Never pruned');
+  assert.equal(formatValue(r('provisioning.max_peers'), 0), 'No peers');
+  assert.equal(formatValue(r('presence.send_warning_after'), 0), 'Off');
+  assert.deepEqual(archiveRows().map(row => [row.key, formatValue(row, 0)]), [['agents.auto_archive_after', 'Off'], ['threads.auto_archive_share', 'Off']]);
+  assert.deepEqual(archiveRows().map(row => formatValue(row, row.value)), ['2 d', '51 %']);
+  assert.equal(formatValue({ key: 'x', type: 'duration' }, 0), '0 s', 'zero is a value where the hub does not call it disabled');
   assert.equal(formatValue(r('blobs.expiry'), 'off'), 'Off (keep files)');
   assert.equal(formatValue(r('rates.sends_per_minute'), 60), '60 per minute');
 });
@@ -597,6 +611,46 @@ test('a failed background reload says so without losing edits', async () => {
   assert.equal(st.saveError.code, 'reload');
   assert.match(st.saveError.text, /Could not reload settings/);
   assert.deepEqual(store.dirtyKeys(), ['events.refresh_interval']);
+});
+
+test('the next good read clears the reload notice, unchanged or not, and no other message', async () => {
+  const down = { get: Object.assign(new Error('down'), { status: 0, code: 'network' }) };
+  for (const changed of [false, true]) {
+    const { hub, store, st } = await ready();
+    hub.fail = down;
+    await store.refresh();
+    assert.equal(st.saveError.code, 'reload');
+    hub.fail = null;
+    if (changed) hub.competing('agents.default_max_depth', 20);
+    let draws = 0;
+    store.subscribe(() => { draws++; });
+    await store.refresh();
+    assert.equal(st.saveError, null, changed ? 'after a 200' : 'after a 304');
+    assert.equal(store.value('agents.default_max_depth'), changed ? 20 : 32);
+    assert.ok(draws > 0, 'the page is redrawn without it');
+  }
+  // An unanswered save may have landed; only its own next step clears that.
+  const { store, st } = await ready();
+  st.saveError = { code: 'network', text: 'unanswered save' };
+  await store.refresh({ quiet: true });
+  assert.equal(st.saveError.text, 'unanswered save');
+});
+
+test('a read sent before the failed one does not clear its notice', async () => {
+  const { hub, store, st } = await ready();
+  const prefs = hub.api.prefs;
+  let answer;
+  hub.api.prefs = async o => { await new Promise(r => { answer = r; }); return prefs(o); };
+  const older = store.refresh();
+  hub.api.prefs = async () => { throw Object.assign(new Error('down'), { status: 0, code: 'network' }); };
+  await store.refresh();
+  assert.equal(st.saveError.code, 'reload');
+  answer();
+  await older;
+  assert.equal(st.saveError && st.saveError.code, 'reload', 'the newer read still failed');
+  hub.api.prefs = prefs;
+  await store.refresh();
+  assert.equal(st.saveError, null);
 });
 
 // ---------- loading and the List filter ----------
@@ -1596,6 +1650,30 @@ test('send warning threshold edits in List and Policy with wire bounds, zero dis
       if (view === 'list') click('tok-' + key);
       assert.equal(field(fk).value, '0', 'both views share the saved threshold');
     });
+  });
+});
+
+test('a setting that zero turns off reads as off in Policy, and its value still opens it', async () => {
+  const keys = ['presence.send_warning_after', 'agents.auto_archive_after', 'threads.auto_archive_share'];
+  const hub = fakeHub({ preferences: [...rows(), ...archiveRows()] });
+  await withMountedSettings(hub, async ({ root, field, click, input }) => {
+    click('view-policy');
+    const says = () => walkSt(root, e => e.className === 'st-sent').map(e => e.textContent).join(' ');
+    assert.match(says(), /longer ago than 1 h \(0 disables the warning\)/);
+    assert.match(says(), /Archive idle agents after 2 d \(0 disables\)/);
+    assert.match(says(), /Archive threads when 51 % of their agents are archived \(0 disables\)/);
+    for (const key of keys) {
+      click('tok-' + key);
+      input('st-' + key.replace(/[._]/g, '-'), '0');
+      assert.equal(field('tok-' + key).textContent, 'Off');
+    }
+    assert.match(says(), /Warnings are Off for sends to recipients not seen lately\. Never-reported/);
+    assert.match(says(), /Automatic archiving is Off for idle agents\./);
+    assert.match(says(), /Automatic archiving is Off for threads whose agents are archived\./);
+    assert.doesNotMatch(says(), /0 s|0 %|after Off|than Off|when Off/);
+    click('tok-agents.auto_archive_after');
+    input('st-agents-auto-archive-after', '1d');
+    assert.match(says(), /Archive idle agents after 1 d \(0 disables\)/);
   });
 });
 

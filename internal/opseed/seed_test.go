@@ -23,10 +23,10 @@ func seedOptions(t *testing.T, options opseed.Options) (*testhub.Env, opseed.Sce
 	t.Helper()
 	e := testhub.Start(t)
 	if options.Scale || options.Many {
-		// These serial, disposable NORMAL fixtures exercise real transactions,
-		// not checkpoint cadence. Avoid repeatedly flushing the same growing
-		// database while other CI packets are also writing. Checkpoint once
-		// before returning to the assertions, then restore the original pool.
+		// These serial, disposable fixtures exercise real transactions, not
+		// durability. Seed on one connection with fsync off: a hosted runner once
+		// took 22 seconds to flush this much, and every test beside it waited.
+		// Checkpoint before restoring NORMAL, whose checkpoint would flush it all.
 		poolSize := e.Hub.DB.Stats().MaxOpenConnections
 		const fixtureIdleConnections = 2 // Explicitly own database/sql's default fixture policy.
 		e.Hub.DB.SetMaxIdleConns(fixtureIdleConnections)
@@ -38,14 +38,14 @@ func seedOptions(t *testing.T, options opseed.Options) (*testhub.Env, opseed.Sce
 		if count(t, e, "PRAGMA synchronous") != 1 || count(t, e, "PRAGMA wal_autocheckpoint") != 1000 {
 			t.Fatal("large seed requires the disposable NORMAL fixture with default checkpoints")
 		}
-		if _, err := e.Hub.DB.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		if _, err := e.Hub.DB.Exec("PRAGMA synchronous=OFF"); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
-			// With no intervening checkpoint this file grows monotonically;
-			// its final size bounds the entire fixture's deferred WAL growth.
+			// SQLite reuses the file after each automatic checkpoint, so its
+			// size is the largest amount any one checkpoint had to copy.
 			walPath := filepath.Join(e.Hub.Cfg.DataDir, "hub.db-wal")
-			const maxWALBytes = 128 << 20
+			const maxWALBytes = 16 << 20
 			if info, err := os.Stat(walPath); err != nil {
 				t.Error(err)
 			} else {
@@ -53,9 +53,6 @@ func seedOptions(t *testing.T, options opseed.Options) (*testhub.Env, opseed.Sce
 				if info.Size() > maxWALBytes {
 					t.Errorf("seed WAL exceeded %d bytes", maxWALBytes)
 				}
-			}
-			if _, err := e.Hub.DB.Exec("PRAGMA wal_autocheckpoint=1000"); err != nil {
-				t.Error(err)
 			}
 			var busy, pages, checkpointed int
 			if err := e.Hub.DB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &checkpointed); err != nil || busy != 0 || pages != checkpointed {
@@ -65,6 +62,9 @@ func seedOptions(t *testing.T, options opseed.Options) (*testhub.Env, opseed.Sce
 				t.Error(err)
 			} else if info.Size() != 0 {
 				t.Errorf("seed checkpoint left %d WAL bytes", info.Size())
+			}
+			if _, err := e.Hub.DB.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+				t.Error(err)
 			}
 		}()
 	}

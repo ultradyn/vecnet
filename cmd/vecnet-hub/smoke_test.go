@@ -142,33 +142,45 @@ func bootHubFromDisk(t *testing.T, args []string, getenv func(string) string) *b
 	}
 }
 
+// holdConnection opens a connection to base that is still sending its request
+// headers, which a shutdown waits for (up to 5 s) until it is closed. A second
+// connection's completed request proves the listener has accepted it.
+func holdConnection(base string) (net.Conn, error) {
+	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+	if err != nil {
+		return nil, err
+	}
+	if _, err = io.WriteString(conn, "GET /healthz HTTP/1.1\r\n"); err == nil {
+		transport := &http.Transport{DisableKeepAlives: true}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		var resp *http.Response
+		if resp, err = client.Get(base + "/healthz"); err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if err == nil && resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("healthz = %d", resp.StatusCode)
+			}
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("hold a connection: %w", err)
+	}
+	return conn, nil
+}
+
 // A newly accepted connection may be waiting for request headers when
 // shutdown begins. net/http drains it within ShutdownGrace, which exceeds
-// the old harness deadline. A second connection's completed request proves
-// the listener has accepted the first one; no scheduler sleeps are needed.
+// the old harness deadline.
 func TestBootHubShutdownWaitsForAcceptedConnection(t *testing.T) {
 	// A real first-install startup; bootHubReadiness only bounds the wait.
 	h := bootHubFromDisk(t, []string{"--listen", "127.0.0.1:0", "--data-dir", t.TempDir()}, noEnv)
-	conn, err := net.Dial("tcp", "127.0.0.1:"+h.port)
+	conn, err := holdConnection(h.base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	transport := &http.Transport{DisableKeepAlives: true}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-	resp, err := client.Get(h.base + "/healthz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, readErr := io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if readErr != nil || resp.StatusCode != http.StatusOK {
-		t.Fatal("acceptance barrier failed")
-	}
 	if err := h.stop(); err != nil {
 		t.Fatalf("shutdown did not wait for accepted connection: %v", err)
 	}
@@ -420,6 +432,8 @@ var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Reques
 // TestEgressGuardDefault pins how the binary arms the guard: on unless the
 // flag or its environment variable says otherwise (PROTOCOL §14.7).
 func TestEgressGuardDefault(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, tc := range []struct {
 		name string
 		args []string

@@ -920,7 +920,7 @@ func TestCoalesceLeavesAcceptedWake(t *testing.T) {
 }
 
 func TestCoalesceClaimedWakeReturnsToQueue(t *testing.T) {
-	for _, outcome := range []string{"retry", "defer"} {
+	for _, outcome := range []string{"retry", "defer", "cut short"} {
 		t.Run(outcome, func(t *testing.T) {
 			f := newRX(t)
 			cb, _ := rxRoute(t, f)
@@ -936,6 +936,8 @@ func TestCoalesceClaimedWakeReturnsToQueue(t *testing.T) {
 				err = f.env.Hub.PushResult(ctx, due[0], http.StatusServiceUnavailable, 0, nil, f.env.Now.Now())
 			case "defer":
 				err = f.env.Hub.DeferPush(ctx, due[0], f.env.Now.Now().Add(time.Second))
+			case "cut short":
+				err = f.env.Hub.RequeueCutShort(ctx, due[0], f.env.Now.Now())
 			}
 			if err != nil {
 				t.Fatal(err)

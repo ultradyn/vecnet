@@ -636,14 +636,8 @@ func (s *Server) acquireListen(p Principal) (release func(), ok bool) {
 // §8), as httpapi does for /v1/events.
 func (s *Server) streamReach(owners []string) func() {
 	ctx := context.Background() // the closing write must outlive the request
-	for _, o := range owners {
-		s.Hub.StreamOpened(ctx, o)
-	}
-	return func() {
-		for _, o := range owners {
-			s.Hub.StreamClosed(ctx, o)
-		}
-	}
+	s.Hub.StreamOpened(ctx, owners...)
+	return func() { s.Hub.StreamClosed(ctx, owners...) }
 }
 
 // watch tails the log behind one URI. armWatch fixes its starting point; run

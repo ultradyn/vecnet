@@ -11,21 +11,15 @@ import (
 
 // ArchiveIdlePeers revokes at most 200 idle peers per run. Only hub-observed
 // times count: presence_at is peer supplied and may lie arbitrarily in the future.
-// Open streams are snapshotted under reachMu, which is then released before the
+// Active peers are snapshotted under reachMu, which is then released before the
 // writer transaction: authenticated requests never wait on reachMu for the whole
 // sweep, and a reachability touch (last_seen) committed before the sweep's
-// IMMEDIATE transaction is seen by its eligibility read. Authorized actions record
+// IMMEDIATE transaction is seen by its eligibility read. The stored last_seen
+// may lag the newest touch by ReachabilityWriteInterval. Authorized actions record
 // last_seen inside their own writer transaction (resolveSender, enrolment, link
 // redemption, accepted pushes), so they are ordered with the sweep by SQLite.
 func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) {
-	h.reachMu.Lock()
-	streaming := make(map[string]bool, len(h.streams))
-	for id, n := range h.streams {
-		if n > 0 {
-			streaming[id] = true
-		}
-	}
-	h.reachMu.Unlock()
+	active := h.activePeers()
 	var archived []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
@@ -57,7 +51,7 @@ func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) 
 				rows.Close()
 				return err
 			}
-			if streaming[id] {
+			if active[id] {
 				continue
 			}
 			var last time.Time

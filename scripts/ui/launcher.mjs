@@ -47,9 +47,17 @@ try {
     await page.locator('#pv-launch', { hasText: 'codex app-server daemon start' }).waitFor();
     assert((await page.locator('#pv-launch').textContent()).includes('launcher check'), 'stopped daemon has no host recovery');
     await shot('launcher-0-unavailable');
-    assert((await daemon('/v1/presence', { state: 'idle', at: new Date().toISOString(), capabilities: ['project:vecnet', 'launch:codex-app-server', 'preset:codex-app-server/default', 'mode:read-only', 'mode:ask', 'mode:auto', 'mode:full-access'], quota: { max_sessions: 2, running: 0, open: 0, backends: { 'codex-app-server': 'ok' } } })).ok, 'daemon presence failed');
+    const idle = async () => assert((await daemon('/v1/presence', { state: 'idle', at: new Date().toISOString(), capabilities: ['project:vecnet', 'launch:codex-app-server', 'preset:codex-app-server/default', 'mode:read-only', 'mode:ask', 'mode:auto', 'mode:full-access'], quota: { max_sessions: 2, running: 0, open: 0, backends: { 'codex-app-server': 'ok' } } })).ok, 'daemon presence failed');
+    await idle();
+    // The form opens by itself when the hub identity read fails once. The
+    // presence report answers the page's parked poll, which asks again.
+    await page.route('**/v1/hub/identity', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub restarting', details: {} } }) }));
     await page.reload();
     const launch = page.locator('#pv-launch');
+    await page.locator('#launch-recovery', { hasText: 'hub restarting' }).waitFor();
+    assert(await launch.locator('button[type="submit"]').isDisabled(), 'launching is open without a hub identity');
+    await page.unroute('**/v1/hub/identity');
+    await idle();
     await launch.getByRole('button', { name: 'Launch job', exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('#pv-launch button[type="submit"]').disabled);
     assert(await page.locator('#launch-project option').count() === 1, 'project alias is not a closed choice');
@@ -125,6 +133,6 @@ try {
     assert(!('model' in sends[0].job_request.input) && !('repo' in sends[0].job_request.input), 'launch overrides host route or path');
     await quiet();
     await shot('launcher-4-result-thread');
-    console.log('Launcher journey passed: host setup, real enrolment/discovery, unavailable host recovery, native default, mobile, held navigation and reload recovery, resulting job/thread.');
+    console.log('Launcher journey passed: host setup, real enrolment/discovery, unavailable host recovery, hub identity asked again, native default, mobile, held navigation and reload recovery, resulting job/thread.');
   });
 } finally { await cleanBuild(); }

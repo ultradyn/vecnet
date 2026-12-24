@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -30,6 +31,9 @@ const (
 	hookMaxUnits      = 6000
 	hookPostToolEvery = 5 * time.Second
 	hookPageLimit     = 500
+	// hookAnswerGrace is what agy's {} may take once hookBudget is spent. The
+	// installed 5 s timeout leaves room for it.
+	hookAnswerGrace = 100 * time.Millisecond
 	// hookPipeAtomicBytes is Linux PIPE_BUF: a pipe write of at most this
 	// many bytes is all or nothing.
 	hookPipeAtomicBytes = 4096
@@ -308,25 +312,39 @@ func (a *app) cmdHook(args []string) (err error) {
 	worker := *a
 	stdout, stderr := a.stdout, a.stderr
 	nowTime, afterPoll := hookNow, hookAfterPoll
-	publish := func(data []byte) error { return hookWrite(ctx, stdout, data) }
+	write := func(ctx context.Context, data []byte) error { return hookWrite(ctx, stdout, data) }
 	limit := 0
 	// A native pipe gets an all-or-nothing write, so the output is capped at
 	// the atomic write size; an expired deadline then emits nothing at all.
-	if write, ok := hookAtomicPipe(stdout); ok {
-		publish = func(data []byte) error { return write(ctx, data) }
-		limit = hookPipeAtomicBytes
+	if pipe, ok := hookAtomicPipe(stdout); ok {
+		write, limit = pipe, hookPipeAtomicBytes
 	}
+	publish := func(data []byte) error { return write(ctx, data) }
 	done := make(chan hookResult, 1)
 	// agy requires JSON on stdout whenever the hook exits 0, so a silent agy
-	// run still answers {} (hook_agy.go). The Claude and Codex paths print
-	// nothing, exactly as before.
-	agy := hookAgyClient(args)
-	run := publish
-	var emitted bool
-	if agy {
+	// run still answers {} (hook_agy.go), also when the budget ran out. The
+	// Claude and Codex paths print nothing.
+	run, answer := publish, func() {}
+	if hookAgyClient(args) {
+		// Exactly one of the worker and the fallback may write. A worker that
+		// lost must fail, or it would record deliveries it never printed.
+		var answered atomic.Bool
 		run = func(data []byte) error {
-			emitted = true
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !answered.CompareAndSwap(false, true) {
+				return errHookAnswered
+			}
 			return publish(data)
+		}
+		answer = func() {
+			if !answered.CompareAndSwap(false, true) {
+				return
+			}
+			grace, cancel := context.WithTimeout(context.Background(), hookAnswerGrace)
+			defer cancel()
+			_ = write(grace, agyHookOutput(""))
 		}
 	}
 	// Local filesystem reads cannot take a context. Supervise the complete
@@ -347,15 +365,14 @@ func (a *app) cmdHook(args []string) (err error) {
 	var result hookResult
 	select {
 	case <-ctx.Done():
+		answer()
 		return nil
 	case result = <-done:
 	}
 	if len(result.diagnostics) > 0 {
 		_ = hookWrite(ctx, stderr, result.diagnostics)
 	}
-	if agy && !emitted {
-		_ = publish(agyHookOutput(""))
-	}
+	answer()
 	return nil
 }
 
@@ -417,7 +434,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// Codex lifecycle input shares the root session ID with children. No
 	// lifecycle event proves where additionalContext will be consumed. Keep
 	// these hooks signal-only; delivery goes to an explicitly bound RPC thread.
-	if o.str("client") == "codex" || isCodexEnvironment(a.getenv) {
+	if o.str("client") == "codex" {
 		return hookResult{}
 	}
 	agy := o.str("client") == "agy"
@@ -483,6 +500,12 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return hookResult{}
 		}
 		if ctx.Err() != nil {
+			return hookResult{}
+		}
+		// Every client started from a Codex shell inherits its variables. Claude
+		// Code exports the session id it also sends on stdin; a Codex hook's
+		// payload names a Codex thread instead, and stays signal-only.
+		if own := a.getenv("CLAUDE_CODE_SESSION_ID"); isCodexEnvironment(a.getenv) && (own == "" || input.SessionID != own) {
 			return hookResult{}
 		}
 		session = input.SessionID
@@ -551,6 +574,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	hint := newHookHintMCP(name, a.as, a.getenv("VECNET_CONFIG"), mcp)
 	if pi {
 		hint.rebind += " --client pi"
+	} else if !agy && isCodexEnvironment(a.getenv) {
+		hint.rebind += " --client claude" // unnamed, rebind refuses here
 	}
 	path, e := statePath(a.getenv, name, a.as)
 	if e != nil {
@@ -679,6 +704,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	var processed string
 	ackSafe := false
 	displayVerified := false
+	// backlogClear and onPage decide whether an ack may cover the deliveries
+	// between the hub's acked cursor and this run's page.
+	backlogClear := false
+	var onPage []string
 	// Publish the complete output before the transaction commits. An error
 	// (including expiry) aborts the commit, so the next run shows it again.
 	finish := func(s *hookState) error {
@@ -697,7 +726,24 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		ackSafe = displayVerified && len(s.Claims) == 0 && !slices.ContainsFunc(s.Shown, func(id string) bool {
 			return !slices.Contains(s.Displayed, id)
 		})
+		backlogClear = s.BacklogClear
 		return ctx.Err()
+	}
+	unconfirmed := func() error {
+		fmt.Fprintf(a.stderr, "vecnet: hook: the hub could not confirm which peer profile %s is; its messages wait for the next run, or run `%s inbox`.%s\n", hint.profile, hint.cmd, hint.config)
+		return errDisplayDeferred
+	}
+	unproved := func(s *hookState, id string) error {
+		if slices.ContainsFunc(s.Claims, func(r claimRef) bool { return r.ID == id }) {
+			// This hook runs only once the binding is gone, and a receipt needs it,
+			// so no command releases the claim.
+			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s is still claimed for Codex and its receipt was never recorded; to end the pause, see \"Ownership and recovery\" in docs/connectors/codex.md\n", hint.profile, hookSafeID(id))
+		} else {
+			// The state holds no cursor before the delivery, and inbox prints one
+			// page a call, so the reader has to page forward to it.
+			fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: delivery %s has no record of being displayed; print it with `%s inbox`, or if it is already acked with `%s inbox --since e1.0`. One call prints at most %d events: until the delivery appears, repeat with --since <the last cursor printed>.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.cmd, hookPageLimit, hint.config)
+		}
+		return errDisplayDeferred
 	}
 	poll := func(after string) (pollBody, error) {
 		body, e := a.poll(c, after, 0)
@@ -727,8 +773,14 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		// Do not advance the poll cursor or age an unproved reservation out of
 		// the bounded window by printing later pages. Only positive proof may
 		// unblock this cumulative-ack predecessor.
-		if slices.ContainsFunc(s.Shown, func(id string) bool { return !slices.Contains(s.Displayed, id) }) {
-			return errDisplayDeferred
+		if i := slices.IndexFunc(s.Shown, func(id string) bool { return !slices.Contains(s.Displayed, id) }); i >= 0 {
+			if !displayVerified {
+				return unconfirmed()
+			}
+			// Commit the verified identity: inbox and the monitor record the
+			// missing proof only on a state that carries it.
+			_ = unproved(s, s.Shown[i])
+			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -742,6 +794,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if e != nil && !hookPurged(e) {
 				return e
 			}
+			// The backlog is counted here, not shown, so --auto-ack must not
+			// cover it until it has been displayed or acked.
+			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(body.Events, s.Displayed)
 			if e == nil {
 				count := 0
 				for _, ev := range body.Events {
@@ -754,7 +809,6 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				}
 			}
 			s.PollCursor = head.NextCursor
-			// First-run backlog is never acknowledged, even with --auto-ack.
 			return finish(s)
 		}
 		body, e := poll(s.PollCursor)
@@ -774,6 +828,11 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		if e != nil {
 			return e
 		}
+		for _, ev := range body.Events {
+			if ev.Type == "delivery" {
+				onPage = append(onPage, eventFieldsOf(ev).deliveryID)
+			}
+		}
 		items := []hookItem{}
 		lowerBound := len(body.Events) == hookPageLimit
 		cut := false
@@ -790,10 +849,15 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if e != nil {
 				return e
 			}
+			// Without a verified caller no proof can be recorded, and a claim
+			// without proof would stop every later run.
+			if !displayVerified {
+				return unconfirmed()
+			}
 			if s.has(item.Delivery) {
 				inOutput := slices.ContainsFunc(claimed, func(ev envelope.Event) bool { return eventFieldsOf(ev).deliveryID == item.Delivery })
-				if !inOutput && (!displayVerified || !slices.Contains(s.Displayed, item.Delivery)) {
-					return errDisplayDeferred // preserve the cursor before unproved output
+				if !inOutput && !slices.Contains(s.Displayed, item.Delivery) {
+					return unproved(s, item.Delivery) // preserve the cursor before unproved output
 				}
 				processed = ev.Cursor
 				continue
@@ -848,16 +912,54 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
 	// installer refuses --auto-ack for pi). A hand-written pi integration
 	// passing the flag gets delivery without the ack.
-	if o.has("auto-ack") && !pi && ackSafe {
-		if processed != "" && ctx.Err() == nil {
-			_ = a.ack(c, processed)
+	if !o.has("auto-ack") || pi || !ackSafe || processed == "" || ctx.Err() != nil {
+		return hookResult{}
+	}
+	// Check the backlog only now: the messages are printed and committed, so a
+	// slow or failed check can withhold the ack but never the messages.
+	if !backlogClear {
+		body, e := poll("")
+		if oldest, _ := oldestCursor(e); oldest != "" {
+			body, e = poll(oldest)
+		}
+		if e != nil {
+			return hookResult{}
+		}
+		// Every later run meets the same full page, so --auto-ack stays off until
+		// someone acks.
+		if len(body.Events) >= hookPageLimit {
+			fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack acked nothing for profile %s: %d or more events follow the last ack, too many to check that every delivery was displayed; read them with `%s inbox`, then run `%s ack <the last cursor printed>`.%s\n", hint.profile, hookPageLimit, hint.cmd, hint.cmd, hint.config)
+			return hookResult{}
+		}
+		e = f.update(ctx, func(s *hookState) error {
+			// A cursor moved since by another run is not the one checked here.
+			if s.PollCursor != processed || !backlogDisplayed(body.Events, s.Displayed, onPage) {
+				return errDisplayDeferred
+			}
+			s.BacklogClear = true
+			return nil
+		})
+		if e != nil || ctx.Err() != nil {
+			return hookResult{}
 		}
 	}
+	_ = a.ack(c, processed)
 	return hookResult{}
+}
+
+// backlogDisplayed reports whether a page polled from the hub's acked cursor
+// is complete and every delivery on it is in one of the known lists.
+func backlogDisplayed(events []envelope.Event, known ...[]string) bool {
+	return len(events) < hookPageLimit && !slices.ContainsFunc(events, func(ev envelope.Event) bool {
+		return ev.Type == "delivery" && !slices.ContainsFunc(known, func(ids []string) bool {
+			return slices.Contains(ids, eventFieldsOf(ev).deliveryID)
+		})
+	})
 }
 
 var errHookRateLimited = errors.New("hook poll rate limited")
 var errHookForeign = errors.New("hook state bound to another session")
+var errHookAnswered = errors.New("hook already answered")
 
 // hookStdin reads Claude Code's hook input. A terminal (a manual run) is
 // not read, so the hook does not wait for input that never comes.

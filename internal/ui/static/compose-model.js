@@ -2,7 +2,7 @@
 // and the composer's byte counter and idempotency-key rule. No DOM.
 // attach-model.js imports SPILL from here; both sides use the other's
 // bindings only inside functions, so the import cycle is safe.
-import { MAX_ATTACHMENTS, SPILL_SLOT, sendRefusal as spillRefusal } from './attach-model.js';
+import { MAX_ATTACHMENTS, SPILL_SLOT, reference } from './attach-model.js';
 import { bytes } from './format.js';
 
 export const SPILL = 4096, TEXT_CAP = 65536;
@@ -72,9 +72,10 @@ const hasText = form => String(form.text || '').trim() !== '';
 // sendRefusal is why a form that is otherwise complete cannot go: a refusal
 // the caller set, else the spill rule (text over 4096 bytes needs one of the
 // 16 attachment slots for its message.md). '' when nothing refuses it.
+// form.attachments are send references, not chips, so each one counts.
 export function sendRefusal(form) {
   if (form.sendRefusal) return String(form.sendRefusal);
-  return spillRefusal(attachmentsOf(form).map(a => ({ ...a, state: 'done' })), form.text);
+  return textBytes(form.text) > SPILL && attachmentsOf(form).length >= MAX_ATTACHMENTS ? SPILL_SLOT : '';
 }
 
 // canSend: a recipient, text or at least one attachment, every upload done
@@ -104,7 +105,7 @@ export function buildSend(form, key) {
   if (!HISTORY.includes(history)) throw new Error('history_access must be from_join or full');
 
   const body = { idempotency_key: key, recipients, priority: form.priority, content: { text: form.text || '' } };
-  if (attachments.length) body.attachments = attachments.map(({ sha256, size, media_type, name }) => ({ sha256, size, media_type, name }));
+  if (attachments.length) body.attachments = attachments.map(reference);
   const title = String(form.title || '').trim();
   if (title) body.thread_title = title;
   if (history !== 'from_join') body.history_access = history;
@@ -122,7 +123,7 @@ export function counter(text) {
 }
 
 // signature is what the hub compares under one idempotency key: the body
-// without the key, attachments included (their sha256s, in order).
+// without the key, attachments included (their references, in order).
 function signature(form) {
   try { return JSON.stringify(buildSend(form, '-')); } catch { return ''; }
 }
