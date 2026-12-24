@@ -1212,10 +1212,12 @@ type replayWriter struct {
 	*httptest.ResponseRecorder
 	at         int
 	onDelivery func()
+	onNext     func() // runs in the write of every later delivery; may be nil
 	slow       bool
 	stuck      bool
 
 	n       int
+	ids     []string // of every delivery written
 	after   []string // deliveries written after onDelivery returned
 	mu      sync.Mutex
 	last    time.Time
@@ -1242,8 +1244,13 @@ func (w *replayWriter) Write(p []byte) (int, error) {
 		return w.ResponseRecorder.Write(p)
 	}
 	w.n++
+	id, _, _ := strings.Cut(strings.TrimPrefix(string(p), "id: "), "\n")
+	w.ids = append(w.ids, id)
 	if w.n > w.at {
 		w.after = append(w.after, string(p))
+		if w.onNext != nil {
+			w.onNext()
+		}
 		if w.slow {
 			<-w.closing
 		}
@@ -1258,6 +1265,54 @@ func (w *replayWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// appendDeliveries appends n deliveries to peer's log, in one commit, without
+// waking its readers.
+func appendDeliveries(env *testhub.Env, peer string, n int, text string) error {
+	ctx := context.Background()
+	return env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+		for range n {
+			d := envelope.Delivery{Recipient: peer, Message: envelope.Message{Content: envelope.Content{Text: text}}}
+			if _, err := env.Hub.Log.Append(ctx, tx, peer, "delivery", env.Now.Now(), d); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// deliveryIDs are the cursors of every delivery in peer's log, oldest first.
+func deliveryIDs(t *testing.T, env *testhub.Env, peer string) []string {
+	t.Helper()
+	rows, err := env.Hub.DB.Query(`SELECT seq FROM events WHERE owner = ? AND type = 'delivery' ORDER BY seq`, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		c := eventlog.Cursor{Epoch: env.Hub.Log.Epoch()}
+		if err := rows.Scan(&c.Seq); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, c.String())
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// wantNoGap fails unless got is an unbroken start of log. A client resumes from
+// the last id it has, so it never gets an event missing before that one.
+func wantNoGap(t *testing.T, got, log []string) {
+	t.Helper()
+	for i, id := range got {
+		if i >= len(log) || id != log[i] {
+			t.Fatalf("event %d received is %s, want %s: the client resumes after %s and never gets what it skipped", i, id, log[min(i, len(log)-1)], got[len(got)-1])
+		}
+	}
 }
 
 // A replay ends with the credential or the owners it was opened for, on the
@@ -1296,18 +1351,7 @@ func TestSSEReplayEndsWithItsCredential(t *testing.T) {
 			} else {
 				b, secret = env.NewPeer("session", "b")
 			}
-			appendN := func(n int, text string) error {
-				return env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
-					for range n {
-						d := envelope.Delivery{Recipient: b, Message: envelope.Message{Content: envelope.Content{Text: text}}}
-						if _, err := env.Hub.Log.Append(ctx, tx, b, "delivery", env.Now.Now(), d); err != nil {
-							return err
-						}
-					}
-					return nil
-				})
-			}
-			if err := appendN(backlog, "backlog"); err != nil {
+			if err := appendDeliveries(env, b, backlog, "backlog"); err != nil {
 				t.Fatal(err)
 			}
 			w := &replayWriter{ResponseRecorder: httptest.NewRecorder(), at: tc.at, slow: tc.slow, stuck: tc.stuck, closing: make(chan struct{})}
@@ -1315,7 +1359,7 @@ func TestSSEReplayEndsWithItsCredential(t *testing.T) {
 				if err := tc.change(env, b); err != nil {
 					t.Error(err)
 				}
-				if err := appendN(1, "after the change"); err != nil {
+				if err := appendDeliveries(env, b, 1, "after the change"); err != nil {
 					t.Error(err)
 				}
 				env.Hub.Log.Notify(b)
@@ -1349,7 +1393,57 @@ func TestSSEReplayEndsWithItsCredential(t *testing.T) {
 					t.Fatal("an event newer than the change went out")
 				}
 			}
+			wantNoGap(t, w.ids, deliveryIDs(t, env, b))
 		})
+	}
+}
+
+// One client replays a backlog while its credential is rotated again and again,
+// and carries on from the last id it received with each new one. It keeps
+// reading, so its writer is busy when the hub drops what is still queued.
+func TestSSERotationsLeaveNoGap(t *testing.T) {
+	const backlog, at = 1500, 5
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := testhub.Start(t)
+	b, secret := env.NewPeer("session", "b")
+	if err := appendDeliveries(env, b, backlog, "backlog"); err != nil {
+		t.Fatal(err)
+	}
+	log := deliveryIDs(t, env, b)
+	h := httpapi.New(httpapi.Deps{Hub: env.Hub, Heartbeat: time.Hour})
+	var got []string
+	after := zeroCursor(env)
+	for round := 0; len(got)+at+httpapi.SSEBuffer+2 < backlog; round++ {
+		next, spin := "", 50.0
+		var work atomic.Int64
+		w := &replayWriter{ResponseRecorder: httptest.NewRecorder(), at: at, closing: make(chan struct{})}
+		w.onDelivery = func() {
+			var err error
+			if next, err = env.Hub.RotatePeer(ctx, b); err != nil {
+				t.Error(err)
+			}
+		}
+		w.onNext = func() {
+			// Each frame takes a little longer than the last, so that on a fast
+			// machine as on a slow one the client is still reading when the hub
+			// has checked the credential. Counted, since a clock can stand still.
+			for range int(spin) {
+				work.Add(1)
+			}
+			spin *= 1.1
+		}
+		req := httptest.NewRequest("GET", "/v1/events", nil).WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Last-Event-ID", after)
+		h.ServeHTTP(w, req)
+		if ctx.Err() != nil || w.n < at || next == "" {
+			t.Fatalf("round %d: %d deliveries, context %v; want the rotation to end the stream", round, w.n, ctx.Err())
+		}
+		got = append(got, w.ids...)
+		wantNoGap(t, got, log)
+		secret, after = next, got[len(got)-1]
 	}
 }
 

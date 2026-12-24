@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -126,6 +127,82 @@ func TestSSESendWaitsForRoomAndHonoursCtx(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("send ignored ctx cancellation")
+	}
+}
+
+// heldWriter holds its first write until release is closed.
+type heldWriter struct {
+	*httptest.ResponseRecorder
+	held    chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *heldWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.held); <-w.release })
+	return w.ResponseRecorder.Write(p)
+}
+
+// Once the queued frames are dropped, the client gets the frame being written
+// and none that was queued behind it, before or after the drop: a later frame
+// without the earlier ones would be a gap that a resume never fills. The final
+// frame of a restart carries no id, and still goes out.
+func TestSSEDropQueuedLeavesNoGap(t *testing.T) {
+	ctx := context.Background()
+	w := &heldWriter{ResponseRecorder: httptest.NewRecorder(), held: make(chan struct{}), release: make(chan struct{})}
+	c := startSSE(w, 10*time.Second)
+	frame := func(i int) []byte { return fmt.Appendf(nil, "id: e1.%d\ndata:\n\n", i) }
+	queue := func(from, to int) {
+		for i := from; i <= to; i++ {
+			if !c.send(ctx, frame(i)) {
+				t.Fatalf("frame %d refused", i)
+			}
+		}
+	}
+	queue(1, 1)
+	<-w.held
+	queue(2, sseBuffer/2)
+	c.dropQueued()
+	queue(sseBuffer/2+1, sseBuffer)
+	close(w.release)
+	final := "event: hub_restarting\n\n"
+	c.finish([]byte(final), 10*time.Second)
+	if got, want := w.Body.String(), string(frame(1))+final; got != want {
+		t.Fatalf("written = %q, want %q", got, want)
+	}
+}
+
+// The same with a writer that starts taking frames again while they are being
+// dropped. What it writes is then up to timing, but it is the start of the queue.
+func TestSSEDropQueuedUnderABusyWriter(t *testing.T) {
+	ctx := context.Background()
+	var queued strings.Builder
+	frames := make([][]byte, sseBuffer+1)
+	for i := range frames {
+		frames[i] = fmt.Appendf(nil, "id: e1.%d\ndata:\n\n", i+1)
+		queued.Write(frames[i])
+	}
+	var work atomic.Int64
+	for trial := range 3000 {
+		w := &heldWriter{ResponseRecorder: httptest.NewRecorder(), held: make(chan struct{}), release: make(chan struct{})}
+		c := startSSE(w, 10*time.Second)
+		for i, f := range frames {
+			if !c.send(ctx, f) {
+				t.Fatalf("trial %d: frame %d refused", trial, i+1)
+			}
+			if i == 0 {
+				<-w.held // so that all the others fit in the queue
+			}
+		}
+		close(w.release)
+		for range 10 * (trial % 100) { // meet the writer at different frames
+			work.Add(1)
+		}
+		c.dropQueued()
+		c.finish(nil, 10*time.Second)
+		if got := w.Body.String(); !strings.HasPrefix(queued.String(), got) {
+			t.Fatalf("trial %d: written = %q, want an unbroken start of the queue", trial, got)
+		}
 	}
 }
 

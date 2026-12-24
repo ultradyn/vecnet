@@ -390,7 +390,7 @@ func (s *server) streamSSE(w http.ResponseWriter, r *http.Request, prn string, o
 	// cancel ctx during the check, so ctx is read after it.
 	defer func() {
 		if !alive(ctx) && ctx.Err() == nil {
-			dropQueued(conn)
+			conn.dropQueued()
 		}
 	}()
 	// arm registers a wakeup and then checks that the stream may go on, in that
@@ -483,18 +483,6 @@ func (s *server) sseTail(ctx context.Context, conn *sseConn, owners []string, cu
 		return true
 	case <-tick:
 		return conn.send(ctx, []byte(": hb\n\n"))
-	}
-}
-
-// dropQueued discards the frames the writer has not taken yet. Only the
-// producer may call it, and before the connection is closed.
-func dropQueued(conn *sseConn) {
-	for {
-		select {
-		case <-conn.frames:
-		default:
-			return
-		}
 	}
 }
 
