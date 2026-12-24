@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -1391,6 +1392,27 @@ func TestSaveFileNameSafe(t *testing.T) {
 			t.Fatalf("cwd holds %q", got)
 		}
 	})
+	// The hub allows 255 characters, and file systems 255 bytes.
+	for _, tc := range []struct{ name, remote, first, second string }{
+		{"a long CJK name", strings.Repeat("字", 100) + ".txt", strings.Repeat("字", 83) + ".txt", strings.Repeat("字", 82) + " (1).txt"},
+		{"a name with no room for a number", strings.Repeat("n", 251) + ".txt", strings.Repeat("n", 251) + ".txt", strings.Repeat("n", 247) + " (1).txt"},
+		{"a name that is nearly all extension", "a." + strings.Repeat("字", 100), "a." + strings.Repeat("字", 84), "a." + strings.Repeat("字", 83) + " (1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, m, p := saved(t, tc.remote)
+			for i, want := range []string{tc.first, tc.second} {
+				m.toast = toast{}
+				p.press("s")
+				p.until("the result", func() bool { return m.toast.text != "" })
+				if m.toast.text != "saved as "+want {
+					t.Fatalf("save %d: %q, want %q", i+1, m.toast.text, want)
+				}
+				if data, err := os.ReadFile(filepath.Join(dir, want)); err != nil || string(data) != "contents" {
+					t.Fatalf("read %q, %v", data, err)
+				}
+			}
+		})
+	}
 	t.Run("a dangling link is not followed", func(t *testing.T) {
 		dir, m, p := saved(t, "link")
 		target := filepath.Join(filepath.Dir(dir), "outside")
@@ -1478,6 +1500,39 @@ func TestSaveFileNameSafe(t *testing.T) {
 			t.Fatalf("cwd holds %q", got)
 		}
 	})
+}
+
+func TestChatSaveAs(t *testing.T) {
+	long := strings.Repeat("e", 40)
+	for _, tc := range []struct {
+		base string
+		n    int
+		want string
+	}{
+		// What fits is left alone, a long extension included.
+		{"report.txt", 0, "report.txt"},
+		{"report.txt", 2, "report (2).txt"},
+		{".profile", 1, ".profile (1)"},
+		{"a." + long, 1, "a (1)." + long},
+		{"dots...  .txt", 0, "dots...  .txt"},
+		{strings.Repeat("n", 255), 0, strings.Repeat("n", 255)},
+		// What does not fit loses the end of its stem, on a whole character.
+		{strings.Repeat("n", 256), 0, strings.Repeat("n", 255)},
+		{strings.Repeat("n", 255), 10, strings.Repeat("n", 250) + " (10)"},
+		{"x" + strings.Repeat("😀", 70), 0, "x" + strings.Repeat("😀", 63)},
+		{strings.Repeat("n", 230) + "." + long, 0, strings.Repeat("n", 230) + "." + long[:24]},
+		// A cut must not leave a name Windows refuses.
+		{strings.Repeat("n", 200) + strings.Repeat(". ", 40) + ".txt", 0, strings.Repeat("n", 200) + ".txt"},
+		{strings.Repeat(" ", 300) + ".txt", 1, "_ (1).txt"},
+	} {
+		got := chatSaveAs(tc.base, tc.n)
+		if got != tc.want {
+			t.Errorf("chatSaveAs(%q, %d) = %q, want %q", tc.base, tc.n, got, tc.want)
+		}
+		if len(got) > chatSaveNameMax || !utf8.ValidString(got) || !filepath.IsLocal(got) {
+			t.Errorf("chatSaveAs(%q, %d) = %q: %d bytes, or not a usable name", tc.base, tc.n, got, len(got))
+		}
+	}
 }
 
 func TestMsgCommand(t *testing.T) {

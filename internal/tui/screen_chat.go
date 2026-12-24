@@ -41,6 +41,11 @@ const (
 	chatSpillAt   = 4096     // bytes a message holds before the hub spills it
 	chatSaveTries = 1000
 
+	// chatSaveNameMax is the bytes a saved file's name may take: the limit of
+	// Linux file systems, and never over the 255 UTF-16 units of Windows.
+	chatSaveNameMax = 255
+	chatSaveExtMax  = 32 // bytes; past this the end of a name is not an extension
+
 	chatSpillMeta = "vecnet.spilled"
 	chatSpillName = "message.md"
 
@@ -1526,19 +1531,44 @@ func chatSaveName(name, sha string) string {
 	return base
 }
 
-// chatWrite creates base, or `base (n).ext` when that exists. O_EXCL makes
-// never-overwrite hold against a race and a planted link alike.
-func chatWrite(base string, data []byte) (string, error) {
+// chatSaveAs is base, or `stem (n).ext` for n above 0. A name over
+// chatSaveNameMax bytes loses the end of its stem; any other is left alone.
+func chatSaveAs(base string, n int) string {
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	if stem == "" {
 		stem, ext = base, ""
 	}
+	number := ""
+	if n > 0 {
+		number = fmt.Sprintf(" (%d)", n)
+	}
+	if name := stem + number + ext; len(name) <= chatSaveNameMax {
+		return name
+	}
+	if len(ext) > chatSaveExtMax {
+		stem, ext = base, ""
+	}
+	cut := min(chatSaveNameMax-len(number)-len(ext), len(stem))
+	for cut < len(stem) && !utf8.RuneStart(stem[cut]) {
+		cut--
+	}
+	// Windows refuses a trailing dot or space, and the cut can also bare a
+	// device name such as NUL.
+	stem = strings.TrimRight(stem[:cut], ". ")
+	name := stem + number + ext
+	if stem == "" || !filepath.IsLocal(name) {
+		return "_" + name
+	}
+	return name
+}
+
+// chatWrite creates base, or `base (n).ext` when that exists, as chatSaveAs
+// spells them. O_EXCL makes never-overwrite hold against a race and a planted
+// link alike.
+func chatWrite(base string, data []byte) (string, error) {
 	for n := range chatSaveTries {
-		name := base
-		if n > 0 {
-			name = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		}
+		name := chatSaveAs(base, n)
 		f, err := platform.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if errors.Is(err, fs.ErrExist) {
 			continue

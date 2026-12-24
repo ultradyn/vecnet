@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +36,17 @@ func TestChatSaveWindowsNames(t *testing.T) {
 				t.Fatalf("save did not create one ordinary file: %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func TestChatSaveWindowsCutNames(t *testing.T) {
+	for _, tc := range []struct{ base, want string }{
+		{"NUL" + strings.Repeat(" ", 300) + "x", "_NUL"},
+		{strings.Repeat("字", 100) + ".txt", strings.Repeat("字", 83) + ".txt"},
+	} {
+		t.Chdir(t.TempDir())
+		if got, err := chatWrite(tc.base, []byte("contents")); err != nil || got != tc.want {
+			t.Errorf("chatWrite(%q) = %q, %v, want %q", tc.base, got, err, tc.want)
+		}
 	}
 }
