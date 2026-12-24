@@ -318,6 +318,94 @@ func TestInboxEmpty(t *testing.T) {
 	}
 }
 
+// An inbox that did not load must not read as one with nothing in it.
+func TestInboxLoadFails(t *testing.T) {
+	boom := &opclient.Error{Status: 500, Code: "internal", Message: "zz-boom\x1b[2J"}
+	sizes := [][2]int{{140, 42}, {80, 24}}
+	claims := []string{"nothing waiting on you", " 0 items", " 0 unread", "apr 0", "dlq 0"}
+	t.Run("the first load", func(t *testing.T) {
+		for _, conn := range []string{ConnConnecting, ConnLive} {
+			f := inboxSeed()
+			f.fail("Inbox", boom)
+			clock := newClock()
+			m, p := inboxLoaded(t, f, clock)
+			m.Conn = conn
+			clock.advance(toastBad + time.Second) // a toast must not be the only sign
+			p.send(tickMsg{})
+			for _, size := range sizes {
+				frame := plainAt(t, m, size[0], size[1])
+				assertFrame(t, frame, size[0], size[1])
+				wantFrame(t, frame, "inbox load failed", "zz-boom")
+				refuseFrame(t, frame, append(claims, "showing the last data", "\x1b")...)
+			}
+			// At 80 columns the header has no room for the counts.
+			wantFrame(t, plainAt(t, m, 140, 42), "apr ?", "dlq ?")
+		}
+	})
+	// The hub can refuse the credential before the first reload is handled. No
+	// load runs then, so none has failed.
+	t.Run("never loaded", func(t *testing.T) {
+		for _, done := range []error{opclient.ErrUnauthorized, opclient.ErrDisabled} {
+			m := newTestModel(t, inboxSeed(), newClock())
+			p := newPump(t, m)
+			_ = m.Init() // not run, so that the tail ends first
+			p.send(tailDoneMsg{err: done})
+			p.send(reloadMsg{tags: []string{TagAll}})
+			if m.firstLoading() || m.Data.Errs["inbox"] != nil {
+				t.Fatalf("first load %v, error %v", m.first, m.Data.Errs["inbox"])
+			}
+			for _, size := range sizes {
+				frame := plainAt(t, m, size[0], size[1])
+				assertFrame(t, frame, size[0], size[1])
+				wantFrame(t, frame, "valid profile")
+				if n := strings.Count(frame, "inbox not loaded"); n != 2 {
+					t.Fatalf("%v: said %d times, want in the title and in the detail pane:\n%s", done, n, frame)
+				}
+				refuseFrame(t, frame, append(claims, "load failed")...)
+			}
+		}
+	})
+	t.Run("then loads", func(t *testing.T) {
+		f := inboxSeed()
+		f.fail("Inbox", boom)
+		m, p := inboxLoaded(t, f, newClock())
+		f.fail("Inbox", nil)
+		inboxReload(p, f)
+		frame := plainAt(t, m, 140, 42)
+		wantFrame(t, frame, "inbox 12 items", "apr 2", "dlq 3")
+		refuseFrame(t, frame, "load failed", "apr ?")
+	})
+	t.Run("a later load keeps the rows", func(t *testing.T) {
+		f := inboxSeed()
+		m, p := inboxLoaded(t, f, newClock())
+		before := plainAt(t, m, 80, 24)
+		f.fail("Inbox", boom)
+		inboxReload(p, f)
+		for _, size := range sizes {
+			frame := plainAt(t, m, size[0], size[1])
+			assertFrame(t, frame, size[0], size[1])
+			wantFrame(t, frame, "inbox load failed, showing the last data")
+			refuseFrame(t, frame, "apr ?")
+		}
+		wantFrame(t, plainAt(t, m, 140, 42), "inbox 12 items", "apr 2", "dlq 3")
+		// Every list row is where it was: only the title line may differ.
+		was, is := strings.Split(before, "\n"), strings.Split(plainAt(t, m, 80, 24), "\n")
+		if !slices.Equal(was[2:22], is[2:22]) {
+			t.Fatalf("rows changed:\n%s\n--- was ---\n%s", strings.Join(is, "\n"), before)
+		}
+	})
+	t.Run("a later load of an empty inbox", func(t *testing.T) {
+		f := inboxSeed()
+		f.inbox = opapi.Inbox{Now: f.inbox.Now, Me: f.inbox.Me}
+		m, p := inboxLoaded(t, f, newClock())
+		f.fail("Inbox", boom)
+		inboxReload(p, f)
+		frame := plainAt(t, m, 140, 42)
+		wantFrame(t, frame, "showing the last data", "inbox load failed: ", "zz-boom", "apr 0")
+		refuseFrame(t, frame, "nothing waiting on you")
+	})
+}
+
 func TestAnswerFlow(t *testing.T) {
 	t.Run("a,1 sends one Answer of option 0 and the item goes", func(t *testing.T) {
 		f := inboxSeed()
