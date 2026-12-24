@@ -457,6 +457,7 @@ func (c *Client) UploadWithProgress(ctx context.Context, r io.Reader, size int64
 		return envelope.Attachment{}, err
 	}
 	req.ContentLength = size
+	blobclient.LimitBodyReads(req)
 	req.Header.Set("Authorization", "Bearer "+c.secret)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", mediaType)
