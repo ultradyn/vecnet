@@ -92,6 +92,9 @@ func TestCanceledRequestIsNotANetworkError(t *testing.T) {
 			t.Run(fmt.Sprintf("http2=%v in body=%v", http2, inBody), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				// The hub stays silent until the client has returned. One that ended
+				// its response on the disconnect could still complete it in time.
+				returned := make(chan struct{})
 				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if inBody {
 						io.WriteString(w, `{"`)
@@ -99,7 +102,7 @@ func TestCanceledRequestIsNotANetworkError(t *testing.T) {
 					} else {
 						cancel()
 					}
-					<-r.Context().Done()
+					<-returned
 				}))
 				srv.EnableHTTP2 = http2
 				srv.StartTLS()
@@ -113,6 +116,7 @@ func TestCanceledRequestIsNotANetworkError(t *testing.T) {
 					return resp, err
 				})
 				err := c.do(ctx, http.MethodGet, "/v1/peers", nil, nil, nil)
+				close(returned)
 				var ne *netError
 				if !errors.Is(err, context.Canceled) || errors.As(err, &ne) {
 					t.Fatalf("error %T %v, want the bare cancellation", err, err)
