@@ -254,6 +254,9 @@ func (c *client) prefsCall(ctx context.Context, method, path, ifMatch string, bo
 	etag := resp.Header.Get("ETag")
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if requestCanceled(ctx, err) {
+			return "", context.Canceled
+		}
 		return "", &netError{err: err}
 	}
 	if out == nil {
