@@ -280,7 +280,7 @@ If startup reports `prefs_storage_unavailable`, preserve the DB and stop destruc
 | Subscriptions | `j`/`k` | Select row for details. |
 | Command line | Tab, Up/Down, Enter, Esc | Complete command names, browse history, run, cancel. Arguments split on whitespace; there is no shell quoting or execution. |
 
-Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER_PREFIX TEXT` (one unambiguous peer-id prefix, starts a thread). `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
+Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER TEXT` (starts a thread; `PEER` is a name, a peer id, or the start of either if only one peer matches). `PEER` is one word: address a peer whose name has a space by its peer id. A disabled or archived peer is reached only by its full peer id. `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
 
 ## Dashboard and administration
 
