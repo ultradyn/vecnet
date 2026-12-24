@@ -1,7 +1,7 @@
 // Inline image thumbnails for the thread, and a full-size viewer. The thread
-// rebuilds every message node on each update, so render() builds a fresh node
-// from the cache each time and onReady asks the thread to draw again; a node
-// handed out is never changed afterwards. The rules live in thumbs-model.js.
+// rebuilds a message when its content or a picture's state changes, so render()
+// builds a fresh node from the cache each time and onReady asks the thread to
+// draw again; a node handed out is never changed afterwards. The rules live in thumbs-model.js.
 import { h } from './dom.js';
 import { bytes, clean } from './format.js';
 import { createThumbCache } from './thumbs-model.js';
