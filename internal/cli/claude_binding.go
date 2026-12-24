@@ -690,6 +690,32 @@ func claudeSameProcess(a, b claudeRoot) bool {
 	return a.PID == b.PID && a.ProcessStart == b.ProcessStart && a.BootID == b.BootID
 }
 
+// claudeMakeRoom drops one row from a full registry: the oldest whose process
+// is provably gone, since nothing can be delivered to it and a resume simply
+// registers again. The canary holder keeps its row, because its owner is
+// expected back. The limit itself is shared with the delivery host, which
+// discards a larger snapshot.
+func claudeMakeRoom(doc *claudeBindingsFile) error {
+	if len(doc.Bindings) < claudeBindingsMax {
+		return nil
+	}
+	oldest := -1
+	for i, b := range doc.Bindings {
+		if slices.ContainsFunc(doc.Canary, func(c claudeScope) bool { return claudeSameRecipient(c, b.claudeScope) }) ||
+			!claudeProcessFenced(b.PID, b.ProcessStart, b.BootID) {
+			continue
+		}
+		if oldest < 0 || b.UpdatedAt.Before(doc.Bindings[oldest].UpdatedAt) {
+			oldest = i
+		}
+	}
+	if oldest < 0 {
+		return usageErr(fmt.Sprintf("claude registry is full: %d recipients are registered and none can be dropped; exit a Claude session that uses another profile, then try again", claudeBindingsMax))
+	}
+	doc.Bindings = slices.Delete(doc.Bindings, oldest, oldest+1)
+	return nil
+}
+
 // claudeRegisterTransition applies the ownership rules under the lock.
 // One active owner per exact recipient scope; resume, /clear, a changed hub
 // pin and a takeover from an exited owner are the only generation-changing
@@ -735,6 +761,9 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 		}
 	}
 	if existing < 0 {
+		if err := claudeMakeRoom(doc); err != nil {
+			return claudeBinding{}, "", err
+		}
 		generation, err := claudeGeneration()
 		if err != nil {
 			return claudeBinding{}, "", err

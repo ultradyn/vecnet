@@ -4,6 +4,8 @@ package cli
 // every platform.
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -45,5 +47,82 @@ func TestClaudeRegistrationTransitionAfterReboot(t *testing.T) {
 		if err != nil || transition != "replaced" || got.claudeRoot != root || got.Generation == row.Generation || doc.Bindings[0] != got {
 			t.Errorf("session %s after a reboot: %q %+v %v", session, transition, got, err)
 		}
+	}
+}
+
+// claudeFullDocument holds one row per slot, oldest last, and gives the
+// recipient in slot 9 the canary.
+func claudeFullDocument(t *testing.T) claudeBindingsFile {
+	t.Helper()
+	doc := claudeDocumentEmpty()
+	for i := range claudeBindingsMax {
+		row := claudeTransitionRow(t, fmt.Sprintf("peer_%026d", i+1), fmt.Sprintf("S%d", i), 4200+i)
+		row.UpdatedAt = row.UpdatedAt.Add(-time.Duration(i) * time.Hour)
+		doc.Bindings = append(doc.Bindings, row)
+	}
+	doc.Canary = append(doc.Canary, doc.Bindings[9].claudeScope)
+	if err := claudeDocumentValidate(doc); err != nil {
+		t.Fatalf("the full fixture is itself invalid: %v", err)
+	}
+	return doc
+}
+
+// A full registry makes room by dropping the oldest row whose process is
+// gone, and keeps live owners and the canary holder.
+func TestClaudeRegistrationFullRegistry(t *testing.T) {
+	newcomer := claudeTransitionRow(t, "peer_00000000000000000000000099", "NEW", 9999)
+	claim := func(doc *claudeBindingsFile) error {
+		_, _, err := claudeRegisterTransition(doc, newcomer.claudeScope, newcomer.claudeRoot, time.Now().UTC())
+		if err == nil {
+			err = claudeDocumentValidate(*doc)
+		}
+		return err
+	}
+	has := func(doc claudeBindingsFile, recipient string) bool {
+		for _, b := range doc.Bindings {
+			if b.Recipient == recipient {
+				return true
+			}
+		}
+		return false
+	}
+	const full = "claude registry is full"
+
+	if runtime.GOOS != "linux" {
+		doc := claudeFullDocument(t)
+		if err := claim(&doc); err == nil || !strings.Contains(err.Error(), full) || len(doc.Bindings) != claudeBindingsMax {
+			t.Fatalf("a full registry with no provably exited owner = %v, %d rows", err, len(doc.Bindings))
+		}
+		return
+	}
+
+	// The oldest row belongs to a live process, so the next oldest goes.
+	doc := claudeFullDocument(t)
+	last := &doc.Bindings[claudeBindingsMax-1]
+	last.PID, last.ProcessStart, last.BootID = os.Getpid(), procStart(os.Getpid()), claudeBootID()
+	live, evicted := last.Recipient, doc.Bindings[claudeBindingsMax-2].Recipient
+	if err := claim(&doc); err != nil {
+		t.Fatalf("a full registry with exited owners refused a new recipient: %v", err)
+	}
+	if len(doc.Bindings) != claudeBindingsMax || has(doc, evicted) || !has(doc, live) || !has(doc, newcomer.Recipient) {
+		t.Fatalf("the wrong row was dropped: %+v", doc.Bindings)
+	}
+
+	// Below the limit nothing is dropped.
+	doc = claudeFullDocument(t)
+	doc.Bindings = doc.Bindings[:claudeBindingsMax-1]
+	if err := claim(&doc); err != nil || len(doc.Bindings) != claudeBindingsMax {
+		t.Fatalf("a registry with room = %v, %d rows", err, len(doc.Bindings))
+	}
+
+	// Only the canary holder has exited: refuse, and change nothing.
+	doc = claudeFullDocument(t)
+	for i := range doc.Bindings {
+		if i != 9 {
+			doc.Bindings[i].PID, doc.Bindings[i].ProcessStart, doc.Bindings[i].BootID = os.Getpid(), procStart(os.Getpid()), claudeBootID()
+		}
+	}
+	if err := claim(&doc); err == nil || !strings.Contains(err.Error(), full) || !has(doc, doc.Canary[0].Recipient) || len(doc.Bindings) != claudeBindingsMax {
+		t.Fatalf("a registry of live owners and the canary holder = %v, %d rows", err, len(doc.Bindings))
 	}
 }

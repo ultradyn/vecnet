@@ -590,6 +590,29 @@ func TestClaudeRegistrationTakeoverKeepsOtherOwners(t *testing.T) {
 	f.assertPassive()
 }
 
+// The real SessionStart hook registers a new recipient on a machine whose
+// registry is full of sessions that have exited.
+func TestClaudeRegistrationHookMakesRoomInFullRegistry(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	doc := claudeFullDocument(t)
+	if err := f.app().writeClaudeBindingsDocument(doc); err != nil {
+		t.Fatal(err)
+	}
+	a := f.startTree("a")
+	a.sessionRecord(a.pid, "S1", a.socket)
+	a.hookRegister(t, "p", "S1", nil)
+	rows := f.storedRows(t)
+	if len(rows) != claudeBindingsMax {
+		t.Fatalf("expected %d rows, got %d", claudeBindingsMax, len(rows))
+	}
+	for _, b := range rows {
+		if b.Recipient == doc.Bindings[claudeBindingsMax-1].Recipient {
+			t.Fatal("the oldest exited owner kept its row")
+		}
+	}
+	f.assertPassive()
+}
+
 func TestClaudeRegistrationFencesResumeAndClear(t *testing.T) {
 	f := newClaudeRegFixture(t)
 	a := f.startTree("a")
