@@ -29,7 +29,11 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], hosted = {}, read 
       const page = hub.messages.slice(from, from + limit), more = from + limit < hub.messages.length;
       return copy({ messages: page, next_after: more ? page[page.length - 1].message_id : null, hosted_blobs: hub.hosted, blob_states: hub.states });
     },
-    matrix: async () => { hub.calls.matrix++; return copy({ recipients: [ME, B], rows: hub.messages.map(m => ({ message_id: m.message_id, created_at: m.created_at, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: null }); },
+    matrix: async (id, { limit, after }) => {
+      if (!after) hub.calls.matrix++;
+      const from = after ? hub.messages.findIndex(m => m.message_id === after) + 1 : 0, page = hub.messages.slice(from, from + limit), more = from + limit < hub.messages.length;
+      return copy({ recipients: [ME, B], rows: page.map(m => ({ message_id: m.message_id, created_at: m.created_at, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: more ? page[page.length - 1].message_id : null });
+    },
     thread: async () => { hub.calls.thread++; return copy({ row: row(), files: [], open_approvals: hub.approvals }); },
     peers: async () => copy({ peers: hub.peers }),
     myThreads: async () => copy({ threads: [row().thread] }),
@@ -1109,4 +1113,46 @@ test('a reply of files only that failed says on return that they must be attache
   assert.match(back.banner(), /files were not kept.*again/i);
   back.leave();
   assert.equal((await open()).banner(), '');
+});
+
+// ---------- A thread longer than the page loads ----------
+
+// Hub lines: the smallest nodes there are, since this draws ten thousand.
+const line = n => ({ message_id: 'msg_' + n, thread_id: THREAD, sender: 'hub', recipients: [ME], kind: 'message', priority: 'hold', created_at: at(n), content: { text: 'line ' + n } });
+const lines = n => Array.from({ length: n }, (_, i) => line(i + 1));
+const cutNote = v => { const last = v.list.lastElementChild; return last.className === 'empty cut' ? last.textContent : ''; };
+
+test('a thread cut at 10,000 messages says so, with the way to read on, and does not reply to an old message', async t => {
+  const v = await live(t, { messages: [msg(1), ...lines(10050).slice(1)] });
+  const last = v.list.lastElementChild;
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /^Newer messages are not loaded.*first 10,000 of 10,050 messages\./);
+  assert.match(cutNote(v), /vecnet thread thr_1 --after msg_10000$/);
+  assert.equal(v.root.querySelector('.to').hidden, true, 'an old message was picked to reply to');
+  // Live messages past the cut are counted, and cost no history request.
+  v.hub.messages.push(line(10051));
+  await v.say(arrival(line(10051)));
+  assert.deepEqual(v.costs().messages, []);
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /10,000 of 10,051/);
+  assert.equal(v.list.lastElementChild, last);
+  assert.equal(last.moves, 0);
+});
+
+test('a thread that grows past 10,000 messages while open is cut there, as a reload would show it', async t => {
+  const v = await live(t, { messages: lines(9999), sleep: turn });
+  assert.equal(cutNote(v), '');
+  v.hub.messages.push(line(10000));
+  await v.say(arrival(line(10000)));
+  assert.equal(v.list.children.length, 10000);
+  assert.equal(cutNote(v), '', 'every message is on the page');
+  // One the operator gets no event for: the next receipt's matrix is cut, and
+  // the detail with the total has not been read again.
+  v.hub.messages.push(silent(10001));
+  await v.say(on('receipt'));
+  assert.match(cutNote(v), /only the first 10,000 messages\./);
+  v.hub.messages.push(line(10002));
+  await v.say(arrival(line(10002)));
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /10,000 of 10,002 messages/);
 });

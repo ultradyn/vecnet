@@ -15,7 +15,7 @@ import { budgetBanner, budgetOut, canShowFull, clientLabel, clientSuspect, excer
 import { createReader, enough } from './thread-read.js';
 import { createThumbs } from './thumbs.js';
 
-const PAGE = 200, MAX_PAGES = 50, PIN_SLACK = 80;
+const PAGE = 200, MAX_MESSAGES = 10000, PIN_SLACK = 80;
 // Observer steps: every 5%, geometric below, so even a message hundreds of
 // views tall reports once it fills 60% of the view.
 const STEPS = [0, ...Array.from({ length: 13 }, (_, i) => 0.002 * 1.5 ** i), ...Array.from({ length: 20 }, (_, i) => (i + 1) / 20)];
@@ -43,10 +43,13 @@ function randKey() {
 // declared-only rule. states is every page's blob_states (R2 blob id ->
 // available/expired/purged/unavailable), the hub's projection on its clock.
 // Given an earlier result it fetches only what follows and adds that to it.
+// cut: the thread goes on past MAX_MESSAGES, where this stops.
 async function loadMessages(api, id, had) {
+  if (had && had.cut) return had;
   const messages = had ? [...had.messages] : [], states = new Map(had && had.states);
   let after = had && had.messages[had.messages.length - 1].message_id, hosted = had ? had.hosted && new Map(had.hosted) : new Map();
-  for (let i = 0; i < MAX_PAGES; i++) {
+  let cut = false;
+  while (!cut) {
     const page = await api.messages(id, { limit: PAGE, after });
     messages.push(...(page.messages || []));
     const bs = page.blob_states;
@@ -57,10 +60,12 @@ async function loadMessages(api, id, had) {
     } else {
       hosted = null;
     }
+    cut = messages.length > MAX_MESSAGES || (messages.length === MAX_MESSAGES && !!page.next_after);
     if (!page.next_after || !(page.messages || []).length) break;
     after = page.next_after;
   }
-  return had && messages.length === had.messages.length ? had : { messages, hosted, states };
+  if (messages.length > MAX_MESSAGES) messages.length = MAX_MESSAGES;
+  return had && !cut && messages.length === had.messages.length ? had : { messages, hosted, states, cut };
 }
 
 // r2Chip: an R2 attachment in a message. Never a thumbnail (its bytes are
@@ -75,13 +80,14 @@ function r2Chip(att, v) {
 }
 
 async function loadMatrix(api, id) {
-  const out = { recipients: [], rows: [] };
+  const out = { recipients: [], rows: [], cut: false };
   let after;
-  for (let i = 0; i < MAX_PAGES; i++) {
+  while (!out.cut) {
     const page = await api.matrix(id, { limit: PAGE, after });
     for (const r of page.recipients || []) if (!out.recipients.includes(r)) out.recipients.push(r);
     out.rows.push(...(page.rows || []));
     if (!page.next_after || !(page.rows || []).length) break;
+    out.cut = out.rows.length >= MAX_MESSAGES;
     after = page.next_after;
   }
   return out;
@@ -178,6 +184,7 @@ export function mount(root, ctx) {
   const summary = () => ((ctx.threads.get() || {}).threads || []).find(t => t.thread_id === threadId);
   const thread = () => { const d = detail.get(); return (d && d.row && d.row.thread) || summary() || null; };
   const msgs = () => (history.get() || {}).messages || [];
+  const cut = () => !!((history.get() || {}).cut || (matrix.get() || {}).cut);
   // hostedOf is the history page's word on one attachment: true, false, or
   // undefined when the hub did not say.
   const hostedOf = (msgId, sha) => {
@@ -690,6 +697,15 @@ export function mount(root, ctx) {
     return divider;
   }
 
+  // The end of a list that stops before the thread does.
+  const cutText = h('span'), cutCmd = h('code'), cutNote = h('div', { class: 'empty cut' }, h('b', { text: 'Newer messages are not loaded' }), cutText, cutCmd);
+  function cutLine(t, all) {
+    const n = x => x.toLocaleString('en-US'), of = t && t.message_count > all.length ? ' of ' + n(t.message_count) : '';
+    say(cutText, 'This page shows only the first ' + n(all.length) + of + ' messages. To read on, run ');
+    say(cutCmd, 'vecnet thread ' + threadId + ' --after ' + all[all.length - 1].message_id);
+    return cutNote;
+  }
+
   // The header's nodes, each replaced only when what it says changes. The
   // Archive button lives as long as the archived state it acts on, so a redraw
   // does not disarm it and a change of state does.
@@ -838,6 +854,7 @@ export function mount(root, ctx) {
         return id === S.divider ? [newDivider(), e.el] : [e.el];
       });
       kept = next;
+      if (cut() && all.length) want.push(cutLine(t, all));
       arrange(list, want);
       for (const [el, top] of scrolled) if (el) el.scrollTop = top;
       const again = keep && !f.isConnected && document.getElementById(keep.id);
@@ -877,8 +894,9 @@ export function mount(root, ctx) {
     S.pinned = el.scrollHeight - el.scrollTop - el.clientHeight < PIN_SLACK;
   }
 
-  // Pick a default on first load or if a selected message disappears. An
-  // explicit dismissal ('') survives reloads as well as renders.
+  // Pick a default on first load or if a selected message disappears, but not
+  // in a cut thread, whose last message here is an old one. An explicit
+  // dismissal ('') survives reloads as well as renders.
   let loaded;
   const onHistory = () => {
     if (history.get() === loaded && !news()) return;
@@ -888,7 +906,7 @@ export function mount(root, ctx) {
       // An unsent reply keeps the target it was sent with: a load (often the
       // event for that very send, which landed though its answer was lost)
       // must not re-pick it, or the retry would mint a new idempotency key.
-      if (!S.pending && (S.replyTo === null || (S.replyTo && !list.some(m => m.message_id === S.replyTo)))) S.replyTo = lastFromOther(list) || null;
+      if (!S.pending && (S.replyTo === null || (S.replyTo && !list.some(m => m.message_id === S.replyTo)))) S.replyTo = (!cut() && lastFromOther(list)) || null;
       collectRefs();
     }
     render();
