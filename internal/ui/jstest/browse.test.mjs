@@ -314,12 +314,25 @@ test('a rename redraws the names in the rows without a threads load', async () =
  await threadsPage(threadHub(3).threads, async p => {
   await p.store.settled();
   const person = id => inRow(p, id).tr.querySelectorAll('a')[1], row = inRow(p, 't1');
+  const words = row.tr.querySelectorAll('td')[4].childNodes[0]; assert.ok(words);
   row.act.focus(); row.act.on.click({}); await settle(p, 'peers');
   assert.equal(inRow(p, 't1').tr, row.tr, 'the same directory again redraws nothing'); assert.equal(row.act.textContent, 'Confirm archive');
+  assert.equal(row.tr.querySelectorAll('td')[4].childNodes[0], words, 'an age that reads the same is not written again');
   person('t1').focus(); names = { peer_a: 'Renamed' }; await settle(p, 'peers');
   assert.equal(p.calls.length, 1); assert.deepEqual(p.rows().map(r => r.querySelectorAll('a')[1].textContent), ['Renamed', 'Renamed', 'Renamed']);
   assert.equal(document.activeElement, person('t1'));
  }, { nameOf: id => names[id] || id });
+});
+test('a thread archived or unarchived elsewhere changes its chip and its button', async () => {
+ let row = threadRow('t0');
+ await threadsPage(async () => ({ threads: [row], next: null }), async p => {
+  await p.store.settled();
+  const shows = () => { const { tr, act } = inRow(p, 't0'); return [tr.querySelectorAll('td')[1].textContent.replace('Title t0', '').trim(), act.textContent]; };
+  assert.deepEqual(shows(), ['', 'Archive']);
+  for (const [extra, chip, button] of [[{ archived_at: '2026-11-15T01:01:00Z', archived_by: 'peer_me' }, 'archived', 'Unarchive'], [{ archived_at: '2026-11-15T01:01:00Z', archived_by: 'hub' }, 'archived · auto', 'Unarchive'], [{}, '', 'Archive']]) {
+   row = threadRow('t0', extra); await settle(p, 'threads'); assert.deepEqual(shows(), [chip, button]);
+  }
+ }, { query: new URLSearchParams('state=all') });
 });
 test('a control that a load disables or hides gets focus back, or the status line does', async () => {
  const hub = threadHub(100); let gate = null;

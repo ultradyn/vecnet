@@ -120,6 +120,20 @@ test('an audit button that its own press disables hands focus to one that still 
   });
 });
 
+test('the last Show more on the Peers page hands focus to the first row it brought', async () => {
+  await page(mountDash, { peerBrowse: true, replaceRoute() {} }, async ({ data, reload, at }) => {
+    data.peers = Array.from({ length: 120 }, (_, i) => peer('peer_' + String(i).padStart(3, '0'), 'p' + String(i).padStart(3, '0')));
+    await reload();
+    const more = at('#d-peers', 'button').find(b => b.textContent === 'Show more'), rows = () => at('#d-peers', 'tr').filter(r => r.getAttribute('data-row'));
+    assert.equal(rows().length, 50);
+    focus(more).on.click({}); assert.equal(rows().length, 100); assert.ok(document.activeElement === more, 'more to show: the button keeps it');
+    more.on.click({}); assert.equal(rows().length, 120); assert.equal(more.hidden, true);
+    // Not assert.equal: printing this many nodes takes gigabytes.
+    assert.ok(document.activeElement === rows()[100].querySelector('a'), 'the first new row has the focus');
+    let stopped = 0; more.on.keydown({ key: 'Enter', repeat: true, preventDefault() { stopped++; } }); assert.equal(stopped, 1, 'Enter held down must not follow the link');
+  });
+});
+
 test('a dashboard reload draws once for each answer', async () => {
   await page(mountDash, {}, async ({ reload, at }) => {
     const create = document.createElement; let drawn = 0;

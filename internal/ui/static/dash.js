@@ -255,7 +255,10 @@ export function mount(root, ctx) {
     selectFilter('Kind', 'kind', [['', 'All kinds'], ...['session', 'launcher', 'operator', 'dot', 'source', 'grokbot', 'openclaw', 'pagchat-bot'].map(v => [v, v])]),
     selectFilter('Presence', 'presence', [['', 'All presence'], ...['idle', 'working', 'blocked', 'offline', 'unknown', 'n/a'].map(v => [v, v])]),
     selectFilter('Sort peers', 'sort', [['recent', 'Recent activity'], ['name', 'Name']]));
-  const peerMore = h('button', { class: 'btn', text: 'Show more', onclick: () => { filters.limit += 50; render(); } });
+  const peerMore = h('button', { class: 'btn', text: 'Show more', onclick: () => { peerMoreAt = peerRows.size; filters.limit += 50; render(); }, onkeydown: pressOnce });
+  // Once every peer is shown, Show more hands over to the first row it brought.
+  let peerMoreAt = 0;
+  const peersFocus = el => (el === peerMore && peerTable.querySelector('tbody').children[peerMoreAt]?.querySelector('a')) || null;
   const peerFooter = h('a', { class: 'browse-footer', href: '#peers' });
   const peerEmpty = none('');
   function drawPeers(value, s) {
@@ -466,7 +469,7 @@ export function mount(root, ctx) {
     if (!audit.alive) return;
     renderCounters();
     renderOverview();
-    fill('peers', res.peers, 'Peers', drawPeers);
+    fill('peers', res.peers, 'Peers', drawPeers, peersFocus);
     renderActivity();
     const pv = res.principals.get();
     sections.principals.el.hidden = browse || !res.principals.error() && !principalRows(pv && pv.principals).length;

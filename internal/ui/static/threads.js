@@ -62,7 +62,7 @@ export function mount(root, ctx) {
     h('td', null, people.flatMap(([p, label], i) => [i ? ', ' : '', peerLink(p, label)])), h('td', { text: String(t.message_count || 0) }), age, h('td', null, confirmButton(r.archived_at ? 'Unarchive' : 'Archive', r.archived_at ? 'Confirm unarchive' : 'Confirm archive', () => act([id], !r.archived_at))));
    drawn.set(id, row = { key, tr, box, age });
   }
-  row.age.textContent = ago(r.last_message_at, ctx.store.hubNow());
+  setText(row.age, ago(r.last_message_at, ctx.store.hubNow()));
   return row.tr;
  }
  function render() {
