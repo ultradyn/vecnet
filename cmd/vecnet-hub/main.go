@@ -410,6 +410,10 @@ func hubConfigURL(flagName, raw string) error {
 // platform kills the process.
 const ShutdownGrace = 10 * time.Second
 
+// endStreamsGrace bounds the last reachability write, which follows
+// ShutdownGrace; the two together also stay below kill_timeout.
+const endStreamsGrace = 2 * time.Second
+
 type serveConfig struct {
 	Listen, DataDir, PublicURL, DevUIDir string
 	RelocatedTo                          string
@@ -617,6 +621,15 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		}
 	}
 
+	// On every way out: after the server has stopped, before the store closes.
+	defer func() {
+		endCtx, cancel := context.WithTimeout(context.Background(), endStreamsGrace)
+		defer cancel()
+		if err := h.EndStreams(endCtx); err != nil {
+			slog.Error("vecnet-hub: last reachability write", "err", err)
+		}
+	}()
+
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("vecnet-hub listening", "addr", addr, "public_url", publicURL)
@@ -641,6 +654,7 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// give them a moment to flush. Then close stop, which ends every other
 	// long-lived response (MCP streams), before Shutdown closes listeners
 	// and waits for handlers.
+	h.DrainStreams()
 	deps.Drain.Announce(cfg.RestartRetry)
 	deps.Drain.Wait(time.Second + 250*time.Millisecond)
 	closeStop()

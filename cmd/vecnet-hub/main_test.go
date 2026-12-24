@@ -285,6 +285,89 @@ func testRestartShutdown(t *testing.T, getenv func(string) string, extra []strin
 	}
 }
 
+// Shutdown closes every stream at once. The closing writes must not hold the
+// streams open, one disk sync or lock wait each, and the last_seen they carry
+// must still be stored before the hub exits: idle auto-archive reads it.
+func TestShutdownWritesStreamsTogetherAtTheEnd(t *testing.T) {
+	dir := t.TempDir()
+	h, db, err := openHub(dir, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ShutdownGrace+20*time.Second)
+	defer cancel()
+	secrets := map[string]string{}
+	for i := range 4 {
+		p, token, err := h.AddPeer(ctx, "session", fmt.Sprintf("reader%d", i), "")
+		if err == nil {
+			_, secrets[p], err = h.Auth.Enrol(ctx, token)
+		}
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	boot := bootHub(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dir}, noEnv)
+	ended := make(chan error, len(secrets))
+	for _, secret := range secrets {
+		req, _ := http.NewRequestWithContext(ctx, "GET", boot.base+"/v1/events?after=head", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Accept", "text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		go func() {
+			_, err := io.Copy(io.Discard, resp.Body)
+			ended <- err
+		}()
+	}
+
+	db, err = store.Open(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	lock, err := db.BeginTx(ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	stopping := time.Now().UTC().Truncate(time.Millisecond)
+	stopped := make(chan error, 1)
+	go func() { stopped <- boot.stop() }()
+	// A stream that waited for its write would last the 5 s busy timeout.
+	late := time.After(4 * time.Second)
+	for range secrets {
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Fatalf("stream end: %v", err)
+			}
+		case <-late:
+			t.Fatal("a stream stayed open while the database was locked")
+		}
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	for p := range secrets {
+		var reach, via, seen string
+		if err := db.QueryRow(`SELECT reachability, reach_via, last_seen FROM peers WHERE peer_id=?`, p).Scan(&reach, &via, &seen); err != nil {
+			t.Fatal(err)
+		}
+		at, err := envelope.ParseTime(seen)
+		if err != nil || reach != "reachable" || via != "call" || at.Before(stopping) {
+			t.Errorf("after shutdown: %s/%s last_seen %s (%v), want reachable/call at or after %s", reach, via, seen, err, envelope.FormatTime(stopping))
+		}
+	}
+}
+
 func TestRestartRetryFlag(t *testing.T) {
 	for _, value := range []string{"70000", "-1", "bad"} {
 		err := run(context.Background(), []string{"--restart-retry-ms", value}, io.Discard, noEnv)

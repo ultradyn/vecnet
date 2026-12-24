@@ -323,6 +323,9 @@ func (h *Hub) ObservePush(ctx context.Context, peerID string, accepted bool) {
 // queueReachLocked queues the observation of each peer it has to be written
 // for and returns those peers, for writeReach; h.reachMu held.
 func (h *Hub) queueReachLocked(peers []string, value, via string) (due []string) {
+	if len(peers) == 0 {
+		return nil
+	}
 	if h.reachUnwritten == nil {
 		h.reachUnwritten, h.reachStored = map[string]reachMark{}, map[string]reachMark{}
 	}
@@ -429,30 +432,63 @@ func (h *Hub) activePeers() map[string]bool {
 	return active
 }
 
-// StreamOpened marks peerID connected for the life of an open SSE stream;
-// pair every call with StreamClosed.
-func (h *Hub) StreamOpened(ctx context.Context, peerID string) {
+// StreamOpened marks peers, the owners of one SSE stream, connected for as
+// long as it is open; pair every call with StreamClosed. However many peers
+// there are, it makes one commit.
+func (h *Hub) StreamOpened(ctx context.Context, peers ...string) {
 	h.reachMu.Lock()
 	if h.streams == nil {
 		h.streams = map[string]int{}
 	}
-	h.streams[peerID]++
-	due := h.queueReachLocked([]string{peerID}, "connected", "call")
+	for _, p := range peers {
+		h.streams[p]++
+	}
+	h.streamsChanged(ctx, peers, "connected")
+}
+
+// StreamClosed ends one stream of peers. A peer it was the last stream of
+// falls back to reachable, as from an inbound call (it decays after
+// ReachabilityCallWindow); the others stay connected.
+func (h *Hub) StreamClosed(ctx context.Context, peers ...string) {
+	h.reachMu.Lock()
+	for _, p := range peers {
+		if h.streams[p] <= 1 {
+			delete(h.streams, p)
+		} else {
+			h.streams[p]--
+		}
+	}
+	h.streamsChanged(ctx, peers, "reachable")
+}
+
+// streamsChanged records value for peers after their stream counts changed.
+// It is entered with h.reachMu held and releases it.
+func (h *Hub) streamsChanged(ctx context.Context, peers []string, value string) {
+	due := h.queueReachLocked(peers, value, "call")
+	if h.draining {
+		due = nil // EndStreams writes them; until then the idle sweep skips them
+	}
 	h.reachMu.Unlock()
 	h.writeReach(ctx, due)
 }
 
-// StreamClosed ends one stream of peerID; when it was the last, the peer
-// falls back to reachable, as from an inbound call (it decays after
-// ReachabilityCallWindow).
-func (h *Hub) StreamClosed(ctx context.Context, peerID string) {
+// DrainStreams makes later stream openings and closings leave their write to
+// EndStreams, so a shutdown that ends every stream does not wait for the disk
+// once per stream. Call it before telling the streams to end.
+func (h *Hub) DrainStreams() {
 	h.reachMu.Lock()
-	if h.streams[peerID] <= 1 {
-		delete(h.streams, peerID)
-	} else {
-		h.streams[peerID]--
+	defer h.reachMu.Unlock()
+	h.draining = true
+}
+
+// EndStreams stores every connected peer as reachable, last seen now. It is
+// the hub's last reachability write, after the server has stopped: a restart
+// resets "connected" but cannot know when the streams ended, and the idle
+// sweep, the send warning and the call window all count from last_seen.
+func (h *Hub) EndStreams(ctx context.Context) error {
+	if _, err := h.DB.ExecContext(ctx,
+		`UPDATE peers SET reachability = 'reachable', reach_via = 'call', last_seen = ? WHERE reachability = 'connected'`, h.nowStr()); err != nil {
+		return fmt.Errorf("hub: end streams: %w", err)
 	}
-	due := h.queueReachLocked([]string{peerID}, "reachable", "call")
-	h.reachMu.Unlock()
-	h.writeReach(ctx, due)
+	return nil
 }

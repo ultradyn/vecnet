@@ -274,3 +274,65 @@ func waitReach(t *testing.T, env *testhub.Env, peer, value string) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// Closing one of two streams that share a peer leaves that peer connected.
+func TestStreamClosedKeepsPeersWithAnotherStream(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, _ := env.NewPeer("session", "a")
+	b, _ := env.NewPeer("session", "b")
+	env.Hub.StreamOpened(ctx, a, b)
+	env.Hub.StreamOpened(ctx, b)
+	env.Now.Advance(time.Minute)
+	env.Hub.StreamClosed(ctx, a, b)
+	wantStored(t, env, a, "reachable", "call", env.Now.Now(), "a after its only stream closed")
+	wantStored(t, env, b, "connected", "call", env.Now.Now(), "b with a stream left")
+	if n := env.Commits(t, func() {
+		env.Hub.StreamOpened(ctx)
+		env.Hub.StreamClosed(ctx)
+	}); n != 0 {
+		t.Errorf("a stream without owners made %d commits, want 0", n)
+	}
+}
+
+// While the hub drains, streams end without a commit each. Their peers stay
+// safe from the idle sweep until EndStreams stores when they were last seen.
+func TestDrainingStreamsAreWrittenOnce(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, _ := env.NewPeer("session", "a")
+	b, _ := env.NewPeer("session", "b")
+	still, _ := env.NewPeer("session", "still-open")
+	pushed, _ := env.NewPeer("session", "pushed")
+	for _, p := range []string{a, b, still} {
+		env.Hub.StreamOpened(ctx, p)
+	}
+	env.Hub.ObservePush(ctx, pushed, false)
+	env.Now.Advance(72 * time.Hour)
+	env.Hub.TouchReachability(ctx, pushed, "reachable")
+	env.Hub.ObservePush(ctx, pushed, false)
+	seen := env.Now.Now()
+
+	env.Hub.DrainStreams()
+	if n := env.Commits(t, func() {
+		env.Hub.StreamClosed(ctx, a)
+		env.Hub.StreamClosed(ctx, b)
+	}); n != 0 {
+		t.Errorf("two streams closing during a drain made %d commits, want 0", n)
+	}
+	if n, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); err != nil || n != 0 {
+		t.Fatalf("sweep during a drain archived %d (%v), want 0", n, err)
+	}
+	env.Now.Advance(time.Second)
+	if n := env.Commits(t, func() {
+		if err := env.Hub.EndStreams(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 1 {
+		t.Errorf("EndStreams made %d commits, want 1", n)
+	}
+	for _, p := range []string{a, b, still} {
+		wantStored(t, env, p, "reachable", "call", env.Now.Now(), "after EndStreams")
+	}
+	wantStored(t, env, pushed, "unreachable", "push", seen, "a peer without a stream")
+}
