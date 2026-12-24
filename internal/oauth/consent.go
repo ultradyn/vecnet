@@ -294,28 +294,35 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	shown := ""
-	if p != nil {
-		shown = p.Subject
-	}
-	sealed, err := s.seal(authRequest{
+	pg, err := s.consentForm(authRequest{
 		Purpose: purposeRequest, ClientID: clientID, RedirectURI: redirectURI, Scope: scope,
 		Challenge: q.Get("code_challenge"), Resource: s.resource(), State: state,
-		ExpiresMs: s.now().Add(requestTTL).UnixMilli(), Shown: shown,
-	})
+		ExpiresMs: s.now().Add(requestTTL).UnixMilli(),
+	}, c, p, "")
 	if err != nil {
 		serverError(w, err)
 		return
 	}
 	oauthReason(w, "consent_required")
-	pg := page{
-		ClientName: clientLabel(c), RedirectHost: redirectHost(redirectURI), Request: sealed, NeedCode: p == nil,
-		NewClient: p != nil && !p.approved(clientID),
-	}
-	if p != nil {
-		pg.PeerName, pg.PeerID = p.Name, p.PeerID
-	}
 	writePage(w, http.StatusOK, pg, redirectURI)
+}
+
+// consentForm is the one place a consent form is built, so that every page
+// offering Approve names the same things and carries the same warning. p is
+// the principal approving would use, nil for none; it is sealed into req, so a
+// later cookie cannot make this page approve a different peer. msg is the
+// error to show, if any.
+func (s *Server) consentForm(req authRequest, c *client, p *principal, msg string) (page, error) {
+	pg := page{ClientName: clientLabel(c), RedirectHost: redirectHost(req.RedirectURI), NeedCode: p == nil, Error: msg}
+	req.Shown = ""
+	if p != nil {
+		req.Shown = p.Subject
+		pg.PeerName, pg.PeerID = p.Name, p.PeerID
+		pg.NewClient = !p.approved(req.ClientID)
+	}
+	var err error
+	pg.Request, err = s.seal(req)
+	return pg, err
 }
 
 // postAuthorize is the consent form: deny, approve as a returning principal,
@@ -484,25 +491,16 @@ func (s *Server) refreshConsent(w http.ResponseWriter, r *http.Request, req auth
 		serverError(w, err)
 		return
 	}
-	req.Shown = ""
 	msg := "The peer this browser would approve changed. Enter a link code to continue."
 	if p != nil {
-		req.Shown = p.Subject
 		msg = "The peer this browser would approve changed. Review the peer shown above, then approve again."
 	}
-	sealed, err := s.seal(req)
+	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
 		serverError(w, err)
 		return
 	}
 	oauthReason(w, "consent_changed")
-	pg := page{
-		ClientName: clientLabel(c), RedirectHost: redirectHost(req.RedirectURI), Request: sealed,
-		NeedCode: p == nil, NewClient: p != nil && !p.approved(req.ClientID), Error: msg,
-	}
-	if p != nil {
-		pg.PeerName, pg.PeerID = p.Name, p.PeerID
-	}
 	writePage(w, http.StatusBadRequest, pg, req.RedirectURI)
 }
 
@@ -527,9 +525,8 @@ func (s *Server) lockedPage(w http.ResponseWriter, r *http.Request, req authRequ
 		"Too many wrong link codes were tried, so every link code was cancelled. Ask your operator for a new one.")
 }
 
-// formPage renders an error or retry consent form. The sealed subject is the
-// principal this response displays, and the original expiry is kept, so a
-// later cookie cannot make this page approve a different peer.
+// formPage renders an error or retry consent form for the principal the
+// browser's cookie names now. The original expiry is kept.
 func (s *Server) formPage(w http.ResponseWriter, r *http.Request, req authRequest, status int, msg string) {
 	c, err := s.storedClient(r.Context(), req.ClientID)
 	if err != nil {
@@ -541,21 +538,10 @@ func (s *Server) formPage(w http.ResponseWriter, r *http.Request, req authReques
 		serverError(w, err)
 		return
 	}
-	req.Shown = ""
-	if p != nil {
-		req.Shown = p.Subject
-	}
-	sealed, err := s.seal(req)
+	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
 		serverError(w, err)
 		return
-	}
-	pg := page{
-		ClientName: clientLabel(c), RedirectHost: redirectHost(req.RedirectURI), Request: sealed, NeedCode: p == nil,
-		Error: msg,
-	}
-	if p != nil {
-		pg.PeerName, pg.PeerID = p.Name, p.PeerID
 	}
 	writePage(w, status, pg, req.RedirectURI)
 }

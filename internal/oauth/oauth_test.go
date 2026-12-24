@@ -2151,17 +2151,43 @@ func TestCIMDFetchesCapped(t *testing.T) {
 func TestReturningPrincipalWarnedOfNewClient(t *testing.T) {
 	const warning = "You have not approved this application"
 	env := testhub.Start(t)
-	b, _, _ := login(t, env)
+	b, peer, _ := login(t, env)
 	if _, page := b.authorize(b.query(verifierB)); strings.Contains(page, warning) {
 		t.Fatalf("warned on the client it approved:\n%s", page)
 	}
 	c := &browser{t: t, env: env, client: register(t, env, chatgptRedirect), redirect: chatgptRedirect, cookie: b.cookie}
-	if _, page := c.authorize(c.query(verifierB)); !strings.Contains(page, warning) {
+	_, page := c.authorize(c.query(verifierB))
+	if !strings.Contains(page, warning) {
 		t.Fatalf("no warning for another client:\n%s", page)
 	}
+	// A wrong link code brings the form back, still able to approve the peer
+	// it names, so it still warns.
+	resp, retry := c.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(retry, "That link code is not valid.") || !strings.Contains(retry, peer) {
+		t.Fatalf("retry page: %d\n%s", resp.StatusCode, retry)
+	}
+	if !strings.Contains(retry, warning) {
+		t.Fatalf("no warning on the retry page:\n%s", retry)
+	}
+	// So does the page for a form that showed another peer.
+	first := &browser{t: t, env: env, client: c.client, redirect: chatgptRedirect}
+	_, page = first.authorize(first.query(verifierB))
+	first.cookie = b.cookie
+	resp, changed := first.consent(sealedRequest(t, page), "")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(changed, "The peer this browser would approve changed.") || !strings.Contains(changed, warning) {
+		t.Fatalf("refreshed page: %d\n%s", resp.StatusCode, changed)
+	}
+	_, page = b.authorize(b.query(verifierB))
+	if _, retry := b.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN"); strings.Contains(retry, warning) {
+		t.Fatalf("retry page warned on the client it approved:\n%s", retry)
+	}
 	n := newBrowser(t, env)
-	if _, page := n.authorize(n.query(verifierB)); strings.Contains(page, warning) {
+	_, page = n.authorize(n.query(verifierB))
+	if strings.Contains(page, warning) {
 		t.Fatalf("warned at a first login:\n%s", page)
+	}
+	if _, retry := n.consent(sealedRequest(t, page), "ABCD-EFGH-JKMN"); strings.Contains(retry, warning) {
+		t.Fatalf("retry page warned at a first login:\n%s", retry)
 	}
 }
 
