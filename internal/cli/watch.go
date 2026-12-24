@@ -386,6 +386,7 @@ type watcher struct {
 	stateDeniedTold       bool
 	heldPin               heldPin
 	heldPinTold           bool
+	pinsUnreadTold        bool   // cleared once the saved keys can be used again
 	initialized           bool   // names, notices and hook identity fetched from the current hub
 	announceMove          bool   // print the hub_moved line after the next verified connection
 	pin                   string // the key the current hub last proved ("" while unpinned)
@@ -618,7 +619,7 @@ func (w *watcher) run() error {
 			// Within the restart grace, failures neither grow the backoff nor
 			// switch to long-poll; they are reported like any outage.
 			failures = 0
-			w.outage.failed(errDetail(err))
+			w.attemptFailed(err)
 			if !w.pause(max(w.restartDelay, watchMinBackoff)) {
 				return nil
 			}
@@ -627,7 +628,7 @@ func (w *watcher) run() error {
 				failures = 0
 			}
 			failures++
-			w.outage.failed(errDetail(err))
+			w.attemptFailed(err)
 			if !w.pause(w.backoff(failures)) {
 				return nil
 			}
@@ -641,6 +642,15 @@ func errDetail(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// attemptFailed reports a failed connection attempt.
+func (w *watcher) attemptFailed(err error) {
+	if errors.Is(err, errPinsUnreadable) {
+		w.reachable() // the hub proved its key, and savePin has named the file
+		return
+	}
+	w.outage.failed(errDetail(err))
 }
 
 // Identity proofs are public and checked before any stream, replay or poll.
@@ -706,7 +716,11 @@ func (w *watcher) verifyConnection() error {
 		return nil
 	}
 	w.pin = doc.Pubkey
-	return w.savePin(name, p, expected, stored, doc.Pubkey)
+	err = w.savePin(name, p, expected, stored, doc.Pubkey)
+	if err == nil {
+		w.pinsUnreadTold = false
+	}
+	return err
 }
 
 // savePin stores the key that hub just proved, on first use or after an
@@ -749,33 +763,36 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 		w.heldPin = heldPin{}
 		return nil
 	}
+	path, e := pinsPath(w.a.getenv)
+	if e == nil {
+		_, e = readPins(path)
+	}
+	if e != nil && (stored == "" || !unwritable(err)) {
+		// A pin that cannot be read is not a missing one: do not trust anew.
+		var file *os.PathError
+		if errors.As(e, &file) {
+			e = file.Err
+		}
+		w.tellPin(&w.pinsUnreadTold, fmt.Sprintf("cannot read the saved hub keys in %s: %v; repair that file or its permissions, and the watch goes on", path, e))
+		return fmt.Errorf("%w: %v", errPinsUnreadable, e)
+	}
 	if !unwritable(err) {
 		return err
 	}
-	if stored == "" {
-		// A pin that cannot be read is not a missing one: do not trust anew.
-		path, e := pinsPath(w.a.getenv)
-		if e == nil {
-			_, e = readPins(path)
-		}
-		if e != nil {
-			w.tellPin(fmt.Sprintf("cannot read the saved hub keys: %v; the watch goes on when it can", e))
-			return e
-		}
-	}
 	w.heldPin = heldPin{hub: hub, key: key, stored: stored}
-	w.tellPin(fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
+	w.tellPin(&w.heldPinTold, fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
 	return nil
 }
 
-func (w *watcher) tellPin(text string) {
-	if !w.heldPinTold {
-		w.heldPinTold = true
+func (w *watcher) tellPin(told *bool, text string) {
+	if !*told {
+		*told = true
 		fmt.Fprintf(w.a.stderr, "vecnet: watch: %s\n", unbidi(flatten(text)))
 	}
 }
 
 var errPinsReadOnly = errors.New("pins read only")
+var errPinsUnreadable = errors.New("saved hub keys cannot be read")
 
 // adoptFollowed accepts a move another vecnet process already made for this
 // profile (Decision 6 rewrites every profile on the hub): the config names
@@ -1114,6 +1131,10 @@ func (w *watcher) backoff(failures int) time.Duration {
 func (w *watcher) live() {
 	w.hadLive = true
 	w.restartUntil = time.Time{}
+	w.reachable()
+}
+
+func (w *watcher) reachable() {
 	if !w.ackOutage {
 		w.outage.live()
 	}
@@ -1499,8 +1520,10 @@ func (w *watcher) retryDeferred() error {
 				if errors.As(err, &identityErr) {
 					return err
 				}
+				w.attemptFailed(err)
 				continue // identity/network uncertainty retains the envelope
 			}
+			w.reachable()
 		}
 		if normalizeHub(w.c.base) != d.hub {
 			return &relocationError{Code: "profile_changed", Reason: "monitor delivery belongs to the previous hub; re-run the command"}
