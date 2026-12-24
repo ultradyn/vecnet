@@ -721,3 +721,172 @@ test('the pump waits about retry_after_ms after a hint and does not grow the bac
   assert.deepEqual(h.sleeps, [4000, 800, 800, 800]);
   assert.deepEqual(h.calls.slice(1).map(c => c.after), ['e1.1', 'e1.1', 'e1.1', 'e1.1', 'e1.1', 'e1.1']);
 });
+
+// ---------- What an event reloads, and how often ----------
+
+const receipt = thread => ({ type: 'receipt', data: { thread_id: thread } });
+const reaction = thread => ({ type: 'reaction', data: { thread_id: thread } });
+// causesOf mounts a resource that records what each of its loads was told.
+function causesOf(h, tag, opts, load = async () => {}) {
+  const seen = [];
+  h.store.resource(tag, async causes => { seen.push([...(causes || [])].sort().join()); return load(seen.length); }, opts);
+  return seen;
+}
+
+test('a resource opts out of what cannot change it; the others on its tag still reload', async () => {
+  const h = hub([{ events: [receipt('thr_1')], next_cursor: 'e1.1' }, { events: [delivery('thr_1')], next_cursor: 'e1.2' }]);
+  const plain = causesOf(h, 'thread:thr_1');
+  const history = causesOf(h, 'thread:thr_1', { ignore: ['receipt', 'ack'] });
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(plain, ['receipt', 'delivery', 'ack']);
+  assert.deepEqual(history, ['delivery']);
+  // Opting out is about events: a reload the page asks for reaches everything.
+  h.store.invalidate('thread:thr_1');
+  await h.store.settled();
+  assert.deepEqual(history, ['delivery', 'reload']);
+});
+
+test('an afterAck resource takes a delivery once, from the reload after its ack', async () => {
+  const order = [];
+  // The second poll answers once the reload after the first ack has landed.
+  const later = async () => { await h.store.settled(); return { events: [receipt('thr_1')], next_cursor: 'e1.2' }; };
+  const h = hub([{ events: [receipt('thr_1'), delivery('thr_1')], next_cursor: 'e1.1' }, later], {
+    onAck: cursor => { order.push('ack ' + cursor); },
+  });
+  h.store.resource('thread:thr_1', async () => { order.push('matrix'); }, { afterAck: true });
+  h.store.resource('thread:thr_1', async () => { order.push('history'); }, { ignore: ['receipt', 'ack'] });
+  await h.run();
+  await h.store.settled();
+  // The history the delivery is shown in still loads before the ack.
+  assert.deepEqual(order, ['history', 'ack e1.1', 'matrix', 'matrix', 'ack e1.2']);
+});
+
+test('an afterAck resource does not wait for an ack the hub refuses', async () => {
+  let refuse = true;
+  const h = hub([{ events: [delivery('thr_1')], next_cursor: 'e1.1' }, { events: [], next_cursor: 'e1.1' }, { events: [delivery('thr_2')], next_cursor: 'e1.2' }], {
+    onAck: () => { if (refuse) { refuse = false; throw new APIError(422, 'invalid_value', 'no'); } },
+  });
+  let loads = 0;
+  h.store.resource('thread:thr_1', async () => { loads++; }, { afterAck: true });
+  await h.run();
+  await h.store.settled();
+  // Once for the refusal, once for the ack that covers thr_1 after all.
+  assert.equal(loads, 2);
+  assert.deepEqual(h.acks, ['e1.2']);
+});
+
+// lateLoads runs one delivery into thr_1 and lists, in order, the acks, the
+// loads of an afterAck resource and the polls. acks and loads name the errors
+// the first few of each get; other is a second resource in the batch.
+async function lateLoads({ acks = [], loads = [], other = async () => {} }) {
+  const order = [];
+  const step = (what, errs) => { const e = errs.shift(); order.push(what + (e ? ' ' + e.status : '')); if (e) throw e; };
+  const h = hub([{ events: [delivery('thr_1')], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], {
+    // The fake sleep takes no time; a real backoff outlasts the load before it.
+    onAck: async () => { await h.store.settled(); step('ack', acks); },
+  });
+  const conns = [];
+  h.store.onConn(c => conns.push(c));
+  h.store.resource('inbox', other);
+  h.store.resource('thread:thr_1', async () => step('load', loads), { afterAck: true });
+  await h.run();
+  await h.store.settled();
+  return { order, conns, sleeps: h.sleeps };
+}
+const e503 = () => new APIError(503, 'unavailable', 'busy');
+
+// The batch is acked by then and the next poll may park for WAIT seconds, so
+// nothing but the pump itself would ask again.
+test('a load after the ack that fails is retried before the next poll, and the stream stays live', async () => {
+  const { order, conns, sleeps } = await lateLoads({ loads: [e503(), e503()] });
+  assert.deepEqual(order, ['ack', 'load 503', 'load 503', 'load', 'poll']);
+  assert.deepEqual(sleeps, [1000, 2000]);
+  assert.deepEqual(conns, ['live', 'stopped']);
+});
+
+test('a load after the ack that the hub refuses does not hold the next poll', async () => {
+  const { order, sleeps } = await lateLoads({ loads: [new APIError(404, 'not_found', 'gone')] });
+  assert.deepEqual(order.slice(0, 3), ['ack', 'load 404', 'poll']);
+  assert.deepEqual(sleeps, []);
+});
+
+test('while an ack keeps failing an afterAck resource loads without it, once, and again when it is paid', async () => {
+  const { order, sleeps } = await lateLoads({ acks: [e503(), e503(), e503()] });
+  assert.deepEqual(order, ['ack 503', 'load', 'ack 503', 'ack 503', 'ack', 'load', 'poll']);
+  assert.deepEqual(sleeps, [1000, 2000, 4000]);
+});
+
+test('an ack the hub refuses does not leave the load that failed after it unretried', async () => {
+  const { order } = await lateLoads({ acks: [new APIError(422, 'invalid_value', 'no')], loads: [e503()] });
+  assert.deepEqual(order, ['ack 422', 'load 503', 'load', 'poll']);
+});
+
+test('a batch that waits for another snapshot shows its afterAck resource meanwhile', async () => {
+  let fails = 3;
+  const { order, conns } = await lateLoads({ other: async () => { if (fails-- > 0) throw e503(); } });
+  assert.deepEqual(order, ['load', 'ack', 'load', 'poll']);
+  assert.deepEqual(conns, ['live', 'stopped']);
+});
+
+// A loader may ask for a resource that ignored the event, as the thread's
+// matrix does for its history. Nothing else would retry that load.
+test('a load that another resource asked for is retried with the batch, before its ack or the next poll', async () => {
+  const refused = new APIError(422, 'invalid_value', 'no');
+  for (const [ev, want, no] of [
+    [receipt('thr_1'), ['matrix', 'history 503', 'history', 'ack', 'poll']],
+    [delivery('thr_1'), ['history', 'ack', 'matrix', 'history 503', 'history', 'poll']],
+    [delivery('thr_1'), ['history', 'ack', 'matrix', 'history 503', 'history', 'poll'], refused],
+  ]) {
+    const order = [];
+    let bad = 0;
+    const h = hub([{ events: [ev], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], { onAck: () => { order.push('ack'); if (no) throw no; } });
+    const history = h.store.resource('thread:thr_1', async () => { if (bad-- > 0) { order.push('history 503'); throw e503(); } order.push('history'); }, { ignore: ['receipt', 'ack'] });
+    h.store.resource('thread:thr_1', async () => { order.push('matrix'); bad = 1; history.reload('delivery'); }, { afterAck: true });
+    await h.run();
+    await h.store.settled();
+    assert.deepEqual(order.slice(0, want.length), want, ev.type + (no ? ', ack refused' : ''));
+  }
+});
+
+test('a load is told everything since the last good one, failures and outages included', async () => {
+  const h = hub([
+    { events: [reaction('thr_1')], next_cursor: 'e1.1' },
+    { events: [delivery('thr_1')], next_cursor: 'e1.2' },
+    new APIError(503, 'unavailable', 'restarting'),
+    { events: [], next_cursor: 'e1.2' },
+    { events: [delivery('thr_1')], next_cursor: 'e1.3' },
+    { events: [delivery('thr_1')], next_cursor: 'e1.4' },
+    new APIError(409, 'cursor_purged', 'purged', { oldest_cursor: 'e2.1' }),
+  ]);
+  // A 404 does not hold the ack, so the next batch arrives with it unmended.
+  const seen = causesOf(h, 'thread:thr_1', { ignore: ['ack'] }, n => { if (n === 1) throw new APIError(404, 'not_found', 'gone'); });
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(seen, [
+    'reaction',
+    'delivery,reaction,reload', // the next answered poll also retries what failed
+    'delivery,reconnect', // the outage itself reloaded nothing
+    'delivery',
+    'reload',
+  ]);
+});
+
+test('after receipts alone the next poll waits, so a burst shares a reload; other batches have no gap', async () => {
+  const gaps = [];
+  for (const events of [[receipt('thr_1')], [receipt('thr_1'), receipt('thr_1')], [receipt('thr_1'), delivery('thr_1')], [reaction('thr_1')]]) {
+    const h = hub([{ events, next_cursor: 'e1.1' }, { events: [], next_cursor: 'e1.1' }]);
+    const at = [];
+    const { events: poll, ack } = h.api;
+    h.api.events = args => { at.push('poll ' + h.sleeps.length); return poll(args); };
+    h.api.ack = c => { at.push('ack ' + h.sleeps.length); return ack(c); };
+    await h.run();
+    gaps.push([h.sleeps.join(), at.slice(0, 3).join()]);
+  }
+  // The gap comes after the reload and the ack, before the next poll: whatever
+  // arrives meanwhile is one batch.
+  assert.deepEqual(gaps, [
+    ['250', 'poll 0,ack 0,poll 1'], ['250', 'poll 0,ack 0,poll 1'],
+    ['', 'poll 0,ack 0,poll 0'], ['', 'poll 0,ack 0,poll 0'],
+  ]);
+});
