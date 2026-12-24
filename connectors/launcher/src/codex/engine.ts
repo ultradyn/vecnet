@@ -55,6 +55,8 @@ const timeout = 5000, blockedMs = 600_000;
 const overloaded = -32001;
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
+/** Go could not settle a receipt. The proof is kept, with a retry of its own. */
+class SettlementDeferred extends Error {}
 
 // A full history page can be 64 MiB, and every engine shares this process's
 // memory, so they read such pages in turn.
@@ -202,7 +204,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       try {
         await runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
           '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
-      } catch (e) { scheduleSettlementRetry(); throw e; }
+      } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
     }
     kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
     waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
@@ -651,6 +653,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     return false;
   }
+  /** Go settles no other row while an uncertain send's marker exists, so a row
+   * that must wait for its settlement cannot stop the scan of the next one. */
+  async function settle(r: InflightRow) {
+    try { await clear(r); } catch (e) { if (!(e instanceof SettlementDeferred)) throw e; }
+  }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
@@ -659,10 +666,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         // Turns that are too large or too slow together may each be read alone.
         const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
         // A subscription receipt can settle this row while the scan awaits I/O.
-        if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
+        if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await settle(r); return; }
         if (!Array.isArray(result.data)) break;
         for (const turn of result.data) {
-          if (holds(turn, r.key)) { await clear(r); return; }
+          if (holds(turn, r.key)) { await settle(r); return; }
           // A start can race into the turn returned by latest(). Include that
           // prior turn: an accepted start/steer may still record its item there.
           if (turn.status === 'inProgress') inProgress = true;
@@ -680,7 +687,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     } catch (e) { // A partial scan never proves absence.
       if (tooLarge(e) && !unreadable.has(r.key)) { unreadable.add(r.key); log.warn('codex_history_too_large', { threadId: b.threadId }); }
     }
-    if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
+    if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await settle(r); return; }
     if (reached && !inProgress) { await releaseInflight(r); return; }
     if (!running) return; // The next start scans again.
     r.state = 'unresolved'; write(r);

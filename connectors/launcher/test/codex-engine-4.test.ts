@@ -757,6 +757,68 @@ for (const missed of ['a hub error', 'a lost notice'] as const) test(`an uncerta
   await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2, 'later wakes are sent');
 });
 
+// Go settles no other row while an uncertain send's marker exists.
+for (const first of ['accepted', 'uncertain'] as const) for (const [lost, found] of [
+  ['request', 'a reconnect'], ['reply', 'a reconnect'], ['request', 'the end of the turn'], ['request', 'the slow scan'],
+] as const) test(`an accepted send does not hide an uncertain one (${first} row first, lost ${lost}, found by ${found})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = false;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method !== 'turn/steer' || !drop) return rpc.call<T>(method, params, ms);
+    drop = false; if (lost === 'reply') await rpc.call(method, params, ms);
+    rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true);
+  } }) });
+  if (first === 'uncertain') { const keys = h.kv.keys; h.kv.keys = prefix => keys(prefix).reverse(); }
+  h.fake.withholdNextItem(); await h.wake(); const accepted = h.rows()[0].key;
+  drop = true; await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.deepEqual(h.rows().map(r => r.state).sort(), ['pending', 'unresolved']);
+  const opens = h.opens;
+  if (found !== 'a reconnect') { await h.tick(1000); await h.loaded(); assert.equal(h.opens, opens + 1); }
+  h.fake.recordLater(accepted, h.clock.now()); await h.clock.advance(1); await h.sync();
+  if (found === 'the end of the turn') h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' });
+  else h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  if (found === 'a reconnect') { await h.tick(1000); await h.loaded(); }
+  for (let i = 0; i < (found === 'the slow scan' ? 90 : 30); i++) await h.tick(1000);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.opens, opens + 1);
+  assert.deepEqual(h.sends().map(r => Object.keys((r.params as any).additionalContext)), [['vecnet_w1'], ['vecnet_w2']], 'each wake reaches Codex once');
+  await h.wake([{ id: 'w3', priority: 'wake' }]); assert.equal(h.sends().length, 3);
+});
+
+for (const fault of ['a receipt for a changed row', 'a ledger write that fails', 'a ledger delete that fails'] as const) test(`${fault} during recovery still ends the connection`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let inject = false, left = 0;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (inject && (params as any).itemsView === 'full') {
+      inject = false; h.kv.set(id, JSON.stringify({ ...h.rows()[0], attempt: 'd'.repeat(32) }));
+      h.fake.notifySubscribers(threadId, 'item/started', { threadId, turnId: 'turn-1', item: { type: 'userMessage', clientId: key } });
+      await rpc.call('thread/read', { threadId }, ms);
+    }
+    return result;
+  } }) });
+  h.fake.withholdNextItem(); await h.wake();
+  const key = h.rows()[0].key, id = 'inflight:' + key, { set, delete: remove } = h.kv;
+  h.disconnect(); await h.sync(); assert.equal(h.engine.state(), 'unreachable');
+  if (fault === 'a receipt for a changed row') inject = true;
+  if (fault === 'a ledger write that fails') { left = 1; h.kv.set = (k, value) => { if (k === id && left-- > 0) throw new Error('disk full'); set(k, value); }; }
+  if (fault === 'a ledger delete that fails') {
+    h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1);
+    left = 2; h.kv.delete = k => { if (k === id && left-- > 0) throw new Error('disk full'); remove(k); }; // One scan settles twice.
+  }
+  const opens = h.opens; h.clock.advance(1000);
+  await eventually(() => h.opens === opens + 1 && h.engine.state() !== 'connecting', 'the scan ends'); assert.equal(h.engine.state(), 'unreachable');
+  if (fault === 'a receipt for a changed row') { assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); return; }
+  await h.tick(2000); await eventually(() => h.engine.state() === 'ready'); assert.equal(h.opens, opens + 2);
+  if (fault === 'a ledger delete that fails') { assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true }); }
+});
+
+test('a row that changes after its settlement failed disables the binding at the retry', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); h.plan.settleFailure = true; h.save(); h.fake.withholdNextItem(); await h.wake();
+  const key = h.rows()[0].key; h.disconnect(); await h.sync();
+  h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1); await h.tick(1000); await h.sync();
+  await eventually(() => h.engine.state() === 'ready', 'one failed settlement keeps the connection');
+  h.kv.set('inflight:' + key, JSON.stringify({ ...h.rows()[0], attempt: 'd'.repeat(32) })); await h.tick(4000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.equal(h.sends().length, 1);
+});
+
 test('turns that keep ending cannot postpone the scan for an uncertain wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let reads = 0;
   const h = await harness(t, { wrap: rpc => ({ ...rpc,
