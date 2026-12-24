@@ -93,13 +93,13 @@ func etags(files fs.FS) map[string]string {
 }
 
 // Handler serves the UI for requests whose path starts with /ui/. devDir ""
-// serves the embedded files, which a browser may keep but must revalidate on
-// each load (ETag and no-cache), so an unchanged file costs a 304 and an
-// updated hub shows on the next load. Otherwise files are read from devDir on
-// every request and never stored, so edits show on refresh. Redirects and
-// 404s are never stored either. Every response, a 304 included, carries the
-// CSP (with connect, the exact direct-transfer origins; see Policy);
-// directory listings are never served.
+// serves the embedded files, which a browser may keep but revalidates on each
+// load or reload (ETag and no-cache), so an unchanged file costs a 304 and an
+// updated hub shows. Going Back can skip that and show the files as kept.
+// Otherwise files are read from devDir on every request and never stored, so
+// edits show on refresh. Redirects and 404s are never stored either. Every
+// response, a 304 included, carries the CSP (with connect, the exact
+// direct-transfer origins; see Policy); directory listings are never served.
 func Handler(devDir string, connect ...string) http.Handler {
 	csp := Policy(connect...)
 	files := Files()
