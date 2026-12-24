@@ -283,13 +283,27 @@ test('a row that is rebuilt and moved keeps focus on the same control', async ()
  });
 });
 test('when the focused row leaves, focus goes to the row after it, the one before, then the status line', async () => {
- const hub = threadHub(3);
+ const hub = threadHub(4);
  await threadsPage(hub.threads, async p => {
   await p.store.settled();
-  inRow(p, 't1').act.focus();
-  hub.ids = ['t0', 't2']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't2').act);
-  hub.ids = ['t0']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't0').act);
+  inRow(p, 't1').link.focus();
+  hub.ids = ['t0', 't2', 't3']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't2').link);
+  // Never another row's Archive: a key pressed again would archive that thread.
+  inRow(p, 't2').act.focus();
+  hub.ids = ['t0', 't3']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't3').box);
+  inRow(p, 't3').act.focus();
+  hub.ids = ['t0']; await settle(p, 'threads'); assert.equal(document.activeElement, inRow(p, 't0').box);
   hub.ids = []; await settle(p, 'threads'); assert.equal(document.activeElement.getAttribute('role'), 'status'); assert.match(p.text(), /No threads match/);
+ });
+});
+test('Enter held down never presses a confirm button', async () => {
+ await threadsPage(threadHub(1).threads, async p => {
+  await p.store.settled();
+  for (const button of [inRow(p, 't0').act, p.button('Archive selected')]) {
+   const stopped = e => { let n = 0; button.on.keydown({ ...e, preventDefault() { n++; } }); return n; };
+   assert.equal(stopped({ key: 'Enter', repeat: true }), 1);
+   assert.equal(stopped({ key: 'Enter', repeat: false }), 0); assert.equal(stopped({ key: 'Tab', repeat: true }), 0);
+  }
  });
 });
 test('a control that a load disables or hides gets focus back, or the status line does', async () => {
@@ -302,7 +316,7 @@ test('a control that a load disables or hides gets focus back, or the status lin
   assert.equal(more.disabled, true); document.activeElement = null; // the browser drops focus from a disabled button
   open(); await p.store.settled(); assert.equal(document.activeElement, more);
   more.on.click({}); document.activeElement = null; await new Promise(resolve => setImmediate(resolve));
-  assert.equal(p.rows().length, 100); assert.equal(more.hidden, true); assert.equal(document.activeElement.getAttribute('role'), 'status');
+  assert.equal(p.rows().length, 100); assert.equal(more.hidden, true); assert.equal(document.activeElement, inRow(p, 't50').box, 'the first new row, once there is no more to load');
   p.root.querySelector('select').focus(); await settle(p, 'threads'); assert.equal(document.activeElement.tag, 'select');
   hub.threads = async () => { throw Error('down'); }; await settle(p, 'threads'); p.button('Retry').focus();
   p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement, p.button('Retry'), 'a retry that fails keeps focus');

@@ -1,6 +1,6 @@
 import { assert, cleanBuild, withDemo } from './lib.mjs';
 try {
- await withDemo({ many: true }, async ({ page, shot, demo, countRequests, asPeer, fail, allowConsole }) => {
+ await withDemo({ many: true }, async ({ page, shot, demo, countRequests, asPeer, fail, allowConsole, quiet }) => {
   // The first load fails, as during a hub restart. Nothing about threads
   // changes afterwards: the list must come back on the hub's next answer.
   allowConsole(/status of 503/);
@@ -40,12 +40,20 @@ try {
   const held = await button.evaluate(({ el, at }) => ({ focused: document.activeElement === el, armed: el.classList.contains('armed') || performance.now() - at > 2900 }));
   assert(held.focused && held.armed, 'an event in another thread disarmed or blurred the row: ' + JSON.stringify(held));
   await armed.getByRole('button', { name: 'Archive', exact: true }).waitFor();
-  // The focused row leaves: its place is taken by the next row's button.
+  // The focused row leaves: the next row takes the focus, on its checkbox. The
+  // key is still down, and its repeats must not archive that thread too.
   const after = await page.evaluate(id => document.querySelector(`[data-thread-id="${id}"]`).nextElementSibling.dataset.threadId, third);
-  await page.keyboard.press('Enter'); await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter'); await page.keyboard.down('Enter');
   await armed.waitFor({ state: 'detached' });
-  assert(await focused() === after + ' Archive', 'archiving the focused row dropped focus: ' + await focused());
-  // Load more is disabled while a load runs, which drops focus from it.
+  for (let i = 0; i < 6; i++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  assert(await focused() === after + ' checkbox', 'archiving the focused row dropped focus: ' + await focused());
+  // Load more takes no focus while disabled, and the archive's own event
+  // starts another load.
+  await quiet();
+  const archives = countRequests(req => req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/archive'));
+  assert(archives === 1, `holding Enter archived ${archives} threads`);
+  // A load disables Load more, which drops focus from it.
   const more = page.getByRole('button', { name: 'Load more', exact: true });
   await more.focus();
   const again = page.waitForResponse(r => list(new URL(r.url())));
@@ -63,6 +71,9 @@ try {
   assert(await page.getByRole('checkbox', { name: 'Select all loaded threads' }).evaluate(el => !el.checked && el.indeterminate), 'master selection did not reflect visible rows');
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).check();
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).uncheck();
+  // The last page hides Load more: focus goes on to the first row it brought.
+  await quiet(); await more.focus(); await page.keyboard.press('Enter'); await more.waitFor({ state: 'hidden' });
+  assert(await focused() === await rows.nth(250).getAttribute('data-thread-id') + ' checkbox', 'the last Load more dropped focus: ' + await focused());
   const search = page.getByRole('searchbox', { name: 'Search thread titles' });
   await page.getByRole('combobox', { name: 'Thread state' }).selectOption('all');
   await page.getByRole('combobox', { name: 'Participant', exact: true }).fill(demo.peers['browse-10'].id);

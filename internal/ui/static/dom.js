@@ -62,10 +62,14 @@ export function toast(msg, bad) {
   toastTimer = setTimeout(() => { el.className = bad ? 'bad' : ''; }, bad ? 6000 : 2500);
 }
 
+// For keydown on a button: Enter clicks again and again while it is held, also
+// on a button that takes the focus meanwhile. Only the first press counts.
+export const pressOnce = e => { if (e.repeat && e.key === 'Enter') e.preventDefault(); };
+
 // Two clicks within ms confirm; otherwise the button falls back to label.
 export function confirmButton(label, confirmLabel, onConfirm, ms = 3000) {
   let timer = 0;
-  const btn = h('button', { type: 'button', class: 'btn', text: label });
+  const btn = h('button', { type: 'button', class: 'btn', text: label, onkeydown: pressOnce });
   const disarm = () => {
     clearTimeout(timer);
     timer = 0;
@@ -190,7 +194,8 @@ function spot(box, el) {
   return { el, key, nth: near.filter(e => controlKey(e) === key).indexOf(el), nthOfTag: near.filter(e => e.localName === el.localName).indexOf(el), row: row && rowId(row), rows: row ? rowsOf(box).map(rowId) : [] };
 }
 // The control itself, else the same one in its rebuilt row, else its like in
-// the next row that is still there, or the one before.
+// the next row that is still there, or the one before. A button has no like
+// there: it would act on that row, for a key pressed about this one.
 function find(box, at) {
   if (box.contains(at.el)) return at.el;
   const same = scope => { const all = controls(scope).filter(e => controlKey(e) === at.key); return all[at.nth] || all.at(-1); };
@@ -198,15 +203,16 @@ function find(box, at) {
   const rows = new Map(rowsOf(box).map(r => [rowId(r), r])), i = at.rows.indexOf(at.row);
   const row = rows.get([at.row, ...at.rows.slice(i + 1), ...at.rows.slice(0, i).reverse()].find(id => rows.has(id)));
   if (!row) return null;
+  if (rowId(row) !== at.row && at.el.localName === 'button') return controls(row).find(e => e.localName !== 'button');
   const like = controls(row).filter(e => e.localName === at.el.localName);
   return (rowId(row) === at.row && same(row)) || like[at.nthOfTag] || like.at(-1);
 }
 
 // keepFocus runs draw, which changes nodes inside box, and leaves keyboard
-// focus where it was (find). Rows are elements with a data-row id. fallback
-// takes the focus when nothing is left to hold it. While busy, a control that
-// draw disabled is focused again by the draw that enables it, unless focus has
-// gone elsewhere by then.
+// focus where it was (find). Rows are elements with a data-row id. fallback,
+// given the control, names what takes the focus when nothing is left to hold
+// it. While busy, a control that draw disabled is focused again by the draw
+// that enables it, unless focus has gone elsewhere by then.
 const waiting = new WeakMap(); // box → the spot of its disabled control
 export function keepFocus(box, draw, fallback = null, busy = !fallback) {
   const free = el => !el || el === document.body;
@@ -218,7 +224,7 @@ export function keepFocus(box, draw, fallback = null, busy = !fallback) {
   if (!at || (!free(now) && now !== at.el)) return;
   let to = find(box, at);
   if (to && to.disabled && busy) { waiting.set(box, at); return; }
-  if (!to || to.disabled || to.closest('[hidden]')) to = fallback;
+  if (!to || to.disabled || to.closest('[hidden]')) to = fallback && fallback(at.el);
   if (to && to !== now) to.focus({ preventScroll: true });
 }
 

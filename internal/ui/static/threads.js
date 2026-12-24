@@ -67,8 +67,10 @@ export function mount(root, ctx) {
  }
  function render() {
   if (!alive) return;
-  const v = list.state();
-  keepFocus(page, () => draw(v), status, v.loading || busy);
+  const v = list.state(), had = tbody.children.length;
+  // Once the last page is in, Load more hands over to the first row it brought:
+  // its checkbox, as Enter still held down would follow the link.
+  keepFocus(page, () => draw(v), el => (el === more && tbody.children[had]?.querySelector('input')) || status, v.loading || busy);
  }
  function draw(v) {
   more.hidden = !v.next; more.disabled = v.stale || v.loading || busy;

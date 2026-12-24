@@ -162,7 +162,7 @@ export function openMatrix(threadId, ctx) {
   }
 
   function render() {
-    if (!done) keepFocus(dialog, draw, scroll, res.loading());
+    if (!done) keepFocus(dialog, draw, () => scroll, res.loading());
   }
   function draw() {
     const t = ((ctx.threads && ctx.threads.get()) || {}).threads || [];
