@@ -167,6 +167,25 @@ test('the Go cache workflow runs only for a push to master or by hand on master'
  assert.equal(field(text,'cancel-in-progress'),'false');
 });
 
+test('the Go cache workflow has only the keys listed here',()=>{
+ // An env variable, a container, a default shell or continue-on-error can change what is saved, so a new key needs a decision.
+ const lines=saver().text.replace(/^( *)([\w-]+: \|)\n(?:\1 +.*\n)+/gm,'$1$2\n').split('\n').filter(line=>line&&!/^ +- \{role: /.test(line));
+ assert.deepEqual(lines.map(line=>line.match(/^ *((?:- )?[\w-]+):(?: |$)/)?.[1]??line).join(' ').split(' - '),[
+  'name on push branches paths workflow_dispatch permissions contents concurrency group cancel-in-progress env CGO_ENABLED GOMAXPROCS jobs save '
+   +'name if runs-on timeout-minutes strategy fail-fast max-parallel matrix include env GOOS GOARCH CI_GO_PLATFORM CI_GO_CACHE_ROLE CI_GO_COMPILE_JOBS steps',
+  'name if uses with ref persist-credentials sparse-checkout',
+  'name if uses with ref persist-credentials sparse-checkout',
+  'name id uses with path key lookup-only',
+  'uses if with node-version',
+  'name if run',
+  'name if run',
+  'name if run',
+  'name if run',
+  'name if uses with path key',
+  'name if uses with path key lookup-only fail-on-cache-miss',
+ ]);
+});
+
 test('the Go cache workflow uses only the default branch source and holds no secret',()=>{
  const {text,steps}=saver();
  assert.deepEqual([...text.matchAll(/^ *permissions:.*\n((?: +.+\n)*)/gm)].map(m=>m[0]),['permissions:\n  contents: read\n']);
@@ -184,7 +203,7 @@ test('the Go cache workflow uses only the default branch source and holds no sec
  // Only this repository's CI scripts run, and no expression reaches a shell.
  const shell=steps.filter(step=>/^(?: {8})?run: /m.test(step)).flatMap(step=>step.slice(step.indexOf('run: ')+5).split('\n').map(line=>line.trim()).filter(line=>line&&line!=='|'));
  assert.ok(shell.length);
- for(const line of shell)assert.match(line,/^(?:printf 'GOCACHE=[^$`;|&]*' "\$RUNNER_TEMP" "\$RUNNER_TEMP" >> "\$GITHUB_ENV"|(?:for \w+ in [\d ]+; do )?node scripts\/ci\/[\w-]+\.mjs [\w-]+(?: "\$\w+")*(?:; done)?)$/);
+ for(const line of shell)assert.match(line,/^(?:printf 'GOCACHE=%s\/ci-go-cache\/build\\nGOMODCACHE=%s\/ci-go-cache\/modules\\n' "\$RUNNER_TEMP" "\$RUNNER_TEMP" >> "\$GITHUB_ENV"|(?:for \w+ in [\d ]+; do )?node scripts\/ci\/[\w-]+\.mjs [\w-]+(?: "\$\w+")*(?:; done)?)$/);
 });
 
 test('the saved Go caches are the ones the Release producers look for',()=>{
@@ -204,12 +223,17 @@ test('the saved Go caches are the ones the Release producers look for',()=>{
  for(const job of [...jobs.values(),producers.get('target'),...tests])assert.equal(field(job,'runs-on'),'ubuntu-24.04');
  for(const [name,value] of [['GOOS','goos'],['GOARCH','goarch'],['CI_GO_PLATFORM','platform'],['CI_GO_CACHE_ROLE','role']])assert.equal(field(text,name),`\${{ matrix.${value} }}`);
  assert.equal(field(text,'CGO_ENABLED'),field(release,'CGO_ENABLED'));
+ assert.doesNotMatch(release,/actions\/cache(?!\/restore@)/i,'a save in the Release run can stall it');
  const testSteps=stepsOf(tests.find(job=>job.includes('steps: &compile-go-steps')));
  const restoring={tests:testSteps,target:stepsOf(producers.get('target'))};
  const lookup=steps.find(step=>/^ *id: go-cache$/m.test(step)),stored=steps.filter(step=>step.includes('uses: actions/cache/'));
  for(const [role,wanted] of Object.entries(restoring)){
   const restore=wanted.find(step=>step.includes('uses: actions/cache/restore@'));
-  assert.equal(field(lookup,'key'),field(restore,'key'),`${role} key`);
+  const key=field(restore,'key'),beforeLastHash=text=>text.slice(0,text.lastIndexOf('${{ hashFiles(')),prefix=beforeLastHash(key),shorter=beforeLastHash(prefix);
+  assert.equal(field(lookup,'key'),key,`${role} key`);
+  // A pull request finds the entry of master by the first prefix.
+  assert.deepEqual(block(restore,'restore-keys')?.trim().split(/\n */),[prefix,shorter],`${role} restore-keys`);
+  for(const name of ['GOOS','GOARCH','CI_GO_CACHE_ROLE'])assert.ok(shorter.includes(`\${{ env.${name} }}`),`no prefix may match an entry of another ${name}`);
   for(const step of stored)assert.equal(block(step,'path'),block(restore,'path'),`${role} paths`);
   // The key hashes the checked-out Go files, so the lists must be the same.
   const checkout=steps.filter(step=>step.includes('uses: actions/checkout@')&&condition(field(step,'if'),{matrix:{role}}));
