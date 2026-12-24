@@ -268,7 +268,7 @@ func (a *app) updateAgyJSON(path string, merge func([]byte) ([]byte, bool, error
 	if runtime.GOOS == "windows" {
 		mode = 0666
 	}
-	existing, err := os.ReadFile(target)
+	existing, err := platform.ReadFile(target)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

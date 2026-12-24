@@ -280,7 +280,7 @@ func registerSession(ctx context.Context, path, session, key string, now time.Ti
 	}
 	defer unlock()
 	var r hookSessions
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}

@@ -8,6 +8,8 @@ import (
 	"os"
 	"regexp"
 	"slices"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // errDisplayDeferred means neither output nor acknowledgement is authorized.
@@ -24,7 +26,7 @@ func (f stateFile) displayState(s *hookState, id *hookIdentity, fresh bool) erro
 	if id == nil || id.Hub == "" || id.Caller == "" {
 		return errDisplayDeferred
 	}
-	raw, err := os.ReadFile(f.path)
+	raw, err := platform.ReadFile(f.path)
 	if errors.Is(err, os.ErrNotExist) && fresh {
 		s.bind(*id)
 		return nil

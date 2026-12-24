@@ -56,6 +56,21 @@ func sum(waits []time.Duration) (total time.Duration) {
 	return total
 }
 
+// openExclusive holds path the way a replacement in progress does: no other
+// open is allowed until it is closed.
+func openExclusive(t *testing.T, path string) windows.Handle {
+	t.Helper()
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, e := windows.CreateFile(p, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return h
+}
+
 func TestReplaceWaitsForReader(t *testing.T) {
 	next, target := busyFiles(t)
 	reader, e := os.Open(target)
@@ -122,5 +137,76 @@ func TestReplaceDirectoryTargetReturnsAtOnce(t *testing.T) {
 	}
 	if len(*waits) != 0 {
 		t.Fatalf("waited %v for a directory", sum(*waits))
+	}
+}
+
+func TestReadWaitsForReplacement(t *testing.T) {
+	_, target := busyFiles(t)
+	for name, read := range map[string]func() error{
+		"ReadFile": func() error {
+			raw, e := ReadFile(target)
+			if e == nil && string(raw) != "target" {
+				t.Fatalf("read %q", raw)
+			}
+			return e
+		},
+		"OpenFile": func() error {
+			f, e := OpenFile(target, os.O_RDONLY, 0)
+			if e == nil {
+				f.Close()
+			}
+			return e
+		},
+		"CheckPath": func() error { return CheckPath(target, false, true) },
+	} {
+		h := openExclusive(t, target)
+		waits := onBusy(t, func(attempt int) {
+			if attempt == 2 {
+				windows.CloseHandle(h)
+			}
+		})
+		if e := read(); e != nil {
+			t.Fatalf("%s failed although the replacement finished: %v", name, e)
+		}
+		if len(*waits) != 2 {
+			t.Fatalf("%s waited %d times, want 2", name, len(*waits))
+		}
+	}
+}
+
+func TestReadGivesUpWithinItsLimit(t *testing.T) {
+	_, target := busyFiles(t)
+	h := openExclusive(t, target)
+	defer windows.CloseHandle(h)
+	waits := onBusy(t, func(int) {})
+	if _, e := ReadFile(target); !errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("error %v", e)
+	}
+	if got := sum(*waits); got != 500*time.Millisecond {
+		t.Fatalf("waited %v", got)
+	}
+}
+
+// What a wait cannot change is reported at once, and a lock file is opened
+// for writing: its holder is asked through the lock, never through a retry.
+func TestReadReturnsAtOnce(t *testing.T) {
+	_, target := busyFiles(t)
+	waits := onBusy(t, func(int) {})
+	if _, e := ReadFile(target + ".absent"); !errors.Is(e, os.ErrNotExist) {
+		t.Fatalf("absent file: %v", e)
+	}
+	if _, e := ReadFile(filepath.Dir(target)); e == nil {
+		t.Fatal("read a directory")
+	}
+	if _, e := OpenFile(filepath.Dir(target), os.O_RDONLY, 0); e == nil {
+		t.Fatal("opened a directory as a file")
+	}
+	h := openExclusive(t, target)
+	defer windows.CloseHandle(h)
+	if _, e := OpenFile(target, os.O_CREATE|os.O_RDWR, 0600); !errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("open for writing: %v", e)
+	}
+	if len(*waits) != 0 {
+		t.Fatalf("waited %v", sum(*waits))
 	}
 }

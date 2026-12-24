@@ -225,7 +225,7 @@ func (c cache) readJSON(name string) map[string]string {
 	if c.dir == "" {
 		return m
 	}
-	raw, err := os.ReadFile(filepath.Join(c.dir, name))
+	raw, err := platform.ReadFile(filepath.Join(c.dir, name))
 	if err != nil {
 		return m
 	}

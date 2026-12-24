@@ -300,7 +300,7 @@ func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
 					why = e.Error()
 					continue
 				}
-				after, e := os.ReadFile(art.Path)
+				after, e := platform.ReadFile(art.Path)
 				if e != nil {
 					status = "deferred"
 					why = e.Error()
@@ -598,7 +598,7 @@ func readLocalHooks(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, usageErr("managed hook target must be a regular file at most 1 MiB")
 	}
-	return os.ReadFile(path)
+	return platform.ReadFile(path)
 }
 
 type localRepairRuntime struct {

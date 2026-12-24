@@ -153,11 +153,18 @@ func openAt(dir *os.File, name string, flags int, directory, create bool) (*os.F
 	} else {
 		options |= windows.FILE_NON_DIRECTORY_FILE
 	}
+	// Only a read of an existing file can meet a replacement in progress.
+	limit := time.Duration(0)
+	if !directory && !create && flags == os.O_RDONLY {
+		limit = busyLimit
+	}
 	var h windows.Handle
-	var ios windows.IO_STATUS_BLOCK
-	e = windows.NtCreateFile(&h, access, &oa, &ios, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, options, 0, 0)
+	e = whileBusy(filepath.Join(dir.Name(), name), limit, func() error {
+		var ios windows.IO_STATUS_BLOCK
+		return ntError(windows.NtCreateFile(&h, access, &oa, &ios, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, options, 0, 0))
+	})
 	if e != nil {
-		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir.Name(), name), Err: ntError(e)}
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir.Name(), name), Err: e}
 	}
 	f := os.NewFile(uintptr(h), filepath.Join(dir.Name(), name))
 	var info windows.ByHandleFileInformation
@@ -387,6 +394,25 @@ func ReplaceWithin(old, new string, limit time.Duration) error {
 		return &os.LinkError{Op: "rename", Old: old, New: new, Err: e}
 	}
 	return nil
+}
+
+// Open is os.Open for a file that vecnet replaces. Windows refuses to open it
+// at the moment of the replacement, so a refusal is retried like Replace's.
+func Open(path string) (f *os.File, e error) {
+	e = whileBusy(path, busyLimit, func() error {
+		f, e = os.Open(path)
+		return e
+	})
+	return f, e
+}
+
+// ReadFile is os.ReadFile with the retry of Open.
+func ReadFile(path string) (raw []byte, e error) {
+	e = whileBusy(path, busyLimit, func() error {
+		raw, e = os.ReadFile(path)
+		return e
+	})
+	return raw, e
 }
 
 // Background avoids a console flash for noninteractive maintenance.

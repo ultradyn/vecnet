@@ -93,6 +93,11 @@ func Replace(old, new string) error { return os.Rename(old, new) }
 // a rename over it.
 func ReplaceWithin(old, new string, limit time.Duration) error { return os.Rename(old, new) }
 
+// Open and ReadFile retry on Windows only: here a replacement in progress
+// never refuses a reader.
+func Open(path string) (*os.File, error)   { return os.Open(path) }
+func ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
 func Background(cmd *exec.Cmd) {}
 
 func Canonical(path string) (string, error) { return filepath.EvalSymlinks(path) }

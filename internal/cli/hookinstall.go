@@ -372,7 +372,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		a.agyAdvice(mcp)
 		return nil
 	}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := platform.ReadFile(path); err == nil {
 		if others := otherHookProfiles(raw, profile); len(others) > 0 {
 			also := ""
 			if mcp != "" {
@@ -425,7 +425,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		target = path
 	}
 	mode := os.FileMode(0644)
-	existing, err := os.ReadFile(target)
+	existing, err := platform.ReadFile(target)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -518,7 +518,7 @@ func (a *app) warnNestedCheckouts(path string) {
 	root := filepath.Dir(filepath.Dir(path))
 	home := platform.Home(a.getenv)
 	report := func(dir, rel string) {
-		raw, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
+		raw, err := platform.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
 		if err != nil {
 			return
 		}
@@ -1228,7 +1228,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		}
 		defer unlock()
 	}
-	before, err := os.ReadFile(target)
+	before, err := platform.ReadFile(target)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1292,7 +1292,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	}
 	// Recheck after preparing the new content; other installer processes are
 	// serialized by the lock, and pre-existing external edits are refused.
-	current, e := os.ReadFile(target)
+	current, e := platform.ReadFile(target)
 	if (e == nil) != existed || (e != nil && !errors.Is(e, os.ErrNotExist)) || !bytes.Equal(current, before) {
 		return errors.New("hook migration refused: settings drift while preparing update")
 	}

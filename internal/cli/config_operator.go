@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // setOperatorProfileLocked assumes path+".lock" is already held.
@@ -24,7 +26,7 @@ func setOperatorProfileLocked(path, name, quoted string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return usageErr(fmt.Sprintf("config %s is a symlink; refusing to change the link or its target", path))
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -49,7 +51,7 @@ func commitOperatorProfile(path string, info os.FileInfo, raw, out []byte) error
 	if now.Mode()&os.ModeSymlink != 0 {
 		return usageErr(fmt.Sprintf("config %s is a symlink; refusing to change the link or its target", path))
 	}
-	again, err := os.ReadFile(path)
+	again, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}

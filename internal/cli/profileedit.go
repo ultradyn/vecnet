@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -12,6 +11,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 var profileKeyLine = regexp.MustCompile(`^([ \t]*)([A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')([ \t]*=[ \t]*)(.*)$`)
@@ -33,7 +34,7 @@ func editProfilesIf(path string, edits map[string]map[string]string, check func(
 		return err
 	}
 	defer unlock()
-	original, err := os.ReadFile(path)
+	original, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}

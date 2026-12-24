@@ -36,7 +36,7 @@ func pinsPath(getenv func(string) string) (string, error) {
 }
 func readPins(path string) (map[string]pinRecord, error) {
 	m := map[string]pinRecord{}
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
 	}

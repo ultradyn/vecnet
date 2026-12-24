@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const appServerEntryBytes = 1000
@@ -145,7 +145,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return hookResult{}
 		}
 		var previous hookState
-		if raw, e := os.ReadFile(path); e == nil {
+		if raw, e := platform.ReadFile(path); e == nil {
 			if json.Unmarshal(raw, &previous) != nil {
 				refuse()
 				return hookResult{}
