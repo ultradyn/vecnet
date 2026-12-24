@@ -24,6 +24,7 @@ import (
 func hookUser(t *testing.T, hub, secret string) *user {
 	t.Helper()
 	u := profileUser(t, hub, secret)
+	cli.ExtendHookBudget(t)
 	// Legacy-hook admission canonicalizes the shared per-user authority even
 	// for Claude fixtures. Never fall back to the build-box user's HOME.
 	if err := cliFixtureMkdirAll(u.env["HOME"], 0700); err != nil {
@@ -99,6 +100,7 @@ func TestHookSilentWhenHubDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := hookUser(t, "http://"+addr, "vn_peer_test")
+	cli.UseProductHookBudget(t)
 	start := time.Now()
 	out := a.mustRun("hook", "--event", "user-prompt")
 	if out != "" || time.Since(start) >= 2*time.Second {

@@ -200,10 +200,17 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 		if err = c.QueryRowContext(slice, "PRAGMA page_count").Scan(&vacuumStart); err != nil {
 			return r, err
 		}
-		reserve, e := sqliteReservedBytes(path)
-		if e != nil {
-			return r, e
+		// Header byte 20 is the reserved-byte count, which sets pointer-map page
+		// spacing. Read it through SQLite: opening and closing the file here
+		// would drop every POSIX lock this process holds on it.
+		var header []byte
+		if err = c.QueryRowContext(slice, "SELECT substr(data, 21, 1) FROM sqlite_dbpage WHERE pgno = 1").Scan(&header); err != nil {
+			return r, err
 		}
+		if len(header) != 1 {
+			return r, errors.New("maintenance: header_probe")
+		}
+		reserve := int64(header[0])
 		for i := 0; i < o.ReclaimPages; i++ {
 			if time.Since(start) >= o.Target {
 				r.PausedReason = "time_budget"
@@ -266,19 +273,4 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 		r.After = after
 	}
 	return r, err
-}
-
-// The SQLite header's reserved-byte count defines pointer-map page spacing.
-// Read only this one header byte, never any operational payload.
-func sqliteReservedBytes(path string) (int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, errors.New("maintenance: header_probe")
-	}
-	defer f.Close()
-	var b [1]byte
-	if _, err = f.ReadAt(b[:], 20); err != nil {
-		return 0, errors.New("maintenance: header_probe")
-	}
-	return int64(b[0]), nil
 }

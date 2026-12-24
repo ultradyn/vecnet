@@ -1,0 +1,138 @@
+name: Go cache
+
+# Saves the Go caches that the Release producers restore, in a run of its own, so
+# that a slow or failed save cannot fail a release directly. It can delay one by
+# some seconds, because both need runners.
+#
+# Every pull request and every release build reads what this saves. Start it only
+# from a push to master or by hand: GitHub lets those events write the cache and
+# keeps the ones that outsiders can cause, workflow_run among them, read-only. Do
+# not lift that with cache-mode. See scripts/ci/README.md.
+on:
+  push:
+    branches: [master]
+    # The files that the cache key hashes, and this one: the key names the Go version.
+    paths: ['**.go', go.mod, go.sum, .github/workflows/go-cache.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces a waiting run, never a running one.
+concurrency:
+  group: go-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CGO_ENABLED: '0'
+  GOMAXPROCS: '2'
+
+jobs:
+  save:
+    name: save (${{ matrix.role }}, ${{ matrix.platform }})
+    # Started by hand on another branch, it would save what no other branch can read.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      # The Release run for the same push needs the runners.
+      max-parallel: 1
+      matrix:
+        # Jobs are created in this order. The tests entries save the most time.
+        include:
+          - {role: tests, platform: linux-x64, goos: linux, goarch: amd64}
+          - {role: tests, platform: win32-x64, goos: windows, goarch: amd64}
+          - {role: tests, platform: win32-arm64, goos: windows, goarch: arm64}
+          - {role: target, platform: linux-x64, goos: linux, goarch: amd64}
+          - {role: target, platform: linux-arm64, goos: linux, goarch: arm64}
+          - {role: target, platform: win32-x64, goos: windows, goarch: amd64}
+          - {role: target, platform: win32-arm64, goos: windows, goarch: arm64}
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CI_GO_PLATFORM: ${{ matrix.platform }}
+      CI_GO_CACHE_ROLE: ${{ matrix.role }}
+      CI_GO_COMPILE_JOBS: '4'
+    steps:
+      # The key hashes the checked-out Go files, so each role needs the same
+      # list as its producers in release.yml.
+      - name: Check out master as the tests producers do
+        if: matrix.role == 'tests'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            bench
+            cmd
+            internal
+            connectors
+            docs/protocol
+            scripts/ci
+            scripts/npm
+      - name: Check out master as the target producers do
+        if: matrix.role == 'target'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            cmd
+            internal
+            connectors
+            scripts/ci
+            scripts/npm
+            npm
+      - name: Look for an entry with this exact key
+        id: go-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ci-go-cache/build
+            ${{ runner.temp }}/ci-go-cache/modules
+          key: go-compile-v1-${{ runner.os }}-${{ runner.arch }}-go1.27.4-${{ env.GOOS }}-${{ env.GOARCH }}-${{ env.CI_GO_CACHE_ROLE }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
+          # Restoring an older entry here would make each entry larger than the last.
+          lookup-only: true
+      - uses: actions/setup-node@v6
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          node-version: '24'
+      - name: Download, verify and extract the pinned Go archive
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        run: |
+          node scripts/ci/toolchain.mjs download
+          node scripts/ci/toolchain.mjs extract
+      - name: Set private Go cache paths
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        run: |
+          printf 'GOCACHE=%s/ci-go-cache/build\nGOMODCACHE=%s/ci-go-cache/modules\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Compile the dependencies
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        run: |
+          for stage in 0 1 2 3; do node scripts/ci/suite.mjs prepare-go "$stage"; done
+      # Not for the target role: a release binary must not link vecnet packages
+      # that another run compiled.
+      - name: Compile the Go test packages
+        if: steps.go-cache.outputs.cache-hit != 'true' && matrix.role == 'tests'
+        run: |
+          for group in 0 1 2 3 4 5; do node scripts/ci/go-bundle.mjs compile "$CI_GO_PLATFORM" "$group"; done
+      - name: Save the Go compilation and module caches
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ci-go-cache/build
+            ${{ runner.temp }}/ci-go-cache/modules
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+      # A save that fails only logs a warning, so look the entry up.
+      - name: Check that the entry was saved
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ci-go-cache/build
+            ${{ runner.temp }}/ci-go-cache/modules
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+          lookup-only: true
+          fail-on-cache-miss: true

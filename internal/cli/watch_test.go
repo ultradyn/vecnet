@@ -221,6 +221,10 @@ func TestWatchRefreshesNamesOnDirectoryUpdated(t *testing.T) {
 			if want := " " + cID + " New_Name: after refresh"; !strings.HasSuffix(line, want) {
 				t.Fatalf("directory update did not refresh name: %q, want suffix %q", line, want)
 			}
+			// The delivery names its sender itself, so the fetch can follow it.
+			for end := time.Now().Add(watchLineDeadline); !strings.Contains(a.mustRun("inbox"), "New_Name("+cID+")") && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+			}
 			stop()
 			if got := a.mustRun("inbox"); !strings.Contains(got, "New_Name("+cID+")") {
 				t.Fatalf("refreshed name was not persisted for inbox: %q", got)
@@ -278,8 +282,11 @@ func TestPeerNameFetchFailureKeepsWatching(t *testing.T) {
 			env.NewPeer("session", "Trigger directory update")
 			sent := b.send(aID, "still watching", "--hold")
 			line := waitLine(t, out, regexp.MustCompile(` delivery `+regexp.QuoteMeta(sent.ThreadID)+` `), watchLineDeadline)
-			if got := fetches.Load(); got <= initialFetches {
-				t.Fatalf("directory update did not retry fetch: before %d, after %d", initialFetches, got)
+			// The fetch follows the batch, so it can come after the line.
+			for end := time.Now().Add(watchLineDeadline); fetches.Load() <= initialFetches; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("directory update did not retry fetch: still %d", initialFetches)
+				}
 			}
 			// Even when the startup fetch failed, the delivery's sender_info
 			// names the sender: no directory lookup is needed (PROTOCOL §14).
