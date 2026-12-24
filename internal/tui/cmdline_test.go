@@ -313,6 +313,58 @@ func TestPeerLifecycleForbidden(t *testing.T) {
 	}
 }
 
+// A failed :peer names itself in every connection state, as :presence does.
+func TestPeerLifecycleResults(t *testing.T) {
+	conflict := &opclient.Error{Status: 409, Code: "conflict", Message: "nope"}
+	for _, tc := range []struct {
+		name, conn string
+		err        error
+	}{
+		{"live", ConnLive, conflict},
+		{"reconnecting", ConnOffline, conflict},
+		{"restarting, no answer", ConnRestarting, errors.New("dial tcp: refused")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p, api := cmdModel(t, newClock())
+			m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI, err: tc.err}
+			m.Conn = tc.conn
+			submit(p, "peer archive peer_target")
+			p.until("the error", func() bool { return m.toast.text != "" })
+			if want := "peer archive: " + Clean(tc.err.Error()); m.toast.text != want || !m.toast.bad {
+				t.Fatalf("toast %q bad %v, want %q", m.toast.text, m.toast.bad, want)
+			}
+			if err := m.Data.Errs[lifecycleKey]; err != nil {
+				t.Fatalf("a command's error was kept as a resource's: %v", err)
+			}
+		})
+	}
+	t.Run("a refused credential stops the client", func(t *testing.T) {
+		m, p, api := cmdModel(t, newClock())
+		m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI, err: &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"}}
+		submit(p, "peer archive peer_target")
+		p.until("the rejection", func() bool { return m.Conn == ConnRejected })
+	})
+	t.Run("a stopped client sends nothing", func(t *testing.T) {
+		m, _, _ := cmdModel(t, newClock())
+		m.Conn = ConnRejected
+		if cmd := runPeerLifecycle(m, []string{"archive", "peer_target"}); cmd != nil {
+			t.Fatal("a stopped client started a request")
+		}
+		if want := ConnRejected + ": restart with a valid profile"; m.toast.text != want {
+			t.Fatalf("toast %q, want %q", m.toast.text, want)
+		}
+	})
+	t.Run("success reloads the peers", func(t *testing.T) {
+		m, p, api := cmdModel(t, newClock())
+		m.API = &lifecycleFailAPI{fakeAPI: api.fakeAPI}
+		m.Conn = ConnOffline
+		api.reset()
+		submit(p, "peer archive peer_target")
+		p.until("the result", func() bool { return m.toast.text == "peer archive complete" && !m.toast.bad })
+		p.until("the reload", func() bool { return api.count("Peers") == 1 })
+	})
+}
+
 type lifecycleFailAPI struct {
 	*fakeAPI
 	err error
