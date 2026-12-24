@@ -2302,6 +2302,18 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 	if len(st.Messages) == 0 {
 		return muted.Render("no messages yet")
 	}
+	note := ""
+	if st.more { // the last message here is not the thread's newest
+		h--
+		note = "\n" + muted.Render("loading newer messages")
+		if !m.inflight[threadPrefix+id] {
+			why := "ctrl+l tries again"
+			if m.stopped() {
+				why = m.Conn
+			}
+			note = "\n" + m.th.Fg(theme.Error).Render(ansi.Truncate("newer messages not loaded: "+why, w, "…"))
+		}
+	}
 	l := s.newChatLog(m, st, w, h)
 	picked := s.index(st)
 	drawn := map[int][]chatRow{}
@@ -2320,7 +2332,7 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 			lines = append(lines, row.render(m.th, w, i == picked))
 		}
 	}
-	return strings.Join(lines[:min(len(lines), h)], "\n")
+	return strings.Join(lines[:min(len(lines), h)], "\n") + note
 }
 
 // chatPresence is self-reported presence in four cells, in its role.

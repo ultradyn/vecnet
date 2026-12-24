@@ -57,10 +57,14 @@ type ThreadState struct {
 	Matrix     opapi.Matrix
 	Loading    bool
 
-	// rewind is one past the oldest held message whose reactions changed
-	// since the last load (0: none), and rewinds counts the reaction events
-	// that set it, so a load that raced a newer one leaves it set.
-	rewind, rewinds int
+	// rewind is one past the oldest held message to fetch again, because its
+	// reactions changed (0: none). A load takes it into taken when it starts,
+	// so what a newer event sets is left for the next load, and gives it back
+	// if it fails.
+	rewind, taken int
+	// more is set while the hub has messages after the last load's: it stopped
+	// at maxPages, and the load that goes on from there has not finished.
+	more bool
 }
 
 // TagAll asks Reload for every resource and the current thread. Another opened
@@ -78,8 +82,8 @@ const (
 	maxEvents   = 200
 	pageLimit   = 200 // the hub's cap on limit
 	auditLimit  = 50
-	// maxPages bounds one thread load. A longer history finishes on the next
-	// reload, because each load continues after the last message it holds.
+	// maxPages bounds one thread load, so a long history shows as it comes in.
+	// Another load goes on from there at once.
 	maxPages = 10
 	// slowEvery refreshes what no event invalidates, and retries failed loads.
 	slowEvery = time.Minute
@@ -141,7 +145,8 @@ func (m *Model) Reload(tags ...string) tea.Cmd {
 // live. The hub's read mark covers the whole thread, so it waits for this.
 func (m *Model) upToDate(id string) bool {
 	key := threadPrefix + id
-	return m.Conn == ConnLive && m.Data.Thread[id] != nil && !m.inflight[key] && m.Data.Errs[key] == nil
+	st := m.Data.Thread[id]
+	return m.Conn == ConnLive && st != nil && !st.more && !m.inflight[key] && m.Data.Errs[key] == nil
 }
 
 // firstLoading reports whether the first load is still open.
@@ -216,16 +221,15 @@ func (m *Model) startLoads(tags []string, ack chan<- error) tea.Cmd {
 	var cmds []tea.Cmd
 	pending := map[string]bool{}
 	for _, key := range keys {
+		if m.inflight[key] {
+			pending[key], m.dirty[key] = true, true
+			continue
+		}
 		cmd := m.fetch(key)
 		if cmd == nil {
 			continue
 		}
-		pending[key] = true
-		if m.inflight[key] {
-			m.dirty[key] = true
-			continue
-		}
-		m.inflight[key] = true
+		pending[key], m.inflight[key] = true, true
 		cmds = append(cmds, cmd)
 	}
 	if ack != nil {
@@ -277,7 +281,9 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 	} else {
 		m.Data.Errs[msg.key] = msg.err
 		if id, ok := strings.CutPrefix(msg.key, threadPrefix); ok && m.Data.Thread[id] != nil {
-			m.Data.Thread[id].Loading = false
+			st := m.Data.Thread[id]
+			st.Loading = false
+			st.rewindFrom(st.taken)
 		}
 	}
 	first := m.first[msg.key]
@@ -615,6 +621,7 @@ func (m *Model) fetchBlobs(key, id string) tea.Cmd {
 // fetchThread loads a thread in one step, so a screen never sees its detail,
 // messages and matrix from different moments. Messages continue after the last
 // one held; the matrix is refetched whole, because receipts change old rows.
+// Calling it starts the load: it takes what the thread has waiting.
 func (m *Model) fetchThread(key, id string) tea.Cmd {
 	st := m.Data.Thread[id]
 	if st == nil {
@@ -622,10 +629,11 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 	}
 	// A held message's reactions change in place (PROTOCOL §17.3), so a load
 	// after a reaction event goes back to that message.
-	from, rewinds := len(st.Messages), st.rewinds
+	from := len(st.Messages)
 	if st.rewind > 0 {
 		from = st.rewind - 1
 	}
+	st.taken, st.rewind = st.rewind, 0
 	after := ""
 	if from > 0 {
 		after = st.Messages[from-1].MessageID
@@ -638,7 +646,8 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 		}
 		states := map[string]blobwire.State{}
 		var messages []envelope.Message
-		for cursor, page := after, 0; page < maxPages; page++ {
+		cursor, more := after, true
+		for page := 0; more && page < maxPages; page++ {
 			h, err := api.History(ctx, id, cursor, pageLimit)
 			if err != nil {
 				return loadMsg{key: key, err: err}
@@ -647,10 +656,12 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 				states[id] = state
 			}
 			messages = append(messages, h.Messages...)
-			if h.NextAfter == nil || *h.NextAfter == "" {
-				break
+			if more = h.NextAfter != nil && *h.NextAfter != ""; more {
+				if *h.NextAfter == cursor {
+					break
+				}
+				cursor = *h.NextAfter
 			}
-			cursor = *h.NextAfter
 		}
 		var matrix opapi.Matrix
 		for cursor, page := "", 0; page < maxPages; page++ {
@@ -675,9 +686,6 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 			for id, state := range states {
 				st.BlobStates[id] = state
 			}
-			if st.rewinds == rewinds {
-				st.rewind = 0
-			}
 			held := make(map[string]int, len(st.Messages))
 			for i, msg := range st.Messages {
 				held[msg.MessageID] = i
@@ -687,8 +695,25 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 					st.Messages[i] = msg
 					continue
 				}
+				held[msg.MessageID] = len(st.Messages)
 				st.Messages = append(st.Messages, msg)
 			}
+			if st.more = more; !more {
+				return
+			}
+			// The rest is another load, which whatever waits on this one waits
+			// for too. It starts after cursor: held messages past that one are
+			// still to be fetched again. A cursor that got no further than this
+			// load's start would come back for ever, so then nothing follows.
+			at, ok := held[cursor]
+			if !ok || at < from {
+				st.rewindFrom(st.taken)
+				return
+			}
+			if at+1 < len(st.Messages) {
+				st.rewindFrom(at + 2)
+			}
+			m.dirty[key] = true
 		}}
 	}
 }
@@ -854,10 +879,9 @@ func (m *Model) rewindAll(threadID string) {
 }
 
 func (st *ThreadState) rewindFrom(i int) {
-	if st.rewind == 0 || i < st.rewind {
+	if i > 0 && (st.rewind == 0 || i < st.rewind) {
 		st.rewind = i
 	}
-	st.rewinds++
 }
 
 // remember keeps the newest events. A replay after a failed ack is not news.

@@ -20,6 +20,8 @@ type pageAPI struct {
 	history    []pageQuery
 	matrix     []pageQuery
 	badHistory bool // every page is the first one again
+	// gates holds the history page after a message until its channel closes.
+	gates map[string]chan struct{}
 }
 
 type pageQuery struct {
@@ -76,7 +78,15 @@ func pageOf[T any](all []T, id func(T) string, after string, limit int) ([]T, *s
 func (a *pageAPI) History(ctx context.Context, id, after string, limit int) (opapi.History, error) {
 	a.cmu.Lock()
 	a.history = append(a.history, pageQuery{id, after, limit})
+	gate := a.gates[after]
 	a.cmu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return opapi.History{}, ctx.Err()
+		}
+	}
 	if err := a.hit(ctx, "History"); err != nil {
 		return opapi.History{}, err
 	}
@@ -134,6 +144,28 @@ func (a *pageAPI) reset() {
 	a.history, a.matrix, a.readIDs = nil, nil, nil
 	a.cmu.Unlock()
 	a.fakeAPI.reset()
+}
+
+// holdPage holds the history page after message i.
+func (a *pageAPI) holdPage(i int) (release func()) {
+	gate := make(chan struct{})
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	a.gates = map[string]chan struct{}{pageID(i): gate}
+	return func() { close(gate) }
+}
+
+// asked reports whether the page after message i has been asked for.
+func (a *pageAPI) asked(i int) bool {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	return slices.ContainsFunc(a.history, func(q pageQuery) bool { return q.after == pageID(i) })
+}
+
+// newestHeld is the last message the model holds of a thread.
+func newestHeld(m *Model, id string) string {
+	msgs := m.Data.Thread[id].Messages
+	return msgs[len(msgs)-1].MessageID
 }
 
 // pageTail opens the chat on a with a tail the test feeds. batch hands the

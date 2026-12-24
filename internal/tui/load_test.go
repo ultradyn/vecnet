@@ -479,3 +479,175 @@ func TestBlobStatusesDoNotHoldMessages(t *testing.T) {
 		}
 	})
 }
+
+// One load of a thread stops after maxPages. The rest follows by itself, and
+// the thread is not marked read until its newest message is shown.
+func TestLongThreadLoadsCompletely(t *testing.T) {
+	for _, tt := range []struct{ messages, unread int }{{2500, 0}, {2500, 500}, {4500, 500}, {2000, 0}} {
+		t.Run(fmt.Sprintf("%d messages %d unread", tt.messages, tt.unread), func(t *testing.T) {
+			a := pageSeed(tt.messages, tt.unread)
+			const capped = maxPages * pageLimit
+			long := tt.messages > capped
+			release := a.holdPage(capped)
+			m := newTestModel(t, a, newClock())
+			p := newPump(t, m)
+			p.run(m.Init())
+			p.until("first load", func() bool { return !m.firstLoading() && m.Conn == ConnLive })
+			p.press("2")
+			if long {
+				p.until("the page past the cap", func() bool { return a.asked(capped) })
+				p.until("the first part", func() bool { return len(m.Data.Thread[chatHark].Messages) > 0 })
+				p.send(chatWakeMsg{})
+				wantFrame(t, chatFrame(t, m), "loading newer messages")
+				if got := a.reads(); len(got) != 0 || newestHeld(m, chatHark) != pageID(capped) {
+					t.Fatalf("marked %v read at %s", got, newestHeld(m, chatHark))
+				}
+			}
+			release()
+			p.settled()
+			st := m.Data.Thread[chatHark]
+			if n := len(st.Messages); n != tt.messages || newestHeld(m, chatHark) != pageID(tt.messages) {
+				t.Fatalf("held %d messages up to %s", n, newestHeld(m, chatHark))
+			}
+			frame := chatFrame(t, m)
+			wantFrame(t, frame, fmt.Sprintf("body-%06d", tt.messages))
+			refuseFrame(t, frame, "loading newer messages")
+			if got := a.reads(); len(got) != 1 || chatOf(m).readTo[chatHark] != pageID(tt.messages) {
+				t.Fatalf("%d marks, read to %s", len(got), chatOf(m).readTo[chatHark])
+			}
+		})
+	}
+}
+
+// The rest of a capped load can fail. The thread stays unmarked, the event that
+// asked for it is not acked, and the next load goes on where that one stopped.
+func TestLongThreadFailedRest(t *testing.T) {
+	const capped = maxPages * pageLimit
+	a := pageSeed(100, 0)
+	batches := make(chan opclient.Batch)
+	acked := make(chan error, 1)
+	a.tail = func(ctx context.Context, handle func(opclient.Batch) error, status func(string)) error {
+		status("live")
+		for {
+			select {
+			case b := <-batches:
+				acked <- handle(b)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	m, p := newPageModel(t, a, newClock())
+	for i := 101; i <= 100+capped+50; i++ {
+		a.append(chatHark, i)
+	}
+	deliver := func() (err error) {
+		t.Helper()
+		go func() {
+			batches <- opclient.Batch{Cursor: "e1.1", Events: []envelope.Event{deliveryEvent(t, "e1.1", chatHark)}}
+		}()
+		p.until("the batch", func() bool {
+			select {
+			case err = <-acked:
+				return true
+			default:
+				return false
+			}
+		})
+		p.settled()
+		return err
+	}
+	a.reset()
+	release := a.holdPage(100 + capped)
+	go func() {
+		for !a.asked(100 + capped) {
+			time.Sleep(time.Millisecond)
+		}
+		a.fail("History", &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+		release()
+	}()
+	if err := deliver(); err == nil {
+		t.Fatal("the event was acked without the messages after the cap")
+	}
+	if got := a.reads(); len(got) != 0 || newestHeld(m, chatHark) != pageID(100+capped) {
+		t.Fatalf("marked %v read at %s", got, newestHeld(m, chatHark))
+	}
+	wantFrame(t, chatFrame(t, m), "newer messages not loaded: ctrl+l tries again")
+	m.Conn = ConnRejected
+	wantFrame(t, chatFrame(t, m), "newer messages not loaded: "+ConnRejected)
+	m.Conn = ConnLive
+	a.fail("History", nil)
+	a.reset()
+	if err := deliver(); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.reads(); len(got) != 1 || newestHeld(m, chatHark) != pageID(150+capped) {
+		t.Fatalf("%d marks, newest held %s", len(got), newestHeld(m, chatHark))
+	}
+	if q := a.history[0]; q.after != pageID(100+capped) {
+		t.Errorf("the retry started after %q, want where the capped load stopped", q.after)
+	}
+}
+
+// A hub whose pages never end must not keep the client loading.
+func TestLongThreadBadPagesStop(t *testing.T) {
+	a := pageSeed(300, 1)
+	a.badHistory = true
+	m, p := newPageModel(t, a, newClock())
+	if n := a.count("History"); n > 2*maxPages {
+		t.Fatalf("%d history requests", n)
+	}
+	if st := m.Data.Thread[chatHark]; len(st.Messages) != pageLimit {
+		t.Fatalf("held %d messages, want each once", len(st.Messages))
+	}
+	if got := a.reads(); len(got) != 0 {
+		t.Fatalf("marked %v read without the newest message", got)
+	}
+	a.badHistory = false
+	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+	p.settled()
+	if got := a.reads(); len(got) != 1 || newestHeld(m, chatHark) != pageID(300) {
+		t.Fatalf("%d marks, newest held %s", len(got), newestHeld(m, chatHark))
+	}
+}
+
+// A reaction this client is told of without a message id has every held message
+// fetched again, past the cap too, before its event is acked. One that comes
+// while that runs is not lost.
+func TestLongThreadRefreshesEveryReaction(t *testing.T) {
+	const capped = maxPages * pageLimit
+	a := pageSeed(capped+500, 0)
+	m, p, batch := pageTail(t, a)
+	react := func(i int) {
+		a.cmu.Lock()
+		a.byID[chatHark].messages[i-1].Reactions = []envelope.ReactionGroup{{Emoji: rxUp, Peers: []string{chatCodex}}}
+		a.cmu.Unlock()
+	}
+	has := func(i int) bool { return len(m.Data.Thread[chatHark].Messages[i-1].Reactions) == 1 }
+	event := envelope.Event{Cursor: "e9", Type: "operator_view", Data: json.RawMessage(`{"reason":"reaction","thread_id":"` + chatHark + `"}`)}
+
+	react(1)
+	react(capped + 300)
+	counts, _ := batch(opclient.Batch{Cursor: "e9", Events: []envelope.Event{event}})
+	if !has(1) || !has(capped+300) || counts["History"] < maxPages+3 {
+		t.Fatalf("acked after %v; reactions shown: first %v, past the cap %v", counts, has(1), has(capped+300))
+	}
+
+	a.reset()
+	release := a.holdPage(capped)
+	m.rewindAll(chatHark)
+	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+	p.until("the page past the cap", func() bool { return a.asked(capped) })
+	react(5)
+	react(capped + 400)
+	m.rewindTo(chatHark, pageID(5))
+	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+	release()
+	p.settled()
+	if !has(5) || !has(capped+400) {
+		t.Fatalf("reactions shown: raced %v, past the cap %v", has(5), has(capped+400))
+	}
+	if st := m.Data.Thread[chatHark]; st.rewind != 0 || st.more || len(st.Messages) != capped+500 {
+		t.Fatalf("rewind %d, more %v, %d messages", st.rewind, st.more, len(st.Messages))
+	}
+}
