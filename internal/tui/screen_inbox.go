@@ -242,7 +242,7 @@ func (s *inboxScreen) closePrompt(m *Model) {
 // not. A rejected credential gets no more requests.
 func (s *inboxScreen) free(key string, m *Model) bool {
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return false
 	}
 	if s.locks[key] != nil {
@@ -909,7 +909,7 @@ func (s *inboxScreen) viewDetail(row *inboxRow, peers inboxPeers, m *Model, w, h
 	case row == nil && m.Data.Errs["inbox"] != nil:
 		lines = dashFailure(m.th, "inbox", m.Data.Errs["inbox"], w, h, false)
 	case row == nil && !m.inboxKnown():
-		for _, line := range strings.Split(ansi.Wrap("inbox not loaded: restart with a valid profile", w, " "), "\n") {
+		for _, line := range strings.Split(ansi.Wrap(Clean("inbox not loaded: "+m.restartHow()), w, " "), "\n") {
 			lines = append(lines, m.th.Fg(theme.Error).Render(line))
 		}
 	case row == nil:

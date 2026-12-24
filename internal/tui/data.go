@@ -133,8 +133,18 @@ func (m *Model) Reload(tags ...string) tea.Cmd {
 // firstLoading reports whether the first load is still open.
 func (m *Model) firstLoading() bool { return len(m.first) > 0 }
 
-// stopped reports whether the hub has refused this credential for good.
-func (m *Model) stopped() bool { return m.Conn == ConnRejected || m.Conn == ConnDisabled }
+// stopped reports whether the hub has refused this client for good.
+func (m *Model) stopped() bool {
+	return m.Conn == ConnRejected || m.Conn == ConnDisabled || m.Conn == ConnMoved
+}
+
+// restartHow is what the operator has to do about a stopped client.
+func (m *Model) restartHow() string {
+	if m.Conn == ConnMoved {
+		return "run `vecnet --net " + m.Profile + " profile follow`, then restart the TUI"
+	}
+	return "restart with a valid profile"
+}
 
 // expand turns tags into resource keys, without duplicates.
 func (m *Model) expand(tags []string) []string {
@@ -826,6 +836,41 @@ func (m *Model) onTailDone(err error) tea.Cmd {
 	case errors.Is(err, opclient.ErrDisabled):
 		m.Conn = ConnDisabled
 		m.halt(err)
+	case errors.Is(err, opclient.ErrMoved):
+		m.Conn = ConnMoved
+		m.moved = m.movedNotice(err)
+		m.halt(err)
 	}
 	return nil
+}
+
+// movedNotice is the banner for the move err reports: the hub's own notice, or
+// one made from new_url alone. It is empty when neither is usable.
+func (m *Model) movedNotice(err error) envelope.HubNotice {
+	var e *opclient.Error
+	if !errors.As(err, &e) {
+		return envelope.HubNotice{}
+	}
+	_, details := hubnotice.ProjectRelocation(e.Details, true)
+	n, _ := details["notice"].(envelope.HubNotice)
+	if n.Kind != "moving" || n.NewURL == "" {
+		target, _ := details["new_url"].(string)
+		if target == "" {
+			return envelope.HubNotice{}
+		}
+		n = envelope.HubNotice{Kind: "moving", Hub: m.Hub, NewURL: target, Message: "This hub has moved"}
+	}
+	n.ExpiresAt, n.ClearedAt = "", "" // the hub has moved, whatever the notice's age
+	return n
+}
+
+// notices is what the banner chooses from: the hub's list, with the move that
+// stopped this client first unless the list still shows it.
+func (m *Model) notices() []envelope.HubNotice {
+	if m.moved.Kind == "" || slices.ContainsFunc(m.Data.Notices, func(n envelope.HubNotice) bool {
+		return n.NoticeID == m.moved.NoticeID && activeNotice(n, m.HubNow())
+	}) {
+		return m.Data.Notices
+	}
+	return append([]envelope.HubNotice{m.moved}, m.Data.Notices...)
 }

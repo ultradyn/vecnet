@@ -48,6 +48,8 @@ const (
 	ConnRestarting = "restarting"
 	ConnRejected   = "credential rejected"
 	ConnDisabled   = "operator disabled"
+	// ConnMoved is a relocated hub's refusal. The TUI does not follow by itself.
+	ConnMoved = "hub moved"
 )
 
 // Tab indexes.
@@ -127,6 +129,7 @@ type Model struct {
 	progress    string // a running command's line, which a passing toast gives back
 	confirmQuit bool
 	fatal       error
+	moved       envelope.HubNotice // the move behind ConnMoved, if the hub said where
 
 	// Load bookkeeping; see data.go.
 	inflight  map[string]bool

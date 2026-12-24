@@ -166,7 +166,7 @@ func (m *Model) render() string {
 	bodyH := h - 3
 	banner := ""
 	if !small {
-		banner = viewNotices(m.th, m.Data.Notices, m.HubNow(), m.loc, w)
+		banner = viewNotices(m.th, m.notices(), m.HubNow(), m.loc, w)
 	}
 	if banner != "" {
 		bodyH--
@@ -509,6 +509,9 @@ func (m *Model) viewCommandLine(w int) string {
 			return fit(th.Fg(theme.Error).Render(m.toast.text), w)
 		}
 		return fit(th.Fg(theme.Success).Render(m.toast.text), w)
+	}
+	if m.Conn == ConnMoved { // it stays until the restart it asks for
+		return fit(th.Fg(theme.Error).Render(Clean(m.Conn+": "+m.restartHow())), w)
 	}
 	return fit(th.Fg(theme.Muted).Render(": command  ? help  Shift+drag selects text"), w)
 }

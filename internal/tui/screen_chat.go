@@ -1058,7 +1058,7 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 		return s.refuseMsg(m, args, "usage: msg <peer-prefix> <text>")
 	}
 	if m.stopped() {
-		return s.refuseMsg(m, args, m.Conn+": restart with a valid profile")
+		return s.refuseMsg(m, args, m.Conn+": "+m.restartHow())
 	}
 	id, peer, why := chatPeerFor(m.Data.Peers, args)
 	if why != "" {
@@ -1129,7 +1129,7 @@ func (s *chatScreen) commandReact(m *Model, args []string) tea.Cmd {
 		return refuse(syntax)
 	}
 	if m.stopped() {
-		return refuse(m.Conn + ": restart with a valid profile")
+		return refuse(m.Conn + ": " + m.restartHow())
 	}
 	id := m.CurrentThread
 	st := m.Data.Thread[id]

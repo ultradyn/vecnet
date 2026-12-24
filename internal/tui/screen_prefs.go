@@ -41,7 +41,7 @@ func (s *prefsScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		}
 	case "r":
 		if m.stopped() {
-			m.Toast(m.Conn+": restart with a valid profile", true)
+			m.Toast(m.Conn+": "+m.restartHow(), true)
 			return nil
 		}
 		return m.Reload("prefs")

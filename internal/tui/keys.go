@@ -87,7 +87,7 @@ var pasteBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 func (m *Model) reloadAll() tea.Cmd {
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return nil
 	}
 	if m.prefsOn {

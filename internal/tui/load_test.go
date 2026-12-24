@@ -1,9 +1,17 @@
 package tui
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/opapi"
 	"github.com/XertroV/vecnet/internal/opclient"
 )
@@ -101,4 +109,93 @@ func TestOpenThreadAfterStopSaysNotLoaded(t *testing.T) {
 			wantFrame(t, chatFrame(t, m), "The dashboard performs no writes.")
 		})
 	}
+}
+
+// A relocated hub refuses everything but its notices with 410 hub_moved. The
+// TUI stops there: it says where the hub went and what to run, and retries
+// nothing. The first case starts against such a hub, the rest meet it live.
+func TestStatusHubMoved(t *testing.T) {
+	const run = "run `vecnet --net home profile follow`, then restart the TUI"
+	moved := movingNotice()
+	other := noticeAt("ntc_01JD3S6G8J0M2P4R6T8V0X0009", "maintenance", "Vacuum", 0, "")
+	past := movingNotice()
+	past.ExpiresAt = envelope.FormatTime(fixedNow.Add(-time.Hour))
+	bad := movingNotice()
+	bad.NewURL = "https://next.example?token=SECRET"
+	cases := map[string]struct {
+		details map[string]any
+		held    []envelope.HubNotice
+		banner  string
+	}{
+		"notice":         {map[string]any{"new_url": moved.NewURL, "notice": moved}, nil, "! MOVING in 18h Nov 03 02:00 -> vecnet.xk.io  Moving to Fly tonight"},
+		"notice held":    {map[string]any{"new_url": moved.NewURL, "notice": moved}, []envelope.HubNotice{moved}, "! MOVING in 18h Nov 03 02:00 -> vecnet.xk.io  Moving to Fly tonight"},
+		"expired notice": {map[string]any{"new_url": moved.NewURL, "notice": past}, nil, "! MOVING in 18h Nov 03 02:00 -> vecnet.xk.io  Moving to Fly tonight"},
+		"url only":       {map[string]any{"new_url": moved.NewURL}, []envelope.HubNotice{other}, "! MOVING -> vecnet.xk.io  This hub has moved  (+1 more)"},
+		"bad notice":     {map[string]any{"new_url": moved.NewURL, "notice": bad}, nil, "! MOVING -> vecnet.xk.io  This hub has moved"},
+		"bad url":        {map[string]any{"new_url": bad.NewURL}, nil, ""},
+		"nothing":        {nil, nil, ""},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := seeded()
+			f.setNotices(tt.held...)
+			move := make(chan struct{})
+			f.tail = func(ctx context.Context, _ func(opclient.Batch) error, status func(string)) error {
+				status("live")
+				select {
+				case <-move:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return fmt.Errorf("%w: %w", opclient.ErrMoved, &opclient.Error{Status: 410, Code: "hub_moved", Message: "this hub moved SECRET", Details: tt.details})
+			}
+			m, p := loaded(t, f, newClock())
+			close(move)
+			p.until("the move", func() bool { return m.Conn == ConnMoved })
+			f.reset()
+			for _, size := range [][2]int{{140, 42}, {80, 24}} {
+				frame := plainAt(t, m, size[0], size[1])
+				assertFrame(t, frame, size[0], size[1])
+				lines := strings.Split(frame, "\n")
+				if !strings.Contains(lines[0], "hub moved") {
+					t.Errorf("top bar: %q", lines[0])
+				}
+				if tt.banner != "" && strings.TrimRight(lines[1], " ") != tt.banner {
+					t.Errorf("banner %q, want %q", lines[1], tt.banner)
+				}
+				if last := lines[len(lines)-1]; !strings.Contains(last, run) {
+					t.Errorf("last row does not say what to run: %q", last)
+				}
+				refuseFrame(t, frame, "SECRET")
+			}
+			p.press("ctrl+l")
+			p.send(tailStatusMsg{status: "live"})
+			p.idle()
+			if m.Conn != ConnMoved || len(f.counts()) != 0 {
+				t.Errorf("Conn %q, requests after the move: %v", m.Conn, f.counts())
+			}
+			if !strings.Contains(m.toast.text, run) || strings.Contains(m.toast.text, "valid profile") {
+				t.Errorf("toast %q", m.toast.text)
+			}
+		})
+	}
+
+	t.Run("started against it", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/hub/notices" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"notices": []envelope.HubNotice{moved}})
+				return
+			}
+			w.WriteHeader(http.StatusGone)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "hub_moved", "message": "this hub moved", "details": map[string]any{"new_url": moved.NewURL, "notice": moved}}})
+		}))
+		t.Cleanup(srv.Close)
+		m := newTestModel(t, opclient.New(srv.URL, "test"), newClock())
+		p := newPump(t, m)
+		p.run(m.Init())
+		p.until("the move", func() bool { return m.Conn == ConnMoved && !m.firstLoading() })
+		frame := chatFrame(t, m)
+		wantFrame(t, frame, "hub moved", "! MOVING in 18h Nov 03 02:00 -> vecnet.xk.io", run)
+		refuseFrame(t, frame, "valid profile", "(+1 more)")
+	})
 }

@@ -178,7 +178,7 @@ func (d *dashScreen) onKey(key string, m *Model) tea.Cmd {
 		// A stopped client sends nothing, so a narrowed pane would wait forever
 		// on a request that never starts.
 		if m.stopped() {
-			m.Toast(m.Conn+": restart with a valid profile", true)
+			m.Toast(m.Conn+": "+m.restartHow(), true)
 			return nil
 		}
 		d.peer, d.thread, d.focus = row.PeerID, opapi.ThreadRow{}, dashOnThreads
