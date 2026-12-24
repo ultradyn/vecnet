@@ -336,11 +336,16 @@ every cold dependency and compilation stage. Reuse replaces no build, compile,
 discovery or native execution command. Strict overall <300s and every-step <60s
 acceptance, including restores, remains mandatory for warm and cold runs.
 
-A restore that fails logs a warning, and the job compiles everything. By default
-the action waits 10 minutes for a stalled download, so the 60s step guard would
-fail the run. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give up after 15s for each
-128 MiB part, also with a warning. That run is then slower than a cold one by
-those seconds and must still meet both limits.
+A restore that fails logs a warning and exits 0, also when it has unpacked only
+part of the archive. The action names a matched key only after a complete restore,
+so without one the next step removes the cache directory and the job compiles
+everything. An entry that is damaged fails this way in every run until it is
+deleted from the repository's caches.
+
+By default the action waits 10 minutes for a stalled download, so the 60s step
+guard would fail the run. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give up after
+15s for each 128 MiB part, also with a warning. That run is then slower than a
+cold one by those seconds and must still meet both limits.
 
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed

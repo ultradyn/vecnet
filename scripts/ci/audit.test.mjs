@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, parseAttempt, runDeadline } from './audit.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
@@ -247,4 +250,32 @@ test('a stalled Go cache download is given up in time to compile without it',()=
   assert.ok(seconds>=10&&3*seconds<=50,`${seconds}s per part must leave time to unpack within the 60s step`);
   assert.equal(field(step,'timeout-minutes'),'1');
  }
+});
+
+test('a Go cache that was unpacked only in part is removed before the first compile',t=>{
+ const producers=[...jobsOf(workflowText('release.yml')).values()].map(stepsOf).filter(steps=>steps.some(step=>step.includes('uses: actions/cache/restore@')));
+ assert.equal(producers.length,2);
+ for(const steps of producers){
+  const index=steps.findIndex(step=>step.includes('uses: actions/cache/restore@')),cleanup=steps[index+1];
+  // The action exits 0 after a failed unpack; it names a matched key only after a complete one.
+  assert.equal(field(steps[index],'id'),'go-cache');
+  assert.equal(field(cleanup,'if'),"steps.go-cache.outputs.cache-matched-key == ''");
+  assert.equal(field(cleanup,'timeout-minutes'),'1');
+  const script=cleanup.match(/^ *run: \|\n((?: {10}.+\n)+)/m)?.[1];
+  assert.ok(script);
+  if(process.platform!=='linux')continue; // The producers run on Linux.
+  const temporary=mkdtempSync(path.join(os.tmpdir(),'vecnet-partial-cache-')),cache=path.join(temporary,'ci-go-cache'),module=path.join(cache,'modules','example@v1.0.0');
+  t.after(()=>{if(existsSync(module))chmodSync(module,0o755);rmSync(temporary,{recursive:true,force:true});});
+  const remove=()=>spawnSync('bash',['-e','-c',script],{env:{...process.env,RUNNER_TEMP:temporary},encoding:'utf8',timeout:10000});
+  const missed=remove();
+  assert.equal(missed.status,0,`an ordinary miss leaves no directory: ${missed.stderr}`);
+  mkdirSync(module,{recursive:true});
+  writeFileSync(path.join(module,'go.mod'),'');
+  chmodSync(module,0o555); // As Go leaves its module directories.
+  const partial=remove();
+  assert.equal(partial.status,0,partial.stderr);
+  assert.equal(existsSync(cache),false);
+ }
+ // After a complete restore the step is skipped, which the audit must accept.
+ assert.deepEqual(audit(run,[{...job,steps:[...job.steps,{name:'cleanup',conclusion:'skipped'}]}],{sha:'abc',now:at(101)}).violations,[]);
 });
