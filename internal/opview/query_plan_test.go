@@ -21,6 +21,8 @@ func TestThreadAndInboxQueryPlans(t *testing.T) {
 		args         []any
 		want, refuse string
 	}{
+		{"inbox unread", inboxUnreadQuery, []any{"peer_a", "2026-11-10T00:00:00.000Z"},
+			"SEARCH d USING INDEX deliveries_unread (recipient=?)", "deliveries_recipient_thr"},
 		// The index gives the order, so a long window needs no sort.
 		{"page cuts", pageCutsQuery, []any{"2026-11-10T00:00:00.000Z", `["thr_a","thr_b"]`},
 			"SEARCH a USING INDEX audit_action_at (action=? AND at>?)", "TEMP B-TREE FOR ORDER BY"},
