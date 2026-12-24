@@ -93,8 +93,14 @@ func (s *hookState) recordDisplay(deliveryID string) {
 	}
 	s.Displayed = slices.DeleteFunc(s.Displayed, func(id string) bool { return id == deliveryID })
 	s.Displayed = append(s.Displayed, deliveryID)
-	if len(s.Displayed) > shownWindow {
-		s.Displayed = s.Displayed[len(s.Displayed)-shownWindow:]
+	if n := len(s.Displayed) - shownWindow; n > 0 {
+		// A dropped id left in Shown would read as reserved but never printed,
+		// which stops the hook for good. One still claimed must stay.
+		dropped := s.Displayed[:n]
+		s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool {
+			return slices.Contains(dropped, id) && !slices.ContainsFunc(s.Claims, func(r claimRef) bool { return r.ID == id })
+		})
+		s.Displayed = s.Displayed[n:]
 	}
 }
 
