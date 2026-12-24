@@ -3,7 +3,8 @@
 // binary first (`just build`; `just ln-e2e` does). Node built-ins only.
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commandInvocation, terminateProcess } from '../src/platform.ts';
@@ -85,6 +86,9 @@ async function call(url: string, path: string, body: unknown, bearer?: string): 
   return JSON.parse(text) as Record<string, unknown>;
 }
 
+// Windows can keep a file locked for a moment after the hub that used it exits.
+const removeDataDir = (dir: string) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+
 export async function startRealHub(opts: { bin?: string } = {}): Promise<RealHub> {
   const bin = opts.bin ?? DEFAULT_BIN;
   const env = childEnv();
@@ -95,7 +99,7 @@ export async function startRealHub(opts: { bin?: string } = {}): Promise<RealHub
     operator = await runInit(bin, dataDir, env);
     server = await serve(bin, dataDir, env);
   } catch (err) {
-    rmSync(dataDir, { recursive: true, force: true });
+    await removeDataDir(dataDir);
     throw err;
   }
   const { child, url, exited } = server;
@@ -118,7 +122,7 @@ export async function startRealHub(opts: { bin?: string } = {}): Promise<RealHub
           await exited;
           clearTimeout(timer);
         }
-        rmSync(dataDir, { recursive: true, force: true });
+        await removeDataDir(dataDir);
       })();
       return stopping;
     },

@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWatchPool, spawnWatchChild } from '../src/delivery/watch-pool.ts';
 import type { WakeEvent, WatchChild, WatchEnd, WatchScope } from '../src/delivery/watch-pool.ts';
 import { memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { removeTree } from './fixtures/platform.ts';
 
 /** A controllable child standing in for a spawned `watch --json` process. */
 type FakeChild = WatchChild & { emit(event: WakeEvent): void; finish(end: WatchEnd): void; readonly closeCount: number };
@@ -184,7 +185,7 @@ test('pool close closes every owned child and waits for their exit', async () =>
 
 test('watch child parsing is bounded and notification-only', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-wp-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTree(dir));
   const script = join(dir, 'watch.mjs');
   writeFileSync(script, `
 const write = (s) => new Promise((resolve) => process.stdout.write(s, resolve));
@@ -209,7 +210,7 @@ process.exit(2);
 
 test('closing a watch child synchronously fences its events and terminates the process', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-wp-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => removeTree(dir));
   const script = join(dir, 'watch.mjs');
   writeFileSync(script, `
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');

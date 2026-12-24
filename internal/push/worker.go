@@ -163,7 +163,11 @@ func (w *Worker) Push(ctx context.Context, d hub.DueDelivery) {
 	// on stale/error/shutdown returns), with no settlement transaction held.
 	defer func() { w.Hub.NoteRouteAttempt(ctx, observation) }()
 	if ctx.Err() != nil && netErr != nil {
-		// Shutting down: leave the lease to lapse rather than burn an attempt.
+		// Shutting down: the restarted hub retries at once, instead of holding
+		// the thread until the lease lapses. Receivers dedupe on webhook-id.
+		if err := w.Hub.RequeueCutShort(context.WithoutCancel(ctx), d, w.now()); err != nil {
+			slog.Error("push: requeue on shutdown", "delivery", d.DeliveryID, "err", err)
+		}
 		return
 	}
 	if err := w.Hub.PushResult(context.WithoutCancel(ctx), d, status, retryAfter, netErr, w.now()); err != nil {

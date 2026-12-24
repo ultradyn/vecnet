@@ -18,6 +18,14 @@ const DefaultTickInterval = 30 * time.Second
 // (idempotency expiry, ArchiveIdleGroups, Blobs.GC): every 120th tick, an hour at 30 s.
 const SlowTickEvery = 120
 
+// One slow tick's idempotency expiry. SQLite waiters poll for the write lock, so
+// back-to-back slices can starve sends for seconds; the pause lets them in.
+const (
+	idempotencySlice  = 250
+	idempotencyPause  = 50 * time.Millisecond
+	idempotencyBudget = 2 * time.Second
+)
+
 // RunTickers runs the hub's periodic jobs every `every` (DefaultTickInterval
 // when <= 0) until ctx ends: ExpireDeliveries and ExpireApprovals at the
 // hub's now, then OnIdle for every peer holding wake_idle deliveries whose
@@ -122,7 +130,7 @@ func (h *Hub) Tick(ctx context.Context, slow bool) {
 	if !slow {
 		return
 	}
-	if _, err := h.ExpireIdempotency(ctx, 0); err != nil && ctx.Err() == nil {
+	if err := h.expireIdempotencyBacklog(ctx, idempotencyBudget, idempotencyPause); err != nil && ctx.Err() == nil {
 		slog.Error("hub: idempotency expiry", "reason", "slice_failed")
 	}
 	if _, err := h.DB.ExecContext(ctx, `DELETE FROM reaction_ops WHERE at < ?`, envelope.FormatTime(now.Add(-time.Hour))); err != nil && ctx.Err() == nil {
@@ -157,6 +165,27 @@ func (h *Hub) Tick(ctx context.Context, slow bool) {
 	}
 	if _, err := h.Blobs.GC(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("hub: tick blob gc", "err", err)
+	}
+}
+
+// expireIdempotencyBacklog removes expired send keys slice by slice until none
+// are left, ctx ends or budget is spent; the next slow tick continues. The
+// budget runs on the real clock, since h.Now can stand still.
+func (h *Hub) expireIdempotencyBacklog(ctx context.Context, budget, pause time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for {
+		slice, err := h.ExpireIdempotency(ctx, idempotencySlice)
+		if err != nil {
+			return err
+		}
+		if slice.Deleted < idempotencySlice || !time.Now().Add(pause).Before(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
 	}
 }
 

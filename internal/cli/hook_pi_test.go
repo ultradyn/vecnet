@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -541,4 +542,36 @@ func TestHookPiRebindWindowNotStolen(t *testing.T) {
 			t.Fatalf("first bind polled %d times", polls.Load())
 		}
 	})
+}
+
+// The pi extension picks the paused line out of the hook's stderr by its
+// text. Both reasons for a pause must match what the extension looks for, and
+// a healthy run's stderr must not.
+func TestHookPiPausedLineIsRecognised(t *testing.T) {
+	pattern := regexp.MustCompile(`const PAUSED = /(.+)/m;`).FindStringSubmatch(piExtensionTemplate)
+	if pattern == nil {
+		t.Fatal("the extension has no PAUSED pattern")
+	}
+	paused := regexp.MustCompile("(?m)" + pattern[1])
+	for _, tc := range []struct {
+		name  string
+		state func(s *hookState)
+		want  string
+	}{
+		{"no display record", func(s *hookState) { s.Shown = []string{"dly_1"} }, "dly_1"},
+		{"claimed for Codex", func(s *hookState) {
+			s.Shown, s.Claims = []string{"dly_1"}, []claimRef{{ID: "dly_1", Claim: "c", Generation: appHookGeneration, Accepted: true}}
+		}, "dly_1"},
+		{"healthy", func(*hookState) {}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, path, _ := agyHub(t)
+			seedSession(t, path, func(s *hookState) { tc.state(s) })
+			_, errs := runPiHook(t, env, piStdin("user-prompt", piSess, "tui", 0), "--profile", "p")
+			got := paused.FindString(errs)
+			if (got != "") != (tc.want != "") || !strings.Contains(got, tc.want) {
+				t.Fatalf("stderr=%q matched %q, want %q", errs, got, tc.want)
+			}
+		})
+	}
 }

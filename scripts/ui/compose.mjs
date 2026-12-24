@@ -459,6 +459,42 @@ try {
     const retrySends = sends.slice(beforeRetry);
     assert(retrySends.length === 2 && retrySends[0].idempotency_key === retrySends[1].idempotency_key, 'navigation lost the pending key and sent twice');
     assert(replies.length === 2 && replies[0].status === 202 && replies[1].status === 200 && replies[0].body.message_id === replies[1].body.message_id, 'restored retry created another message');
+
+    // A send refused after leaving comes back: on the next visit, or at once
+    // in a New message form that is open and empty.
+    for (const returned of [false, true]) {
+      await page.evaluate(() => { location.hash = '#new'; });
+      await opt(id('codex')).waitFor();
+      await pick(id('codex'));
+      await view.locator('#c-title').fill('Refused later');
+      await text.fill('Refused after the operator left.');
+      let refuse;
+      const gate = new Promise(r => { refuse = r; });
+      await page.route('**/v1/messages', async route => {
+        await gate;
+        await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'try again' } }) });
+      });
+      await send.click();
+      await view.getByRole('button', { name: 'Sending…' }).waitFor();
+      await page.locator('#nav-dash').click();
+      await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor();
+      if (returned) {
+        await page.locator('#nav-new').click();
+        await opt(id('codex')).waitFor();
+        assert(await text.inputValue() === '', 'a send still in flight came back as a draft');
+      }
+      refuse();
+      await page.locator('#toast.on.bad', { hasText: 'unavailable: try again' }).waitFor();
+      if (!returned) await page.locator('#nav-new').click();
+      await view.locator(`.pick[title="${id('codex')}"]`).waitFor({ timeout: 5000 });
+      assert(await view.locator('#c-title').inputValue() === 'Refused later' && await text.inputValue() === 'Refused after the operator left.', 'a send refused after leaving lost its title or text');
+      await page.unroute('**/v1/messages');
+      const tries = sends.length;
+      await send.click();
+      await page.waitForFunction(() => location.hash.startsWith('#thread/thr_'));
+      assert(sends[tries].idempotency_key === sends[tries - 1].idempotency_key, 'the refused send came back under a new key');
+      await page.waitForFunction(() => !document.getElementById('toast').classList.contains('on'), null, { timeout: 15000 });
+    }
   });
-  console.log('Compose passed: eligible peers, Send gating, search, ids not names, held send, new thread opens, scope_denied and rate_limited keep the form, stable key, grokbot wake_idle preselect stays sticky and retries the same priority, in-memory drafts restore fields and focus, handoff replaces and sends clear drafts, removed recipients and forgetDrafts clear safely, lost replies replay once across navigation');
+  console.log('Compose passed: eligible peers, Send gating, search, ids not names, held send, new thread opens, scope_denied and rate_limited keep the form, stable key, grokbot wake_idle preselect stays sticky and retries the same priority, in-memory drafts restore fields and focus, handoff replaces and sends clear drafts, removed recipients and forgetDrafts clear safely, lost replies replay once across navigation, a send refused after leaving comes back');
 } finally { await cleanBuild(); }

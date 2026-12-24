@@ -173,8 +173,8 @@ func newInviteURLResponseFixture(t *testing.T, verb, received, profileHub string
 		case "PATH":
 			f.pathLookups.Add(1)
 			return bin
-		case "VECNET_CODEX_AUTO_DELIVERY":
-			return "0"
+		case "VECNET_CODEX_AUTO_DELIVERY", "VECNET_LOCAL_MAINTENANCE":
+			return "0" // The project inventory runs Git and syncs files for every case.
 		case insecureEnv:
 			return policy.env
 		default:
