@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/egress"
+	"github.com/XertroV/vecnet/internal/mcpdiag"
 	"github.com/XertroV/vecnet/internal/oauth"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -101,6 +102,9 @@ func abandon(t *testing.T, h *watchedHub, m *heldCIMD, b *browser) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if b.cookie != nil {
+		req.AddCookie(b.cookie)
+	}
 	done := make(chan error, 1)
 	go func() {
 		resp, err := noFollow.Do(req)
@@ -149,6 +153,33 @@ func TestAbandonedAuthorizeKeepsClientKnown(t *testing.T) {
 				t.Fatalf("fetches = %d, want %d: the abandoned one fills the cache", n, fetches)
 			}
 		})
+	}
+}
+
+// A caller who left is no hub failure, and must not be recorded as one.
+func TestAbandonedAuthorizeNotRecordedAsFailure(t *testing.T) {
+	h := startWatched(t)
+	m := newHeldCIMD(t, h.Env)
+	b, _, _ := login(t, h.Env)
+	await(t, h.left, "the login's request to end")
+	await(t, h.returned, "the login's handler")
+	m.held.Store(true)
+	after := lastOAuthSequence()
+	abandon(t, h, m, &browser{t: t, env: h.Env, client: m.URL + "/c.json", redirect: chatgptRedirect, cookie: b.cookie})
+	m.release()
+	await(t, h.returned, "the abandoned handler")
+	n := 0
+	for _, rec := range mcpdiag.Snapshot(mcpdiag.Filter{After: after}) {
+		if rec.Kind != "oauth.authorize" {
+			continue
+		}
+		n++
+		if rec.Fields["outcome"] != "rejected" || rec.Fields["reason"] != "invalid_request" {
+			t.Errorf("recorded as %v", rec.Fields)
+		}
+	}
+	if n != 1 {
+		t.Fatalf("oauth.authorize records = %d, want 1", n)
 	}
 }
 

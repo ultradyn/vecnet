@@ -250,6 +250,9 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := s.loadClient(r.Context(), clientID)
 	switch {
+	case r.Context().Err() != nil: // nobody reads this, but going on would log a hub failure
+		deadEnd(w, "invalid_request", "The request was cancelled.")
+		return
 	case errors.Is(err, errUnknownClient):
 		deadEnd(w, "invalid_request", "This application is not known to the hub.")
 		return
