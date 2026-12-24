@@ -284,7 +284,7 @@ func (s *chatScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		cmd = s.onKey(msg, m)
 	case tea.PasteMsg:
 		if s.prompt == nil {
-			s.draft(m.CurrentThread).text += CleanBody(msg.Content)
+			s.draft(m.CurrentThread).text += CleanBody(pasteBreaks.Replace(msg.Content))
 		}
 	case chatTickMsg:
 		s.ticking = false

@@ -468,6 +468,16 @@ func TestUnknownCommand(t *testing.T) {
 	})
 }
 
+func TestCommandPasteKeepsWordsApart(t *testing.T) {
+	m, p, _ := cmdModel(t, newClock())
+	p.press(":")
+	// tmux sends a bare CR for each pasted newline.
+	p.send(tea.PasteMsg{Content: "msg peer_x one\rtwo\r\nthree\nfour"})
+	if want := "msg peer_x one two three four"; m.Input != want {
+		t.Fatalf("Input = %q, want %q", m.Input, want)
+	}
+}
+
 func TestHelpGolden(t *testing.T) {
 	m, p, _ := cmdModel(t, newClock())
 	p.press("?")

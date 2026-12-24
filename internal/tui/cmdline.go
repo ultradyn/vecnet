@@ -92,7 +92,7 @@ func updateCommand(m *Model, msg tea.Msg) tea.Cmd {
 	c := lineOf(m)
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
-		m.Input += Clean(msg.Content)
+		m.Input += Clean(pasteBreaks.Replace(msg.Content))
 		c.matches = nil
 	case tea.KeyPressMsg:
 		key := msg.String()

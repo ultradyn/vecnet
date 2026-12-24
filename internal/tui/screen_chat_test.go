@@ -831,6 +831,17 @@ func TestSendFlow(t *testing.T) {
 			t.Fatalf("text %q", got)
 		}
 	})
+	t.Run("a pasted carriage return is a line break", func(t *testing.T) {
+		a, _, p := chatOpen(t)
+		p.press("i")
+		// tmux sends a bare CR for each pasted newline.
+		p.send(tea.PasteMsg{Content: "first\rsecond\r\nthird\n\rfifth"})
+		p.press("enter")
+		p.until("send", func() bool { return len(a.sends()) == 1 })
+		if got, want := a.sends()[0].Content.Text, "first\nsecond\nthird\n\nfifth"; got != want {
+			t.Fatalf("text %q, want %q", got, want)
+		}
+	})
 }
 
 // wireSend sends through the real client, so a test can see the HTTP request.
