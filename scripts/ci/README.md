@@ -50,7 +50,7 @@ decreases. Failed, skipped and unfinished observations contribute no timing.
 Linux, package fallbacks, whole-package costs and startup hints remain unchanged.
 Whole-package costs require a successful non-overlapping process covering the
 exact discovered root set; these new imports supply root costs only.
-The latest refresh applies the same rule to run 50614477275, attempt 1, source
+The next refresh applies the same rule to run 50614477275, attempt 1, source
 `53760c7d`, for both platforms: it adds 202 Windows and 282 Linux roots and
 raises 1,133 and 559 hints; no hint decreases and no other field changes.
 `rootRefreshes` records the run and its log hashes. Replaying that run's own
@@ -58,6 +58,13 @@ costs lowers the modeled worst Windows group from 36.2s to 26.1s on x64 and from
 40.7s to 27.9s on ARM64. Slow hosted runners can still exceed the 53s owner.
 Three Claude CLI hints predate fixtures that no longer wait on the disk or on
 PowerShell; reset them only from a native run of the new fixtures.
+The latest refresh is for Windows only, from run 51540743027, attempt 1, source
+`cf80a40b`: it adds 52 roots, raises 729 and drops one removed test. Replaying
+that run's costs lowers the modeled latest ARM64 lane end from 281s to 259s and
+its worst group from 47.8s to 34.7s (measured: 287s and 50s); x64 stays near
+230s. The six roots that shared the slowest group now have six groups, but their
+hints include the disk stall described below: reset them from a run of the
+cheaper fixtures.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
