@@ -60,7 +60,7 @@ func (r *Reader) Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.Thread
 	}
 	limit := threadPageLimit(q.Limit)
 	now := r.Hub.Now()
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT t.thr_id FROM threads t
    WHERE (?1='' OR EXISTS(SELECT 1 FROM thread_participants p WHERE p.thr_id=t.thr_id AND p.peer_id=?1))
    AND (?5='' OR NOT EXISTS(SELECT 1 FROM thread_participants x WHERE x.thr_id=t.thr_id AND x.peer_id=?5))
@@ -163,7 +163,7 @@ func readThreadRow(ctx context.Context, tx *sql.Tx, id string, now time.Time) (o
 func (r *Reader) Thread(ctx context.Context, c auth.Caller, thrID string) (opapi.ThreadDetail, error) {
 	now := r.Hub.Now()
 	out := opapi.ThreadDetail{Now: envelope.FormatTime(now), Files: []opapi.ThreadFile{}, OpenApprovals: []opapi.ThreadApproval{}}
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if out.Row, err = readThreadRow(ctx, tx, thrID, now); err != nil {
 			return err
@@ -235,7 +235,7 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 		return out, threadInvalid("after", "after must be a msg_ id")
 	}
 	limit = threadPageLimit(limit)
-	err := r.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := r.Hub.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		var exists int
 		err := tx.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE thr_id=?`, thrID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
