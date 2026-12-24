@@ -116,7 +116,8 @@ for (const seed of seeds) test(`wakes survive random faults (seed ${seed})`, { t
     await faults[name](); await pass(pick([10, 500, 1000, 3000, 20_000, 70_000]));
   }
 
-  // The faults stop. Nothing tells the engine; the last one may be a config rewrite.
+  // The faults stop. The engine hears of it only if the thread was blocked or
+  // unloaded, which it must not stay. The last fault may be a config rewrite.
   if (random() < 0.7) { await wake(); await pass(pick([10, 1000])); await wake(); await pass(pick([10, 1000])); rewriteConfig(); steps.push('two wakes and a config rewrite'); }
   reply = ''; refusals = 0; ledger = false; during = undefined; fault(healthy);
   if (h.binding.expiresAt < h.clock.now() + 10 * hour) expireAt(h.clock.now() + 100 * hour);

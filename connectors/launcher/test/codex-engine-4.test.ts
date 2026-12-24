@@ -694,6 +694,27 @@ for (const [op, prefix, nth] of [
   assert.equal(existsSync(h.plan.trace + '.pending'), false);
 });
 
+// The same deliveries give the same key, so a second claim of them reuses the row's name.
+for (const send of ['accepted', 'uncertain'] as const) test(`a leftover release does not remove the row of a newer ${send} send`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let sends = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms).catch(e => { if (method === 'turn/start') sends++; throw e; });
+    if (method === 'turn/start' && ++sends === 2 && send === 'uncertain') { rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+    return result;
+  } }) });
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' }); h.fake.withholdNextItem();
+  const remove = h.kv.delete; let left = 1;
+  h.kv.delete = key => { if (key.startsWith('releasing:') && left-- > 0) throw new Error('disk full'); remove(key); };
+  await h.wake(); assert.equal(h.kv.keys('releasing:').length, 1); assert.equal(h.sends().length, 1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(1); // Pushes before the retry.
+  assert.equal(h.sends().length, 2); const key = h.rows()[0].key;
+  for (let i = 0; i < 5; i++) { await h.tick(1000); await eventually(() => h.engine.state() !== 'connecting'); }
+  assert.deepEqual(h.rows().map(r => r.key), [key], 'the newer send keeps its row');
+  h.fake.recordLater(key, h.clock.now()); await h.tick(); for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.equal(h.rows().length, 0); assert.equal(receiptSettles(h).length, 1); assert.equal(h.kv.keys('releasing:').length, 0);
+  assert.equal(existsSync(h.plan.trace + '.pending'), false); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, 2);
+});
+
 test('a binding that expires while a changed config is checked can be renewed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { binding: { expiresAt: hour } }), crash = h.plan.trace + '.crash';
   h.clock.advance(hour - 2000 - h.clock.now()); await h.sync();
@@ -728,6 +749,20 @@ test('a watch that cannot be started is tried again', { skip: process.platform =
   h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
   for (let i = 0; i < 50 && refused < 3; i++) { await h.tick(1000); await delay(10); }
   assert.equal(refused, 3); await h.wake(); assert.equal(h.sends().length, 1);
+});
+
+test('a watch that never starts is tried once a second, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (args.includes('watch')) { refused++; throw new Error('spawn E2BIG'); }
+    return spawn(file, args, options);
+  }) as typeof spawn; syncBuiltinESMExports();
+  h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
+  for (let i = 0; i < 50 && !refused; i++) { await h.tick(1000); await delay(10); }
+  for (let i = 0; i < 5; i++) await h.tick(minute); // Each heartbeat checks the watch too.
+  refused = 0; for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.ok(refused >= 15 && refused <= 25, `got ${refused} attempts in 20 seconds`);
 });
 
 for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

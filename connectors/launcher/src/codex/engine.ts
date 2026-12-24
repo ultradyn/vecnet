@@ -323,8 +323,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // Accepted claims can survive a rejected settle; a zero release is not
     // proof of cleanup, so keep both rows until the CLI confirms release.
     kv.set('releasing:' + r.claim, JSON.stringify(r));
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key);
-    try { await release(r.claim, r.attempt, r.deliveries.length); await clear(r, 'released'); failedReleases = 0; }
+    // The same deliveries give the same key. If only this release was left over,
+    // a newer claim can own the row by now.
+    const row = parseRow('inflight:' + r.key), newer = row !== undefined && row.claim !== r.claim;
+    if (!newer) { waitingRetry.delete(r.key); waitForIdle.delete(r.key); }
+    try {
+      await release(r.claim, r.attempt, r.deliveries.length);
+      if (newer) kv.delete('releasing:' + r.claim); else await clear(r, 'released');
+      failedReleases = 0;
+    }
     catch { failedReleases++; log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
   }
   async function releaseDormantRetries() {
@@ -1009,7 +1016,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // hub identity, caller and stream scope. Never widen it (or change which
     // stream this binding's invocation opens) just to increase reuse.
     let failed = false;
-    const respawn = () => { watchRetry = clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); };
+    const respawn = () => { watchRetry ??= clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); };
     const request: WatchRequest = {
       scope: {
         hubIdentity: b.hub, endpoint: b.hub, streamOwner: b.caller, credentialSlot: configPath ?? 'unlocatable',
@@ -1059,7 +1066,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
