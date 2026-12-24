@@ -182,8 +182,11 @@ test('a rename rebuilds the messages that name the peer, and no others', async t
 test('receipts move on a message that is otherwise unchanged', async t => {
   const v = await view(t, { messages: [msg(1, { sender: ME, recipients: [A, B] }), msg(2)] });
   assert.match(v.node(1).querySelector('.rc').textContent, /ann accepted/);
+  const before = nodes(v);
   v.hub.deliveries.set('msg_1 ' + A, { display: 'processed', state: 'processed' });
   await reload(v, TAG);
+  // Only its receipt line is new: the operator may be selecting its text.
+  unmoved(v, before);
   assert.equal(v.node(1).querySelector('.st-processed').textContent, 'ann processed');
   assert.equal(v.node(1).querySelectorAll('.rc').length, 1);
 });
@@ -293,6 +296,12 @@ test('the reply target and Show full text redraw their own message', async t => 
   v.node(1).querySelector('.showfull').click();
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(v.node(1).querySelector('.full').textContent, 'the whole text');
+  // A reaction rebuilds the message being read; it stays scrolled where it was.
+  v.node(1).querySelector('.full').scrollTop = 120;
+  v.hub.messages[0].reactions = [{ emoji: '👍', peers: [A] }];
+  await reload(v, TAG);
+  assert.ok(v.node(1).querySelector('.rx-chip'));
+  assert.equal(v.node(1).querySelector('.full').scrollTop, 120);
   v.node(1).querySelector('.showfull').click();
   assert.equal(v.node(1).querySelector('.full'), null);
   unmoved(v, [two, three]);
@@ -380,4 +389,69 @@ test('after any run of changes the kept messages equal a fresh mount of the thre
       root.remove();
     }
   }
+});
+
+// ---------- The header's controls ----------
+
+const archive = v => v.root.querySelectorAll('.thead button').find(b => /rchive/.test(b.textContent));
+
+test('an armed Archive stays armed and focused through a redraw, and still archives', async t => {
+  const v = await view(t);
+  const btn = archive(v);
+  btn.focus();
+  btn.click();
+  assert.equal(btn.textContent, 'Confirm archive');
+  v.hub.title = 'Renamed';
+  v.hub.unread = 2;
+  await reload(v, 'peers', 'inbox', TAG);
+  assert.equal(v.root.querySelector('h1').textContent, 'Renamed');
+  assert.equal(archive(v), btn);
+  assert.equal(btn.textContent, 'Confirm archive');
+  assert.equal(document.activeElement, btn);
+  btn.click();
+  await v.settled();
+  assert.equal(v.hub.archived, at(9));
+});
+
+test('Archive follows the thread: archived elsewhere, it disarms and offers Unarchive', async t => {
+  const v = await view(t);
+  archive(v).click();
+  v.hub.archived = at(8);
+  await reload(v, TAG);
+  assert.equal(archive(v).textContent, 'Unarchive');
+  assert.equal(archive(v).classList.contains('armed'), false);
+  assert.match(v.root.querySelector('.archived-note').textContent, /^Archived\./);
+  // One click arms, the second unarchives: the first click did not carry over.
+  archive(v).click();
+  assert.equal(archive(v).textContent, 'Confirm unarchive');
+  assert.equal(v.hub.archived, at(8));
+  archive(v).click();
+  await v.settled();
+  assert.equal(v.hub.archived, null);
+  assert.equal(archive(v).textContent, 'Archive');
+  assert.equal(v.root.querySelector('.archived-note'), null);
+});
+
+test('Mark thread read stays in place and focused while other things change', async t => {
+  const v = await view(t);
+  v.hub.unread = 2;
+  await reload(v, 'inbox');
+  const btn = v.root.querySelector('.thread-read-all');
+  btn.focus();
+  v.hub.title = 'Renamed';
+  await reload(v, TAG);
+  assert.equal(v.root.querySelector('.thread-read-all'), btn);
+  assert.equal(btn.moves, 0);
+  assert.equal(document.activeElement, btn);
+  v.hub.unread = 0;
+  await reload(v, 'inbox');
+  assert.equal(btn.isConnected, false);
+});
+
+test('a header that says the same is not redrawn, so its text stays selected', async t => {
+  const v = await view(t);
+  const h1 = v.root.querySelector('h1');
+  await reload(v, 'peers', 'threads', TAG);
+  assert.ok(h1.isConnected);
+  assert.equal(h1.moves, 0);
 });

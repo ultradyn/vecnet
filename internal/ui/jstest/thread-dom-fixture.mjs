@@ -1,6 +1,6 @@
 // A DOM small enough to read and complete enough to mount the thread view: a
 // node keeps its identity, its parent and its connection, a removed node drops
-// focus as a browser does, and `moves` counts connected nodes put in again.
+// focus as a browser does, and `moves` counts the times it left the page.
 const VOID = Symbol('text');
 
 function parseCompound(s) {
@@ -48,8 +48,11 @@ const sibling = (n, by) => (n.parentNode ? n.parentNode.childNodes[n.parentNode.
 function detach(n) {
   const p = n.parentNode;
   if (!p) return;
-  const f = document.activeElement;
-  if (n.isConnected && f && n.contains(f)) document.activeElement = document.body;
+  // A late timer may still write to a node that left the page long ago.
+  if (n instanceof El && n.isConnected) {
+    n.moves++;
+    if (n.contains(document.activeElement)) document.activeElement = document.body;
+  }
   p.childNodes.splice(p.childNodes.indexOf(n), 1);
   n.parentNode = null;
 }
@@ -100,14 +103,13 @@ export class El {
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children[this.children.length - 1] || null; }
   get nextSibling() { return sibling(this, 1); }
-  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === document.body; }
+  get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n.tagName === 'BODY'; }
   get textContent() { return this.childNodes.map(n => n.textContent).join(''); }
   set textContent(v) { this.replaceChildren(...(v === '' ? [] : [String(v)])); }
   contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
   insertBefore(node, ref) {
     const n = node instanceof El || node instanceof Text ? node : new Text(node);
     if (n === ref) return n;
-    if (n instanceof El && n.isConnected) n.moves++;
     detach(n);
     const i = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
     this.childNodes.splice(i, 0, n);

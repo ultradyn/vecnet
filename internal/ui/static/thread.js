@@ -539,11 +539,11 @@ export function mount(root, ctx) {
   }
 
   // keyOf is everything message() draws from, so an equal key is an equal
-  // node. The unread and target classes and New are set outside it.
+  // node. The unread and target classes, New and the receipts are set outside it.
   function keyOf(it, prev, today) {
     const m = it.message, now = store.hubNow(), a = it.approval && it.approval.approval_id, full = S.full.get(m.message_id);
-    const people = [m.sender, ...(m.recipients || []), it.parent && it.parent.sender, ...it.receipts.map(r => r.recipient), ...(m.reactions || []).flatMap(g => g.peers || [])];
-    return JSON.stringify([it, prev && prev.created_at, new Date(m.created_at).toDateString() === today,
+    const people = [m.sender, ...(m.recipients || []), it.parent && it.parent.sender, ...(m.reactions || []).flatMap(g => g.peers || [])];
+    return JSON.stringify([{ ...it, receipts: null }, prev && prev.created_at, new Date(m.created_at).toDateString() === today,
       people.map(id => id && nameOf(id)), kindOf(m.sender), ctx.avatarOf ? ctx.avatarOf(m.sender) : null,
       full && full.state, a && [S.closed.has(a), S.answered.get(a), S.answering.has(a), S.expired.has(a)],
       (m.attachments || []).filter(x => x !== it.spill).map(x => {
@@ -582,11 +582,21 @@ export function mount(root, ctx) {
         it.spill ? spillBlock(m, it.spill) : (m.content && m.content.truncated ? h('span', { class: 'trunc', text: 'Preview only. The hub truncated this text.' }) : null),
         it.approval ? approvalCard(it.approval, e.ticks) : jobBox(m),
         files.length ? h('div', { class: 'atts' }, files) : null,
-        R.chipsRow(m),
-        it.receipts.length ? h('div', { class: 'rc' }, it.receipts.map(r => h('span', { class: 'st-' + r.display, title: r.delivery_id + ' · ' + r.state }, h('i'), nameOf(r.recipient) + ' ' + r.display))) : null));
+        R.chipsRow(m)));
     el.querySelectorAll('a.plink').forEach((a, i) => { a.dataset.focus = 'peer-' + i; });
     el.querySelectorAll('button.thumb').forEach(b => { b.dataset.focus = 'thumb-' + b.dataset.sha; });
     return el;
+  }
+
+  // receipts redraws only a message's receipt line: every ack and receipt moves
+  // it, often on the message whose text the operator is reading or selecting.
+  function receipts(e, it) {
+    const k = JSON.stringify(it.receipts.map(r => [r, nameOf(r.recipient)]));
+    if (e.rc === k) return;
+    e.rc = k;
+    const old = e.el.querySelector('.rc');
+    if (old) old.remove();
+    if (it.receipts.length) e.el.lastElementChild.append(h('div', { class: 'rc' }, it.receipts.map(r => h('span', { class: 'st-' + r.display, title: r.delivery_id + ' · ' + r.state }, h('i'), nameOf(r.recipient) + ' ' + r.display))));
   }
 
   const head = h('div', { class: 'thead' }), list = h('div', { class: 'msgs' }), comp = composer();
@@ -629,6 +639,31 @@ export function mount(root, ctx) {
       divider = h('div', { class: 'newdiv', role: 'separator', 'aria-label': 'New messages' }, h('span', { text: 'New' }));
     }
     return divider;
+  }
+
+  // The header's nodes, each replaced only when what it says changes. The
+  // Archive button lives as long as the archived state it acts on, so a redraw
+  // does not disarm it and a change of state does.
+  let h1 = null, h1Key = '', archiveBtn = null, archiveFor = null;
+  const idLine = h('div', { class: 'ids' }), archivedNote = h('p', { class: 'note archived-note' });
+  const say = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  function heading(t) {
+    const name = t ? title(t, me, nameOf) : '', k = JSON.stringify([!!t, !!(t && t.title), name]);
+    if (k !== h1Key) {
+      h1Key = k;
+      h1 = t ? h('h1', { class: t.title ? null : 'un', text: name }) : h('h1', null, idText(threadId));
+    }
+    return h1;
+  }
+  function archiveButton(archived) {
+    if (archiveFor !== archived) {
+      archiveFor = archived;
+      archiveBtn = confirmButton(archived ? 'Unarchive' : 'Archive', archived ? 'Confirm unarchive' : 'Confirm archive', async () => {
+        try { await (archived ? api.unarchiveThread(threadId) : api.archiveThread(threadId)); store.invalidate('threads', tag); }
+        catch (e) { toast(e.message || String(e), true); }
+      });
+    }
+    return archiveBtn;
   }
 
   // arrange makes want the parent's children by adding and removing only what
@@ -697,25 +732,23 @@ export function mount(root, ctx) {
     const t = thread(), all = msgs(), d = detail.get();
     const dead = !history.get() && history.error() && history.error().code === 'unknown_thread';
     comp.hidden = !!dead;
-    const headHadFocus = head.contains(document.activeElement) && document.activeElement === readBtn;
-    head.replaceChildren(t ? h('h1', { class: t.title ? null : 'un', text: title(t, me, nameOf) }) : h('h1', null, idText(threadId)),
-      h('div', { class: 'ids', text: threadId + (t ? ' · ' + plural(t.message_count, 'message') : '') }));
+    say(idLine, threadId + (t ? ' · ' + plural(t.message_count, 'message') : ''));
+    const heads = [heading(t), idLine];
     // Offered while this thread has unread for the operator (the inbox
     // head's count, which the sidebar shows too) or while a run is going.
     const ib = ctx.inboxHead && ctx.inboxHead.get();
     const left = ib && ib.unread_by_thread ? ib.unread_by_thread[threadId] || 0 : 0;
-    if (left > 0 || readBusy) {
-      head.append(readBtn);
-      if (headHadFocus) readBtn.focus({ preventScroll: true });
-    }
+    if (left > 0 || readBusy) heads.push(readBtn);
+    const archiveFocused = !!archiveBtn && document.activeElement === archiveBtn;
     if (d?.row && api.archiveThread) {
-      const archived = !!d.row.archived_at;
-      head.append(confirmButton(archived ? 'Unarchive' : 'Archive', archived ? 'Confirm unarchive' : 'Confirm archive', async () => {
-        try { await (archived ? api.unarchiveThread(threadId) : api.archiveThread(threadId)); store.invalidate('threads', tag); }
-        catch (e) { toast(e.message || String(e), true); }
-      }));
-      if (archived) head.append(h('p', { class: 'note archived-note', text: `Archived${d.row.archived_by === 'hub' ? ' automatically' : ''}. Peers can still read and post. A new message reopens this thread.` }));
+      heads.push(archiveButton(!!d.row.archived_at));
+      if (d.row.archived_at) {
+        say(archivedNote, `Archived${d.row.archived_by === 'hub' ? ' automatically' : ''}. Peers can still read and post. A new message reopens this thread.`);
+        heads.push(archivedNote);
+      }
     }
+    arrange(head, heads);
+    if (archiveFocused && document.activeElement !== archiveBtn) archiveBtn.focus({ preventScroll: true });
     // Unread needs my deliveries (the matrix); if it fails, history shows
     // and the view is placed once it loads.
     const ready = !!history.get() && !!matrix.get();
@@ -735,25 +768,29 @@ export function mount(root, ctx) {
       const key = keep && f.dataset.focus;
       const its = items(all, matrix.get() || null, (d && d.open_approvals) || []);
       const isUnread = new Set(unread.map(u => u.message_id));
-      const today = new Date().toDateString(), next = new Map();
+      const today = new Date().toDateString(), next = new Map(), scrolled = [];
       const want = its.flatMap((it, i) => {
         const id = it.message.message_id, prev = i ? its[i - 1].message : null, k = keyOf(it, prev, today);
         let e = kept.get(id);
         if (!e || e.key !== k) {
+          const old = e && e.el.querySelector('.full');
           e = { key: k, ticks: [], agos: [] };
           e.el = message(it, prev, e);
+          if (old && old.scrollTop) scrolled.push([e.el.querySelector('.full'), old.scrollTop]);
         } else if (!R.picker.hidden) {
           // A new react button pins the open picker to where the row is now.
           const b = e.el.querySelector('.rx-btn[aria-expanded="true"]');
           if (b) b.replaceWith(R.button(it.message));
         }
         next.set(id, e);
+        receipts(e, it);
         e.el.classList.toggle('unread', isUnread.has(id) && !reader.seen(id));
         if (!it.system) e.el.classList.toggle('target', id === S.replyTo);
         return id === S.divider ? [newDivider(), e.el] : [e.el];
       });
       kept = next;
       arrange(list, want);
+      for (const [el, top] of scrolled) if (el) el.scrollTop = top;
       const again = keep && !f.isConnected && document.getElementById(keep.id);
       const control = again && [...again.querySelectorAll('[data-focus]')].find(el => el.dataset.focus === key);
       if (control && !control.matches(':disabled')) control.focus({ preventScroll: true });
