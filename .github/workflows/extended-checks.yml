@@ -136,5 +136,7 @@ jobs:
           node scripts/ci/toolchain.mjs download
           node scripts/ci/toolchain.mjs extract
       # The timeout is for one package. The default of 10 minutes is too short here.
+      # The skipped test starts no goroutine of its own and takes half of the
+      # hub's time under the race detector. Release runs it without the detector.
       - name: Test with the race detector
-        run: go test -race -p 2 -count=1 -timeout 40m $PACKAGES
+        run: go test -race -p 2 -count=1 -timeout 40m -skip '^TestRetentionOneRowSliceIndependentOfPolicyHistory$' $PACKAGES

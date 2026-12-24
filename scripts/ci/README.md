@@ -444,7 +444,9 @@ check a branch first, start the workflow by hand on it. It covers `hub`, `cli`,
 with the most shared state, and those that serve requests. Every other package is
 left out to save time, among them `tui`, `push`, `events`, `opview` and
 `cmd/vecnet-hub`; run `go test -race` for those by hand after a change to their
-concurrency.
+concurrency. One hub test is skipped there as well,
+`TestRetentionOneRowSliceIndependentOfPolicyHistory`: it starts no goroutine of its
+own and took 14 of the hub's 25 minutes.
 
 ## npm publication recovery
 
