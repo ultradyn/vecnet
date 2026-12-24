@@ -513,6 +513,87 @@ func TestBackgroundRepairStopsAtRuntimeOfAnotherBuild(t *testing.T) {
 	}
 }
 
+// Nobody can use a kept runtime that does not verify, so repair is not done.
+func TestKeptRuntimeThatCannotBeVerifiedIsPending(t *testing.T) {
+	a, _, home := localRegistryFixture(t)
+	localPolicyRuntime(t, home, "0.2.9")
+	kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "0.2.9"}, Running: "0.2.3", Active: true}
+	if err := a.reportKeptRuntime(kept); err != nil {
+		t.Fatal(err)
+	}
+	if report := localPolicyReport(t, a); report.State != "ready" {
+		t.Fatalf("a runtime that verifies is not ready: %#v", report)
+	}
+	installed, err := localruntime.Read(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(installed.Release, "vecnet")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reportKeptRuntime(kept); err != nil {
+		t.Fatal(err)
+	}
+	if report := localPolicyReport(t, a); report.State != "pending" || !strings.Contains(report.Reason, "cannot be verified") {
+		t.Fatalf("a damaged runtime was reported ready: %#v", report)
+	}
+}
+
+// A newer copy may have repaired after this one was scheduled.
+func TestBackgroundRepairRechecksRefusal(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	path := localPolicyHook(t, a, root, "0.2.8")
+	localPolicyVersion(t, "0.2.9")
+	newer := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.3.0", BinarySHA256: strings.Repeat("a", 64), AttemptedAt: time.Now().UTC()}
+	if err := a.writeLocalState("repair-status.json", mustLocalJSON(newer)); err != nil {
+		t.Fatal(err)
+	}
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+		t.Fatalf("older copy repaired after a newer one: %s %v", raw, err)
+	}
+	if report := localPolicyReport(t, a); report.Version != "0.3.0" {
+		t.Fatalf("older copy replaced the newer one's report: %#v", report)
+	}
+}
+
+func TestLocalStartupDoesNotAdoptHooksOfAnotherCopy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, root, _ := localRegistryFixture(t)
+		localPolicyVersion(t, "0.2.9")
+		path := filepath.Join(root, ".codex", "hooks.json")
+		if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureWriteFile(path, []byte(localPolicyCopyHooks(t)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		starts := 0
+		a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+		adopted := func() int {
+			t.Helper()
+			a.localStartup([]string{"peers"})
+			projects, err := a.localProjects()
+			if err != nil || len(projects) != 1 {
+				t.Fatalf("%#v %v", projects, err)
+			}
+			return len(projects[0].Artifacts)
+		}
+		if n := adopted(); n != 0 || starts != 0 {
+			t.Fatalf("adopted %d hook files of a working copy, started %d repairs", n, starts)
+		}
+		// Hooks that nobody can run are open to adoption.
+		if err := cliFixtureWriteFile(path, []byte(strings.Replace(localPolicyHooks, "vecnet hook", filepath.ToSlash(filepath.Join(root, "gone", "vecnet"))+" hook", 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if n := adopted(); runtime.GOOS != "windows" && (n != 1 || starts != 1) {
+			t.Fatalf("adopted %d broken hook files, started %d repairs", n, starts)
+		}
+	})
+}
+
 func TestLocalStartupReadsInstalledRuntimeVersion(t *testing.T) {
 	a, _, home := localRegistryFixture(t)
 	localPolicyRuntime(t, home, "0.2.9")
@@ -1003,21 +1084,26 @@ func TestRepairListsMissingProjectWithoutFailing(t *testing.T) {
 
 func TestLocalStartupLeavesLastingFailuresToPeriodicCheck(t *testing.T) {
 	for _, tc := range []struct {
-		name, state string
-		change      func(*localRepairReport)
-		starts      int
+		name, installed, state string
+		change                 func(*localRepairReport)
+		starts                 int
 	}{
-		{"failed a minute ago", "pending", func(*localRepairReport) {}, 0},
-		{"failed eleven minutes ago", "pending", func(r *localRepairReport) { r.AttemptedAt = r.AttemptedAt.Add(-10 * time.Minute) }, 1},
-		{"failed for an older release", "pending", func(r *localRepairReport) { r.Version = "0.2.8" }, 1},
-		{"ready a minute ago", "ready", func(*localRepairReport) {}, 0},
+		{"failed a minute ago", "0.2.9", "pending", func(*localRepairReport) {}, 0},
+		{"failed to update a minute ago", "0.2.8", "pending", func(*localRepairReport) {}, 0},
+		{"failed eleven minutes ago", "0.2.9", "pending", func(r *localRepairReport) { r.AttemptedAt = r.AttemptedAt.Add(-10 * time.Minute) }, 1},
+		{"failed for an older release", "0.2.9", "pending", func(r *localRepairReport) { r.Version = "0.2.8" }, 1},
+		{"ready a minute ago", "0.2.9", "ready", func(*localRepairReport) {}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a, root, _ := localRegistryFixture(t)
 				localPolicyVersion(t, "0.2.9")
-				localPolicyHook(t, a, root, "0.2.9")
-				if err := a.updateLocalProject(root, func(p *localProject) error { p.Status = "deferred"; return nil }); err != nil {
+				localPolicyHook(t, a, root, tc.installed)
+				if err := a.updateLocalProject(root, func(p *localProject) error {
+					p.Status = "deferred"
+					p.Artifacts[0].InstalledAt = time.Now().Add(-time.Hour)
+					return nil
+				}); err != nil {
 					t.Fatal(err)
 				}
 				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().Add(-time.Minute)}
