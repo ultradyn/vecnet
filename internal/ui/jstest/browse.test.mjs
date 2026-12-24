@@ -168,3 +168,63 @@ test('a failed Load more recovers without a thread event', async () => {
   assert.doesNotMatch(p.text(), /temporarily down/);
  });
 });
+
+// A hub's thread list: at most 200 rows a page, the cursor naming the last one.
+function threadHub(n) {
+ const hub = { ids: Array.from({ length: n }, (_, i) => 't' + i), calls: [] };
+ hub.threads = async q => {
+  hub.calls.push(q);
+  const from = q.cursor ? hub.ids.indexOf(q.cursor) + 1 : 0, ids = hub.ids.slice(from, from + Math.min(200, q.limit));
+  return { threads: ids.map(id => threadRow(id)), next: from + ids.length < hub.ids.length ? ids.at(-1) : null };
+ };
+ return hub;
+}
+const loadTo = async (list, n) => { await list.load({}); while (list.state().rows.length < n) await list.more(); };
+
+test('a refresh keeps more than 200 loaded threads and swaps them in one step', async () => {
+ const hub = threadHub(310), seen = [];
+ const list = createThreadList(hub, 'me', () => seen.push(list.state().rows.length));
+ await loadTo(list, 250); hub.calls.length = seen.length = 0;
+ hub.ids.unshift('new'); await list.refresh();
+ assert.deepEqual(hub.calls.map(q => q.limit), [200, 50]); assert.equal(hub.calls[1].cursor, 't198');
+ assert.equal(list.state().rows.length, 250); assert.equal(list.state().rows[0].thread.thread_id, 'new');
+ assert.deepEqual(seen, [250, 250], 'the rows never pass through a shorter list');
+ assert.deepEqual([...visibleSelection(new Set(['t10', 't240']), list.state().rows).ids], ['t10', 't240']);
+ hub.ids.length = 210; await list.refresh();
+ assert.equal(list.state().rows.length, 210); assert.equal(list.state().next, null, 'stops where the list ends');
+ list.close();
+});
+test('a refresh that fails or is replaced part way leaves the rows alone', async () => {
+ const hub = threadHub(310), list = createThreadList(hub, 'me'), page = hub.threads;
+ await loadTo(list, 250);
+ hub.threads = async q => { if (q.cursor) throw Error('second page down'); return page(q); };
+ assert.equal(await list.refresh(), true); assert.equal(list.state().rows.length, 250); assert.equal(list.state().error, 'second page down');
+ let release; hub.threads = q => q.cursor ? new Promise(resolve => { release = () => resolve(page(q)); }) : page(q);
+ const old = list.refresh(); while (!release) await new Promise(resolve => setImmediate(resolve));
+ hub.calls.length = 0; hub.threads = page; const next = list.load({ q: 'x' }); release();
+ assert.equal(await old, false); assert.equal(await next, true); assert.equal(list.state().rows.length, 50);
+ list.close();
+});
+test('a refresh that overtakes Load more still brings the page that was asked for', async () => {
+ const hub = threadHub(310), list = createThreadList(hub, 'me');
+ await list.load({}); const more = list.more(); await list.refresh();
+ assert.equal(await more, false); assert.equal(list.state().rows.length, 100);
+ await list.load({ q: 'x' }); await list.refresh(); assert.equal(list.state().rows.length, 50, 'a new filter starts from one page');
+ list.close();
+});
+test('a hub that repeats a page does not keep a refresh asking', async () => {
+ let calls = 0; const list = createThreadList({ threads: async () => { calls++; return { threads: [threadRow('t0')], next: 'again' }; } }, 'me');
+ await list.load({}); await list.refresh(); assert.equal(calls, 3); assert.equal(list.state().rows.length, 1); list.close();
+});
+test('a thread event keeps every loaded row and its tick', async () => {
+ const hub = threadHub(310);
+ await threadsPage(hub.threads, async p => {
+  await p.store.settled();
+  const settle = async n => { while (p.rows().length < n) await new Promise(resolve => setImmediate(resolve)); };
+  for (let n = 100; n <= 250; n += 50) { p.button('Load more').on.click({}); await settle(n); }
+  p.root.querySelectorAll('input').find(i => i.getAttribute('aria-label') === 'Select all loaded threads').on.change({ target: { checked: true } });
+  await p.pump([{ events: [messageIn('t3')], next_cursor: '1' }]); await p.store.settled();
+  assert.equal(p.rows().length, 250);
+  assert.equal(p.rows().filter(r => r.querySelector('input').getAttribute('checked') !== null).length, 250);
+ });
+});

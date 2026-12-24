@@ -15,16 +15,19 @@ try {
   assert((await asPeer('codex', 'POST', '/v1/presence', { state: 'working', at: new Date().toISOString() })).ok, 'presence for codex');
   await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 50);
   assert(await retry.isHidden(), 'Retry stayed after the list loaded');
-  await page.getByRole('button', { name: 'Load more', exact: true }).click();
-  await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 100);
+  // Past 200 rows, the most one request returns, a refresh needs a second page.
+  for (let n = 100; n <= 250; n += 50) {
+   await page.getByRole('button', { name: 'Load more', exact: true }).click();
+   await page.waitForFunction(n => document.querySelectorAll('.thread-results tbody tr').length === n, n);
+  }
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).check();
   const originalIDs = await rows.evaluateAll(xs => xs.map(x => x.dataset.threadId));
-  const reload = page.waitForResponse(r => { const u = new URL(r.url()); return u.pathname === '/v1/admin/threads' && u.searchParams.get('limit') === '100'; });
+  const reload = page.waitForResponse(r => { const u = new URL(r.url()); return list(u) && u.searchParams.get('limit') === '50' && u.searchParams.has('cursor'); });
   const archived = await asPeer('operator', 'POST', `/v1/admin/threads/${originalIDs[0]}/archive`);
   assert(archived.ok, 'external archive failed'); await reload;
   await page.waitForFunction(id => !document.querySelector(`[data-thread-id="${id}"]`), originalIDs[0]);
-  assert(await rows.count() === 100, 'live refresh collapsed loaded depth');
-  assert(await rows.locator('input:checked').count() === 99, 'selection retained an absent thread');
+  assert(await rows.count() === 250, 'live refresh collapsed loaded depth');
+  assert(await rows.locator('input:checked').count() === 249, 'selection retained an absent thread');
   assert(await page.getByRole('checkbox', { name: 'Select all loaded threads' }).evaluate(el => !el.checked && el.indeterminate), 'master selection did not reflect visible rows');
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).check();
   await page.getByRole('checkbox', { name: 'Select all loaded threads' }).uncheck();
