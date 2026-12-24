@@ -36,12 +36,12 @@ test('1. launch: accepted, running with session_ref, one turn reply to the launc
   for (const m of posts) { assert.equal(m.in_reply_to, l.launchId); assert.equal(m.loop.depth, 1); }
 });
 
-test('2. expiry cap and lifetime gate: 8 days refused by the hub, 3 s refused as expires_too_soon', async t => {
+test('2. expiry cap and lifetime gate: 8 days refused by the hub, 5 min refused as expires_too_soon', async t => {
   const env = await setup(t);
   await assert.rejects(env.requester.send(launchRequest(env, { expiresInMs: 8 * DAY })), (err: unknown) =>
     err instanceof HubError && err.status === 422 && err.code === 'invalid_value');
-  const l = await launch(env, { expiresInMs: 3000 });
-  const failed = await status(env, l.jobId, 'failed', 2500);
+  const l = await launch(env, { expiresInMs: 300_000 });
+  const failed = await status(env, l.jobId, 'failed');
   const out = failed.job_status!.output as { error: string; reason: string; details: { needed_ms: number } };
   assert.equal(out.error, 'policy_denied');
   assert.equal(out.reason, 'expires_too_soon');

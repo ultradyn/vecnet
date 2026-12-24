@@ -175,6 +175,8 @@ func blockTransferOAuth(t *testing.T, f *transferFixture, c auth.Caller, change 
 }
 
 func TestR2OAuthDownloadRevalidatesAfterProviderWait(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, wait := range []string{"signing", "head"} {
 		for _, change := range oauthTransferChanges {
 			t.Run(wait+"/"+change, func(t *testing.T) {
@@ -218,6 +220,8 @@ func TestR2OAuthDownloadRevalidatesAfterProviderWait(t *testing.T) {
 }
 
 func TestR2OAuthCompletionRevalidatesInsideTransactionAfterHEAD(t *testing.T) {
+	// Not about durability: skip the fsync on every commit.
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "normal")
 	for _, change := range oauthTransferChanges {
 		t.Run(change, func(t *testing.T) {
 			f, c := oauthTransferFixture(t)

@@ -1,6 +1,6 @@
-// Reaction chips, the react button and picker (PROTOCOL §17). Each update
-// rebuilds every .msg, so the picker is one node outside the list and the
-// open message lives here.
+// Reaction chips, the react button and picker (PROTOCOL §17). A
+// message that changes gets a new .msg, so the picker is one node outside the
+// list and the open message lives here.
 import { h } from './dom.js';
 import { markPriority, prioritySeg } from './prio.js';
 import { chips, errorText, nextOp, reactBody, REACTIONS } from './react-model.js';

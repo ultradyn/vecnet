@@ -176,7 +176,7 @@ func startDB(t *testing.T, db *store.DB, dir string, clock *FakeClock, cfgFn fun
 	t.Cleanup(func() {
 		close(env.stop) // ends session watchers and open streams
 		srv.Close()
-		db.Close()
+		closeUnsynced(db)
 	})
 
 	peer, secret, _, err := h.EnsureOperator(context.Background(), "operator")

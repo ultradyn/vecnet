@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -994,6 +996,95 @@ func TestWorkerRun(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Run did not return after cancel")
+	}
+}
+
+// A hub that restarts while a push waits on its receiver sends it again at once,
+// and the rest of the thread follows (PROTOCOL §3.4).
+func TestPushCutShortByRestartIsRetriedAtOnce(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	f := setup(t, func(n int, _ hit) reply {
+		if n == 0 {
+			close(entered)
+			<-release
+		}
+		return reply{Status: http.StatusOK}
+	})
+	t.Cleanup(func() { close(release) }) // before the receiver's own cleanup waits for it
+	s := f.send(f.aSec, f.msg("wake"))
+	body := f.msg("wake")
+	delete(body, "recipients")
+	body["thread_id"] = s.ThreadID
+	first, second := s.Deliveries[0].DeliveryID, f.send(f.aSec, body).Deliveries[0].DeliveryID
+
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.w.Run(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not push")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	restarted, err := hub.New(f.env.Hub.DB, f.env.Hub.Cfg, f.env.Now.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.w = &push.Worker{Hub: restarted, Now: f.env.Now.Now}
+	for _, id := range []string{first, second} {
+		if n := f.step(); n != 1 || f.row(id).State != "accepted" {
+			t.Fatalf("the restarted hub pushed %d deliveries, %s = %+v, want it accepted without a wait", n, id, f.row(id))
+		}
+	}
+	hits := f.rcv.Hits()
+	var got []string
+	for _, h := range hits {
+		got = append(got, h.Header.Get("webhook-id")+" "+h.Header.Get(push.HeaderAttempt))
+	}
+	if want := []string{first + " 1", first + " 2", second + " 1"}; !slices.Equal(got, want) {
+		t.Fatalf("pushes = %v, want %v", got, want)
+	}
+	if !bytes.Equal(hits[0].Body, hits[1].Body) {
+		t.Fatal("the retry changed the body")
+	}
+	if r := f.row(first); r.AttemptsLeft != hub.PushAttempts {
+		t.Fatalf("the restart used up an attempt: %+v", r)
+	}
+}
+
+// A delivery that was settled or claimed again while its push was in flight
+// is not queued a second time when the hub stops.
+func TestRequeueCutShortLeavesMovedDeliveries(t *testing.T) {
+	for name, move := range map[string]string{
+		"accepted":      `UPDATE deliveries SET state='accepted' WHERE dly_id=?`,
+		"expired":       `UPDATE deliveries SET state='expired' WHERE dly_id=?`,
+		"claimed again": `UPDATE deliveries SET attempt=attempt+1 WHERE dly_id=?`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, always(200))
+			id := f.send(f.aSec, f.msg("wake")).Deliveries[0].DeliveryID
+			due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+			if err != nil || len(due) != 1 || due[0].DeliveryID != id {
+				t.Fatalf("claimed %+v, err %v", due, err)
+			}
+			if _, err := f.env.Hub.DB.Exec(move, id); err != nil {
+				t.Fatal(err)
+			}
+			before := f.row(id)
+			if err := f.env.Hub.RequeueCutShort(f.ctx, due[0], f.env.Now.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if after := f.row(id); !reflect.DeepEqual(before, after) {
+				t.Fatalf("requeue changed %+v to %+v", before, after)
+			}
+		})
 	}
 }
 

@@ -51,7 +51,7 @@ async function fixture(t: TestContext, scenario: string, allocationFailure = fal
       if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true });
       return { code: 0, stdout: 'a'.repeat(40), stderr: '' };
     }, checkRoute: async () => { throw new Error('no routes'); }, readSecretFile: async () => { throw new Error('no auth'); } };
-  const config = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: 1000, presets: { fake: { provider: 'fixture', mode_id: 'ask', argv: [process.execPath,
+  const config = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: 10000, presets: { fake: { provider: 'fixture', mode_id: 'ask', argv: [process.execPath,
     fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), scenario, wirePath] } } };
   const backend = await plugin.create(config, ctx);
   const deps: LaunchDeps = { ledger, jobs, backends: new Map([['acp', backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg,

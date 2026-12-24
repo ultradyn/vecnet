@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
-	"reflect"
 	"testing"
 )
 
@@ -42,7 +41,8 @@ func TestGrokbotRecipientDrainMigrationUpgradeReopen(t *testing.T) {
 		snapshots[q] = a1Snapshot(t, raw, q)
 	}
 	applied, err := Migrate(ctx, raw)
-	if err != nil || !reflect.DeepEqual(applied, []string{"0039_grokbot_recipient_drain.sql"}) {
+	// Later migrations follow it in the same upgrade.
+	if err != nil || len(applied) == 0 || applied[0] != "0039_grokbot_recipient_drain.sql" {
 		t.Fatalf("upgrade=%v err=%v", applied, err)
 	}
 	a1Unchanged(t, raw, snapshots)
