@@ -192,7 +192,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       } catch (e) { scheduleSettlementRetry(); throw e; }
     }
     kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key); scanRetryIndex = 0;
+    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); readable(r.key);
     const pending = receiptClears.get(r.key);
     if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
     settlementProofs.delete(r.key);
@@ -604,6 +604,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     return Array.isArray(result.data) ? result.data[0] : undefined;
   }
+  function readable(key: string) { unreadable.delete(key); if (!unreadable.size) scanRetryIndex = 0; }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
     let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
@@ -630,7 +631,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (typeof result.nextCursor !== 'string') break;
         cursor = result.nextCursor;
       }
-      unreadable.delete(r.key); scanRetryIndex = 0;
+      readable(r.key);
     } catch (e) { // A partial scan never proves absence.
       if (tooLarge(e) && !unreadable.has(r.key)) { unreadable.add(r.key); log.warn('codex_history_too_large', { threadId: b.threadId }); }
       if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.

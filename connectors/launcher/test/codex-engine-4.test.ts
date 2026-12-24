@@ -575,6 +575,17 @@ test('a turn too large to read keeps the connection and the unresolved row, and 
   assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
 });
 
+test('a readable unresolved row does not speed up reads for an unreadable one', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [2 * MiB]);
+  // The second row's turn is newer than the large one and still running.
+  h.fake.setThread({ id: threadId, status: active, activeTurnId: 'now' });
+  h.kv.set('inflight:vn.second', JSON.stringify(row({ owner: ownerOf(h.binding), key: 'vn.second', deliveries: ['w9'], attemptTurnId: 'now', state: 'unresolved' })));
+  await h.tick(1000); await h.loaded(); assert.equal(h.rows().length, 2);
+  for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.ok(fullReads(h).length <= 36, `got ${fullReads(h).length} full reads in 30 minutes`);
+  assert.ok(h.rows().every(r => r.state === 'unresolved')); assert.equal(h.releases().length, 0);
+});
+
 for (const waiting of [false, true]) test(`a turn list that lags behind an active thread is read again with backoff (${waiting ? 'waiting batch' : 'new wake'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let stale = false, reads = 0;
   const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {

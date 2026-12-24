@@ -33,11 +33,12 @@ retry. Accepted, presented, processed and acknowledged are distinct states.
 A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
 and then every 15 seconds. This covers a hub that cannot answer, a guard that
 fails while ownership is unchanged, and a send Codex rejects. Codex's overload
-error is retried until it clears; any other rejection gets three retries and then
-waits for the next message or status change. Only a hub answer that names another
-identity disables the binding. When history is too large to read, an uncertain
-send stays unresolved, the connection stays open, and the read is repeated after
-1, 2, 4, 8 and then every 15 minutes.
+error is retried until it clears; other rejections get three retries and then wait
+for the next message or status change. A steer that missed its turn waits for idle,
+and a closing thread waits to be loaded again. A hub error never disables the
+binding; a hub answer that names another identity does. When history is too large
+to read, an uncertain send stays unresolved, the connection stays open, and the
+read is repeated after 1, 2, 4, 8 and then every 15 minutes.
 
 `hook --release` reports both `released` and `remaining`. An accepted claim with
 `remaining > 0` retains its recovery rows; `released: 0` alone does not prove
