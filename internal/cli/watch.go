@@ -547,7 +547,7 @@ func (w *watcher) run() error {
 		}
 		if followed, followErr := w.followError(err); followed {
 			switch {
-			case errors.Is(followErr, errMoveUnavailable):
+			case errors.Is(followErr, errMoveUnavailable), errors.Is(followErr, errMoveUnsaved):
 				err = followErr // back off and retry like any outage
 			case followErr != nil:
 				return followErr
@@ -622,8 +622,18 @@ func (w *watcher) verifyConnection() error {
 	}
 	expected, e := hubid.NormalizeURL(p.Hub)
 	connected, ce := hubid.NormalizeURL(w.c.base)
-	if e == nil && ce == nil && expected != connected && p.Secret == w.c.secret && w.adoptFollowed(nil) {
-		connected = expected
+	if e == nil && ce == nil && expected != connected && p.Secret == w.c.secret {
+		adopted, err := w.adoptFollowed(nil)
+		if err == nil && !adopted && w.halfFollowed(p) {
+			err = w.followNotice(*w.move, false)
+			adopted = err == nil
+		}
+		if err != nil {
+			return err
+		}
+		if adopted {
+			connected = expected
+		}
 	}
 	if e != nil || ce != nil || expected != connected || p.Secret != w.c.secret {
 		return &relocationError{Code: "profile_changed", Reason: "watch profile changed; re-run the command"}
@@ -717,7 +727,8 @@ var errPinsReadOnly = errors.New("pins read only")
 // the secret is unchanged. Config and pins are read under the pins lock, which
 // follow holds while it writes both. The watch then switches hubs; the next
 // verifyConnection proves the new hub against the pin before any bearer use.
-func (w *watcher) adoptFollowed(n *envelope.HubNotice) bool {
+// An error means that the files could not be read, which decides nothing.
+func (w *watcher) adoptFollowed(n *envelope.HubNotice) (bool, error) {
 	var (
 		r       pinRecord
 		name    string
@@ -729,26 +740,32 @@ func (w *watcher) adoptFollowed(n *envelope.HubNotice) bool {
 		r = records[name]
 		return errPinsReadOnly
 	})
-	if !errors.Is(err, errPinsReadOnly) || profErr != nil || name != w.name || p.Secret != w.c.secret {
-		return false
+	if errors.Is(err, errPinsReadOnly) {
+		err = profErr
+	}
+	if localFileError(err) {
+		return false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
+	}
+	if err != nil || name != w.name || p.Secret != w.c.secret {
+		return false, nil
 	}
 	hub, e1 := hubid.NormalizeURL(p.Hub)
 	from, e2 := hubid.NormalizeURL(w.c.base)
 	m := r.LastMove
 	if e1 != nil || e2 != nil || hub == from || m == nil || m.From != from || m.To != hub || r.Hub != hub || r.Pubkey == "" {
-		return false
+		return false, nil
 	}
 	if w.pin != "" && r.Pubkey != w.pin {
-		return false
+		return false, nil
 	}
 	if n != nil {
 		next, e := hubid.NormalizeURL(n.NewURL)
 		if e != nil || next != hub || m.NoticeID != n.NoticeID {
-			return false
+			return false, nil
 		}
 	}
 	w.switchHub(p.Hub)
-	return true
+	return true, nil
 }
 
 // switchHub points the watch at a followed hub. Names, notices and the hook
@@ -921,14 +938,15 @@ func (w *watcher) refreshMoving() {
 // destination that is not reachable yet (DNS lag on a domain move, a proxy
 // 502) is an outage, not a refusal: the line prints once per notice and the
 // follow retries with backoff (PROTOCOL §13.1), a scheduled one while the
-// watch stays on the current hub. Refusals (signature, key, public_url,
-// replay) end the watch.
+// watch stays on the current hub. So does a move that a local file kept from
+// being saved. Refusals (signature, key, public_url, replay) end the watch.
 func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 	next, err := w.a.follow(w.a.ctx, w.name, w.profile, n)
 	if err != nil {
 		// Another watch or command on this hub may already have followed it
 		// for every profile there (Decision 6): adopt that move.
-		if w.adoptFollowed(&n) {
+		adopted, adoptErr := w.adoptFollowed(&n)
+		if adopted {
 			w.followAttempts = 0
 			return nil
 		}
@@ -937,20 +955,31 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 		if errors.As(err, &re) {
 			reason = re.Reason
 		}
-		transient := re != nil && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
-		if !transient || w.followWarned != n.NoticeID {
+		later, warned := errMoveUnavailable, n.NoticeID
+		if adoptErr != nil || errors.Is(err, errMoveUnsaved) {
+			later, warned = errMoveUnsaved, n.NoticeID+" unsaved"
+			if !errors.Is(err, errMoveUnsaved) {
+				reason = adoptErr.Error() // the refusal may only mean that another process followed
+			}
+			reason += "; the watch tries again"
+		}
+		transient := later == errMoveUnsaved || re != nil && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
+		if !transient || w.followWarned != warned {
 			allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
 			w.systemLine("relocation_unverified", relocationLine(n.NoticeID, n.NewURL, reason, allow))
 		}
 		if !transient {
 			return err
 		}
-		w.followWarned = n.NoticeID
+		w.followWarned = warned
+		copy := n
 		if !scheduled {
-			return errMoveUnavailable
+			if later == errMoveUnsaved {
+				w.move = &copy // halfFollowed needs it
+			}
+			return later
 		}
 		w.followAttempts++
-		copy := n
 		w.move = &copy
 		w.moveDue = time.Now().Add(w.backoff(w.followAttempts))
 		w.moveTimer = time.NewTimer(time.Until(w.moveDue))

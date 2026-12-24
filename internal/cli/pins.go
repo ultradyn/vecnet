@@ -80,6 +80,9 @@ func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	if err = fn(records); err != nil {
 		return err
 	}
+	return writePins(path, records)
+}
+func writePins(path string, records map[string]pinRecord) error {
 	raw, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return err
@@ -87,17 +90,21 @@ func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	return writeFileAtomic(path, raw)
 }
 func (a *app) effectivePin(name string, p Profile) (pubkey, how string) {
+	var records map[string]pinRecord
+	if path, err := pinsPath(a.getenv); err == nil {
+		records, _ = readPins(path)
+	}
+	return pinFrom(records, name, p)
+}
+
+// pinFrom is effectivePin for a caller that must tell unreadable pins from
+// absent ones and has read them itself.
+func pinFrom(records map[string]pinRecord, name string, p Profile) (pubkey, how string) {
 	hub, err := hubid.NormalizeURL(p.Hub)
 	if err != nil {
 		return p.HubPubkey, "config"
 	}
-	path, err := pinsPath(a.getenv)
-	var r pinRecord
-	if err == nil {
-		if records, e := readPins(path); e == nil {
-			r = records[name]
-		}
-	}
+	r := records[name]
 	if p.HubPubkey != "" {
 		if r.Hub == hub && r.Pubkey == p.HubPubkey && r.How != "" {
 			return p.HubPubkey, r.How
@@ -169,9 +176,18 @@ func (a *app) ensureRelayPin(name string, c *client) {
 	a.ensurePin(name, p)
 }
 
-type relocationError struct{ Code, Reason string }
+type relocationError struct {
+	Code, Reason string
+	Err          error // errMoveUnsaved, or nil for a refusal
+}
 
-func (e *relocationError) Error() string { return e.Code + ": " + e.Reason }
+func (e *relocationError) Error() string {
+	if errors.Is(e.Err, errMoveUnsaved) {
+		return e.Code + ": " + e.Reason + "; retry the command"
+	}
+	return e.Code + ": " + e.Reason
+}
+func (e *relocationError) Unwrap() error { return e.Err }
 
 // verifyHub uses only public identity data. No redirects or bearer credentials
 // can escape to a candidate destination. An empty pin performs first-use proof.
