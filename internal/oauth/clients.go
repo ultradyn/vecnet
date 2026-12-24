@@ -332,7 +332,8 @@ func (g *cimdGate) leave(id string, ok bool, now time.Time) {
 // loadClient resolves client_id at authorize. A URL is a Client ID Metadata
 // Document: served from its cached row for an hour, then fetched again. Any
 // failure to get a usable document is errUnknownClient, as is a fetch cimdGate
-// refuses.
+// refuses. The stale row is no fallback: it could keep a redirect URI the
+// client has withdrawn.
 func (s *Server) loadClient(ctx context.Context, id string) (*client, error) {
 	c, err := s.storedClient(ctx, id)
 	switch {
@@ -344,6 +345,8 @@ func (s *Server) loadClient(ctx context.Context, id string) (*client, error) {
 	if !s.cimd.enter(id, s.now()) {
 		return nil, errUnknownClient
 	}
+	ctx, cancel := s.fetchContext(ctx)
+	defer cancel()
 	m, err := s.fetchCIMD(ctx, id)
 	s.cimd.leave(id, err == nil, s.now())
 	if err != nil {
@@ -354,6 +357,28 @@ func (s *Server) loadClient(ctx context.Context, id string) (*client, error) {
 		return nil, err
 	}
 	return s.storedClient(ctx, id)
+}
+
+// fetchContext is what a metadata fetch runs on. A caller who leaves does not
+// end it, or cimdGate would hold that against the URL for everyone; a stop
+// ends it once the caller has left. cimdTimeout bounds it either way.
+func (s *Server) fetchContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	s.stopOnce.Do(func() {
+		s.stopping = make(chan struct{})
+		if srv, ok := ctx.Value(http.ServerContextKey).(*http.Server); ok {
+			// Once: the server runs this at every Shutdown call.
+			srv.RegisterOnShutdown(sync.OnceFunc(func() { close(s.stopping) }))
+		}
+	})
+	fetch, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	context.AfterFunc(ctx, func() {
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-fetch.Done():
+		}
+	})
+	return fetch, cancel
 }
 
 // fetchCIMD gets and validates the document at id through the egress guard:

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/egress"
@@ -66,7 +67,9 @@ type Server struct {
 	AllowedRedirects []string      // see DefaultRedirects
 	Egress           egress.Policy // CIMD fetches
 
-	cimd cimdGate
+	cimd     cimdGate
+	stopOnce sync.Once
+	stopping chan struct{} // closed as the http.Server begins to shut down (fetchContext)
 }
 
 // New returns a Server for h with the production defaults.
