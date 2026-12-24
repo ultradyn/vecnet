@@ -827,10 +827,19 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 	// A gateway status is retried, and it can follow a commit as well. The
 	// answer is then a replay, which leaves out what the hub shows only once.
 	t.Run("a replay says that the one-time output is gone", func(t *testing.T) {
-		for _, tt := range []struct{ kind, auth, want string }{
-			{"session", "pending", "its one-time invitation is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' peer invite 'peer_committed'`"},
-			{"dot", "pending", "its one-time link code is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' agent link 'peer_committed'`"},
-			{"session", "verified", ""}, // already connected
+		grokbot := []string{"--url", "https://api2.cursor.sh/automations/webhook/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+			"--key-file", writeModeFile(t, "key", "crsr_replayed\n", 0o600)}
+		const newLink = "its one-time link code is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' agent link 'peer_committed'`"
+		for _, tt := range []struct {
+			kind, auth, want string
+			flags            []string
+		}{
+			{"session", "pending", "its one-time invitation is not shown again; if you do not have it, issue a new one with `vecnet --net 'p' peer invite 'peer_committed'`", nil},
+			{"dot", "pending", newLink, nil},
+			{"session", "verified", "", nil}, // already connected
+			{"grokbot", "unlinked", newLink, grokbot},
+			{"grokbot", "verified", "", grokbot},
+			{"grokbot", "unlinked", "", append([]string{"--skip-mcp"}, grokbot...)}, // signs in with a bearer
 		} {
 			h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
 			var posts atomic.Int32
@@ -844,12 +853,15 @@ func TestAgentCLIRequestIDRecovery(t *testing.T) {
 				writeAgentResult(w, http.StatusOK, res)
 			}
 			u := agentOperator(t, h.srv.URL)
-			code, out, errs := u.run("--json", "agent", "add", "--kind", tt.kind, "--name", "Lost")
+			code, out, errs := u.run(append([]string{"--json", "agent", "add", "--kind", tt.kind, "--name", "Lost"}, tt.flags...)...)
 			if code != 0 || posts.Load() != 2 || !strings.Contains(out, "peer_committed") {
 				t.Fatalf("%s: exit %d after %d posts\n%s\n%s", tt.kind, code, posts.Load(), out, errs)
 			}
 			if tt.want == "" && strings.Contains(errs, "not shown again") || !strings.Contains(errs, tt.want) {
 				t.Errorf("%s, %s: stderr %q, want %q", tt.kind, tt.auth, errs, tt.want)
+			}
+			if len(h.paths("/v1/admin/dot-links")) != 0 {
+				t.Errorf("%s, %s: a replay asked for a link code", tt.kind, tt.auth)
 			}
 		}
 	})

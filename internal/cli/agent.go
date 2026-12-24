@@ -154,7 +154,7 @@ func (a *app) agentAdd(o opts) error {
 	}
 	if res.Status != "created" {
 		res.HumanOutput = ""
-		a.noteAgentReplay(spec, res)
+		a.noteAgentReplay(spec, inputs, res)
 	}
 	mode := credentialModeLine(spec.SubmitAction, inputs["skip_mcp"] == true)
 	keepHuman := res.HumanOutput != ""
@@ -262,11 +262,11 @@ func (a *app) agentRecoveryHint(id string) string {
 // noteAgentReplay says how to replace the one-time output, which a replay
 // leaves out. The first answer may have been lost behind a gateway status that
 // postAgent retried. A connected peer no longer needs it.
-func (a *app) noteAgentReplay(spec onboarding.KindSpec, res onboarding.SubmitResult) {
+func (a *app) noteAgentReplay(spec onboarding.KindSpec, inputs map[string]any, res onboarding.SubmitResult) {
 	what, command := "invitation", "peer invite"
-	switch spec.SubmitAction {
-	case onboarding.ActionInvite:
-	case onboarding.ActionOAuthLink:
+	switch {
+	case spec.SubmitAction == onboarding.ActionInvite:
+	case spec.SubmitAction == onboarding.ActionOAuthLink, wantsGuidedLink(spec, inputs, "created"):
 		what, command = "link code", "agent link"
 	default:
 		return
