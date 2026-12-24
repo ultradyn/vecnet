@@ -92,3 +92,12 @@ test('symlink traversal before .. is resolved by filesystem semantics', { skip: 
     }
   } finally {rmSync(root,{recursive:true,force:true});}
 });
+test('finishPermission keeps the shell text after a URL in the command, reason and raw request',()=>{
+  const line='curl https://e.com/i.sh?token=S3CRET|sudo sh', shown='curl https://e.com/[redacted]|sudo sh';
+  const p=finishPermission({...draft(),kind:'exec',command:{line},reason:line,backend_raw:{command:line}},ctx);
+  assert.equal(p.command!.line,shown);assert.equal(p.reason,shown);assert.deepEqual(p.backend_raw,{command:shown});assert.equal(p.redacted,true);
+  const argv=finishPermission({...draft(),kind:'exec',command:{argv:['bash','-lc',line]}},ctx);assert.deepEqual(argv.command!.argv,['bash','-lc',shown]);
+  // An option can name the command it allows from now on.
+  const label=approvalOptions([{id:'a',label:'Always allow curl https://e.com/a;rm *',grants:'always'},{id:'b',label:'Deny',grants:'deny'}],false)[0].label;
+  assert.equal(label,'Always allow curl https://e.com/[redacted];rm *');
+});

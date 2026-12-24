@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync, lstatSync, readlinkSync } from 'node:fs';
 import { dirname, basename, resolve, relative, isAbsolute } from 'node:path';
 import type { LaunchPermission, PermissionDraft, Grant, PermissionMode, PermissionRequest } from '../backend.ts';
-import { redactText } from '../redact.ts';
+import { redactCommandText, redactText } from '../redact.ts';
 import { readSchema, validateSchema } from './metadata.ts';
 
 const schema = readSchema('launch-permission');
@@ -71,7 +71,7 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
     !command && draft.fidelity.paths === 'enforced' && paths !== undefined && paths.length > 0 && paths.every(p=>p.in_workspace) ? false : 'unknown';
   return {
     ...draft, v:1,machine_id:ctx.machineId,job_id:ctx.jobId,permission_mode:ctx.permissionMode,preset:ctx.preset,backend:ctx.backend,
-    workspace_root:root,outside_workspace:outside,redacted:draft.options.some(o=>redactText(o.label).changed),backend_raw_truncated:false,
+    workspace_root:root,outside_workspace:outside,redacted:draft.options.some(o=>redactCommandText(o.label).changed),backend_raw_truncated:false,
     command,paths,
   };
 }
@@ -87,7 +87,7 @@ export function finishPermission(draft: PermissionDraft, ctx: PermissionContext)
   // option labels are redacted during final normalization below.
   function scrub(value: unknown): unknown {
     if (typeof value === 'string') {
-      const r = redactText(value); if (r.changed) p.redacted = true; return r.text;
+      const r = redactCommandText(value); if (r.changed) p.redacted = true; return r.text;
     }
     if (Array.isArray(value)) return value.map(scrub);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrub(key) as string,scrub(v)]));
@@ -130,7 +130,7 @@ export function approvalOptions(opts: PermissionRequest['options'], escalate: bo
     if (!o.id || ids.has(o.id)) throw new Error('invalid backend option ids');
     if (redactText(o.id).changed) throw new Error('unsafe backend option id');
     ids.add(o.id);
-    const text = redactText(o.label).text.trim() || 'Option';
+    const text = redactCommandText(o.label).text.trim() || 'Option';
     const base = text.slice(0,64);
     let label = base, n = 1;
     while (used.has(label)) { const suffix = `(${++n})`; label = `${base.slice(0,64-suffix.length)}${suffix}`; }
