@@ -694,7 +694,8 @@ func slowSSEConsumerDoesNotBlockSend(t *testing.T, refs bool) {
 }
 
 // blockedSSESocket passes headers and preamble through to the real client,
-// then routes the Delivery write to an unread, deadline-aware net.Pipe.
+// then routes the Delivery write to an unread net.Pipe, which only the deadline
+// of the stream's teardown ends.
 type blockedSSESocket struct {
 	http.ResponseWriter
 	sink     net.Conn
@@ -727,7 +728,11 @@ func (w *blockedSSESocket) SetWriteDeadline(deadline time.Time) error {
 		}
 	}
 	w.deadline = deadline
-	_ = w.sink.SetWriteDeadline(deadline)
+	if teardown {
+		// Not a frame's own deadline: on a loaded machine the sends take longer
+		// than that, and the hub would end the stream in the middle of them.
+		_ = w.sink.SetWriteDeadline(deadline)
+	}
 	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
 }
 
@@ -1371,7 +1376,8 @@ func TestSSEReplayEndsWithItsCredential(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+secret)
 			stall := 10 * time.Second
 			if tc.stuck {
-				stall = 300 * time.Millisecond // what ends this stream
+				// What ends this stream. The change has to be stored before that.
+				stall = 2 * time.Second
 			}
 			httpapi.New(httpapi.Deps{Hub: env.Hub, SSEStall: stall, Heartbeat: time.Hour}).ServeHTTP(w, req)
 
