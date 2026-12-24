@@ -1076,6 +1076,148 @@ func TestTemporaryCopyKeepsInstalledAttempt(t *testing.T) {
 	})
 }
 
+// A copy that leaves registered work to the installed one must not report that
+// work as done.
+func TestTemporaryCopyKeepsWhatTheInstalledCopyFound(t *testing.T) {
+	const customized = `{"hooks":{}}`
+	for _, tc := range []struct{ name, damage string }{{"missing hook file", ""}, {"customized hooks", customized}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, home := localRegistryFixture(t)
+			missing := filepath.Join(filepath.Dir(home), "missing")
+			if err := cliFixtureMkdir(missing, 0700); err != nil {
+				t.Fatal(err)
+			}
+			worker := *a
+			worker.localProjectRoot = missing
+			if err := os.Remove(localPolicyHook(t, &worker, missing, "0.2.9")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(missing); err != nil {
+				t.Fatal(err)
+			}
+			path := localPolicyHook(t, a, root, "0.2.9")
+			localPolicyVersion(t, "0.2.9")
+			localPolicyBudget(t)
+			installed := localExecutable
+			use := func(temporary bool, args ...string) localRepairReport {
+				t.Helper()
+				localVersion, localExecutable = "0.2.9", installed
+				if temporary {
+					localVersion = "0.3.0"
+					localPolicyWorktree(t)
+				}
+				_ = a.cmdLocalRepair(args)
+				report := localPolicyReport(t, a)
+				if len(report.Deferred) != 1 || report.Deferred[0].Root != missing {
+					t.Fatalf("missing project not listed: %#v", report)
+				}
+				return report
+			}
+			if report := use(false); report.State != "ready" {
+				t.Fatalf("%#v", report)
+			}
+			if report := use(true, "--background"); report.State != "ready" {
+				t.Fatalf("%#v", report)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if tc.damage != "" {
+				if err := cliFixtureWriteFile(path, []byte(tc.damage), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := use(false)
+			if before.State != "pending" || !strings.Contains(before.Reason, root+": ") {
+				t.Fatalf("installed copy did not report the hooks: %#v", before)
+			}
+			kept := use(true, "--background")
+			if kept.State != "pending" || !strings.HasPrefix(kept.Reason, before.Reason) {
+				t.Fatalf("temporary copy hid what the installed copy found: %#v", kept)
+			}
+			// What it finds itself is added, and goes away again.
+			unit := filepath.Join(home, ".config/systemd/user/vecnet-launcher.service")
+			if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				report := use(true, "--background")
+				if report.State != "pending" || !strings.HasPrefix(report.Reason, before.Reason) || strings.Count(report.Reason, "vecnet-launcher.service installation needs") != 1 {
+					t.Fatalf("temporary copy's own finding is not added once: %#v", report)
+				}
+			}
+			if err := os.Remove(unit); err != nil {
+				t.Fatal(err)
+			}
+			if report := use(true, "--background"); report.State != "pending" || report.Reason != kept.Reason {
+				t.Fatalf("temporary copy's own finding stayed: %#v", report)
+			}
+			// An explicit repair looks at every hook file, so its result stands.
+			if err := cliFixtureWriteFile(path, []byte(localPolicyHooks), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if report := use(true); report.State != "ready" {
+				t.Fatalf("explicit repair kept a failure that is gone: %#v", report)
+			}
+			if report := use(false); report.State != "ready" {
+				t.Fatalf("%#v", report)
+			}
+			if report := use(true, "--background"); report.State != "ready" {
+				t.Fatalf("temporary copy brought an old failure back: %#v", report)
+			}
+		})
+	}
+}
+
+// Setup that the installed copy has to run is work left alone too.
+func TestTemporaryCopyKeepsPendingSetup(t *testing.T) {
+	for _, tc := range []struct {
+		state, want string
+		deferred    int
+	}{
+		{"pending", "pending", 0},
+		// Not a failure, and nothing else is left alone.
+		{localEnrollmentUnavailable, "ready", 1},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			if err := a.saveLocalEnrollment(localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: tc.state, Reason: "waiting", UpdatedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.writeLocalState("repair-status.json", mustLocalJSON(localRepairReport{localSetupResult: localSetupResult{State: "pending", Reason: "p: waiting"}})); err != nil {
+				t.Fatal(err)
+			}
+			localPolicyWorktree(t)
+			if err := localPolicyBackground(t, a); err != nil {
+				t.Fatal(err)
+			}
+			report := localPolicyReport(t, a)
+			if report.State != tc.want || strings.HasPrefix(report.Reason, "p: waiting") != (tc.want == "pending") || len(report.Deferred) != tc.deferred {
+				t.Fatalf("report on setup that waits for the installed copy: %#v", report)
+			}
+		})
+	}
+}
+
+// A copy that stops at another build's runtime has looked at nothing else.
+func TestKeptRuntimeKeepsPendingReport(t *testing.T) {
+	a, root, home := localRegistryFixture(t)
+	localPolicyRuntime(t, home, "0.2.9")
+	last := localRepairReport{localSetupResult: localSetupResult{State: "pending", Reason: "p: waiting"}, Version: "0.2.8", Deferred: []localRepairDeferred{{Root: root, Reason: "missing"}}}
+	if err := a.writeLocalState("repair-status.json", mustLocalJSON(last)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reportKeptRuntime(&localruntime.KeptError{Installed: localruntime.Result{Version: "0.2.9"}, Running: "0.2.9", Active: true}); err != nil {
+		t.Fatal(err)
+	}
+	if report := localPolicyReport(t, a); report.State != "pending" || !strings.HasPrefix(report.Reason, "p: waiting") || !strings.Contains(report.Reason, "stays at 0.2.9") || len(report.Deferred) != 1 {
+		t.Fatalf("%#v", report)
+	}
+}
+
 func TestLocalStartupFromWorktreeDoesNotScheduleForHooks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, root, _ := localRegistryFixture(t)

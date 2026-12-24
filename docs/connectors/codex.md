@@ -106,8 +106,9 @@ Repair never points registered hooks at a build that will disappear: one under t
 temporary directory or `/tmp`, in npm's cache for `npx`, under `.worktrees/` or
 `.claude/worktrees/`, or below a directory with a `.git` file, as in any linked git
 worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved
-enrollments alone. An explicit repair with it still updates the managed runtime, which
-keeps a private copy, and reports hooks and saved enrollments that need the installed CLI.
+enrollments alone, and a `pending` report stays until a complete repair. An explicit
+repair with it still updates the managed runtime, which keeps a private copy, and reports
+hooks and saved enrollments that need the installed CLI.
 
 While registered hooks call a missing executable, for example a development build that
 you have since deleted, the report is `pending` and names the project. Run

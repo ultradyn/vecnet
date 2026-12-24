@@ -368,9 +368,6 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 // Setup installs hooks, so a copy that will disappear leaves it to the installed one.
 func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, error) {
 	temporary := localTemporary()
-	if automatic && temporary != "" {
-		return nil, nil
-	}
 	records, err := a.localEnrollments()
 	if err != nil {
 		return nil, err
@@ -380,7 +377,11 @@ func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, erro
 	for _, r := range records {
 		result := localSetupResult{State: r.State, Reason: r.Reason}
 		if temporary != "" {
-			result.Reason = "saved setup was not run, because the running " + temporary + "; run `vecnet repair` with the installed CLI"
+			if !automatic {
+				result.Reason = "saved setup was not run, because the running " + temporary + "; run `vecnet repair` with the installed CLI"
+			} else if localEnrollmentRetryable(r.State) {
+				continue // the report says so, see workForInstalledCopy
+			}
 		} else if localEnrollmentRetryable(r.State) || r.State == localEnrollmentUnavailable && !automatic {
 			result = a.reconcileLocalEnrollment(r)
 		}

@@ -463,7 +463,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -478,7 +478,51 @@ func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	if broken := brokenLocalHooks(projects, map[string]bool{}); broken != nil {
 		report.State, report.Reason = "pending", report.Reason+"\n"+broken.Error()
 	}
+	report.keepEarlier(last)
 	return a.writeLocalState("repair-status.json", mustLocalJSON(report))
+}
+
+// keepEarlier adds a failure that the last complete attempt found to r, the
+// report of an attempt that left registered work alone.
+func (r *localRepairReport) keepEarlier(last localRepairReport) {
+	earlier := last.localSetupResult
+	if last.Earlier != nil {
+		earlier = *last.Earlier
+	}
+	if earlier.State == "" {
+		earlier.State = "not_run"
+	}
+	r.Earlier = &earlier
+	if earlier.State == "pending" {
+		r.State, r.Reason = "pending", joinLocalReasons(earlier.Reason, r.Reason)
+	}
+}
+
+// joinLocalReasons appends the lines of more that reason does not have.
+func joinLocalReasons(reason, more string) string {
+	lines := strings.Split(reason, "\n")
+	for _, line := range strings.Split(more, "\n") {
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
+	}
+	return strings.TrimPrefix(strings.Join(lines, "\n"), "\n")
+}
+
+// workForInstalledCopy reports registered work that an automatic pass by a
+// temporary copy does not look at.
+func (a *app) workForInstalledCopy() bool {
+	projects, err := a.localProjects()
+	if err != nil {
+		return true
+	}
+	for _, p := range projects {
+		if slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return art.Kind == "codex-hooks" }) {
+			return true
+		}
+	}
+	records, err := a.localEnrollments()
+	return err != nil || slices.ContainsFunc(records, func(r localEnrollment) bool { return localEnrollmentRetryable(r.State) })
 }
 
 // brokenLocalHooks names the projects whose registered hooks call an executable
@@ -559,14 +603,18 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 			}
 			continue
 		}
+		const missingProject = "project is missing; restore it, or run `vecnet projects forget` with its path"
 		if !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return !leave(art) }) {
+			if missing {
+				deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: missingProject})
+			}
 			continue
 		}
 		status, why := "ready", ""
 		completed := map[string]localArtifactRepair{}
 		if missing {
 			status = "deferred"
-			why = "project is missing; restore it, or run `vecnet projects forget` with its path"
+			why = missingProject
 		} else if e != nil || !st.IsDir() {
 			status = "deferred"
 			why = "project is inaccessible"
@@ -856,6 +904,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
 	}
+	if automatic && temporary != "" && a.workForInstalledCopy() {
+		result.keepEarlier(last)
+	}
 	if err := a.writeLocalState("repair-status.json", mustLocalJSON(result)); err != nil {
 		failures = append(failures, err)
 		result.State = "pending"
@@ -1057,9 +1108,12 @@ type localRepairReport struct {
 	Runtime      *localRepairRuntime `json:"runtime,omitempty"`
 	// Deferred work waits for a directory that is gone. It is not a failure.
 	Deferred []localRepairDeferred `json:"deferred,omitempty"`
-	// Temporary is the last attempt by a copy that will disappear. The fields
-	// above stay those of the installed copy's last attempt.
+	// Temporary is the last attempt by a copy that will disappear. Version, digest
+	// and time above stay those of the installed copy's last attempt.
 	Temporary *localRepairAttempt `json:"temporary,omitempty"`
+	// Earlier is the result of the last complete attempt, if this one left
+	// registered work alone. A failure in it is part of State and Reason.
+	Earlier *localSetupResult `json:"earlier,omitempty"`
 }
 type localRepairAttempt struct {
 	Version      string    `json:"version"`
