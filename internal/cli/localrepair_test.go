@@ -39,6 +39,9 @@ func TestLocalMaintenanceConcurrentSchedulingAndChildEnvironment(t *testing.T) {
 		if !strings.Contains(strings.Join(cmd.Env, "\n"), "VECNET_LOCAL_MAINTENANCE=0") {
 			t.Error("child can recurse")
 		}
+		if cmd.Dir != string(filepath.Separator) {
+			t.Errorf("child runs in %q and keeps the caller's directory in use", cmd.Dir)
+		}
 		started.Add(1)
 		return nil
 	}
