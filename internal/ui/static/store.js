@@ -222,6 +222,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   // retried like a batch's own snapshots. When the ack or a snapshot it waits
   // for fails, the resource also loads right then, once.
   //
+  // A resource that ignores the event or the ack is not reloaded for it, but the
+  // pump waits for it and retries it too: another one's loader may have asked
+  // for it, as the thread's matrix does for its history.
+  //
   // After a batch of receipts alone the next poll waits RECEIPT_GAP, so the
   // rest of a burst arrives as one batch.
   async function pump(signal) {
@@ -262,10 +266,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (owed) {
           await api.ack(owed);
           owed = undefined;
-          const late = waiting();
-          for (const r of live) if (accepting.has(r.tag) && !r.ignore.includes('ack')) r.mark('ack');
+          const late = waiting().length > 0, rs = [...live].filter(r => accepting.has(r.tag));
+          for (const r of rs) if (!r.ignore.includes('ack')) r.mark('ack');
           accepting.clear();
-          if (late.length) { unshown = { rs: late }; continue; }
+          if (late) { unshown = { rs }; continue; }
         }
         if (gap) {
           await sleep(gap, signal);
@@ -294,13 +298,13 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           continue;
         }
         const arrived = new Set(events.filter(ev => ev && ev.type === 'delivery').flatMap(tagsFor).filter(t => t.startsWith('thread:')));
-        // The resources this batch marks: it is acked once they have loaded.
+        // The resources on this batch's tags: it is acked once they have loaded.
         const rs = new Set();
         for (const ev of events) {
           const tags = tagsFor(ev);
           for (const r of live) {
-            if (!tags.includes(r.tag) || r.ignore.includes(ev.type) || (r.afterAck && arrived.has(r.tag))) continue;
-            r.mark(ev.type);
+            if (!tags.includes(r.tag) || (r.afterAck && arrived.has(r.tag))) continue;
+            if (!r.ignore.includes(ev.type)) r.mark(ev.type);
             rs.add(r);
           }
         }

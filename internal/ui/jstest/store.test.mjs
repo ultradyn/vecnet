@@ -829,6 +829,24 @@ test('a batch that waits for another snapshot shows its afterAck resource meanwh
   assert.deepEqual(conns, ['live', 'stopped']);
 });
 
+// A loader may ask for a resource that ignored the event, as the thread's
+// matrix does for its history. Nothing else would retry that load.
+test('a load that another resource asked for is retried with the batch, before its ack or the next poll', async () => {
+  for (const [ev, want] of [
+    [receipt('thr_1'), ['matrix', 'history 503', 'history', 'ack', 'poll']],
+    [delivery('thr_1'), ['history', 'ack', 'matrix', 'history 503', 'history', 'poll']],
+  ]) {
+    const order = [];
+    let bad = 0;
+    const h = hub([{ events: [ev], next_cursor: 'e1.1' }, () => { order.push('poll'); return { events: [], next_cursor: 'e1.1' }; }], { onAck: () => { order.push('ack'); } });
+    const history = h.store.resource('thread:thr_1', async () => { if (bad-- > 0) { order.push('history 503'); throw e503(); } order.push('history'); }, { ignore: ['receipt', 'ack'] });
+    h.store.resource('thread:thr_1', async () => { order.push('matrix'); bad = 1; history.reload('delivery'); }, { afterAck: true });
+    await h.run();
+    await h.store.settled();
+    assert.deepEqual(order.slice(0, want.length), want, ev.type);
+  }
+});
+
 test('a load is told everything since the last good one, failures and outages included', async () => {
   const h = hub([
     { events: [reaction('thr_1')], next_cursor: 'e1.1' },
