@@ -1207,8 +1207,9 @@ func (s *chatScreen) refuseLine(m *Model, cmd string, args []string, why string)
 func chatLineFree(m *Model) bool { return m.Mode == ModeNormal && !m.Help }
 
 // holdMsg keeps a :msg that did not go until the line is free, which Update
-// checks after every message; closing the line or help sends one. why goes with the line; reason says what happened
-// until then, because enter does not retry it yet.
+// checks after every message; closing the line or help sends one. why goes with
+// the line; reason says what happened until then, because enter does not retry
+// it yet.
 func (s *chatScreen) holdMsg(m *Model, cmd string, args []string, why, reason string) {
 	if cmd == "" {
 		cmd = "msg"
