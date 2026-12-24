@@ -701,6 +701,8 @@ Before a route goes live the hub sends `{"type":"verification","challenge":"<43-
 
 Retries resend identical bytes and the same `webhook-id`; only `webhook-timestamp`, `webhook-signature` and `X-Vecnet-Attempt` change [EX07]. The hub ignores a response body over 4 KiB; its status still counts [R11].
 
+A webhook push cut short because the hub is stopping is sent again as soon as the hub is back. It carries the next `X-Vecnet-Attempt`, since the receiver may already have the first one, and does not count towards the 8 attempts. After a crash the retry can take up to 10 minutes.
+
 Completed payload client calls contribute best-effort [route statistics](#route-statistics-2026-11-09); verification challenges do not. Telemetry outcomes and request counts are separate from this state/retry contract.
 
 ### 3.4 Serialisation
@@ -710,6 +712,12 @@ Pushes to one peer within one thread are serialised: Delivery N+1 is not pushed 
 ### 3.5 Rotation
 
 Rotating a route key issues a new `whsec_`; the old key stays valid for 24 h, and pushes during the overlap carry both signatures [T11].
+
+### 3.6 Disabled and archived recipients
+
+The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1).
+
+Enabling the peer releases its unexpired Deliveries, in thread order. One that was already waiting for a retry keeps that wait. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
 
 ---
 
@@ -1986,6 +1994,9 @@ public directory. Unarchive never revives credentials: it leaves the peer
 disabled and it must receive a new invite before use. The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
+
+Disabling or archiving a peer also holds its pushes until it is enabled again
+(section 3.6).
 
 #### Automatic peer and thread archival (2026-11-15)
 
