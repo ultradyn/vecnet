@@ -156,14 +156,16 @@ export function installDom({ focused = true } = {}) {
   set('innerHeight', 900);
   set('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   set('IntersectionObserver', class {
-    constructor(fn) { this.fn = fn; this.targets = new Set(); observers.push(this); }
+    constructor(fn, { root = null, rootMargin = '' } = {}) { Object.assign(this, { fn, root, rootMargin, targets: new Set() }); observers.push(this); }
+    // say tells the view that some of its targets came within the margin, or left.
+    say(isIntersecting, ...els) { this.fn(els.map(target => ({ target, isIntersecting }))); }
     observe(el) { this.targets.add(el); }
     unobserve(el) { this.targets.delete(el); }
     disconnect() { this.targets.clear(); }
   });
   set('createImageBitmap', async () => ({ width: 1920, height: 1200, close() {} }));
   set('requestAnimationFrame', fn => setTimeout(() => fn(Date.now()), 0));
-  set('getComputedStyle', () => ({ lineHeight: '16', fontSize: '12', display: 'block' }));
+  set('getComputedStyle', el => ({ lineHeight: '16', fontSize: '12', display: 'block', overflowY: el.overflowY || 'auto' }));
   return {
     body, observers, listeners,
     restore() { for (const [n, d] of before) { if (d) Object.defineProperty(globalThis, n, d); else delete globalThis[n]; } },

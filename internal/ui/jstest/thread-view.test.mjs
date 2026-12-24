@@ -12,10 +12,10 @@ const msg = (n, extra = {}) => ({ message_id: 'msg_' + n, thread_id: THREAD, sen
 
 // view mounts the real thread view over the real store and a fake hub. hub is
 // what the hub holds: a test changes it and calls invalidate.
-async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focused = true, extra = {}, shell = {}, sleep } = {}) {
+async function view(t, { messages = [msg(1), msg(2), msg(3)], hosted = {}, read = true, focused = true, extra = {}, shell = {}, sleep } = {}) {
   const dom = installDom({ focused });
   const hub = {
-    messages, hosted: {}, states: {}, deliveries: new Map(), approvals: [], archived: null, title: 'A thread', unread: 0,
+    messages, hosted, states: {}, deliveries: new Map(), approvals: [], archived: null, title: 'A thread', unread: 0,
     peers: [{ peer_id: ME, name: 'op', kind: 'operator' }, { peer_id: A, name: 'ann', kind: 'session' }, { peer_id: B, name: 'bob', kind: 'session' }],
     calls: { messages: [], matrix: 0, thread: 0 }, receipts: [],
   };
@@ -276,6 +276,86 @@ test('New moves to a later arrival without moving the messages around it', async
   unmoved(v, before);
 });
 
+// nearView tells the view that these images came within a screen of it, or left.
+function nearView(v, ...els) { imageWatch(v, els[0]).say(true, ...els); }
+const imageWatch = (v, el) => v.dom.observers.findLast(o => o.rootMargin.startsWith('100%') && o.targets.has(el));
+const picture = (c, extra) => ({ sha256: c.repeat(64), name: c + '.png', media_type: 'image/png', size: 10, ...extra });
+const landed = async () => { for (let i = 0; i < 8; i++) await turn(); };
+
+test('a picture is fetched when it comes near the view, and its arrival leaves the message alone', async t => {
+  const asked = [], land = {};
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [picture('a'), picture('b')] }), msg(2, { attachments: [picture('c')] }), msg(3, { attachments: [picture('a')] })],
+    hosted: { msg_1: ['a'.repeat(64), 'b'.repeat(64)], msg_2: ['c'.repeat(64)], msg_3: ['a'.repeat(64)] },
+    extra: { blob: sha => { asked.push(sha[0]); return new Promise(resolve => { land[sha[0]] = () => resolve(new Blob(['x'], { type: 'image/png' })); }); } },
+  });
+  const before = nodes(v), waits = v.list.querySelectorAll('.thumb.wait');
+  assert.equal(waits.length, 4);
+  assert.deepEqual(asked, [], 'fetched with nothing near the view');
+  nearView(v, waits[0], waits[1]);
+  assert.deepEqual(asked, ['a', 'b']);
+  const reply = v.node(1).querySelector('[data-focus="reply"]');
+  reply.focus();
+  // Just above the bottom: the picture has its placeholder's size, so it stays.
+  Object.assign(v.main, { scrollHeight: 2000, clientHeight: 900, scrollTop: 1060 });
+  v.main.fire('scroll');
+  const n = await draws(v, async () => { land.a(); await landed(); });
+  assert.equal(n, 0, 'an arriving picture drew the whole thread');
+  assert.equal(v.main.scrollTop, 1060);
+  unmoved(v, before);
+  assert.equal(document.activeElement, reply);
+  // The same bytes in two messages: one fetch, both shown.
+  assert.ok(v.node(1).querySelector('button.thumb img') && v.node(3).querySelector('button.thumb img'));
+  assert.equal(v.node(1).querySelectorAll('.atts')[0].children[0].getAttribute('data-focus'), 'thumb-' + 'a'.repeat(64));
+  assert.equal(v.node(1).querySelectorAll('.thumb.wait').length, 1);
+  assert.deepEqual(asked, ['a', 'b']);
+  // A message rebuilt for another reason draws its picture from the cache, and
+  // one still loading goes on loading.
+  v.node(1).querySelector('button.thumb').focus();
+  v.hub.messages[0].reactions = [{ emoji: '👍', peers: [A] }];
+  await reload(v, TAG);
+  assert.equal(document.activeElement, v.node(1).querySelector('button.thumb'));
+  land.b();
+  await landed();
+  assert.equal(v.node(1).querySelectorAll('button.thumb img').length, 2);
+  assert.deepEqual(asked, ['a', 'b']);
+  // A message that is gone is not watched any more.
+  const c = v.node(2).querySelector('.thumb.wait'), io = imageWatch(v, c);
+  v.hub.messages = [v.hub.messages[0]];
+  await reload(v, TAG);
+  assert.equal(io.targets.has(c), false);
+  v.off();
+  assert.equal(io.targets.size, 0);
+});
+
+test('the margin is on whatever scrolls the thread: the column, or the page on a phone', async t => {
+  const v = await view(t, { messages: [msg(1, { attachments: [picture('a')] })], hosted: { msg_1: ['a'.repeat(64)] }, extra: { blob: () => new Promise(() => {}) } });
+  const wait = v.node(1).querySelector('.thumb.wait');
+  assert.equal(imageWatch(v, wait).root, v.main);
+  const wide = imageWatch(v, wait);
+  v.main.overflowY = 'visible';
+  v.hub.messages.push(msg(2));
+  await reload(v, TAG);
+  assert.equal(imageWatch(v, wait).root, null);
+  assert.equal(wide.targets.size, 0);
+});
+
+test('a picture that takes the place of a chip keeps the view at the bottom, if it was there', async t => {
+  let up = false;
+  const v = await view(t, { messages: [msg(1, { attachments: [picture('a')] })], hosted: { msg_1: ['a'.repeat(64)] }, extra: { blob: async () => { if (!up) throw e503(); return new Blob(['x'], { type: 'image/png' }); } } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
+  await landed();
+  const chip = v.node(1).querySelector('.att');
+  nearView(v, chip);
+  Object.assign(v.main, { scrollHeight: 2000, clientHeight: 900, scrollTop: 1100 });
+  up = true;
+  t.mock.timers.tick(10000);
+  await landed();
+  assert.ok(v.node(1).querySelector('button.thumb'));
+  assert.equal(v.main.scrollTop, 2000);
+});
+
 test('attachments redraw when the hub hosts them, a picture arrives, or an R2 file ends', async t => {
   const sha = 'a'.repeat(64), blob = 'blo_1';
   let arrive;
@@ -295,6 +375,7 @@ test('attachments redraw when the hub hosts them, a picture arrives, or an R2 fi
   await reload(v, TAG);
   assert.ok(v.node(1).querySelector('.thumb.wait'));
   assert.ok(v.node(2).querySelector('.att.r2').classList.contains('s-purged'));
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
   arrive(new Blob(['x'], { type: 'image/png' }));
   await bytes;
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
@@ -318,8 +399,10 @@ test('a picture and an avatar that failed to load come without a redraw once the
   v.hub.hosted = { msg_1: [sha] }; // both images are first asked for here
   face = 'b'.repeat(64);
   await reload(v, TAG);
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
   await settle();
   assert.deepEqual(seen(), [false, 0]);
+  nearView(v, v.node(1).querySelector('.att'));
   up = true;
   await reload(v, 'peers', TAG);
   assert.deepEqual(seen(), [false, 0]);

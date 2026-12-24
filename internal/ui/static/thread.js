@@ -146,21 +146,10 @@ export function mount(root, ctx) {
   // inner scroll. ticks (live approval countdowns) and agos (relative times)
   // are what the one-second tick refreshes in it.
   let gone = false, kept = new Map();
-  // Reply attachments, and the thread's inline thumbnails: a settled fetch or
-  // an upload's change draws again.
+  // Reply attachments: an upload's change draws again.
   const atts = createAttachments({ api, onChange: () => render(), now: () => store.hubNow() });
-  // thumbs hands out nodes and no state, so thumbLook reads how an attachment
-  // shows off one; that can change only when onReady says so.
-  let looks = new Map();
-  const thumbs = createThumbs({ api, onReady: () => { looks = new Map(); render(); } });
-  function thumbLook(att, hosted) {
-    const k = JSON.stringify([att, hosted]);
-    if (!looks.has(k)) {
-      const n = thumbs.render(att, hosted), img = n.querySelector('img');
-      looks.set(k, n.className + ' ' + (img ? img.getAttribute('src') : ''));
-    }
-    return looks.get(k);
-  }
+  // An image that arrives changes its own node (thumbs.js), no message's key.
+  const thumbs = createThumbs({ api, scroller, onGrow: () => { if (S.pinned) toBottom(); } });
   // R2 references for the Files panel beside this thread (thread-aside.js):
   // blob id -> { att, state } from the loaded history. Messages carry the
   // recorded class, deadline and trust; the hub's projection says the rest.
@@ -286,7 +275,7 @@ export function mount(root, ctx) {
   const coverChanged = () => {
     if (ioQueued) return;
     ioQueued = true;
-    requestAnimationFrame(() => { ioQueued = false; if (!gone) observe(); });
+    requestAnimationFrame(() => { ioQueued = false; if (!gone) { observe(); thumbs.sync(); } });
   };
 
   async function send(ta, btn) {
@@ -610,7 +599,7 @@ export function mount(root, ctx) {
       people.map(id => id && nameOf(id)), kindOf(m.sender), ctx.avatarOf ? ctx.avatarOf(m.sender) : null,
       full && full.state, a && [S.closed.has(a), S.answered.get(a), S.answering.has(a), S.expired.has(a)],
       (m.attachments || []).filter(x => x !== it.spill).map(x => {
-        if (!x.blob_id) return thumbLook(x, hostedOf(m.message_id, x.sha256));
+        if (!x.blob_id) return hostedOf(m.message_id, x.sha256);
         const v = blobView(x, stateOf(x.blob_id), now);
         return [v.state, v.label, v.verified];
       })]);
@@ -647,7 +636,6 @@ export function mount(root, ctx) {
         files.length ? h('div', { class: 'atts' }, files) : null,
         R.chipsRow(m)));
     el.querySelectorAll('a.plink').forEach((a, i) => { a.dataset.focus = 'peer-' + i; });
-    el.querySelectorAll('button.thumb').forEach(b => { b.dataset.focus = 'thumb-' + b.dataset.sha; });
     return el;
   }
 
@@ -857,6 +845,7 @@ export function mount(root, ctx) {
       if (control && !control.matches(':disabled')) control.focus({ preventScroll: true });
       if (io) watch(); else observe();
     }
+    thumbs.sync();
     tick();
 
     const banner = comp.querySelector('.cbanner');
@@ -874,10 +863,12 @@ export function mount(root, ctx) {
     gate();
     const at = openAt && (list.querySelector('.newdiv') || document.getElementById('m-' + openAt));
     if (at) { at.scrollIntoView({ block: 'start' }); onScroll(); }
-    else if (S.pinned) {
-      const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
-      el.scrollTop = el.scrollHeight;
-    }
+    else if (S.pinned) toBottom();
+  }
+
+  function toBottom() {
+    const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
+    el.scrollTop = el.scrollHeight;
   }
 
   // pinned: at the bottom of the column (of the page at phone width).

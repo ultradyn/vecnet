@@ -1,7 +1,8 @@
-// Inline image thumbnails for the thread, and a full-size viewer. The thread
-// rebuilds a message when its content or a picture's state changes, so render()
-// builds a fresh node from the cache each time and onReady asks the thread to
-// draw again; a node handed out is never changed afterwards. The rules live in thumbs-model.js.
+// Inline image thumbnails for the thread, and a full-size viewer. render()
+// builds a node from what the cache holds. An image is fetched once its node
+// comes within about a screen of the view, and when it arrives only that node
+// is replaced: the message around it keeps its focus and text selection.
+// The rules live in thumbs-model.js.
 import { h } from './dom.js';
 import { bytes, clean } from './format.js';
 import { createThumbCache } from './thumbs-model.js';
@@ -82,20 +83,79 @@ export async function shrink(blob) {
   }
 }
 
-export function createThumbs({ api, onReady = () => {} }) {
-  let dead = false, viewer = null;
-  const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, shrink, onReady: () => { if (!dead) onReady(); } });
+// scroller is the element that scrolls the thread, unless its CSS leaves that
+// to the page. onGrow follows an image that took the place of a chip; any
+// other has the size of its placeholder.
+export function createThumbs({ api, scroller, onGrow = () => {} }) {
+  let dead = false, viewer = null, io = null;
+  const cache = createThumbCache({ api, URL: globalThis.URL, rasterize: rasterizeSVG, shrink, onReady: swap });
+  const drawn = new Map(); // each image's node on the page -> [att, hosted]
+  const near = new Set();  // those within a screen of the view, still to load
+
+  function seen(entries) {
+    for (const e of entries) if (e.isIntersecting && drawn.has(e.target)) near.add(e.target); else near.delete(e.target);
+    ask();
+  }
+
+  // ask wants the images nearest the middle of the view first.
+  function ask() {
+    const from = n => { const r = n.getBoundingClientRect(); return Math.abs((r.top + r.bottom) / 2 - innerHeight / 2); };
+    cache.request([...near].map(n => [from(n), n]).sort((a, b) => a[0] - b[0]).map(([, n]) => drawn.get(n)));
+  }
+
+  function forget(n) {
+    drawn.delete(n);
+    if (io) io.unobserve(n);
+    return near.delete(n);
+  }
+
+  // sync follows every draw of the thread: nodes that left the page are let go,
+  // and those still to load are watched. The margin works only on the element
+  // that scrolls, which changes with the width of the window.
+  function sync() {
+    if (dead || !drawn.size) return;
+    const root = getComputedStyle(scroller).overflowY === 'visible' ? null : scroller;
+    if (io && io.root !== root) { io.disconnect(); io = null; near.clear(); }
+    let left = false;
+    for (const [n, at] of [...drawn]) {
+      if (!n.isConnected) { left = forget(n) || left; continue; }
+      if (!['loading', 'retry'].includes(cache.state(...at).state)) continue;
+      io ??= new IntersectionObserver(seen, { root, rootMargin: '100% 0px' });
+      io.observe(n);
+    }
+    if (left) ask();
+  }
+
+  function swap(sha) {
+    if (dead) return;
+    let grew = false;
+    for (const [n, at] of [...drawn]) {
+      if (at[0].sha256 !== sha) continue;
+      forget(n);
+      const now = render(...at);
+      grew ||= n.matches('.att') && now.matches('.thumb');
+      if (n.isConnected) n.replaceWith(now);
+    }
+    sync();
+    if (grew) onGrow();
+  }
 
   // A decode error is the last check: bytes typed as an image that are not one.
   function broken(sha) {
     if (dead) return;
     cache.broken(sha);
-    onReady();
+    swap(sha);
   }
 
   // render takes hosted as eligible() does: the history page's word on
   // whether the hub hosts this message's bytes.
   function render(att, hosted) {
+    const n = draw(att, hosted);
+    if (cache.eligible(att, hosted)) drawn.set(n, [att, hosted]);
+    return n;
+  }
+
+  function draw(att, hosted) {
     const st = cache.state(att, hosted);
     const label = clean(att.name || 'image');
     if (st.state === 'loading') {
@@ -104,7 +164,7 @@ export function createThumbs({ api, onReady = () => {} }) {
     if (st.state !== 'ok') return chip(att);
     const img = h('img', { src: st.url, alt: label, decoding: 'async', draggable: 'false' });
     img.addEventListener('error', () => broken(att.sha256), { once: true });
-    return h('button', { type: 'button', class: 'thumb', 'data-sha': att.sha256, title: label + ' · ' + bytes(att.size), 'aria-label': 'Open ' + label, onclick: e => open(att, e.currentTarget, hosted) }, img);
+    return h('button', { type: 'button', class: 'thumb', 'data-sha': att.sha256, 'data-focus': 'thumb-' + att.sha256, title: label + ' · ' + bytes(att.size), 'aria-label': 'Open ' + label, onclick: e => open(att, e.currentTarget, hosted) }, img);
   }
 
   function close() {
@@ -147,9 +207,12 @@ export function createThumbs({ api, onReady = () => {} }) {
   function release() {
     if (dead) return;
     dead = true;
+    if (io) io.disconnect();
+    drawn.clear();
+    near.clear();
     if (viewer) { const { dlg } = viewer; viewer = null; if (dlg.open) dlg.close(); dlg.remove(); }
     cache.release();
   }
 
-  return { render, open, release, stats: cache.stats };
+  return { render, sync, open, release, stats: cache.stats };
 }

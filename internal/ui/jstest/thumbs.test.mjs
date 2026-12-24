@@ -35,20 +35,26 @@ function fakeURL() {
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
+// lost is a fetch that never got its answer; the hub may give it later.
+const lost = status => Object.assign(new Error('try again'), { status, code: status ? 'unavailable' : 'network' });
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+
 const small = () => new Blob(['small'], { type: 'image/png' });
 function setup(rasterize, shrink = async () => small()) {
   const api = fakeApi(), URL = fakeURL(), shrunk = [];
   let ready = 0;
   const cache = createThumbCache({ api, URL, rasterize, shrink: blob => { shrunk.push(blob); return shrink(blob); }, onReady: () => { ready++; } });
-  return { api, URL, cache, shrunk, ready: () => ready };
+  // ask is one picture that came near the view, and what the cache then says of it.
+  const ask = (a, hosted) => { cache.request([[a, hosted]]); return cache.state(a, hosted); };
+  return { api, URL, cache, ask, shrunk, ready: () => ready };
 }
 
 test('unsupported declared types → not eligible, no fetch', async () => {
-  const { api, URL, cache, ready } = setup();
+  const { api, URL, cache, ask, ready } = setup();
   for (const media_type of ['text/html', 'image/bmp', 'application/octet-stream', '', undefined]) {
     const a = att('a', { media_type });
     assert.equal(cache.eligible(a), false, String(media_type));
-    assert.deepEqual(cache.state(a), { state: 'none', url: null }, String(media_type));
+    assert.deepEqual(ask(a), { state: 'none', url: null }, String(media_type));
   }
   // The allowlist matches the declared essence: lowercased, before any ';'.
   for (const media_type of ['image/png', 'IMAGE/JPEG', 'image/gif; x=1', ' image/webp ', 'image/svg+xml', 'IMAGE/SVG+XML', 'image/svg+xml; charset=utf-8']) assert.equal(cache.eligible(att('b', { media_type })), true, media_type);
@@ -63,9 +69,9 @@ test('unsupported declared types → not eligible, no fetch', async () => {
 });
 
 test('declared png but served text/html → chip', async () => {
-  const { api, URL, cache, ready } = setup();
+  const { api, URL, cache, ask, ready } = setup();
   const a = att('a');
-  assert.equal(cache.state(a).state, 'loading');
+  assert.equal(ask(a).state, 'loading');
   api.settle(sha('a'), new Blob(['<html><script>alert(1)</script></html>'], { type: 'text/html' }));
   await tick();
   assert.deepEqual(cache.state(a), { state: 'chip', url: null });
@@ -79,8 +85,9 @@ test('declared png but served text/html → chip', async () => {
     ['d', new Blob(['x'], { type: '' })],
     ['e', null],
   ];
-  for (const [c, blob] of cases) { assert.equal(cache.state(att(c)).state, 'loading'); api.settle(sha(c), blob); }
-  assert.equal(cache.state(att('f')).state, 'loading');
+  for (const [c, blob] of cases) { assert.equal(ask(att(c)).state, 'loading'); api.settle(sha(c), blob); }
+  await settle();
+  assert.equal(ask(att('f')).state, 'loading');
   api.fail(sha('f'), Object.assign(new Error('gone'), { status: 410, code: 'blob_purged' }));
   await tick();
   for (const c of ['b', 'c', 'd', 'e', 'f']) assert.deepEqual(cache.state(att(c)), { state: 'chip', url: null }, c);
@@ -89,11 +96,11 @@ test('declared png but served text/html → chip', async () => {
 });
 
 test('declared over 10 MiB → no fetch', async () => {
-  const { api, cache } = setup();
+  const { api, cache, ask } = setup();
   assert.equal(THUMB_MAX, 10 * MiB);
   const big = att('a', { size: 10 * MiB + 1 });
   assert.equal(cache.eligible(big), false);
-  assert.deepEqual(cache.state(big), { state: 'none', url: null });
+  assert.deepEqual(ask(big), { state: 'none', url: null });
   // Exactly 10 MiB is still eligible; a missing or negative size is not.
   assert.equal(cache.eligible(att('b', { size: 10 * MiB })), true);
   assert.equal(cache.eligible(att('c', { size: undefined })), false);
@@ -103,12 +110,12 @@ test('declared over 10 MiB → no fetch', async () => {
 });
 
 test('origin_url only → no fetch', async () => {
-  const { api, cache } = setup();
+  const { api, cache, ask } = setup();
   // A stored Message carries no blob_url, so an origin_url says the bytes may
   // be reference-only (PROTOCOL §11): no fetch.
   const ref = att('a', { origin_url: 'https://example.com/shot.png' });
   assert.equal(cache.eligible(ref), false);
-  assert.deepEqual(cache.state(ref), { state: 'none', url: null });
+  assert.deepEqual(ask(ref), { state: 'none', url: null });
   // A hub-set blob_url says the bytes are hosted.
   assert.equal(cache.eligible(att('b', { origin_url: 'https://example.com/shot.png', blob_url: 'https://hub/v1/blobs/' + sha('b') + '?t=x' })), true);
   await tick();
@@ -116,15 +123,15 @@ test('origin_url only → no fetch', async () => {
 });
 
 test('hosted, from the operator history page: hosted bytes with an origin_url fetch; the hub saying not hosted never fetches', async () => {
-  const { api, cache } = setup();
+  const { api, cache, ask } = setup();
   const origin = { origin_url: 'https://example.com/shot.png' };
   // The page's hosted_blobs says these bytes are on the hub, origin_url or not.
   assert.equal(cache.eligible(att('a', origin), true), true);
-  assert.deepEqual(cache.state(att('a', origin), true), { state: 'loading', url: null });
+  assert.deepEqual(ask(att('a', origin), true), { state: 'loading', url: null });
   // Reference-only (or purged): listed nowhere on a page that has hosted_blobs.
   assert.equal(cache.eligible(att('b', origin), false), false);
   assert.equal(cache.eligible(att('c'), false), false);
-  assert.deepEqual(cache.state(att('c'), false), { state: 'none', url: null });
+  assert.deepEqual(ask(att('c'), false), { state: 'none', url: null });
   // A page without hosted_blobs leaves today's rule.
   assert.equal(cache.eligible(att('d', origin), undefined), false);
   assert.equal(cache.eligible(att('e'), undefined), true);
@@ -134,25 +141,21 @@ test('hosted, from the operator history page: hosted bytes with an origin_url fe
   assert.deepEqual(api.calls, [sha('a')]);
 });
 
-// lost is a fetch that never got its answer; the hub may give it later.
-const lost = status => Object.assign(new Error('try again'), { status, code: status ? 'unavailable' : 'network' });
-const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
-
 for (const status of [0, 429, 500, 503]) {
   test('a fetch that failed with status ' + status + ' is made again after 10 s, not before', async t => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { api, URL, cache, ready } = setup();
-    cache.state(att('a'));
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const { api, URL, cache, ask, ready } = setup();
+    ask(att('a'));
     api.fail(sha('a'), lost(status));
     await settle();
-    assert.equal(cache.state(att('a')).state, 'chip');
+    assert.equal(cache.state(att('a')).state, 'retry');
     assert.equal(ready(), 1);
     t.mock.timers.tick(9000);
-    for (let i = 0; i < 5; i++) cache.state(att('a'));
+    for (let i = 0; i < 5; i++) ask(att('a'));
     assert.equal(api.calls.length, 1, 'a draw asked again at once');
     t.mock.timers.tick(1000);
     assert.equal(api.calls.length, 2);
-    assert.equal(cache.state(att('a')).state, 'chip', 'the chip stays until the image is there');
+    assert.equal(cache.state(att('a')).state, 'retry', 'the chip stays until the image is there');
     api.settle(sha('a'), new Blob(['png'], { type: 'image/png' }));
     await settle();
     assert.deepEqual(cache.state(att('a')), { state: 'ok', url: URL.created[0].url });
@@ -163,28 +166,30 @@ for (const status of [0, 429, 500, 503]) {
 }
 
 test('an answer that will not change is not asked for again', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { api, cache } = setup(async () => { throw new Error('cannot decode'); });
-  const cases = ['a', 'b', 'c', 'd', 'e', 'f'];
-  for (const c of cases) cache.state(att(c, c === 'f' ? { media_type: 'image/svg+xml' } : {}));
+  const cases = ['a', 'b', 'c', 'd', 'e', 'f'], near = cases.map(c => [att(c, c === 'f' ? { media_type: 'image/svg+xml' } : {})]);
+  cache.request(near);
   api.fail(sha('a'), lost(404));
   api.fail(sha('b'), lost(410));
   api.settle(sha('c'), new Blob(['<html>'], { type: 'text/html' }));
   api.settle(sha('d'), { type: 'image/png', size: THUMB_MAX + 1 });
+  await settle();
   api.settle(sha('e'), new Blob(['png'], { type: 'image/png' }));
   api.settle(sha('f'), new Blob(['<svg/>'], { type: 'image/svg+xml' }));
   await settle();
   cache.broken(sha('e'));
   t.mock.timers.tick(600000);
   await settle();
-  for (const c of cases) assert.equal(cache.state(att(c, c === 'f' ? { media_type: 'image/svg+xml' } : {})).state, 'chip', c);
+  cache.request(near);
+  for (const [a] of near) assert.equal(cache.state(a).state, 'chip', a.name);
   assert.equal(api.calls.length, cases.length);
 });
 
 test('release stops a fetch that was to be made again', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { api, cache } = setup();
-  cache.state(att('a'));
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache, ask } = setup();
+  ask(att('a'));
   api.fail(sha('a'), lost(0));
   await settle();
   cache.release();
@@ -192,34 +197,34 @@ test('release stops a fetch that was to be made again', async t => {
   assert.equal(api.calls.length, 1);
 });
 
-test('one fetch per sha256 across repeated state() calls', async () => {
-  const { api, URL, cache, ready } = setup();
+test('one fetch per sha256 however often it is asked for', async () => {
+  const { api, URL, cache, ask, ready } = setup();
   // Two messages may attach the same bytes under different names.
   for (let i = 0; i < 5; i++) {
-    assert.equal(cache.state(att('a')).state, 'loading');
-    assert.equal(cache.state(att('a', { name: 'copy.png' })).state, 'loading');
+    assert.equal(ask(att('a')).state, 'loading');
+    assert.equal(ask(att('a', { name: 'copy.png' })).state, 'loading');
   }
   assert.deepEqual(api.calls, [sha('a')]);
   api.settle(sha('a'), new Blob(['png'], { type: 'image/png' }));
   await tick();
-  for (let i = 0; i < 5; i++) assert.equal(cache.state(att('a')).state, 'ok');
+  for (let i = 0; i < 5; i++) assert.equal(ask(att('a')).state, 'ok');
   assert.deepEqual(api.calls, [sha('a')], 'a settled sha256 was fetched again');
   assert.equal(URL.created.length, 1);
   assert.equal(cache.stats.fetches, 1);
   assert.equal(ready(), 1);
-  // Nor does a draw ask again for one that failed.
-  cache.state(att('b'));
+  // Nor is one that failed for good.
+  ask(att('b'));
   api.fail(sha('b'), lost(404));
   await tick();
-  cache.state(att('b'));
+  ask(att('b'));
   assert.deepEqual(api.calls, [sha('a'), sha('b')]);
 });
 
-test('a fetch that settles after two state() calls ends ok and calls onReady once', async () => {
-  const { api, URL, cache, ready } = setup();
+test('a fetch that settles after two requests ends ok and calls onReady once', async () => {
+  const { api, URL, cache, ask, ready } = setup();
   const a = att('a', { media_type: 'image/webp' });
-  assert.deepEqual(cache.state(a), { state: 'loading', url: null });
-  assert.deepEqual(cache.state(a), { state: 'loading', url: null });
+  assert.deepEqual(ask(a), { state: 'loading', url: null });
+  assert.deepEqual(ask(a), { state: 'loading', url: null });
   assert.equal(ready(), 0);
   api.settle(sha('a'), new Blob(['webp'], { type: 'image/webp; q=1' }));
   await tick();
@@ -228,15 +233,14 @@ test('a fetch that settles after two state() calls ends ok and calls onReady onc
   assert.equal(st.url, URL.created[0].url);
   assert.equal(URL.created[0].type, 'image/png');
   assert.equal(ready(), 1);
-  cache.state(a);
+  ask(a);
   await tick();
   assert.equal(ready(), 1, 'onReady fired again without a new fetch');
 });
 
 test('release revokes every URL created', async () => {
-  const { api, URL, cache, ready } = setup();
-  for (const c of ['a', 'b', 'c']) cache.state(att(c));
-  cache.state(att('d'));
+  const { api, URL, cache, ask, ready } = setup();
+  cache.request(['a', 'b', 'c', 'd'].map(c => [att(c)]));
   api.settle(sha('a'), new Blob(['1'], { type: 'image/png' }));
   api.settle(sha('b'), new Blob(['2'], { type: 'image/gif' }));
   api.settle(sha('c'), new Blob(['3'], { type: 'image/jpeg' }));
@@ -258,17 +262,17 @@ test('release revokes every URL created', async () => {
   assert.equal(URL.created.length, 3);
   assert.equal(ready(), readyBefore);
   // A released cache fetches nothing more.
-  assert.deepEqual(cache.state(att('e')), { state: 'none', url: null });
+  assert.deepEqual(ask(att('e')), { state: 'none', url: null });
   assert.equal(api.calls.length, 4);
   cache.release();
   assert.equal(URL.revoked.length, 3, 'a second release revoked again');
 });
 
 test('the thumbnail is the small copy, and the viewer gets the bytes as they came', async () => {
-  const { api, URL, cache, shrunk } = setup();
+  const { api, URL, cache, ask, shrunk } = setup();
   const original = new Blob(['a large original'], { type: 'image/gif' });
   assert.equal(cache.full(sha('a')), null, 'nothing to show yet');
-  cache.state(att('a', { media_type: 'image/gif' }));
+  ask(att('a', { media_type: 'image/gif' }));
   assert.equal(cache.full(sha('a')), null, 'still loading');
   api.settle(sha('a'), original);
   await tick();
@@ -292,8 +296,8 @@ test('the thumbnail is the small copy, and the viewer gets the bytes as they cam
 
 test('an image that cannot be decoded or drawn small is a chip, with no URL made', async () => {
   for (const shrink of [async () => { throw new Error('cannot decode'); }, async () => null, async () => new Blob(['x'], { type: 'image/gif' })]) {
-    const { api, URL, cache, ready } = setup(undefined, shrink);
-    cache.state(att('a'));
+    const { api, URL, cache, ask, ready } = setup(undefined, shrink);
+    ask(att('a'));
     api.settle(sha('a'), new Blob(['<html>'], { type: 'image/png' }));
     await tick();
     assert.deepEqual(cache.state(att('a')), { state: 'chip', url: null });
@@ -305,8 +309,8 @@ test('an image that cannot be decoded or drawn small is a chip, with no URL made
 
 test('release while the small copy is drawn makes no URL and wakes nobody', async () => {
   let finish;
-  const { api, URL, cache, ready } = setup(undefined, () => new Promise(resolve => { finish = resolve; }));
-  cache.state(att('a'));
+  const { api, URL, cache, ask, ready } = setup(undefined, () => new Promise(resolve => { finish = resolve; }));
+  ask(att('a'));
   api.settle(sha('a'), new Blob(['png'], { type: 'image/png' }));
   await tick();
   cache.release();
@@ -321,10 +325,10 @@ const svgBlob = () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], { 
 
 test('SVG declared → eligible and fetched, only rasterized PNG handed out and revoked', async () => {
   const input = svgBlob(), png = new Blob(['png'], { type: 'image/png' });
-  const { api, URL, cache, shrunk, ready } = setup(async blob => { assert.equal(blob, input); return png; });
+  const { api, URL, cache, ask, shrunk, ready } = setup(async blob => { assert.equal(blob, input); return png; });
   const a = svgAtt('a');
   assert.equal(cache.eligible(a), true);
-  assert.deepEqual(cache.state(a), { state: 'loading', url: null });
+  assert.deepEqual(ask(a), { state: 'loading', url: null });
   assert.deepEqual(api.calls, [sha('a')]);
   api.settle(sha('a'), input);
   await tick();
@@ -340,21 +344,21 @@ test('SVG declared → eligible and fetched, only rasterized PNG handed out and 
 });
 
 test('SVG over 2 MiB declared → no fetch; exactly the cap is eligible', () => {
-  const { api, cache } = setup();
+  const { api, cache, ask } = setup();
   assert.equal(cache.eligible(svgAtt('a', { size: 2 * MiB })), true);
-  assert.deepEqual(cache.state(svgAtt('b', { size: 2 * MiB + 1 })), { state: 'none', url: null });
+  assert.deepEqual(ask(svgAtt('b', { size: 2 * MiB + 1 })), { state: 'none', url: null });
   assert.deepEqual(api.calls, []);
 });
 
 test('SVG served with a different type, untyped or over cap → chip without rasterizing', async () => {
-  const { api, URL, cache } = setup(() => { assert.fail('invalid SVG reached rasterizer'); });
+  const { api, URL, cache, ask } = setup(() => { assert.fail('invalid SVG reached rasterizer'); });
   for (const [c, blob] of [
     ['a', new Blob(['png'], { type: 'image/png' })],
     ['b', new Blob(['html'], { type: 'text/html' })],
     ['c', { type: 'image/svg+xml', size: 2 * MiB + 1 }],
     ['d', new Blob(['svg'])],
   ]) {
-    assert.equal(cache.state(svgAtt(c)).state, 'loading');
+    assert.equal(ask(svgAtt(c)).state, 'loading');
     api.settle(sha(c), blob);
   }
   await tick();
@@ -369,8 +373,8 @@ test('rasterize failure, null or non-PNG result → chip with no URL leaked', as
     async () => svgBlob(),
     undefined,
   ]) {
-    const { api, URL, cache, ready } = setup(rasterize);
-    assert.equal(cache.state(svgAtt('a')).state, 'loading');
+    const { api, URL, cache, ask, ready } = setup(rasterize);
+    assert.equal(ask(svgAtt('a')).state, 'loading');
     api.settle(sha('a'), svgBlob());
     await tick();
     assert.deepEqual(cache.state(svgAtt('a')), { state: 'chip', url: null });
@@ -381,8 +385,8 @@ test('rasterize failure, null or non-PNG result → chip with no URL leaked', as
 
 test('release during SVG rasterization creates no PNG URL and wakes nobody', async () => {
   let finish;
-  const { api, URL, cache, ready } = setup(() => new Promise(resolve => { finish = resolve; }));
-  assert.equal(cache.state(svgAtt('a')).state, 'loading');
+  const { api, URL, cache, ask, ready } = setup(() => new Promise(resolve => { finish = resolve; }));
+  assert.equal(ask(svgAtt('a')).state, 'loading');
   api.settle(sha('a'), svgBlob());
   await tick();
   assert.equal(typeof finish, 'function');
@@ -449,11 +453,9 @@ test('release closes every actual pending thumbnail body before cleanup, leaving
     const obsolete = createThumbCache({ api, URL: obsoleteURL, shrink: async b => b, onReady: () => { obsoleteReady++; } });
     const live = createThumbCache({ api, URL: liveURL, shrink: async b => b, onReady: () => { liveReady++; } });
     try {
-      obsolete.state(att('a'));
-      obsolete.state(att('a', { name: 'duplicate.png' }));
-      obsolete.state(att('b'));
+      obsolete.request([[att('a')], [att('a', { name: 'duplicate.png' })], [att('b')]]);
       await waitFor(() => streams.length === 2 && streams.every(s => s.readStarted), 'obsolete body reads did not start');
-      live.state(att('a'));
+      live.request([[att('a')]]);
       await waitFor(() => streams.length === 3 && streams[2].readStarted, 'independent body read did not start');
       obsolete.release();
       obsolete.release();
@@ -469,6 +471,7 @@ test('release closes every actual pending thumbnail body before cleanup, leaving
       assert.deepEqual(obsoleteURL.created, []);
       assert.equal(obsoleteReady, 0);
       assert.equal(obsolete.stats.fetches, 2, 'duplicate SHA started another fetch');
+      obsolete.request([[att('c')]]);
       assert.deepEqual(obsolete.state(att('c')), { state: 'none', url: null });
       assert.equal(streams.length, 3);
       assert.ok(streams.every(s => !s.closedByCleanup), 'fixture cleanup supplied the cancellation');
@@ -491,4 +494,72 @@ test('blob third-options abort after actual HTTP headers settles as APIError abo
     assert.deepEqual([error.status, error.code], [0, 'aborted']);
     assert.equal(streams[0].closedByCleanup, false);
   });
+});
+
+// ---------- Only what is near the view, four at a time ----------
+
+const arrive = async (api, c) => { api.settle(sha(c), new Blob(['png'], { type: 'image/png' })); await settle(); };
+
+test('state only reports: nothing is fetched until it is asked for', async () => {
+  const { api, cache } = setup();
+  for (let i = 0; i < 3; i++) assert.deepEqual(cache.state(att('a')), { state: 'loading', url: null });
+  await tick();
+  assert.deepEqual(api.calls, []);
+  cache.request([[att('a')]]);
+  assert.deepEqual(api.calls, [sha('a')]);
+});
+
+test('at most four images are fetched at once, and a slot is free only when the small copy is drawn', async () => {
+  const drawing = [];
+  const { api, cache } = setup(undefined, () => new Promise(resolve => drawing.push(() => resolve(small()))));
+  const near = ['a', 'b', 'c', 'd', 'e', 'f'].map(c => [att(c)]);
+  cache.request(near);
+  assert.deepEqual(api.calls, ['a', 'b', 'c', 'd'].map(sha));
+  await arrive(api, 'b');
+  assert.equal(api.calls.length, 4, 'fetched while the last one is still being drawn');
+  drawing[0]();
+  await settle();
+  assert.deepEqual(api.calls.slice(4), [sha('e')]);
+  api.fail(sha('a'), lost(404));
+  await settle();
+  assert.deepEqual(api.calls.slice(4), [sha('e'), sha('f')]);
+  cache.request(near);
+  assert.equal(api.calls.length, 6);
+});
+
+test('an image that left before its turn is not fetched; one whose fetch runs is kept', async () => {
+  const { api, cache } = setup();
+  const all = ['a', 'b', 'c', 'd', 'e', 'f'].map(c => [att(c)]);
+  cache.request(all);
+  cache.request([all[5]]);
+  for (const c of ['a', 'b', 'c', 'd']) await arrive(api, c);
+  assert.deepEqual(api.calls, ['a', 'b', 'c', 'd', 'f'].map(sha));
+  assert.equal(cache.state(att('a')).state, 'ok');
+  assert.equal(cache.state(att('e')).state, 'loading');
+});
+
+test('a fetch made again waits for a free slot, and for its image to be near the view', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  const all = ['a', 'b', 'c', 'd', 'e'].map(c => [att(c)]);
+  cache.request(all.slice(0, 1));
+  api.fail(sha('a'), lost(503));
+  await settle();
+  cache.request([]);
+  t.mock.timers.tick(20000);
+  assert.equal(api.calls.length, 1, 'fetched again though nobody can see it');
+  cache.request([...all.slice(1), all[0]]);
+  assert.deepEqual(api.calls.slice(1), ['b', 'c', 'd', 'e'].map(sha));
+  await arrive(api, 'c');
+  assert.deepEqual(api.calls.slice(5), [sha('a')]);
+  cache.request(all);
+  assert.equal(api.calls.length, 6, 'two fetches of one image at once');
+});
+
+test('onReady names the image that changed', async () => {
+  const api = fakeApi(), seen = [];
+  const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small(), onReady: sha => seen.push(sha) });
+  cache.request([[att('a')], [att('b')]]);
+  await arrive(api, 'b');
+  assert.deepEqual(seen, [sha('b')]);
 });

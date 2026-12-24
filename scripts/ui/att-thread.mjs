@@ -467,5 +467,109 @@ try {
     assert(dialogs === 0, 'an attachment ran script');
     assert(await page.evaluate(() => window.__domImageSources.length > 0 && window.__domImageSources.every(src => window.__urlBlobs.get(src)?.type !== 'image/svg+xml')), 'an SVG object URL ever entered the DOM');
   });
-  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
+  // A long thread of pictures: only those within about a screen of the view are
+  // fetched, four at a time, and one that arrives changes nothing around it.
+  await withDemo({}, async ({ page, shot, demo, asPeer, quiet, ignore }) => {
+    const N = 40, live = new Set(), asked = [];
+    let peak = 0, thread, last;
+    const isBlob = req => req.method() === 'GET' && new URL(req.url()).pathname.startsWith('/v1/blobs/');
+    page.on('request', req => { if (isBlob(req)) { live.add(req); asked.push(new URL(req.url()).pathname.slice(10)); peak = Math.max(peak, live.size); } });
+    for (const ev of ['requestfinished', 'requestfailed']) page.on(ev, req => live.delete(req));
+    const shas = [], ids = [];
+    for (let i = 0; i < N; i++) {
+      const r = await fetch(demo.url + '/v1/blobs?ttl=3600', { method: 'PUT', headers: { Authorization: 'Bearer ' + demo.peers.codex.secret, 'Content-Type': 'image/png' }, body: png(320, 240, (x, y) => [i * 6, (x + i * 20) & 255, y]) });
+      const up = await r.json();
+      const m = await asPeer('codex', 'POST', '/v1/messages', { idempotency_key: 'pics-' + i, ...(thread ? { thread_id: thread } : { recipients: [demo.operator_peer], thread_title: 'Pictures' }), priority: 'hold', content: { text: 'Picture number ' + i },
+        attachments: [{ sha256: up.sha256, size: up.size, media_type: 'image/png', name: `p${i}.png` }] });
+      assert(m.ok, `picture ${i}: ${m.status} ${m.ok ? '' : await m.text()}`);
+      last = await m.json();
+      thread = thread || last.thread_id;
+      shas.push(up.sha256);
+      ids.push(last.message_id);
+      // A word from the operator, or the hub cuts a long run of agent messages.
+      if (i === N / 2) assert((await asPeer('operator', 'POST', '/v1/messages', { idempotency_key: 'pics-op', thread_id: thread, priority: 'hold', content: { text: 'Keep them coming.' } })).ok, 'operator message');
+    }
+    assert((await asPeer('operator', 'POST', `/v1/admin/threads/${thread}/read`, {})).ok, 'mark read'); // so it opens at the bottom
+    // Every picture waits here until the test lets it through.
+    let gate = Promise.resolve(), open = () => {};
+    const close = () => { gate = new Promise(resolve => { open = resolve; }); };
+    await page.route('**/v1/blobs/*', async route => { await gate; await route.continue(); });
+    const unheld = ignore(isBlob);
+    const go = async hash => { await page.evaluate(h => { location.hash = h; }, hash); };
+    const wants = async n => { const end = Date.now() + 30000; while (asked.length < n) { assert(Date.now() < end, `only ${asked.length} of ${n} pictures were asked for`); await new Promise(r => setTimeout(r, 20)); } };
+    // near lists the pictures within a screen of the view, as the page sees it.
+    const near = margin => page.evaluate(([shas, ids, margin]) => {
+      const m = document.getElementById('main'), box = getComputedStyle(m).overflowY === 'visible' ? { top: 0, bottom: innerHeight } : m.getBoundingClientRect(), h = (box.bottom - box.top) * margin;
+      return shas.filter((s, i) => { const r = document.getElementById('m-' + ids[i]).querySelector('.thumb').getBoundingClientRect(); return r.bottom > box.top - h && r.top < box.bottom + h; });
+    }, [shas, ids, margin]);
+    const settled = async () => { await page.waitForFunction(() => true); let n = -1; while (n !== asked.length || live.size) { n = asked.length; await page.waitForTimeout(250); } };
+
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      asked.length = peak = 0;
+      close();
+      await go('#thread/' + thread);
+      await page.locator(`[id="m-${last.message_id}"] .thumb.wait`).waitFor();
+      await wants(4);
+      await quiet();
+      await page.waitForTimeout(300);
+      assert(asked.length === 4, `${width} px: ${asked.length} pictures were asked for at once`);
+      // The reader selects text and holds a control in a message whose picture is on its way.
+      const id = ids[N - 1], before = await page.evaluate(id => {
+        const el = document.getElementById('m-' + id), range = document.createRange();
+        range.selectNodeContents(el.querySelector('.txt'));
+        el.querySelector('[data-focus="reply"]').focus({ preventScroll: true });
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        window.__msg = el;
+        const s = getComputedStyle(document.getElementById('main')).overflowY === 'visible' ? document.scrollingElement : document.getElementById('main');
+        window.__scroller = s;
+        return { top: s.scrollTop, height: s.scrollHeight, text: String(getSelection()) };
+      }, id);
+      assert(before.text === 'Picture number ' + (N - 1), 'could not select the text: ' + before.text);
+      open();
+      await page.locator(`[id="m-${id}"] button.thumb img`).waitFor();
+      await settled();
+      const after = await page.evaluate(id => ({
+        same: window.__msg.isConnected && window.__msg === document.getElementById('m-' + id), focus: document.activeElement === window.__msg.querySelector('[data-focus="reply"]'),
+        top: window.__scroller.scrollTop, height: window.__scroller.scrollHeight, text: String(getSelection()),
+      }), id);
+      assert(after.same && after.focus && after.text === before.text && after.top === before.top && after.height === before.height, `${width} px: an arriving picture disturbed the reader: ${JSON.stringify({ before, after })}`);
+      const got = new Set(asked), inside = await near(0.9), outside = new Set(await near(1.1));
+      assert(inside.length >= 4 && inside.every(s => got.has(s)), `${width} px: a picture within a screen of the view was not fetched`);
+      assert(asked.every(s => outside.has(s)), `${width} px: a picture far from the view was fetched`);
+      assert(asked.length < N / 2 && asked.length === got.size, `${width} px: opening the thread fetched ${asked.length} of ${N} pictures`);
+      if (width === 1440) await shot('att04-thread-pictures');
+      // A jump to the top: what is there comes next, and what was passed over does not.
+      await page.evaluate(() => { window.__scroller.scrollTop = 0; });
+      await page.locator(`[id="m-${ids[0]}"] button.thumb img`).waitFor();
+      await settled();
+      assert(asked.length < N, `${width} px: jumping to the top fetched every picture`);
+      assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
+      // Then read down to the end: each picture is fetched once in all.
+      await page.evaluate(async () => { const s = window.__scroller; for (let y = 0; y < s.scrollHeight; y += 400) { s.scrollTop = y; await new Promise(r => setTimeout(r, 60)); } });
+      await settled();
+      await page.evaluate(async () => { const s = window.__scroller; for (let y = s.scrollHeight; y > 0; y -= 400) { s.scrollTop = y; await new Promise(r => setTimeout(r, 60)); } });
+      await page.waitForFunction(n => document.querySelectorAll('button.thumb img').length === n, N);
+      assert(asked.length === N && new Set(asked).size === N, `${width} px: ${asked.length} fetches for ${N} pictures`);
+      assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
+    }
+    // The window narrows with the thread open: the page scrolls now, not the column.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await go('#inbox');
+    await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+    await go('#thread/' + thread);
+    await page.locator(`[id="m-${last.message_id}"] button.thumb img`).waitFor();
+    await settled();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.evaluate(id => document.getElementById('m-' + id).scrollIntoView({ block: 'center' }), ids[8]);
+    await page.locator(`[id="m-${ids[8]}"] button.thumb img`).waitFor();
+    await settled();
+    const got = new Set(asked);
+    assert((await near(0.9)).every(s => got.has(s)), 'after narrowing, a picture within a screen of the view was not fetched');
+    unheld();
+  });
+  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, only pictures near the view fetched, four at a time, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
 } finally { await cleanBuild(); }

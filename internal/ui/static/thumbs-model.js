@@ -12,6 +12,7 @@ export const THUMB_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'
 export const THUMB_MAX = 10 << 20;
 export const SVG_MAX = 2 << 20;
 const SVG_TYPE = 'image/svg+xml';
+const PARALLEL = 4;
 
 const SHA = /^[0-9a-f]{64}$/;
 const essence = t => String(t || '').split(';')[0].trim().toLowerCase();
@@ -34,18 +35,21 @@ export function eligible(att, hosted) {
   return !att.origin_url;
 }
 
-// createThumbCache fetches each sha256 once while it lives, and again only
-// after a failure that may pass (mayWork). It calls onReady when a settled
-// fetch changed what state() says, so the view can draw again. broken(sha256)
-// marks an image that failed to decode; release() revokes every URL it made.
+// createThumbCache holds each sha256 the view asked for. state() only reports:
+// loading (or not asked for yet), ok, chip, or retry, a chip whose fetch may
+// still work (mayWork). request() names the images near the view, the first to
+// fetch first; each is fetched once, PARALLEL at a time, and one that left
+// before its turn is not. onReady(sha256) says that a settled fetch changed what
+// state() says. broken(sha256) marks an image that failed to decode; release()
+// revokes every URL it made.
 // rasterize turns an SVG and shrink any raster image into PNG bytes. full() is
 // a URL of the image as it came (an SVG's raster), until drop() revokes it.
 export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => {} }) {
-  const entries = new Map(); // sha256 -> { state: loading|ok|chip, url, blob, tries, timer }
+  const entries = new Map(); // sha256 -> { state, url, blob, busy, tries, timer }
   const fulls = new Set();
   const stats = { fetches: 0, created: 0, revoked: 0 };
   const controller = new AbortController();
-  let dead = false;
+  let dead = false, near = [], running = 0;
 
   const revoke = e => {
     e.blob = null;
@@ -57,6 +61,8 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
 
   function fetchOne(sha, svg, e) {
     const was = e.state;
+    e.busy = true;
+    running++;
     stats.fetches++;
     let p;
     try { p = Promise.resolve(api.blob(sha, undefined, { signal: controller.signal })); } catch (err) { p = Promise.reject(err); }
@@ -81,19 +87,37 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
     }).catch(err => {
       if (dead) return;
       e.state = 'chip';
-      if (mayWork(err)) e.timer = setTimeout(() => fetchOne(sha, svg, e), retryIn(e.tries++));
-    }).then(() => { if (!dead && e.state !== was) onReady(); });
+      if (!mayWork(err)) return;
+      e.state = 'retry';
+      e.timer = setTimeout(() => { e.timer = 0; pump(); }, retryIn(e.tries++));
+    }).then(() => {
+      if (dead) return;
+      e.busy = false;
+      running--;
+      pump();
+      if (e.state !== was) onReady(sha);
+    });
   }
 
   function state(att, hosted) {
     if (dead || !eligible(att, hosted)) return NONE;
-    let e = entries.get(att.sha256);
-    if (!e) {
-      e = { state: 'loading', url: null, blob: null, tries: 0, timer: 0 };
-      entries.set(att.sha256, e);
-      fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, e);
+    const e = entries.get(att.sha256);
+    return { state: e ? e.state : 'loading', url: e ? e.url : null };
+  }
+
+  function request(list) {
+    near = list;
+    pump();
+  }
+
+  function pump() {
+    for (const [att, hosted] of near) {
+      if (dead || running >= PARALLEL) return;
+      if (!eligible(att, hosted)) continue;
+      let e = entries.get(att.sha256);
+      if (!e) entries.set(att.sha256, e = { state: 'loading', url: null, blob: null, busy: false, tries: 0, timer: 0 });
+      if (!e.busy && !e.timer && (e.state === 'loading' || e.state === 'retry')) fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, e);
     }
-    return { state: e.state, url: e.state === 'ok' ? e.url : null };
   }
 
   function full(sha) {
@@ -127,5 +151,5 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
     entries.clear();
   }
 
-  return { eligible, state, full, drop, broken, release, stats };
+  return { eligible, state, request, full, drop, broken, release, stats };
 }
