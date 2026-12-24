@@ -945,6 +945,11 @@ func (m *Model) onTailStatus(status string) tea.Cmd {
 	if (prev == ConnOffline || prev == ConnRestarting) && m.Conn == ConnLive {
 		return m.startLoads([]string{TagAll}, nil)
 	}
+	// The first loads run while the tail connects. One that failed then gets
+	// its retry here, not at the next slow refresh.
+	if prev == ConnConnecting && m.Conn == ConnLive {
+		return m.startLoads(slices.Collect(maps.Keys(m.Data.Errs)), nil)
+	}
 	return nil
 }
 

@@ -651,3 +651,46 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 		t.Fatalf("rewind %d, more %v, %d messages", st.rewind, st.more, len(st.Messages))
 	}
 }
+
+// What failed to load while the client was still connecting is loaded again
+// once the tail is live, not at the next slow refresh. What loaded is not.
+func TestFirstLiveRetriesFailedLoads(t *testing.T) {
+	f := inboxSeed()
+	live := make(chan struct{})
+	f.tail = func(ctx context.Context, _ func(opclient.Batch) error, status func(string)) error {
+		status("connecting")
+		select {
+		case <-live:
+			status("live")
+		case <-ctx.Done():
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	down := &opclient.Error{Status: 503, Code: "starting", Message: "later"}
+	f.fail("Inbox", down)
+	f.fail("Peers", down)
+	m := newTestModel(t, f, newClock())
+	p := newPump(t, m)
+	p.run(m.Init())
+	p.until("the failed first load", func() bool { return !m.firstLoading() })
+	p.settled()
+	if m.inboxKnown() || m.Conn != ConnConnecting {
+		t.Fatalf("inbox known %v, conn %q", m.inboxKnown(), m.Conn)
+	}
+	f.fail("Inbox", nil)
+	f.fail("Peers", nil)
+	f.reset()
+	close(live)
+	p.until("live", func() bool { return m.Conn == ConnLive })
+	p.settled()
+	if !m.inboxKnown() || len(m.Data.Peers) == 0 || len(m.Data.Errs) != 0 {
+		t.Fatalf("inbox known %v, %d peers, errors %v", m.inboxKnown(), len(m.Data.Peers), m.Data.Errs)
+	}
+	if !m.Data.MineKnown || !m.Data.OthersKnown {
+		t.Error("the thread lists wait for the operator's id, which is known now")
+	}
+	if f.count("Inbox") != 1 || f.count("Peers") != 1 || f.count("Audit") != 0 || f.count("Counters") != 0 {
+		t.Errorf("requests on going live: %v", f.counts())
+	}
+}
