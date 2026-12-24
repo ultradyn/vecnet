@@ -295,6 +295,49 @@ func TestMCPRelaySignalEndsListen(t *testing.T) {
 	})
 }
 
+func TestMCPRelaySignalEndsCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := startBubbleRelay(t, func(ctx context.Context, _ mcpRelayMessage) (*http.Response, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		s.send(1, "tools/call", `{"name":"vecnet_send"}`)
+		s.send(2, "tools/call", `{"name":"vecnet_send"}`)
+		synctest.Wait()
+		s.signal()
+		if !s.ended() || s.err != nil || s.out.String() != "" || s.errs.String() != "" {
+			t.Fatalf("ended=%v err=%v stdout=%s stderr=%s", s.ended(), s.err, s.out.String(), s.errs.String())
+		}
+	})
+}
+
+// A client that stopped reading stdout holds up the write, but not the exit.
+func TestMCPRelaySignalEndsRelayWithStuckStdout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stdin, input := io.Pipe()
+		defer input.Close()
+		unread, stdout := io.Pipe()
+		defer unread.Close()
+		c := newClient("http://localhost", "test")
+		c.hc.Transport = relayRoundTrip(func(*http.Request) (*http.Response, error) {
+			return bubbleAnswer(mcpRelayMessage{ID: json.RawMessage("1")}), nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- (&mcpRelay{a: &app{ctx: ctx, stdin: stdin, stdout: stdout, stderr: io.Discard}, c: c}).run()
+		}()
+		_, _ = io.WriteString(input, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+		synctest.Wait()
+		signalled := time.Now()
+		cancel()
+		if err := <-done; err != nil || time.Since(signalled) >= 3*time.Second {
+			t.Fatalf("run = %v, %v after the signal", err, time.Since(signalled))
+		}
+	})
+}
+
 // The error of a request that a signal cut off must not reach stdout, however
 // early that request notices the signal.
 func TestMCPRelayWritesNothingAfterSignal(t *testing.T) {
