@@ -90,7 +90,7 @@ export class El {
   set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
   get title() { return this.getAttribute('title') || ''; }
   set title(v) { this.setAttribute('title', v); }
-  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'value') this.value = String(v); }
   getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
   hasAttribute(k) { return this.attrs.has(k); }
   removeAttribute(k) { this.attrs.delete(k); }
@@ -126,13 +126,16 @@ export class El {
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
   focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
   scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; }
+  // A canvas: enough for a thumbnail's small copy.
+  getContext() { return { drawImage() {} }; }
+  toBlob(fn, type) { fn(new Blob(['small'], { type })); }
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
 }
 
 // installDom puts the globals the view needs in place and returns what a test
 // drives: the observers made so far, and restore().
 export function installDom({ focused = true } = {}) {
-  const names = ['document', 'window', 'innerHeight', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame', 'getComputedStyle'];
+  const names = ['document', 'window', 'innerHeight', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame', 'getComputedStyle', 'createImageBitmap'];
   const before = names.map(n => [n, Object.getOwnPropertyDescriptor(globalThis, n)]);
   const observers = [];
   const listeners = new Map();
@@ -153,13 +156,16 @@ export function installDom({ focused = true } = {}) {
   set('innerHeight', 900);
   set('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   set('IntersectionObserver', class {
-    constructor(fn) { this.fn = fn; this.targets = new Set(); observers.push(this); }
+    constructor(fn, { root = null, rootMargin = '' } = {}) { Object.assign(this, { fn, root, rootMargin, targets: new Set() }); observers.push(this); }
+    // say tells the view that some of its targets came within the margin, or left.
+    say(isIntersecting, ...els) { this.fn(els.map(target => ({ target, isIntersecting }))); }
     observe(el) { this.targets.add(el); }
     unobserve(el) { this.targets.delete(el); }
     disconnect() { this.targets.clear(); }
   });
+  set('createImageBitmap', async () => ({ width: 1920, height: 1200, close() {} }));
   set('requestAnimationFrame', fn => setTimeout(() => fn(Date.now()), 0));
-  set('getComputedStyle', () => ({ lineHeight: '16', fontSize: '12', display: 'block' }));
+  set('getComputedStyle', el => ({ lineHeight: '16', fontSize: '12', display: 'block', overflowY: el.overflowY || 'auto' }));
   return {
     body, observers, listeners,
     restore() { for (const [n, d] of before) { if (d) Object.defineProperty(globalThis, n, d); else delete globalThis[n]; } },

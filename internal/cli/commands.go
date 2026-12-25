@@ -16,6 +16,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -31,6 +33,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/XertroV/vecnet/internal/buildinfo"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubid"
 	"github.com/XertroV/vecnet/internal/hubnotice"
@@ -193,6 +196,8 @@ admin (operator credential):
        a conflict is not retried, and --confirm-risk names each required risk
   tui                                                 the operator's terminal client
 
+  --version | version                                 print the version
+
 flags may appear anywhere; "--" ends flag parsing, so text that looks like a
 flag is sent as is: vecnet send PEER --wake -- -h
 
@@ -226,6 +231,10 @@ func RunContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		fmt.Fprint(stderr, usageText)
 		return exitUsage
 	}
+	if len(rest) == 1 && (rest[0] == "--version" || rest[0] == "version") {
+		fmt.Fprintln(stdout, "vecnet "+buildinfo.Current().Version)
+		return exitOK
+	}
 	return a.exit(a.runCommand(rest))
 }
 
@@ -241,7 +250,9 @@ func (a *app) runCommand(rest []string) error {
 	}
 	a.localStartup(rest)
 	a.auditClaudeHooks(rest)
-	return a.dispatch(rest[0], rest[1:])
+	err := a.dispatch(rest[0], rest[1:])
+	a.noteLostSend()
+	return err
 }
 
 // app is one invocation.
@@ -261,8 +272,11 @@ type app struct {
 	// retainedRequestID is the agent-add id for this process, generated or
 	// explicit, so a verified hub follow redispatches the same submission.
 	retainedRequestID string
-	prefsCmd          bool // preferences exit codes and JSON errors
-	claudeDeliverCmd  bool // claude deliver's private 0/2/3/4/5 exit contract
+	// lostSend is the request of a send that may be stored although no answer
+	// says so. A verified hub follow posts it again unchanged.
+	lostSend         *envelope.SendRequest
+	prefsCmd         bool // preferences exit codes and JSON errors
+	claudeDeliverCmd bool // claude deliver's private 0/2/3/4/5 exit contract
 	// claudeDeliverParsed marks claude deliver's flags parsed: a later usage
 	// error is a pre-write refusal (5), not a flag-parse failure (2).
 	claudeDeliverParsed bool
@@ -300,7 +314,7 @@ func (a *app) exit(err error) int {
 	case errors.As(err, &he):
 		fmt.Fprintln(a.stderr, he.format(a.command))
 		if he.Hint != "" {
-			fmt.Fprintln(a.stderr, he.Hint)
+			fmt.Fprintln(a.stderr, displayText(he.Hint))
 		}
 		return exitHub
 	case errors.As(err, &re):
@@ -564,7 +578,7 @@ func (a *app) dispatch(cmd string, args []string) error {
 	if followErr != nil {
 		return followErr
 	}
-	if a.stdinConsumed {
+	if a.stdinConsumed && a.lostSend == nil { // a lost send keeps its text
 		return usageErr("hub followed; re-run the command (stdin was consumed)")
 	}
 	return a.dispatchOnce(cmd, a.withRetainedRequestID(cmd, args))
@@ -1161,11 +1175,34 @@ func (a *app) readText(text string) (string, error) {
 		return text, nil
 	}
 	a.stdinConsumed = true
-	b, err := io.ReadAll(a.stdin)
-	if err != nil {
-		return "", fmt.Errorf("read stdin: %w", err)
+	return a.awaitInput(func() (string, error) {
+		b, err := io.ReadAll(a.stdin)
+		if err != nil {
+			return "", fmt.Errorf("read stdin: %w", err)
+		}
+		return string(b), nil
+	})
+}
+
+// awaitInput returns what read takes from stdin, or the context's error as
+// soon as the command is interrupted. A blocked read cannot be stopped, so it
+// is left behind until the process exits.
+func (a *app) awaitInput(read func() (string, error)) (string, error) {
+	type input struct {
+		text string
+		err  error
 	}
-	return string(b), nil
+	done := make(chan input, 1)
+	go func() {
+		text, err := read()
+		done <- input{text, err}
+	}()
+	select {
+	case <-a.ctx.Done():
+		return "", a.ctx.Err()
+	case in := <-done:
+		return in.text, in.err
+	}
 }
 
 func (a *app) cmdSend(args []string) error {
@@ -1306,18 +1343,23 @@ func (a *app) cmdReact(args []string) error {
 // send fills the idempotency key, text, sender and attachments of req,
 // posts it and prints the response.
 func (a *app) send(req envelope.SendRequest, text string, o opts) error {
-	text, err := a.readText(text)
-	if err != nil {
-		return err
-	}
-	req.Content = envelope.SendContent{Text: text}
-	req.As = a.as
-	req.IdempotencyKey = o.str("idempotency-key")
-	if req.IdempotencyKey == "" {
-		req.IdempotencyKey = ulid.Make().String()
+	paths := o.all("attach")
+	if a.lostSend != nil {
+		// Another upload could get another blob id, and so another body.
+		req, paths = *a.lostSend, nil
+	} else {
+		text, err := a.readText(text)
+		if err != nil {
+			return err
+		}
+		req.Content = envelope.SendContent{Text: text}
+		req.As = a.as
+		req.IdempotencyKey = o.str("idempotency-key")
+		if req.IdempotencyKey == "" {
+			req.IdempotencyKey = ulid.Make().String()
+		}
 	}
 	// Check every file before connecting, so a typo sends nothing.
-	paths := o.all("attach")
 	for _, p := range paths {
 		st, err := os.Stat(p)
 		if err != nil {
@@ -1339,19 +1381,9 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 		// Send only immutable reference fields; verification belongs to the hub.
 		req.Attachments = append(req.Attachments, envelope.Attachment{BlobID: att.BlobID, SHA256: att.SHA256, Size: att.Size, MediaType: att.MediaType, Name: att.Name, ExpiresAt: att.ExpiresAt, RetentionClass: att.RetentionClass})
 	}
-	var raw json.RawMessage
-	if err := c.do(a.ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err != nil {
+	raw, resp, err := a.postSend(c, req)
+	if err != nil {
 		return err
-	}
-	var resp struct {
-		MessageID  string            `json:"message_id"`
-		ThreadID   string            `json:"thread_id"`
-		Deliveries []json.RawMessage `json:"deliveries"`
-		JobID      string            `json:"job_id"`
-		Spilled    bool              `json:"spilled"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return &hubError{Code: "bad_response", Message: err.Error()}
 	}
 	if err := ch.rememberMessages(map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
 		a.warn("message cache: %v", err)
@@ -1379,6 +1411,100 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	return nil
 }
 
+// sendReceipt is what the CLI prints of the hub's answer to a send.
+type sendReceipt struct {
+	MessageID  string            `json:"message_id"`
+	ThreadID   string            `json:"thread_id"`
+	Deliveries []json.RawMessage `json:"deliveries"`
+	JobID      string            `json:"job_id"`
+	Spilled    bool              `json:"spilled"`
+}
+
+// postSend posts req, and once more when its answer was lost: the hub answers
+// a stored key with the first response and sends nothing (PROTOCOL §2.2). It
+// keeps req in lostSend while the outcome is unknown.
+func (a *app) postSend(c *client, req envelope.SendRequest) (raw json.RawMessage, resp sendReceipt, err error) {
+	// An attempt that wrote nothing sent nothing, whatever its error says. The
+	// transport looks for another connection only when the last took nothing.
+	var written atomic.Bool
+	ctx := httptrace.WithClientTrace(a.ctx, &httptrace.ClientTrace{
+		GetConn:      func(string) { written.Store(false) },
+		WroteHeaders: func() { written.Store(true) },
+	})
+	for attempt := 0; attempt < 2; attempt++ {
+		written.Store(false)
+		if err = c.do(ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err == nil {
+			if e := json.Unmarshal(raw, &resp); e != nil {
+				err = &hubError{Code: "bad_response", Message: e.Error()}
+			}
+		}
+		switch {
+		case written.Load() && unansweredSend(err):
+			a.lostSend = &req
+		case err == nil, sendRefused(err):
+			a.lostSend = nil
+		}
+		if !retrySend(err) {
+			break
+		}
+	}
+	return raw, resp, err
+}
+
+// retrySend reports a send worth one repeat: a transport failure or a gateway
+// status. After a full request timeout the caller decides.
+func retrySend(err error) bool {
+	var ne *netError
+	if errors.As(err, &ne) {
+		return !ne.deadline
+	}
+	return retryAgent(err)
+}
+
+// unansweredSend reports a send that the hub may have stored. The hub's own
+// error is a refusal, whatever its status; readHubError names a gateway's
+// http_<status>.
+func unansweredSend(err error) bool {
+	var he *hubError
+	if errors.As(err, &he) && he.Code != "bad_response" {
+		return he.Status >= 500 && he.fromGateway()
+	}
+	return ambiguousAgentSubmit(err)
+}
+
+// sendRefused reports a refusal that also settles an earlier attempt of the
+// same request: the hub looks the key up first. The codes below can come
+// before that lookup.
+func sendRefused(err error) bool {
+	var he *hubError
+	if !errors.As(err, &he) || he.fromGateway() {
+		return false
+	}
+	switch he.Code {
+	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal":
+		return false
+	}
+	return true
+}
+
+// noteLostSend says how to repeat a send of unknown outcome without sending
+// it twice.
+func (a *app) noteLostSend() {
+	if a.lostSend == nil {
+		return
+	}
+	key, ok := shellQuote(a.lostSend.IdempotencyKey)
+	if !ok {
+		return // the hub accepts no such key
+	}
+	selection, missing := a.commandSelection()
+	attached := ""
+	if len(a.lostSend.Attachments) > 0 {
+		attached = "; with --attach, a 409 idempotency_conflict then means that the first send went through"
+	}
+	fmt.Fprintf(a.stderr, "the send was not answered and may already be committed; to repeat it safely within 24 hours, run the same command with%s --idempotency-key %s%s%s\n", selection, key, missing, attached)
+}
+
 // sendDestination uses only receipt metadata; name discovery must never add
 // another operation or turn a successful send into a name-lookup failure.
 func sendDestination(raw json.RawMessage) string {
@@ -1392,9 +1518,9 @@ func sendDestination(raw json.RawMessage) string {
 	if name == "" {
 		name = "name unavailable"
 	}
-	label := strconv.QuoteToASCII(name) + "(" + unbidi(flatten(destination.Recipient)) + ")"
+	label := strconv.QuoteToASCII(name) + "(" + displayText(destination.Recipient) + ")"
 	if destination.Via != nil {
-		label += " via " + unbidi(flatten(*destination.Via))
+		label += " via " + displayText(*destination.Via)
 	}
 	return label
 }
@@ -1617,8 +1743,12 @@ func (a *app) cmdInbox(args []string) error {
 		return err
 	}
 	evs, next := body.Events, body.NextCursor
-	if limit > 0 && len(evs) > limit {
-		evs = evs[:limit]
+	more := ""
+	switch {
+	case limit > 0 && len(evs) > limit:
+		evs, more = evs[:limit], "more"
+	case len(evs) >= hookPageLimit: // the hub's cap; the log may also end here
+		more = "there may be more"
 	}
 	if len(evs) > 0 {
 		next = evs[len(evs)-1].Cursor
@@ -1681,7 +1811,17 @@ func (a *app) cmdInbox(args []string) error {
 		}
 		fmt.Fprintf(a.stderr, "acked %s\n", next)
 	}
+	if more != "" {
+		a.noteNextPage(more, "inbox --since", next)
+	}
 	return nil
+}
+
+// noteNextPage prints the command that reads on after the cursor or id after.
+func (a *app) noteNextPage(label, command, after string) {
+	word, _ := shellQuote(displayText(after)) // flattened text always quotes
+	selection, missing := a.commandSelection()
+	fmt.Fprintf(a.stderr, "%s: vecnet%s %s %s%s\n", label, selection, command, word, missing)
 }
 
 // ack posts cur to /v1/ack. The acked cursor is kept by the hub, per stream
@@ -1801,7 +1941,7 @@ func (a *app) cmdThreads(args []string) error {
 		}
 		title := "-"
 		if t.Title != nil && *t.Title != "" {
-			title = flatten(*t.Title)
+			title = displayText(*t.Title)
 		}
 		fmt.Fprintf(a.stdout, "%s msgs=%d participants=%s %s\n", t.ThreadID, t.MessageCount, strings.Join(t.Participants, ","), title)
 	}
@@ -1865,7 +2005,7 @@ func (a *app) cmdThread(args []string) error {
 				from = name + "(" + m.Sender + ")" // the send-time name, as in inbox lines
 			}
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, flatten(m.Content.Text))
+		fmt.Fprintf(a.stdout, "%s %s %s %s\n", m.MessageID, m.CreatedAt, from, displayText(m.Content.Text)+spillMark(m.Content, m.Attachments))
 		for _, label := range blobLabels(m.Attachments, body.BlobStates) {
 			fmt.Fprintln(a.stdout, label)
 		}
@@ -1878,7 +2018,7 @@ func (a *app) cmdThread(args []string) error {
 		}
 	}
 	if body.NextAfter != nil {
-		fmt.Fprintf(a.stderr, "more: vecnet thread %s --after %s\n", o.pos[0], *body.NextAfter)
+		a.noteNextPage("more", "thread "+o.pos[0]+" --after", *body.NextAfter)
 	}
 	return nil
 }
@@ -1926,7 +2066,7 @@ func (a *app) cmdPeers(args []string) error {
 		if json.Unmarshal(it, &p) != nil {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s presence=%s reach=%s\n", p.PeerID, p.Kind, flatten(p.Name), p.Presence, p.Reachability)
+		fmt.Fprintf(a.stdout, "%s %s %s presence=%s reach=%s\n", p.PeerID, p.Kind, displayText(p.Name), p.Presence, p.Reachability)
 	}
 	return nil
 }
@@ -2169,7 +2309,7 @@ func (a *app) cmdPrincipal(args []string) error {
 				scopes = fmt.Sprintf("allow %d deny %d", len(p.DefaultAllow), len(p.DefaultDeny))
 			}
 			fmt.Fprintf(a.stdout, "%s  %s  active %d/%d  disabled %d  creates/h %d/%d  kinds %s  default-scopes %s\n",
-				p.PrincipalID, flatten(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
+				p.PrincipalID, displayText(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
 		}
 		return nil
 	}
@@ -2328,9 +2468,9 @@ func (a *app) cmdRoute(args []string) error {
 				verified = *route.VerifiedAt
 			}
 			fmt.Fprintf(a.stdout, "%s owner=%s:%s kind=%s host=%s verified_at=%s runs_per_hour=%d\n",
-				route.RouteID, route.OwnerKind, route.OwnerID, route.Kind, flatten(route.Host), verified, route.RunsPerHour)
+				route.RouteID, route.OwnerKind, route.OwnerID, route.Kind, displayText(route.Host), verified, route.RunsPerHour)
 			if route.GrokbotTransport != nil {
-				fmt.Fprintf(a.stdout, "  grokbot_transport=%s\n", flatten(*route.GrokbotTransport))
+				fmt.Fprintf(a.stdout, "  grokbot_transport=%s\n", displayText(*route.GrokbotTransport))
 			}
 		}
 		return nil
@@ -2446,7 +2586,7 @@ func (a *app) teamList() error {
 		if json.Unmarshal(it, &t) != nil {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s %s members=%s\n", t.TeamID, flatten(t.Name), strings.Join(t.Members, ","))
+		fmt.Fprintf(a.stdout, "%s %s members=%s\n", t.TeamID, displayText(t.Name), strings.Join(t.Members, ","))
 	}
 	return nil
 }
@@ -2483,7 +2623,7 @@ func (a *app) cmdDeadLetters(args []string) error {
 				status = strconv.Itoa(*d.LastStatus)
 			}
 			if d.LastError != nil {
-				lastErr = flatten(*d.LastError)
+				lastErr = displayText(*d.LastError)
 			}
 			fmt.Fprintf(a.stdout, "%s %s %s attempt=%d status=%s %s %s\n", d.DeliveryID, d.Recipient, d.ThreadID, d.Attempt, status, d.UpdatedAt, lastErr)
 		}
@@ -2577,7 +2717,8 @@ func (a *app) cmdAudit(args []string) error {
 		for _, k := range keys {
 			det = append(det, fmt.Sprintf("%s=%v", k, e.Detail[k]))
 		}
-		fmt.Fprintf(a.stdout, "%s %s %s %s %s\n", e.At, e.Actor, e.Action, strings.Join(e.Targets, ","), strings.Join(det, " "))
+		// Targets and details can hold names that others chose.
+		fmt.Fprintln(a.stdout, displayText(fmt.Sprintf("%s %s %s %s %s", e.At, e.Actor, e.Action, strings.Join(e.Targets, ","), strings.Join(det, " "))))
 	}
 	return nil
 }

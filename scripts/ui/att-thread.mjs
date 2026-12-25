@@ -42,6 +42,7 @@ try {
     const thr = demo.threads.ticket18;
     // Chromium logs every non-2xx fetch and every aborted request; these are provoked on purpose.
     allowConsole(/status of 429/);
+    allowConsole(/status of 503/);
     allowConsole(/net::ERR_FAILED/);
     let dialogs = 0;
     page.on('dialog', d => { dialogs++; d.dismiss().catch(() => {}); });
@@ -110,7 +111,6 @@ try {
     await page.evaluate(id => { location.hash = `#thread/${id}`; }, thr);
     const peer = msgEl(peerMsg.message_id);
     await peer.locator('.txt', { hasText: peerText }).waitFor();
-    // The fake PNG is briefly an <img> too, until its decode error: pick the real one by hash.
     const thumb = peer.locator(`button.thumb[data-sha="${pngUp.sha256}"] img`);
     await thumb.waitFor();
     assert(await imgLoaded(thumb), 'the peer PNG did not decode inline');
@@ -124,7 +124,7 @@ try {
       assert(await imgLoaded(img), 'SVG thumbnail did not decode');
       const info = await img.evaluate(async el => ({ src: el.src, type: window.__urlBlobs.get(el.src)?.type, w: el.naturalWidth, h: el.naturalHeight }));
       assert(info.src.startsWith('blob:') && info.type === 'image/png', 'SVG reached the DOM without rasterization: ' + JSON.stringify(info));
-      assert(info.w > 0 && info.h > 0 && Math.max(info.w, info.h) >= 480 && Math.max(info.w, info.h) <= 2048, 'SVG raster dimensions not bounded: ' + JSON.stringify(info));
+      assert(info.w > 0 && info.h > 0 && (info.w === 480 || info.h === 360) && info.w <= 480 && info.h <= 360, 'the SVG thumbnail is not drawn for its box: ' + JSON.stringify(info));
       assert(blobGets(up.sha256) === 1, 'SVG was not fetched exactly once');
     }
     const svgThumb = peer.locator(`button.thumb[data-sha="${svgUp.sha256}"]`);
@@ -133,12 +133,13 @@ try {
     await svgViewer.waitFor();
     assert(await imgLoaded(svgViewer.locator('img')), 'SVG viewer did not decode');
     assert(await svgViewer.locator('img').evaluate(async el => window.__urlBlobs.get(el.src)?.type) === 'image/png', 'viewer exposed SVG bytes');
+    assert(await svgViewer.locator('img').evaluate(el => el.naturalWidth) === 480, 'the SVG viewer shows the thumbnail, not the full raster');
     await shot('att04-svg-viewer');
     await page.keyboard.press('Escape');
     await svgViewer.waitFor({ state: 'detached' });
     // HTML typed as PNG still fails decoding and falls back.
     await peer.locator('.att', { hasText: 'preview.png' }).waitFor();
-    await peer.locator(`button.thumb[data-sha="${fakeUp.sha256}"]`).waitFor({ state: 'detached' });
+    assert(await peer.locator(`button.thumb[data-sha="${fakeUp.sha256}"]`).count() === 0, 'HTML typed as PNG became an image');
     const named = peer.locator('.att', { hasText: 'gnp.exe' });
     await named.waitFor();
     assert(await peer.locator('button.thumb').count() === 3, 'PNG and both SVGs should be thumbnails');
@@ -155,7 +156,8 @@ try {
     assert(nm.bidi === 'isolate', `the attachment name is not bidi-isolated: ${nm.bidi}`);
     assert(await page.locator('iframe, object, embed, a[href^="blob:"]').count() === 0, 'an attachment became a frame, an object or a blob link');
     // Transient SVG URLs are private to detached Images and already revoked.
-    // All DOM image sources are raster URLs; fake PNG is revoked on decode error.
+    // All DOM image sources are raster URLs; the fake PNG never gets one, and
+    // the viewer's went when it closed.
     await page.waitForFunction(n => window.__urls.revoked.length >= n, 3);
     let u = await urls();
     assert(u.made.filter(m => m.type === 'image/svg+xml').length === 2, 'expected two transient SVG URLs');
@@ -195,6 +197,32 @@ try {
     assert(await ta.inputValue() === draft, 'the near-miss drop lost the draft');
     assert(await page.locator('.composer .up-chip').count() === 0, 'a near-miss drop attached the file');
 
+    // A large picture: the thread draws a copy sized for its box, the viewer the
+    // original, whose URL goes when it closes. An animated GIF is a still copy.
+    const wide = await upload(png(1600, 900, (x, y) => (x < 800) === (y < 450) ? hex('#4f46e5') : hex('#0b1020')), 'image/png');
+    const tall = await upload(png(300, 1500, (x, y) => (y % 100 < 50 ? hex('#fbbf24') : hex('#151c33'))), 'image/png');
+    const gifUp = await upload(Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'), 'image/gif');
+    const bigMsg = await api('POST', '/v1/messages', { idempotency_key: 'att-thread-big', thread_id: thr, priority: 'hold', content: { text: 'Large pictures.' },
+      attachments: [[wide, 'image/png', 'wide.png'], [tall, 'image/png', 'tall.png'], [gifUp, 'image/gif', 'dot.gif']].map(([up, media_type, name]) => ({ sha256: up.sha256, size: up.size, media_type, name })) }, 'codex');
+    const big = up => msgEl(bigMsg.message_id).locator(`button.thumb[data-sha="${up.sha256}"]`);
+    for (const [up, w, h] of [[wide, 480, 270], [tall, 72, 360], [gifUp, 1, 1]]) {
+      await big(up).locator('img').waitFor();
+      assert(await imgLoaded(big(up).locator('img')), 'a large picture did not decode');
+      const got = await big(up).locator('img').evaluate(el => [el.naturalWidth, el.naturalHeight]);
+      assert(got.join() === [w, h].join(), `a thumbnail is ${got}, not ${[w, h]}`);
+    }
+    await shot('att04-thread-large');
+    await big(wide).click();
+    const bigViewer = page.locator('dialog.viewer[open] img');
+    assert(await imgLoaded(bigViewer), 'the large picture did not open');
+    const opened = await bigViewer.evaluate(el => ({ url: el.src, w: el.naturalWidth, h: el.naturalHeight, size: window.__urlBlobs.get(el.src).size }));
+    assert(opened.w === 1600 && opened.h === 900 && opened.size === wide.size, 'the viewer does not show the original: ' + JSON.stringify(opened));
+    await shot('att04-large-viewer');
+    await page.keyboard.press('Escape');
+    await bigViewer.waitFor({ state: 'detached' });
+    await page.waitForFunction(u => window.__urls.revoked.includes(u), opened.url);
+    assert(blobGets(wide.sha256) === 1, 'opening a picture fetched it again');
+
     // Leaving the thread revokes its URLs; returning fetches again.
     await page.evaluate(() => { location.hash = '#inbox'; });
     await page.locator('.composer').waitFor({ state: 'detached' });
@@ -204,6 +232,24 @@ try {
     await thumb.waitFor();
     assert(await imgLoaded(thumb), 'the thumbnail did not come back');
     assert(blobGets(pngUp.sha256) === 2, 'returning to the thread did not fetch the thumbnail again');
+
+    // A hub that is away for a moment: the picture and the sender's avatar come
+    // by themselves once it is back, with no redraw of the thread to help.
+    const lateUp = await upload(png(64, 48, () => hex('#34d399')), 'image/png');
+    const isImage = url => url.pathname === '/v1/blobs/' + lateUp.sha256 || /^\/v1\/peers\/[^/]+\/avatar$/.test(url.pathname);
+    const away = route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
+    await page.route(isImage, away);
+    const avatarUp = await fetch(demo.url + '/v1/peers/me/avatar', { method: 'PUT', headers: { Authorization: 'Bearer ' + demo.peers.codex.secret, 'Content-Type': 'image/png' }, body: chart });
+    assert(avatarUp.ok, `avatar: ${avatarUp.status}`);
+    const lateMsg = await api('POST', '/v1/messages', { idempotency_key: 'att-thread-late', thread_id: thr, priority: 'hold', content: { text: 'Sent while the hub restarts.' },
+      attachments: [{ sha256: lateUp.sha256, size: lateUp.size, media_type: 'image/png', name: 'late.png' }] }, 'codex');
+    const late = msgEl(lateMsg.message_id);
+    await late.locator('.att', { hasText: 'late.png' }).waitFor();
+    await late.locator('.av:not(.pic)').waitFor();
+    await page.unroute(isImage, away);
+    await late.locator('button.thumb img').waitFor({ timeout: 45000 });
+    await late.locator('.av.pic img').waitFor({ timeout: 45000 });
+    assert(blobGets(lateUp.sha256) <= 3, `the picture was fetched ${blobGets(lateUp.sha256)} times`);
 
     // Paste a screenshot into the reply; the upload is held to show progress.
     const reply = 'Here is what I see on my side.';
@@ -421,5 +467,206 @@ try {
     assert(dialogs === 0, 'an attachment ran script');
     assert(await page.evaluate(() => window.__domImageSources.length > 0 && window.__domImageSources.every(src => window.__urlBlobs.get(src)?.type !== 'image/svg+xml')), 'an SVG object URL ever entered the DOM');
   });
-  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
+  // A long thread of pictures: only those within about a screen of the view are
+  // fetched, four at a time, and one that arrives changes nothing around it.
+  await withDemo({}, async ({ page, shot, demo, asPeer, quiet, ignore, allowConsole }) => {
+    allowConsole(/status of (404|503)/);
+    const N = 40, live = new Set(), asked = [];
+    let peak = 0, thread, last;
+    const isBlob = req => req.method() === 'GET' && new URL(req.url()).pathname.startsWith('/v1/blobs/');
+    page.on('request', req => { if (isBlob(req)) { live.add(req); asked.push(new URL(req.url()).pathname.slice(10)); peak = Math.max(peak, live.size); } });
+    for (const ev of ['requestfinished', 'requestfailed']) page.on(ev, req => live.delete(req));
+    const shas = [], ids = [];
+    for (let i = 0; i < N; i++) {
+      const r = await fetch(demo.url + '/v1/blobs?ttl=3600', { method: 'PUT', headers: { Authorization: 'Bearer ' + demo.peers.codex.secret, 'Content-Type': 'image/png' }, body: png(320, 240, (x, y) => [i * 6, (x + i * 20) & 255, y]) });
+      const up = await r.json();
+      const m = await asPeer('codex', 'POST', '/v1/messages', { idempotency_key: 'pics-' + i, ...(thread ? { thread_id: thread } : { recipients: [demo.operator_peer], thread_title: 'Pictures' }), priority: 'hold', content: { text: 'Picture number ' + i },
+        attachments: [{ sha256: up.sha256, size: up.size, media_type: 'image/png', name: `p${i}.png` }] });
+      assert(m.ok, `picture ${i}: ${m.status} ${m.ok ? '' : await m.text()}`);
+      last = await m.json();
+      thread = thread || last.thread_id;
+      shas.push(up.sha256);
+      ids.push(last.message_id);
+      // A word from the operator, or the hub cuts a long run of agent messages.
+      if (i === N / 2) assert((await asPeer('operator', 'POST', '/v1/messages', { idempotency_key: 'pics-op', thread_id: thread, priority: 'hold', content: { text: 'Keep them coming.' } })).ok, 'operator message');
+    }
+    assert((await asPeer('operator', 'POST', `/v1/admin/threads/${thread}/read`, {})).ok, 'mark read'); // so it opens at the bottom
+    // Every picture waits here until the test lets it through.
+    let gate = Promise.resolve(), open = () => {};
+    const close = () => { gate = new Promise(resolve => { open = resolve; }); };
+    const refused = new Set(), gone = new Map();
+    await page.route('**/v1/blobs/*', async route => {
+      const sha = new URL(route.request().url()).pathname.slice(10);
+      await gate;
+      if (gone.has(sha)) {
+        await gone.get(sha);
+        await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unknown_blob', message: 'no such blob', details: {} } }) });
+      } else if (refused.has(sha)) await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'hub is starting', details: {} } }) });
+      else await route.continue();
+    });
+    const unheld = ignore(isBlob);
+    const go = async hash => { await page.evaluate(h => { location.hash = h; }, hash); };
+    const wants = async n => { const end = Date.now() + 30000; while (asked.length < n) { assert(Date.now() < end, `only ${asked.length} of ${n} pictures were asked for`); await new Promise(r => setTimeout(r, 20)); } };
+    // near lists the pictures within a screen of the view, as the page sees it.
+    const near = margin => page.evaluate(([shas, ids, margin]) => {
+      const m = document.getElementById('main'), box = getComputedStyle(m).overflowY === 'visible' ? { top: 0, bottom: innerHeight } : m.getBoundingClientRect(), h = (box.bottom - box.top) * margin;
+      return shas.filter((s, i) => { const r = document.getElementById('m-' + ids[i]).querySelector('.thumb').getBoundingClientRect(); return r.bottom > box.top - h && r.top < box.bottom + h; });
+    }, [shas, ids, margin]);
+    // moving lists the running animations, and how many of the placeholders far off have one.
+    const moving = () => page.evaluate(() => {
+      const on = document.getAnimations().filter(a => a.playState === 'running').map(a => a.effect.target);
+      const far = el => { const r = el.getBoundingClientRect(); return r.bottom < -1.2 * innerHeight || r.top > 2.2 * innerHeight; };
+      return { names: on.map(el => el.className), far: on.filter(far).length, waiting: document.querySelectorAll('.thumb.wait').length };
+    });
+    // settled: nothing is being fetched, and no picture near the view is still to be drawn.
+    const drawing = () => page.evaluate(() => {
+      const m = document.getElementById('main'), box = getComputedStyle(m).overflowY === 'visible' ? { top: 0, bottom: innerHeight } : m.getBoundingClientRect(), h = (box.bottom - box.top) * 0.9;
+      return [...document.querySelectorAll('.thumb.wait')].filter(el => { const r = el.getBoundingClientRect(); return r.bottom > box.top - h && r.top < box.bottom + h; }).length;
+    });
+    const settled = async () => {
+      const end = Date.now() + 60000;
+      for (let n = -1, left = 1; n !== asked.length || live.size || left; left = await drawing()) {
+        assert(Date.now() < end, `${left} pictures near the view did not come, ${live.size} are being fetched`);
+        n = asked.length;
+        await page.waitForTimeout(250);
+      }
+    };
+
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      asked.length = peak = 0;
+      close();
+      await go('#thread/' + thread);
+      await page.locator(`[id="m-${last.message_id}"] .thumb.wait`).waitFor();
+      await wants(4);
+      await quiet();
+      await page.waitForTimeout(300);
+      assert(asked.length === 4, `${width} px: ${asked.length} pictures were asked for at once`);
+      // Placeholders near the view move, those far off do not, nor any for a
+      // reader who asked for less motion. None looks like something to click.
+      let still = await moving();
+      assert(still.names.length >= 4 && still.names.every(c => c === 'thumb wait') && still.far === 0 && still.waiting > still.names.length, `${width} px: placeholders that move: ${JSON.stringify(still)}`);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      still = await moving();
+      assert(still.names.length === 0, `${width} px: moving in spite of reduced motion: ${JSON.stringify(still)}`);
+      await page.emulateMedia({ reducedMotion: null });
+      const waiting = page.locator(`[id="m-${last.message_id}"] .thumb.wait`), look = () => waiting.evaluate(el => { const s = getComputedStyle(el); return s.cursor + ' ' + s.borderColor; });
+      const plain = await look();
+      await waiting.hover();
+      assert(await waiting.evaluate(el => el.matches(':hover')) && await look() === plain && plain.startsWith('default '), `${width} px: a placeholder looks clickable: ${plain} -> ${await look()}`);
+      await page.mouse.move(0, 0);
+      // The reader selects text and holds a control in a message whose picture is on its way.
+      const id = ids[N - 1], before = await page.evaluate(id => {
+        const el = document.getElementById('m-' + id), range = document.createRange();
+        range.selectNodeContents(el.querySelector('.txt'));
+        el.querySelector('[data-focus="reply"]').focus({ preventScroll: true });
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        window.__msg = el;
+        const s = getComputedStyle(document.getElementById('main')).overflowY === 'visible' ? document.scrollingElement : document.getElementById('main');
+        window.__scroller = s;
+        return { top: s.scrollTop, height: s.scrollHeight, text: String(getSelection()) };
+      }, id);
+      assert(before.text === 'Picture number ' + (N - 1), 'could not select the text: ' + before.text);
+      open();
+      await page.locator(`[id="m-${id}"] button.thumb img`).waitFor();
+      await settled();
+      const after = await page.evaluate(id => ({
+        same: window.__msg.isConnected && window.__msg === document.getElementById('m-' + id), focus: document.activeElement === window.__msg.querySelector('[data-focus="reply"]'),
+        top: window.__scroller.scrollTop, height: window.__scroller.scrollHeight, text: String(getSelection()),
+      }), id);
+      assert(after.same && after.focus && after.text === before.text && after.top === before.top && after.height === before.height, `${width} px: an arriving picture disturbed the reader: ${JSON.stringify({ before, after })}`);
+      still = await moving();
+      assert(still.names.length === 0 && still.waiting > 0, `${width} px: moving though nothing loads: ${JSON.stringify(still)}`);
+      const got = new Set(asked), inside = await near(0.9), outside = new Set(await near(1.1));
+      assert(inside.length >= 4 && inside.every(s => got.has(s)), `${width} px: a picture within a screen of the view was not fetched`);
+      assert(asked.every(s => outside.has(s)), `${width} px: a picture far from the view was fetched`);
+      assert(asked.length < N / 2 && asked.length === got.size, `${width} px: opening the thread fetched ${asked.length} of ${N} pictures`);
+      if (width === 1440) await shot('att04-thread-pictures');
+      // A jump to the top: what is there comes next, and what was passed over does not.
+      await page.evaluate(() => { window.__scroller.scrollTop = 0; });
+      await page.locator(`[id="m-${ids[0]}"] button.thumb img`).waitFor();
+      await settled();
+      assert(asked.length < N, `${width} px: jumping to the top fetched every picture`);
+      assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
+      // Then down to the end, too fast for some, and back up with a stop at every
+      // screen: each picture is fetched once in all.
+      await page.evaluate(async () => { const s = window.__scroller; for (let y = 0; y < s.scrollHeight; y += 400) { s.scrollTop = y; await new Promise(r => setTimeout(r, 60)); } });
+      await settled();
+      for (let y = await page.evaluate(() => window.__scroller.scrollTop); y > 0; y -= 800) {
+        await page.evaluate(y => { window.__scroller.scrollTop = y; }, y);
+        await settled();
+      }
+      await page.waitForFunction(n => document.querySelectorAll('button.thumb img').length === n, N);
+      assert(asked.length === N && new Set(asked).size === N, `${width} px: ${asked.length} fetches for ${N} pictures`);
+      assert(peak <= 4, `${width} px: ${peak} pictures were fetched at once`);
+    }
+    // A picture that comes late, in place of its chip above what is being read,
+    // is taller than the chip: the text in view stays where it is.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      refused.add(shas[N - 4]);
+      await go('#thread/' + thread);
+      const late = page.locator(`[id="m-${ids[N - 4]}"]`);
+      await late.locator('.att', { hasText: `p${N - 4}.png` }).waitFor();
+      await settled();
+      const place = () => page.evaluate(([above, read]) => ({ above: document.getElementById('m-' + above).getBoundingClientRect().bottom, top: Math.round(document.getElementById('m-' + read).getBoundingClientRect().top) }), [ids[N - 4], ids[N - 2]]);
+      await page.evaluate(id => { document.getElementById('m-' + id).scrollIntoView({ block: 'start' }); }, ids[N - 3]);
+      await page.waitForTimeout(200);
+      const before = await place();
+      assert(before.above <= 1 && before.top > 0 && before.top < 900, `${width} px: the chip is not just above the view: ${JSON.stringify(before)}`);
+      refused.clear();
+      await late.locator('button.thumb img').waitFor({ timeout: 45000 });
+      const after = await place();
+      assert(Math.abs(after.top - before.top) <= 1, `${width} px: a late picture moved the text being read: ${JSON.stringify({ before, after })}`);
+    }
+    // The other way round, a picture that is gone: its chip is lower than the
+    // placeholder. The view's top is just under the picture, in its message's
+    // padding, where the browser does not make up for the change.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await go('#inbox');
+      await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+      let tell;
+      gone.set(shas[N - 4], new Promise(resolve => { tell = resolve; }));
+      await go('#thread/' + thread);
+      const lost = page.locator(`[id="m-${ids[N - 4]}"]`);
+      await lost.locator('.thumb.wait').waitFor();
+      await page.locator(`[id="m-${ids[N - 1]}"] button.thumb img`).waitFor();
+      const place = () => page.evaluate(([above, read]) => ({ above: document.getElementById('m-' + above).querySelector('.atts').getBoundingClientRect().bottom, top: Math.round(document.getElementById('m-' + read).getBoundingClientRect().top) }), [ids[N - 4], ids[N - 3]]);
+      await page.evaluate(read => {
+        document.getElementById('m-' + read).scrollIntoView({ block: 'start' });
+        const m = document.getElementById('main'), s = getComputedStyle(m).overflowY === 'visible' ? document.scrollingElement : m;
+        s.scrollTop -= 8;
+      }, ids[N - 3]);
+      await page.waitForTimeout(500);
+      const before = await place(), edge = await page.evaluate(() => Math.max(0, document.getElementById('main').getBoundingClientRect().top));
+      assert(before.above <= edge && before.top > edge && before.top < edge + 40, `${width} px: the view does not start just under the picture: ${JSON.stringify({ edge, before })}`);
+      tell();
+      await lost.locator('.att', { hasText: `p${N - 4}.png` }).waitFor();
+      await page.waitForTimeout(200);
+      const after = await place();
+      assert(Math.abs(after.top - before.top) <= 1, `${width} px: a picture that is gone moved the text being read: ${JSON.stringify({ before, after })}`);
+      gone.clear();
+    }
+    // The window narrows with the thread open: the page scrolls now, not the column.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await go('#inbox');
+    await page.locator('#view h1', { hasText: /^Inbox$/ }).waitFor();
+    await go('#thread/' + thread);
+    await page.locator(`[id="m-${last.message_id}"] button.thumb img`).waitFor();
+    await settled();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.evaluate(id => document.getElementById('m-' + id).scrollIntoView({ block: 'center' }), ids[8]);
+    await page.locator(`[id="m-${ids[8]}"] button.thumb img`).waitFor();
+    await settled();
+    const got = new Set(asked);
+    assert((await near(0.9)).every(s => got.has(s)), 'after narrowing, a picture within a screen of the view was not fetched');
+    unheld();
+  });
+  console.log('Attachments thread passed: inline PNG and rasterized hostile/viewBox-only SVGs, SVG viewer is PNG, fake PNG/bidi name as chips, no refetch on redraw, only pictures near the view fetched, four at a time, no placeholder moving once they are there, small copies in the thread and originals in the viewer, picture and avatar back after a 503, URLs revoked on leave, near-miss drop, pasted reply sent once under one key, viewer, quota error, hosted+origin_url inline and reference-only chip, files added during a held reply kept, same bytes renamed mint a new key');
 } finally { await cleanBuild(); }
