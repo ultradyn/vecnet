@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/events"
+	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -325,5 +326,48 @@ func TestOnlyTheCallbackFreesTheSlot(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Error(err)
+	}
+}
+
+// A stop stores the outcomes of the callbacks just answered together: one or two
+// commits for each would take a slow disk past the end of the stop.
+func TestStopStoresCallbackOutcomesTogether(t *testing.T) {
+	env := testhub.Start(t)
+	_, sender := env.NewPeer("session", "s")
+	cb, release := hangingCallback(t)
+	n := events.StepParallel
+	for i := range n {
+		dot, _ := env.NewPeer("dot", fmt.Sprintf("d-%d", i))
+		subscribe(t, env, cb, dot, nil, time.Time{})
+		send(t, env, sender, dot, fmt.Sprintf("k-%d", i), "wake", "x")
+	}
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.Events.Step(ctx)
+		done <- err
+	}()
+	eventually(t, "a POST to every callback", posted(cb, n))
+	if commits := env.Commits(t, func() {
+		held, let := make(chan struct{}), make(chan struct{})
+		go env.Hub.DB.Tx(context.Background(), func(*sql.Tx) error { close(held); <-let; return nil })
+		<-held
+		release()
+		time.Sleep(300 * time.Millisecond) // every outcome waits for its turn
+		stop(hub.StopCause{By: time.Now().Add(2 * time.Second)})
+		close(let)
+		<-done
+	}); commits > 6 {
+		t.Errorf("%d commits for %d callbacks, want a few for all", commits, n)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM event_outbox WHERE done_at IS NOT NULL AND terminal IS NULL`: n,
+		`SELECT count(*) FROM deliveries WHERE state = 'accepted'`:                         n,
+	} {
+		var got int
+		if err := env.Hub.DB.QueryRow(q).Scan(&got); err != nil || got != want {
+			t.Errorf("%s = %d, %v; want %d", q, got, err, want)
+		}
 	}
 }

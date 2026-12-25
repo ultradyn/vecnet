@@ -276,6 +276,149 @@ func TestCodexUnbindTakesTheProfileOfItsOwnConfig(t *testing.T) {
 	}
 }
 
+// The same, but with the path that now leads to the other config: the binding that was made
+// through this path is meant, and the healthy one of the other config stays.
+func TestCodexUnbindTakesTheRowOfTheConfigAsGiven(t *testing.T) {
+	for _, link := range []string{"directory", "file"} {
+		t.Run(link, func(t *testing.T) {
+			f := newBindFixture(t)
+			config, _ := f.secondBinding() // q, bindT2
+			first := filepath.Join(f.env["HOME"], "first", "config.toml")
+			f.env["VECNET_CONFIG"] = first
+			f.config(f.hub)
+			f.peer.Store("peer_B")
+			f.bind("q", bindT1)
+			from, to := config, first
+			if link == "directory" {
+				from, to = filepath.Dir(config), filepath.Dir(first)
+			}
+			if err := os.Rename(from, from+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, to, from); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			f.env["VECNET_CONFIG"] = config
+			f.ok("--net", "q", "unbind")
+			if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+				t.Fatalf("bindings left: %v", got)
+			}
+			if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "q", "") || file.disabled(first, "q", "") {
+				t.Fatalf("opt-outs: %+v, %v", file, err)
+			}
+			// No row was made through this path any more, so where it leads decides.
+			f.ok("--net", "q", "unbind")
+			if got := f.threads(); len(got) != 0 {
+				t.Fatalf("bindings left: %v", got)
+			}
+			if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(first, "q", "") {
+				t.Fatalf("opt-outs: %+v, %v", file, err)
+			}
+		})
+	}
+}
+
+// Only the config file is a symlink to the one of another binding. The state beside it is
+// the binding's own then, but the other binding stays, and so does its enrollment.
+func TestCodexUnbindKeepsTheEnrollmentOfABindingThatStays(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding() // q, bindT2
+	first := f.env["VECNET_CONFIG"]
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	if err := os.Rename(config, config+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, first, config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	args := printedUnbind(t, f.env)
+	if want := []string{"codex", "unbind", "--thread", bindT2, "--codex-home", home}; !slices.Equal(args, want) {
+		t.Fatalf("printed command %q, want %q", args, want)
+	}
+	if code, _, errs := runCodexCLI(t, f.env, args...); code != 0 {
+		t.Fatalf("exit %d, %s", code, errs)
+	}
+	if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+		t.Fatalf("bindings left: %v", got)
+	}
+	if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "q", "") || file.disabled(first, "q", "") {
+		t.Fatalf("opt-outs: %+v, %v", file, err)
+	}
+}
+
+// What makes a row the named one: a home counts together with its thread, and a config
+// together with the profile and its --as. Another row with the same path is not it.
+func TestCodexUnbindLooksForTheWholeName(t *testing.T) {
+	t.Run("home of another thread", func(t *testing.T) {
+		f := newBindFixture(t)
+		other := filepath.Join(f.env["HOME"], "other-home")
+		if err := cliFixtureMkdir(other, 0700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(f.env["HOME"], "link-home")
+		if err := cliFixtureMkdir(link, 0700); err != nil {
+			t.Fatal(err)
+		}
+		f.bind("p", bindT1, "--codex-home", other)
+		f.bind("q", bindT2, "--codex-home", link)
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureSymlink(t, other, link); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+		f.ok("unbind", "--thread", bindT1, "--codex-home", link)
+		if got := f.threads(); len(got) != 1 || got[0] != bindT2 {
+			t.Fatalf("bindings left: %v", got)
+		}
+	})
+	for name, bound := range map[string][2]string{"profile": {"p", ""}, "as": {"q", "peer_x"}} {
+		t.Run("config of another "+name, func(t *testing.T) {
+			f := newBindFixture(t)
+			config, _ := f.secondBinding() // q, bindT2
+			first := f.env["VECNET_CONFIG"]
+			f.peer.Store("peer_B")
+			args := []string{"--net", bound[0], "bind", "--thread", bindT1}
+			if bound[1] != "" {
+				args = append(args, "--as", bound[1])
+			}
+			f.ok(args...)
+			if err := os.Rename(config, config+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, first, config); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			f.ok("--net", "q", "unbind")
+			if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+				t.Fatalf("bindings left: %v", got)
+			}
+		})
+	}
+}
+
+// A shell completes a directory with a slash at its end.
+func TestCodexUnbindTakesAHomeWithASlash(t *testing.T) {
+	f := newBindFixture(t)
+	other := filepath.Join(f.env["HOME"], "other-home")
+	if err := cliFixtureMkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.bind("p", bindT1)
+	f.bind("q", bindT1, "--codex-home", other)
+	if err := os.Remove(f.home); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, other, f.home); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home+string(filepath.Separator))
+	if rows := f.entries(); len(rows) != 1 || bindValue[string](t, rows[0], "profile") != "q" {
+		t.Fatalf("bindings left: %v", rows)
+	}
+}
+
 // The config directory of a binding became a symlink to the one of another config, which
 // has a profile of that name with a peer of its own. The state there is not the binding's,
 // so the printed command must work without it, and leave it as it is.
@@ -651,7 +794,7 @@ func TestCodexStatusNamesDamagedState(t *testing.T) {
 		t.Fatalf("damaged: %s %v", out, err)
 	}
 	// The new file has no place in the event log before the first claim.
-	if want := "move it to another directory to start afresh (no message is lost, but the first one after that may wake nobody: look for it in the inbox)"; !strings.Contains(out, want) {
+	if want := "move it to another directory to start afresh (no message is lost, but the first ones after that may wake nobody: look for them in the inbox)"; !strings.Contains(out, want) {
 		t.Fatalf("damaged: %s, want %q", out, want)
 	}
 	f.rejected(path, "unbind")

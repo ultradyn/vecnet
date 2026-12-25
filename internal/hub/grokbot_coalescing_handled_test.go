@@ -2,16 +2,12 @@ package hub_test
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
-	"database/sql/driver"
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,47 +325,8 @@ func TestSharedFiniteFailureCadenceAfterLeaderLoss(t *testing.T) {
 	}
 }
 
-// Pause only the next BeginTx before SQLite takes its writer lock. The peer
-// move commits on another connection while Ack is waiting; its scope must be
-// resolved from the transaction that eventually wins the lock.
-type t2AckConnector struct {
-	driver           driver.Driver
-	dsn              string
-	pause            atomic.Bool
-	entered, release chan struct{}
-}
-
-func (c *t2AckConnector) Driver() driver.Driver { return c.driver }
-func (c *t2AckConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, e := c.driver.Open(c.dsn)
-	if e != nil {
-		return nil, e
-	}
-	return &t2AckConn{Conn: conn, gate: c}, nil
-}
-
-type t2AckConn struct {
-	driver.Conn
-	gate *t2AckConnector
-}
-
-func (c *t2AckConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if c.gate.pause.CompareAndSwap(true, false) {
-		close(c.gate.entered)
-		select {
-		case <-c.gate.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
-}
-func (c *t2AckConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
-}
-func (c *t2AckConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, args)
-}
+// The peer moves while Ack waits for its turn to write: Ack's scope must come from
+// its own transaction, not from before the wait.
 func TestAckResolvesCurrentAuthorityInWriter(t *testing.T) {
 	for _, narrow := range []bool{false, true} {
 		t.Run(fmt.Sprint(narrow), func(t *testing.T) {
@@ -379,14 +336,19 @@ func TestAckResolvesCurrentAuthorityInWriter(t *testing.T) {
 			next, _ := f.env.NewPrincipal("next")
 			var seq int64
 			t2Must(t, f.env.Hub.DB.QueryRow(`SELECT event_seq FROM deliveries WHERE dly_id=?`, id).Scan(&seq))
-			original := f.env.Hub.DB.DB
-			g := &t2AckConnector{driver: original.Driver(), dsn: "file:" + filepath.Join(f.env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", entered: make(chan struct{}), release: make(chan struct{})}
-			wrapped := sql.OpenDB(g)
-			wrapped.SetMaxOpenConns(2)
-			f.env.Hub.DB.DB = wrapped
-			t.Cleanup(func() { wrapped.Close(); f.env.Hub.DB.DB = original })
-			g.pause.Store(true)
-			done := make(chan error, 1)
+			held, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			t.Cleanup(func() { once.Do(func() { close(release) }) })
+			first := make(chan error, 1)
+			go func() {
+				first <- f.env.Hub.DB.Tx(f.ctx, func(*sql.Tx) error { close(held); <-release; return nil })
+			}()
+			<-held
+			moved, done := make(chan error, 1), make(chan error, 1)
+			go func() { moved <- f.env.Hub.MovePeer(f.ctx, f.b, next) }()
+			if !writesWait(f.env.Hub.DB, 1) {
+				t.Fatal("the move did not wait for its turn")
+			}
 			filter := ""
 			if narrow {
 				filter = f.b
@@ -394,16 +356,12 @@ func TestAckResolvesCurrentAuthorityInWriter(t *testing.T) {
 			go func() {
 				done <- f.env.Hub.Ack(f.ctx, auth.Caller{Kind: "principal", PrincipalID: old}, filter, eventlog.Cursor{Epoch: f.env.Hub.Log.Epoch(), Seq: seq})
 			}()
-			var once sync.Once
-			release := func() { once.Do(func() { close(g.release) }) }
-			t.Cleanup(release)
-			select {
-			case <-g.entered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Ack did not reach writer boundary")
+			if !writesWait(f.env.Hub.DB, 2) {
+				t.Fatal("Ack did not wait for its turn")
 			}
-			t2Must(t, f.env.Hub.MovePeer(f.ctx, f.b, next))
-			release()
+			once.Do(func() { close(release) })
+			t2Must(t, <-first)
+			t2Must(t, <-moved)
 			select {
 			case e := <-done:
 				if narrow && e == nil {

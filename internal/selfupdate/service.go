@@ -271,9 +271,17 @@ func (s *Service) run(parent context.Context, version string) {
 	if install == nil {
 		install = s.Sys.Run
 	}
+	env := NPMEnv(s.Sys.Getenv, inst)
+	// npm moves the old package away before it downloads the new one. A download
+	// into its cache first keeps the time short in which a kill does harm. The
+	// installation itself reports whatever is wrong here.
+	if out, err := s.Sys.Run(ctx, inst.NPM, []string{"cache", "add", "--registry=" + Registry, "--strict-ssl=true",
+		"--loglevel=error", PackageName + "@" + version}, env); err != nil {
+		s.Log.Warn("vecnet-hub: npm cache add failed", "version", version, "err", err.Error(), "output", tail(out, 4096))
+	}
 	args := []string{"install", "--global", "--prefix", inst.Prefix, "--registry=" + Registry, "--strict-ssl=true",
 		"--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error", PackageName + "@" + version}
-	out, err := install(ctx, inst.NPM, args, NPMEnv(s.Sys.Getenv, inst))
+	out, err := install(ctx, inst.NPM, args, env)
 	if err != nil {
 		s.Log.Warn("vecnet-hub: npm install failed", "version", version, "err", err.Error(), "output", tail(out, 4096),
 			"reinstall", reinstall(version))
@@ -284,7 +292,10 @@ func (s *Service) run(parent context.Context, version string) {
 		case ctx.Err() != nil:
 			what = "npm install timed out"
 		}
-		s.fail(what + keeps + ". If vecnet-hub no longer starts, reinstall with: " + reinstall(version))
+		// An npm that was killed blocks every later install. The leftover can be the
+		// only intact copy, so only a person deletes it. The UI shows 300 characters.
+		s.fail(what + keeps + ". If vecnet-hub no longer starts, reinstall with: " + reinstall(version) +
+			" (if npm reports ENOTEMPTY, first delete .vecnet-* from the folder `npm root -g` prints)")
 		return
 	}
 	s.set(StateVerifying, version)
