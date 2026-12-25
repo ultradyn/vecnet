@@ -15,7 +15,11 @@ const TOKENS = [
   // Blob read tokens: base64url of a payload far longer than any identifier.
   /\brt_[A-Za-z0-9_-]{32,}/g,
 ];
-function redactTokens(s: string): string { return TOKENS.reduce((text, token) => text.replace(token, '[redacted]'), s); }
+// In whsec_auth=Bearer VALUE the pattern takes the word Bearer too. It is kept, because VALUE is hidden only behind it.
+const glued = (token: string, next = ' ') => /bearer(?=\s$)|https?(?=:$)/i.exec(token.slice(-6) + next)?.[0] ?? '';
+function redactTokens(s: string): string {
+  return TOKENS.reduce((text, token) => text.replace(token, (m, at: number, all: string) => `[redacted]${glued(m, all[at + m.length])}`), s);
+}
 export function redactText(s: string): { text: string; changed: boolean } {
   const text = redactSecrets(s).replace(/https?:\/\/[^\s)]+/gi, url => {
     try { return `${new URL(url).origin}/[redacted]`; } catch { return '[redacted-url]'; }
@@ -76,17 +80,20 @@ function readQuotes(s: string): Uint8Array | undefined {
 const HIDDEN = '[redacted]', HIDDEN_HOST = '[host-not-readable]';
 const SECRET_START = /(https?:\/\/)|Bearer\s+/gi;
 const HOST = /(?:[\w.-]+|\[[\da-f:.]+\])(?::\d*)?/iy, AFTER_HOST = /[/?#;|&<>()`"']/;
-const SEPARATOR = /[;|&<>()`]/, ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]};|&<>]/;
+const ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]}]/;
 // Programs that run their arguments or read code, wherever one is named, and the options that hand code to others.
 const RUNS = /^(?:(?:ba|da|a|z|k|mk|c|tc|fi|pw|r|s|mo)?sh|powershell|cmd|busybox|toybox|eval|exec|source|command|builtin|coproc|trap|env|xargs|parallel|watch|entr|time|timeout|nohup|nice|ionice|setsid|stdbuf|unbuffer|script|flock|chroot|unshare|nsenter|strace|tmux|screen|at|batch|systemd-run|sudo|su|doas|pkexec|runuser|runas|npx|bunx|uvx|python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|tclsh|expect|osascript|[gmn]?awk|g?sed)[\d.]*(?:\.exe)?$/i;
 const TAKES_CODE = /^-\w*c|^-ok|^--(?:command|exec|eval)\b/;
+// What stands in front of a word that a shell is certain to read as code. The repeats are bounded, or millions of them overflow the stack.
+const BEFORE_CODE = String.raw`(?:(?:sudo|env|exec|nohup|time)[ \t]+){0,4}(?:(?:/[\w./-]*/)?(?:ba|da|z|k)?sh(?:[ \t]+(?:-\w*o[ \t]+\w+|-\w*(?![oO])\w|--(?:login|norc|noprofile))){0,8}?[ \t]+-\w*c|eval|ssh[ \t]+\w[\w@.-]*)`;
+const CODE_IN_LINE = new RegExp(String.raw`(?:^|(?<![<>])[;|&\n])[ \t]*${BEFORE_CODE}[ \t]+(?=["'])`, 'g'), CODE_IN_WORDS = new RegExp(`^${BEFORE_CODE}$`);
 const ASSIGNMENT = /[A-Za-z_]\w*\+?=/y, PARAMETER = /&[\w.%[\]-]+=/y;
-/** Whether each token that redactTokens hides is a whole value, and not a piece of a path or name. In a URL, hideSecrets decides. */
+/** Whether each token that redactTokens hides is a whole value, and not a path, such as whsec_/home/u, or a piece of a name. In a URL, hideSecrets decides. */
 function wholeTokens(s: string): boolean {
   return s.split(/\s+/).every(word => {
     const before = word.split(/https?:\/\//i, 1)[0];
     return TOKENS.every(token => [...before.matchAll(token)].every(m =>
-      /["'=:]/.test(word[m.index - 1] ?? '"') && /["',&)\]}]/.test(word[m.index + m[0].length] ?? '"')));
+      !glued(m[0]) && (m[0].includes('/') ? /[=:]["']?$/ : /^$|["'=:]$/).test(word.slice(Math.max(m.index - 2, 0), m.index)) && /["',&)\]}]/.test(word[m.index + m[0].length] ?? '"')));
   });
 }
 const nameOf = (word: string) => /^https?:/i.test(word) ? '' : word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
@@ -111,12 +118,32 @@ function isPlainCall(src: string, kinds: Uint8Array): boolean {
   }
   return plainCall(program, words);
 }
+/** readQuotes for code. An operator in front of an @ can belong to the password of a URL, so it ends nothing. */
+function readCode(s: string): Uint8Array | undefined {
+  const kinds = readQuotes(s);
+  if (kinds) for (const m of s.matchAll(/https?:\/{2,}[^\s/?#]*@/gi)) for (let i = m.index; i < m.index + m[0].length; i++) if (kinds[i] === STOP) kinds[i] = QUOTED;
+  return kinds;
+}
+/** readQuotes, and in code for a shell also the operators that this shell acts on. */
+function readCommand(s: string): Uint8Array | undefined {
+  const kinds = readQuotes(s);
+  if (kinds) for (const m of s.matchAll(CODE_IN_LINE)) {
+    let end = m.index + m[0].length;
+    if (kinds.subarray(m.index, end).some(kind => kind !== PLAIN && kind !== STOP)) continue;
+    const at: number[] = [];
+    for (; end < s.length && kinds[end] !== STOP; end++) if (kinds[end] !== MARK) at.push(end);
+    // A variable that is filled in first can hold a quote.
+    const code = at.some(i => kinds[i] >= VARIABLE) ? undefined : readCode(at.map(i => s[i]).join(''));
+    if (code) at.forEach((i, n) => { if (code[n] === STOP) kinds[i] = STOP; });
+  }
+  return kinds;
+}
 /**
  * Hides the login, path and query of a URL, and bearer values. read holds the
  * kind of each character when that is certain; without it everything up to the
- * next white space is hidden. Quotes, operators and variables stay visible, and
- * with read so does the text after an operator or an unquoted variable, except
- * the value of a name=value pair.
+ * next white space is hidden. Quotes, operators and variables stay visible. Only
+ * an operator that a shell acts on ends the hidden part: what follows it is
+ * shown, except the value of a name=value pair.
  * loose: a hidden part is not one whole value behind text that is shown.
  */
 function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boolean } {
@@ -127,8 +154,8 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   }
   if (!find(0)) return { text: src, loose: false };
   const kinds = read ?? new Uint8Array(src.length).fill(QUOTED), brace = src.indexOf('{');
-  // In text that is nothing but a URL, &name= starts the next part of its query.
-  const onlyURL = !read && /^https?:\/\/\S+$/i.test(src);
+  // Where no shell acts on the &, &name= starts the next part of a query.
+  const query = read !== undefined || /^https?:\/\/\S+$/i.test(src);
   let text = '', done = 0, loose = false, space = -1, stop = -1;
 
   function spaceFrom(at: number): number {
@@ -148,7 +175,7 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   function active(i: number): boolean {
     const c = src[i];
     if (kinds[i] === MARK && c === '\\') return /\s/.test(src[i + 1]) || active(i + 1);
-    return kinds[i] >= VARIABLE || (ACTIVE.test(c) && !(onlyURL && matchEnd(PARAMETER, src, i) > i)) || (brace >= 0 && brace < i && /[,}]/.test(c));
+    return kinds[i] >= VARIABLE || (ACTIVE.test(c) && !(query && matchEnd(PARAMETER, src, i) > i)) || (brace >= 0 && brace < i && /[,}]/.test(c));
   }
   /** Hides all but the active characters. apart: what is hidden here does not continue a word that is shown. */
   function hide(at: number, end: number, apart: boolean, label = HIDDEN): void {
@@ -168,16 +195,16 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
     loose ||= hidden && variable;
   }
   /** Shows the rest of the word without its values, up to the next secret. Returns where to look for that. */
-  function showRest(at: number, apart = false): number {
+  function showRest(at: number): number {
     const end = spaceFrom(at);
     while (at < end) {
       const values = kinds[at] !== STOP || src[at] === '&', part = ++at, next = find(part)?.index ?? Infinity;
       let equals = -1;
-      for (; at < end && at < next && kinds[at] !== STOP && !SEPARATOR.test(src[at]); at++)
+      for (; at < end && at < next && kinds[at] !== STOP; at++)
         if (values && equals < 0 && src[at] === '=') equals = at;
       // With nothing after the = it is the padding of a token.
       const padding = equals >= 0 && at < next && /^=+["']*$/.test(src.slice(equals, at));
-      if (equals >= 0) hide(padding ? part : equals + 1, at, apart || padding);
+      if (equals >= 0) hide(padding ? part : equals + 1, at, padding);
       if (at >= next) return next;
     }
     return end;
@@ -202,12 +229,9 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
     while (path < end && kinds[path] === MARK && QUOTE.test(src[path])) path++;
     if (!named || (path < end && !AFTER_HOST.test(src[path]))) { hide(host, end, true, HIDDEN_HOST); return showRest(end); }
     // Some clients take a quoted operator as part of the host.
-    if (read && path < end && !/[/?#"']/.test(src[path])) return showRest(path, true);
     const noPath = path < end && !/[/?#]/.test(src[path]);
     if (path < end && !noPath) path++;
-    const next = read && find(path)?.index;
-    let over = path;
-    while (over < end && over !== next && !(read && (kinds[over] === SPLITTING || SEPARATOR.test(src[over])))) over++;
+    const next = (read && find(path)?.index) ?? Infinity, over = Math.min(next, end);
     hide(path, over, noPath);
     return over === next ? over : showRest(over);
   }
@@ -236,13 +260,14 @@ interface Redacted { text: string; changed: boolean; unsure: boolean }
 export function redactCommandText(s: string): Redacted {
   const src = redactTokens(s);
   if (src === s && src.search(SECRET_START) < 0) return { text: s, changed: false, unsure: false };
-  const read = readQuotes(src), { text, loose } = hideSecrets(src, read), changed = text !== s;
+  const read = readCommand(src), { text, loose } = hideSecrets(src, read), changed = text !== s;
   return { text, changed, unsure: changed && (loose || !read || !isPlainCall(src, read) || !wholeTokens(s)) };
 }
-/** redactCommandText for a command that is given as its words. No shell reads them, unless one of them names it. */
+/** redactCommandText for a command that is given as its words. No shell reads them, except one that is code for it. */
 export function redactArguments(argv: string[]): { argv: string[]; changed: boolean; unsure: boolean } {
   const words = argv.map(redactTokens), plain = plainCall(words[0], words);
-  const shown = words.map(word => hideSecrets(word, plain ? new Uint8Array(word.length).fill(QUOTED) : readQuotes(word)));
+  const code = words.findIndex((_, i) => i < 16 && CODE_IN_WORDS.test(words.slice(0, i).map(word => /^\S+$/.test(word) ? word : '""').join(' ')));
+  const shown = words.map((word, i) => hideSecrets(word, i === code ? readCode(word) : new Uint8Array(word.length).fill(QUOTED)));
   const changed = shown.some((word, i) => word.text !== argv[i]);
   return { argv: shown.map(word => word.text), changed, unsure: changed && (!plain || shown.some(word => word.loose) || !argv.every(wholeTokens)) };
 }

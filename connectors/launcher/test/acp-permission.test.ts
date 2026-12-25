@@ -106,6 +106,17 @@ test('ACP names a tool only as the adapter does, never as the tool input says', 
   assert.deepEqual(ask({ title: 'mcp__docs__read, and nothing else', rawInput }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}` });
   assert.deepEqual(ask({ kind: 'execute', rawInput: { tool: 'mcp__docs__read', command: 'ls' } }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}. Run: ls` });
 });
+test('ACP: no part of the card has a secret behind an operator in a quoted URL, an argument or a title', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  const url = 'https://api.example/v1/me?token=4242|S3CRET', line = `curl -s '${url}'`;
+  for (const tool of [{ rawInput: { command: line } }, { rawInput: { command: `curl -s "${url}"` } }, { rawInput: { command: ['curl', '-s', url] } }, { rawInput: { command: 'curl', args: ['-s', url] } }, { title: line, rawInput: { command: line } },
+    { kind: 'fetch', name: 'WebFetch', title: `Fetch ${url}`, rawInput: { url } }, { title: `see ${line}`, rawInput: { command: 'ls' } }, { rawInput: { command: 'curl https://hooks.example/$TEAM/S3CRET' } }, { rawInput: { command: 'curl https://api.example/$VERSION/me?S3CRET' } }]) {
+    const r = permissionRequest(request({ name: 'Bash', kind: 'execute', ...tool }), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
+    const c = approvalCard(finished, r.summary, r.options, r.inputUnread);
+    assert.ok(!JSON.stringify([c, finished.published]).includes('S3CRET'), c.text);
+    if ('command' in tool.rawInput && tool.rawInput.command !== 'ls') assert.match(c.question, /^\[parts hidden, which may be commands or the host\] Run: curl /);
+  }
+});
 const mapped = (rawInput: Record<string, unknown>) => {
   const p = permissionRequest(request({ kind: 'execute', rawInput }), 'request').permission;
   return { command: p.command, fidelity: p.fidelity.command };
