@@ -2107,14 +2107,16 @@ is 422 `invalid_value`: unarchive it first. The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
 
-Disabling or archiving a peer ends sending as it, by anyone, and the use of its
-own credentials, and holds its pushes until it is enabled again (section 3.6).
-Its principal still reads and acknowledges the peer's mail in its merged stream
-(section 2.3). That stream has one position for all peers of the principal: if a
-stopped peer were left out, the position would pass its waiting messages and they
-would not arrive after the enable. To end this for one peer, move it to another
-principal (`peer move`); to end it for the whole principal, replace its credential
-with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
+Disabling or archiving a peer ends sending messages as it, by anyone, and the use
+of its own credentials, and holds its pushes until it is enabled again (section 3.6).
+Its principal keeps the receiving side: it reads the peer's threads, also what is
+sent after the stop, and posts receipts for its deliveries (section 2.5), which
+reach the sender, with their note, as from the peer. It also reads and acknowledges
+the peer's mail in its merged stream (section 2.3). That stream has one position for
+all peers of the principal: if a stopped peer were left out, the position would pass
+its waiting messages and they would not arrive after the enable. To end all of this
+for one peer, move it to another principal (`peer move`); to end it for the whole
+principal, replace its credential with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
 A `blob_url` that the peer was sent before the stop is refused while the peer is
 stopped. It works again after the enable, also after an archive, until it expires
 (section 11), and opens only that one file.

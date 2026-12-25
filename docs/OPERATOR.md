@@ -102,7 +102,7 @@ Settings → Agent defaults includes live **Auto-archive idle agents after** (`a
 A hub up to 0.2.8 did not end everything when it archived an agent. The update ends the rest, except in two cases that it cannot tell from normal use:
 
 - An agent that was enabled again after the archive keeps the OAuth login it had before, if that login was used again since the archive. To end it, run `vecnet peer link PEER` and use the new code, or archive the agent again.
-- An agent that you enabled without unarchiving it stays usable although it shows as archived. Archive it again to stop it, or unarchive it and issue a new invite.
+- An agent that you enabled without unarchiving it stays usable although it shows as archived. Archive it again to stop it, or unarchive it, enable it and issue a new invite.
 
 The update also pauses the event subscriptions that an agent's old bearer made before an archive or a link code, as `credential_rotated`. A hub up to 0.2.8 kept no record of a resume, so one that you resumed there after the archive or the link code is paused once more. If you know that its callback is the agent's, run `vecnet subscriptions resume SUB`.
 
@@ -486,7 +486,7 @@ A principal (for example pag-chat's `pagd`) may create and disable its own peers
 - `--creates-per-hour` (at least 1; 60 suits pag-chat's roughly 200 creates a day) bounds a create-and-disable loop: 429 `peer_create_rate_limited`.
 - `--kinds` is the allowlist. `operator`, `source`, `session` and `dot` can never be allowed.
 - Set default scopes **before** raising `--max-peers`. They apply only to peers created afterwards; `principal limits` warns when the principal's other peers are scoped but its defaults are empty, because created peers would then be unscoped.
-- Created peers show `created_by` in the directory and get no credential of their own; you keep every power over them (rotate, scope, move, disable). A peer you disable or archive stays stopped until you enable it: its principal gets 403 `operator_disabled` and can undo only its own disable. The principal can still read and acknowledge the stopped peer's mail; to end that, move the peer with `vecnet peer move PEER --principal OTHER`, or replace the principal's credential ([PROTOCOL, peer lifecycle](PROTOCOL.md#peer-lifecycle-administration)). Every create, disable, enable and refusal is audited.
+- Created peers show `created_by` in the directory and get no credential of their own; you keep every power over them (rotate, scope, move, disable). A peer you disable or archive stays stopped until you enable it: its principal gets 403 `operator_disabled` and can undo only its own disable. The principal can still read the stopped peer's threads and mail, acknowledge it, and post receipts for it; the sender sees such a receipt, with its note, as from the peer. To end that, move the peer with `vecnet peer move PEER --principal OTHER`, or replace the principal's credential ([PROTOCOL, peer lifecycle](PROTOCOL.md#peer-lifecycle-administration)). Every create, disable, enable and refusal is audited.
 
 ## Reconnect and credential changes
 
