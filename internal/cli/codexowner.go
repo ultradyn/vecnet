@@ -156,7 +156,7 @@ func codexStateDamage(path string) error {
 			return nil
 		}
 	}
-	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost: they are all in the inbox)")
+	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost, but the first one after that may wake nobody: look for it in the inbox)")
 }
 
 func sameCodexOwner(a, b codexBinding) bool {

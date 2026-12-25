@@ -646,8 +646,13 @@ func TestCodexStatusNamesDamagedState(t *testing.T) {
 	if err := cliFixtureWriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := setupStatus(t, f); err != nil || strings.Contains(out, "delivery ready") || !strings.Contains(out, path) {
+	out, err := setupStatus(t, f)
+	if err != nil || strings.Contains(out, "delivery ready") || !strings.Contains(out, path) {
 		t.Fatalf("damaged: %s %v", out, err)
+	}
+	// The new file has no place in the event log before the first claim.
+	if want := "move it to another directory to start afresh (no message is lost, but the first one after that may wake nobody: look for it in the inbox)"; !strings.Contains(out, want) {
+		t.Fatalf("damaged: %s, want %q", out, want)
 	}
 	f.rejected(path, "unbind")
 	f.rejected(path, "bind", "--thread", bindT1, "--expect-generation", bindValue[string](t, f.entries()[0], "generation"))
