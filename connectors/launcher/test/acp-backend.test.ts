@@ -11,6 +11,7 @@ import plugin from '../src/backends/acp/index.ts';
 import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
+import { PermissionRefused } from '../src/backend.ts';
 import { redactText } from '../src/redact.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
@@ -421,4 +422,22 @@ test('fix3 default symlink-to-/tmp/../tmp root is refused with zero attempted mk
       await assert.rejects(lstat(`/tmp/${unique}`), { code: 'ENOENT' });
     });
   } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+test('an option label over 64 characters still reaches the hook', async t => {
+  const f = await fixture(t, 'long-label'), labels: string[] = [];
+  f.hooks.onPermissionRequest = async req => { labels.push(...req.options.map(o => o.label)); return { optionId: 'yes', decidedBy: 'peer_parent' }; };
+  const h = await f.launch(); await eventsUntil(h, finished);
+  assert.deepEqual(labels, ["Yes, and don't ask again for npm run typecheck and npm run lint commands", 'No', 'Cancel request']);
+  assert.deepEqual((await f.calls()).find(c => c.id === 1001 && c.result)?.result, { outcome: { outcome: 'selected', optionId: 'yes' } });
+});
+for (const [scenario, thrown, code] of [
+  ['unknown-option', undefined, 'acp_permission_options'], ['permission', new PermissionRefused('invalid backend option ids'), 'invalid backend option ids'],
+  ['permission', new Error('Unexpected token S3CRET'), 'acp_permission_failed'],
+] as const) test(`a refused permission request logs a code and none of the request: ${code}`, async t => {
+  const f = await fixture(t, scenario), lines: unknown[] = [];
+  f.ctx.log.warn = (msg, meta) => { lines.push([msg, meta]); };
+  f.hooks.onPermissionRequest = async () => { throw thrown; };
+  const h = await f.launch(); await eventsUntil(h, finished);
+  assert.deepEqual((await f.calls()).find(c => c.id === 1001 && c.result)?.result, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(lines, [['acp permission request refused', { code, method: 'session/request_permission' }]]);
 });
