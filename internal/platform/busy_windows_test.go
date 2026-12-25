@@ -307,6 +307,31 @@ func TestReplaceIfKeepsEditMadeWhileWaiting(t *testing.T) {
 	}
 }
 
+// A file that a program may be saving is busy to ReadSettled, whatever is in it,
+// and one that is only read is not.
+func TestReadSettledRefusesOpenForWriting(t *testing.T) {
+	_, target := busyFiles(t)
+	reader, e := os.Open(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reader.Close()
+	if raw, e := ReadSettled(target); e != nil || string(raw) != "target" {
+		t.Fatalf("read %q: %v", raw, e)
+	}
+	editor, e := os.OpenFile(target, os.O_WRONLY|os.O_TRUNC, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer editor.Close()
+	if raw, e := ReadSettled(target); !Busy(e) {
+		t.Fatalf("read %q of a file being saved: %v", raw, e)
+	}
+	if _, e := ReadSettled(target + ".absent"); !errors.Is(e, os.ErrNotExist) {
+		t.Fatalf("absent file: %v", e)
+	}
+}
+
 // denyRights takes rights to path from everybody. The ACL is changed through a
 // handle opened before, because Wine opens nothing without the right to read.
 func denyRights(t *testing.T, path string) (deny func(rights string)) {

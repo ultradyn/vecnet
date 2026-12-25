@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -348,7 +349,7 @@ func SyncDir(f *os.File) error { return nil }
 var BusySleep = time.Sleep
 
 func isBusy(e error) bool {
-	return errors.Is(e, windows.ERROR_ACCESS_DENIED) || errors.Is(e, windows.ERROR_SHARING_VIOLATION)
+	return errors.Is(e, windows.ERROR_ACCESS_DENIED) || errors.Is(e, windows.ERROR_SHARING_VIOLATION) || errors.Is(e, ErrChanging)
 }
 
 // openStatus opens path for access, sharing everything, closes it and returns
@@ -419,7 +420,8 @@ func Replace(old, new string) error { return ReplaceIf(old, new, BusyLimit, nil)
 // ReplaceIf is Replace with another limit and, for a file that other programs
 // write too, a check. The program that new is waited for may be changing it, so
 // check runs before each attempt, and its error ends them. While check itself
-// finds the file busy, the wait goes on, so it needs no retry of its own.
+// finds the file busy, or returns ErrChanging, the wait goes on, so it needs no
+// retry of its own.
 func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	a, e := windows.UTF16PtrFromString(old)
 	if e != nil {
@@ -503,6 +505,22 @@ func ReadFile(path string) (raw []byte, e error) {
 		return e
 	})
 	return raw, e
+}
+
+// ReadSettled is one os.ReadFile, without a retry, that finds the file busy while
+// a program has it open for writing: one that saves in place empties it first.
+func ReadSettled(path string) ([]byte, error) {
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		return nil, e
+	}
+	h, e := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if e != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: e}
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Background avoids a console flash for noninteractive maintenance.

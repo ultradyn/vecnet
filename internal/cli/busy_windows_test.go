@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -329,6 +331,115 @@ func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A program that saves the config in place empties it, writes it and closes it.
+// Whatever an enrolment meets of that, the other profiles stay.
+func TestEnrolMeetsHalfSavedConfig(t *testing.T) {
+	const other = "[profiles.other]\nhub = \"http://hub\"\nsecret = \"kept\"\n"
+	const edited = "# mine\n" + other + "[profiles.added]\nhub = \"http://hub\"\nsecret = \"by hand\"\n"
+	// enrol saves profile p into a config that was read as other.
+	enrol := func(t *testing.T, path string) (aside string, err error) {
+		cfg, err := parseConfig(path, []byte(other))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"})
+	}
+	onRewrite := func(t *testing.T, fn func()) {
+		saved := enrolRewritten
+		enrolRewritten = fn
+		t.Cleanup(func() { enrolRewritten = saved })
+	}
+	put := func(t *testing.T, path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		met  string // what the enrolment finds in the file
+		held bool   // the program still has it open
+		then string // what the program saves next: when it is waited for, or after a rewrite
+	}{
+		"emptied, still open":     {"", true, edited},
+		"written in two parts":    {"# mine\n", false, edited}, // the first is TOML without profiles
+		"emptied after an edit":   {edited, false, ""},
+		"stays empty":             {"", false, ""},
+		"stays blank":             {"\r\n", false, "\r\n"},
+		"is gone after a rewrite": {edited, false, "gone"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, _ := pinTestEnv(t, other)
+			put(t, path, tc.met)
+			var editor *os.File
+			if tc.held {
+				var err error
+				if editor, err = os.OpenFile(path, os.O_RDWR, 0); err != nil {
+					t.Fatal(err)
+				}
+				defer editor.Close()
+			}
+			next := sync.OnceFunc(func() {
+				if tc.held {
+					editor.Close()
+				}
+				if tc.then == "gone" {
+					if err := os.Remove(path); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				put(t, path, tc.then)
+			})
+			onRewrite(t, next)
+			if tc.held {
+				onBusy(t, func(int) { next() })
+			}
+			if aside, err := enrol(t, path); err != nil || aside != "" {
+				t.Fatalf("kept aside %q: %v", aside, err)
+			}
+			cfg, err := loadConfig(path)
+			if err != nil || cfg.Profiles["other"].Secret != "kept" || cfg.Profiles["p"].Secret != "vn_issued_once" {
+				t.Fatalf("profiles %+v: %v", cfg.Profiles, err)
+			}
+			if (tc.met == edited || tc.then == edited) && cfg.Profiles["added"].Secret != "by hand" {
+				t.Fatalf("the edit is gone: %+v", cfg.Profiles)
+			}
+		})
+	}
+	t.Run("never settles", func(t *testing.T) {
+		limit := enrolSaveLimit
+		enrolSaveLimit = 200 * time.Millisecond
+		t.Cleanup(func() { enrolSaveLimit = limit })
+		path, _ := pinTestEnv(t, other)
+		saves, last := 0, ""
+		save := func() {
+			saves++
+			last = fmt.Sprintf("# save %d\n%s", saves, other)
+			put(t, path, last)
+		}
+		waits := onBusy(t, func(int) {})
+		onRewrite(t, save)
+		save()
+		_, err := enrol(t, path)
+		if !errors.Is(err, platform.ErrChanging) || !strings.Contains(err.Error(), "another program keeps changing the file") {
+			t.Fatalf("error = %v", err)
+		}
+		var waited time.Duration
+		for _, d := range *waits {
+			waited += d
+		}
+		if waited != enrolSaveLimit {
+			t.Errorf("gave up after %v", waited)
+		}
+		if got := string(pinRead(t, path)); got != last {
+			t.Errorf("the last save is gone: %q", got)
+		}
+		if left, err := os.ReadDir(filepath.Dir(path)); err != nil || len(left) != 1 {
+			t.Errorf("files left: %v %v", left, err)
+		}
+	})
 }
 
 // A config that is read-only, or that this user may not replace, never becomes

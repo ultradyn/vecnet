@@ -353,9 +353,13 @@ func tomlErrorLine(err error) int {
 	return pe.Line
 }
 
+// enrolRewritten runs when an enrolment has made its text anew from an edit that
+// another program saved. Tests replace it.
+var enrolRewritten = func() {}
+
 // enrolSaveLimit is how long an enrolment waits for a config file that another
-// process has open: the hub issues the secret once.
-const enrolSaveLimit = 10 * time.Second
+// process has open: the hub issues the secret once. Tests shorten it.
+var enrolSaveLimit = 10 * time.Second
 
 // configWritable finds out before an invitation is redeemed whether the config
 // can be saved. A file that is only busy now does not count against it.
@@ -438,7 +442,8 @@ func writeConfigTo(f *os.File, c Config) error {
 // saveEnrolled adds an enrolled profile to c, which was made from the bytes
 // seen, and saves it. When another program has changed the file since then, the
 // profile goes into that version instead: neither the edit nor the secret can be
-// had again. A version that is no TOML is kept in the file aside.
+// had again. A version that is no TOML is kept in the file aside. An empty file is
+// one that a program began to save, and counts like a missing one.
 func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
 	c.Profiles[name] = p
 	drop := func() {
@@ -447,33 +452,33 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 			aside = ""
 		}
 	}
-	made := true // what is to be saved was made from seen
+	next, made := c, true // what is to be saved, and that it was made from seen
 	err = saveConfigDurableIf(path, c, func(rewrite func(Config) error) error {
-		now, err := os.ReadFile(path)
-		missing := errors.Is(err, fs.ErrNotExist)
-		if err != nil && !missing {
+		now, err := platform.ReadSettled(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		if made && (missing || bytes.Equal(now, seen)) {
+		empty := len(bytes.TrimSpace(now)) == 0
+		if made && (empty || bytes.Equal(now, seen)) {
 			return nil
 		}
-		drop() // of an earlier attempt, which may have met a half-written file
-		next, damaged := parseConfig(path, now)
-		if missing || damaged != nil {
-			next = c
-		}
-		if damaged != nil {
-			if aside, err = keepAside(path, now); err != nil {
-				return err
+		if !empty {
+			drop() // of an earlier attempt, which may have met a half-written file
+			if next, err = parseConfig(path, now); err != nil {
+				next = c
+				if aside, err = keepAside(path, now); err != nil {
+					return err
+				}
 			}
+			next.Profiles[name] = p
 		}
-		next.Profiles[name] = p
 		made = false
 		if err := rewrite(next); err != nil {
 			return err
 		}
 		made, seen = true, now
-		return nil
+		enrolRewritten()
+		return platform.ErrChanging // the file can have changed during the rewrite
 	})
 	if err != nil {
 		drop() // that version is still in its place

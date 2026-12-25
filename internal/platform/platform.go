@@ -18,6 +18,10 @@ import (
 // has open. State locks are held meanwhile, and a whole hook run has 1.5 s.
 const BusyLimit = 500 * time.Millisecond
 
+// ErrChanging is what a check for ReplaceIf returns to be asked again, within the
+// limit, because path changed once more while the check prepared for it.
+var ErrChanging = errors.New("another program keeps changing the file")
+
 // Unchanged is a check for ReplaceIf when the new content was made from before:
 // it returns edited once path holds anything else. existed tells an empty file
 // from a missing one.

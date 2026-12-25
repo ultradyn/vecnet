@@ -107,6 +107,9 @@ func Busy(e error) bool { return false }
 func Open(path string) (*os.File, error)   { return os.Open(path) }
 func ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
+// ReadSettled serves a check of ReplaceIf, which runs on Windows only.
+func ReadSettled(path string) ([]byte, error) { return os.ReadFile(path) }
+
 func Background(cmd *exec.Cmd) {}
 
 func Canonical(path string) (string, error) { return filepath.EvalSymlinks(path) }
