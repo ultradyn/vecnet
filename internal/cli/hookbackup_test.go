@@ -96,7 +96,7 @@ func TestCodexHookBackupsKeepTheFirstAndTheNewestFour(t *testing.T) {
 	}
 }
 
-func TestOnlySharedCodexHooks(t *testing.T) {
+func TestOnlyOwnedCodexHooks(t *testing.T) {
 	shared, _, err := mergeCodexHooks(nil, "/opt/my tools/vecnet")
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestOnlySharedCodexHooks(t *testing.T) {
 		want bool
 	}{
 		{string(shared), true},
-		{strings.ReplaceAll(string(shared), " hook --client codex --event ", " hook --profile p --event "), false},
+		{strings.ReplaceAll(string(shared), " hook --client codex --event ", " hook --profile p --event "), true},
 		{strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), false},
 		{strings.Replace(string(shared), `"timeout": 5`, `"timeout": 9`, 1), false},
 		{strings.Replace(string(shared), "{", `{"mine":1,`, 1), false},
@@ -117,8 +117,8 @@ func TestOnlySharedCodexHooks(t *testing.T) {
 		{"", false},
 		{"not JSON", false},
 	} {
-		if got := onlySharedCodexHooks([]byte(tc.raw)); got != tc.want {
-			t.Errorf("onlySharedCodexHooks = %v, want %v: %s", got, tc.want, tc.raw)
+		if got := onlyOwnedCodexHooks([]byte(tc.raw)); got != tc.want {
+			t.Errorf("onlyOwnedCodexHooks = %v, want %v: %s", got, tc.want, tc.raw)
 		}
 	}
 }
@@ -127,11 +127,7 @@ func TestOnlySharedCodexHooks(t *testing.T) {
 // The one worth keeping is then the first with something of the user's.
 func TestCodexHookFirstBackupIsTheFirstWithForeignContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
-	own, _, err := mergeCodexHooks(nil, "/opt/old/vecnet")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cliFixtureWriteFile(path, own, 0600); err != nil {
+	if err := cliFixtureWriteFile(path, []byte(hookRollbackLegacy), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 9 {

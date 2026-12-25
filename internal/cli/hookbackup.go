@@ -122,8 +122,8 @@ func hookBackupFiles(dir, target string) ([]hookBackupFile, error) {
 	var backups []hookBackupFile
 	for _, entry := range entries {
 		rest, ours := strings.CutPrefix(entry.Name(), hookStateName("backup", target)+"-")
-		digits, json := strings.CutSuffix(rest, ".json")
-		if number, err := strconv.Atoi(digits); ours && json && err == nil {
+		digits, complete := strings.CutSuffix(rest, ".json")
+		if number, err := strconv.Atoi(digits); ours && complete && err == nil {
 			backups = append(backups, hookBackupFile{number, entry.Name()})
 		}
 	}
@@ -159,8 +159,8 @@ func (a *app) saveCodexHookBackup(backup codexHookBackup) (string, error) {
 }
 
 // pruneCodexHookBackups keeps the newest backups of target and the first that has
-// more in it than today's handlers: when hooks change often, only that one still
-// holds the user's file as it was. A backup that cannot be read stays.
+// more in it than vecnet's own handlers: when hooks change often, only that one
+// still holds the user's file as it was. A backup that cannot be read stays.
 func (a *app) pruneCodexHookBackups(target string) {
 	dir, err := a.hookStateDirectory(false)
 	if err != nil {
@@ -177,7 +177,7 @@ func (a *app) pruneCodexHookBackups(target string) {
 		if err != nil {
 			continue
 		}
-		if !first && (!backup.Existed || !onlySharedCodexHooks(backup.Before)) {
+		if !first && (!backup.Existed || !onlyOwnedCodexHooks(backup.Before)) {
 			first = true
 			continue
 		}
@@ -209,9 +209,9 @@ func parseCodexHookBackup(raw []byte) (codexHookBackup, error) {
 	return backup, nil
 }
 
-// onlySharedCodexHooks reports that raw has nothing but the handlers that an
-// installation writes today. Those of older versions named the user's profile.
-func onlySharedCodexHooks(raw []byte) bool {
+// onlyOwnedCodexHooks reports that raw has vecnet's handlers, of any version, and
+// nothing else. An executable with another name leaves doubt, so that is a no.
+func onlyOwnedCodexHooks(raw []byte) bool {
 	root, err := parseJSONNode(raw)
 	if err != nil || root.kind != '{' || len(root.keys) != 1 {
 		return false
@@ -230,8 +230,7 @@ func onlySharedCodexHooks(raw []byte) bool {
 			handlers += len(list.vals)
 		}
 	}
-	owners := codexHookOwners(raw, "vecnet")
-	return handlers > 0 && len(owners) == handlers && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.current })
+	return handlers > 0 && len(codexHookOwners(raw, "vecnet")) == handlers
 }
 
 // oldCodexHookBackups counts the backups that vecnet up to 0.2.8 left beside target.

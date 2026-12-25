@@ -151,7 +151,7 @@ newer release. Forgetting removes only the inventory
 entry: it does not uninstall files, revoke credentials, unbind sessions, erase
 recovery state or cancel separately saved enrollment intent. Ordinary use may
 register that directory again. Repair and upgrades never hand off ownership or
-renew expired bindings. Custom content, backups and recovery state remain intact.
+renew expired bindings. Custom content and recovery state remain intact.
 
 ## Shared hooks and migration
 
@@ -170,7 +170,7 @@ matches the installed result, so rollback cannot overwrite subsequent edits.
 
 Each installation that changes the file saves a backup in the private directory
 `~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
-backups of a hooks file and the first one that holds more than its own current
+backups of a hooks file and the first one that holds more than vecnet's own
 handlers, and deletes the others. A backup is a base64 copy of the file as it was,
 so it holds any token in it. Without a home directory, or when that directory is not
 private, the installer does not write and says why.
