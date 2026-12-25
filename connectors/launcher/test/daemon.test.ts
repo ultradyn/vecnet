@@ -660,6 +660,50 @@ for (const what of ['stop', 'cancel'] as const) for (const answer of ['refused',
   });
 }
 
+test('a long reply is posted although its file is deleted on the hub before the ledger takes the turn', async t => {
+  const real = globalThis.fetch; let gone = false; t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => gone && /"turn-1\.md"/.test(String(init?.body)) ? Promise.resolve(new Response('{"error":{"code":"unknown_blob"}}', { status: 422 })) : real(url, init);
+  const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+  const heal = failWrites(h, 'INSERT ON turns'), before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => h.log.entries.length > before, 'the first failure'); gone = true; heal(); await tick(h, 1000);
+  await until(() => h.replies(thread).length > 0, 'the reply'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[0].attachments, undefined);
+  h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply');
+  assert.deepEqual(h.replies(thread).slice(1).map(r => r.content.text), ['the second result']);
+});
+
+for (const answer of ['refused', 'unanswered'] as const) {
+  test(`a cancel behind a follow-up also ends an upload that has not begun when it comes and is then ${answer}`, async t => {
+    let go: (() => void) | undefined, held: Promise<void> | undefined, asked = 0;
+    const uploads = failUploads(t, answer), backend = createFakeBackend(), start = backend.launch.bind(backend);
+    backend.launch = async (...args) => { const s = await start(...args), activity = s.activity.bind(s); s.activity = async () => { if (held) { asked++; await held; } return activity(); }; return s; };
+    const h = await harness(t, { backend }), { jobId, thread } = await launched(h); await settle();
+    held = new Promise(resolve => { go = resolve; }); h.clock.advance(60_000); await until(() => asked > 0, 'the idle probe'); // The lane waits for the backend.
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await settle(); await h.push('delivery', message(thread, REQUESTER, 'next')); await settle();
+    const c = message(thread, REQUESTER, 'cancel'); Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', c); await settle(); assert.equal(uploads(), 0); held = undefined; go!(); // From here the clock does not move.
+    await until(() => h.statuses(jobId).length === 3, 'the final status').catch(err => { h.daemon.crash(); throw err; });
+    assert.deepEqual(h.sends().filter(s => s.thread_id === thread).slice(2).map(s => s.job_status?.state ?? /the full text could not be attached\]$/.test(s.content.text)), [true, 'cancelled']);
+  });
+}
+
+for (const when of ['before the turn ends', 'during the upload'] as const) {
+  test(`a follow-up that came ${when} is not sent to the backend while the launcher stops, but at the next start`, async t => {
+    const uploads = failUploads(t, 'unanswered'), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    const m = message(thread, REQUESTER, 'next'); m.message.priority = 'wake_idle';
+    if (/before/.test(when)) { await h.push('delivery', m); await settle(); }
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    if (/during/.test(when)) { await h.push('delivery', m); await settle(); }
+    let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+    await until(() => stopped, 'the stop').catch(err => { h.daemon.crash(); throw err; });
+    assert.equal(h.backend.sessions()[0].sent.length, 0); assert.deepEqual(h.inspect(l => l.inputs(jobId, ['buffered', 'sending', 'sent']).map(i => [i.deliveryId, i.state])), [[m.delivery_id, 'buffered']]);
+    await h.restart(); await until(() => h.backend.sessions()[0].sent.length > 0, 'the follow-up'); h.backend.finishTurn(jobId, 'the second result');
+    await until(() => h.replies(thread).length > 1, 'the second reply'); await until(() => h.receipts().some(r => r.delivery_id === m.delivery_id), 'its receipt'); await settle();
+    assert.equal(h.backend.sessions()[0].sent.length, 1); assert.equal(h.replies(thread)[1].content.text, 'the second result');
+    for (const id of [d.delivery_id, m.delivery_id]) assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))], ['processed']);
+  });
+}
+
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');

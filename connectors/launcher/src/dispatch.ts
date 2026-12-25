@@ -13,7 +13,7 @@ import type { Outbox } from './outbox.ts';
 import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
-import { relayDecision } from './relay.ts';
+import { cancelsJob, relayDecision } from './relay.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
@@ -71,9 +71,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
   /** The job that its requester cancels with this row. */
   function cancels(row: IngressRow): JobRow | undefined {
     const m = row.delivery.message;
-    if (m.kind !== 'job_status' || m.job_status?.state !== 'cancelled') return undefined;
-    const job = ledger.job(m.job_status.job_id);
-    return job && job.threadId === m.thread_id && job.requester === m.sender ? job : undefined;
+    const job = m.kind === 'job_status' && m.job_status ? ledger.job(m.job_status.job_id) : undefined;
+    return job && cancelsJob(m, job) ? job : undefined;
   }
   /** Names a row in the log, with its job when that can be read. */
   function named(row: IngressRow): Record<string, unknown> {

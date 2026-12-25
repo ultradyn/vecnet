@@ -11,8 +11,9 @@ import type { Outbox } from './outbox.ts';
 import type { JobReporter } from './jobs.ts';
 import { settleUnattached } from './launch.ts';
 import { planInput } from './input-plan.ts';
-import { formatRelayed, relayDecision } from './relay.ts';
+import { cancelsJob, formatRelayed, relayDecision } from './relay.ts';
 import { redactText } from './redact.ts';
+import { prefix, REPLY_CAP, shortened } from './turn-text.ts';
 
 export type EndReason = 'idle_wrapup' | 'settled' | 'deadline' | 'requester_retired' | 'expired';
 export interface LaneDeps {
@@ -52,25 +53,18 @@ const UPLOAD_LIFE_MS = 86_400_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
-function prefix(s: string, bytes: number): string {
-  const data = Buffer.from(s);
-  let end = Math.max(0, Math.min(bytes, data.length));
-  while (end > 0 && end < data.length && (data[end] & 0xc0) === 0x80) end--;
-  return data.subarray(0, end).toString('utf8');
-}
 export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText, attached = true): { req: SendRequest; fullText?: string } {
   const full = redact(ev.finalText).text;
-  const size = Buffer.byteLength(full), cap = 60 * 1024;
-  const marker = `\n[truncated: ${size} bytes; ${attached ? 'full text attached' : 'the full text could not be attached'}]`;
+  const size = Buffer.byteLength(full);
   const key = `vl.tr.${job.jobId}.${hash(ev.turnId)}`;
   return {
     req: { idempotency_key: key, kind: 'message', thread_id: job.threadId, in_reply_to: job.launchMessageId,
-      priority: job.input.reply_priority ?? 'wake_idle', content: { text: size > cap ? prefix(full, cap - Buffer.byteLength(marker)) + marker : full },
+      priority: job.input.reply_priority ?? 'wake_idle', content: { text: size > REPLY_CAP ? shortened(full, size, attached) : full },
       metadata: { 'launch.turn': ev.outcome, 'launch.turn_id': ev.turnId, 'launch.job_id': job.jobId,
         'launch.consumed': consumed.slice(0, 100), ...(consumed.length > 100 ? { 'launch.consumed_truncated': consumed.length - 100 } : {}),
         ...(job.backend === 'paseo' ? { 'launch.final_text': 'best_effort' } : {}),
       },
-    }, ...(size > cap ? { fullText: full } : {}),
+    }, ...(size > REPLY_CAP ? { fullText: full } : {}),
   };
 }
 
@@ -243,7 +237,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     catch { log.warn('session lane dispatch failed; retrying', { jobId }); scheduleRecovery(); }
   }
   async function flush(mode: SendMode) {
-    if (recovering || blocked()) return;
+    // While the launcher stops nothing new goes to the backend: the input stays for the next start.
+    if (recovering || blocked() || deps.stopping?.aborted) return;
     const buffered = ledger.inputs(jobId, ['buffered']).filter(row => {
       if (mode === 'start') return true;
       // Holds join the next non-hold turn batch, including a native queue,
@@ -351,7 +346,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (uploaded) reply.req.attachments = [uploaded.attachment];
       else if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
-        if (cancelling || store.get('cancel')) limit.abort();
+        // A cancel can also wait in the ingress, behind a message that waits for this lane.
+        if (cancelling || store.get('cancel') || ledger.queued(500).some(row => cancelsJob(row.delivery.message, current))) limit.abort();
         const spare = current.deadlineAt - (deps.deadlineMarginMs ?? 0) - UPLOAD_SPARE_MS - began;
         const alarm = clock.timer(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare)), () => limit.abort());
         const signal = AbortSignal.any([limit.signal, controller?.signal, deps.stopping].filter(s => s !== undefined));

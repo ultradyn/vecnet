@@ -10,6 +10,8 @@ import type { SendRequest } from '../../hub-client/src/wire.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { createJobReporter } from '../src/jobs.ts';
+import { redactText } from '../src/redact.ts';
+import { turnReply } from '../src/session.ts';
 import type { JobRow } from '../src/ledger.ts';
 
 function jobRow(jobId = 'job_one', patch: Partial<JobRow> = {}) {
@@ -93,6 +95,45 @@ test('outbox marks a 422 failed, logs no body, and calls onRejected', async t =>
   const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
   assert.deepEqual(rejected, [['failed', err]]); assert.match(log.text(), /expired/); assert.match(log.text(), /job_one/);
   assert.ok(!log.text().includes('secret body')); assert.ok(!log.text().includes('hub error'));
+});
+
+/** A long turn's reply as the lane stores it, with its file. */
+function longReply(key: string, full = 'x'.repeat(100 * 1024)): SendRequest {
+  const { req } = turnReply({ ...jobRow(), statusSeq: 0, terminal: null, turns: 0, updatedAt: 0, reattachPending: false, endedAt: null, instructions: null } as unknown as JobRow, 1,
+    { type: 'turn_finished', turnId: key, at: '', outcome: 'completed', finalText: full, consumed: [] }, [], redactText);
+  return { ...req, idempotency_key: key, attachments: [{ sha256: 'a'.repeat(64), size: full.length, media_type: 'text/markdown', name: 'turn-1.md' }] };
+}
+for (const [status, code] of [[422, 'unknown_blob'], [422, 'blob_id_required'], [422, 'attachment_size_mismatch'], [422, 'invalid_value'], [410, 'blob_purged'], [410, 'blob_expired'], [409, 'upload_incomplete']] as const) {
+  test(`outbox: a reply whose file the hub refuses with ${status} ${code} goes out without it and says so`, async t => {
+    const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    l.createJob(jobRow()); const posts: SendRequest[] = [], ended: string[] = [], full = 'ä€'.repeat(40 * 1024);
+    const o = createOutbox({ ledger: l, clock, log, hub: { async send(req) { posts.push(req); if (req.attachments) throw new HubError(status, code); return response(); }, async receipt() {} } });
+    o.onSent(row => ended.push(`sent ${row.key}`)); o.onRejected(row => ended.push(`rejected ${row.key}`));
+    const reply = longReply('long', full); o.enqueue('send', 'long', reply, 'job_one'); o.enqueue('send', 'next', { ...request('next'), thread_id: 'thr_job_one' }, 'job_one');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+    assert.deepEqual(posts.map(p => p.idempotency_key), ['long', 'long', 'next']); assert.deepEqual(ended, ['sent long', 'sent next']);
+    const { attachments: _, content: before, ...rest } = reply, { content, ...sent } = posts[1];
+    assert.deepEqual(sent, rest); assert.ok(Buffer.byteLength(content.text) <= 60 * 1024);
+    const [text, marker] = content.text.split('\n'); assert.equal(marker, `[truncated: ${Buffer.byteLength(full)} bytes; the full text could not be attached]`);
+    assert.ok(full.startsWith(text)); assert.ok(Buffer.byteLength(text) > 60 * 1024 - 100); assert.ok(before.text.startsWith(text));
+    assert.deepEqual(log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'outbox post goes out without its file', { status, code, key: 'long', tag: 'job_one' }]]);
+  });
+}
+test('outbox: a reply with a file that is refused for another reason is rejected once, with that reason', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  const rejected: string[] = []; let posts = 0;
+  const o = createOutbox({ ledger: l, clock, log, hub: { async send() { posts++; throw new HubError(422, 'expired'); }, async receipt() {} } });
+  o.onRejected((row, err) => rejected.push(`${row.key} ${err.code}`)); o.enqueue('send', 'long', longReply('long'), 'job_one');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+  assert.equal(posts, 2); assert.deepEqual(rejected, ['long expired']); assert.equal(l.pendingOutbox(10, 0).length, 0);
+});
+test('outbox: a reply with a file whose key the hub knows with another body is not changed and not posted again', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  const rejected: string[] = []; let posts = 0;
+  const o = createOutbox({ ledger: l, clock, log, hub: { async send() { posts++; throw new HubError(409, 'idempotency_conflict'); }, async receipt() {} } });
+  o.onRejected((row, err) => rejected.push(`${err.code} ${(row.payload as SendRequest).attachments?.length}`)); o.enqueue('send', 'long', longReply('long'), 'job_one');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+  assert.equal(posts, 1); assert.deepEqual(rejected, ['idempotency_conflict 1']); assert.match(log.text(), /outbox key collision/);
 });
 
 test('stale sequence recovery preserves queued status order without colliding with reserved keys', async t => {

@@ -10,7 +10,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import type { BlobRef } from '../../hub-client/src/ports.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
-import type { SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
+import type { Delivery, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import { attachmentReferenceErrors } from './attachment-reference.ts';
 import { openLedger } from '../src/ledger.ts';
 import type { JobRow } from '../src/ledger.ts';
@@ -182,6 +182,17 @@ test('a cancel also ends an upload that has not begun when it comes', async t =>
   s.handle.activity = async () => { await held; return activity(); };
   void s.lane.activity(); await tick(); await s.emit(long());
   void s.lane.cancel('req').catch(() => {}); go(); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('an upload does not begin when the requester\'s cancel waits in the queue, but no other waiting message stops it', async t => {
+  const s = await uploading(t); let n = 0;
+  const wait = (change: Partial<Delivery['message']>) => {
+    const delivery = s.message('next', 'wake', change.sender); Object.assign(delivery.message, { kind: 'job_status', job_status: { job_id: 'job_one', sequence: 1, state: 'cancelled' } }, change);
+    s.ledger.admit({ deliveryId: delivery.delivery_id, cursor: String(++n), threadId: delivery.message.thread_id, messageId: delivery.message.message_id, sender: delivery.message.sender, delivery, receivedAt: 0 });
+  };
+  wait({ kind: 'message', job_status: undefined }); wait({ sender: 'op' }); wait({ thread_id: 'thr_two' });
+  wait({ job_status: { job_id: 'job_two', sequence: 1, state: 'cancelled' } }); wait({ job_status: { job_id: 'job_one', sequence: 1, state: 'running' } });
+  await s.emit(long()); assert.deepEqual(s.posts(), []); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+  wait({}); await s.emit(finished('longer', 'y'.repeat(100 * 1024))); assert.deepEqual(s.posts(), ['full reply', 'cut reply']);
 });
 test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
   const s = await uploading(t), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };

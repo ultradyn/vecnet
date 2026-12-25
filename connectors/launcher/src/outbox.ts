@@ -3,6 +3,7 @@ import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { ReceiptBody, SendRequest } from '../../hub-client/src/wire.ts';
 import type { Ledger, OutboxKind, OutboxRow } from './ledger.ts';
+import { withoutFile } from './turn-text.ts';
 
 export interface Outbox {
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): void;
@@ -196,6 +197,15 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
           if (err.retryable) { retryLater(row, err); continue; }
           if (err.status >= 400 && err.status < 500) {
             answered(row);
+            // The refusal can be about the file, which the hub no longer has. The text is worth more than the
+            // file, so it goes out alone. The hub binds a key only to a post that it took.
+            const payload = row.payload as SendRequest;
+            if (row.kind === 'send' && payload.attachments?.length && err.code !== 'idempotency_conflict') {
+              ledger.replaceOutbox(row.id, row.key, withoutFile(payload));
+              log.warn('outbox post goes out without its file', { status: err.status, code: err.code, ...named(row) });
+              worked();
+              continue;
+            }
             ledger.tx(() => {
               ledger.markOutbox(row.id, 'failed');
               if (err.status === 409 && err.code === 'idempotency_conflict') log.error('outbox key collision', named(row));
