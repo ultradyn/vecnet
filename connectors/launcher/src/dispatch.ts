@@ -64,6 +64,10 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     const job = ledger.jobByThread(row.threadId);
     return !!job && ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId);
   }
+  /** Whether this delivery has its receipt, sent or waiting. A second one would contradict it. */
+  function receipted(row: IngressRow): boolean {
+    return (['processed', 'failed'] as const).some(state => ledger.enqueued(`vl.rc.${row.deliveryId}.${state}`));
+  }
   /** The job that its requester cancels with this row. */
   function cancels(row: IngressRow): JobRow | undefined {
     const m = row.delivery.message;
@@ -246,7 +250,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       log.warn('ingress row failed', { ...named(row), code });
       try {
         ledger.tx(() => {
-          if (laneHolds(row)) { done(row); return; }
+          if (laneHolds(row) || receipted(row)) { done(row); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });

@@ -296,6 +296,19 @@ test('a follow-up that was sent, but whose row could not be finished, gets one r
   assert.equal(h.backend.sessions()[0].sent.length, 1);
 });
 
+for (const [what, sender, control, note] of [['a settle', REQUESTER, 'settle', undefined], ['an extend', REQUESTER, 'extend', undefined], ['a message that is not relayed', STRANGER, undefined, 'not_relayed']] as const) {
+  test(`${what} whose row could not be finished keeps its one receipt, processed`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h);
+    h.backend.finishTurn(jobId, 'first'); await until(() => h.replies(thread).length === 1, 'first turn reply'); await settle();
+    t.after(failReads(/^INSERT INTO ingress\(.* DO UPDATE/, 1)); // The update of the row to `done`.
+    const d = message(thread, sender, 'x'); if (control) d.message.metadata['launch.control'] = control;
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update'); await settle();
+    assert.equal(h.inspect(l => l.queued(10).length), 0);
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed', ...(note ? { note } : {}) }]);
+  });
+}
+
 test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {
   const h = await harness(t);
   const { jobId, thread } = await launched(h);

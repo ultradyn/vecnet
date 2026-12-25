@@ -63,6 +63,7 @@ export interface Ledger {
   counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): number; // unique key: a second enqueue of a key is a no-op returning the first id
+  enqueued(key: string): boolean;                                           // in any state: sent rows stay
   pendingOutbox(limit: number, now: number): OutboxRow[];                   // state pending and notBefore <= now, in id order
   markOutbox(id: number, state: "sent" | "failed", result?: unknown): void; deferOutbox(id: number, notBefore: number): void;
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
@@ -203,6 +204,7 @@ export function openLedger(path: string, clock: Clock): Ledger {
         .run(kind, key, JSON.stringify(payload), tag, clock.now(), clock.now());
       return Number(db.prepare('SELECT id FROM outbox WHERE key = ?').get(key)!.id);
     },
+    enqueued: key => db.prepare('SELECT 1 FROM outbox WHERE key = ?').get(key) !== undefined,
     pendingOutbox: (limit, now) => outboxRows('state = ? AND not_before <= ?', ['pending', now], limit),
     // attempts counts completed dispatch cycles (retryHub's internal retries share a cycle).
     markOutbox(id, state, result) { db.prepare('UPDATE outbox SET state = ?, result = ?, attempts = attempts + 1 WHERE id = ?').run(state, JSON.stringify(result) ?? null, id); },
