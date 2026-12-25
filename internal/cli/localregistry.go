@@ -413,6 +413,10 @@ func (a *app) localProjectIdentity() (localProject, error) {
 // for the disk twice, which costs more than the rest of a short command.
 const localObservationInterval = 10 * time.Minute
 
+// localObservationSkew is how far a last use can be ahead of a command that
+// started with others and got the lock after them. More is a clock set back.
+const localObservationSkew = 5 * time.Second
+
 func (a *app) observeLocalProject(version string, now time.Time) (localProject, error) {
 	var result localProject
 	if now.IsZero() || !localRegistryText(version) {
@@ -427,6 +431,9 @@ func (a *app) observeLocalProject(version string, now time.Time) (localProject, 
 		for i := range doc.Projects {
 			p := &doc.Projects[i]
 			if p.Root == identity.Root {
+				if ahead := p.LastSeen.Sub(now); ahead > 0 && ahead <= localObservationSkew {
+					now = p.LastSeen
+				}
 				same := p.Repository == identity.Repository && p.Worktree == identity.Worktree && p.ObservedVersion == version
 				if age := now.Sub(p.LastSeen); same && age >= 0 && age < localObservationInterval {
 					// The directory alone is no reason to write: use can alternate

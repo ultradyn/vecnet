@@ -756,6 +756,8 @@ func TestLocalRegistryUnchangedObservationWritesNothing(t *testing.T) {
 		{name: "another directory after the interval", after: 10 * time.Minute, change: func(p *localProject) { p.Directory = filepath.Join(p.Root, "sub") }, writes: true},
 		{name: "another version", change: func(p *localProject) { p.ObservedVersion = "v0" }, writes: true},
 		{name: "another repository", change: func(p *localProject) { p.Repository, p.Worktree = p.Root, p.Root }, writes: true},
+		{name: "started just before the last use", after: -5 * time.Second},
+		{name: "clock behind the last use", after: -5*time.Second - time.Millisecond, writes: true},
 		{name: "clock before the last use", after: -time.Minute, writes: true},
 		{name: "clock before the last use in another directory", after: -time.Minute, change: func(p *localProject) { p.Directory = filepath.Join(p.Root, "sub") }, writes: true},
 	} {
@@ -802,5 +804,46 @@ func TestLocalRegistryUnchangedObservationWritesNothing(t *testing.T) {
 				t.Fatal("third observation wrote the inventory again")
 			}
 		})
+	}
+}
+
+// Commands take the time before they wait for the lock, so those that start
+// together can get it in another order.
+func TestLocalRegistryCommandsStartedTogetherWriteOnce(t *testing.T) {
+	a, _, home := localRegistryFixture(t)
+	now := localRegistryNow()
+	if _, err := a.observeLocalProject("v1", now.Add(-11*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	first := now.Add(5 * time.Millisecond)
+	for _, tc := range []struct {
+		started time.Duration
+		version string
+		writes  bool
+	}{
+		{5 * time.Millisecond, "v1", true},
+		{4 * time.Millisecond, "v1", false},
+		{3 * time.Millisecond, "v1", false},
+		{2 * time.Millisecond, "v1", false},
+		{time.Millisecond, "v2", true}, // another version is news, its time is not
+	} {
+		before, err := localRepairFileIdentity(localRegistryInventory(home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.observeLocalProject(tc.version, now.Add(tc.started)); err != nil {
+			t.Fatal(err)
+		}
+		after, err := localRepairFileIdentity(localRegistryInventory(home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wrote := !os.SameFile(before, after); wrote != tc.writes {
+			t.Errorf("start at +%s wrote the inventory: %t, want %t", tc.started, wrote, tc.writes)
+		}
+		rows, err := a.localProjects()
+		if err != nil || len(rows) != 1 || !rows[0].LastSeen.Equal(first) || rows[0].ObservedVersion != tc.version {
+			t.Errorf("after the start at +%s: %+v %v, want last use %s", tc.started, rows, err, first)
+		}
 	}
 }
