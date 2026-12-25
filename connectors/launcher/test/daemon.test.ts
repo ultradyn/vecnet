@@ -336,7 +336,7 @@ async function slowReattach(t: TestContext, o: { jobs?: number; away?: number; o
   };
   await h.restart(); starting = false;
   for (const { jobId } of jobs) h.backend.finishTurn(jobId, 'the finished result');
-  h.clock.advance(DAY - 1_800_000 - o.phase * 1000); await settle(20);
+  h.clock.advance(DAY - 900_000 - o.phase * 1000); await settle(20);
   const posted = new Map<string, number>();
   while (left() > 0) {
     h.clock.advance(10_000); await settle(5);
@@ -354,14 +354,12 @@ async function slowReattach(t: TestContext, o: { jobs?: number; away?: number; o
 for (const [name, opts] of [
   ['another job\'s tries take 90 s', { neighbour: 90 }], ['its own reattach takes 60 s', { own: 60 }], ['its own reattach takes 90 s', { own: 90 }],
   ['two jobs share a backend whose tries take 90 s while it is away', { jobs: 2, away: 90 }],
-] as const) {
-  test(`a finished result is delivered when its backend is back 40 s before the margin, although ${name}`, async t => {
-    for (const phase of [0, 40, 80]) await slowReattach(t, { ...opts, back: 340, phase });
-  });
+] as const) for (const phase of [0, 40, 80]) { // A test each, so that CI can share them out.
+  test(`a finished result is delivered when its backend is back 40 s before the margin, although ${name} (phase ${phase} s)`, async t => { await slowReattach(t, { ...opts, back: 340, phase }); });
 }
 
-test('a finished result is delivered when its backend is back at the margin, although its own reattach takes 90 s', async t => {
-  for (const phase of [0, 10, 20]) await slowReattach(t, { own: 90, back: 300, phase });
+for (const phase of [0, 10, 20]) test(`a finished result is delivered when its backend is back at the margin, although its own reattach takes 90 s (phase ${phase} s)`, async t => {
+  await slowReattach(t, { own: 90, back: 300, phase });
 });
 
 test('a pass that began in the last two minutes has 30 s to find the session before the look beside it ends the job', async t => {
