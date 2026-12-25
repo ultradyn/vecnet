@@ -17,8 +17,12 @@ import { anyGrokbot, buildSend, canSend, composePriority, counter, draftOf, elig
 let handoff = null, kept = null, failed = [];
 let era = 0; // changes at sign-out, so a late failure is not kept for the next sign-in
 let takeFailed = () => {}; // the open form's: fills it from failed while it is untouched
+let written = () => false; // the open form's: whether it holds text or a file
+const flying = new Set(); // sends without an answer, also of a form that was left
 export function prefill(draft) { handoff = draftOf(draft); }
-export function forgetDrafts() { handoff = kept = null; failed = []; era++; }
+export function forgetDrafts() { handoff = kept = null; failed = []; flying.clear(); era++; }
+// unsent reports whether a reload of the page would lose a message.
+export const unsent = () => !!(kept || failed.length || flying.size || written());
 
 function randKey() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -197,6 +201,7 @@ export function mount(root, ctx) {
     S.pending = keyFor(S.pending, f, randKey);
     const body = buildSend(f, S.pending.key);
     S.sending = true;
+    flying.add(S);
     S.error = '';
     S.denied = '';
     render();
@@ -220,6 +225,7 @@ export function mount(root, ctx) {
         if (era === mountEra && shouldKeepDraft(d)) { failed.push(d); takeFailed(); }
       }
     } finally {
+      flying.delete(S);
       S.sending = false;
       render();
     }
@@ -260,12 +266,14 @@ export function mount(root, ctx) {
     fill(failed.shift());
     render();
   };
+  written = () => !S.sent && !!(titleIn.value || text.value || att.items().length);
   return () => {
     const d = draftNow();
     kept = shouldKeepDraft({ ...S, ...d }) ? d : null;
     // Attachment chips are not kept; their uploads belong to this mount.
     gone = true;
     takeFailed = () => {};
+    written = () => false;
     off();
     att.destroy();
   };

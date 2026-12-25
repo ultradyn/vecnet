@@ -73,6 +73,109 @@ test('tagsFor mirrors opapi.Tags on malformed events: they invalidate nothing', 
   ]) assert.deepEqual(tagsFor(event), [], JSON.stringify(event));
 });
 
+// What detail=refs leaves of an event (PROTOCOL §2.3).
+function refsOf(ev) {
+  if (ev.type === 'hub_notice') return ev;
+  const data = {};
+  for (const k of ['thread_id', 'peer_id', 'reason']) if (Object.hasOwn(ev.data, k)) data[k] = ev.data[k];
+  const { message } = ev.data;
+  if (message === null) data.message = null;
+  else if (message && Object.hasOwn(message, 'thread_id')) data.message = { thread_id: message.thread_id };
+  return { ...ev, data };
+}
+test('an event read as detail=refs touches what the whole one does', async () => {
+  const notice = JSON.parse(await readFile(new URL('../../../docs/protocol/examples/11-hub-notice-event.json', import.meta.url), 'utf8'));
+  assert.deepEqual(tagsFor(notice), ['notices']);
+  const events = [
+    ...fixture.map(row => row.event),
+    { type: 'delivery', data: { delivery_id: 'dly_1', recipient: 'peer_1', message: { thread_id: 'thr_1', sender: 'peer_2', content: { text: 'body' } } } },
+    { type: 'operator_view', data: { reason: 'read', thread_id: 'thr_1' } },
+    { type: 'operator_view', data: { reason: 'subscription', thread_id: null } },
+    { type: 'operator_view', data: { reason: 'subscription' } }, // thread_id absent is not null: it touches nothing
+    { type: 'thread_updated', data: { thread_id: 'thr_1', title: 'new', message: null } },
+    notice,
+  ];
+  for (const ev of events) assert.deepEqual(tagsFor(refsOf(ev)), tagsFor(ev), JSON.stringify(ev));
+});
+
+const full = (cursor, events) => ({ events: Array.from({ length: 500 }, (_, i) => events[i % events.length]), next_cursor: cursor });
+
+test('a backlog of full pages is read to its end, shown once and acked once', async () => {
+  const h = hub([
+    full('e1.500', [delivery('thr_1'), { type: 'receipt', data: { thread_id: 'thr_2' } }]),
+    full('e1.1000', [delivery('thr_3')]),
+    { events: [{ type: 'presence', data: { peer_id: 'peer_1' } }], next_cursor: 'e1.1001' },
+  ]);
+  const loads = {}, order = [];
+  for (const tag of ['inbox', 'peers', 'thread:thr_1', 'thread:thr_2', 'thread:thr_3', 'subs']) {
+    h.store.resource(tag, async told => { loads[tag] = [...(loads[tag] || []), [...told].sort().join()]; order.push(`${h.calls.length} ${h.acks.length}`); });
+  }
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(h.calls, [{ wait: 0 }, { after: 'e1.500', wait: 0 }, { after: 'e1.1000', wait: 0 }, { after: 'e1.1001', wait: 25 }]);
+  assert.deepEqual(h.acks, ['e1.1001']);
+  // Each view loads once for the backlog, with every cause in it; the threads
+  // with a delivery once more after the ack.
+  assert.deepEqual(loads, {
+    inbox: ['delivery,receipt'], peers: ['presence'],
+    'thread:thr_1': ['delivery', 'ack'], 'thread:thr_2': ['receipt'], 'thread:thr_3': ['delivery', 'ack'],
+  });
+  assert.deepEqual(order.slice(0, 5), Array(5).fill('3 0'), 'loads come after the last page and before the ack');
+});
+
+test('a backlog that ends on a full page is shown when the next page is empty', async () => {
+  const h = hub([full('e1.500', [delivery('thr_1')]), { events: [], next_cursor: 'e1.500' }]);
+  let loads = 0;
+  h.store.resource('thread:thr_1', async () => ++loads);
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(h.calls, [{ wait: 0 }, { after: 'e1.500', wait: 0 }, { after: 'e1.500', wait: 25 }]);
+  assert.deepEqual(h.acks, ['e1.500']);
+  assert.equal(loads, 2);
+});
+
+test('a backlog is shown and acked at least every 20 pages', async () => {
+  const h = hub([...Array.from({ length: 21 }, (_, i) => full('e1.' + (i + 1), [delivery('thr_1')])), { events: [], next_cursor: 'e1.21' }]);
+  const ackedAt = [];
+  h.store.resource('inbox', async () => { ackedAt.push(h.calls.length); });
+  await h.run();
+  assert.deepEqual(h.acks, ['e1.20', 'e1.21']);
+  assert.deepEqual(ackedAt, [20, 22]);
+});
+
+test('a page that fails during a backlog is asked for again, and nothing is acked before the end', async () => {
+  const h = hub([
+    full('e1.500', [delivery('thr_1')]),
+    new APIError(503, 'unavailable', 'down'),
+    { events: [], next_cursor: 'e1.500', hub_restarting: { retry_after_ms: 5000 } },
+    { events: [delivery('thr_2')], next_cursor: 'e1.501' },
+  ]);
+  const loads = [];
+  h.store.resource('inbox', async told => { loads.push(`${[...told].sort()} after ${h.calls.length} polls and ${h.acks.length} acks`); });
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(h.calls, [{ wait: 0 }, ...Array(3).fill({ after: 'e1.500', wait: 0 }), { after: 'e1.501', wait: 25 }]);
+  assert.deepEqual(h.acks, ['e1.501']);
+  assert.deepEqual(loads, ['delivery,reconnect after 4 polls and 0 acks']);
+  assert.deepEqual(h.sleeps, [1000, 5000]);
+});
+
+test('a cursor purged during a backlog reloads everything and drops what was collected', async () => {
+  const h = hub([
+    full('e1.500', [delivery('thr_1')]),
+    new APIError(409, 'cursor_purged', 'old', { oldest_cursor: 'e2.0' }),
+    { events: [], next_cursor: 'e2.0' },
+  ]);
+  const loads = [];
+  h.store.resource('peers', async told => { loads.push([...told].join()); });
+  h.store.resource('thread:thr_1', async told => { loads.push([...told].join()); });
+  await h.run();
+  await h.store.settled();
+  assert.deepEqual(h.calls, [{ wait: 0 }, { after: 'e1.500', wait: 0 }, { after: 'e2.0', wait: 25 }, { after: 'e2.0', wait: 25 }]);
+  assert.deepEqual(h.acks, []);
+  assert.deepEqual(loads, ['reload', 'reload']);
+});
+
 test('first events call has no after and wait=0; never sends e0.0', async () => {
   const { calls, run } = hub([
     { events: [], next_cursor: 'e3.4' },
@@ -295,8 +398,8 @@ test('a 200 with no readable body backs off and retries; only a real 204 stops',
   await store.pump(controller.signal);
   assert.deepEqual(sleeps, [1000, 2000, 4000, 8000, 16000]);
   assert.equal(urls.length, 7);
-  for (const url of urls.slice(0, 6)) assert.equal(url, '/v1/events?wait=0');
-  assert.equal(urls[6], '/v1/events?after=e1.1&wait=25');
+  for (const url of urls.slice(0, 6)) assert.equal(url, '/v1/events?wait=0&detail=refs');
+  assert.equal(urls[6], '/v1/events?after=e1.1&wait=25&detail=refs');
   assert.deepEqual(conns, ['reconnecting', 'live', 'stopped']);
 });
 
