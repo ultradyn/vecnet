@@ -309,7 +309,7 @@ test('a clock that is set back does not stretch a delay', { skip }, async t => {
 });
 
 test('a reset more than 35 days ahead is no known reset', { skip }, async t => {
-  const h = await harness(t, { status: active }), near = inHours(h, 34 * 24), far = inHours(h, 36 * 24);
+  const h = await harness(t, { status: active, binding: { expiresAt: 100 * day } }), near = inHours(h, 34 * 24), far = inHours(h, 36 * 24);
   await fail(h, 'usageLimitExceeded', { primary: window(100, near) }); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', near));
   h.fake.personTurn(threadId); await h.sync(); await fail(h, 'usageLimitExceeded', { primary: window(100, far) });
   assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded'));
@@ -321,6 +321,16 @@ for (const [dormant, told] of [[2, false], [3, false], [4, true]] as const) test
   assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? at : undefined));
   await h.tick(3 * hour); await h.tick(5 * second);
   if (told) await eventually(() => starts(h) === 1); else { assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'idle_stale' }); }
+});
+
+for (const [hours, told] of [[2, false], [4, true]] as const) test(`with a binding that ends after ${hours} hours, a reset in three hours is ${told ? 'a' : 'no'} next try`, { skip }, async t => {
+  const h = await harness(t, { status: active, binding: { expiresAt: hours * hour } }), at = inHours(h, 3);
+  await queue(h, 'wake_idle'); await fail(h, 'usageLimitExceeded', { primary: window(100, at) });
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? at : undefined));
+  if (told) { await startsAt(h, at, 'the wake at the reset'); return; }
+  h.binding.expiresAt = at; assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded'), 'an end at the reset is too early');
+  h.binding.expiresAt = at + hour; h.saveAuthority(); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', at), 'renewed');
+  await startsAt(h, at, 'the wake at the reset');
 });
 
 test('history that cannot be read is asked for once a minute, not every few seconds', { skip }, async t => {

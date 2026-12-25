@@ -351,10 +351,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const r = reason();
     if (!r) return { live: true };
     if (r !== 'system_error' || !failed) return { live: false, reason: r };
-    // Idle dormancy ends this wait too, and then no try comes. Nor does one after a day
+    // Idle dormancy and the end of the binding end this wait too, and then no try comes. Nor does one after a day
     // for messages that the failed turn has, see push(). A watch that starts announces
     // those again, so it cannot tell whether a new one waits.
-    const { kind, retryAt, since } = failed, comes = retryAt !== undefined && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs) &&
+    const { kind, retryAt, since } = failed, comes = retryAt !== undefined && retryAt < b.expiresAt && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs) &&
       (retryAt - since < day || heldTurn !== held(failed.turnId));
     return { live: false, reason: r, ...(kind ? { error: kind } : {}), ...(comes ? { retry_at: new Date(retryAt).toISOString() } : {}) };
   }
