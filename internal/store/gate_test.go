@@ -255,6 +255,35 @@ func TestAStartedWriteHasNoLimit(t *testing.T) {
 	}
 }
 
+// A write that starts just as its time is up either runs whole or says ErrBusy
+// and stores nothing.
+func TestAWriteAtTheEndOfItsWait(t *testing.T) {
+	db, _ := gateDB(t)
+	var want []string
+	busy := 0
+	for i := range 400 {
+		db.gate.wait = time.Duration(i) * time.Microsecond
+		name := fmt.Sprintf("w%03d", i)
+		err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+			time.Sleep(time.Millisecond) // a cancellation still to come arrives now
+			return addCounter(t.Context(), tx, name)
+		})
+		switch {
+		case err == nil:
+			want = append(want, name)
+		case errors.Is(err, ErrBusy) && !errors.Is(err, context.Canceled):
+			busy++
+		default:
+			t.Fatalf("wait %v: %v", db.gate.wait, err)
+		}
+	}
+	t.Logf("%d started, %d busy", len(want), busy)
+	db.gate.wait = maxWriteWait
+	if got := gateCounters(t, db); !reflect.DeepEqual(got, want) {
+		t.Errorf("stored %v, want %v", got, want)
+	}
+}
+
 func TestAFailedWriteGivesItsTurnBack(t *testing.T) {
 	db, _ := gateDB(t)
 	db.gate.wait = 5 * time.Second

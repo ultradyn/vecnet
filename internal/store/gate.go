@@ -112,21 +112,28 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 	starting, cancel := context.WithCancelCause(ctx)
 	limit := time.AfterFunc(wait, func() { cancel(ErrBusy) })
 	defer limit.Stop()
-	end = func() { cancel(nil) }
-	if err = db.gate.enter(starting); err == nil {
-		end = func() { cancel(nil); db.gate.leave() }
-		tx, err = db.BeginTx(starting, nil)
-		if !limit.Stop() && err == nil { // too late by a moment: starting has ended, or is about to
-			_ = tx.Rollback()
-			err = ErrBusy
+	if err := db.gate.enter(starting); err != nil {
+		if context.Cause(starting) == ErrBusy {
+			err = fmt.Errorf("%w: waited %v for the writes before it", ErrBusy, wait)
 		}
+		cancel(nil)
+		return nil, nil, err
+	}
+	end = func() { cancel(nil); db.gate.leave() }
+	tx, err = db.BeginTx(starting, nil)
+	if !limit.Stop() {
+		cancel(ErrBusy) // the timer's own call may still be on its way
+	}
+	switch {
+	case context.Cause(starting) == ErrBusy:
+		if err == nil { // too late by a moment
+			_ = tx.Rollback()
+		}
+		err = fmt.Errorf("%w: waited %v, at last for the lock or a connection", ErrBusy, wait)
+	case sqliteBusy(err):
+		err = fmt.Errorf("%w: %w", ErrBusy, err)
 	}
 	if err != nil {
-		if context.Cause(starting) == ErrBusy {
-			err = ErrBusy
-		} else if sqliteBusy(err) {
-			err = fmt.Errorf("%w: %w", ErrBusy, err)
-		}
 		end()
 		return nil, nil, err
 	}
