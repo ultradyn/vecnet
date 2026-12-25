@@ -812,7 +812,9 @@ func fetchRows(ctx context.Context, api API, thread string, ids []string, want m
 }
 
 // mergeRows puts fetched rows in place of the held ones, in message order. A
-// row whose message has not loaded yet stays at the end.
+// row whose message has not loaded yet stays at the end. A row can come twice:
+// the hub fills a page past the span asked for when it has expired messages
+// held here, and the next page brings those rows again. The last one is kept.
 func (st *ThreadState) mergeRows(got opapi.Matrix) {
 	if got.Recipients != nil {
 		st.Matrix.Recipients = got.Recipients
@@ -830,12 +832,19 @@ func (st *ThreadState) mergeRows(got opapi.Matrix) {
 		}
 		return len(st.Messages)
 	}
-	newer := make(map[string]bool, len(got.Rows))
-	for _, row := range got.Rows {
-		newer[row.MessageID] = true
+	last := make(map[string]int, len(got.Rows))
+	for i, row := range got.Rows {
+		last[row.MessageID] = i
 	}
-	rows := slices.DeleteFunc(slices.Clone(st.Matrix.Rows), func(row opapi.MatrixRow) bool { return newer[row.MessageID] })
-	rows = append(rows, got.Rows...)
+	rows := slices.DeleteFunc(slices.Clone(st.Matrix.Rows), func(row opapi.MatrixRow) bool {
+		_, newer := last[row.MessageID]
+		return newer
+	})
+	for i, row := range got.Rows {
+		if last[row.MessageID] == i {
+			rows = append(rows, row)
+		}
+	}
 	slices.SortStableFunc(rows, func(a, b opapi.MatrixRow) int { return cmp.Compare(place(a), place(b)) })
 	st.Matrix.Rows = rows
 }

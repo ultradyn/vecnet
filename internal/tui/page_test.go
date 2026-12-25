@@ -62,6 +62,15 @@ func (a *pageAPI) arrive(id string, i int) {
 	a.unread[id]++
 }
 
+// expire drops a thread's n oldest messages and their rows, as the hub's
+// history retention does. A page after one of them starts at the oldest left.
+func (a *pageAPI) expire(id string, n int) {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	th := a.byID[id]
+	th.messages, th.matrix.Rows = th.messages[n:], th.matrix.Rows[n:]
+}
+
 // receipt changes message i's one receipt on the hub.
 func (a *pageAPI) receipt(id string, i int, state string) {
 	a.cmu.Lock()

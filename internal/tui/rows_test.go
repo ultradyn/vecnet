@@ -177,6 +177,33 @@ func TestStaleRowsLoadWhenShown(t *testing.T) {
 	}
 }
 
+// The hub may have expired messages this client still holds. The page of rows
+// for them then runs on into the next one's, and each message keeps one row.
+func TestExpiredMessagesKeepOneRowEach(t *testing.T) {
+	const n = 600
+	a := pageSeed(n, 0)
+	m, p := newPageModel(t, a, newClock())
+	a.expire(chatHark, 50)
+	p.press("m")
+	p.settled()
+	st := m.Data.Thread[chatHark]
+	rows := st.Matrix.Rows
+	if len(rows) != n {
+		t.Fatalf("%d rows for %d messages", len(rows), n)
+	}
+	for i, row := range rows {
+		if row.MessageID != pageID(i+1) {
+			t.Fatalf("row %d is %s's", i+1, row.MessageID)
+		}
+	}
+	wantFrame(t, chatFrame(t, m), "of 600")
+	// The receipt can change between the two pages.
+	twice := []opapi.MatrixRow{{MessageID: pageID(220), Cells: chatCells(chatGrok, "queued")}, {MessageID: pageID(220), Cells: chatCells(chatGrok, "read")}}
+	if st.mergeRows(opapi.Matrix{Rows: twice}); len(st.Matrix.Rows) != n || rowState(m, 220) != "read" {
+		t.Fatalf("%d rows, the receipt of 220 %q", len(st.Matrix.Rows), rowState(m, 220))
+	}
+}
+
 // A message whose row the hub does not send is asked for once, not for ever.
 func TestMissingRowsAskedOnce(t *testing.T) {
 	a := pageSeed(50, 0)
