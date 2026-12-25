@@ -78,7 +78,8 @@ function readQuotes(s: string): Uint8Array | undefined {
 }
 
 const HIDDEN = '[redacted]', HIDDEN_HOST = '[host-not-readable]';
-const SECRET_START = /(https?:\/\/)|Bearer\\*\s[\\\s]*/gi;
+// It ends with a space: a backslash behind the last one belongs to the next word, which can be a program.
+const SECRET_START = /(https?:\/\/)|Bearer\\*\s(?:[\\\s]*\s)?/gi;
 const HOST = /(?:[\w.-]+|\[[\da-f:.]+\])(?::\d*)?/iy, AFTER_HOST = /[/?#;|&<>()`"']/;
 const ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]}]/;
 // Programs that run their arguments or read code, wherever one is named, and the options that hand code to others.
@@ -242,7 +243,7 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   function hideToken(start: number, at: number): number {
     const end = endOf(start, at);
     // Outside quotes the value is a word of its own: another argument or, after NAME=Bearer or a line break, a command.
-    hide(at, end, kinds[at - 1] === STOP || /[\r\n]/.test(src.slice(start, at)));
+    hide(at, end, kinds.subarray(start, at).includes(STOP) || /[\r\n]/.test(src.slice(start, at)));
     return showRest(end);
   }
   for (let scan = 0, m; (m = find(scan));) {

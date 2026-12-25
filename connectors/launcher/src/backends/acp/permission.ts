@@ -24,20 +24,24 @@ function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string
 // Fields of the shell tools of Claude Code and agy that do not change what runs.
 const notes: Record<string, string> = { description: 'string', timeout: 'number', run_in_background: 'boolean', toolSummary: 'string', WaitMsBeforeAsync: 'number' };
 // Fields that say no more than the question: a request to a host, new content for a file, or which part of a file.
-const usual: Partial<Record<PermissionDraft['kind'], Record<string, string>>> = {
+const usual: Partial<Record<PermissionDraft['kind'] | 'read', Record<string, string>>> = {
   network: { url: 'string', prompt: 'string', query: 'string' },
-  other: { limit: 'number', offset: 'number', pattern: 'string' },
+  read: { limit: 'number', offset: 'number', pages: 'string', allow_large: 'boolean', pattern: 'string', glob: 'string', type: 'string', output_mode: 'string', context: 'number', head_limit: 'number', multiline: 'boolean',
+    '-A': 'number', '-B': 'number', '-C': 'number', '-n': 'boolean', '-i': 'boolean', '-o': 'boolean', StartLine: 'number', EndLine: 'number', ContentOffset: 'number', Query: 'string', Pattern: 'string', Type: 'string',
+    MaxDepth: 'number', IsRegex: 'boolean', CaseInsensitive: 'boolean', MatchPerLine: 'boolean', toolAction: 'string' },
   edit: { content: 'string', old_string: 'string', new_string: 'string', replace_all: 'boolean', CodeContent: 'string', TargetContent: 'string', ReplacementContent: 'string', Overwrite: 'boolean',
     AllowMultiple: 'boolean', StartLine: 'number', EndLine: 'number', Description: 'string', Instruction: 'string' },
 };
+// Where Claude Code and agy name the file or directory of an edit, a read or a search.
+const pathFields = ['file_path', 'path', 'TargetFile', 'AbsolutePath', 'DirectoryPath', 'SearchPath', 'SearchDirectory'];
 /** Whether a tool's raw input has a field that neither commandOf nor cwd shows, and that is no usual one for its kind. */
-function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'], paths: Array<{ path: string }>, command: PermissionDraft['command']): boolean {
+function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'] | 'read', paths: Array<{ path: string }>, command: PermissionDraft['command']): boolean {
   if (rawInput === undefined || rawInput === null) return false;
   if (typeof rawInput !== 'object' || Array.isArray(rawInput)) return true;
   const known = { ...notes, ...usual[kind] };
   return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', ...(command ? ['args'] : [])].includes(key) &&
     !(command && key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(known, key) && typeof value === known[key]) &&
-    !((kind === 'edit' || kind === 'other') && ['file_path', 'path', 'TargetFile'].includes(key) && paths.some(p => p.path === value)));
+    !((kind === 'edit' || kind === 'read' || kind === 'other') && pathFields.includes(key) && paths.some(p => p.path === value)));
 }
 
 /** ACP kind, command and locations are adapter-reported metadata, never a
@@ -85,5 +89,5 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     backend_raw: params, ...(typeof tool.title === 'string' ? { reason: tool.title } : {}),
     fidelity: { kind: 'reported', command: command?.argv ? 'argv' : command?.line !== undefined ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
   };
-  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput, kind, paths, command) };
+  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput, kind === 'other' && access === 'read' ? 'read' : kind, paths, command) };
 }
