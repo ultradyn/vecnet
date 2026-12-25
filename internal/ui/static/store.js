@@ -2,7 +2,9 @@
 import { deadline, retryDelay, SHOWN, waitFor } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
-const WAIT = 25, LATE = 20; // seconds: a poll's wait, and how long past it the hub may take
+// Seconds: a poll's wait, and how long past it the answer may take. The hub gives
+// itself 30 to write one (PROTOCOL §20.3), and only after that is it lost.
+const WAIT = 25, LATE = 35;
 const HIDDEN_MS = 45000; // between the polls of a hidden tab
 const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
 const BACKLOG_PAGES = 20; // read before what they touched is shown and acked

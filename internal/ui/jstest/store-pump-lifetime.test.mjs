@@ -244,7 +244,7 @@ const parked = signal => new Promise((resolve, reject) => {
   if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
 });
 
-test('a poll that never answers is given up 20 s after its wait, shown as an outage and asked again', { timeout: 5000 }, async t => {
+test('a poll that never answers is given up 35 s after its wait, shown as an outage and asked again', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { controller, signal, listeners } = observedController();
   t.after(() => controller.abort());
@@ -258,13 +258,15 @@ test('a poll that never answers is given up 20 s after its wait, shown as an out
   store.onConn(state => conns.push(state));
   const running = store.pump(signal);
   await until(() => polls.length === 1);
-  t.mock.timers.tick(19999);
+  // The hub gives itself 30 s to write the answer (PROTOCOL §20.3). Giving up
+  // before it would ask a slow line for the same page for ever.
+  t.mock.timers.tick(34999);
   await turn();
   assert.equal(polls.length, 1);
-  t.mock.timers.tick(1); // the first poll does not wait: 0 + 20 s
+  t.mock.timers.tick(1); // the first poll does not wait: 0 + 35 s
   await until(() => polls.length === 3);
   assert.deepEqual(conns, ['reconnecting', 'live']);
-  t.mock.timers.tick(44999);
+  t.mock.timers.tick(59999);
   await turn();
   assert.equal(polls.length, 3);
   t.mock.timers.tick(1);
