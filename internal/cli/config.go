@@ -306,9 +306,13 @@ const stoppedCacheWait = 20 * time.Millisecond
 
 var errCacheBusy = errors.New("another vecnet process is updating it; to reply to these messages, pass --thread")
 
-// lockMessages is lockPath for messages.json with two differences. It tries at least
-// once, also for a stopped command: a watch is often ended when its line is out. And it
-// asks more often, because the hooks of all profiles can meet here.
+// tryCacheLock is platform.TryLock; tests replace it.
+var tryCacheLock = platform.TryLock
+
+// lockMessages is lockPath for messages.json with three differences. It tries at least
+// once, also for a stopped command: a watch is often ended when its line is out. It
+// asks more often, because the hooks of all profiles can meet here. And where the lock
+// call fails, as on a file system without locks, the caller goes on without the lock.
 func (c cache) lockMessages(ctx context.Context) (func(), error) {
 	f, err := platform.OpenFile(filepath.Join(c.dir, "messages.json.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -316,19 +320,19 @@ func (c cache) lockMessages(ctx context.Context) (func(), error) {
 	}
 	end, stopped := time.Now().Add(messageCacheWait), false
 	for {
-		ok, err := platform.TryLock(f)
+		ok, err := tryCacheLock(f)
 		if ok {
 			return func() { platform.Unlock(f); f.Close() }, nil
+		}
+		if err != nil {
+			return func() { f.Close() }, nil
 		}
 		if !stopped && ctx.Err() != nil {
 			stopped, end = true, time.Now().Add(min(stoppedCacheWait, time.Until(end)))
 		}
-		if err == nil && !time.Now().Before(end) {
-			err = cmp.Or(ctx.Err(), errCacheBusy)
-		}
-		if err != nil {
+		if !time.Now().Before(end) {
 			f.Close()
-			return nil, err
+			return nil, cmp.Or(ctx.Err(), errCacheBusy)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}

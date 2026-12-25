@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // setMessageCacheWait gives the tests of a busy machine more time for the lock.
@@ -132,6 +133,26 @@ func TestRememberMessagesWithBusyLock(t *testing.T) {
 		if thread, _ := ch.threadOf(id); thread != want {
 			t.Errorf("%s: thread %q, want %q", id, thread, want)
 		}
+	}
+}
+
+// Some file systems have no locks at all. A cache there is written without one.
+func TestRememberMessagesWhereLocksFail(t *testing.T) {
+	calls := 0
+	t.Cleanup(func() { tryCacheLock = platform.TryLock })
+	tryCacheLock = func(*os.File) (bool, error) { calls++; return false, errors.New("no locks available") }
+	setMessageCacheWait(t, time.Hour) // nothing to wait for
+	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
+	var errs bytes.Buffer
+	a := &app{ctx: t.Context(), stderr: &errs}
+	for i, id := range []string{"msg_a", "msg_b"} {
+		a.rememberMessages(ch, map[string]string{id: "thr_" + id})
+		if thread, _ := ch.threadOf(id); thread != "thr_"+id || errs.Len() != 0 || calls != i+1 {
+			t.Fatalf("%s: thread %q after %d lock calls, stderr %q", id, thread, calls, errs.String())
+		}
+	}
+	if m, _ := ch.readJSON("messages.json"); len(m) != 2 {
+		t.Fatalf("cache = %v", m)
 	}
 }
 
