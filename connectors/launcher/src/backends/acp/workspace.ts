@@ -71,7 +71,7 @@ async function hidesFiles(run: (args: string[]) => Promise<string>, path: string
   return false;
 }
 /** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays. */
-export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext): Promise<{ removed: boolean; reason?: string }> {
+export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext): Promise<{ removed: boolean; reason?: string; path?: string }> {
   const kept = (reason: string) => ({ removed: false, reason });
   if (ws.mode === 'project-root') return kept('project_root_retained');
   let real: string;
@@ -81,7 +81,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
   if (ws.mode === 'temp') {
     // Not a repository, so nothing tells an agent's output from leftovers: only an empty directory goes.
     try { await rmdir(ws.path); return { removed: true }; }
-    catch (error) { return kept(['ENOTEMPTY', 'EEXIST'].includes(String((error as NodeJS.ErrnoException).code)) ? 'temp_workspace_not_empty' : 'workspace_unverifiable'); }
+    catch (error) { return ['ENOTEMPTY', 'EEXIST'].includes(String((error as NodeJS.ErrnoException).code)) ? { removed: false, reason: 'temp_workspace_not_empty', path: ws.path } : kept('workspace_unverifiable'); }
   }
   const { repo, branch } = ws;
   if (!repo || !branch) return kept('missing_workspace_metadata');

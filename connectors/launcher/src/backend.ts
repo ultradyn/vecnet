@@ -156,7 +156,8 @@ export type ReattachResult =
   | { found: "none" };                         // the launcher settles the job as outcome_unknown
 
 export interface Backend {
-  cleanupWorkspace?(ref: SessionRef): Promise<{ removed: boolean; reason?: string }>;
+  /** path: the directory that stays, for a reason that a person has to act on. */
+  cleanupWorkspace?(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }>;
   /** Failed-launch cleanup only: prove exact owned settlement without obtaining
    * an input-capable attachment. Reject uncertain ownership or cleanup; persist
    * settlement before resolving. Backends without this retain reattach+settle. */

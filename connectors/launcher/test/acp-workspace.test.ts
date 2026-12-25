@@ -214,7 +214,7 @@ test('cleanupWorkspace never touches a project root, another workspace root or a
   assert.equal(await readFile(join(f.repo, 'tracked.txt'), 'utf8'), 'one\n');
   const moved = await plugin.create({ ...f.config, workspace_root: join(f.dir, 'other') }, f.ctx);
   assert.deepEqual(await moved.cleanupWorkspace!(tree.ref), { removed: false, reason: 'workspace_mismatch' });
-  assert.deepEqual(await f.backend.cleanupWorkspace!(full.ref), { removed: false, reason: 'temp_workspace_not_empty' });
+  assert.deepEqual(await f.backend.cleanupWorkspace!(full.ref), { removed: false, reason: 'temp_workspace_not_empty', path: join(f.root, 'job_full') });
   assert.equal(await readFile(join(f.root, 'job_full', 'report.txt'), 'utf8'), 'output');
   const path = join(f.root, 'job_empty'), elsewhere = join(f.dir, 'elsewhere');
   await rename(path, elsewhere); await symlink(elsewhere, path);
@@ -244,8 +244,9 @@ test('the sweep reclaims ACP workspaces after retention, also after a failed lau
     await r.handle.settle('requested'); jobs.report(jobId, 'succeeded');
   }
   assert.equal((await start('job_failed', 'refused')).ok, false);
+  assert.equal((await start('job_failed_temp', 'refused', 'temporary')).ok, false); await writeFile(join(f.root, 'job_failed_temp', 'out.txt'), 'output');
   assert.ok((await start('job_open', 'hold')).ok);
-  assert.deepEqual((await readdir(f.root)).sort(), ['job_empty', 'job_failed', 'job_full', 'job_open', 'job_tree']);
+  assert.deepEqual((await readdir(f.root)).sort(), ['job_empty', 'job_failed', 'job_failed_temp', 'job_full', 'job_open', 'job_tree']);
   // A new launcher process: the open session belongs to the old one, so listOwned cannot answer.
   const later = await plugin.create(f.config, f.ctx); await assert.rejects(later.listOwned(), /ownership_unknown/);
   const sweepDeps = { ...deps, backends: new Map([['acp', later]]), graceMs: DAY, retentionMs: 7 * DAY, firstSeen: ledger.kv('sweep') };
@@ -255,7 +256,7 @@ test('the sweep reclaims ACP workspaces after retention, also after a failed lau
   assert.deepEqual(report.workspacesRemoved.sort(), [join(f.root, 'job_empty'), join(f.root, 'job_tree'), 'vl-job_failed'].sort());
   assert.ok(report.skipped.some(s => s.reason === 'unreachable' && !s.ref));
   await sweep(sweepDeps);
-  assert.deepEqual((await readdir(f.root)).sort(), ['job_full', 'job_open']);
+  assert.deepEqual((await readdir(f.root)).sort(), ['job_failed_temp', 'job_full', 'job_open']);
   for (const jobId of ['job_tree', 'job_failed']) assert.ok(await f.git(f.repo, 'rev-parse', `refs/heads/launch/${jobId}`));
-  assert.deepEqual(log.entries.filter(e => e.meta?.path !== undefined).map(e => e.meta), [{ jobId: 'job_full', path: join(f.root, 'job_full') }], 'the log names the kept directory once');
+  assert.deepEqual(log.entries.filter(e => e.meta?.path !== undefined).map(e => e.meta), ['job_full', 'job_failed_temp'].map(jobId => ({ jobId, path: join(f.root, jobId) })), 'the log names each kept directory once');
 });

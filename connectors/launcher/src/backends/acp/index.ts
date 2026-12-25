@@ -178,7 +178,7 @@ class AcpBackend implements Backend {
     }
     return live;
   }
-  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string }> {
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }> {
     if (ref.backend !== 'acp' || ref.host !== this.ctx.host) return { removed: false, reason: 'foreign_session' };
     const o = typeof ref.extra?.tag === 'string' ? this.saved(ref.extra.tag) : undefined;
     // A launch that failed has no session id in the ledger job, only its tag.

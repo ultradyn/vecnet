@@ -62,9 +62,9 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
         if (result.removed) report.workspacesRemoved.push(path);
         else report.skipped.push({ref,path,reason:result.reason ?? 'kept'});
         if (result.reason === 'temp_workspace_not_empty') {
-          const named = deps.ledger.kv('sweep:workspace-named');
+          const named = deps.ledger.kv('sweep:workspace-named'), kept = result.path ?? job.workspace; // A failed launch left no path in the ledger.
           if (!named.get(job.jobId)) {
-            deps.log.info('temporary workspace is not empty and stays; remove it by hand when you no longer need it',{jobId:job.jobId,path});
+            deps.log.info('temporary workspace is not empty and stays; remove it by hand when you no longer need it',{jobId:job.jobId,...(kept ? {path:kept} : {})});
             named.set(job.jobId,'1');
           }
         }
