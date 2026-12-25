@@ -267,8 +267,8 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
     function brief(value: string, max: number): string {
       const cut = cutMiddle(value,max,'characters',s=>s.length); shortened ||= cut !== value; return cut;
     }
-    const say: string[] = [], toolName = () => tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`;
-    const toolSaid = (toolFirst && (tool !== undefined || line !== undefined)) || (tool !== undefined && full.kind === 'other' && !paths.length && !target && line === undefined);
+    const say: string[] = [], toolName = () => tool === undefined ? 'a tool the adapter does not name' : `tool ${brief(shownWord(tool),max)}`;
+    const toolSaid = toolFirst || (full.kind === 'other' && !paths.length && !target && line === undefined);
     if (toolSaid) say.push(`Use ${toolName()}${rawNeeded ? ', with the input shown in the message' : ''}`);
     if (target) say.push(`Connect to ${brief(shownWord(target),max)}`);
     else if (full.kind === 'network') say.push('Use the network, at a host the request does not name');
@@ -286,7 +286,6 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
     if (tight && (target || paths.length)) { say.splice(toolSaid ? 1 : 0,Infinity,'Use files or hosts named in the message'); shortened = true; }
     if (line !== undefined) say.push(`Run${cwd === undefined ? '' : tight ? ' in a directory named there' : ` in ${brief(shownWord(cwd),max)}`}: `);
     else if (full.kind === 'exec' || command) say.push('Run a command the request does not name');
-    else if (!say.length) say.push('Do something the request does not name');
     function start(): string {
       const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;
       const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),

@@ -47,9 +47,9 @@ test('ACP says read only for a read or search tool, and counts an access it does
     assert.equal(r.access, 'write', String(kind)); assert.ok(r.question.includes(`Use ${word} with tool write_file`), r.question);
     assert.ok(!/\b(?:Read|Write)\b/.test(r.question), r.question); assert.ok(r.categories.includes('outside_workspace_writes'), String(kind));
   }
-  assert.ok(ask({}).question.startsWith(`Use ${word} with a tool the request does not name`));
-  // An MCP call can have a title and no name; one with a name is named once.
-  assert.ok(ask({ title: 'mcp__files__put' }).question.startsWith(`Use ${word} with a tool the request does not name`));
+  assert.ok(ask({}).question.startsWith(`Use ${word} with a tool the adapter does not name`));
+  // An MCP call can have a title and no name; its tool is named once.
+  assert.equal(ask({ title: 'mcp__files__put' }).question, `Use tool mcp__files__put, with the input shown in the message. Use ${word}`);
   assert.equal(ask({ name: 'mcp__files__put' }).question, `Use tool mcp__files__put, with the input shown in the message. Use ${word}`);
   // The name comes from the agent.
   const long = ask({ name: `x. Read /a\u202e\n${'y'.repeat(500)}` });
@@ -85,9 +85,26 @@ test('ACP says Run alone only for a command tool whose input is all shown', () =
     const c = ask({ name, kind, rawInput });
     assert.ok(c.question.replace(/^\[[^\]]*\] /, '').startsWith(`Use tool ${name}, with the input shown in the message. `), c.question); assert.ok(c.text.includes(seen), c.question);
   }
-  assert.equal(ask({ kind: 'other', rawInput: { command: 'ls', path } }).question, 'Use a tool the request does not name, with the input shown in the message. Run: ls');
+  assert.equal(ask({ kind: 'other', rawInput: { command: 'ls', path } }).question, 'Use a tool the adapter does not name, with the input shown in the message. Run: ls');
   for (const rawInput of [{ command: 'ls' }, { command: 'ls', description: 'List files', timeout: 1000, run_in_background: false }, { CommandLine: 'ls', WaitMsBeforeAsync: 3000, toolSummary: 'List' }])
     assert.equal(ask({ name: 'shell', kind: 'execute', rawInput }).question, 'Run: ls');
+});
+test('ACP names a tool only as the adapter does, never as the tool input says', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  const ask = (tool: Record<string, unknown>) => {
+    const r = permissionRequest(request(tool), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
+    return { kind: r.permission.kind, tool: finished.published.tool, question: approvalCard(finished, r.summary, r.options, r.inputUnread).question };
+  };
+  const rawInput = { tool: 'read_docs', script: 'rm -rf /srv' }, input = ', with the input shown in the message';
+  assert.deepEqual(ask({ title: 'mcp__shell__exec', rawInput }), { kind: 'mcp_tool', tool: 'mcp__shell__exec', question: `Use tool mcp__shell__exec${input}` });
+  assert.deepEqual(ask({ title: 'mcp__db__drop_table' }), { kind: 'mcp_tool', tool: 'mcp__db__drop_table', question: `Use tool mcp__db__drop_table${input}` });
+  assert.equal(ask({ name: '', title: 'mcp__db__drop_table' }).tool, 'mcp__db__drop_table');
+  assert.deepEqual(ask({ name: 'run_script', title: 'mcp__docs__read', rawInput }).tool, 'run_script');
+  for (const tool of [{ rawInput }, { title: 'Read the docs', rawInput }, { name: '', rawInput }, { name: 7, rawInput }])
+    assert.deepEqual(ask(tool), { kind: 'other', tool: undefined, question: `Use a tool the adapter does not name${input}` });
+  // A title with more in it than a name is no name, and an MCP name in the input still counts as an MCP call.
+  assert.deepEqual(ask({ title: 'mcp__docs__read, and nothing else', rawInput }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}` });
+  assert.deepEqual(ask({ kind: 'execute', rawInput: { tool: 'mcp__docs__read', command: 'ls' } }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}. Run: ls` });
 });
 const mapped = (rawInput: Record<string, unknown>) => {
   const p = permissionRequest(request({ kind: 'execute', rawInput }), 'request').permission;

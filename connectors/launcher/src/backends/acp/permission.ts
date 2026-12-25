@@ -45,8 +45,10 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     return { id: o.optionId, label: o.name, grants: grants[o.kind] };
   });
   options.push({ id: CANCEL_OPTION, label: 'Cancel request', grants: 'cancel' });
-  const name = typeof tool.name === 'string' ? tool.name : typeof raw.tool === 'string' ? raw.tool : undefined;
-  const mcp = name?.startsWith('mcp__') || typeof tool.title === 'string' && tool.title.startsWith('mcp__');
+  // Only the adapter names the tool: the model writes the raw input, and could give a harmless name there.
+  const title = typeof tool.title === 'string' && /^mcp__[\w-]+$/.test(tool.title) ? tool.title : undefined;
+  const name = typeof tool.name === 'string' && tool.name ? tool.name : title;
+  const mcp = [name ?? raw.tool, tool.title].some(v => typeof v === 'string' && v.startsWith('mcp__'));
   const kind: PermissionDraft['kind'] = mcp ? 'mcp_tool' : tool.kind === 'execute' ? 'exec' :
     ['edit', 'delete', 'move'].includes(String(tool.kind)) ? 'edit' : tool.kind === 'fetch' ? 'network' : 'other';
   // The other kinds do not say what happens to a path, so it counts as a write.
