@@ -291,7 +291,7 @@ test('cleanup keeps a clean workspace while its agent is listed and live, by id 
   const exec=h.ctx.exec;
   for (const answer of [{code:1,stdout:'',stderr:''},{code:0,stdout:'{}',stderr:''},undefined]) {
     h.ctx.exec=async(argv,opts)=>{ if(argv[0]!=='fake-paseo-bridge') return exec(argv,opts); if(!answer) throw Error('unreachable'); return answer; };
-    assert.deepEqual(await clean(s.ref),{removed:false,reason:'workspace_unverifiable'});
+    assert.deepEqual(await clean(s.ref),{removed:false,reason:'unreachable'});
   }
   h.ctx.exec=exec; await access(join(ws,'file'));
   h.state.agents=[{id:s.ref.id,name:h.spec.tag,status:'exited',archived:false},{id:'a2',name:`${h.spec.tag}_other job`,status:'running',archived:false}]; await h.save();
@@ -313,6 +313,15 @@ test('a removal gets ten minutes, and one that fails is reported with its path',
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws});
   assert.deepEqual(h.calls.filter(x=>x.argv.includes('remove')).map(x=>x.timeoutMs),[600_000]);
   await h.git('worktree','unlock',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup tells a workspace that could not be checked from one that is gone or on no branch', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), exec=h.ctx.exec; await h.ended();
+  h.ctx.exec=async(argv,opts)=>argv.includes('status')?{code:128,stdout:'',stderr:'fatal'}:exec(argv,opts);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'});
+  const root=h.config.workspace_root; h.config.workspace_root=join(h.root,'gone'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); h.config.workspace_root=root; h.ctx.exec=exec;
+  await h.git('-C',ws,'switch','--detach'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
+  await h.git('worktree','remove','--force',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'missing_workspace_metadata'});
 });
 
 test('cleanup keeps, and the settle names, work that "git status" does not show', async t => {

@@ -99,15 +99,15 @@ test('the log says why a workspace stays once for each reason that a person can 
   await startLaunch(job(),deps); deps.jobs.report(job().jobId,'succeeded'); clock.advance(604800001);
   const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')}, before = log.entries.length;
   const said = () => log.entries.slice(before).map(e => e.msg);
-  const reasons = ['mounted_directory','nested_repository','submodule_not_empty','files_hidden_from_status','temp_workspace_not_empty','removal_failed'];
+  const reasons = ['mounted_directory','nested_repository','submodule_not_empty','files_hidden_from_status','temp_workspace_not_empty','workspace_unverifiable','removal_failed'];
   for (const [i,reason] of reasons.entries()) {
     backend.cleanupWorkspace = async () => ({removed:false,reason});
     await sweep(sweepDeps); await sweep(sweepDeps);
     assert.equal(said().length,i+1,reason);
   }
   assert.equal(new Set(said()).size,reasons.length);
-  // Work that "git status" shows needs no line, and does not make the sweep forget what it said.
-  for (const reason of ['dirty_workspace','removal_failed']) { backend.cleanupWorkspace = async () => ({removed:false,reason}); await sweep(sweepDeps); }
+  // Work that "git status" shows and a bridge that does not answer need no line, and do not make the sweep forget what it said.
+  for (const reason of ['dirty_workspace','unreachable','removal_failed']) { backend.cleanupWorkspace = async () => ({removed:false,reason}); await sweep(sweepDeps); }
   assert.equal(said().length,reasons.length);
   assert.ok(log.entries.slice(before).every(e => e.meta?.path === '/repo' && e.meta?.jobId === 'job_one'));
 });

@@ -132,16 +132,22 @@ class PaseoBackend implements Backend {
     }
     const workspace = ref.extra?.workspace, branch = ref.extra?.branch;
     if (typeof workspace !== 'string' || typeof branch !== 'string' || !branch.startsWith('launch/')) return { removed: false, reason: 'missing_workspace_metadata' };
+    let ws: string;
     try {
       if (await hasMount(workspace)) return { removed: false, reason: 'mounted_directory' };
-      const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
+      ws = await realpath(workspace);
+    } catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
+    try {
+      const root = await realpath(this.config.workspace_root);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
       // The job can have ended here while its settle kept failing. Without an answer from the bridge the agent may still run.
       const ids = [ref.id, this.stored(ref).id], tag = String(ref.extra?.tag ?? '');
-      if ((await this.bridge.agents(true)).some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
+      const agents = await this.bridge.agents(true).catch(() => undefined);
+      if (!agents) return { removed: false, reason: 'unreachable' };
+      if (agents.some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
       const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
-      if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
+      if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
       // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
       const own = basename(await git(['rev-parse', '--git-dir'])), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
       for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {

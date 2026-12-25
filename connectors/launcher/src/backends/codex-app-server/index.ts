@@ -485,22 +485,24 @@ export default definePlugin<CodexConfig>({
           if (await hasMount(o.workspace)) return { removed: false, reason: 'mounted_directory' };
           workspace = await realpath(o.workspace);
         }
-        catch { return { removed: false, reason: 'missing_workspace_metadata' }; }
+        catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
         if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
-        if (o.workspaceMode === 'temp') {
-          // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.
-          if (await rmdir(workspace).then(() => true, () => false)) return { removed: true };
-          const unsaved = await unsavedInTemporary(ctx, workspace);
-          if (unsaved) return { removed: false, reason: unsaved, path: workspace };
-          try { await rm(workspace, { recursive: true }); return { removed: true }; }
+        try {
+          if (o.workspaceMode === 'temp') {
+            // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.
+            if (await rmdir(workspace).then(() => true, () => false)) return { removed: true };
+            const unsaved = await unsavedInTemporary(ctx, workspace);
+            if (unsaved) return { removed: false, reason: unsaved, path: workspace };
+            try { await rm(workspace, { recursive: true }); return { removed: true }; }
+            catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
+          }
+          if (await cleanupGit(ctx, workspace)(['branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
+          await cleanupGit(ctx, o.repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
+          const unsaved = await unsavedWork(ctx, workspace);
+          if (unsaved) return { removed: false, reason: unsaved };
+          try { await removeWorktree(ctx, o.repo, workspace); return { removed: true }; }
           catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
-        }
-        if (await cleanupGit(ctx, workspace)(['branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
-        await cleanupGit(ctx, o.repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
-        const unsaved = await unsavedWork(ctx, workspace);
-        if (unsaved) return { removed: false, reason: unsaved };
-        try { await removeWorktree(ctx, o.repo, workspace); return { removed: true }; }
-        catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
+        } catch { return { removed: false, reason: 'workspace_unverifiable' }; }
       },
     };
     return backend;

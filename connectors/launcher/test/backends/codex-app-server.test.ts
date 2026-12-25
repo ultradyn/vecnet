@@ -287,6 +287,21 @@ for (const mode of ['worktree', 'temp'] as const) {
   });
 }
 
+test('cleanup says when a worktree could not be checked', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('failing'), f.hooks), exec = f.ctx.exec; await handle.settle('requested');
+  for (const failing of ['--show-current', 'show-ref', 'status']) {
+    f.ctx.exec = async (argv, opts) => argv.includes(failing) ? { code: 128, stdout: '', stderr: 'fatal' } : exec(argv, opts);
+    assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, failing);
+  }
+  f.ctx.exec = exec; const root = String(f.config.workspace_root);
+  if (process.getuid?.() !== 0) {
+    await chmod(root, 0o600);
+    try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, 'its parent is closed'); } finally { await chmod(root, 0o700); }
+  }
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'missing_workspace_metadata' });
+});
+
 test('cleanup does not take the repository around a temporary workspace for its own', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
   const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
@@ -301,7 +316,7 @@ test('a temporary workspace that cannot be deleted is reported with its path', {
   const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
   await handle.settle('requested');
   const modules = join(String(handle.ref.extra!.workspace), '.git', 'modules'); await mkdir(modules); await chmod(modules, 0);
-  try { await assert.rejects(backend.cleanupWorkspace!(handle.ref), { code: 'EACCES' }, 'what cannot be read is not empty'); } finally { await chmod(modules, 0o700); }
+  try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, 'what cannot be read is not empty'); } finally { await chmod(modules, 0o700); }
   for (const what of ['its first commit', 'nothing']) {
     if (what === 'nothing') await rm(join(String(handle.ref.extra!.workspace), '.git'), { recursive: true });
     await chmod(root, 0o500);
