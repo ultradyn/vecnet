@@ -216,8 +216,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
     const pending = receiptClears.get(r.key);
     if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
-    settlementProofs.delete(r.key);
-    if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0; }
+    if (settlementProofs.delete(r.key)) settlementRetryIndex = 0;
+    if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; }
   }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';
@@ -238,6 +238,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (s === 'idle' && b.idleDormantMs !== undefined && clock.now() - lastActivity >= b.idleDormantMs) return 'idle_stale';
     if (s === 'waiting_approval' || s === 'waiting_input') return s;
     if (requireSubscription && !attached) return 'not_loaded';
+    // push() waits for a receipt, so say so once a few settlements have failed.
+    if (requireSubscription && settlementProofs.size && settlementRetryIndex > 2) return 'delivery_unresolved';
     return undefined;
   }
   function liveness(): Liveness { const r = reason(); return r ? { live: false, reason: r } : { live: true }; }

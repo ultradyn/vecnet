@@ -52,6 +52,10 @@ loaded again. When history cannot settle an uncertain send, the send stays
 unresolved and the connection stays open. The history is read again when a turn
 ends, and after 1, 2, 4, 8 and then every 15 minutes.
 
+When the CLI cannot record the receipt of an accepted send, later wakes wait. This is
+tried again after 1, 2, 4, 8 and then every 15 seconds. After a few failures the status
+is `delivery_unresolved` until it works.
+
 A hub error during a claim, an identity check or a send never disables the binding.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status

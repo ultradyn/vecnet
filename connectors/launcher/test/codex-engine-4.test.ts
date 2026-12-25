@@ -842,6 +842,20 @@ for (const by of ['a notice', 'a reconnect'] as const) test(`a wake behind a lat
   assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+for (const by of ['a notice', 'a reconnect'] as const) test(`a receipt that cannot be settled is reported until it can (receipt from ${by})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), before = () => receiptSettles(h).length;
+  h.fake.withholdNextItem(); await h.wake(); const key = h.rows()[0].key;
+  beside(h, { settleFailure: true }); if (by === 'a reconnect') { h.disconnect(); await h.sync(); }
+  h.fake.recordLater(key, h.clock.now()); h.clock.advance(1); await h.sync(); if (by === 'a reconnect') await connected(h, 1);
+  assert.ok(before() >= 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed settlement is not worth reporting');
+  await connected(h, 20); assert.equal(h.rows().length, 1); assert.equal(h.engine.state(), 'ready');
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  assert.equal(h.engine.runtimeStatus().state, 'blocked'); assert.equal(h.engine.subscribed(), true);
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+  beside(h, {}); await connected(h, 16);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']);
+});
+
 // turn/completed comes without an idle status, so only the recovery it starts can bring the next push.
 for (const fault of ['a config rewrite and a notice', 'an expiry and a renewal'] as const) for (const during of ['the status read', 'the release of old claims', 'the history scan'] as const) test(`the end of a turn still sends what waits after ${fault} during ${during}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let armed = false, drop = during === 'the history scan';
