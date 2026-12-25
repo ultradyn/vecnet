@@ -206,6 +206,16 @@ test('a directory read refused for good, or a Retry-After beyond ten minutes, is
   assert.equal(h.launches(), 0);
 });
 
+test('a launch that expires soon is refused while its thread still takes the refusal, not after the wait the hub asks for', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h);
+  d.message.loop = { ...d.message.loop, expires_at: new Date(h.clock.now() + 8 * 60_000).toISOString() };
+  h.hub.failNext('/v1/peers', 503, undefined, { 'Retry-After': '240' }); // Past the margin of 5 minutes, within the 10 minutes of a wait.
+  await h.push('delivery', d);
+  await until(() => h.statuses(jobId).length > 0, 'the refusal');
+  assert.deepEqual(h.statuses(jobId).map(s => [s.state, (s.output as { error: string }).error]), [['failed', 'directory_unavailable']]);
+});
+
 test('a launch cancelled while it waits for the directory, on a backend that starts at once, frees its slot and is settled once', async t => {
   const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } });
   // The cancel meets the attach only at one point of the launch: let it take one more microtask each time.

@@ -74,7 +74,8 @@ export async function reattachAll(deps: LaunchDeps): Promise<ReattachOutcome[]> 
   for (const job of deps.ledger.openJobs()) results.push(await reattach(job,deps));
   return results;
 }
-export async function retryPending(deps: LaunchDeps): Promise<ReattachOutcome[]> {
+/** `each` gets every outcome at once: a later reattach of the same pass can take long, or hang. */
+export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome) => void): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
   const jobs = deps.ledger.openJobs();
   // A late handle may still need cleanup after its job released capacity.
@@ -83,7 +84,9 @@ export async function retryPending(deps: LaunchDeps): Promise<ReattachOutcome[]>
     if (job?.state === 'ended' && job.reattachPending) jobs.push(job);
   }
   for (const job of jobs) {
-    if (job.reattachPending && pendingDue(job,deps)) results.push(await reattach(job,deps));
+    if (!job.reattachPending || !pendingDue(job,deps)) continue;
+    const result = await reattach(job,deps);
+    results.push(result); each?.(result);
   }
   return results;
 }

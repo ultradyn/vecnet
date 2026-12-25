@@ -14,6 +14,18 @@ export interface LaunchDeps {
   kick?: () => void;
 }
 
+/** How often the daemon looks at the jobs that wait for their reattach. */
+export const RETRY_EVERY_MS = 30_000;
+// So long before its end a job is asked for at every look, however long its
+// backend has been away. An outage younger than this does not end a job yet.
+const LAST_TRIES_MS = 90_000;
+/**
+ * When a job that cannot be reattached ends: the hub takes no post into its
+ * thread after the deadline. Three looks before it at the latest: one asks the
+ * backend a last time, and the next ends the job if that reattach hangs.
+ */
+const unattachedEnd = (job: JobRow, deps: LaunchDeps) => job.deadlineAt - Math.max(deps.cfg.idle.deadline_margin_ms, 3 * RETRY_EVERY_MS);
+
 interface Pending { since: number; nextAt: number; noted: boolean }
 export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): void {
   deps.ledger.tx(() => {
@@ -47,7 +59,19 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
     // An idle outbox waits for a kick; nothing else may arrive to wake it.
     deps.kick?.();
   }
+  // The look that ends the job comes up to one interval after the end, and asks once more.
+  const left = unattachedEnd(job,deps) - deps.clock.now();
+  if (job.state !== 'ended' && left > -2 * RETRY_EVERY_MS && left <= LAST_TRIES_MS) return true;
   return deps.clock.now() >= pending.nextAt;
+}
+/** Whether an unattached job is to end now. `askedAt` is when the reattach pass that still runs began. */
+export function unattachedOver(job: JobRow, deps: LaunchDeps, askedAt?: number): boolean {
+  const now = deps.clock.now();
+  if (!job.reattachPending || now < unattachedEnd(job,deps)) return false;
+  if (job.deadlineAt - now < 2 * RETRY_EVERY_MS) return true;
+  if (askedAt !== undefined && now - askedAt < RETRY_EVERY_MS) return false;
+  const raw = deps.ledger.kv('reattach').get(job.jobId);
+  return !raw || now - (JSON.parse(raw) as Pending).since >= LAST_TRIES_MS;
 }
 
 export async function findByTagWithRetry(backend: Backend, tag: string, deps: Pick<LaunchDeps, 'clock' | 'log'>, attempts = 5): Promise<SessionRef | null | 'unreachable'> {
