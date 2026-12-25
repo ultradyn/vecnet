@@ -269,6 +269,14 @@ test('a launch or a follow-up that the ledger does not take is logged with its j
   assert.deepEqual(failed(), [{ deliveryId: d.delivery_id, jobId: d.message.metadata['vecnet.job_id'], code: 'internal_error' }, { deliveryId: m.delivery_id, jobId, code: 'internal_error' }]);
 });
 
+test('an accepted launch that stops at a failed ledger write is logged with its job', async t => {
+  const h = await harness(t), heal = failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'launching'");
+  const d = launch(h.clock.now()); await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch failed'), 'the failed launch'); heal();
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch failed').map(e => e.meta), [{ jobId: d.message.metadata['vecnet.job_id'] }]);
+  assert.equal(h.launches(), 0);
+});
+
 test('a stop while a launch waits for the directory leaves it queued; the next start launches it once', async t => {
   const h = await harness(t);
   const { d, jobId } = newBotLaunch(h);

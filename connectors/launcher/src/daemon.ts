@@ -251,8 +251,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
     const background = new Set<Promise<unknown>>();
-    function detach<T>(p: Promise<T>, what: string): void {
-      const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`); });
+    function detach<T>(p: Promise<T>, what: string, jobId?: string): void {
+      const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`, jobId ? { jobId } : undefined); });
       background.add(tracked);
       void tracked.finally(() => background.delete(tracked));
     }
@@ -328,7 +328,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId);
       idle.untrack(jobId);
       try { bridge.abandonAll(jobId, 'session_ended'); } catch { log.warn('parent rows not abandoned', { jobId }); }
-      if (lane) detach(lane.stop(), 'session lane stop');
+      if (lane) detach(lane.stop(), 'session lane stop', jobId);
       changed();
     }
     function laneFor(jobId: string): SessionLane | undefined {
@@ -345,7 +345,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     }
     function attach(jobId: string, handle: SessionHandle, resumed = false) {
       const lane = laneFor(jobId);
-      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle');
+      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle', jobId);
       if (!lane || attached.has(jobId)) return;
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
@@ -412,7 +412,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = threadId ? ledger.jobByThread(threadId) : undefined;
       if (!job || job.state === 'ended') return;
       const lane = laneFor(job.jobId);
-      if (lane) detach(lane.settle('wrapup', 'expired'), 'expired settle');
+      if (lane) detach(lane.settle('wrapup', 'expired'), 'expired settle', job.jobId);
     });
 
     // 8. Retired requesters (F5 backstop): interrupt, note, cancel after a grace.
@@ -426,7 +426,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         if (!job || job.state === 'ended') return;
         if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }
         const lane = laneFor(jobId);
-        if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle');
+        if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
       }));
     }
     function retire(peer: string) {
@@ -441,7 +441,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
             priority: 'wake_idle', content: { text: 'The requester was retired. The session is interrupted and will be cancelled in 10 minutes.' } }, job.jobId);
         });
         const lane = laneFor(job.jobId);
-        if (lane) detach(lane.control('interrupt', self), 'retired requester interrupt');
+        if (lane) detach(lane.control('interrupt', self), 'retired requester interrupt', job.jobId);
         armRetire(job.jobId, at);
       }
     }
@@ -519,7 +519,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
       backends: () => info, lane: laneFor, changed,
-      accepted: jobId => detach(startJob(jobId), 'launch'),
+      accepted: jobId => detach(startJob(jobId), 'launch', jobId),
     });
     const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
