@@ -23,6 +23,9 @@ export function createEventStream(opts: {
       let recoveryAfter: string | undefined;
       let retryMs = 3000, failures = 0, frameless = 0, pollUntil = 0;
       let refusalLogged = false; // One line for each outage; a connection ends it.
+      // PROTOCOL 21.3: a restart that the hub announced is no failure. Wait about
+      // its hint once, then retry without growth until restartUntil.
+      let restartDelay: number | undefined, restartUntil = 0;
       const maxBackoff = opts.maxBackoffMs ?? 60_000;
       async function advance(next: string): Promise<void> {
         await opts.cursors.save(next);
@@ -37,8 +40,21 @@ export function createEventStream(opts: {
         await handler(value);
         await advance(id ?? value.cursor);
       }
+      async function pause(ms: number): Promise<void> {
+        try {await opts.clock.sleep(ms,signal);}
+        catch {if (!signal.aborted) throw new Error('stream clock failed');}
+      }
+      const restarting = () => opts.clock.now() < restartUntil;
+      function restartHint(hint: unknown): void {
+        const ms = hint && typeof hint === 'object' && 'retry_after_ms' in hint ? hint.retry_after_ms : undefined;
+        if (typeof ms !== 'number' || !Number.isFinite(ms)) return;
+        // The hub accepts a hint of 0, which would poll it without a pause.
+        const delay = Math.min(60_000,Math.max(250,ms));
+        restartDelay = delay*(0.8+Math.random()*0.4);
+        restartUntil = opts.clock.now()+delay+60_000;
+      }
       function refused(status: number, body: unknown): void {
-        if (refusalLogged || signal.aborted) return;
+        if (refusalLogged || signal.aborted || restarting()) return;
         refusalLogged = true;
         opts.log.warn('Event stream refused',{status,code:errorCode(body)});
       }
@@ -91,6 +107,7 @@ export function createEventStream(opts: {
             } else refused(409,body);
           } else if (response.ok) {
             refusalLogged = false;
+            restartUntil = 0;
             if (recoveryAfter !== undefined) {cursor = recoveryAfter;recoveryAfter = undefined;}
             opts.onState?.('connected');
             if (polling) {
@@ -102,6 +119,7 @@ export function createEventStream(opts: {
                 if (signal.aborted) break;
               }
               if (!signal.aborted && 'next_cursor' in body && typeof body.next_cursor === 'string' && body.next_cursor !== cursor) await advance(body.next_cursor);
+              if ('hub_restarting' in body) restartHint(body.hub_restarting);
               pollSucceeded = true;
               failures = 0;
             } else {
@@ -119,6 +137,7 @@ export function createEventStream(opts: {
                   failures = 0;
                   armWatchdog();
                   if (frame.kind === 'comment') continue;
+                  if (frame.event === 'hub_restarting') {restartHint({retry_after_ms:frame.retryMs});continue;}
                   if (frame.retryMs !== undefined) retryMs = frame.retryMs;
                   // Priming and retry-only frames carry no application Event.
                   if (frame.data === '') continue;
@@ -140,7 +159,7 @@ export function createEventStream(opts: {
           }
         } catch (err) {
           if (!signal.aborted && err === reconciliationFailed) throw new HubError(409,'cursor_purged');
-          if (!signal.aborted) opts.log.warn('Event stream interrupted');
+          if (!signal.aborted && !restarting()) opts.log.warn('Event stream interrupted');
         } finally {
           watchdog?.cancel();
           controller.abort();
@@ -148,15 +167,20 @@ export function createEventStream(opts: {
         }
         if (signal.aborted) break;
         if (resync) continue;
-        if (!polling) {
+        if (restartDelay !== undefined) {
+          const delay = restartDelay;
+          restartDelay = undefined;
+          await pause(delay);
+          continue;
+        }
+        if (!polling && !restarting()) {
           frameless = receivedFrame ? 0 : frameless + 1;
           if (frameless >= 3) {pollUntil = opts.clock.now()+300_000;frameless=0;}
         }
         if (pollSucceeded) continue;
-        opts.onState?.('recovering');
-        const cap = Math.min(maxBackoff,retryMs * 2 ** Math.min(failures++,52));
-        try {await opts.clock.sleep(cap*(0.5+Math.random()*0.5),signal);}
-        catch {if (!signal.aborted) throw new Error('stream clock failed');}
+        const cap = Math.min(maxBackoff,retryMs * 2 ** Math.min(failures,52));
+        if (!restarting()) {failures++;opts.onState?.('recovering');}
+        await pause(cap*(0.5+Math.random()*0.5));
       }
       return {reason:'aborted'};
     },
