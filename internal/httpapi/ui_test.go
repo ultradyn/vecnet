@@ -77,7 +77,9 @@ import (
 // Raised to 848 KiB on 2026-12-25 for time limits on hub requests, hidden tabs
 // that hold no connection and the new-version line, measured at 857,959 bytes on
 // merge; next 16 KiB boundary, all files still counted.
-const uiMaxBytes = 848 << 10
+// Raised to 864 KiB on 2026-12-25 for the Hosts page, measured at 874,377 bytes;
+// next 16 KiB boundary, all files still counted.
+const uiMaxBytes = 864 << 10
 
 var (
 	scriptTag   = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)

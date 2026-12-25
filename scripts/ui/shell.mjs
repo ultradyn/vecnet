@@ -63,6 +63,60 @@ try {
         assert(gone.bottom <= -40, `a finished ${text.length}-character toast still ends at ${gone.bottom} px`);
       }
     });
+    await regression('a toast over an open dialog is seen, is read out and outlives the dialog', true, async p => {
+      await p.locator('#conn.live').waitFor();
+      const cdp = await p.context().newCDPSession(p);
+      const spoken = async text => (await cdp.send('Accessibility.getFullAXTree')).nodes.some(n => !n.ignored && n.name?.value === text);
+      const settled = () => p.evaluate(() => Promise.all(document.getElementById('toast').getAnimations().map(a => a.finished)));
+      // What is at the toast's own middle: the toast, or what covers it.
+      const seen = () => p.locator('#toast').evaluate(el => { const r = el.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { top: r.top, middle: r.x + r.width / 2, width: innerWidth, hit: top === el, by: top && top.localName + '.' + top.className, focus: document.activeElement.id }; });
+      for (const theme of ['dark', 'light']) {
+        await p.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+        await p.evaluate(theme => { location.hash = '#add-agent?kind=session&name=' + theme; }, theme);
+        await p.locator('#inv-name').focus();
+        const say = text => p.evaluate(async text => { (await import('./dom.js')).toast(text, true); }, text);
+        await say('Could not copy');
+        await p.locator('#toast.on', { hasText: 'Could not copy' }).waitFor();
+        await settled();
+        const over = await seen();
+        assert(over.hit && over.top === 18 && Math.abs(over.middle - over.width / 2) <= 1, `${theme}: the toast is not seen over the dialog: ${JSON.stringify(over)}`);
+        assert(over.focus === 'inv-name', `${theme}: the toast took the focus: ${over.focus}`);
+        assert(await spoken('Could not copy'), `${theme}: the toast is not in the accessibility tree`);
+        await say('Could not copy'); // its six seconds begin again: a slow box may have used them
+        await p.keyboard.press('Escape');
+        await p.locator('dialog.inv').waitFor({ state: 'detached' });
+        await settled();
+        const after = await seen();
+        assert(after.hit && after.top === 18 && await p.locator('body > #toast.on:not([popover])', { hasText: 'Could not copy' }).count() === 1, `${theme}: the toast went away with the dialog: ${JSON.stringify(after)}`);
+        await p.locator('#toast:not(.on)').waitFor({ state: 'attached' });
+      }
+    });
+    await regression('a toast on the page goes into a dialog that opens, and comes back from one that is removed', true, async p => {
+      await p.locator('#conn.live').waitFor();
+      // One step in the page, as the toast has only six seconds. A dialog that
+      // leaves the page without close() sends no close event.
+      const got = await p.evaluate(async () => {
+        const { toast } = await import('./dom.js'), el = document.getElementById('toast'), dialog = document.createElement('dialog');
+        const tasks = () => new Promise(r => setTimeout(r, 50));
+        const state = () => { const r = el.getBoundingClientRect(); return { on: el.classList.contains('on'), text: el.textContent, hit: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el, popover: el.hasAttribute('popover'), focus: document.activeElement.id }; };
+        dialog.append(document.createElement('button'), document.createElement('input'));
+        dialog.lastChild.id = 'typed';
+        document.body.append(dialog);
+        toast('Not saved', true);
+        await Promise.all(el.getAnimations().map(a => a.finished));
+        dialog.showModal();
+        dialog.lastChild.focus();
+        await tasks();
+        const over = state();
+        dialog.remove();
+        await tasks();
+        return { over, after: state() };
+      });
+      const { over, after } = got;
+      assert(over.on && over.hit && over.popover && over.text === 'Not saved', 'a dialog opened over the toast: ' + JSON.stringify(got));
+      assert(over.focus === 'typed', 'the toast took the focus: ' + JSON.stringify(got));
+      assert(after.on && after.hit && !after.popover && after.text === 'Not saved', 'the toast went away with a dialog that was removed: ' + JSON.stringify(got));
+    });
     await regression('sign-out forgets drafts after unmount', true, async (p, q) => {
       await p.locator('#conn.live').waitFor();
       await p.evaluate(id => { location.hash = '#thread/' + id; }, demo.threads.hark);

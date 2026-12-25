@@ -125,6 +125,7 @@ func TestReadSnapshotDeferredConsistentDuringDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1) // for reads; the writer has its own
 	if _, err := db.Exec(`INSERT INTO events(owner,type,at,data) VALUES ('p','receipt','now','{}')`); err != nil {
 		t.Fatal(err)
 	}
@@ -178,12 +179,18 @@ func TestReadSnapshotDeferredConsistentDuringDelete(t *testing.T) {
 		}()
 		_ = db.ReadSnapshot(ctx, func(*sql.Conn) error { panic("test") })
 	}()
-	if err := db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO counters(name,value) VALUES ('after_snapshot',1)`)
-		return err
-	}); err != nil {
+	if err := writeThroughReads(ctx, db, "after_snapshot"); err != nil {
 		t.Fatal("query_only leaked to pool", err)
 	}
+}
+
+// writeThroughReads writes in a transaction on a connection for reads, which fails
+// when a read left query_only or its own transaction there. The writer would not notice.
+func writeThroughReads(ctx context.Context, db *DB, name string) error {
+	return (&DB{DB: db.DB}).Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO counters(name,value) VALUES (?,1)`, name)
+		return err
+	})
 }
 
 func TestReadSnapshotCancellationReturnsUsableConnection(t *testing.T) {
@@ -207,10 +214,7 @@ func TestReadSnapshotCancellationReturnsUsableConnection(t *testing.T) {
 	}
 	next, stop := context.WithTimeout(context.Background(), time.Second)
 	defer stop()
-	if err := db.Tx(next, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(next, `INSERT INTO counters(name,value) VALUES ('after_cancel',1)`)
-		return err
-	}); err != nil {
+	if err := writeThroughReads(next, db, "after_cancel"); err != nil {
 		t.Fatal("canceled snapshot poisoned pool", err)
 	}
 }

@@ -259,9 +259,9 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 		"profile": {config, config + "# mine\n", "another program changed the config file", func(_ *testing.T, path string, _ func(string) string) (string, error) {
 			return "", editProfiles(path, map[string]map[string]string{"p": {"hub": "http://new"}})
 		}},
-		"claude hooks": {"{}", `{"mine":true}`, "another program changed", install("claude")},
+		"claude hooks": {"{}", `{"mine":true}`, "", install("claude")},
 		"codex hooks":  {"{}", `{"mine":true}`, "settings drift", install("codex")},
-		"agy hooks":    {"{}", `{"mine":{"enabled":true}}`, "another program changed", install("agy")},
+		"agy hooks":    {"{}", `{"mine":{"enabled":true}}`, "", install("agy")},
 		"pi extension": {piExtensionMarker + "\n", piExtensionMarker + "\n// mine\n", "another program changed", install("pi")},
 		"launcher file": {"old", "mine", "launcher publication changed", func(_ *testing.T, path string, _ func(string) string) (string, error) {
 			root, err := launcherOpenDir(filepath.Dir(path), filepath.Dir(path), false)
@@ -284,6 +284,12 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 			}
 			editWhileWaiting(t, path, c.edited)
 			said, err := c.save(t, path, env)
+			if c.want == "" { // merged with the edit
+				if got := string(pinRead(t, path)); err != nil || !strings.Contains(got, `"mine"`) || !strings.Contains(got, "--profile p") {
+					t.Errorf("error = %v, output %q, content %s", err, said, got)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("error = %v, output %q", err, said)
 			}
@@ -299,7 +305,8 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 	const before = "[profiles.other]\nhub = \"http://hub\"\nsecret = \"kept\"\n"
 	const added = before + "[profiles.added]\nhub = \"http://hub\"\nsecret = \"by hand\"\n"
-	for name, edited := range map[string]string{"readable": added, "damaged": "[profiles.other\n"} {
+	const taken = added + "[profiles.p]\nhub = \"http://hub\"\nsecret = \"another\"\n"
+	for name, edited := range map[string]string{"readable": added, "damaged": "[profiles.other\n", "same profile": taken} {
 		t.Run(name, func(t *testing.T) {
 			path, env := pinTestEnv(t, before)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +336,9 @@ func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 			if len(kept) != 1 || string(pinRead(t, kept[0])) != edited || !strings.Contains(errs, kept[0]) {
 				t.Fatalf("the edit is gone: kept %q, stderr %q", kept, errs)
 			}
+			if name == "same profile" && (cfg.Profiles["added"].Secret != "by hand" || !strings.Contains(errs, "another credential in profile p")) {
+				t.Fatalf("the edit is gone: %+v, stderr %q", cfg.Profiles, errs)
+			}
 		})
 	}
 }
@@ -344,7 +354,8 @@ func TestEnrolMeetsHalfSavedConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"})
+		aside, _, _, err = saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"}, "")
+		return aside, err
 	}
 	onRewrite := func(t *testing.T, fn func()) {
 		saved := enrolRewritten

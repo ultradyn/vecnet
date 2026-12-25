@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
+	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/store"
 )
 
@@ -51,8 +53,13 @@ func (h *Hub) OutcomesWaiting() int {
 
 // HoldReachWrites makes every reachability write wait until release runs.
 func (h *Hub) HoldReachWrites() (release func()) {
-	h.reachTurn.Lock()
-	return h.reachTurn.Unlock
+	h.reachTurn <- struct{}{}
+	return func() { <-h.reachTurn }
+}
+
+// OnboardReplay answers a repeated onboarding request from its receipt.
+func (h *Hub) OnboardReplay(ctx context.Context, c auth.Caller, n onboarding.Normalized) (onboarding.SubmitResult, error) {
+	return h.onboardReplay(ctx, c, n)
 }
 
 // RefreshHistoryRetentionStatus exposes refreshHistoryRetentionStatus to the

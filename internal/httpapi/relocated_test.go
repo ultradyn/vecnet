@@ -27,6 +27,7 @@ func TestRelocatedAnswers410(t *testing.T) {
 		{"POST", "/oauth/token", ""}, {"GET", "/.well-known/oauth-authorization-server", ""},
 		{"GET", "/v1/peers/me", ""}, {"POST", "/v1/admin/notices", ""},
 		{"POST", "/v1/hub/identity", ""}, {"POST", "/healthz", ""}, {"GET", "/unknown", ""},
+		{"POST", "/v1/hosts/enrol", ""}, {"POST", "/v1/hosts/report", ""}, {"GET", "/v1/admin/hosts", ""},
 	} {
 		for _, credential := range []struct{ name, secret string }{
 			{"anonymous", ""}, {"valid", peer}, {"invalid", "invalid"},

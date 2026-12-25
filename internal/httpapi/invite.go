@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -11,20 +12,20 @@ import (
 	"github.com/XertroV/vecnet/internal/envelope"
 )
 
-// enrolTTL reads the optional enrol_ttl_seconds of an admin body; absent is
+// ttlField reads an optional number of seconds from an admin body; absent is
 // 0, the hub's default. The hub checks the bounds (PROTOCOL §2.12).
-func enrolTTL(top map[string]json.RawMessage) (time.Duration, error) {
-	if _, has := top["enrol_ttl_seconds"]; !has {
+func ttlField(top map[string]json.RawMessage, name string) (time.Duration, error) {
+	if _, has := top[name]; !has {
 		return 0, nil
 	}
-	n, err := intField(top, "enrol_ttl_seconds")
+	n, err := intField(top, name)
 	if err != nil {
 		return 0, err
 	}
 	if n <= 0 {
 		n = -1 // 0 is not "default" when asked for explicitly; the hub refuses it
 	}
-	return time.Duration(n) * time.Second, nil
+	return time.Duration(min(n, math.MaxInt32)) * time.Second, nil // a larger one could wrap into the range
 }
 
 // optBool decodes an optional boolean field; absent is false.
@@ -77,7 +78,7 @@ func (s *server) adminReissueEnrol(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ttl, err := enrolTTL(top)
+	ttl, err := ttlField(top, "enrol_ttl_seconds")
 	if err != nil {
 		writeError(w, err)
 		return

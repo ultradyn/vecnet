@@ -113,9 +113,8 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('#others a[href^="#thread/"]').length === 5);
     // Resource redraws must not drop a keyboard user's current sidebar row.
     for (const list of ['threads', 'others']) {
-      const link = page.locator('#' + list + ' a').first();
-      const href = await link.getAttribute('href');
-      await link.focus();
+      // In one step: a thread that lands between two makes another row the first.
+      const href = await page.evaluate(list => { const link = document.querySelector('#' + list + ' a'); link.focus(); return link.getAttribute('href'); }, list);
       const before = countRequests(req => isOthers(req.url()));
       const reloaded = page.waitForResponse(r => isOthers(r.url()));
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));

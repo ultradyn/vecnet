@@ -67,7 +67,7 @@ export function inviteButton(ctx, onCreated) {
   return h('button', { type: 'button', class: 'btn inv-open', text: 'Add agent', onclick: e => openInvite(ctx, onCreated, e.currentTarget) });
 }
 
-function copier(label, value, cls, feedback) {
+export function copier(label, value, cls, feedback) {
   const b = h('button', { type: 'button', class: 'btn' + (cls ? ' ' + cls : ''), text: label, onclick: async () => {
     const text = typeof value === 'function' ? value() : value;
     if (feedback) { feedback.replaceChildren(); b.textContent = label; }

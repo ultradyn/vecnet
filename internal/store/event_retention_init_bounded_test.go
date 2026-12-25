@@ -86,7 +86,7 @@ func TestRetentionFloorMigrationIndependentOfEventCount(t *testing.T) {
 				} else if pages > small+64 {
 					t.Errorf("floor migration scans retained events: small=%d large=%d", small, pages)
 				}
-				wrapped := &DB{db}
+				wrapped := &DB{DB: db}
 				retentionPages(t, db, true)
 				done, err := wrapped.eventRetentionInitSlice(context.Background())
 				if err != nil || done {

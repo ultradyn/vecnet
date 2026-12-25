@@ -3,6 +3,7 @@ package push_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
@@ -1329,6 +1331,12 @@ func TestOutcomesOutliveTheLimitBehindOwnWrites(t *testing.T) {
 			}
 			return f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
 		}},
+		"a request's write": {"UPDATE PEERS SET SUBSCRIBE_PRESENCE", func(f *fixture, settle context.Context, d hub.DueDelivery) error {
+			if err := f.env.Hub.SetSubscribePresence(f.ctx, auth.Caller{Kind: "peer", PeerID: f.a}, "none"); err != nil {
+				return err
+			}
+			return f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
+		}},
 		"statistics": {"INSERT INTO ROUTE_ATTEMPTS", func(f *fixture, settle context.Context, d hub.DueDelivery) error {
 			f.env.Hub.NoteRouteAttempt(f.ctx, hub.RouteAttemptObservation{RouteID: d.RouteID, DeliveryID: d.DeliveryID,
 				Kind: hub.RouteKindHTTP, Attempted: true, HTTPStatus: http.StatusOK, CompletedAt: f.env.Now.Now()})
@@ -1391,33 +1399,106 @@ func TestOutcomesOutliveTheLimitBehindOwnWrites(t *testing.T) {
 // is locked: the hub's last write (EndStreams) stores it.
 // This runs in real time: SQLite's wait for a lock does not use the fake clock.
 func TestObservationDoesNotOutlastTheStop(t *testing.T) {
-	f := setup(t, nil)
-	attempt, stop := context.WithCancelCause(f.ctx)
-	settle, done := f.env.Hub.SettleContext(attempt)
-	defer done()
-	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
-	if err != nil {
-		t.Fatal(err)
+	for name, behind := range map[string]bool{"first in turn": false, "behind a request's own": true} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, nil)
+			attempt, stop := context.WithCancelCause(f.ctx)
+			settle, done := f.env.Hub.SettleContext(attempt)
+			defer done()
+			lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Rollback()
+			requested := make(chan struct{})
+			go func() {
+				defer close(requested)
+				if behind { // it does not end with the stop
+					f.env.Hub.TouchReachability(f.ctx, f.a, "reachable")
+				}
+			}()
+			if behind {
+				time.Sleep(200 * time.Millisecond) // it is waiting for the lock
+			}
+			start := time.Now()
+			observed := make(chan struct{})
+			go func() { f.env.Hub.ObservePush(settle, f.b, true); close(observed) }()
+			if behind {
+				time.Sleep(200 * time.Millisecond) // and this for the request's write
+			}
+			stop(hub.StopCause{By: start.Add(time.Second)})
+			<-observed
+			if took := time.Since(start); took > 3500*time.Millisecond {
+				t.Errorf("the observation held up a stop of 1 s for %v", took)
+			}
+			if err := lock.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			<-requested
+			if err := f.env.Hub.EndStreams(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			var reach string
+			if err := f.env.Hub.DB.QueryRow(`SELECT reachability FROM peers WHERE peer_id = ?`, f.b).Scan(&reach); err != nil {
+				t.Fatal(err)
+			}
+			if reach != "reachable" {
+				t.Errorf("reachability after the stop = %q, want reachable", reach)
+			}
+		})
 	}
-	defer lock.Rollback()
-	start := time.Now()
-	stop(hub.StopCause{By: start.Add(time.Second)})
-	f.env.Hub.ObservePush(settle, f.b, true)
-	if took := time.Since(start); took > 3500*time.Millisecond {
-		t.Errorf("the observation held up a stop of 1 s for %v", took)
-	}
-	if err := lock.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.env.Hub.EndStreams(f.ctx); err != nil {
-		t.Fatal(err)
-	}
-	var reach string
-	if err := f.env.Hub.DB.QueryRow(`SELECT reachability FROM peers WHERE peer_id = ?`, f.b).Scan(&reach); err != nil {
-		t.Fatal(err)
-	}
-	if reach != "reachable" {
-		t.Errorf("reachability after the stop = %q, want reachable", reach)
+}
+
+// Statistics wait for their turn as long as any write of the hub, but a stop ends
+// that wait: soon while it has time, at once when only outcomes have time left.
+// This runs in real time: the wait for a turn does not use the fake clock.
+func TestStatisticsWaitForTheirTurn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		left   time.Duration // of the stop that begins while they wait; 0 for none
+		within time.Duration // of the stop
+		want   int
+	}{
+		"a long queue":                         {want: 1},
+		"a stop begins":                        {left: time.Hour, within: 2500 * time.Millisecond},
+		"a stop begins, the drain took it all": {left: 2 * time.Second, within: 900 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, always(http.StatusOK))
+			d := f.claim(f.wake())
+			ctx, stop := context.WithCancelCause(f.ctx)
+			defer stop(nil)
+			held, let, wrote := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			go func() {
+				wrote <- f.env.Hub.DB.Tx(f.ctx, func(*sql.Tx) error { close(held); <-let; return nil })
+			}()
+			<-held
+			noted := make(chan struct{})
+			go func() {
+				defer close(noted)
+				f.env.Hub.NoteRouteAttempt(ctx, hub.RouteAttemptObservation{RouteID: d.RouteID, DeliveryID: d.DeliveryID,
+					Kind: hub.RouteKindHTTP, Attempted: true, HTTPStatus: http.StatusOK, CompletedAt: f.env.Now.Now()})
+			}()
+			if tc.left == 0 {
+				time.Sleep(1500 * time.Millisecond)
+				close(let)
+				<-noted
+			} else {
+				time.Sleep(200 * time.Millisecond)
+				start := time.Now()
+				stop(hub.StopCause{By: start.Add(tc.left)})
+				<-noted
+				if took := time.Since(start); took > tc.within {
+					t.Errorf("the statistics held up the stop for %v", took)
+				}
+				close(let)
+			}
+			if err := <-wrote; err != nil {
+				t.Fatal(err)
+			}
+			if n := len(t1PushRows(t, f)); n != tc.want {
+				t.Errorf("%d attempts recorded, want %d", n, tc.want)
+			}
+		})
 	}
 }
 

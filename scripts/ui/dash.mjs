@@ -167,10 +167,12 @@ try {
     assert(okSub, 'the seed has no ok subscription');
     const subRow = sec('subs').locator(`tr.sub[data-sub="${okSub.sub_id}"]`);
     await subRow.and(page.locator('[data-health="ok"]')).waitFor();
+    await subRow.locator('a').focus();
     for (const [action, health] of [['pause', 'paused_operator'], ['resume', 'ok']]) {
       const r = await asPeer('operator', 'POST', `/v1/admin/subscriptions/${okSub.sub_id}/${action}`);
       assert(r.ok, `${action}: ${r.status}`);
       await sec('subs').locator(`tr.sub[data-sub="${okSub.sub_id}"][data-health="${health}"]`).waitFor();
+      assert(await subRow.locator('a').evaluate(el => el === document.activeElement), `the ${action} redraw took the focus off the subscription's peer link`);
     }
 
     // Mandatory bounded-page fixture: only audit replies are synthetic. Keep a

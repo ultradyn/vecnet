@@ -44,6 +44,8 @@ Ordinary project-scoped commands register a private per-user installation invent
 
 First ordinary use after `npm update -g vecnet` or direct CLI replacement by a newer release schedules background maintenance. It never moves to an older or development build: after a deliberate rollback such as `npm install -g vecnet@OLDER_VERSION`, run `vecnet repair`. `vecnet repair --json` explicitly reconciles registered managed artifacts across projects, the managed runtime/private CLI and pending enrollments. Use `vecnet repair --status --json` to inspect the last attempt without running maintenance. Missing/inaccessible projects remain deferred; restore access and retry. Help and inventory inspection do not trigger setup. Upgrades preserve custom hooks and recovery state, and never imply recipient handoff or renewal of expired bindings.
 
+If npm is interrupted during an update, later installs can fail with `ENOTEMPTY`. Delete `.vecnet-*` from the folder that `npm root -g` prints, then run `npm install -g vecnet` again. That `.vecnet-*` folder is the previous version, complete: if you cannot reach the registry, delete the partial `vecnet` folder and rename `.vecnet-*` to `vecnet` instead. On Linux, do the same in `bin` under `npm prefix -g`: rename `.vecnet-hub-*` to `vecnet-hub` first, then the `.vecnet-*` that is left to `vecnet`.
+
 ## Run your own hub
 
 Initialise a private data directory and operator account:

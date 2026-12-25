@@ -6,6 +6,7 @@ import { El } from './activity-dom-fixture.mjs';
 class ButtonEl extends El {
   get classList() {
     return {
+      contains: c => this.className.split(/\s+/).includes(c),
       add: c => { this.className += ' ' + c; },
       remove: c => { this.className = this.className.split(/\s+/).filter(x => x !== c).join(' '); },
     };
@@ -13,7 +14,9 @@ class ButtonEl extends El {
 }
 function world(t, run, onDone) {
   const previous = globalThis.document, toast = new ButtonEl('div'), invalidated = [];
-  globalThis.document = { createElement: tag => new ButtonEl(tag), getElementById: () => toast };
+  const body = new ButtonEl('body');
+  body.append(toast);
+  globalThis.document = { body, createElement: tag => new ButtonEl(tag), getElementById: () => toast, querySelectorAll: () => [], addEventListener() {} };
   t.after(() => { globalThis.document = previous; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const btn = readAllButton({ markAllRead: run }, { invalidate: tag => invalidated.push(tag) }, {

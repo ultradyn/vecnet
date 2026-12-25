@@ -218,6 +218,13 @@ try {
     const opened = await bigViewer.evaluate(el => ({ url: el.src, w: el.naturalWidth, h: el.naturalHeight, size: window.__urlBlobs.get(el.src).size }));
     assert(opened.w === 1600 && opened.h === 900 && opened.size === wide.size, 'the viewer does not show the original: ' + JSON.stringify(opened));
     await shot('att04-large-viewer');
+    // The light theme inverts every other dialog, but not a picture.
+    const at = await bigViewer.boundingBox();
+    const painted = () => page.screenshot({ clip: { x: Math.round(at.x + at.width / 4), y: Math.round(at.y + at.height / 4), width: 8, height: 8 } });
+    const theme = name => page.evaluate(name => { document.documentElement.dataset.theme = name; return getComputedStyle(document.querySelector('dialog.viewer')).filter; }, name);
+    const inDark = await painted(), lit = await theme('light'), inLight = await painted();
+    await theme('dark');
+    assert(lit === 'none' && inLight.equals(inDark), 'the light theme changes the colours of an opened picture: filter ' + lit);
     await page.keyboard.press('Escape');
     await bigViewer.waitFor({ state: 'detached' });
     await page.waitForFunction(u => window.__urls.revoked.includes(u), opened.url);

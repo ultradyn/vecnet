@@ -219,6 +219,49 @@ func TestFailedInstallLeavesHubRunning(t *testing.T) {
 	}
 }
 
+// An npm that was killed can leave the old package beside a partial new one, and
+// then refuses every reinstall. The web UI shows 300 characters of the message.
+func TestFailedInstallSaysHowToClearLeftovers(t *testing.T) {
+	f := newServiceFixture(t, "0.2.7", true)
+	ctx, cancel := context.WithCancel(context.Background())
+	f.svc.Context = ctx // a hub that stops gives the longest message
+	f.onInstall = func() error { cancel(); return errors.New("signal: killed") }
+	if _, _, err := f.svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	j := waitJob(t, f.svc, StateFailed, StateRestarting)
+	for _, want := range []string{"npm install -g vecnet@0.2.7", "ENOTEMPTY", ".vecnet-*", "`npm root -g`"} {
+		if !strings.Contains(j.Error, want) {
+			t.Errorf("job error lacks %q: %s", want, j.Error)
+		}
+	}
+	if !strings.Contains(j.Error, "shutting down") || len(j.Error) > 300 {
+		t.Errorf("job error has %d characters: %s", len(j.Error), j.Error)
+	}
+	if st := f.svc.Status(); strings.Contains(st.ManualCommand, "ENOTEMPTY") {
+		t.Errorf("manual command = %q", st.ManualCommand)
+	}
+}
+
+// The slow download must be over before npm moves the old package away.
+func TestInstallDownloadsFirst(t *testing.T) {
+	f := newServiceFixture(t, "0.2.7", true)
+	var before []string
+	f.onInstall = func() error {
+		f.host.mu.Lock()
+		defer f.host.mu.Unlock()
+		before = f.host.runs[len(f.host.runs)-1]
+		return errors.New("exit status 1")
+	}
+	if _, _, err := f.svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitJob(t, f.svc, StateFailed)
+	if got, want := strings.Join(before, " "), prefix+"/bin/npm cache add --registry="+Registry+" --strict-ssl=true --loglevel=error vecnet@0.2.7"; got != want {
+		t.Fatalf("before npm install ran %q, want %q", got, want)
+	}
+}
+
 func TestUnverifiedInstallDoesNotRestart(t *testing.T) {
 	f := newServiceFixture(t, "0.2.7", true)
 	// npm "succeeds" but leaves the old version in place.

@@ -78,18 +78,51 @@ func OpenFixtureStore(t *testing.T, path string) *store.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.CheckNesting()
 	t.Cleanup(func() { closeUnsynced(db) })
 	return db
 }
 
-// closeUnsynced closes a finished fixture. The last connection to close
-// checkpoints, and under NORMAL that flushes the whole file to disk just before
-// the test directory is deleted. A leaked connection costs one second here and
-// loses the saving, nothing else.
+// LockElsewhere takes the hub's write lock as another process would, until
+// release is called, and makes the hub wait for it for 50 ms only.
+func (e *Env) LockElsewhere(t *testing.T) (release func()) {
+	t.Helper()
+	if _, err := e.Hub.DB.Writer.Exec(`PRAGMA busy_timeout=50`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(e.Hub.Cfg.DataDir, "hub.db"))+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { tx.Rollback(); other.Close() })
+	t.Cleanup(release)
+	return release
+}
+
+// OneConnection leaves the hub a single connection for reads and writes, so that a
+// read outside the transaction it belongs to waits for itself.
+func (e *Env) OneConnection(t *testing.T) {
+	t.Helper()
+	writer := e.Hub.DB.Writer
+	e.Hub.DB.Writer = nil
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.Hub.DB.SetMaxOpenConns(1)
+}
+
+// closeUnsynced closes a finished fixture. The last connection to close, which is
+// one for reads, checkpoints, and under NORMAL that flushes the whole file to disk
+// just before the test directory is deleted. A leaked connection costs one second
+// here and loses the saving, nothing else.
 func closeUnsynced(db *store.DB) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	db.SetMaxOpenConns(1)
-	_, _ = db.ExecContext(ctx, `PRAGMA synchronous=OFF`)
+	_, _ = db.DB.ExecContext(ctx, `PRAGMA synchronous=OFF`) // does nothing in a transaction
 	db.Close()
 }
