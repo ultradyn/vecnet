@@ -338,6 +338,10 @@ for (const [name, change] of [
   ['a file that Git ignores', async (f, ws) => { await writeFile(join(ws, '.git', 'info', 'exclude'), 'out.log\n'); await writeFile(join(ws, 'out.log'), 'work\n'); }],
   ['a commit whose files are gone again', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'rm', '-q', 'new.txt'); await f.git('-C', ws, 'commit', '-m', 'gone'); }],
   ['a commit that only the reflog knows', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'reset', '--hard', 'HEAD~1'); }],
+  ['a file in the launcher\'s own commit, which a sparse checkout leaves out, and no reflog', async (f, ws) => {
+    await f.git('-C', ws, 'config', 'core.logAllRefUpdates', 'false'); await rm(join(ws, '.git', 'logs'), { recursive: true });
+    await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await f.git('-C', ws, 'commit', '--amend', '--no-edit'); await f.git('-C', ws, 'sparse-checkout', 'set', '--no-cone', '/nothing');
+  }],
   ['a stash', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'stash', '-u'); }],
   ['a staged file that is gone', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }],
   ['a tag of a file that is in no commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }],
@@ -365,6 +369,14 @@ for (const [name, change] of [
 async function commitFile(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
   await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'work');
 }
+
+test('cleanup removes a temporary workspace whose branch is gone, when nothing but the launcher\'s own commit is in it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t); f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  const branch = await f.git('-C', path, 'branch', '--show-current'); await f.git('-C', path, 'switch', '--detach'); await f.git('-C', path, 'branch', '-D', branch);
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true }); await assert.rejects(stat(path), { code: 'ENOENT' });
+});
 
 // What a launch leaves that failed before its first commit.
 for (const [name, fails, change, reason] of [

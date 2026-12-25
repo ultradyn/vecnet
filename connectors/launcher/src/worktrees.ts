@@ -66,9 +66,9 @@ export async function unsavedInTemporary(ctx: PluginContext, workspace: string):
   if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return full;
   const git = cleanupGit(ctx, workspace);
   if (!await isTop(git, workspace) || await hasChanges(git, workspace)) return full;
-  // The launcher makes one commit and one ref, its branch. A tag can name a file that is in no commit.
-  const made = `${await git(['rev-list', '--all', '--reflog', '--count'])} ${await git(['for-each-ref', '--format=%(objecttype)'])}`;
-  if (!['1 commit', '1 ', '0 '].includes(made)) return full;
+  // The launcher makes one commit with an empty tree, two objects, and one ref, its branch. A tag can name a file that is in no commit.
+  const made = `${await git(['rev-list', '--all', '--reflog', '--objects', '--count'], LONG_MS)} ${await git(['for-each-ref', '--format=%(objecttype)'])}`;
+  if (!['2 commit', '2 ', '0 '].includes(made)) return full;
   for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return full;
   const other = await holdsOther(workspace);
   return other === 'nested_repository' ? full : other;
