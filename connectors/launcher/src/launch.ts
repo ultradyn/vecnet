@@ -19,12 +19,10 @@ export const RETRY_EVERY_MS = 30_000;
 // So long before its end a job is asked for at every look, however long its
 // backend has been away. An outage younger than this does not end a job yet.
 const LAST_TRIES_MS = 90_000;
-/**
- * When a job that cannot be reattached ends: the hub takes no post into its
- * thread after the deadline. Three looks before it at the latest: one asks the
- * backend a last time, and the next ends the job if that reattach hangs.
- */
-const unattachedEnd = (job: JobRow, deps: LaunchDeps) => job.deadlineAt - Math.max(deps.cfg.idle.deadline_margin_ms, 3 * RETRY_EVERY_MS);
+// A job that cannot be reattached ends this long before its deadline at the
+// latest: the hub takes no post into its thread after that.
+const LEAST_MARGIN_MS = 120_000;
+const unattachedEnd = (job: JobRow, deps: LaunchDeps) => job.deadlineAt - Math.max(deps.cfg.idle.deadline_margin_ms, LEAST_MARGIN_MS);
 
 interface Pending { since: number; nextAt: number; noted: boolean }
 export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): void {
@@ -59,17 +57,22 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
     // An idle outbox waits for a kick; nothing else may arrive to wake it.
     deps.kick?.();
   }
-  // The look that ends the job comes up to one interval after the end, and asks once more.
-  const left = unattachedEnd(job,deps) - deps.clock.now();
-  if (job.state !== 'ended' && left > -2 * RETRY_EVERY_MS && left <= LAST_TRIES_MS) return true;
+  // Also after its end: the look that ends the job asks once more.
+  const now = deps.clock.now();
+  if (job.state !== 'ended' && now >= unattachedEnd(job,deps) - LAST_TRIES_MS && now < job.deadlineAt) return true;
   return deps.clock.now() >= pending.nextAt;
 }
-/** Whether an unattached job is to end now. `askedAt` is when the reattach pass that still runs began. */
-export function unattachedOver(job: JobRow, deps: LaunchDeps, askedAt?: number): boolean {
-  const now = deps.clock.now();
-  if (!job.reattachPending || now < unattachedEnd(job,deps)) return false;
-  if (job.deadlineAt - now < 2 * RETRY_EVERY_MS) return true;
-  if (askedAt !== undefined && now - askedAt < RETRY_EVERY_MS) return false;
+/** A round of reattaches, one job after the other. A single one can take minutes. */
+export interface ReattachPass { began: number; running: boolean }
+/** Whether an unattached job is to end now, given the last pass. */
+export function unattachedOver(job: JobRow, deps: LaunchDeps, pass: ReattachPass): boolean {
+  const now = deps.clock.now(), end = unattachedEnd(job,deps), left = job.deadlineAt - now;
+  if (!job.reattachPending || now < end) return false;
+  if (left < 2 * RETRY_EVERY_MS) return true;
+  // The pass may still find the session. One that began before the end may have
+  // asked for it before its backend was back, so the next pass asks again.
+  if (left > LEAST_MARGIN_MS && (pass.running || pass.began < end)) return false;
+  if (pass.running && now - pass.began < RETRY_EVERY_MS) return false;
   const raw = deps.ledger.kv('reattach').get(job.jobId);
   return !raw || now - (JSON.parse(raw) as Pending).since >= LAST_TRIES_MS;
 }

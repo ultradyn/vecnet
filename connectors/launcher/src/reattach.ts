@@ -69,15 +69,17 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
   }
 }
+/** The job with the nearest deadline has the least time to wait for the others. */
+const byDeadline = (jobs: JobRow[]) => jobs.sort((a,b) => a.deadlineAt - b.deadlineAt);
 export async function reattachAll(deps: LaunchDeps): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
-  for (const job of deps.ledger.openJobs()) results.push(await reattach(job,deps));
+  for (const job of byDeadline(deps.ledger.openJobs())) results.push(await reattach(job,deps));
   return results;
 }
 /** `each` gets every outcome at once: a later reattach of the same pass can take long, or hang. */
 export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome) => void): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
-  const jobs = deps.ledger.openJobs();
+  const jobs = byDeadline(deps.ledger.openJobs());
   // A late handle may still need cleanup after its job released capacity.
   for (const jobId of deps.ledger.kv('reattach').keys()) {
     const job = deps.ledger.job(jobId);

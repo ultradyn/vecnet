@@ -20,7 +20,7 @@ import type { IdleInput } from './idle.ts';
 import { createIngress } from './ingress.ts';
 import { createJobReporter } from './jobs.ts';
 import { clearPending, markPending, RETRY_EVERY_MS, settleUnattached, startLaunch, unattachedOver } from './launch.ts';
-import type { LaunchDeps } from './launch.ts';
+import type { LaunchDeps, ReattachPass } from './launch.ts';
 import { openLedger } from './ledger.ts';
 import type { JobRow } from './ledger.ts';
 import { createOutbox } from './outbox.ts';
@@ -386,10 +386,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // is still waiting for its reattach ends here, while the hub still takes a
     // post into its thread. It stays marked, so that retryPending settles the
     // session if the backend ever finds it again.
-    let askedAt: number | undefined; // When the reattach pass that still runs began.
+    let pass: ReattachPass = { began: clock.now(), running: false };
     function endUnattached(): void {
       for (const job of ledger.openJobs()) {
-        if (!unattachedOver(job, launchDeps, askedAt)) continue;
+        if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         jobs.report(job.jobId, 'failed', { error: 'outcome_unknown', reason: 'deadline' });
         outbox.kick();
@@ -457,6 +457,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (job.terminal !== null) ledger.tx(() => { markPending(job.jobId, launchDeps); ledger.updateJob(job.jobId, { state: 'ended' }); });
       else laneFor(job.jobId);
     }
+    pass.began = clock.now();
     for (const r of await reattachAll(launchDeps)) outcome(r);
     endUnattached();
     for (const key of daemonKv.keys('retire:')) armRetire(key.slice('retire:'.length), Number(daemonKv.get(key)));
@@ -549,14 +550,14 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       tick();
     };
     every(RETRY_EVERY_MS, async () => {
-      if (askedAt !== undefined || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
-      askedAt = clock.now();
+      if (pass.running || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
+      pass = { began: clock.now(), running: true };
       // A job is ended only after this pass, so that its backend is asked first.
       try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }); }
-      finally { askedAt = undefined; if (!dead) endUnattached(); }
+      finally { pass.running = false; if (!dead) endUnattached(); }
     });
     // A reattach that hangs must not hold up a deadline.
-    every(RETRY_EVERY_MS, () => { if (askedAt !== undefined) endUnattached(); });
+    every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
     every(HOURLY_MS, async () => {
       try { await dir.refresh(); } catch { /* logged by the directory */ }
       const report = await sweep({ ...launchDeps, graceMs: SWEEP_GRACE_MS, retentionMs: cfg.limits.workspace_retention_ms, firstSeen: ledger.kv('sweep:first-seen') });

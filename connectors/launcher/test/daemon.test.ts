@@ -314,6 +314,67 @@ for (const [phase, lastTry] of [['2 minutes before the deadline', 12], ['at the 
   });
 }
 
+/**
+ * Jobs whose backend is away until `back` s before their deadline, with their turn finished meanwhile. A try takes `away` s
+ * while it is away and `own` s after that; `neighbour` adds a job whose backend stays away, at that many seconds a try.
+ */
+async function slowReattach(t: TestContext, o: { jobs?: number; away?: number; own?: number; neighbour?: number; back: number; phase: number }) {
+  const h = await harness(t), jobs: Awaited<ReturnType<typeof launched>>[] = [];
+  const other = o.neighbour ? await launched(h) : undefined; // Launched first, so it is asked first.
+  for (let n = 0; n < (o.jobs ?? 1); n++) jobs.push(await launched(h));
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const left = () => T0 + DAY - h.clock.now(), reattach = h.backend.reattach.bind(h.backend);
+  let starting = true;
+  h.backend.reattach = async (ref, hooks) => {
+    const mine = ref.id !== other?.jobId, reachable = mine && !starting && left() <= o.back * 1000;
+    if (!starting) await h.clock.sleep((!mine ? o.neighbour! : reachable ? o.own ?? 0 : o.away ?? 0) * 1000);
+    if (!reachable) throw new Error('fake backend unreachable');
+    return reattach(ref, hooks);
+  };
+  await h.restart(); starting = false;
+  for (const { jobId } of jobs) h.backend.finishTurn(jobId, 'the finished result');
+  h.clock.advance(DAY - 1_800_000 - o.phase * 1000); await settle(20);
+  const posted = new Map<string, number>();
+  while (left() > 0) {
+    h.clock.advance(10_000); await settle(5);
+    for (const { jobId, thread } of jobs) if (!posted.has(jobId) && h.replies(thread).some(r => r.content.text === 'the finished result')) posted.set(jobId, left());
+  }
+  await settle();
+  for (const { d, jobId, thread } of jobs) {
+    assert.ok((posted.get(jobId) ?? 0) > 0, `the reply was posted before the deadline; the job ended as ${h.statuses(jobId).at(-1)!.state}`);
+    assert.equal(h.replies(thread).filter(r => r.content.text === 'the finished result').length, 1);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', 'succeeded']);
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+  }
+  return h;
+}
+for (const [name, opts] of [
+  ['another job\'s tries take 90 s', { neighbour: 90 }], ['its own reattach takes 60 s', { own: 60 }], ['its own reattach takes 90 s', { own: 90 }],
+  ['two jobs share a backend whose tries take 90 s while it is away', { jobs: 2, away: 90 }],
+] as const) {
+  test(`a finished result is delivered when its backend is back 40 s before the margin, although ${name}`, async t => {
+    for (const phase of [0, 40, 80]) await slowReattach(t, { ...opts, back: 340, phase });
+  });
+}
+
+test('a finished result is delivered when its backend is back at the margin, although its own reattach takes 90 s', async t => {
+  for (const phase of [0, 10, 20]) await slowReattach(t, { own: 90, back: 300, phase });
+});
+
+test('a reattach pass asks for the job with the nearest deadline first, and for ended jobs last', async t => {
+  const h = await harness(t), late = await launched(h), ended = await launched(h);
+  h.clock.advance(1000);
+  const d = launch(h.clock.now() - DAY / 2), soon = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d); await until(() => h.statuses(soon).some(s => s.state === 'running'), 'the job with the nearer deadline');
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const asked: string[] = [];
+  h.backend.reattach = async ref => { asked.push(ref.id); throw new Error('fake backend unreachable'); };
+  await h.restart();
+  h.inspect(l => l.updateJob(ended.jobId, { state: 'ended', terminal: 'cancelled', endedAt: h.clock.now(), deadlineAt: h.clock.now() }));
+  asked.length = 0; await tick(h);
+  assert.deepEqual(asked, [soon, late.jobId, ended.jobId]);
+});
+
 test('a launcher that starts within the margin asks its backend again before it ends the job', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
@@ -327,8 +388,8 @@ test('a launcher that starts within the margin asks its backend again before it 
   assert.equal(h.statuses(jobId)[2].state, 'succeeded'); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the finished result']);
 });
 
-// The second margin is shorter than the launcher needs, so it takes 90 s; its looks do not fall on the end itself.
-for (const [margin, end, phase] of [['5m', 300_000, 0], ['1s', 90_000, 10_000]] as const) {
+// The second margin is shorter than the launcher needs, so it takes 2 minutes; its looks do not fall on the end itself.
+for (const [margin, end, phase] of [['5m', 300_000, 0], ['1s', 120_000, 10_000]] as const) {
   // Seconds from the look that ends the job at which the backend is back; that look asks the backend first.
   for (const [back, expected] of [[-60, DELIVERED], [-30, DELIVERED], [0, DELIVERED], [30, GIVEN_UP]] as const) {
     test(`a backend back ${back} s from the last look at an unattached job (margin ${margin}): one end, at most one reply`, async t => {
@@ -460,8 +521,11 @@ test('an unattached job also ends in time when its reattach hangs, and at once w
   await h.restart();
   hang = true;
   await tick(h); // The retry task now waits for ever.
-  await tick(h, DAY - MARGIN); await tick(h);
-  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'the job of the hanging reattach');
+  // The pass may still find the session, so the job is not ended at its margin but two minutes before its deadline.
+  await tick(h, DAY - MARGIN - 30_000);
+  while (T0 + DAY - h.clock.now() > 150_000) await tick(h);
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+  await tick(h); await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'the job of the hanging reattach');
 
   hang = false;
   const late = await launched(h);
