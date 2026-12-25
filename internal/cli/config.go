@@ -86,11 +86,23 @@ func cacheDir(getenv func(string) string) (string, error) {
 
 // loadConfig reads path; a missing file is an empty Config.
 func loadConfig(path string) (Config, error) {
+	_, c, err := readConfig(path)
+	return c, err
+}
+
+// readConfig is loadConfig for a caller that also needs the bytes it read.
+func readConfig(path string) ([]byte, Config, error) {
+	raw, err := platform.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, Config{}, fmt.Errorf("cannot read the config file: %w", err)
+	}
+	c, err := parseConfig(path, raw)
+	return raw, c, err
+}
+
+func parseConfig(path string, raw []byte) (Config, error) {
 	var c Config
-	if _, err := toml.DecodeFile(path, &c); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return Config{Profiles: map[string]Profile{}}, nil
-		}
+	if _, err := toml.Decode(string(raw), &c); err != nil {
 		return Config{}, configParseErr(path, err)
 	}
 	if c.Profiles == nil {
@@ -181,6 +193,11 @@ func operatorProfiles(c Config, allowEnv bool) []tui.ProfileChoice {
 // writeFileAtomic writes data to a temp file beside path and renames it
 // over path, so a reader never sees a half-written file. Mode 0600.
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicIf(path, data, nil)
+}
+
+// writeFileAtomicIf is writeFileAtomic with a check for platform.ReplaceIf.
+func writeFileAtomicIf(path string, data []byte, check func() error) error {
 	dir := filepath.Dir(path)
 	if err := platform.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -199,7 +216,7 @@ func writeFileAtomic(path string, data []byte) error {
 		werr = os.Chmod(tmp, 0o600)
 	}
 	if werr == nil {
-		werr = platform.Replace(tmp, path)
+		werr = platform.ReplaceIf(tmp, path, platform.BusyLimit, check)
 	}
 	if werr != nil {
 		os.Remove(tmp)
@@ -220,19 +237,24 @@ type cache struct {
 // time) are dropped first.
 const maxCachedMessages = 10000
 
-func (c cache) readJSON(name string) map[string]string {
+// readJSON returns the map in name, empty when the file is missing or damaged.
+// An error means that the file may hold entries that could not be read.
+func (c cache) readJSON(name string) (map[string]string, error) {
 	m := map[string]string{}
 	if c.dir == "" {
-		return m
+		return m, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(c.dir, name))
+	raw, err := platform.ReadFile(filepath.Join(c.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return m, nil
+	}
 	if err != nil {
-		return m
+		return m, err
 	}
 	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return map[string]string{}
+		return map[string]string{}, nil
 	}
-	return m
+	return m, nil
 }
 
 func (c cache) writeJSON(name string, m map[string]string) error {
@@ -248,7 +270,7 @@ func (c cache) writeJSON(name string, m map[string]string) error {
 
 // peerNames reads the last known directory, sanitizing cached values too.
 func (c cache) peerNames() map[string]string {
-	names := c.readJSON("peers.json")
+	names, _ := c.readJSON("peers.json")
 	for id, name := range names {
 		names[id] = peerName(name)
 	}
@@ -257,7 +279,8 @@ func (c cache) peerNames() map[string]string {
 
 // threadOf returns the cached thread of messageID.
 func (c cache) threadOf(messageID string) (string, bool) {
-	t, ok := c.readJSON("messages.json")[messageID]
+	m, _ := c.readJSON("messages.json")
+	t, ok := m[messageID]
 	return t, ok && t != ""
 }
 
@@ -266,7 +289,10 @@ func (c cache) rememberMessages(pairs map[string]string) error {
 	if len(pairs) == 0 || c.dir == "" {
 		return nil
 	}
-	m := c.readJSON("messages.json")
+	m, err := c.readJSON("messages.json")
+	if err != nil {
+		return err // writing back would drop every pair that was not read
+	}
 	changed := false
 	for id, thr := range pairs {
 		if id != "" && thr != "" && m[id] != thr {
@@ -327,13 +353,38 @@ func tomlErrorLine(err error) int {
 	return pe.Line
 }
 
+// enrolRewritten runs when an enrolment has made its text anew from an edit that
+// another program saved. Tests replace it.
+var enrolRewritten = func() {}
+
+// enrolSaveLimit is how long an enrolment waits for a config file that another
+// process has open: the hub issues the secret once. Tests shorten it.
+var enrolSaveLimit = 10 * time.Second
+
+// configWritable finds out before an invitation is redeemed whether the config
+// can be saved. A file that is only busy now does not count against it.
+func configWritable(path string) error {
+	if err := platform.Replaceable(path); err != nil {
+		return err
+	}
+	f, err := platform.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	_ = os.Remove(f.Name()) // a virus scanner can hold a new file open on Windows
+	return nil
+}
+
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {
-	var b bytes.Buffer
-	if err := toml.NewEncoder(&b).Encode(c); err != nil {
-		return fmt.Errorf("encode config: %w", err)
-	}
+	return saveConfigDurableIf(path, c, nil)
+}
+
+// saveConfigDurableIf is saveConfigDurable with a check for platform.ReplaceIf,
+// which can call rewrite to save another config instead.
+func saveConfigDurableIf(path string, c Config, check func(rewrite func(Config) error) error) error {
 	if err := makeConfigDirectoryDurable(filepath.Dir(path)); err != nil {
 		return err
 	}
@@ -348,20 +399,108 @@ func saveConfigDurable(path string, c Config) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err = f.Write(b.Bytes()); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err = writeConfigTo(f, c); err != nil {
 		return err
 	}
-	if err = platform.Replace(tmp, path); err != nil {
+	var recheck func() error
+	if check != nil {
+		recheck = func() error {
+			return check(func(c Config) error {
+				f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC, 0)
+				if err != nil {
+					return err
+				}
+				return writeConfigTo(f, c)
+			})
+		}
+	}
+	if err = platform.ReplaceIf(tmp, path, enrolSaveLimit, recheck); err != nil {
 		return err
 	}
 	return platform.SyncDir(dir)
+}
+
+// writeConfigTo writes c to f durably and closes it.
+func writeConfigTo(f *os.File, c Config) error {
+	var b bytes.Buffer
+	err := toml.NewEncoder(&b).Encode(c)
+	if err != nil {
+		err = fmt.Errorf("encode config: %w", err)
+	}
+	if err == nil {
+		_, err = f.Write(b.Bytes())
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// saveEnrolled adds an enrolled profile to c, which was made from the bytes
+// seen, and saves it. When another program has changed the file since then, the
+// profile goes into that version instead: neither the edit nor the secret can be
+// had again. A version that is no TOML is kept in the file aside. An empty file is
+// one that a program began to save, and counts like a missing one.
+func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
+	c.Profiles[name] = p
+	drop := func() {
+		if aside != "" {
+			os.Remove(aside)
+			aside = ""
+		}
+	}
+	next, made := c, true // what is to be saved, and that it was made from seen
+	err = saveConfigDurableIf(path, c, func(rewrite func(Config) error) error {
+		now, err := platform.ReadSettled(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		empty := len(bytes.TrimSpace(now)) == 0
+		if made && (empty || bytes.Equal(now, seen)) {
+			return nil
+		}
+		if !empty {
+			drop() // of an earlier attempt, which may have met a half-written file
+			if next, err = parseConfig(path, now); err != nil {
+				next = c
+				if aside, err = keepAside(path, now); err != nil {
+					return err
+				}
+			}
+			next.Profiles[name] = p
+		}
+		made = false
+		if err := rewrite(next); err != nil {
+			return err
+		}
+		made, seen = true, now
+		enrolRewritten()
+		return platform.ErrChanging // the file can have changed during the rewrite
+	})
+	if err != nil {
+		drop() // that version is still in its place
+	}
+	return aside, err
+}
+
+// keepAside writes raw to a new private file beside path.
+func keepAside(path string, raw []byte) (string, error) {
+	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+".edited-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(raw)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // Sync each newly created directory's parent before relying on the new name.

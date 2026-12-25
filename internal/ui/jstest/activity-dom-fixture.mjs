@@ -43,7 +43,8 @@ export class El {
   getBoundingClientRect() { return { left: 0, width: 240 }; }
   contains(el) { return el === this || this.children.some(k => k.contains(el)); }
   // Simple selectors and comma lists of them: tag, .class, #id, [attribute].
-  matches(s) { return s.split(',').map(x => x.trim()).some(x => x[0] === '.' ? this.className.split(/\s+/).includes(x.slice(1)) : x[0] === '#' ? this.attrs.id === x.slice(1) : x[0] === '[' ? Object.hasOwn(this.attrs, x.slice(1, -1)) : this.tag === x); }
+  // As in a browser, :focus-visible is the focus of someone at the keyboard.
+  matches(s) { return s.split(',').map(x => x.trim()).some(x => x === ':focus-visible' ? document.activeElement === this && !document.pointer : x[0] === '.' ? this.className.split(/\s+/).includes(x.slice(1)) : x[0] === '#' ? this.attrs.id === x.slice(1) : x[0] === '[' ? Object.hasOwn(this.attrs, x.slice(1, -1)) : this.tag === x); }
   closest(s) { for (let e = this; e; e = e.parentNode) if (e.matches(s)) return e; return null; }
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
   querySelectorAll(s) { return this.children.flatMap(k => [...(k.matches(s) ? [k] : []), ...k.querySelectorAll(s)]); }

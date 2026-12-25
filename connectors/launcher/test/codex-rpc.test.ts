@@ -126,6 +126,21 @@ test('drop before reply is ambiguous', { timeout: 5000, skip: process.platform =
   await assert.rejects(read(rpc), (e: any) => e instanceof CodexRpcError && e.ambiguous === false);
 });
 
+test('an oversized reply fails only its own request', { timeout: 5000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const { fake, options } = await setup(t), rpc = await openCodexRpc({ ...options, maxMessageBytes: 100_000 }); t.after(() => rpc.close());
+  let closed = false; rpc.onClose(() => { closed = true; });
+  const notices: string[] = []; rpc.onNotification(method => notices.push(method));
+  fake.addTurns('t', 1); fake.setOutput('t', 200_000);
+  const list = rpc.call('thread/turns/list', { threadId: 't', limit: 1, itemsView: 'full' }, 1000), other = read(rpc);
+  await assert.rejects(list, (e: any) => e instanceof CodexRpcError && e.message === 'response_too_large' && e.ambiguous);
+  assert.equal((await other).thread.id, 't');
+  assert.equal((await read(rpc)).thread.id, 't'); assert.equal(closed, false);
+  // A lost notice could have been a receipt, so the caller must reconnect.
+  fake.notify('item/completed', { threadId: 't', item: { type: 'commandExecution', content: 'x'.repeat(200_000) } });
+  await assert.rejects(read(rpc), (e: any) => e.message === 'connection_closed'); assert.equal(closed, true);
+  assert.ok(!notices.includes('item/completed'));
+});
+
 test('initialize opts out of delta notifications', { timeout: 5000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const { fake, open } = await setup(t), rpc = await open();
   const notices: string[] = []; rpc.onNotification(method => notices.push(method));

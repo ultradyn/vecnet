@@ -399,7 +399,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	restart = restart || repaired
 	if string(current) != string(unit) {
-		if e = atomicWrite(desired.Unit, unit, 0600); e != nil {
+		if e = atomicWriteIf(desired.Unit, unit, 0600, platform.Unchanged(desired.Unit, current, len(current) > 0, customTask(o.Home))); e != nil {
 			return Result{}, e
 		}
 	}
@@ -484,6 +484,7 @@ func previewWindowsRelease(ctx context.Context, release string, files map[string
 	_, e := safeBackupTree(ctx, release)
 	return false, e
 }
+
 func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest, []byte, error) {
 	old, pending, e := optionalManifests(home)
 	if e != nil {

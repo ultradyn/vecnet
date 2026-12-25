@@ -6,6 +6,7 @@ export function mount(root, ctx) {
  const params = ctx.query || new URLSearchParams();
  const filters = { q: params.get('q') || '', peer: params.get('peer') || '', state: ['all', 'archived'].includes(params.get('state')) ? params.get('state') : 'open', mine: params.get('mine') === '1' };
  let alive = true, timer, busy = false, participantError = '', failures = [], selected = new Set();
+ const done = new Map(); // thread id → archived or not, as just set here and not yet in the list
  const list = createThreadList(ctx.api, ctx.me, render);
  const search = h('input', { type: 'search', placeholder: 'Search thread titles', 'aria-label': 'Search thread titles', maxlength: 128, value: filters.q, oninput: e => { filters.q = e.target.value; clearTimeout(timer); timer = setTimeout(reload, 250); } });
  const directoryResource = ctx.store.resource('peers', () => ctx.api.adminPeers());
@@ -36,9 +37,11 @@ export function mount(root, ctx) {
  function url() { const q = new URLSearchParams(); for (const [k, v] of Object.entries(filters)) if (v && v !== 'open') q.set(k, v === true ? '1' : v); ctx.replaceRoute('#threads' + (q.size ? '?' + q : '')); }
  function reload() { if (!alive || participantError) return; selected.clear(); all.checked = false; url(); list.cancel(); return updates.reload(); }
  async function act(ids, archived) {
+  ids = ids.filter(id => done.get(id) !== archived);
   if (busy || !ids.length) return;
   busy = true; failures = []; render();
   failures = await bulkArchive(ctx.api, ids, archived);
+  for (const id of ids) if (!failures.some(f => f.id === id)) done.set(id, archived);
   if (!alive) return;
   busy = false; selected.clear(); all.checked = false; ctx.store.invalidate('threads'); render();
  }
@@ -70,7 +73,7 @@ export function mount(root, ctx) {
   const v = list.state(), had = tbody.children.length;
   // Once the last page is in, Load more hands over to the first row it brought:
   // its checkbox, as Enter still held down would follow the link.
-  keepFocus(page, () => draw(v), el => (el === more && tbody.children[had]?.querySelector('input')) || status, v.loading || busy);
+  keepFocus(page, () => draw(v), (el, keyboard) => (keyboard && el === more && tbody.children[had]?.querySelector('input')) || status, v.loading || busy);
  }
  function draw(v) {
   more.hidden = !v.next; more.disabled = v.stale || v.loading || busy;
@@ -87,9 +90,11 @@ export function mount(root, ctx) {
  // (4xx), which must not hold the ack, from an outage.
  const updates = ctx.store.resource('threads', async () => {
   if (participantError) return true;
+  const told = [...done];
   if (!await (list.state().stale ? list.load(filters) : list.refresh())) return true;
   const { cause } = list.state();
   if (cause) throw cause;
+  for (const [id, archived] of told) if (done.get(id) === archived) done.delete(id);
   return true;
  });
  const off = updates.subscribe(() => {});

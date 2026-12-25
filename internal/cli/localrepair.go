@@ -21,23 +21,29 @@ import (
 	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
-var localVersionOnce sync.Once
-var localVersion string
-var localBinarySHA256 string
+var localVersionMu sync.Mutex
+var localVersion string // empty until it is known
 
+// localSoftwareVersion names a development build by its digest too, so that two
+// of them differ.
 func localSoftwareVersion() string {
-	localVersionOnce.Do(func() {
-		localVersion = buildinfo.Current().Version
-		if exe, err := os.Executable(); err == nil {
-			if raw, err := os.ReadFile(exe); err == nil {
-				localBinarySHA256 = hookDigest(raw)
-				if localVersion == "dev" {
-					localVersion += "+" + localBinarySHA256[:16]
-				}
-			}
+	localVersionMu.Lock()
+	defer localVersionMu.Unlock()
+	if localVersion != "" {
+		return localVersion
+	}
+	version := buildinfo.Current().Version
+	if version == "dev" {
+		digest, read := localExecutableDigest()
+		if digest != "" {
+			version += "+" + digest[:16]
 		}
-	})
-	return localVersion
+		if !read {
+			return version // for this startup only
+		}
+	}
+	localVersion = version
+	return version
 }
 func localMaintenanceCommand(args []string) bool {
 	if len(args) == 0 {
@@ -87,11 +93,13 @@ func (a *app) localStartup(args []string) {
 	if !localMaintenanceCommand(args) || a.getenv("VECNET_LOCAL_MAINTENANCE") == "0" {
 		return
 	}
+	defer a.useLocalDigestCache()()
+	version := localSoftwareVersion()
 	worker := *a
 	ctx, cancel := context.WithTimeout(a.ctx, 200*time.Millisecond)
 	defer cancel()
 	worker.ctx = ctx
-	p, err := worker.observeLocalProject(localSoftwareVersion(), time.Now())
+	p, err := worker.observeLocalProject(version, time.Now())
 	if err != nil {
 		var unsafe *localUnsafeStateError
 		if errors.As(err, &unsafe) {
@@ -119,52 +127,39 @@ func (a *app) localStartup(args []string) {
 			_ = worker.registerLocalArtifactForProject(p.Root, path, "codex-hooks", "legacy", time.Now())
 		}
 	}
+	// Only whether this is the build of the last report takes the digest of the
+	// executable. That can stop a repair but never cause one, so it comes last.
 	last, _ := worker.lastLocalRepair()
-	if localRepairRefused(platform.Home(a.getenv), last) {
+	if localVersionRefused(platform.Home(a.getenv), last) {
 		return
 	}
 	projects, err := worker.localProjects()
 	if err != nil {
 		return
 	}
-	version, temporary := localSoftwareVersion(), localTemporary() != ""
+	temporary := localTemporary() != ""
 	attempts := []localRepairAttempt{{last.Version, last.BinarySHA256, last.AttemptedAt}}
 	if temporary && last.Temporary != nil {
 		attempts = append(attempts, *last.Temporary)
 	}
-	// This copy's last attempt covers all that was installed before it, even if
-	// it failed: a lasting failure waits for the periodic check.
-	var attempted time.Time
-	checked := false
-	for _, attempt := range attempts {
-		if age := time.Since(attempt.AttemptedAt); age < 0 || age > 10*time.Minute {
-			continue
-		}
-		if attempt.Version == version && attempt.BinarySHA256 == localBinarySHA256 {
-			attempted = attempt.AttemptedAt
-		}
-		// A fresh attempt by a build that cannot be ordered against this one is
-		// not taken over at once: two such copies would keep replacing it.
-		checked = checked || !selfupdate.Newer(version, attempt.Version)
-	}
+	attempts = slices.DeleteFunc(attempts, func(attempt localRepairAttempt) bool {
+		age := time.Since(attempt.AttemptedAt)
+		return age < 0 || age > 10*time.Minute
+	})
+	// A fresh attempt by a build that cannot be ordered against this one is
+	// not taken over at once: two such copies would keep replacing it.
+	checked := slices.ContainsFunc(attempts, func(attempt localRepairAttempt) bool { return !selfupdate.Newer(version, attempt.Version) })
 	pending, managed := false, false
+	var outdated time.Time // the last installation by another version
 	files := localHookFiles(projects)
 	for _, p := range projects {
-		if ctx.Err() != nil {
-			pending = true
-			break
-		}
 		for _, art := range p.Artifacts {
-			if ctx.Err() != nil {
-				pending = true
-				break
-			}
 			if !localArtifactReplaceable(files, art) || temporary && art.Kind == "codex-hooks" {
 				continue
 			}
 			managed = true
-			if art.Version != version && !art.InstalledAt.Before(attempted) {
-				pending = true
+			if art.Version != version && art.InstalledAt.After(outdated) {
+				outdated = art.InstalledAt
 			}
 		}
 	}
@@ -183,16 +178,27 @@ func (a *app) localStartup(args []string) {
 	// A new executable must refresh the service's private copy as well. It is
 	// safe to start repair without an owner; it cannot create one absent pending
 	// enrollment intent.
-	if ctx.Err() == nil && (localRuntimePresent(platform.Home(a.getenv)) || localLauncherPresent(platform.Home(a.getenv))) {
+	if localRuntimePresent(platform.Home(a.getenv)) || localLauncherPresent(platform.Home(a.getenv)) {
 		managed = true
 	}
 	// The foreground reads bounded local metadata only. Complete file integrity
 	// checks run in repair; a periodic durable checkpoint catches same-version drift.
-	if managed && !checked {
+	// A spent budget makes that check due, but only where there is something to check.
+	if managed && (!checked || ctx.Err() != nil) {
 		pending = true
 	}
-
-	if pending {
+	if !pending && !outdated.IsZero() {
+		// This copy's last attempt covers all that was installed before it, even if
+		// it failed: a lasting failure waits for the periodic check.
+		var attempted time.Time
+		for _, attempt := range attempts {
+			if attempt.Version == version && !localOtherBinary(attempt.BinarySHA256) {
+				attempted = attempt.AttemptedAt
+			}
+		}
+		pending = !outdated.Before(attempted)
+	}
+	if pending && !localOtherBuildReported(last) {
 		a.scheduleLocalRepair()
 	}
 }
@@ -304,11 +310,20 @@ func (a *app) scheduleLocalRepair() {
 	if a.localRepairStart != nil {
 		start = func() error { return a.localRepairStart(cmd) }
 	}
-	if err := start(); err == nil {
-		_ = a.writeLocalState("repair-requested.json", mustLocalJSON(map[string]any{"requested_at": time.Now().UTC(), "version": localSoftwareVersion()}))
-		if cmd.Process != nil {
-			_ = cmd.Process.Release()
+	// Saved before the start: where it cannot be, as on a full disk, every command
+	// would start another repair.
+	if a.writeLocalState("repair-requested.json", mustLocalJSON(map[string]any{"requested_at": time.Now().UTC(), "version": localSoftwareVersion()})) != nil {
+		return
+	}
+	if start() != nil {
+		if dir, err := a.localRegistryDirectory(false); err == nil {
+			_ = os.Remove(filepath.Join(dir.Name(), "repair-requested.json"))
+			dir.Close()
 		}
+		return
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
 	}
 }
 
@@ -496,9 +511,18 @@ func localBuildReplaceable(version string) bool {
 // that automatic maintenance by this CLI must leave alone. last is the zero
 // report when none is saved.
 func localRepairRefused(home string, last localRepairReport) bool {
+	return localVersionRefused(home, last) || localOtherBuildReported(last)
+}
+
+// localOtherBuildReported reports that last is of another build of this version.
+func localOtherBuildReported(last localRepairReport) bool {
+	return last.Version == localSoftwareVersion() && localOtherBinary(last.BinarySHA256)
+}
+
+// localVersionRefused is the part of localRepairRefused that needs no digest.
+func localVersionRefused(home string, last localRepairReport) bool {
 	version := localSoftwareVersion()
-	// Without a digest the report may be this copy's own.
-	if last.Version == version && last.BinarySHA256 != "" && last.BinarySHA256 != localBinarySHA256 || selfupdate.Newer(last.Version, version) {
+	if selfupdate.Newer(last.Version, version) {
 		return true
 	}
 	if !localRuntimePresent(home) {
@@ -842,7 +866,7 @@ func (a *app) repairLocalHooks(root string, art localArtifact, file localHookFil
 	}); err != nil {
 		return art, err
 	}
-	after, err := os.ReadFile(art.Path)
+	after, err := platform.ReadFile(art.Path)
 	if err != nil {
 		return art, err
 	}
@@ -1031,8 +1055,10 @@ func (a *app) cmdLocalRepair(args []string) error {
 			return nil
 		}
 	}
-	// Taken first: what is installed from here on is not covered by this attempt.
-	attempted := time.Now().UTC()
+	// Taken first: what is installed from here on is not covered by this attempt,
+	// and an update can replace the executable meanwhile.
+	attempted, digest := time.Now().UTC(), localBinarySHA256()
+	a.saveLocalDigest()
 	var failures []error
 	var runtimeErr error
 	var manual *localruntime.KeptError
@@ -1092,7 +1118,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	temporary := localTemporary()
 	last, _ := a.lastLocalRepair()
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
@@ -1301,7 +1327,7 @@ func readLocalHooks(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, usageErr("managed hook target must be a regular file at most 1 MiB")
 	}
-	return os.ReadFile(path)
+	return platform.ReadFile(path)
 }
 
 type localRepairRuntime struct {

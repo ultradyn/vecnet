@@ -421,6 +421,36 @@ func TestPrefsListSourceAndGet(t *testing.T) {
 	}
 }
 
+// A setting only a newer hub has is left out of the list, which says so on
+// stderr: stdout stays one line, or one JSON document, of what is known.
+func TestPrefsListNotesUnknownSettings(t *testing.T) {
+	s := newPrefsScript(t, "vn_operator_prefs")
+	srv := startPrefs(t, s)
+	u := prefsUser(t, prefsProfile("p", srv.URL, "vn_operator_prefs"))
+	want := map[string]string{}
+	for _, args := range [][]string{{"prefs", "list"}, {"--json", "prefs", "list"}} {
+		code, out, errs := u.run(append([]string{"--net", "p"}, args...)...)
+		if code != 0 || strings.Contains(errs, "newer vecnet") {
+			t.Fatalf("%v: exit %d\n%s\n%s", args, code, out, errs)
+		}
+		want[args[0]] = out
+	}
+
+	const open = `"preferences":[`
+	s.mu.Lock()
+	s.snap = []byte(strings.Replace(string(s.snap), open, open+`{"key":"agents.new_mode","type":"enum","value":"fast","source":"default","origin":"","default":"slow"},`, 1))
+	s.mu.Unlock()
+	for _, args := range [][]string{{"prefs", "list"}, {"--json", "prefs", "list"}} {
+		code, out, errs := u.run(append([]string{"--net", "p"}, args...)...)
+		if code != 0 || out != want[args[0]] {
+			t.Errorf("%v: exit %d, stdout changed\n%s\nwant\n%s\n%s", args, code, out, want[args[0]], errs)
+		}
+		if !strings.Contains(errs, "vecnet: 1 setting needs a newer vecnet") {
+			t.Errorf("%v: stderr has no note: %q", args, errs)
+		}
+	}
+}
+
 func TestPrefsSetDurationResetAndExitCodes(t *testing.T) {
 	s := newPrefsScript(t, "vn_operator_prefs")
 	s.rejectTen = true

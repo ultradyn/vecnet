@@ -175,9 +175,12 @@ test('a failed Load more recovers without a thread event', async () => {
  });
 });
 
-// A hub's thread list: at most 200 rows a page, the cursor naming the last one.
+// A hub's thread list, last message first: at most 200 rows a page, the cursor
+// naming the last one. A thread the list did not start with is newer than all.
 function threadHub(n) {
  const hub = { ids: Array.from({ length: n }, (_, i) => 't' + i), calls: [] };
+ const start = new Map(hub.ids.map((id, i) => [id, new Date(Date.parse('2026-11-15T01:00:00Z') - i).toISOString()]));
+ const threadRow = id => ({ ...rowOf(id), last_message_at: start.get(id) || '2026-11-15T01:00:01.000Z' });
  hub.threads = async q => {
   hub.calls.push(q);
   const from = q.cursor ? hub.ids.indexOf(q.cursor) + 1 : 0, ids = hub.ids.slice(from, from + Math.min(200, q.limit));
@@ -185,6 +188,7 @@ function threadHub(n) {
  };
  return hub;
 }
+const rowOf = id => threadRow(id);
 const loadTo = async (list, n) => { await list.load({}); while (list.state().rows.length < n) await list.more(); };
 
 test('a refresh keeps more than 200 loaded threads and swaps them in one step', async () => {
@@ -199,6 +203,25 @@ test('a refresh keeps more than 200 loaded threads and swaps them in one step', 
  hub.ids.length = 210; await list.refresh();
  assert.equal(list.state().rows.length, 210); assert.equal(list.state().next, null, 'stops where the list ends');
  list.close();
+});
+test('a thread that moves up between two pages of a refresh keeps its row', async () => {
+ for (const moved of ['t240', 't249']) {
+  const hub = threadHub(310), page = hub.threads, list = createThreadList(hub, 'me');
+  await loadTo(list, 250); hub.calls.length = 0;
+  hub.threads = async q => { const r = await page(q); if (hub.calls.length === 1) hub.ids = [moved, ...hub.ids.filter(id => id !== moved)]; return r; };
+  await list.refresh();
+  const ids = list.state().rows.map(r => r.thread.thread_id);
+  assert.equal(ids[0], moved); assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(Array.from({ length: 250 }, (_, i) => 't' + i).filter(id => !ids.includes(id)), []);
+  assert.deepEqual(hub.calls.map(q => [q.limit, q.cursor]), [[200, undefined], [50, 't199'], [200, undefined]]);
+  // Nothing moves: no third read, also when a new thread pushes the last one out.
+  hub.calls.length = 0; hub.threads = page; hub.ids.unshift('new'); await list.refresh();
+  assert.equal(hub.calls.length, 2); assert.equal(list.state().rows[0].thread.thread_id, 'new');
+  // One that is gone costs one more read, not a row that comes back.
+  hub.calls.length = 0; hub.ids = hub.ids.filter(id => id !== 't100'); await list.refresh();
+  assert.equal(hub.calls.length, 3); assert.equal(list.state().rows.some(r => r.thread.thread_id === 't100'), false);
+  list.close();
+ }
 });
 test('a refresh that fails or is replaced part way leaves the rows alone', async () => {
  const hub = threadHub(310), list = createThreadList(hub, 'me'), page = hub.threads;
@@ -350,4 +373,46 @@ test('a control that a load disables or hides gets focus back, or the status lin
   p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement, p.button('Retry'), 'a retry that fails keeps focus');
   hub.threads = threadHub(3).threads; p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement.getAttribute('role'), 'status');
  });
+});
+test('after a mouse click, focus does not move on to a control of another thread', async () => {
+ const hub = threadHub(100);
+ await threadsPage(hub.threads, async p => {
+  await p.store.settled(); document.pointer = true;
+  const onStatus = () => document.activeElement?.getAttribute('role') === 'status';
+  for (const control of ['act', 'box', 'link']) {
+   const id = hub.ids[1]; inRow(p, id)[control].focus();
+   hub.ids = hub.ids.filter(x => x !== id); await settle(p, 'threads'); assert.ok(onStatus(), control);
+  }
+  // The same control in its own row, rebuilt, is still the one that was clicked.
+  inRow(p, 't0').act.focus(); hub.threads = (page => async q => { const r = await page(q); r.threads[0].thread.message_count = 9; return r; })(hub.threads);
+  await settle(p, 'threads'); assert.ok(document.activeElement === inRow(p, 't0').act);
+  const more = p.button('Load more'); more.focus(); more.on.click({}); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(more.hidden, true); assert.ok(onStatus(), 'the last Load more');
+ });
+});
+test('a thread just archived is not archived again before the list shows it', async () => {
+ const hub = threadHub(5), sent = []; let gate = null, fail = false;
+ await threadsPage(async q => { const answer = await hub.threads(q); await gate; if (fail) throw Object.assign(Error('down'), { status: 503 }); return answer; }, async p => {
+  p.api.archiveThread = async id => { sent.push('archive ' + id); if (id === 't3') throw Error('denied'); };
+  p.api.unarchiveThread = async id => { sent.push('unarchive ' + id); };
+  await p.store.settled();
+  const turn = () => new Promise(resolve => setImmediate(resolve)), press = async id => { const { act } = inRow(p, id); act.on.click({}); act.on.click({}); await turn(); };
+  let open; gate = new Promise(resolve => { open = resolve; });
+  // A load that began before the archive does not show it.
+  p.store.invalidate('threads'); await turn();
+  await press('t1'); await press('t1'); assert.deepEqual(sent, ['archive t1']);
+  open(); gate = new Promise(resolve => { open = resolve; }); await turn(); await turn();
+  await press('t1'); assert.deepEqual(sent, ['archive t1']);
+  await press('t2'); assert.deepEqual(sent, ['archive t1', 'archive t2'], 'another thread is not held up');
+  await press('t3'); await press('t3'); assert.deepEqual(sent.slice(2), ['archive t3', 'archive t3'], 'one that failed can be tried again');
+  // Bulk: only what has not been done, and the other way round is another matter.
+  sent.length = 0; for (const id of ['t0', 't1']) tick(inRow(p, id), true);
+  p.button('Archive selected').on.click({}); p.root.querySelectorAll('button').find(b => b.textContent === 'Confirm archive selected').on.click({}); await turn();
+  assert.deepEqual(sent, ['archive t0']);
+  tick(inRow(p, 't1'), true); p.button('Unarchive selected').on.click({}); p.root.querySelectorAll('button').find(b => b.textContent === 'Confirm unarchive selected').on.click({}); await turn();
+  assert.deepEqual(sent, ['archive t0', 'unarchive t1']);
+  // Once a load has drawn, the buttons mean what they say again.
+  gate = null; open(); await p.store.settled(); sent.length = 0;
+  await press('t2'); assert.deepEqual(sent, ['archive t2']);
+ }, { query: new URLSearchParams('state=all') });
 });

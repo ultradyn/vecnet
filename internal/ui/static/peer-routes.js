@@ -233,7 +233,7 @@ export function routesSection(o) {
     const rm = confirmButton('Remove', 'Confirm remove', async () => {
       if (await run('remove', 'Could not remove the route.', () => o.api.removeRoute(r.id)) === true) {
         if (secretRoute === r.id) closeSecret(false);
-        say('Route removed. Its pending deliveries wait to be pulled.');
+        say('Route removed. Its pending deliveries go to the peer’s remaining route, or wait to be pulled if it has none.');
         refocus(null);
       }
     });

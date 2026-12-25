@@ -1,5 +1,5 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them.",
   "profiles": {
     "linux": {
       "connectors/hub-client/test/client.test.ts": {
@@ -21,7 +21,8 @@
         "seconds": 5.847
       },
       "connectors/launcher/test/codex-engine-4.test.ts": {
-        "seconds": 27.843
+        "seconds": 112,
+        "shards": 4
       },
       "connectors/launcher/test/codex-recovery.test.ts": {
         "seconds": 0.597
@@ -63,7 +64,7 @@
         "seconds": 1.824
       },
       "connectors/launcher/test/codex-engine.test.ts": {
-        "seconds": 31.782
+        "seconds": 21
       },
       "connectors/launcher/test/codex-rpc.test.ts": {
         "seconds": 0.559
@@ -103,7 +104,7 @@
         "seconds": 0.521
       },
       "connectors/launcher/test/codex-engine-2.test.ts": {
-        "seconds": 27.143
+        "seconds": 20
       },
       "connectors/launcher/test/codex-runtime-status.test.ts": {
         "seconds": 0.542
@@ -142,7 +143,8 @@
         "seconds": 0.595
       },
       "connectors/launcher/test/codex-engine-3.test.ts": {
-        "seconds": 27.025
+        "seconds": 40,
+        "shards": 2
       },
       "connectors/launcher/test/codex-protocol.test.ts": {
         "seconds": 0.517
@@ -167,6 +169,9 @@
       },
       "connectors/launcher/test/sweep.test.ts": {
         "seconds": 0.512
+      },
+      "connectors/launcher/test/codex-engine-faults.test.ts": {
+        "seconds": 18
       }
     },
     "windows": {

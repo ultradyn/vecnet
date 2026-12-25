@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/auth"
 	venv "github.com/XertroV/vecnet/internal/envelope"
@@ -950,6 +951,64 @@ func TestCapsCountTheBodyAsSent(t *testing.T) {
 		`"job_request":{"version":1,"job_key":"j1","operation":"build.run","instructions":"go","input":{"k":"%s"}}}`, b, strings.Repeat("<", 6000))
 	if res := verbatimResult(t, env, aSecret, "vecnet_send", job); res.IsError {
 		t.Fatalf("job_request: %s", res.StructuredContent)
+	}
+}
+
+// job_request.input reaches a result as the sending peer wrote it. Text that a
+// strict JSON decoder refuses would cost the reader the whole page and its
+// next_cursor, so it is replaced, in both eras.
+func TestInboxReplacesMalformedJobText(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSecret := env.NewPeer("session", "a1")
+	for i, tc := range []struct{ name, sent, want string }{
+		{"invalid UTF-8", "{\"a\":\"x\xffy\",\"n\":12345678901234567890.10}", "{\"a\":\"x\ufffdy\",\"n\":12345678901234567890.10}"},
+		{"in a key", "{\"a\xc3\":1}", "{\"a\ufffd\":1}"},
+		{"lone surrogate", `{"a":"x\ud800y"}`, "{\"a\":\"x\ufffdy\"}"},
+		{"lone low surrogate", `{"a":"x\uDC00y"}`, "{\"a\":\"x\ufffdy\"}"},
+		{"surrogate pair", `{"a":"\ud83d\ude00"}`, `{"a":"😀"}`},
+		{"no escape", `{"a":"\\ud800"}`, `{"a":"\\ud800"}`},
+	} {
+		// One reader each: a page is repaired as a whole.
+		b, bSecret := env.NewPeer("session", fmt.Sprintf("b%d", i))
+		args := fmt.Sprintf(`{"idempotency_key":"k%d","recipients":[%q],"priority":"hold","content":{"text":"x"},`+
+			`"job_request":{"version":1,"job_key":"j%d","operation":"build.run","instructions":"go","input":%s}}`, i, b, i, tc.sent)
+		if res := verbatimResult(t, env, aSecret, "vecnet_send", args); res.IsError {
+			t.Fatalf("%s: vecnet_send: %s", tc.name, res.StructuredContent)
+		}
+		for _, era := range []string{mcpserver.ProtoCurrent, mcpserver.ProtoLegacy} {
+			raw := mcpCallRaw(t, env, bSecret, mcpEraHeaders(t, env, bSecret, era), "tools/call", map[string]any{"name": "vecnet_inbox", "arguments": map[string]any{"limit": 200}})
+			if !utf8.Valid(raw) {
+				t.Errorf("%s %s: the answer is not UTF-8", era, tc.name)
+			}
+			var res toolResult
+			if err := json.Unmarshal(decodeRPC(t, raw).Result, &res); err != nil || len(res.Content) != 1 {
+				t.Fatalf("%s %s: %v %s", era, tc.name, err, raw)
+			}
+			for part, doc := range map[string][]byte{"structuredContent": res.StructuredContent, "text": []byte(res.Content[0].Text)} {
+				var page struct {
+					Events []struct {
+						Type string
+						Data struct {
+							Message struct {
+								JobRequest struct{ Input json.RawMessage } `json:"job_request"`
+							}
+						}
+					}
+				}
+				if err := json.Unmarshal(doc, &page); err != nil {
+					t.Fatal(err)
+				}
+				var got string
+				for _, ev := range page.Events {
+					if ev.Type == "delivery" {
+						got = string(ev.Data.Message.JobRequest.Input)
+					}
+				}
+				if got != tc.want {
+					t.Errorf("%s %s: input in %s = %q, want %q", era, tc.name, part, got, tc.want)
+				}
+			}
+		}
 	}
 }
 

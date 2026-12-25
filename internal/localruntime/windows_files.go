@@ -128,6 +128,11 @@ func mkdirSafe(home, path string, mode fs.FileMode) error {
 	return checkPath(home, path)
 }
 func atomicWrite(path string, b []byte, mode fs.FileMode) error {
+	return atomicWriteIf(path, b, mode, nil)
+}
+
+// atomicWriteIf is atomicWrite with a check for platform.ReplaceIf.
+func atomicWriteIf(path string, b []byte, mode fs.FileMode, check func() error) error {
 	if e := platform.CheckPath(path, false, true); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
@@ -156,7 +161,7 @@ func atomicWrite(path string, b []byte, mode fs.FileMode) error {
 	if ce != nil {
 		return ce
 	}
-	if e = platform.Replace(tmp, path); e != nil {
+	if e = platform.ReplaceIf(tmp, path, platform.BusyLimit, check); e != nil {
 		return e
 	}
 	return platform.SyncDir(dir)

@@ -1282,3 +1282,33 @@ func TestWindowsOpenFileInOldRelease(t *testing.T) {
 		t.Fatalf("releases %v", got)
 	}
 }
+
+// The wait for a program that has the task definition open ends in a refusal
+// when that program changed it.
+func TestWindowsDefinitionEditedWhileWaitingIsKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "delivery-task.json")
+	if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := atomicWrite(path, []byte("ours"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	editor, e := os.OpenFile(path, os.O_RDWR, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer editor.Close()
+	saved := platform.BusySleep
+	t.Cleanup(func() { platform.BusySleep = saved })
+	platform.BusySleep = func(time.Duration) {
+		_, _ = editor.WriteAt([]byte("mine"), 0)
+		editor.Close()
+	}
+	changed := errors.New("changed")
+	if e = atomicWriteIf(path, []byte("next"), 0600, platform.Unchanged(path, []byte("ours"), true, changed)); e != changed {
+		t.Errorf("error %v", e)
+	}
+	if b, e := os.ReadFile(path); e != nil || string(b) != "mine" {
+		t.Errorf("the edit is gone: %q %v", b, e)
+	}
+}
