@@ -256,6 +256,15 @@ test('cleanup refuses a branch checked out in another worktree', async t => {
   await access(join(h.ws,h.spec.jobId)); await access(elsewhere);
 });
 
+test('cleanup knows the worktree by its record when its .git is a link to it, which Git does not remove', { skip: process.platform === 'win32' ? 'Windows lets no user make such a link' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)), dotGit=join(ws,'.git'); await h.ended();
+  const own=await h.git('-C',ws,'rev-parse','--absolute-git-dir'), file=await readFile(dotGit); await rm(dotGit); await symlink(own,dotGit); assert.equal(await h.git('-C',ws,'rev-parse','--git-dir'),'.git');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws}); await access(join(ws,'file'));
+  const elsewhere=join(h.root,'elsewhere'); await h.git('worktree','add','--force',elsewhere,'launch/job_test');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_checked_out_elsewhere'}); await h.git('worktree','remove',elsewhere);
+  await rm(dotGit); await writeFile(dotGit,file); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
 test('cleanup does not look into the other worktrees, of which one can lie on a mount that hangs, and still knows their branches', async t => {
   const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), exec=h.ctx.exec; await h.ended();
   await h.git('worktree','add','--detach',join(h.root,'loose')); await h.git('worktree','add','-b','side',join(h.root,'side'));

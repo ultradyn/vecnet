@@ -149,7 +149,7 @@ class PaseoBackend implements Backend {
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
       // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
-      const own = basename(await git(['rev-parse', '--git-dir'])), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
+      const own = basename(await realpath(resolve(ws, await git(['rev-parse', '--git-dir'])))), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
       for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {
         // Fails when that one is on no branch.
         if (await git(['symbolic-ref', '--quiet', `${other}/HEAD`]).catch(() => '') === `refs/heads/${branch}`) return { removed: false, reason: 'branch_checked_out_elsewhere' };
