@@ -236,9 +236,10 @@ remove state files to hide duplicates. `hook rebind`'s next-hook window is not a
 Codex recovery mechanism.
 
 A send that Codex accepted stays claimed until the connector records its
-exact-thread receipt, and only the binding that made the claim can record it. If
-that binding ends first, through `codex unbind` or a handoff, nothing releases the
-claim: not a new binding, `codex status` or reading the inbox. A profile that then
+exact-thread receipt. If the binding that made the claim ends first, through
+`codex unbind` or a handoff, only the connector can still record it, once the same
+Codex thread has a binding again and shows the message. `codex status` or reading the
+inbox does not release the claim. A profile that then
 moves to Claude Code, agy or pi stays paused, and its hook says on stderr that
 `profile P is paused: delivery dly_… is still claimed for Codex`. To end the pause,
 check with `vecnet codex bindings` that the profile is no longer bound, then move

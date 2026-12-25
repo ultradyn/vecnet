@@ -35,6 +35,10 @@ const matchesOwner = () => {
 if (argv.includes('codex') && argv.includes('verify')) {
   if (!matchesOwner() || plan.verifyFailure || existsSync(identityLost)) process.exitCode = 1;
   else console.log(JSON.stringify({ verified: true }));
+} else if (argv.includes('codex') && argv.includes('settle') && argv.includes('--ended')) {
+  // Like Go: the binding is gone from the file, and only its accepted claim proves it.
+  if (read().settleFailure || read().owner.generation === flag('--expect-generation')) process.exitCode = 1;
+  else if (!accepted()[flag('--claim')]) console.log(JSON.stringify({ unproven: true }));
 } else if (argv.includes('codex') && (argv.includes('guard') || argv.includes('settle'))) {
   // Serialize independently spawned CLI processes, as the Go binding lock does.
   while (true) {

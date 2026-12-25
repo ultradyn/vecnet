@@ -141,7 +141,11 @@ to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
   (`VECNET_CODEX_MAX_BINDINGS`, 1–32). Memory-only launcher registration cannot
   bypass the private authority or bind a second owner to the same recipient.
 - Restart reloads the authority and recovers durable original-owner records.
-  Unknown records remain quarantined. A config credential rotation retaining the
+  Unknown records remain quarantined. A send that Codex accepted from an earlier
+  binding of the thread does not stop the new binding: it is not sent again, its
+  receipt is recorded for the binding that sent it, and until then `codex status`
+  lists it. This needs a connector that already ran under the earlier binding with this
+  version. A config credential rotation retaining the
   authenticated identity does not transfer ownership; identity replacement stops
   delivery and requires deliberate repair.
 - Each context entry is capped at 1000 bytes, eight per batch. `hold` never rides

@@ -86,6 +86,34 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	return b, nil
 }
 
+// codexEndedOwner is a binding that was removed or replaced, as its connector
+// recorded it. It owns nothing any more: the caller may only record a receipt
+// for the accepted claim that it left behind.
+func (a *app) codexEndedOwner(o opts) (codexBinding, error) {
+	var none codexBinding
+	if a.namedProfile() == "" || !codexThreadID.MatchString(o.str("thread")) || !codexGeneration.MatchString(o.str("expect-generation")) || !filepath.IsAbs(o.str("codex-home")) || !hookID.MatchString(o.str("expect-caller")) {
+		return none, usageErr("incomplete owner of an ended Codex binding")
+	}
+	path, err := codexBindingsPath(a.getenv)
+	if err != nil {
+		return none, err
+	}
+	file, err := readCodexAuthority(path)
+	if err != nil {
+		return none, err
+	}
+	for _, b := range file.Bindings {
+		if b.Generation == o.str("expect-generation") {
+			return none, usageErr("this Codex binding has not ended; settle without --ended")
+		}
+	}
+	config, err := configPath(a.getenv)
+	if err != nil {
+		return none, err
+	}
+	return codexBinding{ConfigPath: codexResolvedPath(config), Generation: o.str("expect-generation"), Profile: a.namedProfile(), As: a.as, Hub: normalizeHub(o.str("expect-hub")), Caller: o.str("expect-caller"), CodexHome: o.str("codex-home"), ThreadID: o.str("thread")}, nil
+}
+
 func (a *app) lockCodexOwner() (string, func(), error) {
 	path, err := codexBindingsPath(a.getenv)
 	if err != nil {
@@ -255,7 +283,7 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 // survives a lost response or connector crash; an ambiguous send blocks handoff
 // until exact-thread receipt recovery settles it. EOF is deliberately ambiguous.
 func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool) error {
-	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag, "unmarked": boolFlag})
+	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag, "unmarked": boolFlag, "ended": boolFlag})
 	if err != nil {
 		return err
 	}
@@ -272,6 +300,10 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 	if o.has("unmarked") && !receipt {
 		return usageErr("--unmarked settles a claim that has no send mark by its receipt; pass --receipt-key and --delivery-ids")
 	}
+	ended := o.has("ended")
+	if ended && (!receipt || o.has("unmarked")) {
+		return usageErr("--ended settles an accepted send of a removed binding by its receipt; pass --receipt-key and --delivery-ids")
+	}
 	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 	defer cancel()
 	worker := *a
@@ -282,7 +314,11 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 		return err
 	}
 	defer unlock()
-	b, err := worker.codexOwner(o, nowTime(), settle)
+	owner := func() (codexBinding, error) { return worker.codexOwner(o, nowTime(), settle) }
+	if ended {
+		owner = func() (codexBinding, error) { return worker.codexEndedOwner(o) }
+	}
+	b, err := owner()
 	if err != nil {
 		return err
 	}
@@ -297,7 +333,7 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 	if normalizeHub(c.base) != b.Hub || caller != b.Caller {
 		return usageErr("Codex identity changed")
 	}
-	if _, err := worker.codexOwner(o, nowTime(), settle); err != nil {
+	if _, err := owner(); err != nil {
 		return err
 	}
 	pendingPath := codexPendingPath(path, b)
@@ -321,6 +357,9 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 		}
 		if receipt {
 			if err := worker.codexRecordReceipt(b, o.str("claim"), o.str("receipt-key"), o.str("delivery-ids"), missing && !o.has("unmarked")); err != nil {
+				if ended && errors.As(err, new(codexUnprovenReceipt)) {
+					return hookWrite(ctx, a.stdout, []byte("{\"unproven\":true}\n"))
+				}
 				return err
 			}
 		} else if o.str("outcome") == "accepted" {

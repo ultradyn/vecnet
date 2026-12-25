@@ -1484,3 +1484,99 @@ test('ambiguous delivery reports stalled readiness but retains receipt subscript
   h.fake.recordLater(h.rows()[0].key, h.clock.now()); await h.tick();
   assert.deepEqual(h.engine.liveness(), { live: true });
 });
+
+// What unbind and bind do: Go hands back every claim that is not accepted, and the
+// thread gets a binding with a new generation.
+async function rebind(h: RecoveryHarness, change: Partial<RecoveryHarness['binding']> = {}) {
+  await h.engine.stop();
+  const claims = JSON.parse(readFileSync(h.plan.claims, 'utf8')), done = existsSync(h.plan.claims + '.accepted') ? JSON.parse(readFileSync(h.plan.claims + '.accepted', 'utf8')) : {};
+  writeFileSync(h.plan.claims, JSON.stringify(Object.fromEntries(Object.entries(claims).filter(([claim]) => done[claim]))));
+  Object.assign(h.binding, { generation: 'b'.repeat(32), createdAt: h.clock.now(), ...change });
+  h.plan.owner = ownerOf(h.binding); h.save();
+}
+const endedSettles = (h: RecoveryHarness) => h.records().filter(r => !r.ack && r.argv.includes('--ended'));
+const quarantines = (h: RecoveryHarness) => h.log.entries.filter(e => e.msg === 'codex_recovery_quarantined').length;
+
+for (const receipt of ['later', 'before the new binding'] as const) test(`an accepted send whose receipt comes ${receipt} does not disable the next binding`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), old = ownerOf(h.binding);
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  assert.equal(sent.state, 'pending');
+  await rebind(h);
+  if (receipt !== 'later') h.fake.recordLater(sent.key, h.clock.now());
+  h.clock.advance(1); await h.restart(); await connected(h, 5);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(quarantines(h), 0);
+  if (receipt === 'later') {
+    assert.deepEqual(h.engine.setAside(), ['w1']); assert.equal(endedSettles(h).length, 0);
+    await h.restart(); assert.deepEqual(h.engine.setAside(), ['w1'], 'a restart keeps the record');
+  }
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+  if (receipt === 'later') { h.fake.recordLater(sent.key, h.clock.now()); h.clock.advance(1); await connected(h, 5); }
+  assert.equal(endedSettles(h).length, 1);
+  const { argv } = endedSettles(h)[0], flag = (name: string) => argv[argv.indexOf(name) + 1];
+  assert.deepEqual([flag('--expect-generation'), flag('--claim'), flag('--receipt-key'), flag('--delivery-ids')], [old.generation, sent.claim, sent.key, 'w1']);
+  assert.deepEqual(h.engine.setAside(), []); assert.equal(h.kv.get('inflight:' + sent.key), undefined);
+});
+
+test('an accepted send of another profile does not disable the next binding of its thread', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  await rebind(h, { profile: 'other', caller: 'peer_other' });
+  h.fake.recordLater(sent.key, h.clock.now()); h.clock.advance(1); await h.restart(); await connected(h, 5);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(endedSettles(h).length, 1); assert.equal(endedSettles(h)[0].argv[1], 'test', 'settled as the profile that sent it');
+});
+
+test('a receipt that Go cannot record yet for an ended binding is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  await rebind(h); beside(h, { settleFailure: true });
+  h.fake.recordLater(sent.key, h.clock.now()); h.clock.advance(1); await h.restart(); await connected(h, 5);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(h.engine.setAside(), ['w1']);
+  beside(h, {}); await connected(h, 65);
+  assert.deepEqual(h.engine.setAside(), []); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
+// Codex took the message although it answered with an error, and Go could not settle
+// it before the binding ended. unbind then hands the claim back.
+for (const batch of ['alone', 'with a new wake'] as const) test(`a found message that unbind handed back is not sent again, ${batch}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) beside(h, { guardFailure: 'refuse', settleFailure: true });
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(h.rows()[0].state, 'pending');
+  await rebind(h); beside(h, {});
+  if (batch !== 'alone') h.plan.items.push({ id: 'w2', priority: 'wake' });
+  await h.restart(); await connected(h, 20);
+  assert.deepEqual(sentIds(h), batch === 'alone' ? ['vecnet_w1'] : ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(h.engine.setAside(), []); assert.equal(h.rows().length, 0);
+  assert.deepEqual(Object.values(claimReservations(h)).flat().sort(), batch === 'alone' ? ['w1'] : ['w1', 'w2'], 'Go has a receipt for the whole claim');
+});
+
+// None of these reached Codex, and Go has the claims back.
+test('unsent rows of an ended binding are dropped, and the new one sends their wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.plan.releaseFailure = true; h.save(); h.fake.failNext('turn/steer', { code: -32603, message: 'internal error' }); await h.wake();
+  assert.equal(h.kv.keys('releasing:').length, 1);
+  await rebind(h); h.kv.set('claiming:lost', JSON.stringify({ owner: { ...ownerOf(h.binding), generation: 'a'.repeat(32) }, threadId, at: 0 }));
+  h.plan.releaseFailure = false; h.save(); const sends = h.sends().length;
+  await h.restart(); await connected(h, 10);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, sends + 1);
+  assert.deepEqual(h.kv.keys().filter(key => /^(?:inflight|claiming|releasing):/.test(key)), []);
+});
+
+test('an authority file that cannot be read still quarantines the row of an earlier generation', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  await rebind(h);
+  const path = join(dirname(h.plan.trace), '.local', 'state', 'vecnet', 'codex', 'bindings.json'), good = readFileSync(path, 'utf8');
+  writeFileSync(path, '{'); await h.relaunch(); await eventually(() => h.engine.state() === 'ready'); await h.sync();
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.ok(h.kv.get('inflight:' + sent.key));
+  await h.engine.stop(); writeFileSync(path, good); await h.restart();
+  assert.deepEqual(h.engine.liveness(), { live: true });
+});

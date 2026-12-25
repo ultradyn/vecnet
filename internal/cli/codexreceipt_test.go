@@ -164,3 +164,82 @@ func TestCodexUnmarkedReceiptRespectsAnotherSendsMark(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errs)
 	}
 }
+
+// An accepted send outlives its binding. The claim that unbind keeps is the proof
+// with which its receipt can still be recorded.
+func TestCodexReceiptOfAnEndedBinding(t *testing.T) {
+	for _, next := range []string{"unbound", "bound again"} {
+		t.Run(next, func(t *testing.T) {
+			f := newBindFixture(t)
+			f.bind("p", bindT1)
+			path := f.seedGuardClaim("send1")
+			b := receiptOwner(t, f)
+			flags := append([]string{"--ended", "--outcome", "accepted", "--receipt-key", codexReceiptKey(b, []string{"dly_claim"}), "--delivery-ids", "dly_claim"}, f.guardFlags("send1")...)
+			f.ok(append([]string{"guard"}, f.guardFlags("send1")...)...)
+			f.ok(append([]string{"settle", "--outcome", "accepted"}, f.guardFlags("send1")...)...)
+			f.rejected("has not ended", append([]string{"settle"}, flags...)...)
+			f.ok("unbind")
+			if next == "bound again" {
+				f.bind("p", bindT1)
+			}
+			before, _ := os.ReadFile(path)
+			f.peer.Store("peer_replaced")
+			if code, _, _ := f.run(append([]string{"settle"}, flags...)...); code == 0 {
+				t.Fatal("another peer recorded the receipt")
+			}
+			f.peer.Store("peer_A")
+			otherClaim := append([]string{}, flags...)
+			otherClaim[len(otherClaim)-3] = "send2"
+			if out := f.ok(append([]string{"settle"}, otherClaim...)...); !strings.Contains(out, `"unproven":true`) {
+				t.Fatalf("another claim: %s", out)
+			}
+			if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+				t.Fatal("a refused receipt changed the state")
+			}
+			for range 2 { // The answer can be lost.
+				if out := f.ok(append([]string{"settle"}, flags...)...); strings.Contains(out, "unproven") {
+					t.Fatal(out)
+				}
+			}
+			if s := readHookState(t, path); len(s.Claims) != 0 || !slices.Contains(s.Displayed, "dly_claim") {
+				t.Fatalf("receipt not recorded: %+v", s)
+			}
+		})
+	}
+}
+
+// unbind hands back a claim that has no send mark. Go then knows of no send.
+func TestCodexReceiptOfAnEndedBindingNeedsItsClaim(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	path := f.seedGuardClaim("send1")
+	b := receiptOwner(t, f)
+	flags := append([]string{"settle", "--ended", "--outcome", "accepted", "--receipt-key", codexReceiptKey(b, []string{"dly_claim"}), "--delivery-ids", "dly_claim"}, f.guardFlags("send1")...)
+	f.ok("unbind")
+	before, _ := os.ReadFile(path)
+	if out := f.ok(flags...); !strings.Contains(out, `"unproven":true`) {
+		t.Fatal(out)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("an unproven receipt changed the state")
+	}
+}
+
+func TestCodexStatusShowsSetAsideMessages(t *testing.T) {
+	f := newBindFixture(t)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	raw, err := os.ReadFile(f.path + ".status.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte(`"state":"ready"`), []byte(`"state":"ready","set_aside":["dly_1","dly_2"]`), 1)
+	if err := cliFixtureWriteFile(f.path+".status.json", raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := setupStatus(t, f)
+	if err != nil || !strings.Contains(out, "delivery ready") || !strings.Contains(out, "dly_1, dly_2") {
+		t.Fatalf("%s %v", out, err)
+	}
+}

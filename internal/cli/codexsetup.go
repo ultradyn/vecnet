@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -186,6 +187,7 @@ type codexConnectorStatus struct {
 			Live   bool   `json:"live"`
 			Reason string `json:"reason"`
 		} `json:"liveness"`
+		SetAside []string `json:"set_aside"`
 	} `json:"bindings"`
 }
 
@@ -294,12 +296,16 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		return "unavailable", "connector status is stale"
 	}
 	matches := 0
+	var aside []string
 	delivery, reason := "unavailable", "connector has not reported this exact owner generation"
 	for _, row := range status.Bindings {
 		if row.ConfigPath != b.ConfigPath || row.Profile != b.Profile || row.As != b.As || row.CodexHome != b.CodexHome || row.ThreadID != b.ThreadID || row.Generation != b.Generation {
 			continue
 		}
 		matches++
+		for _, id := range row.SetAside {
+			aside = append(aside, hookSafeID(id))
+		}
 		switch {
 		case row.State == "unsupported" || row.State == "refused_version":
 			delivery, reason = "unsupported", "connector reports an unsupported host/version"
@@ -317,6 +323,9 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 	}
 	if matches > 1 {
 		return "unavailable", "conflicting connector status rows"
+	}
+	if len(aside) > 0 {
+		reason += "; an earlier binding sent these messages and Codex has not confirmed them, so they are not sent again (read them with `vecnet --net " + hookShellWord(b.Profile) + " inbox`): " + strings.Join(aside, ", ")
 	}
 	return delivery, reason
 }

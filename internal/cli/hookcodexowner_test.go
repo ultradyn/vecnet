@@ -98,8 +98,9 @@ func TestCodexLegacyHookCorruptAuthorityFailsClosed(t *testing.T) {
 }
 
 // A send Codex accepted keeps its claim when the profile is unbound before
-// the receipt arrives. Nothing can settle that claim any more, so the hook
-// must not promise a command that does: the way out is in the Codex guide.
+// the receipt arrives. Only a new binding of the same Codex thread can settle
+// that claim, so the hook must not promise a command that does: the way out is in
+// the Codex guide.
 func TestHookClaimLeftByCodexPointsAtTheGuide(t *testing.T) {
 	f := newBindFixture(t)
 	f.env["VECNET_LOCAL_MAINTENANCE"] = "0"
