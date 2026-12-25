@@ -365,6 +365,7 @@ func TestSendRefusedThenAConnectionThatClosed(t *testing.T) {
 		go srv.Serve(dialled)
 		defer srv.Close()
 		var kept net.Conn
+		closed := false
 		transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
 			client, server := net.Pipe()
 			kept = server
@@ -374,9 +375,11 @@ func TestSendRefusedThenAConnectionThatClosed(t *testing.T) {
 		defer transport.CloseIdleConnections()
 		old := http.DefaultTransport
 		// The connection of the request before goes back to the pool first, so
-		// there is only one.
+		// there is only one. It closes once: an attempt too many gets through and
+		// is counted.
 		http.DefaultTransport = beforeRequest{onConnection{transport, func() {
-			if posts.Load() > 0 {
+			if posts.Load() > 0 && !closed {
+				closed = true
 				kept.Close()
 				synctest.Wait()
 			}
