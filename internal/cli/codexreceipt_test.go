@@ -325,21 +325,33 @@ func TestCodexReceiptOfAnEndedBindingNeedsAnAcceptedClaim(t *testing.T) {
 	}
 }
 
+// The connector lists only the ids. The earlier binding of the thread can have been of
+// another profile, so the inbox of this one is only a guess.
 func TestCodexStatusShowsSetAsideMessages(t *testing.T) {
-	f := newBindFixture(t)
-	f.env["CODEX_THREAD_ID"] = bindT1
-	f.bind("p", bindT1)
-	writeSetupStatus(t, f)
-	raw, err := os.ReadFile(f.path + ".status.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw = bytes.Replace(raw, []byte(`"state":"ready"`), []byte(`"state":"ready","set_aside":["dly_1","dly_2"]`), 1)
-	if err := cliFixtureWriteFile(f.path+".status.json", raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	out, err := setupStatus(t, f)
-	if err != nil || !strings.Contains(out, "delivery ready") || !strings.Contains(out, "dly_1, dly_2") {
-		t.Fatalf("%s %v", out, err)
+	for as, inbox := range map[string]string{"": "`vecnet --net p inbox`", "peer_scoped": "`vecnet --net p --as peer_scoped inbox`"} {
+		t.Run("as "+as, func(t *testing.T) {
+			f := newBindFixture(t)
+			f.env["CODEX_THREAD_ID"] = bindT1
+			var global []string
+			if as != "" {
+				global = []string{"--as", as}
+			}
+			f.ok(append(global, "bind", "--thread", bindT1)...)
+			writeSetupStatus(t, f)
+			raw, err := os.ReadFile(f.path + ".status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = bytes.Replace(raw, []byte(`"state":"ready"`), []byte(`"state":"ready","set_aside":["dly_1","dly_2"]`), 1)
+			if err := cliFixtureWriteFile(f.path+".status.json", raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			out := f.ok(append(global, "status")...)
+			for _, want := range []string{"delivery ready", "of an earlier binding of this thread", "the profile that was bound then", "if it was this one, with " + inbox, "dly_1, dly_2"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s: no %q", out, want)
+				}
+			}
+		})
 	}
 }
