@@ -495,3 +495,11 @@ Committed Grok policy and deliberate stored overrides in List and Policy, includ
 - [prefs-policy-grok-stored-phone](prefs-policy-grok-stored-phone.png)
 - [prefs-policy-ttl-flags-desk](prefs-policy-ttl-flags-desk.png)
 - [prefs-policy-ttl-flags-phone](prefs-policy-ttl-flags-phone.png)
+
+## Hosts (`scripts/ui/hosts.mjs`)
+
+`just ui-shots` makes these three. They are not in Git ([why](../../../EVIDENCE.md)), so the links work only beside a capture.
+
+- [hosts-dark.png](hosts-dark.png) — Three machines: one with a cut list, children indented under their parent down to the deepest step, a long path and title and markup shown as text; one offline; one with a single session.
+- [hosts-light.png](hosts-light.png) — The same machines in the light theme.
+- [hosts-phone.png](hosts-phone.png) — The same machines at 390 px: each table scrolls sideways in its own box, the page does not.
