@@ -421,6 +421,8 @@ export default definePlugin<CodexConfig>({
         const clientId = this.o.tag + '-initial';
         if (!this.o.initialSending) await this.ensure();
         else if (await this.takenBy(clientId)) { this.initialDone(); return; }
+        // A settle or cancel does not wait for this lookup, and nothing may run after it.
+        if (this.o.settled || this.closed.signal.aborted) return;
         this.o.initialSending = true; save(this.o);
         const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });

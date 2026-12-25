@@ -712,6 +712,20 @@ test('a session goes on without launch instructions that stay unconfirmed, and n
   assert.equal(f.methods('turn/start').length, 1);
 });
 
+for (const how of ['settle', 'settleOwned'] as const) {
+  test(`launch instructions are not sent again behind a ${how} that ends the session while they are looked up`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), backend = await f.create();
+    f.daemon.failNext('turn/start', 'drop'); await assert.rejects(backend.launch(f.spec(), f.hooks));
+    const restarted = await f.create(), ref = await restarted.findByTag(f.spec().tag); assert.ok(ref);
+    const attached = await restarted.reattach(ref, f.hooks); if (attached.found === 'none') throw new Error('missing thread');
+    const read = f.daemon.holdNextResponse('thread/read'), next = attached.handle.turns()[Symbol.asyncIterator]().next(); await read.received;
+    if (how === 'settle') await attached.handle.settle('cancel'); else await restarted.settleOwned!(ref, 'cancel');
+    read.release(); assert.deepEqual(await next, { done: true, value: undefined });
+    assert.equal(f.methods('thread/archive').length, 1); assert.equal(f.methods('turn/start').length, 1);
+    assert.equal(f.owned().settled, true);
+  });
+}
+
 test('a launch goes on when the connection drops right behind the thread/start reply', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   f.daemon.nextResponse('thread/start', result => { setImmediate(() => f.daemon.disconnect()); return result; });
