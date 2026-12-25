@@ -549,6 +549,7 @@ function queryAll(root, selector) {
 function installDom() {
   const prev = globalThis.document;
   const prevLoc = globalThis.location;
+  const prevObserver = globalThis.MutationObserver;
   const body = new DomEl('body');
     domDoc = {
     body,
@@ -558,6 +559,8 @@ function installDom() {
     querySelector: sel => queryAll(body, sel)[0] || null,
     querySelectorAll: sel => queryAll(body, sel),
     getElementById: id => queryAll(body, '#' + id)[0] || null,
+    toggles: new Set(),
+    addEventListener(type, fn) { if (type === 'toggle') this.toggles.add(fn); },
     // copyText's plain-http fallback. A secure clipboard is not available here.
     // As in a browser, it copies the focused field and answers true even when
     // there is none.
@@ -569,8 +572,11 @@ function installDom() {
   };
   globalThis.document = domDoc;
   globalThis.location = { origin: 'http://127.0.0.1:9' };
+  // What it would report is for the browser (scripts/ui/shell.mjs).
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
   return () => {
     closeInvite();
+    globalThis.MutationObserver = prevObserver;
     globalThis.document = prev;
     globalThis.location = prevLoc;
     domDoc = null;
@@ -1238,6 +1244,28 @@ test('a toast after a dialog took the last one away with it is still shown', asy
     next.close();
     assert.equal(el.parent, domDoc.body);
     assert.equal(el.textContent, '');
+  } finally { restore(); }
+});
+
+test('a dialog that opens while a toast shows takes it in', async () => {
+  const { dialog, restore } = await openDialog({ agentKinds: () => Promise.resolve({ kinds: catalogue }) });
+  try {
+    dialog.close();
+    const el = domDoc.createElement('div');
+    el.id = 'toast';
+    domDoc.body.append(el);
+    toast('Not saved');
+    assert.equal(el.parent, domDoc.body);
+    const next = domDoc.createElement('dialog');
+    domDoc.body.append(next);
+    next.showModal();
+    // The browser says so a task later.
+    for (const opened of domDoc.toggles) opened({ target: next });
+    assert.equal(el.parent, next, 'the message is under the dialog');
+    assert.equal(el.className, 'on');
+    assert.equal(el.textContent, 'Not saved');
+    next.close();
+    assert.equal(el.parent, domDoc.body);
   } finally { restore(); }
 });
 

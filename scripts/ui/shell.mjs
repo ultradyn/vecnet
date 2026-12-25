@@ -91,6 +91,32 @@ try {
         await p.locator('#toast:not(.on)').waitFor({ state: 'attached' });
       }
     });
+    await regression('a toast on the page goes into a dialog that opens, and comes back from one that is removed', true, async p => {
+      await p.locator('#conn.live').waitFor();
+      // One step in the page, as the toast has only six seconds. A dialog that
+      // leaves the page without close() sends no close event.
+      const got = await p.evaluate(async () => {
+        const { toast } = await import('./dom.js'), el = document.getElementById('toast'), dialog = document.createElement('dialog');
+        const tasks = () => new Promise(r => setTimeout(r, 50));
+        const state = () => { const r = el.getBoundingClientRect(); return { on: el.classList.contains('on'), text: el.textContent, hit: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el, popover: el.hasAttribute('popover'), focus: document.activeElement.id }; };
+        dialog.append(document.createElement('button'), document.createElement('input'));
+        dialog.lastChild.id = 'typed';
+        document.body.append(dialog);
+        toast('Not saved', true);
+        await Promise.all(el.getAnimations().map(a => a.finished));
+        dialog.showModal();
+        dialog.lastChild.focus();
+        await tasks();
+        const over = state();
+        dialog.remove();
+        await tasks();
+        return { over, after: state() };
+      });
+      const { over, after } = got;
+      assert(over.on && over.hit && over.popover && over.text === 'Not saved', 'a dialog opened over the toast: ' + JSON.stringify(got));
+      assert(over.focus === 'typed', 'the toast took the focus: ' + JSON.stringify(got));
+      assert(after.on && after.hit && !after.popover && after.text === 'Not saved', 'the toast went away with a dialog that was removed: ' + JSON.stringify(got));
+    });
     await regression('sign-out forgets drafts after unmount', true, async (p, q) => {
       await p.locator('#conn.live').waitFor();
       await p.evaluate(id => { location.hash = '#thread/' + id; }, demo.threads.hark);

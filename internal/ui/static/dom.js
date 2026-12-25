@@ -60,19 +60,23 @@ const topDialog = () => [...document.querySelectorAll('dialog[open]')].pop();
 // An open modal dialog leaves the rest of the page inert: under its backdrop
 // and not read out. So the toast sits inside it, and is a popover there, as a
 // dialog may clip or filter what it holds. It is back on the page a task after
-// the dialog closes. seatToast answers whether it moved.
-let toastEl = null, toastTimer = 0;
+// the dialog closes, or leaves the page without closing, which sends no event.
+// seatToast answers whether it moved.
+let toastEl = null, toastTimer = 0, removal = null;
 const reseat = () => { seatToast(toastEl); };
 function seatToast(el) {
   const dialog = topDialog(), host = dialog || document.body;
   if (el.parentNode === host) return false;
   if (!el.classList.contains('on')) el.textContent = '';
+  if (removal) removal.disconnect();
   el.removeAttribute('popover');
   host.append(el);
   if (dialog) {
     el.setAttribute('popover', 'manual');
     if (el.showPopover) el.showPopover();
     dialog.addEventListener('close', reseat);
+    removal = new MutationObserver(reseat);
+    removal.observe(dialog.parentNode, { childList: true });
   }
   return true;
 }
@@ -89,6 +93,8 @@ export function toast(msg, bad) {
     toastTimer = setTimeout(() => { el.className = bad ? 'bad' : ''; }, bad ? 6000 : 2500);
   };
   clearTimeout(toastTimer);
+  // A dialog that opens later takes the toast in.
+  document.addEventListener('toggle', reseat, true);
   if (!seatToast(el)) { say(); return; }
   el.textContent = '';
   el.className = '';

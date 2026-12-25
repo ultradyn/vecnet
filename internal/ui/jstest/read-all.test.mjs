@@ -16,7 +16,7 @@ function world(t, run, onDone) {
   const previous = globalThis.document, toast = new ButtonEl('div'), invalidated = [];
   const body = new ButtonEl('body');
   body.append(toast);
-  globalThis.document = { body, createElement: tag => new ButtonEl(tag), getElementById: () => toast, querySelectorAll: () => [] };
+  globalThis.document = { body, createElement: tag => new ButtonEl(tag), getElementById: () => toast, querySelectorAll: () => [], addEventListener() {} };
   t.after(() => { globalThis.document = previous; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const btn = readAllButton({ markAllRead: run }, { invalidate: tag => invalidated.push(tag) }, {
