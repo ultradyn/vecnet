@@ -56,7 +56,7 @@ func historyStatus(p RetentionPolicy, a historyActivation) HistoryRetentionStatu
 }
 func (h *Hub) refreshHistoryRetentionStatus(ctx context.Context) error {
 	var result HistoryRetentionStatus
-	err := h.DB.Tx(ctx, func(q *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(q *sql.Tx) error {
 		s, err := h.Preferences.LoadSnapshot(ctx, q)
 		if err != nil {
 			return err

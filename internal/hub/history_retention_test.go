@@ -242,6 +242,22 @@ func TestHistoryRetentionProspectiveArchiveAndOldMarks(t *testing.T) {
 	_ = a
 }
 
+func TestHistoryRetentionStatusNeedsNoWriteLock(t *testing.T) {
+	e := historyEnv(t, nil)
+	historyPolicy(t, e, 86400, true)
+	writer, err := e.Hub.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if err := e.Hub.RefreshHistoryRetentionStatus(context.Background()); err != nil {
+		t.Fatalf("beside an open writer: %v", err)
+	}
+	if s := e.Hub.HistoryRetentionStatus(); s.EffectiveSeconds != 86400 || s.ErrorReason != "" {
+		t.Fatalf("status = %+v, want 86400 s in effect", s)
+	}
+}
+
 func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
 	for _, kind := range []string{"reference_event", "inline_event", "queued", "held", "dispatching", "outbox", "parked", "exhausted", "job", "approval", "reaction_wake", "legacy_snapshot", "durable_blob"} {
 		t.Run(kind, func(t *testing.T) {

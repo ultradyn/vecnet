@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/store"
@@ -44,4 +45,10 @@ func (h *Hub) ReachQueued(peerID string) string {
 func (h *Hub) HoldReachWrites() (release func()) {
 	h.reachTurn.Lock()
 	return h.reachTurn.Unlock
+}
+
+// RefreshHistoryRetentionStatus exposes refreshHistoryRetentionStatus to the
+// external hub_test package.
+func (h *Hub) RefreshHistoryRetentionStatus(ctx context.Context) error {
+	return h.refreshHistoryRetentionStatus(ctx)
 }
