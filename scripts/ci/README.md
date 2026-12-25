@@ -238,8 +238,8 @@ run 51734304442, before it. Two things are no longer covered outside the package
 tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
 temporary path with a short 8.3 name.
 Most Windows timing hints still come from the system disk and are about three
-times too high. That is harmless, because placement compares hints only with each
-other. Do not reset them from a few runs: see the last refresh above.
+times too high. Placement mostly compares hints with each other, so this matters
+little. Do not reset them from a few runs: see the last refresh above.
 
 Node file discovery remains exhaustive. R6 measured file costs place whole files
 across four groups with two workers and positive unknown fallback. One measured
