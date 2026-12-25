@@ -61,6 +61,27 @@ for (const [signal, number] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) 
   });
 }
 
+// minuteTimers keeps the callbacks the next page load gives a one-minute
+// interval, so that a script need not wait a minute for them. The returned
+// function runs them all, as several modules have one, and waits for the
+// directory reload among them to land and draw.
+export async function minuteTimers(page, quiet) {
+  await page.addInitScript(() => {
+    const interval = window.setInterval, minute = [];
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms === 60000) minute.push(fn);
+      return interval(fn, ms, ...args);
+    };
+    window.passMinute = () => { for (const fn of minute) fn(); };
+  });
+  return async () => {
+    const asked = page.waitForRequest(req => new URL(req.url()).pathname === '/v1/peers');
+    await page.evaluate(() => window.passMinute());
+    await asked;
+    await quiet();
+  };
+}
+
 export async function scrollIntoViewStable(page, selector, { frames = 3, timeout = 15000 } = {}) {
   // Updates can replace nodes. Re-query each frame and wait for
   // the same connected node to remain in view across consecutive frames.
