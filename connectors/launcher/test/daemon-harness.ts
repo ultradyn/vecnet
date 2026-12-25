@@ -165,7 +165,7 @@ export function failWrites(h: Harness, on: string, when = '1'): () => void {
   return () => change(`DROP TRIGGER ${name}`);
 }
 
-/** Makes every read whose SQL matches fail in this process, or the first `times` of them; returns what makes them work again. */
+/** Makes every read, or other statement, whose SQL matches fail in this process, or the first `times` of them; returns what makes them work again. */
 export function failReads(sql: RegExp, times = Infinity): () => void {
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (text, ...rest) {

@@ -256,6 +256,23 @@ test('a follow-up that the launcher could not record as sent goes out by itself,
   assert.equal(h.backend.sessions()[0].sent.length, 1);
 });
 
+test('a follow-up that was sent, but whose row could not be finished, gets one receipt, processed', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first');
+  await until(() => h.replies(thread).length === 1, 'first turn reply'); await settle();
+  t.after(failReads(/^INSERT INTO ingress\(.* DO UPDATE/, 1)); // The update of the row to `done`.
+  const d = message(thread, REQUESTER, 'please continue');
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update'); await settle();
+  h.inspect(l => { assert.equal(l.queued(10).length, 0); assert.deepEqual(l.inputs(jobId, ['sent']).map(i => i.deliveryId), [d.delivery_id]); });
+  h.backend.finishTurn(jobId, 'answered');
+  await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id && r.state === 'processed'), 'the receipt'); await settle();
+  assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  assert.deepEqual(h.replies(thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
+  assert.equal(h.backend.sessions()[0].sent.length, 1);
+});
+
 test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {
   const h = await harness(t);
   const { jobId, thread } = await launched(h);

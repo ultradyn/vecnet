@@ -56,6 +56,14 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     });
   }
   function done(row: IngressRow) { ledger.finishIngress(row.deliveryId, 'done'); }
+  /**
+   * Whether the lane has stored this delivery as an input. The lane then sends it
+   * and posts its only receipt: the hub never takes back a failed one.
+   */
+  function laneHolds(row: IngressRow): boolean {
+    const job = ledger.jobByThread(row.threadId);
+    return !!job && ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId);
+  }
   /** Names a row in the log, with its job when that can be read. */
   function named(row: IngressRow): Record<string, unknown> {
     let jobId: string | undefined;
@@ -207,9 +215,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       if (lane) {
         try { await lane.handleMessage(d); }
         catch (err) {
-          // Once the input is stored the lane owns it: it sends it again and
-          // posts its only receipt. The hub never takes back a failed one.
-          if (!ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId)) throw err;
+          if (!laneHolds(row)) throw err;
           log.warn('input kept after a failed send', { jobId: job.jobId, deliveryId: row.deliveryId });
         }
         done(row); return;
@@ -235,6 +241,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       log.warn('ingress row failed', { ...named(row), code });
       try {
         ledger.tx(() => {
+          if (laneHolds(row)) { done(row); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
