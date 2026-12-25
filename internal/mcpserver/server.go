@@ -394,7 +394,7 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 			httpErr(w, http.StatusNotAcceptable, "not_acceptable", "Accept must list application/json and text/event-stream")
 			return
 		}
-		s.discover(w, req)
+		s.discover(w, req, p)
 		return
 	}
 
@@ -432,7 +432,7 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 			return
 		}
 		if !slices.Contains(SupportedVersions, hv) {
-			refuseVersion(w, req, hv)
+			s.refuseVersion(w, req, p, hv)
 			return
 		}
 		httpErr(w, http.StatusBadRequest, "bad_request", "unsupported MCP-Protocol-Version "+hv+" without a session")
@@ -532,20 +532,25 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 // unsupportedVersion is the -32602 answer to an initialize without a revision
 // [R12]: data.supportedVersions lists ours (data.supported and
 // data.requested follow the go-sdk's UnsupportedProtocolVersionData).
-func unsupportedVersion(requested string) *RPCError {
+func unsupportedVersion(requested string, supported []string) *RPCError {
 	return &RPCError{Code: ErrInvalidParams, Message: "unsupported protocol version",
 		Data: map[string]any{
-			"supportedVersions": SupportedVersions,
-			"supported":         SupportedVersions,
+			"supportedVersions": supported,
+			"supported":         supported,
 			"requested":         requested,
 		}}
 }
 
 // refuseVersion answers a stateless request in a revision /mcp does not serve.
 // From this code a client picks one of data.supported; on another it falls
-// back to initialize.
-func refuseVersion(w http.ResponseWriter, req *Request, requested string) {
-	e := unsupportedVersion(requested)
+// back to initialize. The session revisions are left out for a caller refused
+// sessions, and for a server/discover in one of them, which has no such method.
+func (s *Server) refuseVersion(w http.ResponseWriter, req *Request, p Principal, requested string) {
+	supported := SupportedVersions
+	if !s.legacyAllowed(p) || slices.Contains(SupportedVersions, requested) {
+		supported = []string{ProtoCurrent}
+	}
+	e := unsupportedVersion(requested, supported)
 	e.Code = ErrUnsupportedVersion
 	writeRPCStatus(w, http.StatusBadRequest, req.ID, e)
 }
@@ -573,7 +578,7 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, req *Request
 		}
 	}
 	if params.ProtocolVersion == "" {
-		writeRPCError(w, req.ID, unsupportedVersion(""))
+		writeRPCError(w, req.ID, unsupportedVersion("", SupportedVersions))
 		return
 	}
 	proto := ProtoLegacy
@@ -595,13 +600,13 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, req *Request
 }
 
 // discover answers 2026-07-28 server/discover; no session is minted.
-func (s *Server) discover(w http.ResponseWriter, req *Request) {
+func (s *Server) discover(w http.ResponseWriter, req *Request, p Principal) {
 	if req.IsNotification() {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if v := metaVersion(req); v != ProtoCurrent {
-		refuseVersion(w, req, v)
+		s.refuseVersion(w, req, p, v)
 		return
 	}
 	res, err := completeResult(map[string]any{

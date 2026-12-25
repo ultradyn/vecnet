@@ -706,6 +706,14 @@ func TestHeaderVersionMismatch400(t *testing.T) {
 	delete(h, "MCP-Protocol-Version")
 	resp, out := do(t, env, call{secret: secret, headers: h, body: discover(7, "protocolVersion", mcpserver.ProtoCurrent)})
 	wantRefused(t, resp, out, -32020)
+
+	// On a session only the header counts, against the session's revision.
+	ping := discover(7, "protocolVersion", unknown)
+	ping["method"] = "ping"
+	resp, out = do(t, env, call{secret: secret, headers: mcpEraHeaders(t, env, secret, mcpserver.ProtoLegacy), body: ping})
+	if r := decodeRPC(t, out); resp.StatusCode != http.StatusOK || r.Error != nil {
+		t.Fatalf("session request with another _meta revision: %d %s, want 200", resp.StatusCode, out)
+	}
 }
 
 // TestUnsupportedVersion400: a revision /mcp does not serve gets the 400 and
@@ -741,6 +749,46 @@ func TestUnsupportedVersion400(t *testing.T) {
 	resp, out := do(t, env, call{secret: secret, headers: h, body: headerOnly})
 	if e := decodeEnvelope(t, out); resp.StatusCode != http.StatusBadRequest || e.Error.Code != "bad_request" {
 		t.Fatalf("session revision without a session: %d %s", resp.StatusCode, out)
+	}
+}
+
+// TestRefusalListsUsableRevisions: a client retries with a listed revision, so
+// the list leaves out the session revisions where the hub refuses sessions,
+// and always the revision it has just refused.
+func TestRefusalListsUsableRevisions(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "a1")
+	const unknown = "2027-01-01"
+	current := []string{mcpserver.ProtoCurrent}
+	for _, tc := range []struct {
+		legacy, method, requested string
+		want                      []string
+	}{
+		{"on", "server/discover", unknown, mcpserver.SupportedVersions},
+		{"on", "tools/list", unknown, mcpserver.SupportedVersions},
+		{"on", "server/discover", mcpserver.ProtoLegacy, current},
+		{"off-for-oauth", "server/discover", unknown, mcpserver.SupportedVersions}, // a bearer caller
+		{"off", "server/discover", unknown, current},
+		{"off", "tools/list", unknown, current},
+		{"off", "server/discover", mcpserver.ProtoLegacy, current},
+	} {
+		env.Configure(func(d *httpapi.Deps) { d.MCPLegacySessions = tc.legacy })
+		h := modern()
+		h["MCP-Protocol-Version"] = tc.requested
+		req := discover(7, "io.modelcontextprotocol/protocolVersion", tc.requested)
+		req["method"] = tc.method
+		resp, out := do(t, env, call{secret: secret, headers: h, body: req})
+		r := wantRefused(t, resp, out, -32022)
+		var data struct {
+			Supported, SupportedVersions []string
+			Requested                    string
+		}
+		if err := json.Unmarshal(r.Error.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(data.Supported, tc.want) || !reflect.DeepEqual(data.SupportedVersions, tc.want) || data.Requested != tc.requested {
+			t.Errorf("sessions %s, %s in %s: data = %s, want %v", tc.legacy, tc.method, tc.requested, r.Error.Data, tc.want)
+		}
 	}
 }
 
