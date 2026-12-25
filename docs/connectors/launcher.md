@@ -236,7 +236,7 @@ ls -A "$(git rev-parse --git-path modules)"
 # Notes of a stopped "git notes merge". Finish it with git notes merge --commit.
 ls -A "$(git rev-parse --git-path NOTES_MERGE_WORKTREE)"
 # Changes that git status does not show. "A" is a new file that Git was told of, also with "git add -N".
-git diff-index --cached --name-status HEAD
+git diff-index --cached --ignore-submodules=none --name-status HEAD
 # The same for changed files. " D" is a file that a sparse checkout leaves out.
 export GIT_INDEX_FILE=$(mktemp -d)/index
 git -c core.sparseCheckout=false read-tree HEAD
