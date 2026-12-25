@@ -1519,7 +1519,7 @@ Question answers, approval responses and controls are never relayed as turn inpu
 
 **Turn replies.**
 - [ ] One reply per finished turn, `in_reply_to` the launch message, to the thread's default recipients, with priority `input.reply_priority`.
-- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`. Progress is not posted.
+- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`, or, when the upload failed, `[truncated: N bytes; the full text could not be attached]` and no attachment. Progress is not posted.
 - [ ] `metadata`: `launch.turn` (`completed`, `interrupted`, `failed`, `refused` or `max_tokens`), `launch.turn_id`, `launch.job_id`, and `launch.consumed`, the `msg_` ids the turn consumed, at most 100, with `launch.consumed_truncated: N` when more. A backend that sees only the final text marks it `launch.final_text: "best_effort"`.
 
 **Receipts.** `processed` for every Delivery a finished turn consumed, for a question answer or decision the launcher consumed, and (with a note) for messages it does not relay; `failed` with note `session_ended` for a message to an ended session and for inputs still pending when a session ends. The launcher drops `receipt`, `presence` and other non-`delivery` Events before waking anything (§13.1).
