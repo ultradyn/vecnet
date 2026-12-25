@@ -530,10 +530,10 @@ test('a raw request of several megabytes still gives a card quickly',async t=>{
 });
 test('a title, reason and command of 4 MB with long runs of one character still give a card',async t=>{
   const started=performance.now(),size=4*1024*1024;
-  for (const unit of ['`','"',"'",'\\',' ','http','https://a@']) {
+  for (const unit of ['`','"',"'",'\\',' ','\n','\n ','http','https://a@']) {
     const line=`a${unit.repeat(Math.floor(size/unit.length))}a`;
     const c=await card(t,{command:{line},reason:line,tool:line,backend_raw:{title:line}});
-    assert.match(c.question,/^\[(?:parts hidden|shortened|launch\.permission shortened)/,unit);assert.ok(Buffer.byteLength(c.text)<=16*1024,unit);
+    assert.match(c.question,/^\[(?:parts hidden|shortened|raw request not in the message|launch\.permission shortened)/,unit);assert.ok(Buffer.byteLength(c.text)<=16*1024,unit);
   }
   assert.ok(performance.now()-started<120_000);
 });

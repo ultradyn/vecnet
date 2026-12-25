@@ -208,7 +208,8 @@ function fence(s: string): string {
   const mark = '`'.repeat((s.match(/`+/g) ?? []).reduce((n,run)=>Math.max(n,run.length),2) + 1);
   return `${mark}\n${s}\n${mark}`;
 }
-const block = (s: string) => gaps(visible(s).replace(/\n(?:[ \t]*\n){9,}/g,run=>`\n[${run.split('\n').length - 2} empty lines]\n`))
+// A repeated group, as in /\n(?:[ \t]*\n){9,}/, overflows the stack on millions of line breaks.
+const block = (s: string) => gaps(visible(s).replace(/\n[ \t\n]*\n/g,run=>{ const n = run.split('\n').length - 2; return n < 9 ? run : `\n[${n} empty lines]\n`; }))
   .replace(/`{33,}/g,run=>`[${run.length} backticks]`);
 const quoted = (s: string) => `'${s.replaceAll("'","'\\''")}'`;
 const shownWord = (s: string) => { const line = oneLine(s); return /[\s'",]/.test(line) ? quoted(line) : line; };
