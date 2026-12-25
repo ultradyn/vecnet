@@ -200,7 +200,7 @@ Policy keys on the authenticated sender (and the directory's `created_by` for `p
 
 ACP, native Codex and Paseo jobs work in a directory of their own, named after the job id. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago. The rules are the same for all three backends:
 
-- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a file that differs from the last commit although `git status` does not show it (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
+- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a new or changed file that `git status` does not show (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
 - **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit, or less when the launch failed before it: commits, tags, a stash, ignored files and another worktree of it keep it.
 - A workspace stays while another file system or directory is mounted at it or below it, because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
 - An existing project root is never touched.
@@ -208,12 +208,12 @@ ACP, native Codex and Paseo jobs work in a directory of their own, named after t
 
 These limits are accepted:
 
-- Files that Git ignores go with a worktree, unless a `.git` lies among them. A bare repository and a store made with `git init --separate-git-dir` have no `.git` and go too, with commits that are nowhere else: package managers keep bare clones in their caches, and such a cache in an ignored directory would keep every workspace.
+- Files that Git ignores go with a worktree, unless a `.git` lies among them. A bare repository and a store made with `git init --separate-git-dir` have no `.git` and go too, with commits that are nowhere else: package managers keep bare clones in their caches, and such a cache in an ignored directory would keep every workspace. The same holds for a directory of objects that the project's own repository borrows from (`objects/info/alternates`).
 - What a clean filter of the repository leaves out of a commit goes too, for example notebook output under `nbstripout`: Git calls such a file unchanged.
 - With `core.fileMode=false` a changed file mode alone does not count.
 - A commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
 - Something that is written between the check and the removal can be lost.
-- On a system without `/proc/self/mountinfo` a mount in a workspace that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted.
+- On a system without `/proc/self/mountinfo` another directory of the same file system that is mounted in a workspace is not found, and its files go too. A mount that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
 For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first: `git status` alone does not show all that `worktree remove` can delete without a question. In a worktree:
@@ -222,6 +222,8 @@ For a workspace that a person has to look at, the launcher's log has one line fo
 # Mounts. Unmount each one first: a removal deletes the files in it.
 mount | grep JOB_ID
 cd /path/to/workspaces/JOB_ID
+# Must name this directory. If core.worktree names another one, Git looks for changes there: run git config --worktree --unset core.worktree and start again.
+git rev-parse --show-toplevel
 # Also says when a merge, a rebase or "git am" has stopped. Finish or abort it first: changes that it put aside go with the worktree.
 # On Windows leave core.ignoreCase out.
 git -c core.ignoreCase=false -c core.fsmonitor=false -c core.untrackedCache=false status --ignored --untracked-files=all
@@ -233,7 +235,9 @@ git ls-tree -r -d HEAD | grep '^160000'
 ls -A "$(git rev-parse --git-path modules)"
 # Notes of a stopped "git notes merge". Finish it with git notes merge --commit.
 ls -A "$(git rev-parse --git-path NOTES_MERGE_WORKTREE)"
-# Changes that git status does not show. " D" is a file that a sparse checkout leaves out.
+# Changes that git status does not show. "A" is a new file that Git was told of, also with "git add -N".
+git diff-index --cached --name-status HEAD
+# The same for changed files. " D" is a file that a sparse checkout leaves out.
 export GIT_INDEX_FILE=$(mktemp -d)/index
 git -c core.sparseCheckout=false read-tree HEAD
 git -c core.sparseCheckout=false -c core.fsmonitor=false status --short --untracked-files=no
@@ -251,8 +255,8 @@ cd /path/to/workspaces/JOB_ID
 ls -A
 # The rest is for Codex. Staged files, also those that are gone from the directory, and a merge or rebase that has stopped.
 git status
-# Commits, also those that no branch has any more, then branches, tags and a stash.
-git log --all --reflog --oneline
+# Commits with their files, also those that no branch has any more, then branches, tags and a stash. The launcher's own commit has no file.
+git log --all --reflog --oneline --stat
 git for-each-ref
 # Submodules, also those that were taken out, other worktrees, and notes of a stopped "git notes merge".
 ls -A .git/modules .git/worktrees .git/NOTES_MERGE_WORKTREE
