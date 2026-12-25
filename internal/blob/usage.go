@@ -116,6 +116,13 @@ func purgeHash(ctx context.Context, db *store.DB, sha string, now time.Time, req
 	})
 }
 
+// The day columns are indexed and never later than the exact time beside them,
+// so they narrow the search without changing what is deleted.
+const (
+	deleteOldUploadRequests = `DELETE FROM blob_upload_requests WHERE issue_day<=date(?1,'-7 days') AND EXISTS(SELECT 1 FROM blob_objects o WHERE o.blob_id=blob_upload_requests.blob_id AND julianday(o.issued_at)<julianday(?1,'-7 days'))`
+	deleteOldUsageEvents    = `DELETE FROM blob_usage_events WHERE day<=date(?1,'-90 days') AND julianday(at)<julianday(?1,'-90 days')`
+)
+
 // Tick makes bounded logical transitions under the writer lock, then performs
 // DELETE outside transactions within CleanupBudget. A successful early DELETE
 // never frees storage: the persistent job repeats at upload_deadline+60s to
@@ -285,10 +292,10 @@ func (s *Transfers) Tick(ctx context.Context) error {
 			args []any
 		}{
 			{`DELETE FROM durable_blob_payloads WHERE NOT EXISTS(SELECT 1 FROM durable_blob_refs r WHERE r.sha256=durable_blob_payloads.sha256 AND r.purpose=durable_blob_payloads.purpose)`, nil},
-			{`DELETE FROM blob_upload_requests WHERE blob_id IN (SELECT blob_id FROM blob_objects WHERE julianday(issued_at)<julianday(?,'-7 days') )`, []any{r2Time(now)}},
+			{deleteOldUploadRequests, []any{r2Time(now)}},
 			{`DELETE FROM blob_objects WHERE state IN ('expired','rejected','abandoned','purged') AND storage_charge_state='released' AND deletion_confirmed_at IS NOT NULL AND julianday(issued_at)<julianday(?,'-7 days') AND julianday(upload_deadline)<julianday(?,'-60 seconds') AND NOT EXISTS(SELECT 1 FROM blob_object_refs r WHERE r.blob_id=blob_objects.blob_id) AND NOT EXISTS(SELECT 1 FROM blob_upload_requests r WHERE r.blob_id=blob_objects.blob_id) AND NOT EXISTS(SELECT 1 FROM blob_delete_jobs j WHERE j.blob_id=blob_objects.blob_id)`, []any{r2Time(now), r2Time(now)}},
 			{`DELETE FROM blob_r2_quota WHERE day<date(?,'-35 days')`, []any{r2Time(now)}},
-			{`DELETE FROM blob_usage_events WHERE julianday(at)<julianday(?,'-90 days')`, []any{r2Time(now)}},
+			{deleteOldUsageEvents, []any{r2Time(now)}},
 		} {
 			if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
 				return err

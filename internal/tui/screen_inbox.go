@@ -242,7 +242,7 @@ func (s *inboxScreen) closePrompt(m *Model) {
 // not. A rejected credential gets no more requests.
 func (s *inboxScreen) free(key string, m *Model) bool {
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return false
 	}
 	if s.locks[key] != nil {
@@ -344,7 +344,8 @@ func inboxNoResume(health string) string {
 	return "no resume here: it would not help this subscription"
 }
 
-// open shows the item's thread on the chat tab and marks it read.
+// open shows the item's thread on the chat tab, which marks it read once it
+// has loaded.
 func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 	thread := ""
 	switch {
@@ -358,16 +359,12 @@ func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 		m.Toast("a subscription has no thread to open", true)
 		return nil
 	}
-	opened := m.OpenThread(thread)
-	if m.stopped() {
-		return opened
+	for _, screen := range m.screens {
+		if chat, ok := screen.(*chatScreen); ok {
+			chat.mustMark[thread] = true
+		}
 	}
-	api := m.API
-	action := inboxAction{key: "read:" + thread, verb: "mark read", tags: []string{"inbox", threadPrefix + thread}}
-	return tea.Batch(opened, s.start(action, m, func(ctx context.Context) error {
-		_, err := api.ReadThread(ctx, thread)
-		return err
-	}))
+	return m.OpenThread(thread)
 }
 
 // toggleTarget is Task 14's rule: idle and working swap, and anything else,
@@ -511,6 +508,7 @@ func inboxLeft(a opapi.OpenApproval, m *Model) (string, bool) {
 	case !m.HubNow().Before(at):
 		return "expired", true
 	}
+	m.redrawNextTick()
 	return inboxCountdown(at.Sub(m.HubNow())), false
 }
 
@@ -909,7 +907,7 @@ func (s *inboxScreen) viewDetail(row *inboxRow, peers inboxPeers, m *Model, w, h
 	case row == nil && m.Data.Errs["inbox"] != nil:
 		lines = dashFailure(m.th, "inbox", m.Data.Errs["inbox"], w, h, false)
 	case row == nil && !m.inboxKnown():
-		for _, line := range strings.Split(ansi.Wrap("inbox not loaded: restart with a valid profile", w, " "), "\n") {
+		for _, line := range strings.Split(ansi.Wrap(Clean("inbox not loaded: "+m.restartHow()), w, " "), "\n") {
 			lines = append(lines, m.th.Fg(theme.Error).Render(line))
 		}
 	case row == nil:

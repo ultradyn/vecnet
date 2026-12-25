@@ -87,13 +87,38 @@ export function createHubClient(opts: { baseUrl: string; credential: string; fet
       throw new HubError(0,'blob_unavailable');
     } finally { timer.cancel(); }
   }
+  // Resolves after ms, or at once when signal aborts.
+  function pause(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const done = () => { timer.cancel(); signal?.removeEventListener('abort', done); resolve(); };
+      const timer = clock.timer(ms, done);
+      signal?.addEventListener('abort', done, { once: true });
+      if (signal?.aborted) done();
+    });
+  }
+  // The hub checks only a few finished uploads at once and answers upload_busy
+  // to the rest. The object and its grant are paid for by then, so ask again
+  // until the grant ends and never start a new one.
+  async function complete(path: string, grantEnd: number, signal?: AbortSignal): Promise<BlobRef> {
+    for (;;) {
+      try { return await request<BlobRef>(path,'POST','{}','application/json',signal); }
+      catch (err) {
+        if (!(err instanceof HubError) || err.status !== 429 || err.code !== 'upload_busy') throw err;
+        const hint = Number(err.details.retry_after_seconds) * 1000 || err.retryAfterMs || 0;
+        const wait = Math.max(1000, hint);
+        if (now() + wait >= grantEnd) throw err;
+        await pause(wait, signal);
+        if (signal?.aborted) throw new HubError(0,'network_error');
+      }
+    }
+  }
   async function putSigned(caps: BlobCapabilities, bytes: Uint8Array, mediaType: string, signal?: AbortSignal): Promise<BlobRef> {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const grant = await request<UploadGrant>('/v1/blobs/uploads','POST',JSON.stringify({size:bytes.byteLength,sha256,media_type:mediaType}),'application/json',signal,opts.timeoutMs ?? 30_000,{'Idempotency-Key':`blob-${randomUUID()}`});
     // Refuse the grant's destination before any further credential-bearing request.
     const path = completionPath(grant.blob_id, grant.complete_url);
     await putDirect(caps, grant, bytes, signal);
-    const ref = await request<BlobRef>(path,'POST','{}','application/json',signal);
+    const ref = await complete(path, Date.parse(grant.upload.expires_at), signal);
     if (!ref.sha256_verified || !ref.integrity?.verified || ref.integrity.algorithm !== 'sha256' || ref.integrity.value !== sha256) throw new HubError(409,'blob_proof_mismatch');
     return {sha256:ref.sha256,size:ref.size,blob_id:ref.blob_id,retention_class:ref.retention_class,expires_at:ref.expires_at,sha256_verified:true,integrity:ref.integrity,media_type:mediaType};
   }

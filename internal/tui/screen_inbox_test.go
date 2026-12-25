@@ -990,7 +990,9 @@ func TestResumeOnlyWithAction(t *testing.T) {
 }
 
 func TestOpenMarksRead(t *testing.T) {
+	history := opapi.History{Messages: []envelope.Message{{MessageID: "msg_h1", ThreadID: "thr_t18", Sender: "peer_codex"}}}
 	f := inboxSeed()
+	f.history = history
 	m, p := inboxLoaded(t, f, newClock())
 	inboxDown(p, rowHold1)
 	f.reset()
@@ -1008,6 +1010,7 @@ func TestOpenMarksRead(t *testing.T) {
 	// The thread load can win the race with the write, and a read receipt goes
 	// to the sender, so no event would refresh the matrix.
 	f3 := inboxSeed()
+	f3.history = history
 	m3, p3 := inboxLoaded(t, f3, newClock())
 	inboxDown(p3, rowHold1)
 	f3.reset()
