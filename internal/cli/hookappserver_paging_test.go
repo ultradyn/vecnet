@@ -243,6 +243,25 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 			t.Fatalf("state=%s, %v", raw, err)
 		}
 	})
+	t.Run("the binding changed after a purged cursor", func(t *testing.T) {
+		f, before := setup(t, func(*appHookFixture) {})
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			switch n {
+			case 2:
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.0"}}}`)
+			case 3:
+				f.updateOwner(t, func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) })
+			}
+			return n == 2
+		})
+		if out, _ := runHookFormatting(t, f.env, append([]string{"hook"}, f.claimArgs("c2", "wake,wake_idle")...)...); out != "" {
+			t.Fatalf("output=%q, want none", out)
+		}
+		if got := string(f.bytes(t)); got != before {
+			t.Fatalf("state=%s, want it unchanged", got)
+		}
+	})
 	t.Run("the binding changed", func(t *testing.T) {
 		f, before := setup(t, func(f *appHookFixture) {
 			f.updateOwner(t, func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) })

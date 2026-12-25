@@ -52,7 +52,7 @@ func (h *stallHub) run(t *testing.T, env map[string]string, now time.Time, event
 }
 
 func TestHookPause(t *testing.T) {
-	for stalls, want := range map[int]time.Duration{-1: 5, 0: 5, 1: 5, 2: 10, 3: 20, 4: 40, 5: 60, 6: 60, 1 << 40: 60} {
+	for stalls, want := range map[int]time.Duration{-1: 5, 0: 5, 1: 5, 2: 10, 3: 20, 4: 40, 5: 60, 6: 60, 1 << 30: 60} {
 		if got := hookPause(stalls); got != want*time.Second {
 			t.Errorf("pause after %d stalls = %s, want %s", stalls, got, want*time.Second)
 		}

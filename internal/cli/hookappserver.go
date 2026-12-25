@@ -407,6 +407,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			after = oldest
 			page, e = read(after, hookPollLimit, len(out.Deliveries) == 0)
+			if e != nil && !hubFailed && !hookPurged(e) {
+				return e // the binding changed
+			}
 			if e != nil {
 				hubFailed, out.Again = true, true
 				a.appServerBound(s)
