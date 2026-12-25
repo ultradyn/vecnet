@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,7 @@ type sseConn struct {
 	rc       *http.ResponseController
 	stall    time.Duration
 	frames   chan []byte
+	dropped  atomic.Bool   // set by dropQueued, and never cleared
 	done     chan struct{} // closed when the writer goroutine exits
 	once     sync.Once
 	draining <-chan struct{} // the hub is restarting: stop waiting for queue space; nil is inert
@@ -92,9 +94,14 @@ func startSSE(w http.ResponseWriter, stall time.Duration) *sseConn {
 }
 
 // writer drains queued frames and the optional final frame before returning.
+// It alone takes frames, so what it writes is an unbroken start of what was
+// queued. After dropQueued it goes on taking them, so that send never waits.
 func (c *sseConn) writer() {
 	defer close(c.done)
 	for f := range c.frames {
+		if c.dropped.Load() {
+			continue
+		}
 		if !c.write(f) {
 			return
 		}
@@ -148,6 +155,12 @@ func (c *sseConn) send(ctx context.Context, frame []byte) bool {
 		return false
 	}
 }
+
+// dropQueued stops the writer before its next frame: nothing queued, now or
+// later, is written, except the final frame. The writer discards the frames
+// itself: were they taken here, it could still write one queued behind them, and
+// a client that resumes from that one never gets the rest.
+func (c *sseConn) dropQueued() { c.dropped.Store(true) }
 
 // failed is closed when the writer stops on a write error.
 func (c *sseConn) failed() <-chan struct{} { return c.done }
