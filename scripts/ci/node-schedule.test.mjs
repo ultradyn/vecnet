@@ -6,7 +6,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {planNode} from './node-schedule.mjs';
+import {nodeWorkers,planNode} from './node-schedule.mjs';
 
 test('weighted dynamic files and case shards conserve new files without duplicating a file per group',()=>{
  const files=['a','b','c','new'];
@@ -24,6 +24,10 @@ test('weighted dynamic files and case shards conserve new files without duplicat
  assert.throws(()=>planNode(['a'],{a:{seconds:1,shards:5}}),/invalid/);
 });
 
+test('a hosted Linux group runs three files at once, every other place two',()=>{
+ assert.deepEqual(['linux','win32','darwin'].map(p=>nodeWorkers(p,{GITHUB_ACTIONS:'true'})),[3,2,2]);
+ assert.equal(nodeWorkers('linux',{}),2);
+});
 test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
  const cwd=fileURLToPath(new URL('../../',import.meta.url));
  const profiles=JSON.parse(readFileSync(new URL('./node-timings.json',import.meta.url),'utf8')).profiles;
