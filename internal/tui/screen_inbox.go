@@ -359,6 +359,11 @@ func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 		m.Toast("a subscription has no thread to open", true)
 		return nil
 	}
+	for _, screen := range m.screens {
+		if chat, ok := screen.(*chatScreen); ok {
+			chat.mustMark[thread] = true
+		}
+	}
 	return m.OpenThread(thread)
 }
 

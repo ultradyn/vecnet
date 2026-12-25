@@ -652,6 +652,36 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 	}
 }
 
+// The inbox can list what is no message of the log, such as a reaction that
+// woke the operator. Opening it marks the thread read once, after the load, even
+// if the log shows nothing new or nothing at all.
+func TestInboxOpenAlwaysMarks(t *testing.T) {
+	for _, messages := range []int{5, 0} {
+		t.Run(fmt.Sprintf("%d messages", messages), func(t *testing.T) {
+			a := pageSeed(messages, 1)
+			a.inbox.Deliveries = []opapi.InboxDelivery{{DeliveryID: "dly_1", MessageID: "msg_reaction", ThreadID: chatHark, Sender: chatCodex, Kind: "reaction", Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}
+			_, p := newPageModel(t, a, newClock())
+			for range 2 { // the thread is the current one already
+				p.press("1")
+				a.reset()
+				release := a.hold("History")
+				p.press("enter")
+				p.until("the load", func() bool { return a.count("History") == 1 })
+				if got := a.reads(); len(got) != 0 {
+					t.Fatalf("marked %v read before the load", got)
+				}
+				release()
+				p.settled()
+				p.send(chatWakeMsg{})
+				p.settled()
+				if got := a.reads(); !slices.Equal(got, []string{chatHark}) {
+					t.Fatalf("marked %v read, want the thread once", got)
+				}
+			}
+		})
+	}
+}
+
 // What failed to load while the client was still connecting is loaded again
 // once the tail is live, not at the next slow refresh. What loaded is not.
 func TestFirstLiveRetriesFailedLoads(t *testing.T) {

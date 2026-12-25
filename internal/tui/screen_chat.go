@@ -234,8 +234,11 @@ type chatScreen struct {
 	// opened or loaded again, not the next tick, so a hub that keeps failing
 	// sees one POST per reload rather than a storm.
 	readAsk, readFailed map[string]string
-	answers             map[string]chatAnswerState
-	prompt              *opapi.OpenApproval // the approval waiting for its digit
+	// mustMark holds threads opened from the inbox, to mark once whatever the
+	// log shows: the item may be a reaction, which is no message of it.
+	mustMark map[string]bool
+	answers  map[string]chatAnswerState
+	prompt   *opapi.OpenApproval // the approval waiting for its digit
 
 	overlay          chatOverlay
 	matrixX, matrixY int
@@ -248,7 +251,7 @@ type chatScreen struct {
 }
 
 func newChatScreen() Screen {
-	return &chatScreen{follow: true, othersOpen: true, otherLimit: otherPage, followList: true, drafts: map[string]*chatDraft{}, readTo: map[string]string{}, readAsk: map[string]string{}, readFailed: map[string]string{}, answers: map[string]chatAnswerState{}, newKeys: map[chatNewAttempt]string{}}
+	return &chatScreen{follow: true, othersOpen: true, otherLimit: otherPage, followList: true, drafts: map[string]*chatDraft{}, readTo: map[string]string{}, readAsk: map[string]string{}, readFailed: map[string]string{}, mustMark: map[string]bool{}, answers: map[string]chatAnswerState{}, newKeys: map[chatNewAttempt]string{}}
 }
 
 func (s *chatScreen) Title() string { return "chat" }
@@ -362,13 +365,17 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 		}
 	}
 	st := m.Data.Thread[m.CurrentThread]
-	if !m.upToDate(m.CurrentThread) || len(st.Messages) == 0 {
+	id, last := m.CurrentThread, ""
+	if !m.upToDate(id) || s.readAsk[id] != "" {
 		return nil
 	}
-	id, last := m.CurrentThread, st.Messages[len(st.Messages)-1].MessageID
-	if s.readTo[id] == last || s.readAsk[id] != "" || s.readFailed[id] == last {
+	if n := len(st.Messages); n > 0 {
+		last = st.Messages[n-1].MessageID
+	}
+	if !s.mustMark[id] && (last == "" || s.readTo[id] == last || s.readFailed[id] == last) {
 		return nil
 	}
+	delete(s.mustMark, id)
 	s.readAsk[id] = last
 	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
