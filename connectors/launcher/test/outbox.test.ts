@@ -119,6 +119,13 @@ for (const [status, code] of [[422, 'unknown_blob'], [422, 'blob_id_required'], 
     assert.deepEqual(log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'outbox post goes out without its file', { status, code, key: 'long', tag: 'job_one' }]]);
   });
 }
+test('outbox: a long reply that quotes the marker keeps its text when it goes out without its file', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close()); const posts: SendRequest[] = [];
+  const o = createOutbox({ ledger: l, clock, log, hub: { async send(req) { posts.push(req); if (req.attachments) throw new HubError(422, 'unknown_blob'); return response(); }, async receipt() {} } });
+  const full = `intro\n[truncated: 5 bytes; full text attached]\n${'x'.repeat(100 * 1024)}`; o.enqueue('send', 'long', longReply('long', full), 'job_one');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+  assert.equal(posts.length, 2); assert.ok(Buffer.byteLength(posts[1].content.text) > 60 * 1024 - 100); assert.ok(posts[1].content.text.endsWith(`[truncated: ${full.length} bytes; the full text could not be attached]`));
+});
 test('outbox: a reply with a file that is refused for another reason is rejected once, with that reason', async t => {
   const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
   const rejected: string[] = []; let posts = 0;

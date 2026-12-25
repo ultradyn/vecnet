@@ -194,6 +194,10 @@ test('an upload does not begin when the requester\'s cancel waits in the queue, 
   await s.emit(long()); assert.deepEqual(s.posts(), []); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
   wait({}); await s.emit(finished('longer', 'y'.repeat(100 * 1024))); assert.deepEqual(s.posts(), ['full reply', 'cut reply']);
 });
+test('a long turn is posted although the queue cannot be read for a waiting cancel', async t => {
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queued() { throw new Error('disk I/O error'); } } }));
+  await s.emit(long()); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+});
 test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
   const s = await uploading(t), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };
   void s.lane.cancel('req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), []);

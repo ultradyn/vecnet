@@ -347,7 +347,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       else if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
         // A cancel can also wait in the ingress, behind a message that waits for this lane.
-        if (cancelling || store.get('cancel') || ledger.queued(500).some(row => cancelsJob(row.delivery.message, current))) limit.abort();
+        if (cancelling || store.get('cancel')) limit.abort();
+        else try { if (ledger.queued(500).some(row => cancelsJob(row.delivery.message, current))) limit.abort(); } catch { /* The reply does not depend on this look. */ }
         const spare = current.deadlineAt - (deps.deadlineMarginMs ?? 0) - UPLOAD_SPARE_MS - began;
         const alarm = clock.timer(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare)), () => limit.abort());
         const signal = AbortSignal.any([limit.signal, controller?.signal, deps.stopping].filter(s => s !== undefined));
