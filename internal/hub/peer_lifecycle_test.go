@@ -70,20 +70,30 @@ func TestArchiveAgainRepairsEnabledPeer(t *testing.T) {
 }
 
 // Unarchive revives no credential, also none that the peer got while an older hub
-// had it archived and enabled at once.
-func TestUnarchiveEnabledPeerEndsItsAccess(t *testing.T) {
-	env, _, _ := provisionSetup(t, 2, 60)
-	ctx := context.Background()
-	peer, secret := env.NewPeer("session", "archived and enabled")
-	archiveExec(t, env, `UPDATE peers SET archived_at = '2026-11-01T00:00:00.000Z' WHERE peer_id = ?`, peer)
-	if err := env.Hub.SetPeerArchived(ctx, peer, false); err != nil {
-		t.Fatal(err)
-	}
-	provisionDirectoryEvent(t, env, env.OperatorPeer, peer, "removed", 1)
-	if err := env.Hub.SetPeerDisabled(ctx, peer, false); err != nil {
-		t.Fatal(err)
-	}
-	if resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil); resp.StatusCode != 401 {
-		t.Fatalf("the credential works again after unarchive and enable: %d", resp.StatusCode)
+// had it archived and enabled at once, whether or not it was disabled since.
+func TestUnarchiveEndsAccessGotWhileArchived(t *testing.T) {
+	for name, disabled := range map[string]bool{"still enabled": false, "disabled since": true} {
+		t.Run(name, func(t *testing.T) {
+			env, _, _ := provisionSetup(t, 2, 60)
+			ctx := context.Background()
+			peer, secret := env.NewPeer("session", "archived and enabled")
+			archiveExec(t, env, `UPDATE peers SET archived_at = '2026-11-01T00:00:00.000Z' WHERE peer_id = ?`, peer)
+			if disabled {
+				if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := env.Hub.SetPeerArchived(ctx, peer, false); err != nil {
+				t.Fatal(err)
+			}
+			// It left the directory once, by the disable or by the unarchive.
+			provisionDirectoryEvent(t, env, env.OperatorPeer, peer, "removed", 1)
+			if err := env.Hub.SetPeerDisabled(ctx, peer, false); err != nil {
+				t.Fatal(err)
+			}
+			if resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil); resp.StatusCode != 401 {
+				t.Fatalf("the credential works again after unarchive and enable: %d", resp.StatusCode)
+			}
+		})
 	}
 }

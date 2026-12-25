@@ -738,13 +738,11 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		if err := invalidateGrokbotWakes(ctx, tx, "", peerID, now, !archived); err != nil {
 			return err
 		}
-		// A peer that an older hub left archived and enabled may hold credentials
-		// from after its archive, and unarchive revives none.
-		if archived || !disabled {
-			var err error
-			if paused, err = h.endPeerAccessTx(ctx, tx, peerID, atTime); err != nil {
-				return err
-			}
+		// Unarchive too: a peer that an older hub had archived and enabled at once
+		// can hold credentials from after its archive, and none may come back.
+		var err error
+		if paused, err = h.endPeerAccessTx(ctx, tx, peerID, atTime); err != nil {
+			return err
 		}
 		if archived {
 			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=?, disabled=1 WHERE peer_id=?`, now, peerID); err != nil {
@@ -755,7 +753,7 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 				return fmt.Errorf("hub: unarchive peer: %w", err)
 			}
 		}
-		if archived || !disabled {
+		if archived || !disabled { // such a peer leaves the directory only now
 			if err := h.DirectoryUpdated(ctx, tx, peerID, "removed", nil); err != nil {
 				return err
 			}
