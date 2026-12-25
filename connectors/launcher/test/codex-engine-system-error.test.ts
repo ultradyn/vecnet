@@ -322,6 +322,14 @@ for (const restart of [false, true]) test(`a clock that is set back moves the de
   assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= 15 * minute, 'and that one is counted from now too');
 });
 
+for (const last of ['push', 'resume'] as const) test(`a clock that is set back just after a ${last} does not hold the next turn`, { skip }, async t => {
+  const h = await harness(t, last === 'push' ? {} : { status: active }), { now } = h.clock; let back = 0; h.clock.now = () => now() - back;
+  h.deps.minGapMs = 5 * second + 1; await h.tick(hour); // As in the product. The harness takes a timer of exactly 5 s for a running CLI.
+  if (last === 'push') await wokenThenFails(h, 'serverOverloaded'); else { await fail(h, 'serverOverloaded'); await queue(h, 'wake_idle'); await reconnect(h); }
+  const before = starts(h); back = 40 * minute; for (let i = 0; i < 12; i++) await h.tick(15 * second);
+  await eventually(() => starts(h) === before + 1, 'the turn after the first delay, and not after 40 minutes');
+});
+
 test('a reset more than 35 days ahead is no known reset', { skip }, async t => {
   const h = await harness(t, { status: active, binding: { expiresAt: 100 * day } }), near = inHours(h, 34 * 24), far = inHours(h, 36 * 24);
   await fail(h, 'usageLimitExceeded', { primary: window(100, near) }); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', near));

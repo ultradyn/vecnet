@@ -1053,7 +1053,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const why = reason();
     if (why) { pushLater(why); return; }
     if (proofBlocksDelivery()) return; // Settling the receipt pushes.
-    const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
+    // Neither is ahead of now, unless the clock was set back.
+    const now = clock.now(); lastPush = Math.min(lastPush, now); resumeAt = Math.min(resumeAt, now);
+    const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - now;
     if (wait > 0) {
       if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
       return;
