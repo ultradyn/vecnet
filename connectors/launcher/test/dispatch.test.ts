@@ -193,7 +193,7 @@ test('a directory that stays unavailable: eight reads, then one failed job_statu
   assert.equal(h.launches(), 0); assert.equal(h.inspect(l => l.queued(10).length), 0);
 });
 
-test('a directory read refused for good, or a wait that would outlast the launch, is reported at once', async t => {
+test('a directory read refused for good, or a Retry-After beyond ten minutes, is reported at once', async t => {
   const h = await harness(t);
   for (const [status, headers] of [[403, {}], [503, { 'Retry-After': '86300' }]] as const) {
     const { d, jobId } = newBotLaunch(h);
@@ -326,6 +326,54 @@ test('requester message relays to the agent; a stranger gets not_relayed', async
   await until(() => h.backend.sessions()[0].sent.length === 1, 'relayed input');
   assert.match(h.backend.sessions()[0].sent[0].items[0].text, /please continue/);
   assert.equal(h.backend.sessions()[0].sent.some(s => s.items.some(i => /something else/.test(i.text))), false);
+});
+
+for (const reached of [true, false]) {
+  test(`a follow-up whose send fails once (backend ${reached ? 'took it, its answer was lost' : 'never got it'}) is reported once, as processed`, async t => {
+    const h = await harness(t);
+    let fail = false;
+    const start = h.backend.launch.bind(h.backend);
+    h.backend.launch = async (...args) => {
+      const handle = await start(...args), send = handle.send.bind(handle);
+      handle.send = async (input, mode) => {
+        if (!fail) return send(input, mode);
+        fail = false;
+        if (reached) await send(input, mode);
+        throw new Error('socket closed: private text');
+      };
+      return handle;
+    };
+    const { jobId, thread } = await launched(h);
+    h.backend.finishTurn(jobId, 'first');
+    await until(() => h.replies(thread).length === 1, 'first turn reply');
+    fail = true;
+    const d = message(thread, REQUESTER, 'please continue');
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'input kept after a failed send'), 'the kept input');
+    assert.deepEqual(h.log.entries.find(e => e.msg === 'input kept after a failed send')!.meta, { jobId, deliveryId: d.delivery_id });
+    await settle();
+    assert.equal(h.receipts().some(r => r.delivery_id === d.delivery_id), false, 'no receipt while the outcome is open');
+    h.inspect(l => { assert.equal(l.queued(10).length, 0); assert.deepEqual(l.inputs(jobId, ['sending']).map(i => i.deliveryId), [d.delivery_id]); });
+    h.clock.advance(1000);
+    await until(() => h.inspect(l => l.inputs(jobId, ['sent']).length === 1), 'the recovered input');
+    h.backend.finishTurn(jobId, 'follow-up answered');
+    await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+    assert.deepEqual(h.replies(thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
+    assert.equal(h.backend.sessions()[0].sent.length, 1, 'the agent got it once');
+    assert.ok(!h.log.text().includes('private text'));
+  });
+}
+
+test('a control that fails is still reported as failed', async t => {
+  const h = await harness(t);
+  const start = h.backend.launch.bind(h.backend);
+  h.backend.launch = async (...args) => { const handle = await start(...args); handle.interrupt = async () => { throw new Error('private text'); }; return handle; };
+  const { thread } = await launched(h);
+  const d = message(thread, REQUESTER, ''); d.message.metadata = { ...d.message.metadata, 'launch.control': 'interrupt' };
+  await h.push('delivery', d);
+  await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'failed', note: 'internal_error' }]);
 });
 
 test('an unknown launch-input key holding a synthetic credential never reaches the failed report', async t => {
