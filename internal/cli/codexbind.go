@@ -370,12 +370,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			return slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
 		}
 		home := o.str("codex-home")
-		if !storedHome(home) {
-			home = filepath.Clean(home) // A shell completes it with a slash at its end.
-			if filepath.IsAbs(home) {
-				if named := codexStoredName(home, storedHome); named != "" {
-					home = named
-				}
+		if !storedHome(home) { // A shell completes it with a slash at its end, for example.
+			if named := codexStoredName(home, storedHome); named != "" {
+				home = named
 			}
 		}
 		homeStored := storedHome(home)
