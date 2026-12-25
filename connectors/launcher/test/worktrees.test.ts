@@ -226,6 +226,7 @@ test('the mounts at or below a workspace are found by their bytes, whatever thei
     ['/my\\040jobs/job_one', true], ['/my\\040jobs/job_one/a\\040b\\011\\012', true], ['/my\\040jobs/job_one/caf\xe9', true],
     ['/', false], ['/my\\040jobs', false], ['/my\\040jobs/job_on', false], ['/my\\040jobs/job_one-side', false], ['/my\\040jobs/job_one\\040b', false], ['/my\\134040jobs/job_one', false],
   ] as const) assert.equal(mountedIn(Buffer.concat([line('/proc'), line(point), line('/sys')]), job), found, point);
+  assert.equal(mountedIn(line('/my\\040jobs/a\\011b\\012c\\134d'), join(root, 'a\tb\nc') + '\\d'), true);
   assert.equal(mountedIn(line('/my\\040jobs/caf\xc3\xa9/ignored'), join(root, 'caf\u00e9')), true); assert.equal(mountedIn(Buffer.alloc(0), job), false);
 });
 
@@ -237,7 +238,7 @@ test('a mount is found through a link above the workspace, and a workspace that 
 test('without a list of mounts, a directory on another device keeps the workspace, and nothing is read in it', async t => {
   const f = await lab(t), data = join(f.job, 'ignored', 'data'); await mkdir(join(data, '.git'), { recursive: true }); await silent(f);
   const elsewhere = [data], touched = standInMounts(t, undefined, elsewhere);
-  assert.equal(await f.check(), 'mounted_directory'); assert.deepEqual(touched(data).filter(path => path !== data), []);
+  assert.equal(await f.check(), 'mounted_directory'); assert.deepEqual(touched(data), ['lstat']);
   elsewhere[0] = f.job; assert.equal(await f.check(), 'mounted_directory', 'the workspace itself');
   await rm(data, { recursive: true }); elsewhere.pop(); assert.equal(await f.check(), undefined);
   // A temporary workspace is deleted with its repository.
