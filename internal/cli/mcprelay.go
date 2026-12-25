@@ -576,10 +576,11 @@ func mcpRelayCode(code string) bool {
 }
 
 // The JSON-RPC errors a hub sends with a non-2xx status and a client acts on:
-// an unknown method, and the two of MCP 2026-07-28 from which it corrects the
-// revision it speaks (PROTOCOL §4.1).
+// an unknown method, a request that names no revision, and the two of MCP
+// 2026-07-28 from which it corrects the revision it speaks (PROTOCOL §4.1).
 const (
 	mcpMethodNotFound     = -32601
+	mcpInvalidParams      = -32602
 	mcpHeaderMismatch     = -32020
 	mcpUnsupportedVersion = -32022
 )
@@ -612,7 +613,7 @@ func (r *mcpRelay) refusal(body []byte, id json.RawMessage, requested string) *m
 	secret := func(s string) bool { return r.c.secret != "" && strings.Contains(s, r.c.secret) }
 	out := &mcpRefusalError{code: e.Code}
 	switch e.Code {
-	case mcpMethodNotFound, mcpHeaderMismatch:
+	case mcpMethodNotFound, mcpInvalidParams, mcpHeaderMismatch:
 	case mcpUnsupportedVersion:
 		// requested is the relay's own knowledge, not the hub's word for it.
 		out.data = map[string]any{"requested": requested}
@@ -956,7 +957,7 @@ func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, em
 		// What the hub says of the relay's own requests is not the client's
 		// answer: nothing of a recovery's initialize (no st), and of a
 		// catalogue fetch only that the client's revision is refused.
-		if refusal := r.refusal(body, msg.ID, version); refusal != nil && st != nil && (emit || refusal.code != mcpMethodNotFound) {
+		if refusal := r.refusal(body, msg.ID, version); refusal != nil && st != nil && (emit || refusal.code == mcpHeaderMismatch || refusal.code == mcpUnsupportedVersion) {
 			refusal.hub = err
 			return refusal
 		}

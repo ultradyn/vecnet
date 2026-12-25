@@ -102,7 +102,10 @@ func TestMCPRelayRefusalIsBounded(t *testing.T) {
 		{"empty message", 400, reply(-32020, "", "null"),
 			`{"code":-32020,"message":"the hub refused the request"}`},
 
-		{"another code", 400, reply(-32602, "hub text", "null"), `{"code":-32603,"message":"vecnet relay: hub answered 400 http_400"}`},
+		{"no revision in the body", 400, reply(-32602, "server/discover needs it", "null"),
+			`{"code":-32602,"message":"server/discover needs it"}`},
+
+		{"another code", 400, reply(-32000, "hub text", "null"), `{"code":-32603,"message":"vecnet relay: hub answered 400 http_400"}`},
 		{"another id", 400, strings.Replace(reply(-32022, "hub text", "null"), `"id":2`, `"id":"2"`, 1), `{"code":-32603,"message":"vecnet relay: hub answered 400 http_400"}`},
 		{"no id", 400, strings.Replace(reply(-32022, "hub text", "null"), `"id":2`, `"id":null`, 1), `{"code":-32603,"message":"vecnet relay: hub answered 400 http_400"}`},
 		{"not 2.0", 400, strings.Replace(reply(-32022, "hub text", "null"), `"2.0"`, `"1.0"`, 1), `{"code":-32603,"message":"vecnet relay: hub answered 400 http_400"}`},
@@ -150,14 +153,16 @@ func TestMCPRelayRecoveryRefusalIsNotTheAnswer(t *testing.T) {
 	}
 }
 
-// Nor does an unknown tools/list, which only the relay asked for, make the
-// client's tools/call an unknown method.
+// Nor does a refused tools/list, which only the relay asked for, make the
+// client's tools/call an unknown method or its parameters invalid.
 func TestMCPRelayCatalogueRefusalIsNotTheAnswer(t *testing.T) {
-	server := relayFake(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}`, relayRequest(t, r)["id"])
-	})
-	replies := relayOK(t, profileUser(t, server.URL, "relay-test-secret"), []string{relayCall(2, "vecnet_whoami", map[string]any{})}, "--as", "peer_"+strings.Repeat("0", 26))
-	relayIDs(t, replies, 2)
-	relayError(t, replies[0], -32603, "vecnet relay: hub answered 404 http_404")
+	for code, status := range map[int]int{-32601: http.StatusNotFound, -32602: http.StatusBadRequest} {
+		server := relayFake(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"hub text"}}`, relayRequest(t, r)["id"], code)
+		})
+		replies := relayOK(t, profileUser(t, server.URL, "relay-test-secret"), []string{relayCall(2, "vecnet_whoami", map[string]any{})}, "--as", "peer_"+strings.Repeat("0", 26))
+		relayIDs(t, replies, 2)
+		relayError(t, replies[0], -32603, fmt.Sprintf("vecnet relay: hub answered %d http_%d", status, status))
+	}
 }
