@@ -120,6 +120,10 @@ func atomicWrite(path string, b []byte, mode fs.FileMode) error {
 	}
 	return syncDir(filepath.Dir(path))
 }
+func executable(path string) bool {
+	st, e := os.Stat(path)
+	return e == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+}
 func syncDir(path string) error {
 	f, e := os.Open(path)
 	if e != nil {

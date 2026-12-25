@@ -789,3 +789,116 @@ func TestWindowsUpgradeRecoversAfterInterruptions(t *testing.T) {
 		})
 	}
 }
+
+// windowsTestNode creates a node.exe that is never executed, and returns its
+// real path: a temporary directory can have a short name.
+func windowsTestNode(t *testing.T, dir string) string {
+	t.Helper()
+	if e := platform.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(dir, "node.exe")
+	f, e := platform.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.Close()
+	path, e = platform.Canonical(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return path
+}
+func TestWindowsNodeInUseIsKeptWhateverPathSays(t *testing.T) {
+	o, h := windowsUpgradeFixture(t)
+	first, second := windowsTestNode(t, filepath.Join(t.TempDir(), "first")), windowsTestNode(t, filepath.Join(t.TempDir(), "second"))
+	path := ""
+	o.Node, o.Getenv = "", func(k string) string {
+		if k == "PATH" {
+			return path
+		}
+		return ""
+	}
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "VECNET_NODE") {
+		t.Fatalf("missing Node: %v", e)
+	}
+	path = filepath.Dir(first)
+	ensureWindowsTest(t, o)
+	path = filepath.Dir(second)
+	o.Automatic = true
+	if ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(first)) {
+		t.Fatalf("another PATH changed the task: %s", h.task.Definition.Arguments)
+	}
+	o.Node = second
+	if !ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(second)) {
+		t.Fatalf("the named Node was not used: %s", h.task.Definition.Arguments)
+	}
+	o.Node, path = "", filepath.Dir(first)
+	if ensureWindowsTest(t, o).Changed {
+		t.Fatal("the named Node was not kept")
+	}
+	if e := os.Remove(second); e != nil {
+		t.Fatal(e)
+	}
+	if !ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(first)) {
+		t.Fatalf("a missing Node was kept: %s", h.task.Definition.Arguments)
+	}
+}
+
+// nvm-windows puts a link to the active version on the PATH.
+func TestWindowsNodeBehindLink(t *testing.T) {
+	sys, e := systemDirectory()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, kind := range []string{"symlink", "junction"} {
+		t.Run(kind, func(t *testing.T) {
+			base := t.TempDir()
+			version, link := filepath.Join(base, "v22.18.0"), filepath.Join(base, "nodejs")
+			node := windowsTestNode(t, version)
+			if kind == "symlink" {
+				if e := os.Symlink(version, link); errors.Is(e, windows.ERROR_PRIVILEGE_NOT_HELD) {
+					t.Skipf("symlink privilege unavailable: %v", e)
+				} else if e != nil {
+					t.Fatal(e)
+				}
+			} else if out, e := exec.Command(filepath.Join(sys, "cmd.exe"), "/d", "/c", "mklink", "/J", link, version).CombinedOutput(); e != nil {
+				t.Skipf("junction unavailable: %v %s", e, out)
+			}
+			if _, e := os.Stat(filepath.Join(link, "node.exe")); e != nil {
+				t.Skipf("this system does not follow the link: %v", e)
+			}
+			if found, e := findWindowsExecutable("node", link); e != nil || found != node {
+				t.Errorf("on the PATH: %q %v, want %q", found, e, node)
+			}
+			o, _ := windowsFixture(t)
+			o.Node = filepath.Join(link, "node.exe")
+			if o, _, e = prepareWindows(o); e != nil || o.Node != node {
+				t.Errorf("named: %q %v, want %q", o.Node, e, node)
+			}
+		})
+	}
+}
+
+// A Node that is installed but refused is not reported as missing.
+func TestWindowsRefusedNodeIsNamed(t *testing.T) {
+	node := windowsTestNode(t, filepath.Join(t.TempDir(), "shared"))
+	sd, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if e != nil {
+		t.Fatal(e)
+	}
+	acl, _, e := sd.DACL()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = windows.SetNamedSecurityInfo(node, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+		t.Fatal(e)
+	}
+	if found, e := findWindowsExecutable("node", filepath.Dir(node)); e == nil || !strings.Contains(e.Error(), node) {
+		t.Fatalf("found %q, error %v", found, e)
+	}
+	usable := windowsTestNode(t, filepath.Join(t.TempDir(), "private"))
+	if found, e := findWindowsExecutable("node", filepath.Dir(node)+";"+filepath.Dir(usable)); e != nil || found != usable {
+		t.Fatalf("found %q, error %v", found, e)
+	}
+}

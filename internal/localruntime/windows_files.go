@@ -160,6 +160,7 @@ func atomicWrite(path string, b []byte, mode fs.FileMode) error {
 	}
 	return platform.SyncDir(dir)
 }
+func executable(path string) bool { return platform.CheckPath(path, false, false) == nil }
 func syncDir(path string) error {
 	f, e := platform.OpenDir(path)
 	if e != nil {

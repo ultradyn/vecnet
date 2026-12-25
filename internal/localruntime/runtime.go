@@ -131,6 +131,15 @@ func homePath(home string) (string, error) {
 	return resolved, nil
 }
 
+// optionalManifests returns nil for a manifest that does not exist.
+func optionalManifests(home string) (old, pending *manifest, e error) {
+	if old, e = optionalManifest(home, manifestName); e != nil {
+		return nil, nil, e
+	}
+	pending, e = optionalManifest(home, pendingName)
+	return old, pending, e
+}
+
 // Read inspects the last successfully activated manifest without installing,
 // executing processes, acquiring locks or creating files. Missing is os.ErrNotExist.
 func Read(home string) (Result, error) {
@@ -250,11 +259,7 @@ func AutomaticRefused(home, version string) bool {
 	if e != nil {
 		return false
 	}
-	old, e := optionalManifest(h, manifestName)
-	if e != nil {
-		return false
-	}
-	pending, e := optionalManifest(h, pendingName)
+	old, pending, e := optionalManifests(h)
 	if e != nil {
 		return false
 	}
@@ -311,23 +316,33 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
 		return Result{}, errors.New("CLI binary must be an executable regular file")
 	}
-	if o.Node == "" {
-		o.Node, e = findExecutable("node", o.Getenv("PATH"))
-		if e != nil {
-			return Result{}, errors.New("Node >=22.18 is required on the configured PATH")
-		}
-	}
-	if !filepath.IsAbs(o.Node) || unsafeString(o.Node) {
-		return Result{}, errors.New("Node must be an absolute executable path")
-	}
 	if o.Run == nil {
 		o.Run = runner(o)
 	}
 	// Cap total automatic startup work, including lock waiting and child processes.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if e = capabilities(ctx, o); e != nil {
+	named, recorded := o.Node, [2]string{}
+	search := func() (string, error) { return findExecutable("node", o.Getenv("PATH")) }
+	use := func(node string) error {
+		if !filepath.IsAbs(node) || unsafeString(node) {
+			return errors.New("Node must be an absolute executable path")
+		}
+		o.Node = node
+		return nodeCapabilities(ctx, o)
+	}
+	if named == "" {
+		old, pending, e := optionalManifests(home)
+		if e != nil {
+			return Result{}, e
+		}
+		recorded = recordedNodes(old, pending)
+	}
+	if e = selectNode(ctx, named, recorded, search, use); e != nil {
 		return Result{}, e
+	}
+	if _, e = o.Run(ctx, "systemctl", "--user", "show-environment"); e != nil {
+		return Result{}, errors.New("Linux user systemd manager unavailable; setup pending")
 	}
 	if e = conflicts(ctx, o); e != nil {
 		return Result{}, e
@@ -357,13 +372,14 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	old, e := optionalManifest(home, manifestName)
+	old, pending, e := optionalManifests(home)
 	if e != nil {
 		return Result{}, e
 	}
-	pending, e := optionalManifest(home, pendingName)
-	if e != nil {
-		return Result{}, e
+	if now := recordedNodes(old, pending); named == "" && now != recorded {
+		if e = selectNode(ctx, named, now, search, use); e != nil {
+			return Result{}, e
+		}
 	}
 	current, e := readUnit(home)
 	if e != nil {
@@ -512,13 +528,11 @@ func findExecutable(name, path string) (string, error) {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		p := filepath.Join(dir, name)
-		st, e := os.Stat(p)
-		if e == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+		if p := filepath.Join(dir, name); executable(p) {
 			return p, nil
 		}
 	}
-	return "", errors.New("executable missing")
+	return "", fmt.Errorf("no %s on the PATH", name)
 }
 func runner(o Options) func(context.Context, string, ...string) ([]byte, error) {
 	env := []string{"HOME=" + o.Home, "PATH=" + o.Getenv("PATH"), "VECNET_LOCAL_MAINTENANCE=0"}
@@ -561,12 +575,42 @@ func nodeCapabilities(ctx context.Context, o Options) error {
 	}
 	return nil
 }
-func capabilities(ctx context.Context, o Options) error {
-	if e := nodeCapabilities(ctx, o); e != nil {
-		return e
+
+// recordedNodes are the Node of the applied manifest and, if it is another one,
+// that of the pending manifest.
+func recordedNodes(old, pending *manifest) (nodes [2]string) {
+	if old != nil {
+		nodes[0] = old.Node
 	}
-	if _, e := o.Run(ctx, "systemctl", "--user", "show-environment"); e != nil {
-		return errors.New("Linux user systemd manager unavailable; setup pending")
+	if pending != nil && pending.Node != nodes[0] {
+		nodes[1] = pending.Node
+	}
+	return nodes
+}
+
+// selectNode calls use, which probes a Node, for the one the caller named, or
+// else for the recorded ones and then for the one that search finds. A recorded
+// Node that works comes before PATH, because maintenance runs from shells with
+// different PATHs, and another Node restarts delivery.
+func selectNode(ctx context.Context, named string, recorded [2]string, search func() (string, error), use func(string) error) error {
+	node := named
+	if node == "" {
+		for _, known := range recorded {
+			if known != "" && executable(known) && use(known) == nil {
+				return nil
+			}
+			// A probe that ran out of time says nothing about the Node.
+			if e := ctx.Err(); e != nil {
+				return e
+			}
+		}
+		var e error
+		if node, e = search(); e != nil {
+			return fmt.Errorf("Node >=22.18 is required: %w; install it on the PATH, or set VECNET_NODE to its executable, and run `vecnet repair`", e)
+		}
+	}
+	if e := use(node); e != nil {
+		return fmt.Errorf("cannot use %s: %w; to use another Node, set VECNET_NODE to its executable and run `vecnet repair`", node, e)
 	}
 	return nil
 }
@@ -763,11 +807,7 @@ func previewLinux(ctx context.Context, o Options, binary []byte) (Result, error)
 	if e != nil {
 		return Result{}, e
 	}
-	old, e := optionalManifest(o.Home, manifestName)
-	if e != nil {
-		return Result{}, e
-	}
-	pending, e := optionalManifest(o.Home, pendingName)
+	old, pending, e := optionalManifests(o.Home)
 	if e != nil {
 		return Result{}, e
 	}
