@@ -341,7 +341,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // again, so the attempt counts as accepted, and its receipt is settled.
       r.state = 'pending'; r.unmarked = true; write(r);
       waitingRetry.delete(r.key); waitForIdle.delete(r.key); deliveryRetryIndex = rejections = 0;
-      await settle(r); arm(0); return;
+      await settle(r); return;
     }
     // A definite rejection (or proven absence) needs cleanup, not another
     // history scan. Persist that fact before invoking the fallible child.
@@ -364,7 +364,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!dormant || dormant === 'waiting_approval' || dormant === 'waiting_input') return;
     // Only these batches are known unsent or definitely rejected. Pending and
     // ambiguous attempts still require receipt/checkpoint recovery while dormant.
-    for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
+    for (const r of rows()) if (waitingRetry.has(r.key)) { await releaseInflight(r); pushLater(dormant); }
   }
   async function recoverClaims(limit = 4) {
     if (!validOwner(owner)) return;

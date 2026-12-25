@@ -992,6 +992,16 @@ test('a push that the expiry of the binding turns away is tried again', { skip: 
   await h.tick(1000); assert.equal(h.sends().length, 1, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+test('a held batch that an expiry released is sent although the renewal came during the release', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), { set } = h.kv;
+  for (let i = 0; i < 2; i++) h.fake.failNext('turn/steer', { code: -32600, message: 'expectedTurnId mismatch' });
+  await h.wake(); await connected(h, 20); assert.equal(h.sends().length, 2); assert.equal(h.rows().length, 1); // Held until idle.
+  h.kv.set = (key, value) => { set(key, value); if (key.startsWith('releasing:')) expireAt(h, h.clock.now() + 100 * hour); };
+  expireAt(h, h.clock.now()); h.fake.notifySubscribers(threadId, 'item/completed', { threadId, turnId: 'active', item: { type: 'agentMessage', id: 'a' } });
+  await connected(h, 20); assert.equal(h.releases().length, 1); assert.equal(h.engine.subscribed(), true);
+  assert.equal(h.sends().length, 3, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 // The first release fails at the hub, and the retry of it at the ledger.
 test('a retry that the ledger ends is itself tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), { set } = h.kv; let writes = 0;
