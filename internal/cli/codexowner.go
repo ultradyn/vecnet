@@ -178,6 +178,9 @@ func codexHasPending(path string, b codexBinding) bool {
 // Under the authority lock, return definitely unsent work to the shared replay
 // queue before transferring ownership. Accepted and ambiguous sends stay shown.
 func (a *app) codexTransferClaims(b codexBinding) error {
+	if !filepath.IsAbs(b.ConfigPath) {
+		return nil // Nothing says where its state is, and the default config's is not its own.
+	}
 	path, err := a.codexOwnerStatePath(b)
 	if errors.Is(err, syscall.ENOTDIR) {
 		return nil // A file replaced the config's directory, so no state is left.

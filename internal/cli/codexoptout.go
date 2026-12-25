@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,12 @@ type codexOptOuts struct {
 	Disabled []codexOptOut `json:"disabled"`
 }
 
+// valid is what readCodexOptOuts takes. disable() writes nothing else, so that no
+// damaged binding can leave a file that stops every later bind and unbind.
+func (r codexOptOut) valid() bool {
+	return filepath.IsAbs(r.Config) && r.Profile != "" && !strings.ContainsAny(r.Profile, "\x00\r\n") && (r.As == "" || hookID.MatchString(r.As))
+}
+
 // All readers/writers hold bindings.json.lock. This is intentionally separate
 // from the strict cross-language authority schema: opt-out grants no ownership.
 func readCodexOptOuts(authority string) (codexOptOuts, error) {
@@ -30,24 +37,14 @@ func readCodexOptOuts(authority string) (codexOptOuts, error) {
 		return file, nil
 	}
 	if err != nil {
-		return file, err
-	}
-	if err := validateCodexStateJSON(raw); err != nil {
-		return file, err
+		return file, fmt.Errorf("Codex opt-out file %s: %w", authority+".optout", err)
 	}
 	file = codexOptOuts{} // existing files must supply both version and disabled
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&file); err != nil {
-		return file, err
-	}
-	if file.Version != 1 || file.Disabled == nil || len(file.Disabled) > 1024 {
-		return file, usageErr("invalid Codex opt-out state")
-	}
-	for _, row := range file.Disabled {
-		if !filepath.IsAbs(row.Config) || row.Profile == "" || strings.ContainsAny(row.Profile, "\x00\r\n") || (row.As != "" && !hookID.MatchString(row.As)) {
-			return file, usageErr("invalid Codex opt-out target")
-		}
+	if validateCodexStateJSON(raw) != nil || decoder.Decode(&file) != nil || file.Version != 1 || file.Disabled == nil || len(file.Disabled) > 1024 ||
+		slices.ContainsFunc(file.Disabled, func(row codexOptOut) bool { return !row.valid() }) {
+		return file, usageErr("invalid Codex opt-out file " + authority + ".optout; move it away, then run `vecnet codex unbind` again for each profile that must stay unbound")
 	}
 	return file, nil
 }
@@ -55,8 +52,8 @@ func (f codexOptOuts) disabled(config, profile, as string) bool {
 	return slices.Contains(f.Disabled, codexOptOut{config, profile, as})
 }
 func (f *codexOptOuts) disable(config, profile, as string) {
-	if !f.disabled(config, profile, as) {
-		f.Disabled = append(f.Disabled, codexOptOut{config, profile, as})
+	if row := (codexOptOut{config, profile, as}); row.valid() && !slices.Contains(f.Disabled, row) {
+		f.Disabled = append(f.Disabled, row)
 	}
 }
 func (f *codexOptOuts) enable(config, profile, as string) {

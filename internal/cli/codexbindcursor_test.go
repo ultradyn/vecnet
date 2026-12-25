@@ -20,14 +20,14 @@ func unboundAppHookFixture(t *testing.T) *appHookFixture {
 }
 
 // codexBind runs `codex bind` and gives the new row the generation that run passes.
-func (f *appHookFixture) codexBind(t *testing.T) (int, string) {
+func (f *appHookFixture) codexBind(t *testing.T) (int, string, string) {
 	t.Helper()
 	var out, errs bytes.Buffer
 	code := RunContext(t.Context(), []string{"--net", "p", "codex", "bind", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"]}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
 	if code == 0 {
 		f.updateOwner(t, func(b *codexBinding) { b.Generation = appHookGeneration })
 	}
-	return code, errs.String()
+	return code, out.String(), errs.String()
 }
 
 func (f *appHookFixture) setFailure(failure string) {
@@ -41,7 +41,7 @@ func (f *appHookFixture) setFailure(failure string) {
 func TestCodexBindTakesTheCursor(t *testing.T) {
 	f := unboundAppHookFixture(t)
 	f.add(t, "wake", "waiting before the binding", "")
-	if code, errs := f.codexBind(t); code != 0 {
+	if code, _, errs := f.codexBind(t); code != 0 {
 		t.Fatalf("bind: exit %d, %s", code, errs)
 	}
 	f.add(t, "wake", "before the first claim", "")
@@ -51,7 +51,7 @@ func TestCodexBindTakesTheCursor(t *testing.T) {
 
 func TestCodexBindCursorOutlastsAnOutage(t *testing.T) {
 	f := unboundAppHookFixture(t)
-	if code, errs := f.codexBind(t); code != 0 {
+	if code, _, errs := f.codexBind(t); code != 0 {
 		t.Fatalf("bind: exit %d, %s", code, errs)
 	}
 	f.setFailure("500")
@@ -70,14 +70,14 @@ func TestCodexBindNeedsTheEventLog(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			f := unboundAppHookFixture(t)
 			f.setFailure(failure)
-			if code, errs := f.codexBind(t); code == 0 || errs == "" {
+			if code, _, errs := f.codexBind(t); code == 0 || errs == "" {
 				t.Fatalf("exit %d, stderr %q", code, errs)
 			}
 			if _, err := os.Stat(f.env["VECNET_CODEX_BINDINGS"]); !os.IsNotExist(err) {
 				t.Fatal("a binding was written", err)
 			}
 			f.setFailure("")
-			if code, errs := f.codexBind(t); code != 0 {
+			if code, _, errs := f.codexBind(t); code != 0 {
 				t.Fatalf("bind again: exit %d, %s", code, errs)
 			}
 		})
@@ -91,7 +91,7 @@ func TestCodexBindKeepsAnExistingCursor(t *testing.T) {
 	if err := os.Remove(f.env["VECNET_CODEX_BINDINGS"]); err != nil {
 		t.Fatal(err)
 	}
-	if code, errs := f.codexBind(t); code != 0 {
+	if code, _, errs := f.codexBind(t); code != 0 {
 		t.Fatalf("bind: exit %d, %s", code, errs)
 	}
 	got, _, _ := f.run(t, "c1", "wake")

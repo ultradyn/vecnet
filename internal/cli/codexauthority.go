@@ -61,6 +61,12 @@ func readCodexAuthority(path string) (codexBindingsFile, error) {
 // codexPathProblem says why a stored path is no longer the one that was bound,
 // or "".
 func codexPathProblem(what, path string, dir bool) string {
+	switch {
+	case path == "": // Releases before v0.2.2 wrote no config path.
+		return "the binding has no " + what
+	case !filepath.IsAbs(path):
+		return what + " " + path + " is not an absolute path"
+	}
 	resolved, err := canonicalCodexPath(path)
 	var info os.FileInfo
 	if err == nil {
@@ -82,6 +88,9 @@ func codexPathProblem(what, path string, dir bool) string {
 }
 
 func codexConfigProblem(b codexBinding) string {
+	if b.ConfigPath == "" {
+		return codexPathProblem("config path", "", false)
+	}
 	return codexPathProblem("config file", b.ConfigPath, false)
 }
 
@@ -97,6 +106,9 @@ func codexRowHint(b codexBinding, config string) string {
 		if b.ConfigPath != config { // Only its own config may unbind a row whose config still works.
 			command += " with VECNET_CONFIG set to " + b.ConfigPath
 		}
+	}
+	if !filepath.IsAbs(b.ConfigPath) || !filepath.IsAbs(b.CodexHome) { // No path that could be restored.
+		return problem + "; remove the binding with " + command
 	}
 	return problem + "; restore it, or remove the binding with " + command
 }
@@ -135,9 +147,10 @@ func codexResolvedPath(path string) string {
 	}
 }
 
-// codexSamePath compares a stored path with one that the caller gave.
+// codexSamePath compares a stored path with one that the caller gave. A stored
+// path that is empty or relative names no place, least of all the current directory.
 func codexSamePath(stored, given string) bool {
-	return stored == given || codexResolvedPath(stored) == codexResolvedPath(given)
+	return stored == given || filepath.IsAbs(stored) && codexResolvedPath(stored) == codexResolvedPath(given)
 }
 
 // encoding/json accepts case-insensitive struct keys and null scalars. Reject

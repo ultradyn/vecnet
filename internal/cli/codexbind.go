@@ -360,8 +360,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		noMatch := fmt.Sprintf("no Codex binding for thread %s in %s; see `vecnet codex bindings`", thread, namespace)
 		for _, b := range file.Bindings {
 			// The config that was bound can be a symlink by now, as dotfile managers make it.
-			resolved := codexResolvedPath(b.ConfigPath)
-			mine := b.ConfigPath == namespace || resolved == namespace
+			mine := codexSamePath(b.ConfigPath, namespace)
 			remove := mine && b.Profile == a.namedProfile() && b.As == a.as
 			if thread != "" {
 				remove = b.ThreadID == thread && (!o.has("codex-home") || codexSamePath(b.CodexHome, o.str("codex-home")))
@@ -387,7 +386,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 					return err
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
-				optouts.disable(resolved, b.Profile, b.As)
+				if filepath.IsAbs(b.ConfigPath) {
+					optouts.disable(codexResolvedPath(b.ConfigPath), b.Profile, b.As)
+				}
 			}
 			if !remove {
 				kept = append(kept, b)
@@ -408,8 +409,8 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				hint = "; " + hint
 			}
 			sameProfile := b.ConfigPath == binding.ConfigPath && b.Profile == binding.Profile && b.As == binding.As
-			if b.ConfigPath == "" && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("legacy binding has no config namespace; migrate it explicitly")
+			if !filepath.IsAbs(b.ConfigPath) && b.Profile == binding.Profile && b.As == binding.As {
+				return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
 			}
 			if b.ConfigPath != binding.ConfigPath && codexSamePath(filepath.Dir(b.ConfigPath), filepath.Dir(binding.ConfigPath)) && b.Profile == binding.Profile && b.As == binding.As {
 				return usageErr("config files share delivery state; use distinct config directories" + hint)
