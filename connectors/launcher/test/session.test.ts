@@ -419,6 +419,13 @@ test('a cancel sends none of the input behind a long text whose turn the ledger 
   assert.equal(s.turns().length, 1); assert.equal(s.sends.length, 0);
   s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0);
 });
+test('after a restart that finds a long turn unread, a settle that fails ends its wait, and the input behind it is sent', async t => {
+  const s = await waitingUpload(t, { attach: false, kind: 'turn_running' }); s.publish(s.event('long')); s.lane.attach(s.handle); await tick(); // The backend is idle, the turn is not recorded.
+  const d = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.deepEqual(s.turns(), []);
+  s.handle.settle = async () => { throw new Error('backend unreachable'); };
+  await assert.rejects(s.lane.settle('requested', 'settled')); assert.equal(s.turns().length, 1); assert.equal(s.sends.length, 0);
+  s.clock.advance(1000); await tick(); assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['start', [d.delivery_id]]]);
+});
 test('a turn that cannot be recorded when its long text gets its place gives the place back, and is tried again', async t => {
   const s = await waitingUpload(t), record = s.ledger.recordTurn, inputs = s.ledger.inputs; let fail = true;
   s.ledger.recordTurn = (...args) => { if (fail) throw new Error('disk full'); return record(...args); };
