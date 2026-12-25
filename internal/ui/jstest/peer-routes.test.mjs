@@ -50,8 +50,9 @@ test('unverifiedRoute: the route in use when nothing is pushed through it', () =
   assert.deepEqual(of([r('a', false)]), ['a', true, '']);
   assert.deepEqual(of([r('a', true), r('b', false)]), ['b', false, 'peer'], 'an older verified route does not push meanwhile');
   assert.deepEqual(of([r('a', false), r('b', false)]), ['b', false, '']);
-  assert.deepEqual(of([r('p', true, 'principal'), r('a', false)]), ['a', true, 'principal']);
-  // The principal's newer route serves the peers that have none at that time.
+  // The principal's route can be in use beside the peer's own: once a newer own one
+  // is removed, one that the principal gets takes over, and stays after a move.
+  assert.deepEqual(of([r('p', true, 'principal'), r('a', false)]), ['a', false, 'principal']);
   assert.deepEqual(of([r('a', false), r('p', true, 'principal')]), ['a', false, 'principal']);
   // Without b the hub takes a, which is not verified either.
   assert.deepEqual(of([r('p', true, 'principal'), r('a', false), r('b', false)]), ['b', false, '']);

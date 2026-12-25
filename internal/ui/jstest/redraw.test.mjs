@@ -267,7 +267,7 @@ test('the Routes section says that nothing is pushed while the route in use is n
       'The peer\'s newest own route, route_b.example, is not verified. Unless a newer one was removed since, it is the route in use, and ' + waits + 'Press Verify to start pushes, or remove it to use the older route.');
     data.peers[0].principal_id = 'prn_a';
     assert.equal(await show([listed('route_p', AT, 'prn_a'), listed('route_a', null)]),
-      'The route in use, route_a.example, is not verified, so ' + waits + 'Press Verify to start pushes, or remove it to use the principal\'s route.');
+      'The peer\'s newest own route, route_a.example, is not verified. Unless a newer one was removed since, it is the route in use, and ' + waits + 'Press Verify to start pushes, or remove it to use the principal\'s route.');
     assert.equal(await show([listed('route_p', null, 'prn_a')]),
       'The route in use, route_p.example, is not verified, so ' + waits + 'It is the principal\'s: run vecnet route verify route_p to start pushes.');
     data.peers[0].peer.kind = 'grokbot';

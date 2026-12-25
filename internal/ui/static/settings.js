@@ -697,6 +697,7 @@ export function mount(root, ctx) {
     if (!dialog.open) {
       const a = document.activeElement;
       ui.backFk = (a && page.contains(a) ? a.getAttribute('data-fk') : '') || ui.parked || '';
+      document.body.append(dialog); // behind any dialog that is open: a toast goes into the last one
       dialog.showModal();
       if (ui.cancel) ui.cancel.focus();
     }

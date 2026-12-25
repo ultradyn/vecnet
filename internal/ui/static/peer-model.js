@@ -250,8 +250,9 @@ export function routeSetup(facts, routes) {
 // it never answered a challenge; null when there is none, or the list does not
 // show which one is in use. The hub does not say: a new route of the peer's own
 // takes over at once, and removing one puts back the oldest verified one of its
-// own, else the oldest of its own, else its principal's. So with several, sure is
-// false: it is the newest unless a newer one was removed. instead is whose
+// own, else the oldest of its own, else its principal's; one that the principal
+// gets later can then take over as well. So with several, sure is false: it is
+// the newest of its own unless a newer one was removed. instead is whose
 // verified route takes over if this one is removed: 'peer', 'principal' or ''.
 // route is null when the newest is verified and an older one, which may be the
 // one in use, is not.
@@ -262,8 +263,7 @@ export function unverifiedRoute(facts, routes) {
   if (!route || route.verified) return own.some(r => !r.verified) ? { route: null, sure: false, instead: '' } : null;
   const others = own.slice(0, -1), inherited = own.length ? routes.filter(r => r.via !== 'peer') : [];
   const instead = others.some(r => r.verified) ? 'peer' : !others.length && inherited[0]?.verified ? 'principal' : '';
-  const sure = !others.length && routes.at(-1) === route;
-  return { route, sure, instead };
+  return { route, sure: routes.length === 1, instead };
 }
 
 // normalizeKey takes a pasted routine key: trimmed, one leading "Bearer "
