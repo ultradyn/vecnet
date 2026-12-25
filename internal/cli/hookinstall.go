@@ -841,11 +841,16 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	f, err := platform.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	f, err := createHookTemporary(dir, "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
+	// Before the content, which not everyone who can read dir may see.
+	if err := copyHookAccess(path, f.Name()); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if _, err := f.Write(body); err != nil {
 		_ = f.Close()
 		return err

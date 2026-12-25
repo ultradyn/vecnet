@@ -136,7 +136,7 @@ func TestCodexHookFirstBackupIsTheFirstWithForeignContent(t *testing.T) {
 	}
 	for i := range 9 {
 		if i == 2 {
-			if err := cliFixtureWriteFile(path, []byte(hookBackupUserFile), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(hookBackupUserFile), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}

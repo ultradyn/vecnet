@@ -47,6 +47,9 @@ func TestConcurrentHookInstallsKeepEveryProfile(t *testing.T) {
 			home, dir := hookLockFixture(t)
 			link := filepath.Join(filepath.Dir(dir), "link")
 			linked := os.Symlink(dir, link) == nil
+			if _, err := os.Stat(link); err != nil {
+				linked = false // Wine reports success without making a link
+			}
 			for round := range 8 {
 				name := fmt.Sprintf("hooks-%d.json", round)
 				var more []string
