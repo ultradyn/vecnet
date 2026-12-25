@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,6 +76,39 @@ func (s *server) waitFor(q string) (time.Duration, error) {
 	return time.Duration(n) * unit, nil
 }
 
+// pollOptions are the query parameters of a long poll; a stream takes none.
+type pollOptions struct {
+	wait  time.Duration
+	limit int  // most events in one answer
+	refs  bool // answer refsData in place of each event's data
+}
+
+func (s *server) pollOptionsFor(q url.Values) (pollOptions, error) {
+	invalid := func(field, msg string) (pollOptions, error) {
+		e := hub.E(http.StatusUnprocessableEntity, "invalid_value", msg)
+		e.Details["field"] = field
+		return pollOptions{}, e
+	}
+	wait, err := s.waitFor(q.Get("wait"))
+	if err != nil {
+		return pollOptions{}, err
+	}
+	o := pollOptions{wait: wait, limit: eventsReadLimit}
+	if v := q.Get("limit"); v != "" {
+		if o.limit, err = strconv.Atoi(v); err != nil || o.limit < 1 || o.limit > eventsReadLimit {
+			return invalid("limit", "limit must be a number from 1 to "+strconv.Itoa(eventsReadLimit))
+		}
+	}
+	switch q.Get("detail") {
+	case "":
+	case "refs":
+		o.refs = true
+	default:
+		return invalid("detail", "detail must be refs, or left out for whole events")
+	}
+	return o, nil
+}
+
 // getEvents is GET /v1/events (PROTOCOL §2.3): SSE when Accept names
 // text/event-stream, else long-poll JSON.
 func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
@@ -95,9 +129,9 @@ func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sse := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
-	var wait time.Duration
+	opts := pollOptions{limit: eventsReadLimit}
 	if !sse {
-		if wait, err = s.waitFor(r.URL.Query().Get("wait")); err != nil {
+		if opts, err = s.pollOptionsFor(r.URL.Query()); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -106,11 +140,11 @@ func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
 		// A long poll holds the request for up to wait: lift the server's
 		// read deadline and give the write the hold plus a margin (§20.3).
 		rc := http.NewResponseController(w)
-		holdOpen(rc, time.Now().Add(wait+sseWriteTimeout))
+		holdOpen(rc, time.Now().Add(opts.wait+sseWriteTimeout))
 		defer drainWritesOnStop(rc, s.Stop)()
 	}
 	// The first read validates the cursor (409 before any 200 is written).
-	first, err := s.Hub.Log.Read(ctx, owners, cur, eventsReadLimit)
+	first, err := s.Hub.Log.Read(ctx, owners, cur, opts.limit)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -129,7 +163,7 @@ func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
 		s.streamSSE(w, r, c.PrincipalID, owners, cur, first, alive)
 		return
 	}
-	s.longPoll(w, r, c.PrincipalID, owners, cur, first, wait, alive)
+	s.longPoll(w, r, c.PrincipalID, owners, cur, first, opts, alive)
 }
 
 // startCursor picks the cursor (PROTOCOL §2.3): Last-Event-ID, else ?after=,
@@ -192,16 +226,16 @@ type restartHint struct {
 }
 
 // longPoll answers at once when first has events, else holds until an
-// append for the owners, a change to the credential or wait elapses; once
+// append for the owners, a change to the credential or opts.wait elapses; once
 // alive reports false it answers empty, and the next poll meets the new state.
-func (s *server) longPoll(w http.ResponseWriter, r *http.Request, prn string, owners []string, cur eventlog.Cursor, first []envelope.Event, wait time.Duration, alive func(context.Context) bool) {
+func (s *server) longPoll(w http.ResponseWriter, r *http.Request, prn string, owners []string, cur eventlog.Cursor, first []envelope.Event, opts pollOptions, alive func(context.Context) bool) {
 	drain, done := s.Drain.join()
 	defer done()
 	ctx := r.Context()
 	var restarting *restartHint
 	evs := first
-	if len(evs) == 0 && wait > 0 {
-		timer := time.NewTimer(wait)
+	if len(evs) == 0 && opts.wait > 0 {
+		timer := time.NewTimer(opts.wait)
 		defer timer.Stop()
 	hold:
 		for {
@@ -209,13 +243,13 @@ func (s *server) longPoll(w http.ResponseWriter, r *http.Request, prn string, ow
 			woke := s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
 			if !alive(ctx) {
 				cancel()
-				evs = nil
+				evs = []envelope.Event{} // nil would encode as null
 				break hold
 			}
 			// Re-read after registering, so an append that landed between
 			// the first read and Wait is not missed.
 			var err error
-			evs, err = s.Hub.Log.Read(ctx, owners, cur, eventsReadLimit)
+			evs, err = s.Hub.Log.Read(ctx, owners, cur, opts.limit)
 			if err != nil || len(evs) > 0 {
 				cancel()
 				if err != nil {
@@ -261,15 +295,50 @@ func (s *server) longPoll(w http.ResponseWriter, r *http.Request, prn string, ow
 	if len(evs) > 0 {
 		next = evs[len(evs)-1].Cursor
 	}
-	projected, err := s.Hub.ProjectEventBlobStates(ctx, callerFrom(ctx), evs)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if len(evs) > 0 {
-		evs = projected
+	if opts.refs {
+		for i := range evs {
+			if evs[i].Type != "hub_notice" {
+				evs[i].Data = refsData(evs[i].Data)
+			}
+		}
+	} else {
+		projected, err := s.Hub.ProjectEventBlobStates(ctx, callerFrom(ctx), evs)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if len(evs) > 0 {
+			evs = projected
+		}
 	}
 	writeJSON(w, http.StatusOK, pollBody{Events: evs, NextCursor: next, HubRestarting: restarting})
+}
+
+// refsData is the data of an event under detail=refs: the members that say what
+// it touched, as they stand in the full data. A null stays null and an absent
+// member stays absent, which a client can tell apart. Maps rather than a
+// struct, which would also take a member spelt in another case.
+func refsData(data json.RawMessage) json.RawMessage {
+	var full, message map[string]json.RawMessage
+	_ = json.Unmarshal(data, &full) // anything but an object has none of them
+	refs := map[string]any{}
+	for _, k := range []string{"thread_id", "peer_id", "reason"} {
+		if v, ok := full[k]; ok {
+			refs[k] = v
+		}
+	}
+	if raw, ok := full["message"]; ok && json.Unmarshal(raw, &message) == nil {
+		if message == nil {
+			refs["message"] = nil
+		} else if v, ok := message["thread_id"]; ok {
+			refs["message"] = map[string]json.RawMessage{"thread_id": v}
+		}
+	}
+	out, err := json.Marshal(refs)
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return out
 }
 
 // waitKeys are what a stream waits on: its owners' logs, and the principal,
@@ -316,14 +385,43 @@ func (s *server) streamSSE(w http.ResponseWriter, r *http.Request, prn string, o
 	if !conn.send(ctx, []byte("retry: 3000\n\n")) || !conn.send(ctx, []byte("id: "+cur.String()+"\ndata:\n\n")) {
 		return
 	}
-	// emit queues evs and advances cur; false means drop the connection.
-	emit := func(evs []envelope.Event) bool {
+	// Whatever ended the stream, frames still queued do not go to a credential
+	// or an owner set that has gone. A restart flushes them instead, and it can
+	// cancel ctx during the check, so ctx is read after it.
+	defer func() {
+		if !alive(ctx) && ctx.Err() == nil {
+			conn.dropQueued()
+		}
+	}()
+	// arm registers a wakeup and then checks that the stream may go on, in that
+	// order, so no change falls between the two.
+	arm := func() (woke <-chan struct{}, release context.CancelFunc, ok bool) {
+		wctx, release := context.WithCancel(ctx)
+		woke = s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
+		return woke, release, alive(ctx)
+	}
+	// emit queues evs and advances cur; false means drop the connection. Once
+	// woke fires it checks the stream again, once for each wake and not for each
+	// frame, so a page being sent stops soon after its credential goes. The
+	// caller's woke stays fired, which tells it to read again after the page.
+	emit := func(evs []envelope.Event, woke <-chan struct{}) bool {
 		projected, err := s.Hub.ProjectEventBlobStates(ctx, callerFrom(ctx), evs)
 		if err != nil {
 			return false
 		}
 		evs = projected
+		release := func() {}
+		defer func() { release() }()
 		for _, ev := range evs {
+			select {
+			case <-woke:
+				release()
+				var ok bool
+				if woke, release, ok = arm(); !ok {
+					return false
+				}
+			default:
+			}
 			f, err := sseFrame(ev)
 			if err != nil || !conn.send(ctx, f) {
 				return false
@@ -336,42 +434,43 @@ func (s *server) streamSSE(w http.ResponseWriter, r *http.Request, prn string, o
 		}
 		return true
 	}
-	if !emit(first) {
+	woke, release, ok := arm()
+	ok = ok && emit(first, woke)
+	release()
+	if !ok {
 		return
 	}
 	hb := time.NewTicker(s.heartbeat())
 	defer hb.Stop()
 	for {
-		if !s.sseTail(ctx, conn, prn, owners, &cur, hb.C, emit, alive) {
+		if !s.sseTail(ctx, conn, owners, &cur, hb.C, arm, emit) {
 			return
 		}
 	}
 }
 
-// sseTail registers a wakeup, checks the stream may go on, replays everything
-// after *cur (the read runs after the registration, so no append is missed),
-// then waits for an append, a heartbeat tick, the client leaving or the writer
-// failing. Every wake and every tick comes back through here, so no frame is
-// read for a credential or an owner set that has gone. It reports false when
-// the stream must end.
-func (s *server) sseTail(ctx context.Context, conn *sseConn, prn string, owners []string, cur *eventlog.Cursor, tick <-chan time.Time, emit func([]envelope.Event) bool, alive func(context.Context) bool) bool {
-	wctx, cancel := context.WithCancel(ctx)
-	defer cancel() // unregisters the waiter
-	woke := s.Hub.Log.Wait(wctx, waitKeys(prn, owners))
-	if !alive(ctx) {
+// sseTail arms a wakeup and the check behind it, then sends one page of what
+// follows *cur (the read runs after the registration, so no append is missed).
+// After a full page it returns for the next one; otherwise it waits for an
+// append, a heartbeat tick, the client leaving or the writer failing. Every
+// page, wake and tick comes back through here, so nothing is read for a
+// credential or an owner set that has gone. It reports false when the stream
+// must end.
+func (s *server) sseTail(ctx context.Context, conn *sseConn, owners []string, cur *eventlog.Cursor, tick <-chan time.Time, arm func() (<-chan struct{}, context.CancelFunc, bool), emit func([]envelope.Event, <-chan struct{}) bool) bool {
+	woke, release, ok := arm()
+	defer release() // unregisters the waiter
+	if !ok {
 		return false
 	}
-	for {
-		evs, err := s.Hub.Log.Read(ctx, owners, *cur, eventsReadLimit)
-		if err != nil {
-			return false // cursor purged mid-stream or ctx done: the client reconnects
-		}
-		if !emit(evs) {
-			return false
-		}
-		if len(evs) < eventsReadLimit {
-			break
-		}
+	evs, err := s.Hub.Log.Read(ctx, owners, *cur, eventsReadLimit)
+	if err != nil {
+		return false // cursor purged mid-stream or ctx done: the client reconnects
+	}
+	if !emit(evs, woke) {
+		return false
+	}
+	if len(evs) == eventsReadLimit {
+		return true
 	}
 	select {
 	case <-conn.draining:

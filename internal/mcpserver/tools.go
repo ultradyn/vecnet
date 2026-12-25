@@ -1183,12 +1183,12 @@ func toolSpecs(defs schema) []toolSpec {
 			"Give exactly one of data_base64 (a PNG, JPEG, GIF or WebP image, at most 160 KiB once decoded) " +
 			"or url (an https URL to such an image, at most 2 MiB, that the hub fetches itself; redirects are not followed). " +
 			"The hub center-crops it to a square, resizes it to 128x128 and stores a PNG; the URL is not kept. " +
-			"SVG is refused. Limited to " + strconv.Itoa(hub.DefaultAvatarChangesPerHour) + " changes per hour. Returns {avatar: sha256}.",
+			"SVG is refused. Limited to " + strconv.Itoa(hub.DefaultAvatarChangesPerHour) + " changes and " + strconv.Itoa(hub.AvatarFetchesPerHour) + " url fetches per hour. Returns {avatar: sha256}.",
 		input: object(schema{
 			"data_base64": schema{"type": "string", "maxLength": mcpAvatarBase64Max,
 				"description": "Standard base64 of the image bytes, at most 160 KiB decoded. For larger images use url."},
 			"url": schema{"type": "string", "maxLength": 2048, "pattern": "^https://",
-				"description": "https URL of an image the hub fetches (public hosts only, no redirects, 2 MiB, 10 s)."},
+				"description": "https URL of an image the hub fetches (public hosts on port 443 only, no redirects, 2 MiB, 10 s)."},
 			"as": ref("peerId"),
 		}),
 		annotations: writeAnnotations(true), precheck: precheckBase64(mcpAvatarMax, avatarTooLarge), call: callSetAvatar,

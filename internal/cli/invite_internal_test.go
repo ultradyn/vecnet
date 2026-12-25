@@ -233,6 +233,44 @@ func TestPeerInviteEndToEnd(t *testing.T) {
 	}
 }
 
+// A --profile that cannot be used is refused before the hub is asked: no peer
+// is created, and a token that was already given out still enrols.
+func TestPeerInviteBadProfileReachesNoHub(t *testing.T) {
+	env := testhub.Start(t)
+	opDir := operatorDir(t, env)
+	refused := func(args ...string) {
+		t.Helper()
+		code, out, errs := cliRun(t, opDir, "", append([]string{"--net", "op", "peer", "invite"}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(errs, "--profile must match") {
+			t.Fatalf("peer invite %q: %d %q %q", args, code, out, errs)
+		}
+	}
+	count := func() (n int) {
+		t.Helper()
+		if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM peers WHERE name = 'Scout Bot'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	refused("--name", "Scout Bot", "--profile", "scout bot")
+	if n := count(); n != 0 {
+		t.Fatalf("the refused invite created %d peers", n)
+	}
+
+	code, out, errs := cliRun(t, opDir, "", "--net", "op", "--json", "peer", "invite", "--name", "Scout Bot", "--profile", "scout")
+	var j struct {
+		PeerID     string `json:"peer_id"`
+		EnrolToken string `json:"enrol_token"`
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &j) != nil || count() != 1 {
+		t.Fatalf("invite: %d %s %s", code, out, errs)
+	}
+	refused(j.PeerID, "--profile", "scout bot")
+	if code, _, errs := cliRun(t, t.TempDir(), j.EnrolToken, "enrol", "--hub", env.URL, "--token", "-", "--profile", "scout"); code != 0 {
+		t.Fatalf("the refused re-issue ended the first token: %d %s", code, errs)
+	}
+}
+
 // --copy pipes the block into the first clipboard tool on PATH and still
 // prints it; with none it says so.
 func TestPeerInviteCopy(t *testing.T) {

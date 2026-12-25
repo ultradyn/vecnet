@@ -340,7 +340,7 @@ func TestPrefsFromChatDoesNotMarkRead(t *testing.T) {
 	}
 	p.press("r")
 	p.idle()
-	p.send(chatTickMsg{})
+	p.send(chatWakeMsg{})
 	p.idle()
 	if id := chatHark; chatOf(m).readAsk[id] == "msg_prefs_hidden" || chatOf(m).readTo[id] == "msg_prefs_hidden" || len(a.reads()) != before {
 		t.Fatalf("refresh or tick marked a hidden chat read: asks %q to %q reads %d", chatOf(m).readAsk[id], chatOf(m).readTo[id], len(a.reads()))

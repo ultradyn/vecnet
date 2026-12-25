@@ -32,14 +32,15 @@ import (
 )
 
 const (
-	// chatPoll is how often the screen looks at the tab: a tab switch reaches
-	// no screen, and the thread it reveals still has to open and mark read.
-	chatPoll = 250 * time.Millisecond
-
 	chatExpandMax = 1 << 20  // the most spilled text e will show
 	chatBlobMax   = 25 << 20 // §2.7's cap on one blob, for s
 	chatSpillAt   = 4096     // bytes a message holds before the hub spills it
 	chatSaveTries = 1000
+
+	// chatSaveNameMax is the bytes a saved file's name may take: the limit of
+	// Linux file systems, and never over the 255 UTF-16 units of Windows.
+	chatSaveNameMax = 255
+	chatSaveExtMax  = 32 // bytes; past this the end of a name is not an extension
 
 	chatSpillMeta = "vecnet.spilled"
 	chatSpillName = "message.md"
@@ -152,7 +153,9 @@ type chatReader struct {
 }
 
 type (
-	chatTickMsg struct{}
+	// chatWakeMsg follows a change of what the shell shows (Model.Update). It
+	// carries nothing: every message makes the screen look at the shell again.
+	chatWakeMsg struct{}
 	chatSentMsg struct {
 		thread, text, shas string
 		result             opapi.SendResult
@@ -207,7 +210,7 @@ type (
 
 // chatScreen is the chat tab: thread list, log, who-and-files, composer.
 type chatScreen struct {
-	ticking, registered, insert, narrow bool
+	registered, insert, narrow bool
 
 	thread  string // the thread the selection below belongs to
 	sel     string // selected message id, unless follow
@@ -284,10 +287,8 @@ func (s *chatScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		cmd = s.onKey(msg, m)
 	case tea.PasteMsg:
 		if s.prompt == nil {
-			s.draft(m.CurrentThread).text += CleanBody(msg.Content)
+			s.draft(m.CurrentThread).text += CleanBody(pasteBreaks.Replace(msg.Content))
 		}
-	case chatTickMsg:
-		s.ticking = false
 	case chatSentMsg:
 		cmd = s.onSent(msg, m)
 	case chatUploadedMsg:
@@ -318,7 +319,7 @@ func (s *chatScreen) Update(msg tea.Msg, m *Model) tea.Cmd {
 		s.openNew = ""
 	}
 	s.reopenMsg(m)
-	return tea.Batch(cmd, s.arm(), s.sync(m))
+	return tea.Batch(cmd, s.sync(m))
 }
 
 func (s *chatScreen) register(m *Model) {
@@ -330,14 +331,6 @@ func (s *chatScreen) register(m *Model) {
 	m.Commands["attach"] = Command{Help: "[path]  add a file to the draft; ~/ expands, a run of spaces reads as one; alone, lists them", Run: s.commandAttach}
 	m.Commands["detach"] = Command{Help: "[n]  remove the nth file from the draft, or every file", Run: s.commandDetach}
 	m.Commands["react"] = Command{Help: "[n] <emoji|name> [--wake|--wake-idle|--hold]  toggle a reaction; n counts back from the newest message (1 = newest), default the selected one", Run: s.commandReact}
-}
-
-func (s *chatScreen) arm() tea.Cmd {
-	if s.ticking {
-		return nil
-	}
-	s.ticking = true
-	return tea.Tick(chatPoll, func(time.Time) tea.Msg { return chatTickMsg{} })
 }
 
 // track resets everything that belongs to one thread when another is opened,
@@ -987,8 +980,79 @@ func (s *chatScreen) commandDetach(m *Model, args []string) tea.Cmd {
 	return nil
 }
 
-// commandMsg is :msg <peer-prefix> <text>. The prefix matches a peer's name,
-// case-insensitively, or its id; the send names the peer by id (§2.2 step 2).
+// chatPeerFor is the peer that the first of a :msg's words names, or why it
+// names none: an exact id, then an exact name, then a prefix of one name or id.
+// Names ignore case. A disabled or archived peer answers only to its full id,
+// and its exact name is refused rather than read as a prefix, which could send
+// the text to somebody else. So could a name with a space, because the line is
+// split there: a name is refused when it and the next words spell a longer one.
+func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
+	arg := words[0]
+	lower, line := strings.ToLower(arg), strings.ToLower(strings.Join(words, " "))+" "
+	var exact, longer, retired, prefixed, hidden []opapi.PeerRow
+	for _, row := range peers {
+		// An agent may pick a name that is spelled as another peer's id.
+		if row.Peer.PeerID == arg {
+			return arg, Clean(row.Peer.Name), ""
+		}
+		gone := row.Disabled || row.ArchivedAt != nil
+		has := strings.ToLower(strings.Join(strings.Fields(Clean(row.Peer.Name)), " "))
+		if !gone && has != lower && strings.HasPrefix(line, has+" ") {
+			longer = append(longer, row)
+		}
+		switch {
+		case has == lower && gone:
+			retired = append(retired, row)
+		case has == lower:
+			exact = append(exact, row)
+		case !strings.HasPrefix(has, lower) && !strings.HasPrefix(row.Peer.PeerID, arg):
+		case gone:
+			hidden = append(hidden, row)
+		default:
+			prefixed = append(prefixed, row)
+		}
+	}
+	list := func(rows []opapi.PeerRow, sep string, text func(opapi.Peer) string) string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = text(row.Peer)
+		}
+		return strings.Join(out, sep)
+	}
+	// The longest first: it is the likeliest one, and the row is cut at the
+	// terminal's width.
+	slices.SortStableFunc(longer, func(a, b opapi.PeerRow) int { return len(b.Peer.Name) - len(a.Peer.Name) })
+	bare := func(p opapi.Peer) string { return Clean(p.Name) }
+	withID := func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" }
+	named := exact
+	if len(named) == 0 {
+		named = retired
+	}
+	switch {
+	case len(exact) > 1, len(named) > 0 && len(longer) > 0:
+		// The longer names come first: the row is cut at the terminal's width,
+		// and only an id reaches them.
+		return "", "", "ambiguous name " + arg + ": " + list(append(longer, named...), ", ", withID)
+	case len(exact) == 1:
+		prefixed = exact
+	case len(retired) > 0:
+		// The id comes early and the name not at all: the row is cut at the
+		// terminal's width, and no screen shows an id to copy.
+		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(p opapi.Peer) string { return p.PeerID })
+	case len(prefixed) > 1 && len(longer) > 0:
+		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", withID)
+	case len(prefixed) > 1:
+		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", bare)
+	case len(prefixed) == 0 && len(hidden) > 0:
+		return "", "", "no peer matches " + arg + "; a disabled or archived peer needs its full id"
+	case len(prefixed) == 0:
+		return "", "", "no peer matches " + arg
+	}
+	return prefixed[0].Peer.PeerID, Clean(prefixed[0].Peer.Name), ""
+}
+
+// commandMsg is :msg <peer-prefix> <text>. The send names the peer by id (§2.2
+// step 2).
 func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 	if len(args) < 2 {
 		return s.refuseMsg(m, args, "usage: msg <peer-prefix> <text>")
@@ -996,22 +1060,11 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 	if m.stopped() {
 		return s.refuseMsg(m, args, m.Conn+": restart with a valid profile")
 	}
-	prefix := strings.ToLower(args[0])
-	var ids, names []string
-	for _, row := range m.Data.Peers {
-		name := Clean(row.Peer.Name)
-		if strings.HasPrefix(strings.ToLower(name), prefix) || strings.HasPrefix(row.Peer.PeerID, args[0]) {
-			ids, names = append(ids, row.Peer.PeerID), append(names, name)
-		}
+	id, peer, why := chatPeerFor(m.Data.Peers, args)
+	if why != "" {
+		return s.refuseMsg(m, args, why)
 	}
-	switch len(ids) {
-	case 0:
-		return s.refuseMsg(m, args, "no peer matches "+args[0])
-	case 1:
-	default:
-		return s.refuseMsg(m, args, fmt.Sprintf("ambiguous prefix %s: %s", args[0], strings.Join(names, ", ")))
-	}
-	attempt := chatNewAttempt{peer: ids[0], text: strings.Join(args[1:], " "), prio: m.Prio}
+	attempt := chatNewAttempt{peer: id, text: strings.Join(args[1:], " "), prio: m.Prio}
 	// Each attempt keeps its key until it lands, so an unchanged retry of any
 	// held line is the same request to the hub, however many are held.
 	key, ok := s.newKeys[attempt]
@@ -1020,7 +1073,7 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 		s.newKeys[attempt] = key
 	}
 	req := envelope.SendRequest{IdempotencyKey: key, Recipients: []string{attempt.peer}, Priority: attempt.prio, Content: envelope.SendContent{Text: attempt.text}}
-	api, ctx, peer := m.API, m.ctx, names[0]
+	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
 		r, err := api.Send(ctx, req)
 		return chatStartedMsg{args: args, peer: peer, attempt: attempt, result: r, err: err}
@@ -1173,8 +1226,9 @@ func (s *chatScreen) refuseLine(m *Model, cmd string, args []string, why string)
 func chatLineFree(m *Model) bool { return m.Mode == ModeNormal && !m.Help }
 
 // holdMsg keeps a :msg that did not go until the line is free, which Update
-// checks after every message. why goes with the line; reason says what happened
-// until then, because enter does not retry it yet.
+// checks after every message; closing the line or help sends one. why goes with
+// the line; reason says what happened until then, because enter does not retry
+// it yet.
 func (s *chatScreen) holdMsg(m *Model, cmd string, args []string, why, reason string) {
 	if cmd == "" {
 		cmd = "msg"
@@ -1485,19 +1539,44 @@ func chatSaveName(name, sha string) string {
 	return base
 }
 
-// chatWrite creates base, or `base (n).ext` when that exists. O_EXCL makes
-// never-overwrite hold against a race and a planted link alike.
-func chatWrite(base string, data []byte) (string, error) {
+// chatSaveAs is base, or `stem (n).ext` for n above 0. A name over
+// chatSaveNameMax bytes loses the end of its stem; any other is left alone.
+func chatSaveAs(base string, n int) string {
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	if stem == "" {
 		stem, ext = base, ""
 	}
+	number := ""
+	if n > 0 {
+		number = fmt.Sprintf(" (%d)", n)
+	}
+	if name := stem + number + ext; len(name) <= chatSaveNameMax {
+		return name
+	}
+	if len(ext) > chatSaveExtMax {
+		stem, ext = base, ""
+	}
+	cut := min(chatSaveNameMax-len(number)-len(ext), len(stem))
+	for cut < len(stem) && !utf8.RuneStart(stem[cut]) {
+		cut--
+	}
+	// Windows refuses a trailing dot or space, and the cut can also bare a
+	// device name such as NUL.
+	stem = strings.TrimRight(stem[:cut], ". ")
+	name := stem + number + ext
+	if stem == "" || !filepath.IsLocal(name) {
+		return "_" + name
+	}
+	return name
+}
+
+// chatWrite creates base, or `base (n).ext` when that exists, as chatSaveAs
+// spells them. O_EXCL makes never-overwrite hold against a race and a planted
+// link alike.
+func chatWrite(base string, data []byte) (string, error) {
 	for n := range chatSaveTries {
-		name := base
-		if n > 0 {
-			name = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		}
+		name := chatSaveAs(base, n)
 		f, err := platform.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if errors.Is(err, fs.ErrExist) {
 			continue
@@ -2289,9 +2368,10 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 		files = st.Detail.Files
 	}
 	shownFiles := min(len(files), 6)
+	moreFiles := len(files) - shownFiles
 	filesRows := 0
 	if shownFiles > 0 {
-		filesRows = shownFiles + 2
+		filesRows = shownFiles + 2 + min(moreFiles, 1)
 	}
 	participants := row.Thread.Participants
 	maxFrom := max(len(participants)-1, 0)
@@ -2323,7 +2403,7 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 	}
 	if shownFiles > 0 {
 		lines = append(lines, "", muted.Render("files:"))
-		for _, f := range files[len(files)-shownFiles:] {
+		for _, f := range files[:shownFiles] { // the hub sends the newest first
 			size := chatSize(f.Size)
 			if f.Purged {
 				size = "purged"
@@ -2344,6 +2424,9 @@ func (s *chatScreen) viewWho(m *Model, st *ThreadState, w, h int) string {
 				name = chatShort(f.SHA256)
 			}
 			lines = append(lines, th.Fg(theme.Info).Render(ansi.Truncate(name, max(w-lipgloss.Width(size)-1, 1), "…"))+" "+muted.Render(size))
+		}
+		if moreFiles > 0 {
+			lines = append(lines, muted.Render(fmt.Sprintf("+%d more", moreFiles)))
 		}
 	}
 	if g := row.Thread.Group; g != nil {
