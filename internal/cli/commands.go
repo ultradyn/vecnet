@@ -1424,22 +1424,22 @@ type sendReceipt struct {
 // a stored key with the first response and sends nothing (PROTOCOL §2.2). It
 // keeps req in lostSend while the outcome is unknown.
 func (a *app) postSend(c *client, req envelope.SendRequest) (raw json.RawMessage, resp sendReceipt, err error) {
-	// An attempt without a connection sent nothing, whatever its error says.
-	// The transport looks for another one only when the last took nothing.
-	var connected atomic.Bool
+	// An attempt that wrote nothing sent nothing, whatever its error says. The
+	// transport looks for another connection only when the last took nothing.
+	var written atomic.Bool
 	ctx := httptrace.WithClientTrace(a.ctx, &httptrace.ClientTrace{
-		GetConn: func(string) { connected.Store(false) },
-		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		GetConn:      func(string) { written.Store(false) },
+		WroteHeaders: func() { written.Store(true) },
 	})
 	for attempt := 0; attempt < 2; attempt++ {
-		connected.Store(false)
+		written.Store(false)
 		if err = c.do(ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err == nil {
 			if e := json.Unmarshal(raw, &resp); e != nil {
 				err = &hubError{Code: "bad_response", Message: e.Error()}
 			}
 		}
 		switch {
-		case connected.Load() && unansweredSend(err):
+		case written.Load() && unansweredSend(err):
 			a.lostSend = &req
 		case err == nil, sendRefused(err):
 			a.lostSend = nil

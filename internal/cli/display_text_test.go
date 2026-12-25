@@ -15,6 +15,7 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 	const (
 		hostile = "x\u202egnp.exe\u200b!\x1b[2K"
 		shown   = "x gnp.exe ! [2K"
+		unseen  = "x\u202egnp.exe\u200b!" // JSON escapes the control characters itself
 		message = "msg_00000000000000000000000001"
 		thread  = "thr_00000000000000000000000001"
 		peer    = "peer_00000000000000000000000001"
@@ -32,6 +33,8 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 		"/v1/admin/subscriptions": []any{map[string]any{"sub_id": "sub_1", "url": hostile, "expires_at": hostile, "paused_reason": hostile, "last_refresh_at": hostile}},
 		"/v1/admin/audit": map[string]any{"entries": []any{map[string]any{"at": "t", "actor": "operator", "action": "peer_rename", "target_ids": []string{peer, hostile},
 			"detail": map[string]any{"old_name": hostile + "\nforged line", "new_name": "plain", "nested": []any{hostile}}}}},
+		"/v1/diag/mcp": map[string]any{"records": []any{map[string]any{"sequence": 1, "time": "t", "kind": "oauth.client_registered",
+			"fields": map[string]any{"client_name": unseen}}}},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if body, ok := answers[r.URL.Path]; ok {
@@ -42,6 +45,13 @@ func TestListingsStripInvisibleFormatting(t *testing.T) {
 	}))
 	defer srv.Close()
 	u := profileUser(t, srv.URL, "vn_operator_synthetic")
+	// diag prints its fields as JSON.
+	if out := u.mustRun("diag", "mcp"); !strings.Contains(out, `{"client_name":"x gnp.exe !"}`) || strings.ContainsAny(out, "\u202e\u200b") {
+		t.Errorf("diag mcp: %q", out)
+	}
+	if out := u.mustRun("--json", "diag", "mcp"); !strings.Contains(out, unseen) {
+		t.Errorf("diag mcp --json changed a value: %q", out)
+	}
 	for command, fields := range map[string]int{
 		"threads": 1, "thread " + thread: 1, "peers": 1, "principal list": 1, "team list": 1,
 		"route list": 2, "dead-letters list": 1, "source list": 2, "subscriptions list": 4, "audit": 3,

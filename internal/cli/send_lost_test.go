@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -340,6 +341,50 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The repeat of a refused send takes the kept connection just as the server
+// closes it: nothing is written, and the transport looks for no other one.
+func TestSendRefusedThenAConnectionThatClosed(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		posts.Add(1)
+		writeHubProblem(w, 503, "blob_unavailable", "refused")
+	}))
+	defer srv.Close()
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	old := http.DefaultTransport
+	http.DefaultTransport = onConnection{transport, func() {
+		if posts.Load() > 0 {
+			srv.CloseClientConnections()
+			time.Sleep(50 * time.Millisecond) // until the transport has seen it
+		}
+	}}
+	defer func() { http.DefaultTransport = old }()
+	code, _, errs := profileUser(t, srv.URL, "synthetic-secret").run("send", "peer_00000000000000000000000002", "text", "--hold")
+	if n := posts.Load(); n != 1 || code != 3 {
+		t.Fatalf("exit %d after %d posts, want 3 after 1: %q", code, n, errs)
+	}
+	if strings.Contains(errs, mayBeCommitted) || hintedKey.MatchString(errs) {
+		t.Fatalf("a refused send is called committed: %q", errs)
+	}
+}
+
+// onConnection calls do when a request has its connection and before it is written.
+type onConnection struct {
+	http.RoundTripper
+	do func()
+}
+
+func (c onConnection) RoundTrip(r *http.Request) (*http.Response, error) {
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { c.do() }}
+	return c.RoundTripper.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
 }
 
 type beforeRequest struct {
