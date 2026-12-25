@@ -51,8 +51,9 @@ export function vecnetConfigPath(env: Record<string, string | undefined>): strin
 type RecordValue = Record<string, any>;
 type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
 /** The newest turn, which failed. `step` counts the wakes since turns began to fail, at
- * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn. */
-type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number };
+ * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn.
+ * If that is when a limit resets, and not the end of a delay, `reset` is the same time. */
+type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number; reset?: number };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000, day = 86_400_000;
 const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 60_000;
@@ -281,7 +282,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!running || failedRetry || failed?.retryAt === undefined || clock.now() >= failed.retryAt) return;
     let wait = failed.retryAt - clock.now();
     // A clock that is set back would stretch a delay. The reset of a limit is a time of its own.
-    if (wait > failureDelay(failed.step) && !failed.kind?.endsWith('LimitExceeded')) {
+    if (wait > failureDelay(failed.step) && failed.retryAt !== failed.reset) {
       wait = failureDelay(failed.step); failed = { ...failed, retryAt: clock.now() + wait };
     }
     failedRetry = clock.timer(Math.min(wait, 60_000), () => {
@@ -318,10 +319,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const began = turn !== undefined && saved?.key !== undefined && holds(turn, saved.key), before = known || began ? saved : undefined;
     if (began) noteHeld(turnId);
     const now = clock.now(), ended = Math.min(turnTime(turn?.completedAt) ?? now, now), step = before?.step ?? 0, delayed = ended + failureDelay(step);
-    const retryAt = retry === 'never' ? undefined : known && saved.retryAt !== undefined ? saved.retryAt
+    const kept = known && saved.retryAt !== undefined, reset = kept ? saved.reset : limitReset;
+    const retryAt = retry === 'never' ? undefined : kept ? saved.retryAt
       : retry === 'delay' ? delayed : limitReset === undefined || limitReset > now + 35 * day ? undefined : Math.max(limitReset, delayed);
     if (shown && (!known || failed?.turnId === turnId)) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
-    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
+    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}), ...(retryAt !== undefined && retryAt === reset ? { reset } : {}) });
   }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';

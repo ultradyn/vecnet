@@ -308,6 +308,20 @@ test('a clock that is set back does not stretch a delay', { skip }, async t => {
   assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= 5 * minute);
 });
 
+for (const restart of [false, true]) test(`a clock that is set back moves the delay after a limit, but not a reset${restart ? ', also over a restart' : ''}`, { skip }, async t => {
+  const h = await harness(t, { status: active, binding: { expiresAt: 1000 * hour } }), { now } = h.clock; let back = 0; h.clock.now = () => now() - back;
+  const setBack = async (ms: number) => { back += ms; if (restart) await h.restart(); else await h.tick(minute); }; // The running engine looks once a minute.
+  await h.tick(2 * day); await queue(h, 'wake_idle');
+  await fail(h, 'usageLimitExceeded', { primary: window(100, inHours(h, 0) - minute) }); // Over already, so the first delay counts.
+  await setBack(day); assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= minute, 'the delay is counted from now');
+  await h.tick(minute + second); await eventually(() => starts(h) === 1);
+  const reset = inHours(h, 3); await fail(h, 'usageLimitExceeded', { primary: window(100, reset) }); await queue(h, 'wake_idle'); await setBack(2 * hour);
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', reset)); await startsAt(h, reset, 'the wake at the reset');
+  // The try at the reset leaves a delay again.
+  await fail(h, 'usageLimitExceeded', { primary: window(100, reset) }); await queue(h, 'wake_idle'); await setBack(day);
+  assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= 15 * minute, 'and that one is counted from now too');
+});
+
 test('a reset more than 35 days ahead is no known reset', { skip }, async t => {
   const h = await harness(t, { status: active, binding: { expiresAt: 100 * day } }), near = inHours(h, 34 * 24), far = inHours(h, 36 * 24);
   await fail(h, 'usageLimitExceeded', { primary: window(100, near) }); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', near));
