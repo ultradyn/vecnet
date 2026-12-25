@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -44,14 +45,7 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	if err != nil {
 		return none, err
 	}
-	config, err = canonicalCodexPath(config)
-	if err != nil {
-		return none, err
-	}
-	home, err := canonicalCodexPath(o.str("codex-home"))
-	if err != nil {
-		return none, err
-	}
+	config = codexResolvedPath(config)
 	recipients, threads := map[string]bool{}, map[string]bool{}
 	var found *codexBinding
 	for _, b := range file.Bindings {
@@ -73,11 +67,21 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 		}
 	}
 	if found == nil {
+		for _, b := range file.Bindings {
+			if b.Generation == o.str("expect-generation") { // Its config now leads elsewhere.
+				if err := codexRowUsable(b, config); err != nil {
+					return none, err
+				}
+			}
+		}
 		return none, usageErr("Codex owner not registered")
 	}
 	b := *found
-	if b.ConfigPath != config || b.CodexHome != home || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
+	if b.ConfigPath != config || !codexSamePath(b.CodexHome, o.str("codex-home")) || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
 		return none, usageErr("Codex ownership changed or expired")
+	}
+	if err := codexRowUsable(b, config); err != nil {
+		return none, err
 	}
 	return b, nil
 }
@@ -124,6 +128,9 @@ func codexHasPending(path string, b codexBinding) bool {
 // queue before transferring ownership. Accepted and ambiguous sends stay shown.
 func (a *app) codexTransferClaims(b codexBinding) error {
 	path, err := a.codexOwnerStatePath(b)
+	if errors.Is(err, syscall.ENOTDIR) {
+		return nil // A file replaced the config's directory, so no state is left.
+	}
 	if err != nil {
 		return err
 	}

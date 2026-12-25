@@ -1,0 +1,291 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// secondBinding binds q to bindT2 from a config directory of its own, with a
+// Codex home of its own, and returns both. The fixture's config is current again
+// afterwards.
+func (f *bindFixture) secondBinding() (config, home string) {
+	f.t.Helper()
+	first := f.env["VECNET_CONFIG"]
+	config = filepath.Join(f.env["HOME"], "second", "config.toml")
+	home = filepath.Join(f.env["HOME"], "second-home")
+	if err := cliFixtureMkdir(home, 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	f.env["VECNET_CONFIG"] = config
+	f.config(f.hub)
+	f.bind("q", bindT2, "--codex-home", home)
+	f.env["VECNET_CONFIG"] = first
+	return config, home
+}
+
+func (f *bindFixture) verifyFlags(row int) []string {
+	f.t.Helper()
+	e := f.entries()[row]
+	return []string{"--net", bindValue[string](f.t, e, "profile"), "verify", "--thread", bindValue[string](f.t, e, "thread_id"), "--codex-home", bindValue[string](f.t, e, "codex_home"),
+		"--expect-generation", bindValue[string](f.t, e, "generation"), "--expect-hub", f.hub, "--expect-caller", bindValue[string](f.t, e, "caller")}
+}
+
+func (f *bindFixture) threads() []string {
+	f.t.Helper()
+	var ids []string
+	for _, e := range f.entries() {
+		ids = append(ids, bindValue[string](f.t, e, "thread_id"))
+	}
+	return ids
+}
+
+var missingCodexPaths = map[string]func(config, home string) string{
+	"config file":      func(config, _ string) string { return config },
+	"config directory": func(config, _ string) string { return filepath.Dir(config) },
+	"codex home":       func(_, home string) string { return home },
+}
+
+// One row whose directory was deleted must not stop the others, and its own
+// recipient stays reserved.
+func TestCodexMissingPathBlocksOnlyItsOwnBinding(t *testing.T) {
+	for name, target := range missingCodexPaths {
+		for _, expired := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: "/live", true: "/expired"}[expired], func(t *testing.T) {
+				f := newBindFixture(t)
+				config, home := f.secondBinding()
+				if expired {
+					f.now = f.now.Add(48 * time.Hour)
+				}
+				f.bind("p", bindT1)
+				healthy, broken := f.verifyFlags(1), f.verifyFlags(0)
+				f.ok(healthy...)
+				if err := os.RemoveAll(target(config, home)); err != nil {
+					t.Fatal(err)
+				}
+				f.ok(healthy...)
+				if code, _, _ := f.run(broken...); code == 0 {
+					t.Fatal("a binding with a missing path was verified")
+				}
+				// The same recipient from the healthy config.
+				f.rejected(bindT2, "--net", "q", "bind", "--thread", bindID(7))
+			})
+		}
+	}
+}
+
+func TestCodexMissingPathNamesTheCommandThatClearsIt(t *testing.T) {
+	for name, target := range missingCodexPaths {
+		t.Run(name, func(t *testing.T) {
+			f := newBindFixture(t)
+			config, home := f.secondBinding()
+			f.bind("p", bindT1)
+			if err := os.RemoveAll(target(config, home)); err != nil {
+				t.Fatal(err)
+			}
+			_, _, errs := f.run("--net", "q", "bind", "--thread", bindID(7))
+			want := "codex unbind --thread " + bindT2 + " --codex-home " + hookShellWord(home)
+			if !strings.Contains(errs, want) || !strings.Contains(errs, "q") {
+				t.Fatalf("stderr=%q, want the row and %q", errs, want)
+			}
+			if name == "codex home" { // Its config still works, so only that config may unbind it.
+				if !strings.Contains(errs, config) {
+					t.Fatalf("stderr=%q, want the config %s", errs, config)
+				}
+				f.env["VECNET_CONFIG"] = config
+			}
+			f.ok("unbind", "--thread", bindT2, "--codex-home", home)
+			if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+				t.Fatalf("bindings left: %v", got)
+			}
+		})
+	}
+}
+
+func TestCodexUnbindWithTheConfigDirectoryGone(t *testing.T) {
+	f := newBindFixture(t)
+	config, _ := f.secondBinding()
+	f.bind("p", bindT1)
+	if err := os.RemoveAll(filepath.Dir(config)); err != nil {
+		t.Fatal(err)
+	}
+	f.env["VECNET_CONFIG"] = config
+	f.ok("--net", "q", "unbind")
+	if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// Dotfile managers replace the config file by a symlink.
+func TestCodexUnbindAfterTheConfigBecameASymlink(t *testing.T) {
+	for _, args := range [][]string{{"--net", "p", "unbind"}, {"unbind", "--thread", bindT1}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			f := newBindFixture(t)
+			f.bind("p", bindT1)
+			moved := filepath.Join(f.env["HOME"], "dotfiles", "v.toml")
+			if err := cliFixtureMkdirAll(filepath.Dir(moved), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(f.env["VECNET_CONFIG"], moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, moved, f.env["VECNET_CONFIG"]); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			f.ok(args...)
+			if got := f.threads(); len(got) != 0 {
+				t.Fatalf("bindings left: %v", got)
+			}
+			f.bind("p", bindT1)
+		})
+	}
+}
+
+// A thread that no row of this config has must not be reported as unbound.
+func TestCodexUnbindThreadReportsNoMatch(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding()
+	f.bind("p", bindT1)
+	f.rejected("codex bindings", "unbind", "--thread", bindID(9))
+	f.rejected("codex bindings", "unbind", "--thread", bindT1, "--codex-home", filepath.Join(f.env["HOME"], "never"))
+	// Another config that still works keeps its row, with either form.
+	f.rejected(config, "unbind", "--thread", bindT2)
+	f.rejected(config, "unbind", "--thread", bindT2, "--codex-home", home)
+	// Without the home, a row of a deleted config is named, not removed.
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	f.rejected("--codex-home "+hookShellWord(home), "unbind", "--thread", bindT2)
+}
+
+func TestCodexUnbindMissingPathKeepsPendingSend(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding()
+	f.bind("p", bindT1)
+	pending := f.path + "." + bindValue[string](t, f.entries()[0], "generation") + ".pending"
+	if err := cliFixtureWriteFile(pending, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Dir(config)); err != nil {
+		t.Fatal(err)
+	}
+	f.rejected("config file "+config+" is missing; restore it", "unbind", "--thread", bindT2, "--codex-home", home)
+}
+
+// The config file alone is gone: its state directory still holds a claim that
+// Codex never got, and unbind hands it back.
+func TestCodexUnbindMissingConfigTransfersClaims(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	state := f.seedGuardClaim("send1")
+	if err := os.Remove(f.env["VECNET_CONFIG"]); err != nil {
+		t.Fatal(err)
+	}
+	f.env["VECNET_CONFIG"] = filepath.Join(f.env["HOME"], "other", "config.toml")
+	f.config(f.hub)
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
+	if s := readHookState(t, state); len(s.Claims) != 0 || len(s.Replay) != 1 {
+		t.Fatalf("claim was not handed back: %+v", s)
+	}
+}
+
+func TestCodexBindingsShowsMissingPaths(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding()
+	f.bind("p", bindT1)
+	if err := os.RemoveAll(filepath.Dir(config)); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(f.ok("bindings")), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "codex unbind --thread "+bindT2+" --codex-home "+hookShellWord(home)) || strings.Contains(lines[1], "unbind") {
+		t.Fatalf("bindings: %q", lines)
+	}
+	var list []struct {
+		ThreadID string `json:"thread_id"`
+		State    string `json:"state"`
+		Problem  string `json:"problem"`
+	}
+	if err := json.Unmarshal([]byte(f.ok("--json", "bindings")), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].State != "active" || !strings.Contains(list[0].Problem, config) || list[1].Problem != "" {
+		t.Fatalf("bindings --json: %+v", list)
+	}
+}
+
+// A deleted config or home is not a new identity: the engine must keep trying,
+// because the path can come back under the same generation.
+func TestHookAppServerRetriesWhileItsHomeIsMissing(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.seed(t, `{"app_cursor":"e1.0"}`)
+	f.add(t, "wake", "one", "")
+	home := f.env["CODEX_HOME"]
+	if err := os.Rename(home, home+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if got, out, _ := f.run(t, "c1", "wake"); !got.Retry || got.Refused != "" {
+		t.Fatalf("home missing: %s", out)
+	}
+	if err := os.Rename(home+".away", home); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// Rows are compared by where their paths lead now. A home that was moved, with a
+// symlink left behind, is still the same home.
+func TestCodexConflictsFollowMovedPaths(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	moved := f.home + "-moved"
+	if err := os.Rename(f.home, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, moved, f.home); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.rejected("codex unbind --thread "+bindT1, "--net", "q", "bind", "--thread", bindT1, "--codex-home", moved)
+
+	// The same two rows, written before the move, have no owner either reader may pick.
+	rows := f.entries()
+	other := map[string]json.RawMessage{}
+	for k, v := range rows[0] {
+		other[k] = v
+	}
+	other["profile"], other["caller"], other["generation"] = json.RawMessage(`"q"`), json.RawMessage(`"peer_A_q"`), json.RawMessage(`"`+strings.Repeat("b", 32)+`"`)
+	home, _ := json.Marshal(moved)
+	other["codex_home"] = home
+	raw, _ := json.Marshal(map[string]any{"version": 1, "bindings": append(rows, other)})
+	if err := cliFixtureWriteFile(f.path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCodexAuthority(f.path); err == nil || !strings.Contains(err.Error(), "profiles p and q") || !strings.Contains(err.Error(), "vecnet codex bindings") {
+		t.Fatalf("error %v, want both rows named", err)
+	}
+}
+
+// The binding's own profile gets the same help as another one.
+func TestCodexBindOverItsOwnMissingHomeNamesUnbind(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	if err := os.RemoveAll(f.home); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(f.env["HOME"], "new-home")
+	if err := cliFixtureMkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, thread := range []string{bindT1, bindT2} {
+		f.rejected("`vecnet codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(f.home)+"`", "bind", "--thread", thread, "--codex-home", other)
+	}
+	_, _, errs := f.run("bind", "--thread", bindT2, "--codex-home", other)
+	if strings.Contains(errs, "VECNET_CONFIG") {
+		t.Fatalf("stderr=%q asks for the config that is already in use", errs)
+	}
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
+	f.bind("p", bindT2, "--codex-home", other)
+}

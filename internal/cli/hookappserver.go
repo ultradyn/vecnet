@@ -122,8 +122,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	defer unlock()
 	owner, ownerErr := a.codexOwner(o, hookNow(), o.has("release"))
 	if ownerErr != nil {
-		// A binding that only expired still has its owner, and can be renewed.
-		if _, e := a.codexOwner(o, hookNow(), true); e == nil {
+		// A binding that only expired still has its owner, and can be renewed. One
+		// whose config or home is gone can get it back.
+		if _, e := a.codexOwner(o, hookNow(), true); e == nil || errors.As(e, new(codexRowError)) {
 			retry()
 		} else {
 			refuse()

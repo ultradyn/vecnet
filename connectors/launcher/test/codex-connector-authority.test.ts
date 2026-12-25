@@ -65,3 +65,37 @@ test('authority rejects duplicate JSON properties including escaped names at eve
   ] }));
   assert.equal(readBindings(path, (process.geteuid?.() ?? -1)).state, 'ok');
 });
+
+test('a row with a missing config or home is set aside, and its reservation still counts', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-ca-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'bindings');
+  const row = (i: number, extra: Record<string, unknown> = {}) => {
+    const own = join(dir, 'c' + i), home = join(dir, 'h' + i);
+    mkdirSync(own, { recursive: true }); mkdirSync(home, { recursive: true });
+    writeFileSync(join(own, 'config'), '');
+    return { config_path: join(own, 'config'), codex_home: home, generation: String(i).padStart(32, '0'),
+      thread_id: '00000000-0000-4000-8000-00000000000' + i, profile: 'p', caller: 'peer' + i, hub: 'https://hub.invalid',
+      created_at: '2026-11-01T00:00:00Z', expires_at: '2026-12-01T00:00:00Z', ...extra };
+  };
+  const read = (...bindings: unknown[]) => {
+    writePrivate(path, JSON.stringify({ version: 1, bindings }));
+    return readBindings(path, (process.geteuid?.() ?? -1));
+  };
+  const first = row(1);
+  for (const [what, gone] of [['config', 'c2/config'], ['config', 'c2'], ['codex_home', 'h2']]) {
+    const broken = row(2);
+    rmSync(join(dir, gone), { recursive: true });
+    const s = read(first, broken);
+    assert.equal(s.state, 'ok', gone);
+    if (s.state !== 'ok') return;
+    assert.deepEqual(s.bindings.map(b => b.threadId), [first.thread_id], gone);
+    assert.deepEqual(s.unusable, [{ threadId: broken.thread_id, missing: what }], gone);
+    for (const [why, conflict] of [
+      ['recipient', { ...first, caller: broken.caller }],
+      ['thread', { ...first, codex_home: broken.codex_home, thread_id: broken.thread_id }],
+      ['delivery state', { ...first, config_path: broken.config_path }],
+    ] as const) assert.deepEqual(read(conflict, broken), { state: 'invalid', reason: 'conflict' }, gone + ': ' + why);
+    assert.deepEqual(read(first, { ...broken, generation: 'bad' }), { state: 'invalid', reason: 'binding' }, gone);
+  }
+});

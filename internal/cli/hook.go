@@ -568,7 +568,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	}
 	unlock, e := a.lockLegacyHookRecipient(c)
 	if e != nil {
-		fmt.Fprintln(a.stderr, "vecnet: hook: automatic delivery refused; check codex status")
+		fmt.Fprintln(a.stderr, "vecnet: hook: automatic delivery refused; see `vecnet codex bindings`")
 		return hookResult{}
 	}
 	defer unlock()

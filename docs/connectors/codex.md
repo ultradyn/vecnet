@@ -203,6 +203,21 @@ peer with `--as PEER_ID`; the hub must support the scoped
 `recipient_id` cannot verify that principal binding. Credential rotation is
 supported when the authenticated caller and recipient remain the same.
 
+A binding whose config file or Codex home was deleted, or now leads elsewhere through
+a symlink, gets no automatic delivery until the path is back. Other bindings and the
+hooks of other profiles go on. The binding still reserves its recipient, also after
+expiry. `vecnet codex bindings` shows what is wrong with it and the command that
+removes it, which works with the directory gone:
+
+```sh
+vecnet codex unbind --thread UUID --codex-home DIR
+```
+
+While the config file of a binding is in place, only that config can remove it: set
+`VECNET_CONFIG` to the path that the message names. `unbind --thread` fails if no
+binding matches. A malformed bindings file, or two bindings for one recipient, thread
+or delivery-state file, still stops all automatic delivery.
+
 Renewal keeps the owner generation. Moving to a different conversation requires
 an addressed compare-and-swap:
 

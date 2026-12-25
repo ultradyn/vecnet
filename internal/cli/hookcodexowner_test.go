@@ -172,3 +172,130 @@ func TestHookClaimLeftByCodexPointsAtTheGuide(t *testing.T) {
 		}
 	}
 }
+
+func writeCodexAuthority(t *testing.T, env map[string]string, rows ...codexBinding) {
+	t.Helper()
+	path, err := codexBindingsPath(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(codexBindingsFile{Version: 1, Bindings: rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hookFixtureHub(t *testing.T, env map[string]string) string {
+	t.Helper()
+	cfg, err := loadConfig(env["VECNET_CONFIG"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, err := cfg.profile("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Hub
+}
+
+// codexRow is a binding of caller whose config and Codex home are in a
+// directory of their own.
+func codexRow(t *testing.T, env map[string]string, caller string, expires time.Time) codexBinding {
+	t.Helper()
+	dir := filepath.Join(filepath.Dir(env["VECNET_CONFIG"]), "scratch")
+	b := codexBinding{ConfigPath: filepath.Join(dir, "conf", "config.toml"), Profile: "p", Hub: hookFixtureHub(t, env), Caller: caller, Generation: appHookGeneration, CodexHome: filepath.Join(dir, "home"), ThreadID: bindT1, CreatedAt: expires.Add(-24 * time.Hour), ExpiresAt: expires}
+	for _, d := range []string{filepath.Dir(b.ConfigPath), b.CodexHome} {
+		if err := cliFixtureMkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cliFixtureWriteFile(b.ConfigPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A deleted scratch directory of one binding must not silence the hooks of
+// every other profile, and must not free the recipient it reserves.
+func TestCodexLegacyHookWithMissingBindingPaths(t *testing.T) {
+	for name, target := range missingCodexPaths {
+		for _, expired := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: "/live", true: "/expired"}[expired], func(t *testing.T) {
+				env, state, polls := sessionHub(t)
+				noVecnetProfile(env)
+				seedSession(t, state, boundTo("S1"))
+				expires := time.Now().Add(time.Hour)
+				if expired {
+					expires = time.Now().Add(-time.Hour)
+				}
+				row := codexRow(t, env, "peer_test", expires)
+				writeCodexAuthority(t, env, row)
+				if err := os.RemoveAll(target(row.ConfigPath, row.CodexHome)); err != nil {
+					t.Fatal(err)
+				}
+				for _, profile := range []string{"p", "q"} { // q is another name for the same peer.
+					out, errs := runHookAs(t, env, "S1", profile)
+					if out != "" || polls.Load() != 0 || !strings.Contains(errs, "vecnet codex bindings") {
+						t.Fatalf("%s: out=%q polls=%d stderr=%q, want a refusal", profile, out, polls.Load(), errs)
+					}
+				}
+				row.Caller = "peer_other"
+				writeCodexAuthority(t, env, row)
+				if out, errs := runHookAs(t, env, "S1", "p"); !strings.Contains(out, "secret text") {
+					t.Fatalf("another peer's broken binding stopped delivery: out=%q stderr=%q", out, errs)
+				}
+			})
+		}
+	}
+}
+
+// Reserving the state file does not depend on the config file that named it.
+func TestCodexLegacyHookKeepsStateOfMissingConfigReserved(t *testing.T) {
+	env, state, polls := sessionHub(t)
+	noVecnetProfile(env)
+	seedSession(t, state, boundTo("S1"))
+	row := codexRow(t, env, "peer_other", time.Now().Add(time.Hour))
+	row.ConfigPath = filepath.Join(filepath.Dir(env["VECNET_CONFIG"]), "renamed.toml")
+	writeCodexAuthority(t, env, row)
+	if out, _ := runHookAs(t, env, "S1", "p"); out != "" || polls.Load() != 0 {
+		t.Fatalf("hook used a reserved state file: out=%q polls=%d", out, polls.Load())
+	}
+	a := &app{ctx: t.Context(), getenv: func(k string) string { return env[k] }, net: "p"}
+	c, _, _, err := a.connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.lockLegacyHookRecipient(c); err == nil || !strings.Contains(err.Error(), "codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(row.CodexHome)) {
+		t.Fatalf("error %v does not name the unbind command", err)
+	}
+}
+
+// A file in place of the deleted config directory must not stop the others either.
+func TestCodexLegacyHookWithAFileInPlaceOfTheConfigDirectory(t *testing.T) {
+	env, state, _ := sessionHub(t)
+	noVecnetProfile(env)
+	seedSession(t, state, boundTo("S1"))
+	row := codexRow(t, env, "peer_other", time.Now().Add(time.Hour))
+	writeCodexAuthority(t, env, row)
+	dir := filepath.Dir(row.ConfigPath)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, errs := runHookAs(t, env, "S1", "p"); !strings.Contains(out, "secret text") {
+		t.Fatalf("out=%q stderr=%q", out, errs)
+	}
+	var stdout, stderr bytes.Buffer
+	code := RunContext(t.Context(), []string{"codex", "unbind", "--thread", bindT1, "--codex-home", row.CodexHome}, strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] })
+	if code != 0 || !strings.Contains(stdout.String(), "unbound") {
+		t.Fatalf("unbind: exit %d, stderr %q", code, stderr.String())
+	}
+}

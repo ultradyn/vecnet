@@ -184,9 +184,11 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if err != nil {
 		return err
 	}
-	namespace, err := canonicalCodexPath(configFile)
-	if err != nil {
-		return err
+	namespace := codexResolvedPath(configFile)
+	if args[0] == "bind" { // The others must work with the config gone.
+		if namespace, err = canonicalCodexPath(configFile); err != nil {
+			return err
+		}
 	}
 	now := nowTime().UTC()
 	var binding codexBinding
@@ -319,7 +321,8 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	case "bindings":
 		type listedBinding struct {
 			codexBinding
-			State string `json:"state"`
+			State   string `json:"state"`
+			Problem string `json:"problem,omitempty"`
 		}
 		list := make([]listedBinding, 0, len(file.Bindings))
 		for _, b := range file.Bindings {
@@ -327,11 +330,12 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if !now.Before(b.ExpiresAt) {
 				state = "expired"
 			}
+			problem := codexRowHint(b, namespace)
 			// b is a presentation copy; inspection never rewrites stored rows.
 			if checkHubURL(b.Hub, a.getenv(insecureEnv) == "1") != nil {
 				b.Hub = "(unusable)"
 			}
-			list = append(list, listedBinding{b, state})
+			list = append(list, listedBinding{b, state, problem})
 		}
 		if a.json {
 			return a.emitValue(list)
@@ -341,35 +345,53 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if b.As != "" {
 				profile += "@" + b.As
 			}
-			fmt.Fprintf(a.stdout, "%s %s %s %s (expires %s)\n", profile, b.ThreadID, b.CodexHome, b.State, b.ExpiresAt.Format(time.RFC3339))
+			problem := ""
+			if b.Problem != "" {
+				problem = " cannot be used: " + b.Problem
+			}
+			fmt.Fprintf(a.stdout, "%s %s %s %s (expires %s)%s\n", profile, b.ThreadID, b.CodexHome, b.State, b.ExpiresAt.Format(time.RFC3339), problem)
 		}
 		return nil
 	case "unbind":
 		kept := make([]codexBinding, 0, len(file.Bindings))
+		noMatch := fmt.Sprintf("no Codex binding for thread %s in %s; see `vecnet codex bindings`", thread, namespace)
 		for _, b := range file.Bindings {
-			remove := b.ConfigPath == namespace && b.Profile == a.namedProfile() && b.As == a.as
+			// The config that was bound can be a symlink by now, as dotfile managers make it.
+			resolved := codexResolvedPath(b.ConfigPath)
+			mine := b.ConfigPath == namespace || resolved == namespace
+			remove := mine && b.Profile == a.namedProfile() && b.As == a.as
 			if thread != "" {
-				remove = b.ConfigPath == namespace && b.ThreadID == thread
-				if o.has("codex-home") {
-					home, e := canonicalCodexPath(o.str("codex-home"))
-					if e != nil {
-						return e
+				remove = b.ThreadID == thread && (!o.has("codex-home") || codexSamePath(b.CodexHome, o.str("codex-home")))
+				if remove && !mine {
+					// Another config's row, unless that config is gone and the row is named in full.
+					remove = o.has("codex-home") && codexConfigProblem(b) != ""
+					next := codexRowHint(b, namespace)
+					if next == "" {
+						next = "run this again with VECNET_CONFIG set to it"
 					}
-					remove = remove && home == b.CodexHome
+					noMatch = fmt.Sprintf("Codex thread %s is bound through another config, %s; %s", thread, b.ConfigPath, next)
 				}
 			}
 			if remove && codexHasPending(path, b) {
-				return usageErr("unresolved Codex send blocks unbind; recover its receipt first")
+				msg := "unresolved Codex send blocks unbind; recover its receipt first"
+				if problem := codexConfigProblem(b); problem != "" {
+					msg += ": " + problem + "; restore it, so that the delivery connector can do that"
+				}
+				return usageErr(msg)
 			}
 			if remove {
 				if err := a.codexTransferClaims(b); err != nil {
 					return err
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
+				optouts.disable(resolved, b.Profile, b.As)
 			}
 			if !remove {
 				kept = append(kept, b)
 			}
+		}
+		if thread != "" && len(kept) == len(file.Bindings) {
+			return usageErr(noMatch)
 		}
 		file.Bindings = kept
 		if thread == "" && a.namedProfile() != "" {
@@ -378,12 +400,16 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	case "bind":
 		existing := -1
 		for i, b := range file.Bindings {
+			hint := codexRowHint(b, namespace)
+			if hint != "" {
+				hint = "; " + hint
+			}
 			sameProfile := b.ConfigPath == binding.ConfigPath && b.Profile == binding.Profile && b.As == binding.As
 			if b.ConfigPath == "" && b.Profile == binding.Profile && b.As == binding.As {
 				return usageErr("legacy binding has no config namespace; migrate it explicitly")
 			}
-			if b.ConfigPath != binding.ConfigPath && filepath.Dir(b.ConfigPath) == filepath.Dir(binding.ConfigPath) && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("config files share delivery state; use distinct config directories")
+			if b.ConfigPath != binding.ConfigPath && codexSamePath(filepath.Dir(b.ConfigPath), filepath.Dir(binding.ConfigPath)) && b.Profile == binding.Profile && b.As == binding.As {
+				return usageErr("config files share delivery state; use distinct config directories" + hint)
 			}
 			sameRecipient := normalizeHub(b.Hub) == binding.Hub && codexRecipient(b) == codexRecipient(binding)
 			if sameProfile {
@@ -407,10 +433,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 					continue
 				}
 				if b.ThreadID != thread {
-					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID)
+					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
 				}
 				if b.CodexHome != binding.CodexHome {
-					return usageErr("Codex home differs from binding; use an addressed handoff")
+					return usageErr("Codex home differs from binding; use an addressed handoff" + hint)
 				}
 				if !sameRecipient {
 					return usageErr("identity changed since bind; unbind and bind again")
@@ -419,10 +445,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				continue
 			}
 			if sameRecipient {
-				return usageErr("recipient already bound through profile " + b.Profile)
+				return usageErr("recipient already bound through profile " + b.Profile + hint)
 			}
-			if b.ThreadID == thread && b.CodexHome == binding.CodexHome {
-				return usageErr("already bound: Codex thread " + thread + " to " + b.Profile)
+			if b.ThreadID == thread && codexSamePath(b.CodexHome, binding.CodexHome) {
+				return usageErr("already bound: Codex thread " + thread + " to " + b.Profile + hint)
 			}
 		}
 		if o.has("expect-generation") && existing < 0 {
