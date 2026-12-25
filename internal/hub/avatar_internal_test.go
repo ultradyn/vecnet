@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"net/http"
 	"os"
 	"runtime"
 	"sync"
@@ -121,6 +122,51 @@ func TestAvatarDecodeSlotsAllGetTurns(t *testing.T) {
 	wg.Wait()
 }
 
+// An upload that finds no decode place in time is told to come back: an answer
+// after the server's write timeout would never reach it.
+func TestNormalizeAvatarWaitEnds(t *testing.T) {
+	encode := func(side int) []byte {
+		var b bytes.Buffer
+		if err := png.Encode(&b, image.NewNRGBA(image.Rect(0, 0, side, side))); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	small, large := encode(64), encode(1500)
+	busy := func(what string, data []byte) {
+		t.Helper()
+		_, err := normalizeAvatar(context.Background(), 10*time.Millisecond, data)
+		var e *APIError
+		if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests || e.Code != "avatar_busy" {
+			t.Fatalf("%s: err = %v; want 429 avatar_busy", what, err)
+		}
+		if secs, ok := e.Details["retry_after_seconds"].(int); !ok || secs < 1 {
+			t.Fatalf("%s: details = %v; want retry_after_seconds", what, e.Details)
+		}
+	}
+	for _, need := range []int64{smallAvatarDecode, smallAvatarDecode + 1} {
+		release, err := avatarDecodeSlot(context.Background(), need)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = sync.OnceFunc(release)
+		t.Cleanup(release)
+		busy("a large image", large)
+		if need > smallAvatarDecode {
+			busy("a small image", small)
+		}
+		release()
+		if len(avatarDecodes) != 0 || len(largeAvatarDecode) != 0 {
+			t.Fatalf("places still held: %d of any size, %d large", len(avatarDecodes), len(largeAvatarDecode))
+		}
+		for _, data := range [][]byte{small, large} {
+			if _, err := normalizeAvatar(context.Background(), time.Minute, data); err != nil {
+				t.Fatalf("with every place free: %v", err)
+			}
+		}
+	}
+}
+
 // Security: what a large decode leaves behind is collected before the next one
 // may start, so uploads in a row do not add up.
 func TestNormalizeAvatarFreesLargeDecode(t *testing.T) {
@@ -131,7 +177,7 @@ func TestNormalizeAvatarFreesLargeDecode(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	if _, err := normalizeAvatar(context.Background(), b.Bytes()); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, b.Bytes()); err != nil {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
@@ -165,16 +211,16 @@ func TestNormalizeAvatarRunsLargeDecodesAlone(t *testing.T) {
 	for name, data := range map[string][]byte{"large PNG": encode(1500), "lossless WebP": webp} {
 		// The loop is because select may notice the cancelled context first.
 		for range 20 {
-			if _, err := normalizeAvatar(gone, data); !errors.Is(err, context.Canceled) {
+			if _, err := normalizeAvatar(gone, time.Minute, data); !errors.Is(err, context.Canceled) {
 				t.Fatalf("%s beside a small decode: err = %v; want it to wait", name, err)
 			}
 		}
 	}
-	if _, err := normalizeAvatar(context.Background(), encode(64)); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, encode(64)); err != nil {
 		t.Fatalf("small PNG beside a small decode: %v", err)
 	}
 	release()
-	if _, err := normalizeAvatar(context.Background(), webp); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, webp); err != nil {
 		t.Fatalf("lossless WebP with nothing beside it: %v", err)
 	}
 }

@@ -48,7 +48,24 @@ type avatarBody struct {
 	url  string
 }
 
-func readAvatarBody(r *http.Request) (avatarBody, error) {
+// readAvatarBody reads an avatar PUT once the hub has a place for an image. The
+// caller releases the place when it is done with the body; a URL needs none.
+func (s *server) readAvatarBody(r *http.Request) (b avatarBody, release func(), err error) {
+	release, err = s.Hub.HoldAvatarImage(r.Context())
+	if err != nil {
+		// A client that sends the whole body before it reads would otherwise
+		// see its connection reset and not the reason.
+		_, _ = io.Copy(io.Discard, r.Body)
+		return avatarBody{}, nil, err
+	}
+	if b, err = parseAvatarBody(r); err != nil || b.url != "" {
+		release()
+		release = func() {}
+	}
+	return b, release, err
+}
+
+func parseAvatarBody(r *http.Request) (avatarBody, error) {
 	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mt == "image/svg+xml" {
 		e := hub.E(http.StatusUnsupportedMediaType, "unsupported_media_type", "an avatar must be a PNG, JPEG, GIF or WebP image")
@@ -75,11 +92,12 @@ func readAvatarBody(r *http.Request) (avatarBody, error) {
 
 // putMyAvatar is PUT /v1/peers/me/avatar[?as=<peer_id>]: 200 {"avatar": sha256}.
 func (s *server) putMyAvatar(w http.ResponseWriter, r *http.Request) {
-	b, err := readAvatarBody(r)
+	b, release, err := s.readAvatarBody(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	defer release()
 	c, as := callerFrom(r.Context()), r.URL.Query().Get("as")
 	var sha string
 	if b.url != "" {
@@ -105,11 +123,12 @@ func (s *server) deleteMyAvatar(w http.ResponseWriter, r *http.Request) {
 
 // adminPutAvatar is PUT /v1/admin/peers/{id}/avatar: 200 {"avatar": sha256}.
 func (s *server) adminPutAvatar(w http.ResponseWriter, r *http.Request) {
-	b, err := readAvatarBody(r)
+	b, release, err := s.readAvatarBody(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	defer release()
 	var sha string
 	if b.url != "" {
 		sha, err = s.Hub.AdminSetAvatarURL(r.Context(), r.PathValue("id"), b.url)
