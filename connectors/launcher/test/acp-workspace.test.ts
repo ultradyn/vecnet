@@ -1,7 +1,8 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { chmod, mkdir, writeFile, readFile, rename, readdir, realpath, unlink } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, writeFile, readFile, rename, readdir, realpath, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +18,7 @@ import { sweep } from '../src/sweep.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { allocate, workspaceRoot } from '../src/backends/acp/workspace.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
-import { symlink } from './fixtures/platform.ts';
+import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir } from './fixtures/acp-test-root.ts';
 import { standInMounts } from './fixtures/mounts.ts';
 
@@ -105,7 +106,9 @@ test('scratch flag, not alias spelling, gates temp and ordinary modes; canonical
 
 const hooks: SessionHooks = { onEvent() {}, async onPermissionRequest(r) { return { optionId: r.defaultOnExpiry, decidedBy: 'expired' }; }, async onQuestion() { return { answers: {}, answeredBy: 'timeout' }; } };
 const DAY = 86400000;
-// The real backend, launcher ledger and Git, with the fake agent.
+// The real backend, launcher ledger and Git, with the fake agent. Git makes the repository once and each test gets a copy.
+let made: Promise<string> | undefined;
+after(async () => { if (made) await removeTree(await made); });
 async function cleanupLab(t: TestContext) {
   const handles: SessionHandle[] = [];
   const dir = await acpTestDir(t, 'vecnet-acp-cleanup-', async () => { for (const h of handles) await h.settle('cancel'); });
@@ -119,8 +122,11 @@ async function cleanupLab(t: TestContext) {
     const r = await exec(['git', '-C', cwd, '-c', 'user.name=ACP fixture', '-c', 'user.email=acp@example.invalid', '-c', 'commit.gpgsign=false', ...args], { timeoutMs: 1 });
     assert.equal(r.code, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim();
   };
-  await mkdir(repo); await git(repo, 'init', '-b', 'master');
-  await writeFile(join(repo, 'tracked.txt'), 'one\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'fixture');
+  const first = await (made ??= (async () => {
+    const at = await mkdtemp(join(tmpdir(), 'vecnet-acp-repo-')); await git(at, 'init', '-b', 'master');
+    await writeFile(join(at, 'tracked.txt'), 'one\n'); await git(at, 'add', '.'); await git(at, 'commit', '-m', 'fixture'); return at;
+  })());
+  await cp(first, repo, { recursive: true, preserveTimestamps: true });
   const ctx: PluginContext = { host: 'test-host', now: () => new Date(clock.now()), log, store: ledger.kv('plugin:acp'), redact: s => s, exec,
     sleep: (ms, signal) => new Promise((resolve, reject) => {
       const timer = setTimeout(resolve, ms); signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });

@@ -1,7 +1,7 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
+import { chmod, cp, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,13 +21,20 @@ async function run(argv: string[], env?: Record<string, string>, signal?: AbortS
     child.on('error', reject); child.on('close', code => resolve({code:code ?? 1, stdout, stderr}));
   });
 }
-async function harness(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
-  const repo = join(root, 'repo'), ws = join(root, 'ws'); await mkdir(repo); await mkdir(ws);
+// Git makes the repository once and each test gets a copy: a process that starts Git takes about 0.1 s on Windows.
+let made: ReturnType<typeof makeRepo> | undefined;
+after(async () => { if (made) await removeTree((await made).repo); });
+async function makeRepo() {
+  const repo = await mkdtemp(join(tmpdir(), 'paseo-repo-'));
   async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   await git('init', '-b', 'main'); await git('config', 'user.name', 'Test'); await git('config', 'user.email', 'test@example.invalid');
   await writeFile(join(repo, 'file'), 'base'); await git('add', 'file'); await git('-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
-  const base = await git('rev-parse', 'HEAD');
+  return {repo, base:await git('rev-parse', 'HEAD')};
+}
+async function harness(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
+  const repo = join(root, 'repo'), ws = join(root, 'ws'), first = await (made ??= makeRepo()), base = first.base; await mkdir(ws); await cp(first.repo, repo, {recursive:true, preserveTimestamps:true});
+  async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   const stateFile = join(root, 'state.json'), logFile = join(root, 'log.jsonl');
   const state = {presets: [
     {name:'sol', provider_model:'codex/gpt', mode:'full-access'},
