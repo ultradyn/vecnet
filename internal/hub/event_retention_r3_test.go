@@ -161,10 +161,10 @@ func (r *retentionProbeRows) Next(dest []driver.Value) error {
 }
 func probeRetentionSQL(t *testing.T, h *hub.Hub, p *retentionProbe) {
 	t.Helper()
-	original := h.DB.DB
+	original := *h.DB
 	p.driver = original.Driver()
 	p.dsn = "file:" + filepath.Join(h.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
-	h.DB.DB = sql.OpenDB(p)
+	h.DB.DB, h.DB.Writer = sql.OpenDB(p), nil // writes go through it too
 	h.DB.SetMaxOpenConns(4)
 	t.Cleanup(func() { h.DB.Close(); original.Close() })
 }

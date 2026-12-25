@@ -449,7 +449,7 @@ func TestGrokOneConnectionHydrationRollback(t *testing.T) {
 	f := drainFixture(t, started)
 	f.env.Hub.Cfg.DeliveryReferences = true
 	ids := sevenReleased(t, f)
-	f.env.Hub.DB.SetMaxOpenConns(1)
+	f.env.OneConnection(t)
 	var original string
 	if err := f.env.Hub.DB.QueryRow(`SELECT body_sha256 FROM deliveries WHERE dly_id=?`, ids[0]).Scan(&original); err != nil {
 		t.Fatal(err)
@@ -575,7 +575,7 @@ func TestGrokFrozenEnvelopeInlineReferenceRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.env.Hub.DB.SetMaxOpenConns(1)
+			f.env.OneConnection(t)
 			f.step()
 			first := f.rcv.Hits()[0].Body
 			var envelope struct {

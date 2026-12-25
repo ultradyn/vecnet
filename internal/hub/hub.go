@@ -193,9 +193,7 @@ type Hub struct {
 	reachUnwritten map[string]reachMark // peer → newest observation not yet written
 	reachStored    map[string]reachMark // peer → observation last written; absent when unknown
 	draining       bool                 // DrainStreams ran
-	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
-
-	own ownWrites // of outcomes, and of what a stop writes beside them
+	reachTurn      chan struct{}        // full while a caller writes reachability; taken before reachMu
 
 	outcomeMu   sync.Mutex // guards outcomes
 	outcomes    []*outcome // waiting for storeOutcome
@@ -280,7 +278,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 		return nil, fmt.Errorf("hub: reset dispatch claims: %w", err)
 	}
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
-		streams: map[string]int{}, notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
+		streams: map[string]int{}, reachTurn: make(chan struct{}, 1), notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
 	h.notifyCtx, h.notifyCancel = context.WithCancel(context.Background())
 	h.linkGuard.writeCtx, h.linkGuard.writeStop = context.WithCancel(context.Background())
 	if err := h.loadIdentity(context.Background()); err != nil {

@@ -254,8 +254,20 @@ func (h *Hub) BackfillDeliverySlice(ctx context.Context, limits BackfillLimits) 
 		out.PausedReason = "wal_pressure"
 		return out, nil
 	}
-	// A maintenance writer yields immediately to an existing writer. Restore the
-	// connection's ordinary busy timeout even on cancellation before pooling it.
+	// Wait for the turn first: without the write lock, and without a connection.
+	end, ok := h.DB.TryWrite(ctx)
+	if !ok {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		out.PausedReason = "lock_pressure"
+		return out, nil
+	}
+	defer end() // after the rollback below
+	start := h.Now()
+	// With the turn, a maintenance writer yields immediately to another process's.
+	// Restore the connection's ordinary busy timeout even on cancellation before
+	// pooling it.
 	acquireCtx, cancelAcquire := context.WithTimeout(ctx, min(limits.Target, 50*time.Millisecond))
 	conn, e := h.DB.Conn(acquireCtx)
 	cancelAcquire()
@@ -285,7 +297,6 @@ func (h *Hub) BackfillDeliverySlice(ctx context.Context, limits BackfillLimits) 
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
-	start := h.Now()
 	// Run after commit/rollback, including the checkpoint write and commit work.
 	defer func() { out.LastSliceNanos = h.Now().Sub(start).Nanoseconds() }()
 	tx, e := conn.BeginTx(ctx, nil)

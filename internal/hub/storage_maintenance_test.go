@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/hub"
@@ -13,7 +14,10 @@ import (
 )
 
 func TestStorageMaintenanceOptInAndStatus(t *testing.T) {
-	env := testhub.StartFull(t, func(c *hub.Config) { c.StorageMaintenance = store.MaintenanceOptions{ReclaimPages: 8} })
+	// The slice must reach its end: one that runs out of time has no After yet.
+	env := testhub.StartFull(t, func(c *hub.Config) {
+		c.StorageMaintenance = store.MaintenanceOptions{ReclaimPages: 8, Target: time.Minute}
+	})
 	h := env.Hub
 	ctx := context.Background()
 	h.Tick(ctx, true)

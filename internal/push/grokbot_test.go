@@ -3,8 +3,10 @@ package push_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/push"
 )
 
 const (
@@ -1028,4 +1031,84 @@ func mustHost(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	return u.Host
+}
+
+// A stop does not wait for a lock that another process holds, in either
+// transport, whether the routine has just answered or the push is given back
+// before it went out. The next start takes the delivery up when its claim lapses.
+// This runs in real time: SQLite's wait for a lock does not use the fake clock.
+func TestStopWithLockedDatabaseKeepsTheGrokbotClaim(t *testing.T) {
+	for _, transport := range []string{hub.GrokbotTransportDeliveryV1, hub.GrokbotTransportRecipientDrainV1} {
+		for _, step := range []string{"answered", "refused", "not sent"} {
+			t.Run(transport+"/"+step, func(t *testing.T) {
+				f := setup(t, nil)
+				status := http.StatusOK
+				if step == "refused" {
+					status = http.StatusServiceUnavailable
+				}
+				f.addGrokbot(func(n int, h hit) reply {
+					if n > 0 {
+						return started(n, h)
+					}
+					return reply{Status: status, Body: `{"success":true}`}
+				})
+				if transport == hub.GrokbotTransportRecipientDrainV1 {
+					optIn(t, f)
+				}
+				dly := f.wake()
+				due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+				if err != nil || len(due) != 1 {
+					t.Fatalf("claimed %d, %v; want 1", len(due), err)
+				}
+				ctx, stop := context.WithCancelCause(f.ctx)
+				defer stop(nil)
+				var lock *sql.Tx
+				var start time.Time
+				stopNow := func() { // the lock is taken and the stop begins at this step
+					if lock, err = f.env.Hub.DB.BeginTx(f.ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					start = time.Now()
+					stop(hub.StopCause{By: start.Add(time.Second)})
+				}
+				send := http.DefaultTransport.(*http.Transport).Clone()
+				t.Cleanup(send.CloseIdleConnections)
+				f.w = &push.Worker{Hub: f.env.Hub, Now: f.env.Now.Now, Client: &http.Client{Transport: t1RoundTrip(func(req *http.Request) (*http.Response, error) {
+					resp, err := send.RoundTrip(req.WithContext(f.ctx))
+					if err != nil {
+						return nil, err
+					}
+					body, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					resp.Body = io.NopCloser(bytes.NewReader(body)) // the stop does not cut the answer off
+					stopNow()
+					return resp, err
+				})}}
+				if step == "not sent" {
+					stopNow()
+				}
+				f.w.Push(ctx, due[0])
+				if took := time.Since(start); took > 3500*time.Millisecond {
+					t.Errorf("the push held up a stop of 1 s for %v", took)
+				}
+				if err := lock.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+
+				restarted, err := hub.New(f.env.Hub.DB, f.env.Hub.Cfg, f.env.Now.Now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.w = &push.Worker{Hub: restarted, Now: f.env.Now.Now}
+				before := len(f.rcv.Hits())
+				if n := f.step(); n != 0 {
+					t.Errorf("the next start pushed %d deliveries while the claim held, want 0", n)
+				}
+				f.env.Now.Advance(hub.PushLease)
+				if n := f.step(); n != 1 || f.row(dly).State != "accepted" || len(f.rcv.Hits()) != before+1 {
+					t.Errorf("after the claim lapsed %d pushes and %d POSTs, delivery %+v; want 1, 1, accepted", n, len(f.rcv.Hits())-before, f.row(dly))
+				}
+			})
+		}
+	}
 }
