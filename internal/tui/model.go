@@ -199,18 +199,20 @@ func (m *Model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// shown is the shell state the chat screen acts on: it opens and marks read the
-// thread on display while the tail is live, and waits for help or the command
-// line to close.
+// shown is the state the chat screen acts on: it opens the thread on display,
+// marks it read while the tail is live and the end of its log shows, and waits
+// for help or the command line to close. The wheel moves the log without a
+// message to the screen.
 type shown struct {
-	tab               int
-	thread            string
-	mode              Mode
-	help, prefs, live bool
+	tab                    int
+	thread                 string
+	mode                   Mode
+	help, prefs, live, end bool
 }
 
 func (m *Model) shown() shown {
-	return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn, m.Conn == ConnLive}
+	chat, ok := m.active().(*chatScreen)
+	return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn, m.Conn == ConnLive, ok && chat.showsEnd(m)}
 }
 
 // Update routes one message. What changes the shell's state reaches no screen
@@ -331,7 +333,8 @@ func (m *Model) Toast(msg string, bad bool) {
 }
 
 // OpenThread leaves any Preferences overlay, switches to the chat tab, sets
-// m.CurrentThread and loads it.
+// m.CurrentThread and loads it. The log opens at its end, where it is marked
+// read, also when the thread was the current one and left scrolled up.
 func (m *Model) OpenThread(id string) tea.Cmd {
 	if id == "" {
 		return nil
@@ -339,6 +342,11 @@ func (m *Model) OpenThread(id string) tea.Cmd {
 	m.prefsOn = false
 	m.Tab = tabChat
 	m.CurrentThread = id
+	for _, screen := range m.screens {
+		if chat, ok := screen.(*chatScreen); ok {
+			chat.thread = "" // for track
+		}
+	}
 	if m.Data.Thread[id] == nil {
 		m.Data.Thread[id] = &ThreadState{Loading: true}
 	}

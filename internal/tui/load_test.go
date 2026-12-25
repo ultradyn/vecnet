@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/XertroV/vecnet/internal/blobwire"
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -415,6 +418,195 @@ func TestMarkReadWaitsForACompleteLoad(t *testing.T) {
 			t.Fatalf("%d marks once the thread is loaded", len(got))
 		}
 	})
+}
+
+// A thread that loaded while the client was still connecting is marked once the
+// tail is live. Nothing is loaded again then, so nothing else would do it.
+func TestMarkWhenTheTailGoesLive(t *testing.T) {
+	a := pageSeed(5, 1)
+	live := make(chan struct{})
+	a.tail = func(ctx context.Context, _ func(opclient.Batch) error, status func(string)) error {
+		status("connecting")
+		select {
+		case <-live:
+			status("live")
+		case <-ctx.Done():
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	m := newTestModel(t, a, newClock())
+	p := newPump(t, m)
+	p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
+	p.run(m.Init())
+	p.until("first load", func() bool { return !m.firstLoading() })
+	p.press("2")
+	p.settled()
+	if got := a.reads(); len(got) != 0 || newestHeld(m, chatHark) != pageID(5) {
+		t.Fatalf("marked %v read before the tail was live, newest held %s", got, newestHeld(m, chatHark))
+	}
+	a.reset()
+	close(live)
+	p.until("live", func() bool { return m.Conn == ConnLive })
+	p.settled()
+	if got := a.reads(); !slices.Equal(got, []string{chatHark}) {
+		t.Fatalf("marked %v read once live, want the thread once", got)
+	}
+}
+
+// A message that arrives in the open thread is marked read once it has been on
+// screen: not while something covers the log or it is scrolled up, but as soon
+// as its end shows again. Until then the thread is unread in the list. The
+// event is acked all the same: the views have the message.
+func TestMarkWaitsUntilShown(t *testing.T) {
+	const n = 100
+	keys := func(names ...string) (msgs []tea.Msg) {
+		for _, name := range names {
+			msgs = append(msgs, keyPress(name))
+		}
+		return msgs
+	}
+	times := func(key string, n int) []tea.Msg { return keys(slices.Repeat([]string{key}, n)...) }
+	size := func(w, h int) []tea.Msg { return []tea.Msg{tea.WindowSizeMsg{Width: w, Height: h}} }
+	wheel := func(button tea.MouseButton, n int) []tea.Msg {
+		return slices.Repeat([]tea.Msg{tea.MouseWheelMsg{X: 60, Y: 10, Button: button}}, n)
+	}
+	const newest = "body-000101"
+	covers := []struct {
+		name       string
+		hide, show []tea.Msg
+		inList     bool // the thread list still shows
+	}{
+		{"scrolled up", times("k", 60), times("j", 61), true},
+		{"scrolled up by wheel", wheel(tea.MouseWheelUp, 60), wheel(tea.MouseWheelDown, 61), true},
+		{"the matrix", keys("m"), keys("esc"), false},
+		{"the text pager", keys("e"), keys("esc"), false},
+		{"too narrow", size(79, 42), size(140, 42), false},
+		{"too low", size(140, 23), size(140, 42), false},
+		{"help", keys("?"), keys("x"), false},
+		{"preferences", keys(":", "p", "r", "e", "f", "s", "enter"), keys("2"), false},
+		{"another tab", keys("3"), keys("2"), false},
+	}
+	start := func(t *testing.T) (*pageAPI, *Model, *pump, func()) {
+		a := pageSeed(n, 0)
+		m, p, batch := pageTail(t, a)
+		m.View() // the wheel goes by what is drawn
+		return a, m, p, func() {
+			t.Helper()
+			a.arrive(chatHark, n+1)
+			batch(opclient.Batch{Cursor: "e9", Events: []envelope.Event{deliveryEvent(t, "e9", chatHark)}})
+			p.settled()
+			if newestHeld(m, chatHark) != pageID(n+1) {
+				t.Fatalf("acked with %s the newest held", newestHeld(m, chatHark))
+			}
+		}
+	}
+	send := func(p *pump, msgs []tea.Msg) {
+		for _, msg := range msgs {
+			p.send(msg)
+			p.m.View()
+		}
+		p.settled()
+	}
+	drawn := func(m *Model) bool { return strings.Contains(m.View().Content, newest) }
+	unread := func(m *Model) int { return m.Data.Inbox.UnreadByThread[chatHark] }
+
+	t.Run("the end on screen", func(t *testing.T) {
+		a, m, _, deliver := start(t)
+		deliver()
+		if got := a.reads(); !drawn(m) || !slices.Equal(got, []string{chatHark}) || unread(m) != 0 {
+			t.Fatalf("drawn %v, marked %v, %d unread", drawn(m), got, unread(m))
+		}
+	})
+	for _, c := range covers {
+		t.Run(c.name, func(t *testing.T) {
+			a, m, p, deliver := start(t)
+			send(p, c.hide)
+			deliver()
+			if got := a.reads(); drawn(m) || len(got) != 0 || unread(m) != 1 {
+				t.Fatalf("drawn %v, marked %v, %d unread", drawn(m), got, unread(m))
+			}
+			if row := regexp.MustCompile(`hark B196.*? 1│`); c.inList && !row.MatchString(chatFrame(t, m)) {
+				t.Errorf("the list does not show the thread unread:\n%s", chatFrame(t, m))
+			}
+			send(p, c.show[:len(c.show)-1])
+			if got := a.reads(); len(got) != 0 {
+				t.Fatalf("marked %v read before the end showed", got)
+			}
+			send(p, c.show[len(c.show)-1:])
+			if got := a.reads(); !drawn(m) || !slices.Equal(got, []string{chatHark}) || unread(m) != 0 {
+				t.Fatalf("once it shows: drawn %v, marked %v, %d unread", drawn(m), got, unread(m))
+			}
+		})
+	}
+	// Leaving for the inbox instead does not show it either.
+	for _, c := range covers[:4] {
+		t.Run(c.name+", left by 1", func(t *testing.T) {
+			a, m, p, deliver := start(t)
+			send(p, c.hide)
+			deliver()
+			send(p, keys("1"))
+			if got := a.reads(); m.Tab != tabInbox || len(got) != 0 || unread(m) != 1 {
+				t.Fatalf("tab %d, marked %v, %d unread", m.Tab, got, unread(m))
+			}
+			send(p, keys("2"))
+			if got := a.reads(); drawn(m) || len(got) != 0 {
+				t.Fatalf("back on the tab: drawn %v, marked %v", drawn(m), got)
+			}
+		})
+	}
+}
+
+// Opening a thread shows the end of its log, also when the thread is the
+// current one and was left scrolled up or behind an overlay. It is marked then.
+func TestOpenShowsTheEnd(t *testing.T) {
+	up := slices.Repeat([]string{"k"}, 60)
+	for _, tt := range []struct {
+		name string
+		hide []string
+		open func(t *testing.T, m *Model, p *pump)
+	}{
+		{"scrolled up, from the inbox", up, nil},
+		{"the matrix, from the inbox", []string{"m"}, nil},
+		{"the text pager, from the inbox", []string{"e"}, nil},
+		{"scrolled up, by :thread", up, func(_ *testing.T, _ *Model, p *pump) { submitLine(p, "thread 1") }},
+		{"scrolled up, by a click", up, func(t *testing.T, m *Model, p *pump) {
+			m.View()
+			h, ok := hitByID(m, "thread:"+chatHark)
+			if !ok {
+				t.Fatal("the thread is not listed")
+			}
+			p.send(tea.MouseClickMsg{X: h.x, Y: h.y, Button: tea.MouseLeft})
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := pageSeed(100, 0)
+			m, p, batch := pageTail(t, a)
+			p.press(tt.hide...)
+			p.settled()
+			a.arrive(chatHark, 101)
+			a.inbox.Deliveries = []opapi.InboxDelivery{{DeliveryID: "dly_1", MessageID: pageID(101), ThreadID: chatHark, Sender: chatCodex, Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}
+			batch(opclient.Batch{Cursor: "e9", Events: []envelope.Event{deliveryEvent(t, "e9", chatHark)}})
+			p.settled()
+			if tt.open == nil {
+				p.press("1")
+				p.settled()
+			}
+			if got := a.reads(); len(got) != 0 {
+				t.Fatalf("marked %v read unseen", got)
+			}
+			if tt.open == nil {
+				p.press("enter")
+			} else {
+				tt.open(t, m, p)
+			}
+			p.settled()
+			if got := a.reads(); !slices.Equal(got, []string{chatHark}) {
+				t.Fatalf("marked %v read, want the thread once", got)
+			}
+			wantFrame(t, chatFrame(t, m), "body-000101")
+		})
+	}
 }
 
 // blobAPI answers a status for every hosted attachment and records how many
@@ -872,6 +1064,37 @@ func TestReactionSurvivesAFailedLoad(t *testing.T) {
 	if !shown() {
 		t.Fatal("the reaction is missing after a good load")
 	}
+}
+
+// Nor is it lost when the hub answers that load with a page that leads nowhere.
+func TestReactionSurvivesABadPage(t *testing.T) {
+	a := pageSeed(300, 0)
+	m, p := newPageModel(t, a, newClock())
+	a.badHistory = true
+	a.react(250)
+	p.send(chatReactedMsg{thread: chatHark, message: pageID(250), emoji: rxUp, op: "add"})
+	p.settled()
+	shown := func() bool { return len(m.Data.Thread[chatHark].Messages[249].Reactions) == 1 }
+	if shown() {
+		t.Fatal("the bad page held the reaction")
+	}
+	a.badHistory = false
+	p.press("ctrl+l")
+	p.settled()
+	if !shown() {
+		t.Fatal("the reaction is missing after a good load")
+	}
+}
+
+// A thread whose first load fails says so, not that it is loading.
+func TestFailedOpenIsNotLoading(t *testing.T) {
+	a, m, p := chatOpen(t)
+	a.fail("Thread", &opclient.Error{Status: 500, Code: "internal", Message: "no such luck"})
+	p.press("]")
+	p.settled()
+	frame := chatFrame(t, m)
+	wantFrame(t, frame, "could not load: ")
+	refuseFrame(t, frame, "┃loading")
 }
 
 // A reaction can name a message the hub does not list. Its event costs one

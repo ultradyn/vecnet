@@ -338,8 +338,8 @@ func (s *chatScreen) register(m *Model) {
 	m.Commands["react"] = Command{Help: "[n] <emoji|name> [--wake|--wake-idle|--hold]  toggle a reaction; n counts back from the newest message (1 = newest), default the selected one", Run: s.commandReact}
 }
 
-// track resets everything that belongs to one thread when another is opened,
-// whoever opened it.
+// track resets everything that belongs to one thread when another is opened, or
+// the same one again, whoever opened it.
 func (s *chatScreen) track(m *Model) {
 	if s.thread == m.CurrentThread {
 		return
@@ -353,9 +353,18 @@ func (s *chatScreen) track(m *Model) {
 	}
 }
 
-// sync opens the first thread and marks the shown thread read, once this
-// screen is the one on display. A Preferences overlay keeps the chat tab
-// selected underneath, so the tab number alone is not visibility.
+// showsEnd reports whether the tab, when it is on display, shows the log at its
+// newest message. A message below what is drawn, or behind something, has not
+// been seen. The size is 0 until the terminal has told it.
+func (s *chatScreen) showsEnd(m *Model) bool {
+	covered := m.firstLoading() || m.W > 0 && m.small() || s.overlay != chatNoOverlay
+	return !covered && s.following()
+}
+
+// sync opens the first thread, once this screen is the one on display, and
+// marks the shown thread read, once its log shows the newest message. A
+// Preferences overlay keeps the chat tab selected underneath, so the tab
+// number alone is not visibility.
 func (s *chatScreen) sync(m *Model) tea.Cmd {
 	if m.active() != s || m.Help || m.stopped() {
 		return nil
@@ -368,7 +377,7 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 	}
 	st := m.Data.Thread[m.CurrentThread]
 	id, last := m.CurrentThread, ""
-	if !m.upToDate(id) || s.readAsk[id] != "" {
+	if !m.upToDate(id) || !s.showsEnd(m) || s.readAsk[id] != "" {
 		return nil
 	}
 	if n := len(st.Messages); n > 0 {

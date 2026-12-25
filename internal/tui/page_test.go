@@ -54,6 +54,14 @@ func (a *pageAPI) append(id string, i int) {
 	th.matrix.Rows = append(th.matrix.Rows, opapi.MatrixRow{MessageID: msg.MessageID, CreatedAt: msg.CreatedAt, Sender: msg.Sender, Cells: chatCells(chatGrok, "queued")})
 }
 
+// arrive is append for a message the operator has not read.
+func (a *pageAPI) arrive(id string, i int) {
+	a.append(id, i)
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	a.unread[id]++
+}
+
 // receipt changes message i's one receipt on the hub.
 func (a *pageAPI) receipt(id string, i int, state string) {
 	a.cmu.Lock()
@@ -120,6 +128,20 @@ func (a *pageAPI) Matrix(ctx context.Context, id, after string, limit int) (opap
 	out := opapi.Matrix{Recipients: slices.Clone(th.matrix.Recipients)}
 	out.Rows, out.NextAfter = pageOf(th.matrix.Rows, func(r opapi.MatrixRow) string { return r.MessageID }, after, limit)
 	return out, nil
+}
+
+// Inbox counts the unread messages of each thread, as the hub does.
+func (a *pageAPI) Inbox(ctx context.Context, q opapi.InboxQuery) (opapi.Inbox, error) {
+	out, err := a.fakeAPI.Inbox(ctx, q)
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	out.UnreadByThread = map[string]int{}
+	for id, n := range a.unread {
+		if n > 0 {
+			out.UnreadByThread[id] = n
+		}
+	}
+	return out, err
 }
 
 func (a *pageAPI) ReadThread(ctx context.Context, id string) (opapi.ReadResult, error) {

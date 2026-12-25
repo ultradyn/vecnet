@@ -150,6 +150,9 @@ func (s stubScreen) View(m *Model, w, h int) string {
 	return Pane(m.th, s.title, w, h, true, m.th.Fg(theme.Muted).Render("this tab is not built yet"))
 }
 
+// small reports whether the terminal is too small to show any screen.
+func (m *Model) small() bool { return m.W < minW || m.H < minH }
+
 // render lays out top bar, body, status line and command line.
 func (m *Model) render() string {
 	w, h := m.W, m.H
@@ -157,7 +160,7 @@ func (m *Model) render() string {
 		return ""
 	}
 	m.hits = m.hits[:0]
-	small := w < minW || h < minH
+	small := m.small()
 	// Below four rows there is no body row between the bars, so the too-small
 	// line takes the whole frame.
 	if small && h < 4 {

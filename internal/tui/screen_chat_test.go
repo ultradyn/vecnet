@@ -613,22 +613,52 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 		p.idle()
 	}
 	t.Run("what arrived behind something is marked read when it shows", func(t *testing.T) {
+		wide, small := tea.WindowSizeMsg{Width: 140, Height: 42}, tea.WindowSizeMsg{Width: 60, Height: 20}
 		for _, b := range []struct {
 			name  string
-			open  []string
-			close string
-		}{{"another tab", []string{"1"}, "2"}, {"help", []string{"?"}, "x"}, {"preferences", []string{":", "p", "r", "e", "f", "s", "enter"}, "2"}} {
+			open  []tea.Msg
+			close tea.Msg
+		}{
+			{"another tab", []tea.Msg{keyPress("1")}, keyPress("2")},
+			{"help", []tea.Msg{keyPress("?")}, keyPress("x")},
+			{"preferences", []tea.Msg{keyPress(":"), keyPress("p"), keyPress("r"), keyPress("e"), keyPress("f"), keyPress("s"), keyPress("enter")}, keyPress("2")},
+			{"the matrix", []tea.Msg{keyPress("m")}, keyPress("esc")},
+			{"the text pager", []tea.Msg{keyPress("e")}, keyPress("esc")},
+			{"a small terminal", []tea.Msg{small}, wide},
+			{"an answer prompt", []tea.Msg{keyPress("a")}, keyPress("x")}, // it keeps its card on screen
+		} {
 			a, m, p := chatOpen(t)
 			p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
-			p.press(b.open...)
+			for _, msg := range b.open {
+				p.send(msg)
+			}
 			arrive(t, a, m, p, "msg_01behind")
 			if asked(m) {
 				t.Fatalf("marked read behind %s", b.name)
 			}
-			m.Update(keyPress(b.close))
+			m.Update(b.close)
 			if !asked(m) {
 				t.Fatalf("not marked read once %s closed", b.name)
 			}
+		}
+	})
+	t.Run("what arrived behind the first load is marked read when it ends", func(t *testing.T) {
+		a := chatSeed()
+		release := a.hold("Audit")
+		m := newTestModel(t, a, newClock())
+		p := newPump(t, m)
+		p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
+		p.run(m.Init())
+		p.until("live", func() bool { return m.Conn == ConnLive && len(m.first) == 1 })
+		p.press("2")
+		p.until("the thread", func() bool { return m.upToDate(chatHark) })
+		if asked(m) {
+			t.Fatal("marked read behind the first load")
+		}
+		release()
+		p.until("the end of the first load", func() bool { return !m.firstLoading() })
+		if !asked(m) {
+			t.Fatal("not marked read once the first load ended")
 		}
 	})
 	t.Run("a clicked thread is marked read", func(t *testing.T) {
