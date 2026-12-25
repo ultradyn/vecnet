@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // The outcome of an attempt may be stored for as long as the stop that cut it
@@ -25,7 +26,7 @@ func TestSettleContextEndsWithTheStop(t *testing.T) {
 				worker, stop := context.WithCancelCause(context.Background())
 				attempt, cancel := context.WithCancel(worker)
 				defer cancel()
-				settle, done := new(hub.Hub).SettleContext(attempt)
+				settle, done := (&hub.Hub{DB: &store.DB{}}).SettleContext(attempt)
 				defer done()
 				time.Sleep(time.Hour)
 				if settle.Err() != nil {

@@ -26,17 +26,18 @@ func (w *Worker) pushGrokbot(ctx context.Context, d hub.DueDelivery) {
 		w.pushGrokbotWake(ctx, d)
 		return
 	}
-	base := context.WithoutCancel(ctx)
+	settle, done := w.Hub.SettleContext(ctx)
+	defer done()
 	now := w.now()
 	ok, wait := w.Hub.GrokbotBudgetOK(ctx, d.RouteID, now)
 	if !ok {
-		if err := w.Hub.DeferPush(base, d, now.Add(wait)); err != nil {
+		if err := w.Hub.DeferPush(settle, d, now.Add(wait)); err != nil {
 			slog.Error("push: grokbot budget requeue", "delivery", d.DeliveryID, "err", err)
 		}
 		return
 	}
 	release := func() {
-		if err := w.Hub.ReleaseGrokbotRun(base, d.RouteID, now); err != nil {
+		if err := w.Hub.ReleaseGrokbotRun(settle, d.RouteID, now); err != nil {
 			slog.Error("push: grokbot release run", "route", d.RouteID, "err", err)
 		}
 	}
@@ -51,7 +52,7 @@ func (w *Worker) pushGrokbot(ctx context.Context, d hub.DueDelivery) {
 			return
 		}
 		slog.Error("push: grokbot not sent", "delivery", d.DeliveryID, "route", d.RouteID, "err", err)
-		w.grokbotResult(ctx, d, 0, nil, 0, err)
+		w.grokbotResult(settle, d, 0, nil, 0, err)
 		return
 	}
 
@@ -72,7 +73,7 @@ func (w *Worker) pushGrokbot(ctx context.Context, d hub.DueDelivery) {
 		slog.Warn("push: grokbot routine refused the key or is disabled",
 			"delivery", d.DeliveryID, "route", d.RouteID, "status", status)
 	}
-	w.grokbotResult(ctx, d, status, answer.Bytes(), retryAfter, netErr)
+	w.grokbotResult(settle, d, status, answer.Bytes(), retryAfter, netErr)
 }
 
 // postGrokbot sends one routine POST; the first 4 KiB of the answer go to sink.
@@ -87,8 +88,9 @@ func (w *Worker) postGrokbot(ctx context.Context, d hub.DueDelivery, key string,
 	return w.do(req, sink, observation)
 }
 
+// grokbotResult records a routine POST's result; ctx is its SettleContext.
 func (w *Worker) grokbotResult(ctx context.Context, d hub.DueDelivery, status int, body []byte, retryAfter time.Duration, netErr error) {
-	if err := w.Hub.GrokbotPushResult(context.WithoutCancel(ctx), d, status, body, retryAfter, netErr, w.now()); err != nil {
+	if err := w.Hub.GrokbotPushResult(ctx, d, status, body, retryAfter, netErr, w.now()); err != nil {
 		slog.Error("push: record result", "delivery", d.DeliveryID, "err", err)
 	}
 	w.Kick()

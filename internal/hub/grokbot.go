@@ -277,12 +277,14 @@ func grokbotRunWait(ctx context.Context, tx *sql.Tx, routeID string, offset int,
 // never went out, or the routine refused it (any non-200 means no run
 // started, grokbot.md §2).
 func (h *Hub) ReleaseGrokbotRun(ctx context.Context, routeID string, at time.Time) error {
-	if _, err := h.DB.ExecContext(ctx,
-		`DELETE FROM route_runs WHERE rowid = (SELECT rowid FROM route_runs WHERE route_id = ? AND at = ? AND grok_wake_token IS NULL LIMIT 1)`,
-		routeID, envelope.FormatTime(at)); err != nil {
-		return fmt.Errorf("hub: release route run: %w", err)
-	}
-	return nil
+	return h.storeOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM route_runs WHERE rowid = (SELECT rowid FROM route_runs WHERE route_id = ? AND at = ? AND grok_wake_token IS NULL LIMIT 1)`,
+			routeID, envelope.FormatTime(at)); err != nil {
+			return fmt.Errorf("hub: release route run: %w", err)
+		}
+		return nil
+	})
 }
 
 // ClassifyGrokbot reads a routine's answer (PROTOCOL §13.3, grokbot.md §2).

@@ -53,8 +53,8 @@ func (h *Hub) OutcomesWaiting() int {
 
 // HoldReachWrites makes every reachability write wait until release runs.
 func (h *Hub) HoldReachWrites() (release func()) {
-	h.reachTurn.Lock()
-	return h.reachTurn.Unlock
+	h.reachTurn <- struct{}{}
+	return func() { <-h.reachTurn }
 }
 
 // OnboardReplay answers a repeated onboarding request from its receipt.

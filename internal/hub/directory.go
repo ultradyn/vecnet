@@ -355,19 +355,13 @@ func (h *Hub) queueReachLocked(peers []string, value, via string) (due []string)
 	return due
 }
 
-// writeReach returns once the queued observations of peers are written, or
-// their write has failed. Callers take turns, so an older observation never
-// lands after a newer one, and whoever has the turn writes everything queued
-// in one transaction. h.reachMu is not held while the database is busy, so a
-// caller with nothing to write never waits here.
+// writeReach returns once the queued observations of peers are written, their
+// write has failed, or the caller's SettleContext has ended. Callers take turns,
+// so an older observation never lands after a newer one, and whoever has the turn
+// writes everything queued in one transaction. h.reachMu is not held while the
+// database is busy, so a caller with nothing to write never waits here.
 func (h *Hub) writeReach(ctx context.Context, peers []string) {
 	if len(peers) == 0 {
-		return
-	}
-	h.reachTurn.Lock()
-	defer h.reachTurn.Unlock()
-	batch := h.takeReach(peers)
-	if len(batch) == 0 {
 		return
 	}
 	// The batch carries other callers' observations, so the end of this
@@ -376,7 +370,17 @@ func (h *Hub) writeReach(ctx context.Context, peers []string) {
 	if ctx.Value(settlingKey{}) == nil {
 		ctx = context.WithoutCancel(ctx)
 	}
-	err := SettleTx(ctx, h.DB, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
+	select {
+	case h.reachTurn <- struct{}{}:
+	case <-ctx.Done():
+		return // they stay queued, and EndStreams stores them
+	}
+	defer func() { <-h.reachTurn }()
+	batch := h.takeReach(peers)
+	if len(batch) == 0 {
+		return
+	}
+	err := h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
 	if err != nil {
 		// Failed observations stay queued, so a full list would grow with every call.
 		ids := slices.Sorted(maps.Keys(batch))
@@ -511,7 +515,7 @@ func (h *Hub) DrainStreams() {
 // held write lock until ctx ends, however long the store lets a write wait.
 func (h *Hub) EndStreams(ctx context.Context) error {
 	for {
-		err := h.own.tx(ctx, h.DB, func(tx *sql.Tx) error {
+		err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 			// Copied under the write lock, so that background work still ending
 			// cannot store a newer observation in between.
 			h.reachMu.Lock()
