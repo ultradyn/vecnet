@@ -1487,7 +1487,7 @@ func sendRefused(err error) bool {
 		return false
 	}
 	switch he.Code {
-	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal":
+	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal", "storage_busy":
 		return false
 	}
 	return true
