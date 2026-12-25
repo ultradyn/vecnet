@@ -2,21 +2,23 @@ import { createHash } from 'node:crypto';
 import { newApprovalId } from '../../hub-client/src/ids.ts';
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
+import { PermissionRefused } from './backend.ts';
 import type { AgentQuestion, LaunchPermission, PermissionDecision, PermissionRequest, QuestionAnswer, SessionHooks, TurnEvent } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { Directory } from './directory.ts';
 import type { ApprovalRow, JobRow, Ledger, OutboxRow, QuestionRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
 import type { ApprovalRoute } from './policy.ts';
-import { approvalOptions, canonicalPermission, finishPermission } from './contract/permission.ts';
+import { approvalCard, approvalOptions, canonicalPermission, finishPermission, finishPermissions } from './contract/permission.ts';
 import { buildApprovalClosed, buildQuestion, parseAnswers, parseDecidedVia, parseDecision } from './contract/metadata.ts';
 import type { LaunchQuestion } from './contract/metadata.ts';
-import { redactText } from './redact.ts';
+import { redactShownText, redactText } from './redact.ts';
 
 export interface ParentBridgeDeps {
   ledger: Ledger; outbox: Outbox; clock: Clock; log: Log; cfg: LauncherConfig; self: string; home: string;
   dir: Pick<Directory, 'operatorPeerId' | 'isOperator' | 'name'>;
-  route(p: LaunchPermission, job: JobRow): ApprovalRoute;
+  /** requested: the paths before links were followed, which p does not keep. */
+  route(p: LaunchPermission, job: JobRow, requested: string[]): ApprovalRoute;
 }
 export interface ParentBridge {
   /** workspaceRoot may be a function: it is read when each prompt arrives, so a session's worktree recorded after launch applies. */
@@ -33,7 +35,7 @@ type Alarm = { cancel(): void };
 interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: QuestionAnswer): void; request: AgentQuestion }
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
-  job: JobRow; summary: string; route: ApprovalRoute; activeId: string;
+  job: JobRow; card: { question: string; text: string }; route: ApprovalRoute; activeId: string;
 }
 
 function boundedQuestion(question: LaunchQuestion): { metadata: Record<string, unknown>; content: { text: string } } | undefined {
@@ -181,8 +183,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       ...(thread ? {thread_id:thread,...(kv.get(`opener.${row.jobId}`) ? {in_reply_to:kv.get(`opener.${row.jobId}`)} : {})} : {
         thread_title:[...redactText(`vl escalation: ${live.job.title}`).text].slice(0,200).join(''),
         expires_at:new Date(Math.min(live.job.deadlineAt,clock.now()+7*86400000)).toISOString()}),
-      content:{text:live.summary},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
-      approval_request:{approval_id:id,question:live.summary,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
+      content:{text:live.card.text},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
+      approval_request:{approval_id:id,question:live.card.question,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
   }
   function releaseOperator(jobId: string, id: string) {
     if (opening.get(jobId) !== id) return;
@@ -204,7 +206,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const alarms = new Map<string, Alarm>();
   function operatorPrompt(parent: ApprovalRow, live: LiveApproval) {
     const id = newApprovalId(clock.now()), operator = dir.operatorPeerId();
-    if (!operator) {finishApproval(parent,parent.defaultOnExpiry,'expired','expired');return;}
+    if (!operator) {
+      deps.log.warn('permission request refused',{jobId:parent.jobId,code:'no operator peer'});
+      finishApproval(parent,parent.defaultOnExpiry,'expired','expired');return;
+    }
     const row: ApprovalRow = {...parent,approvalId:id,route:'operator',requestMessageId:null,threadId:null,addressee:operator,
       options:parent.options.slice(0,parent.permission.options.length),state:'open',escalatedTo:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.approvals.operator_expires_ms,
       decidedAt:null,decidedBy:null,decidedVia:null,decision:null};
@@ -219,14 +224,14 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
     const context = {machineId:cfg.host,jobId:job.jobId,permissionMode:job.permissionMode,preset:job.preset,backend:job.backend,workspaceRoot,home:deps.home};
     const canonical = canonicalPermission({...req.permission,options:req.options},context);
-    let permission = finishPermission(canonical,context);
+    const initial = finishPermission(canonical,context);
     // Route on the complete request, never the published copy: shortening to
     // the 6 KiB cap can drop a privileged command suffix or a sensitive path.
-    const route = deps.route(canonical,job);
+    const route = deps.route(canonical,job,req.permission.paths?.map(p=>p.path) ?? []);
     const withEscalate = route.to !== 'operator' && route.escalateOption;
     // Normalize labels using local surrogate IDs, then restore the opaque IDs.
     // The launcher control gets a distinct ID even if a backend uses 'escalate'.
-    const backendOptions = permission.options;
+    const backendOptions = initial.options;
     const ids = new Set(backendOptions.map(o=>o.id));
     let escalationId='escalate';
     while (ids.has(escalationId)) escalationId+=':';
@@ -235,13 +240,18 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const normalized = options.slice(0,backendOptions.length).map(o=>({id:o.optionId,label:o.label,grants:o.grants}));
     // Re-finalize the original draft after reserved-label normalization so the
     // serialized byte cap includes every published suffix. Escalation reuses it.
-    const wasRedacted=permission.redacted;
-    permission = finishPermission({...canonical,options:normalized},context);
-    permission.redacted ||= wasRedacted;
-    if (!options.some(o=>o.optionId===req.defaultOnExpiry && ['deny','deny_always','cancel'].includes(o.grants))) throw new Error('invalid permission expiry option');
+    const finished = finishPermissions({...canonical,options:normalized},context), permission = finished.published;
+    finished.full.redacted ||= canonical.redacted;
+    permission.redacted ||= initial.redacted;
+    // The buttons are exactly the published labels: a decision is matched by label.
+    for (const [i,o] of permission.options.entries()) options[i].label = o.label;
+    if (!options.some(o=>o.optionId===req.defaultOnExpiry && ['deny','deny_always','cancel'].includes(o.grants))) throw new PermissionRefused('invalid permission expiry option');
     const operator = dir.operatorPeerId();
     const addressee = route.to === 'operator' ? operator : job.requester;
-    if (!addressee) return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    if (!addressee) {
+      deps.log.warn('permission request refused',{jobId:job.jobId,code:'no operator peer'});
+      return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    }
     // Bind the complete, unredacted operation and actual routing authority.
     // Legacy request-id-only cache entries carry no such proof and are ignored.
     const identity = createHash('sha256').update(JSON.stringify({ requestId:req.requestId,permission:canonical,route,
@@ -260,7 +270,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const abort = () => {
       const row=ledger.approval(live.activeId);if (row) finishApproval(row,row.defaultOnExpiry,'expired','abandoned');
     };
-    const live: LiveApproval = {job,summary:redactText(req.summary).text.replace(/[\r\n]+/g,' ').slice(0,512),route,activeId:id,promise,
+    const live: LiveApproval = {job,card:approvalCard(finished,redactShownText(req.summary).text,req.options,req.inputUnread),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
     const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
       addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
@@ -268,8 +278,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     ledger.tx(() => {
       ledger.putApproval(row);kv.set(requestKey,id);approvals.set(id,live);alarms.set(id,trackTimer(row,live));
       if (route.to==='operator') dispatchOperator(id);
-      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.summary},metadata:{'launch.permission':permission},
-        approval_request:{approval_id:id,question:live.summary,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
+        approval_request:{approval_id:id,question:live.card.question,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
     });
     signal.addEventListener('abort',abort,{once:true});if(signal.aborted) abort();
     return promise;
@@ -306,14 +316,47 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   });
 
   function matchesThread(d: Delivery, row: ApprovalRow): boolean {
-    return row.threadId !== null && d.message.thread_id===row.threadId;
+    // The operator can answer before the hub's reply to the opener names its thread.
+    if (row.threadId === null) return row.route==='operator' && d.message.sender===row.addressee;
+    return d.message.thread_id===row.threadId;
   }
-  function superseded(row: ApprovalRow, d: Delivery) {
-    const job=ledger.job(row.jobId);if (job) note(job,'superseded','This approval was superseded.');receipt(d);
+  /** Tells whoever sent d, where they sent it, that their answer changed nothing. Once per approval and person. */
+  function answerLost(row: ApprovalRow, d: Delivery, purpose: 'late' | 'superseded' | 'answered', text: string) {
+    // The hub refuses a reply to a message over 24 hours old, and the daemon
+    // ends a session whose job thread refuses a post as expired. The first
+    // message of the thread lives as long as the session.
+    const root=row.route==='operator' ? kv.get(`opener.${row.jobId}`) : ledger.job(row.jobId)?.launchMessageId;
+    const parent=clock.now()-row.createdAt<20*3600000 ? row.requestMessageId ?? root : root;
+    if (d.message.sender!=='hub') send({idempotency_key:`vl.nt.${purpose}.${row.approvalId}.${d.message.sender}`,kind:'message',priority:'wake',
+      thread_id:d.message.thread_id,...(parent ? {in_reply_to:parent} : {}),recipients:[d.message.sender],content:{text}},row.jobId);
+    receipt(d);
+  }
+  /** Whether an answer only repeats the one that counted. */
+  function repeats(row: ApprovalRow, sender: string, label: string): boolean {
+    return row.decidedBy===sender && row.options.some(o=>o.optionId===row.decision && o.label===label);
+  }
+  const DENIED: Partial<Record<ApprovalRow['state'], string>> = {
+    expired:'The request had expired, so the launcher had already denied it.',
+    abandoned:'The turn that asked had ended or the launcher had restarted, so the request was already denied.',
+  };
+  /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */
+  function replyLost(row: ApprovalRow, d: Delivery) {
+    let last=row;
+    for (let next=ledger.approval(row.escalatedTo ?? '');next;next=ledger.approval(next.escalatedTo ?? '')) last=next;
+    const why=DENIED[last.state] ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
+    answerLost(row,d,row.state==='superseded' || row.state==='escalated' ? 'superseded' : row.state==='decided' ? 'answered' : 'late',`${why} Your reply was not passed on.`);
   }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
-      return {onQuestion:(q,s)=>ask(job,q,s),onPermissionRequest:(r,s)=>requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s),
+      return {onQuestion:(q,s)=>ask(job,q,s),
+        onPermissionRequest(r,s) {
+          try {return requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s);}
+          catch (error) {
+            // The backend answers no without asking anyone, so leave a trace.
+            deps.log.warn('permission request refused',{jobId:job.jobId,code:error instanceof PermissionRefused ? error.message : 'permission_failed'});
+            throw error;
+          }
+        },
         onEvent(ev) {try {onEvent(ev);} catch {deps.log.warn('parent bridge event handler failed');}}};
     },
     async handleApprovalResponse(d) {
@@ -324,7 +367,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       const sender=d.message.sender;
       if (!(sender===row.addressee || (sender==='hub' && response.decision==='expired'))) {receipt(d,'not_relayed');return 'consumed';}
       if (row.state!=='open') {
-        if (row.state==='superseded' || row.state==='escalated') superseded(row,d);else receipt(d);
+        const denied=DENIED[row.state];
+        if (denied) answerLost(row,d,'late',`Your answer was not applied. ${denied}`);
+        // The answer that escalated the request can arrive again.
+        else if ((row.state==='superseded' && !repeats(row,sender,response.decision)) || (row.state==='escalated' && response.decision!=='escalate')) answerLost(row,d,'superseded','This approval was superseded. Your answer was not applied.');
+        else if (row.state==='decided' && !repeats(row,sender,response.decision)) replyLost(row,d);
+        else receipt(d);
         return 'consumed';
       }
       if (response.decision==='expired' && sender==='hub') expire(row.approvalId);
@@ -356,11 +404,11 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
                 metadata:buildApprovalClosed({approval_id:original.approvalId,superseded_by:'operator',decision:option.label})},row.jobId);
               return true;
             });
-            if (!overridden) {superseded(row,d);return 'consumed';}
-          } else {superseded(row,d);return 'consumed';}
+            if (!overridden) {replyLost(row,d);return 'consumed';}
+          } else if (!repeats(row,d.message.sender,option.label)) {replyLost(row,d);return 'consumed';}
           receipt(d);return 'consumed';
         }
-        if (row.state!=='open' && d.message.sender===row.addressee) {superseded(row,d);return 'consumed';}
+        if (row.state!=='open' && d.message.sender===row.addressee) {replyLost(row,d);return 'consumed';}
         receipt(d,'not_relayed');return 'consumed';
       }
       const q=parent ? ledger.questionByMessage(parent) : undefined;

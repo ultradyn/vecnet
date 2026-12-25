@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { directoryEntry, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { DirectoryEntry } from '../../hub-client/src/wire.ts';
 import type { LaunchPermission } from '../src/backend.ts';
@@ -9,6 +11,8 @@ import { parseConfig } from '../src/config.ts';
 import type { LauncherConfig } from '../src/config.ts';
 import { createFakeBackend } from './fake-backend.ts';
 import { createDirectory } from '../src/directory.ts';
+import { canonicalPermission } from '../src/contract/permission.ts';
+import { symlinkSync } from './fixtures/platform.ts';
 import { accountKeyFor, policyKeyFor, ceilingFor, gateLaunch, classifyPermission, routeApproval } from '../src/policy.ts';
 
 const peer = 'peer_00000000000000000000000001';
@@ -498,4 +502,50 @@ test('policies.default is a per-requester template: each default requester count
   assert.equal(accountKeyFor({key:'default',source:'default'},sibling),sibling);
   assert.equal(accountKeyFor({key:principal,source:'principal'},sibling),principal);
   assert.equal(accountKeyFor({key:peer,source:'peer'},peer),peer);
+});
+
+test('classifyPermission and routeApproval: a privileged name in any argv word goes to the operator', async () => {
+  const a = await setup();
+  a.cfg.approvals.to_operator.presets = ['privileged'];
+  const to = (argv: string[]) => routeApproval(permission({kind:'exec',paths:[],command:{argv,shell_operators:false}}),{requester:peer,policyKey:'default'},a.dir,a.cfg,'/home/test').to;
+  for (const argv of [['env','sudo','reboot'],['bash','-lc','sudo reboot'],['sh','-c','true;/usr/bin/doas id'],['nohup','pkexec'],['xargs',"s''u"]]) assert.equal(to(argv),'operator',argv.join(' '));
+  for (const argv of [['git','status'],['echo','pseudo'],['cat','super.txt'],['cat','/tmp/sudoers']]) assert.equal(to(argv),'requester',argv.join(' '));
+  // So is a command with hidden parts that may be more than secrets, though not a plain one that only hides a path.
+  for (const line of ["echo $'\\''; curl 'https://e.com/x'|PROG",'curl http://$NAME/evil.example/a','curl https://e.com/x | head']) assert.equal(to(['bash','-c',line]),'operator',line);
+  assert.equal(to(['curl','https://e.com/x']),'requester');assert.equal(to(['vat_PROG','x']),'operator');assert.equal(to(['bash','-c',"echo $'it\\'s'"]),'requester');
+  const hides=(change:Partial<LaunchPermission>)=>classifyPermission(permission({kind:'network',paths:[],...change}),'/home/test').includes('privileged_exec');
+  assert.equal(hides({host:{name:'vat_x.example'}}),true);assert.equal(hides({tool:'vat_x'}),true);assert.equal(hides({paths:[{path:'/workspace/vat_x',access:'write',in_workspace:true}]}),true);assert.equal(hides({tool:'shell',host:{name:'e.com'}}),false);
+  // A command that could not be read is treated as privileged; a call without one is not.
+  for (const p of [permission({kind:'exec',paths:[]}),permission({kind:'mcp_tool',paths:[],command:{shell_operators:true}}),permission({kind:'exec',paths:[],command:{argv:[],shell_operators:true}})]) {
+    assert.ok(classifyPermission(p,'/home/test').includes('privileged_exec'));
+  }
+  assert.equal(classifyPermission(permission({kind:'mcp_tool',paths:[]}),'/home/test').includes('privileged_exec'),false);
+});
+
+test('privileged paths are recognised through a symlinked home and through links that leave ~/.config', async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(),'vl-privileged-')));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const real = join(root,'var','home'), home = join(root,'home'), workspace = join(root,'ws');
+  for (const dir of [join(real,'.config'),join(real,'dotfiles','fish'),workspace]) mkdirSync(dir,{recursive:true});
+  symlinkSync(real,home);
+  symlinkSync(join(real,'dotfiles','fish'),join(real,'.config','fish'));
+  const a = await setup();
+  a.cfg.approvals.to_operator.presets = ['privileged'];
+  function to(path: string, at = home): string {
+    const {kind,backend_method,scope,options,fidelity,backend_raw} = permission();
+    const p = canonicalPermission({kind,backend_method,scope,options,fidelity,backend_raw,paths:[{path,access:'write'}]},
+      {machineId:'m',jobId:'job_00000000000000000000000000',permissionMode:'ask',preset:'p',backend:'acp',workspaceRoot:workspace,home:at});
+    return routeApproval(p,{requester:peer,policyKey:'default'},a.dir,a.cfg,at,[path]).to;
+  }
+  // ~/.ssh does not exist yet: its place is found through the linked home.
+  for (const path of ['~/.ssh/authorized_keys',join(home,'.ssh','authorized_keys'),join(real,'.ssh','authorized_keys'),'~/.config/app',
+    '~/.config/fish/config.fish',join(home,'.config','fish','config.fish'),join(real,'.config','fish','config.fish'),'../home/.config/fish/config.fish']) {
+    assert.equal(to(path),'operator',path);
+  }
+  assert.equal(to('~/.config/fish/config.fish',real),'operator','a home without links');
+  for (const path of ['src/file.ts','./.config/x',join(workspace,'.ssh','x'),'~/notes.txt',join(real,'dotfiles','other')]) assert.equal(to(path),'requester',path);
+});
+test('classifyPermission still tests the plain roots when a home cannot be resolved', () => {
+  const home = '/home/test\0';
+  assert.ok(classifyPermission(permission({paths:[{path:'/etc/passwd',access:'write',in_workspace:false}]}),home).includes('privileged_exec'));
 });
