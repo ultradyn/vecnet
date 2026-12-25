@@ -2,7 +2,7 @@
 // reads; the inbox's attention list is where Resume lives, and only for items
 // the hub marks `action: "resume"` (Review Focus 5). Every hub-supplied string
 // becomes text through h().
-import { h, idText, peerLink } from './dom.js';
+import { h, idText, peerLink, redraw } from './dom.js';
 import { ago, when } from './format.js';
 import { chip, expiresIn } from './subs-model.js';
 
@@ -62,7 +62,7 @@ function deliveryCell(s, now) {
   const tone = status === null || status === undefined ? '' : status >= 200 && status < 300 ? ' good' : ' fail';
   return h('td', { class: 'dl', title: when(s.last_delivery_at, now) || null },
     h('span', { class: 'status' + tone, text: status === null || status === undefined ? '—' : String(status) }),
-    s.last_delivery_at ? h('span', { class: 'when', text: ' · ' + ago(s.last_delivery_at, now) }) : null);
+    s.last_delivery_at ? h('span', { class: 'when', 'data-live': true, text: ' · ' + ago(s.last_delivery_at, now) }) : null);
 }
 
 function expiresTitle(s, now) {
@@ -75,12 +75,12 @@ function expiresTitle(s, now) {
 function row(s, ctx, now) {
   const ok = s.health === 'ok';
   const note = s.health_note || '';
-  const tr = h('tr', { class: 'sub' + (ok ? '' : ' warn'), 'data-sub': s.sub_id, 'data-health': s.health || '', title: note || null },
+  const tr = h('tr', { class: 'sub' + (ok ? '' : ' warn'), 'data-row': s.sub_id, 'data-sub': s.sub_id, 'data-health': s.health || '', title: note || null },
     h('td', { class: 'peer', title: s.peer_id + ' · ' + s.sub_id }, peerLink(s.peer_id, ctx.nameOf(s.peer_id))),
     h('td', { class: 'host mono', text: dash(s.url) }),
     h('td', {}, healthChip(s.health)),
-    h('td', { class: 'exp', title: expiresTitle(s, now), text: dash(expiresIn(s.expires_at, now)) }),
-    h('td', { class: 'ref', title: when(s.last_refresh_at, now) || null, text: dash(ago(s.last_refresh_at, now)) }),
+    h('td', { class: 'exp', 'data-live': true, title: expiresTitle(s, now), text: dash(expiresIn(s.expires_at, now)) }),
+    h('td', { class: 'ref', 'data-live': true, title: when(s.last_refresh_at, now) || null, text: dash(ago(s.last_refresh_at, now)) }),
     deliveryCell(s, now),
     h('td', { class: 'num mono', text: String(s.attempts ?? 0) }),
     h('td', { class: 'cur mono', title: s.cursor || null, text: dash(s.cursor) }));
@@ -116,7 +116,7 @@ export function renderSection(el, ctx) {
         h('thead', {}, h('tr', {}, COLUMNS.map(c => h('th', { scope: 'col', text: c })))),
         h('tbody', {}, list.flatMap(s => row(s, ctx, now)))));
     }
-    el.replaceChildren(head, body);
+    redraw(el, [head, body]);
   };
   const offs = [subs.subscribe(draw)];
   // The hub's clock arrives with the inbox snapshot; redraw when it moves.

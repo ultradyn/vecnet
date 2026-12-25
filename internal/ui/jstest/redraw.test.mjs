@@ -79,6 +79,31 @@ test('a dashboard section that changes keeps focus on the same control of the sa
   });
 });
 
+test('the dashboard Subscriptions keep their nodes and the focused link across redraws', async () => {
+  await page(mountDash, {}, async ({ root, api, clock, names, every, reload, at }) => {
+    const sub = (id, peer_id) => ({ sub_id: id, peer_id, url: 'hooks.example', health: 'ok', expires_at: '2026-11-15T02:05:00Z', last_refresh_at: AT, last_delivery_at: AT, last_status: 200, attempts: 0, cursor: '7' });
+    let list = [sub('sub_1', 'peer_a'), sub('sub_2', 'peer_a')];
+    api.subscriptions = async () => JSON.parse(JSON.stringify(list));
+    // The section draws only while it is on the page.
+    Object.defineProperty(root.querySelector('#d-subs'), 'isConnected', { value: true });
+    await reload();
+    const links = () => at('#d-subs', 'a'), table = at('#d-subs', 'table')[0];
+    const second = focus(links()[1]);
+    clock.now += 60000; every(15000);
+    assert.match(root.querySelector('#d-subs').textContent, /in 59m.*6m ago/);
+    await reload();
+    assert.equal(at('#d-subs', 'table')[0], table, 'an unchanged table was rebuilt'); assert.equal(document.activeElement, second);
+    list.unshift(sub('sub_0', 'peer_a')); await reload();
+    assert.equal(document.activeElement, links()[2]); assert.equal(rowOf(document.activeElement), 'sub_2');
+    list[2].health = 'failing'; list[2].health_note = 'the callback answers 500'; await reload();
+    assert.equal(document.activeElement, links()[2]); assert.match(root.querySelector('#d-subs').textContent, /answers 500/);
+    names.peer_a = 'renamed'; await reload();
+    assert.match(links()[2].textContent, /renamed/); assert.equal(document.activeElement, links()[2]);
+    list = list.slice(0, 2); await reload();
+    assert.equal(rowOf(document.activeElement), 'sub_1', 'the focus goes to the row before one that is gone');
+  });
+});
+
 test('a rename redraws the sections that show the name, whichever directory it came from', async () => {
   await page(mountDash, {}, async ({ root, data, names, reload }) => {
     data.threads[0].thread.participants.push('peer_gone'); await reload();
