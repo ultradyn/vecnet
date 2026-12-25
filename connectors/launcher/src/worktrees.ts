@@ -57,11 +57,11 @@ export async function removeWorktree(ctx: PluginContext, repo: string, workspace
   await cleanupGit(ctx, repo)(['worktree', 'remove', '--', workspace], LONG_MS);
 }
 
-/** Changes that a stopped merge or rebase put aside, and patches that "git am" still has to apply, count too: they go with the
- * worktree, and status does not show them. */
+/** Changes that a stopped merge or rebase put aside, patches that "git am" still has to apply, and the notes of a stopped
+ * "git notes merge" count too: they go with the worktree, and status does not show them. */
 async function hasChanges(git: Git, workspace: string): Promise<boolean> {
   if (await git(status, LONG_MS) || await git(['rev-parse', '--revs-only', 'MERGE_AUTOSTASH'])) return true;
-  for (const stopped of ['rebase-merge', 'rebase-apply']) {
+  for (const stopped of ['rebase-merge', 'rebase-apply', 'NOTES_MERGE_WORKTREE']) {
     if ((await readdir(resolve(workspace, await git(['rev-parse', '--git-path', stopped]))).catch(none)).length) return true;
   }
   return false;

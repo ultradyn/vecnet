@@ -153,6 +153,16 @@ for (const [name, change, not] of [
   });
 }
 
+test('notes that a stopped "git notes merge" put aside keep the workspace until that merge is finished', async t => {
+  const f = await lab(t); await f.git('-C', f.job, 'notes', 'add', '-m', 'one'); await f.git('-C', f.job, 'notes', '--ref=other', 'add', '-m', 'two');
+  assert.notEqual((await f.ctx.exec(['git', ...identity, '-C', f.job, 'notes', 'merge', 'other'], { timeoutMs: 1 })).code, 0, 'a conflict');
+  const aside = await f.git('-C', f.job, 'rev-parse', '--path-format=absolute', '--git-path', 'NOTES_MERGE_WORKTREE'), [note] = await readdir(aside);
+  await writeFile(join(aside, note), 'resolved\n'); await silent(f);
+  assert.equal(await f.check(), 'dirty_workspace'); assert.equal(await readFile(join(aside, note), 'utf8'), 'resolved\n');
+  await f.git('-C', f.job, 'notes', 'merge', '--commit'); assert.equal(await f.git('-C', f.job, 'notes', 'show'), 'resolved');
+  assert.equal(await f.check(), undefined);
+});
+
 test('the check writes neither to the index of the workspace nor leaves its own', async t => {
   const f = await lab(t), scratch = join(f.dir, 'scratch'), index = join(f.repo, '.git', 'worktrees', 'job_one', 'index'), before = { ...process.env };
   await mkdir(scratch); t.after(() => { for (const key of ['TMPDIR', 'TEMP', 'TMP']) if (before[key] === undefined) delete process.env[key]; else process.env[key] = before[key]; });
