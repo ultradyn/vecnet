@@ -260,6 +260,12 @@ test('a mount in the worktree\'s own Git directory, which the removal deletes to
   for (const at of [join(f.repo, '.git', 'lfs'), join(f.repo, '.git', 'worktrees', 'job_one-side')]) { mounts[0] = at; assert.equal(await f.check(), undefined, at); }
 });
 
+test('a mount in the Git directory of a worktree is also found when .git is a link to that directory', { skip: windows ? 'Windows lets no user make such a link' : false }, async t => {
+  const f = await lab(t), own = join(f.repo, '.git', 'worktrees', 'job_one'), dotGit = join(f.job, '.git'), mounts = [join(own, 'data')]; standInMounts(t, mounts);
+  await rm(dotGit); await link(own, dotGit); assert.equal(await f.check(), 'mounted_directory');
+  mounts.pop(); assert.equal(await f.check(), undefined);
+});
+
 test('without a list of mounts, a directory on another device keeps the workspace, and nothing is read in it', async t => {
   const f = await lab(t), data = join(f.job, 'ignored', 'data'); await mkdir(join(data, '.git'), { recursive: true }); await silent(f);
   const elsewhere = [data], touched = standInMounts(t, undefined, elsewhere);
