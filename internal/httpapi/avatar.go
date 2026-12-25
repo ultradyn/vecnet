@@ -72,7 +72,7 @@ func (s *server) holdAvatarBody(r *http.Request) (b avatarBody, release func(), 
 	if isAvatarURL(r) && r.ContentLength > MaxBodyBytes {
 		return avatarBody{}, nil, &http.MaxBytesError{Limit: MaxBodyBytes}
 	}
-	place, err := s.Hub.HoldAvatarImage(r.Context())
+	place, err := s.Hub.HoldAvatarImage(r.Context(), callerFrom(r.Context()))
 	if err != nil {
 		return avatarBody{}, nil, err
 	}
@@ -157,7 +157,7 @@ func (s *server) adminPutAvatar(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	var sha string
 	if b.url != "" {
-		sha, err = s.Hub.AdminSetAvatarURL(r.Context(), r.PathValue("id"), b.url)
+		sha, err = s.Hub.AdminSetAvatarURL(r.Context(), callerFrom(r.Context()), r.PathValue("id"), b.url)
 	} else {
 		sha, err = s.Hub.AdminSetAvatar(r.Context(), r.PathValue("id"), b.data)
 	}

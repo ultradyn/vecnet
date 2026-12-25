@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/auth"
 )
 
 // Security: a large decode runs alone. Small ones used to run beside it, and
@@ -120,6 +122,94 @@ func TestAvatarDecodeSlotsAllGetTurns(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// Security: a caller has at most its share of the places for images, queues for
+// no more than that, and leaves nothing behind.
+func TestAvatarImageShares(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	patient, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	var shares avatarShares
+	take := func(caller string) func() {
+		t.Helper()
+		release, err := shares.take(patient, caller)
+		if err != nil {
+			t.Fatalf("%s got no place: %v", caller, err)
+		}
+		release = sync.OnceFunc(release)
+		t.Cleanup(release)
+		return release
+	}
+	waits := func(caller string, held int) {
+		t.Helper()
+		// The loop is because select may notice the cancelled context first.
+		for range 50 {
+			release, err := shares.take(gone, caller)
+			if err == nil {
+				release()
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: err = %v; want it to wait", caller, err)
+			}
+		}
+		if len(avatarImages) != held {
+			t.Fatalf("%d places taken, want %d", len(avatarImages), held)
+		}
+	}
+
+	var releases []func()
+	for range MaxAvatarImagesPerCaller {
+		releases = append(releases, take("a"))
+	}
+	waits("a", MaxAvatarImagesPerCaller)
+	got := make(chan error, 1)
+	go func() {
+		release, err := shares.take(patient, "a")
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	for i := len(releases); i < MaxAvatarImages; i++ {
+		releases = append(releases, take(string(rune('b'+i))))
+	}
+	waits("z", MaxAvatarImages)
+	if s := shares.shares["z"]; s != nil {
+		t.Fatalf("a caller that gave up is still counted: %+v", s)
+	}
+	// One that has a place and gave up waiting for its next can still get it.
+	last := len(releases) - 1
+	waits(string(rune('b'+last)), MaxAvatarImages)
+	releases[last-1]()
+	releases = append(releases, take(string(rune('b'+last))))
+	for _, release := range releases {
+		release()
+	}
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	if len(shares.shares) != 0 || len(avatarImages) != 0 {
+		t.Fatalf("%d callers still counted and %d places taken; want none", len(shares.shares), len(avatarImages))
+	}
+}
+
+// A peer's images count for the peer whichever credential it uses; a principal
+// or the operator has one share for all the peers it acts for.
+func TestAvatarCaller(t *testing.T) {
+	for want, callers := range map[string][]auth.Caller{
+		"peer_a": {{Kind: "peer", PeerID: "peer_a", PrincipalID: "prn_a"}, {Kind: "principal", PeerID: "peer_a", PrincipalID: "prn_a"}},
+		"prn_a":  {{Kind: "principal", PrincipalID: "prn_a"}},
+		"prn_b":  {{Kind: "principal", PrincipalID: "prn_b"}},
+		"prn_op": {{Kind: "operator", PeerID: "peer_op", PrincipalID: "prn_op"}, {Kind: "operator", PrincipalID: "prn_op"}},
+	} {
+		for _, c := range callers {
+			if got := avatarCaller(c); got != want {
+				t.Errorf("%+v counts as %q, want %q", c, got, want)
+			}
+		}
+	}
 }
 
 // An upload that finds no decode place in time is told to come back: an answer

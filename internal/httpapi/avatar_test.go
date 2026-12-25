@@ -317,16 +317,34 @@ type heldAvatars struct {
 	status chan int
 }
 
-func holdAvatarBodies(t *testing.T, env *testhub.Env, secret string) *heldAvatars {
+func holdAvatarBodies(t *testing.T, env *testhub.Env) *heldAvatars {
+	t.Helper()
+	return startAvatarBodies(t, env, hub.MaxAvatarImagesPerCaller, avatarPeers(env, hub.MaxAvatarImages/hub.MaxAvatarImagesPerCaller)...)
+}
+
+// avatarPeers adds n peers to env's hub and returns their secrets.
+func avatarPeers(env *testhub.Env, n int) (secrets []string) {
+	for i := range n {
+		_, secret := env.NewPeer("session", fmt.Sprintf("Uploader %d", i))
+		secrets = append(secrets, secret)
+	}
+	return secrets
+}
+
+// startAvatarBodies starts each uploads for every secret, which stay short of
+// their last byte.
+func startAvatarBodies(t *testing.T, env *testhub.Env, each int, secrets ...string) *heldAvatars {
 	t.Helper()
 	img := testPNG(t, 8, 8, color.White)
-	h := &heldAvatars{last: img[len(img)-1:], status: make(chan int, hub.MaxAvatarImages)}
-	for range hub.MaxAvatarImages {
-		pr, pw := io.Pipe()
-		h.pipes = append(h.pipes, pw)
-		t.Cleanup(func() { pw.CloseWithError(io.ErrClosedPipe) })
-		go func() { h.status <- avatarStatus(env, secret, "image/png", pr) }()
-		pw.Write(img[:len(img)-1]) // fails if the hub has cut it off already; its status tells
+	h := &heldAvatars{last: img[len(img)-1:], status: make(chan int, each*len(secrets))}
+	for _, secret := range secrets {
+		for range each {
+			pr, pw := io.Pipe()
+			h.pipes = append(h.pipes, pw)
+			t.Cleanup(func() { pw.CloseWithError(io.ErrClosedPipe) })
+			go func() { h.status <- avatarStatus(env, secret, "image/png", pr) }()
+			pw.Write(img[:len(img)-1]) // fails if the hub has cut it off already; its status tells
+		}
 	}
 	return h
 }
@@ -401,12 +419,11 @@ func mustAvatarBusy(t *testing.T, resp *http.Response, body []byte) {
 // of 2 MiB each could use up its memory.
 func TestAvatarBodiesHeldAtOnce(t *testing.T) {
 	patient, quick := avatarHubs(t)
-	_, patientSec := patient.NewPeer("session", "A")
 	_, waiterSec := patient.NewPeer("session", "B")
 	_, quickSec := quick.NewPeer("session", "C")
 	hits := countFetches(quick, http.StatusOK, testPNG(t, 8, 8, color.Black))
 
-	held := holdAvatarBodies(t, patient, patientSec)
+	held := holdAvatarBodies(t, patient)
 	waitAvatarBusy(t, quick, quickSec)
 	resp, body := putAvatar(t, quick, quick.OperatorSecret, "/v1/admin/peers/"+quick.OperatorPeer+"/avatar", "image/png", strings.NewReader("no image"))
 	mustAvatarBusy(t, resp, body)
@@ -427,6 +444,44 @@ func TestAvatarBodiesHeldAtOnce(t *testing.T) {
 	held.want(t, http.StatusOK)
 	if code := <-waited; code != http.StatusOK {
 		t.Errorf("an upload that waited for a place = %d, want 200", code)
+	}
+}
+
+// Security: one caller's unfinished uploads must not keep everybody else from
+// setting an avatar.
+func TestAvatarPlacesPerCaller(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	env.Hub.AvatarWait = time.Minute
+	quick := env.CloneDB(t) // the same callers, with little patience
+	quick.Hub.AvatarWait = 20 * time.Millisecond
+
+	white, black := testPNG(t, 8, 8, color.White), testPNG(t, 8, 8, color.Black)
+	held := map[string]*heldAvatars{}
+	for _, secret := range []string{aSec, env.OperatorSecret} {
+		held[secret] = startAvatarBodies(t, env, 24, secret)
+		waitAvatarBusy(t, quick, secret)
+		setAvatarOK(t, env, bSec, "/v1/peers/me/avatar", white)
+		setAvatarOK(t, env, bSec, "/v1/peers/me/avatar", black)
+		if secret == aSec {
+			setAvatarOK(t, env, env.OperatorSecret, "/v1/peers/me/avatar", white)
+			setAvatarOK(t, env, env.OperatorSecret, "/v1/admin/peers/"+env.OperatorPeer+"/avatar", black)
+		}
+	}
+	// The operator's two routes count as one caller, for an upload and a URL.
+	hits := countFetches(quick, http.StatusOK, white)
+	resp, body := putAvatar(t, quick, env.OperatorSecret, "/v1/admin/peers/"+a+"/avatar", "image/png", bytes.NewReader(white))
+	mustAvatarBusy(t, resp, body)
+	resp, body = quick.Do(env.OperatorSecret, http.MethodPut, "/v1/admin/peers/"+a+"/avatar", map[string]string{"url": "https://example.com/a.png"})
+	mustAvatarBusy(t, resp, body)
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub fetched %d images for a caller that has its places taken", n)
+	}
+	// The rest of a caller's uploads get their turns.
+	for _, h := range held {
+		h.finish()
+		h.want(t, http.StatusOK)
 	}
 }
 
@@ -474,9 +529,8 @@ func TestAvatarPanicGivesPlaceBack(t *testing.T) {
 // upload was refused.
 func TestAvatarRefusalAnswersWholeBody(t *testing.T) {
 	patient, quick := avatarHubs(t)
-	_, patientSec := patient.NewPeer("session", "A")
 	_, quickSec := quick.NewPeer("session", "B")
-	holdAvatarBodies(t, patient, patientSec)
+	holdAvatarBodies(t, patient)
 	waitAvatarBusy(t, quick, quickSec)
 	resp, body := putWholeBody(t, quick, quickSec, "image/png", avatar.MaxBytes)
 	mustAvatarBusy(t, resp, body)
@@ -524,11 +578,10 @@ func TestAvatarStalledBodyGivesPlaceBack(t *testing.T) {
 		httpapi.ConfigureServer(srv)
 		srv.ReadTimeout = time.Second
 	})
-	_, sec := env.NewPeer("session", "A")
 	other := testhub.Start(t)
 	other.Hub.AvatarWait = time.Minute
 	_, otherSec := other.NewPeer("session", "B")
-	held := holdAvatarBodies(t, env, sec)
+	held := holdAvatarBodies(t, env)
 	for range held.pipes {
 		if code := <-held.status; code == http.StatusOK {
 			t.Error("an upload that never ended was accepted")
@@ -541,7 +594,6 @@ func TestAvatarStalledBodyGivesPlaceBack(t *testing.T) {
 // and a slow server can keep it for the whole fetch.
 func TestAvatarFetchesHeldAtOnce(t *testing.T) {
 	patient, quick := avatarHubs(t)
-	_, sec := patient.NewPeer("session", "A")
 	_, quickSec := quick.NewPeer("session", "B")
 	img := testPNG(t, 8, 8, color.White)
 	answer := make(chan struct{})
@@ -556,7 +608,7 @@ func TestAvatarFetchesHeldAtOnce(t *testing.T) {
 	})}
 	const sets = hub.MaxAvatarImages + 2
 	status := make(chan int, sets)
-	for range sets {
+	for _, sec := range avatarPeers(patient, sets) {
 		go func() {
 			status <- avatarStatus(patient, sec, "application/json", strings.NewReader(`{"url": "https://example.com/a.png"}`))
 		}()

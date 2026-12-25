@@ -48,6 +48,9 @@ const (
 	// MaxAvatarImages is how many avatar images of up to avatar.MaxBytes,
 	// uploaded or fetched, the hub holds at once.
 	MaxAvatarImages = 8
+	// MaxAvatarImagesPerCaller is how many of them one caller may have, so
+	// that its slow uploads leave places for everybody else.
+	MaxAvatarImagesPerCaller = 2
 	// DefaultAvatarWait is how long an avatar set waits for each place it
 	// needs. An answer after the server's 60 s write timeout is lost, and the
 	// slowest set takes 30 s to send its body, then waits for a place to
@@ -59,6 +62,7 @@ const (
 
 var (
 	avatarImages      = make(chan struct{}, MaxAvatarImages)
+	avatarCallers     avatarShares
 	avatarDecodes     = make(chan struct{}, maxAvatarDecodes)
 	largeAvatarDecode = make(chan struct{}, 1)
 )
@@ -114,7 +118,7 @@ func (h *Hub) SetAvatarURL(ctx context.Context, c auth.Caller, as, rawURL string
 	if err != nil {
 		return "", err
 	}
-	return h.setAvatar(ctx, h.selfTarget(c, as), h.fetched(ctx, u))
+	return h.setAvatar(ctx, h.selfTarget(c, as), h.fetched(ctx, c, u))
 }
 
 // ClearAvatar removes the caller's own avatar; clearing none is a no-op.
@@ -128,12 +132,13 @@ func (h *Hub) AdminSetAvatar(ctx context.Context, peerID string, data []byte) (s
 }
 
 // AdminSetAvatarURL is AdminSetAvatar from a URL, fetched as SetAvatarURL does.
-func (h *Hub) AdminSetAvatarURL(ctx context.Context, peerID, rawURL string) (string, error) {
+// c is the operator, whom the fetched image counts for.
+func (h *Hub) AdminSetAvatarURL(ctx context.Context, c auth.Caller, peerID, rawURL string) (string, error) {
 	u, err := h.checkAvatarURL(rawURL)
 	if err != nil {
 		return "", err
 	}
-	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, u))
+	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, c, u))
 }
 
 // AdminClearAvatar removes peerID's avatar for the operator.
@@ -151,10 +156,10 @@ func uploaded(data []byte) avatarSource {
 	return func(avatarTarget) ([]byte, func(), error) { return data, func() {}, nil }
 }
 
-// fetched fetches u into a place for one image.
-func (h *Hub) fetched(ctx context.Context, u *url.URL) avatarSource {
+// fetched fetches u into a place for one image of c's.
+func (h *Hub) fetched(ctx context.Context, c auth.Caller, u *url.URL) avatarSource {
 	return func(t avatarTarget) (data []byte, release func(), err error) {
-		place, err := h.HoldAvatarImage(ctx)
+		place, err := h.HoldAvatarImage(ctx, c)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -185,19 +190,77 @@ func (h *Hub) fetchCounted(ctx context.Context, t avatarTarget, u *url.URL) ([]b
 	return h.fetchAvatar(ctx, u)
 }
 
-// HoldAvatarImage waits for a place for one avatar image in memory and returns
-// the function that gives it back. Take it before reading the image, and keep
-// it until the image is set or refused. With no place in time it is 429
-// avatar_busy.
-func (h *Hub) HoldAvatarImage(ctx context.Context) (release func(), err error) {
+// HoldAvatarImage waits for a place for one avatar image of c's in memory and
+// returns the function that gives it back. Take it before reading the image,
+// and keep it until the image is set or refused. With no place in time it is
+// 429 avatar_busy.
+func (h *Hub) HoldAvatarImage(ctx context.Context, c auth.Caller) (release func(), err error) {
 	return waitAvatarPlace(ctx, h.avatarWait(), func(ctx context.Context) (func(), error) {
-		select {
-		case avatarImages <- struct{}{}:
-			return func() { <-avatarImages }, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		return avatarCallers.take(ctx, avatarCaller(c))
 	})
+}
+
+// avatarCaller is whom an image of c's counts for: its peer, or its principal
+// for the operator and for a principal that names a peer in each request.
+func avatarCaller(c auth.Caller) string {
+	if c.Kind == "operator" || c.PeerID == "" {
+		return c.PrincipalID
+	}
+	return c.PeerID
+}
+
+// avatarShares hands out the places of avatarImages, at most
+// MaxAvatarImagesPerCaller to one caller.
+type avatarShares struct {
+	mu     sync.Mutex
+	shares map[string]*avatarShare // caller → its share, while a request uses it
+}
+
+type avatarShare struct {
+	held chan struct{} // one entry for each place the caller has
+	uses int           // requests that have a place or wait for one; guarded by avatarShares.mu
+}
+
+// take waits for one of caller's own places first, so that a caller with many
+// requests has no more of them in the queue for avatarImages than it has
+// places.
+func (a *avatarShares) take(ctx context.Context, caller string) (release func(), err error) {
+	a.mu.Lock()
+	s := a.shares[caller]
+	if s == nil {
+		s = &avatarShare{held: make(chan struct{}, MaxAvatarImagesPerCaller)}
+		if a.shares == nil {
+			a.shares = map[string]*avatarShare{}
+		}
+		a.shares[caller] = s
+	}
+	s.uses++
+	a.mu.Unlock()
+	leave := func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if s.uses--; s.uses == 0 {
+			delete(a.shares, caller)
+		}
+	}
+	select {
+	case s.held <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+	select {
+	case avatarImages <- struct{}{}:
+	case <-ctx.Done():
+		<-s.held
+		leave()
+		return nil, ctx.Err()
+	}
+	return func() {
+		<-avatarImages
+		<-s.held
+		leave()
+	}, nil
 }
 
 func (h *Hub) avatarWait() time.Duration {
