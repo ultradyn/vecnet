@@ -1,6 +1,6 @@
 # Deploying the vecnet hub
 
-The hub runs as one always-on Fly.io machine (`shared-cpu-1x`, 512 MB) with a volume at `/data` ([ADR 0001](adr/0001-tech-stack.md)). The image is two static Go binaries on `scratch`. Nothing here runs in tests; deployments are performed by the authorized release owner.
+The hub runs as one always-on Fly.io machine (`shared-cpu-1x`, 512 MB) with a volume at `/data` ([ADR 0001](adr/0001-tech-stack.md)). `fly.toml` sets `GOMEMLIMIT=380MiB` for that size; change it when you change the machine's memory, and set about three quarters of the memory on any other host that caps the hub. The image is two static Go binaries on `scratch`. Nothing here runs in tests; deployments are performed by the authorized release owner.
 
 After each tested and reviewed master merge that changes shipped hub or UI behavior, the authorized release owner should promptly deploy to Fly and smoke-check the running commit and affected assets. Serialize deployments through the existing coordination thread, honor explicit rollout holds, and skip a repeat deployment when Fly already serves the intended commit.
 
