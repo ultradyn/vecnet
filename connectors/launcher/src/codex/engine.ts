@@ -976,7 +976,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         await releaseInflight(r);
         // Other codes can be permanent, such as a policy refusal. Try three
         // more times, then wait for an event instead of repeating it forever.
-        if (e.code !== overloaded && !failed && ++rejections > 3) {
+        if (e.code !== overloaded && ++rejections > 3) {
           if (rejections === 4) log.warn('codex_send_rejected', { threadId: b.threadId, code: e.code });
           return;
         }

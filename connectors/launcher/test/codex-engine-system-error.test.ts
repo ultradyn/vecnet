@@ -128,12 +128,16 @@ test('a send whose answer is lost uses its delay, and is not repeated', { skip }
   assert.equal(new Set(ids(h)).size, 2); assert.deepEqual(h.rows().filter(r => r.state !== 'pending'), []);
 });
 
-test('a wake that Codex turns away in this state waits for the next delay', { skip }, async t => {
+test('a wake that Codex turns away in this state waits for the next delay, however often', { skip }, async t => {
   const h = await harness(t, { status: active });
-  await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded'); h.fake.failNext('turn/start', { code: -32603, message: 'internal error' });
-  await h.tick(minute); await eventually(() => starts(h) === 1); await h.tick(4 * minute); assert.equal(starts(h), 1);
-  await h.tick(minute); await eventually(() => starts(h) === 2, 'the same wake after five minutes');
-  assert.equal(ids(h)[0], ids(h)[1]); assert.equal(h.fake.requests.filter(r => r.method === 'turn/start').length, 2);
+  await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded');
+  for (let i = 0; i < 6; i++) h.fake.failNext('turn/start', { code: -32603, message: 'internal error' });
+  let at = h.clock.now() + minute;
+  for (const [n, minutes] of [5, 15, 30, 60, 60, 60, 60].entries()) {
+    await startsAt(h, at, `try ${n + 1}`); at = Date.parse((h.engine.liveness() as any).retry_at ?? '') || 0;
+    if (n < 6) assert.ok(Math.abs(at - h.clock.now() - minutes * minute) < 5 * second, `try ${n + 1} leaves ${minutes} minutes`);
+  }
+  assert.equal(new Set(ids(h)).size, 1, 'the same wake each time');
 });
 
 test('a Codex without context entries still gets the wake of this delay', { skip }, async t => {
