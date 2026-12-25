@@ -310,11 +310,20 @@ func (a *app) scheduleLocalRepair() {
 	if a.localRepairStart != nil {
 		start = func() error { return a.localRepairStart(cmd) }
 	}
-	if err := start(); err == nil {
-		_ = a.writeLocalState("repair-requested.json", mustLocalJSON(map[string]any{"requested_at": time.Now().UTC(), "version": localSoftwareVersion()}))
-		if cmd.Process != nil {
-			_ = cmd.Process.Release()
+	// Saved before the start: where it cannot be, as on a full disk, every command
+	// would start another repair.
+	if a.writeLocalState("repair-requested.json", mustLocalJSON(map[string]any{"requested_at": time.Now().UTC(), "version": localSoftwareVersion()})) != nil {
+		return
+	}
+	if start() != nil {
+		if dir, err := a.localRegistryDirectory(false); err == nil {
+			_ = os.Remove(filepath.Join(dir.Name(), "repair-requested.json"))
+			dir.Close()
 		}
+		return
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
 	}
 }
 

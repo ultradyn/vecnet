@@ -391,8 +391,13 @@ func TestLocalLauncherInspectionFailureRemainsPending(t *testing.T) {
 
 func TestLocalMaintenanceFailedStartRemainsRetryable(t *testing.T) {
 	a, _, _ := localRegistryFixture(t)
-	a.localRepairStart = func(*exec.Cmd) error { return errors.New("failed") }
+	localPolicyBudget(t)
+	var tried int
+	a.localRepairStart = func(*exec.Cmd) error { tried++; return errors.New("failed") }
 	a.scheduleLocalRepair()
+	if tried != 1 {
+		t.Fatalf("tried %d starts, want 1", tried)
+	}
 	if _, err := a.readLocalState("repair-requested.json"); !os.IsNotExist(err) {
 		t.Fatalf("failed start throttled retry: %v", err)
 	}
@@ -401,6 +406,40 @@ func TestLocalMaintenanceFailedStartRemainsRetryable(t *testing.T) {
 	a.scheduleLocalRepair()
 	if count != 1 {
 		t.Fatal("did not retry")
+	}
+}
+
+// The saved request is all that keeps the next command from starting a repair too.
+func TestLocalStartupStartsOnlyRepairsThatItCanRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		writable bool
+		starts   int
+	}{
+		{"request can be saved", true, 1},
+		{"request cannot be saved", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, home := localRegistryFixture(t)
+				localPolicyVersion(t, "0.2.9")
+				localPolicyHook(t, a, root, "0.2.9") // never checked, so a repair is due
+				if !tc.writable {
+					// Stands for a full disk: a directory here fails every save, also for root.
+					if err := cliFixtureMkdir(filepath.Join(filepath.Dir(localRegistryInventory(home)), "repair-requested.json"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				for range 3 {
+					a.localStartup([]string{"peers"})
+				}
+				if starts != tc.starts {
+					t.Fatalf("3 commands started %d repairs, want %d", starts, tc.starts)
+				}
+			})
+		})
 	}
 }
 func TestLocalRepairBackgroundDoesNotQueue(t *testing.T) {
