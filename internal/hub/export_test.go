@@ -52,3 +52,8 @@ func (h *Hub) HoldReachWrites() (release func()) {
 func (h *Hub) RefreshHistoryRetentionStatus(ctx context.Context) error {
 	return h.refreshHistoryRetentionStatus(ctx)
 }
+
+// HoldAvatarDecodes takes every place for an avatar decode until release runs.
+func HoldAvatarDecodes() (release func(), err error) {
+	return avatarDecodeSlot(context.Background(), smallAvatarDecode+1)
+}
