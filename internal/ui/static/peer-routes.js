@@ -16,8 +16,8 @@
 // to the same control in the same row, else the row's Edit, Add route or
 // the heading. The table is rebuilt only when what it shows changes, so a
 // reload or an unrelated notify never disarms a Confirm button.
-import { confirmButton, copyText, h, idCopy, idText, toast } from './dom.js';
-import { ROUTE_KINDS, routeError, routeForm, routeSetup } from './peer-model.js';
+import { confirmButton, copyText, h, idCopy, idText, setText, toast } from './dom.js';
+import { ROUTE_KINDS, routeError, routeForm, routeSetup, unverifiedRoute } from './peer-model.js';
 
 const KIND_LABEL = { http: 'Webhook (signed)', grokbot: 'Grok Bot routine' };
 const URL_HINT = {
@@ -35,6 +35,7 @@ export function routesSection(o) {
   const count = h('span', { class: 'n' });
   const heading = h('h2', { tabindex: '-1' }, 'Routes ', count);
   const callout = h('div', { class: 'pv-rt-missing', role: 'note', hidden: true });
+  const waits = h('div', { class: 'pv-rt-wait', role: 'note', hidden: true });
   const body = h('div', { class: 'body' });
   const msg = h('p', { class: 'pv-rt-msg', role: 'status' });
   const err = h('p', { class: 'err', role: 'alert' });
@@ -42,7 +43,7 @@ export function routesSection(o) {
   const addBtn = h('button', { type: 'button', class: 'btn pv-rt-add', text: 'Add route', onclick: () => { if (!busy) openForm(null); } });
   const addRow = h('div', { class: 'pv-rt-acts' }, addBtn);
   const formBox = h('div', { class: 'pv-rt-form', hidden: true });
-  const el = h('section', { class: 'dash-sec pv-routes', id: 'pv-routes' }, heading, callout, body, addRow, formBox, msg, err, fresh);
+  const el = h('section', { class: 'dash-sec pv-routes', id: 'pv-routes' }, heading, callout, waits, body, addRow, formBox, msg, err, fresh);
 
   let facts = null, routes = null, loadErr = null, setup = { editable: false, missing: false, suggest: 'http', canAdd: false };
   let editing = undefined; // undefined: no form; null: Add; else the route being edited
@@ -266,6 +267,14 @@ export function routesSection(o) {
     body.replaceChildren(...kids);
   }
 
+  function waitText({ route, sure, instead }) {
+    const name = route.host || route.id;
+    return (sure ? `The route in use, ${name}, is not verified, so ` : `The peer's newest own route, ${name}, is not verified. Unless a newer one was removed since, it is the route in use, and `)
+      + `new messages are not pushed: they wait ${facts.kind === 'grokbot' ? 'undelivered' : 'until the peer pulls them'}. `
+      + (route.via === 'peer' ? 'Press Verify to start pushes' : `It is the principal's: run vecnet route verify ${route.id} to start pushes`)
+      + (instead ? `, or remove it to use the ${instead === 'peer' ? 'older' : 'principal\'s'} route.` : '.');
+  }
+
   // paint brings the section up to date. The table is rebuilt only when
   // what it shows changed; busy only flips aria-disabled on what is there.
   function paint() {
@@ -277,6 +286,9 @@ export function routesSection(o) {
         h('b', { text: 'No Grok Bot routine is set up.' }),
         ' Messages to this bot wait undelivered: a routine cannot pull them. Add its routine webhook URL and key (from the routine\'s webhook trigger) so the hub can push.');
     }
+    const idle = unverifiedRoute(facts, routes);
+    waits.hidden = !idle;
+    setText(waits, idle ? waitText(idle) : '');
     const key = JSON.stringify([routes, loadErr ? String(loadErr.message || loadErr) : '', setup.editable, setup.missing]);
     if (key !== tableKey) {
       const at = place();

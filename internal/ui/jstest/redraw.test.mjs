@@ -251,6 +251,27 @@ test('a signing secret shown once stays through every redraw, until Done or the 
   assert.deepEqual(left(), [], 'it outlived the page');
 });
 
+test('the Routes section says that nothing is pushed while the route in use is not verified', async () => {
+  const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
+  await page(mountPeer, extra, async ({ root, api, data, reload }) => {
+    const listed = (id, verified_at, owner_id = 'peer_a') => ({ route_id: id, owner_kind: owner_id === 'peer_a' ? 'peer' : 'principal', owner_id, kind: 'http', host: id + '.example', verified_at, created_at: AT });
+    const show = async routes => { api.routes = async () => ({ routes }); await reload(); const el = root.querySelector('.pv-rt-wait'); return el.hidden ? null : el.textContent; };
+    const waits = 'new messages are not pushed: they wait until the peer pulls them. ';
+    assert.equal(await show([]), null);
+    assert.equal(await show([listed('route_a', null)]), 'The route in use, route_a.example, is not verified, so ' + waits + 'Press Verify to start pushes.');
+    assert.equal(await show([listed('route_a', AT)]), null);
+    assert.equal(await show([listed('route_a', AT), listed('route_b', null)]),
+      'The peer\'s newest own route, route_b.example, is not verified. Unless a newer one was removed since, it is the route in use, and ' + waits + 'Press Verify to start pushes, or remove it to use the older route.');
+    data.peers[0].principal_id = 'prn_a';
+    assert.equal(await show([listed('route_p', AT, 'prn_a'), listed('route_a', null)]),
+      'The route in use, route_a.example, is not verified, so ' + waits + 'Press Verify to start pushes, or remove it to use the principal\'s route.');
+    assert.equal(await show([listed('route_p', null, 'prn_a')]),
+      'The route in use, route_p.example, is not verified, so ' + waits + 'It is the principal\'s: run vecnet route verify route_p to start pushes.');
+    data.peers[0].peer.kind = 'grokbot';
+    assert.match(await show([{ ...listed('route_g', AT), kind: 'grokbot' }, listed('route_a', null)]), /new messages are not pushed: they wait undelivered\. /);
+  });
+});
+
 // The matrix needs a dialog, a location and element styles on top.
 class DialogEl extends El {
   constructor(tag) { super(tag); this.style = { setProperty() {} }; this.isConnected = true; this.scrollTop = this.scrollLeft = 0; }

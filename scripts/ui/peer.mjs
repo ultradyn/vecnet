@@ -385,6 +385,9 @@ try {
       await page.unroute(routesPath, late);
       await quiet();
       assert(await secret.count() === 1 && await secret.textContent() === whsec, 'a redraw closed the signing secret');
+      const waits = routes.locator('.pv-rt-wait');
+      assert(/is not verified, so new messages are not pushed: they wait until the peer pulls them\. Press Verify to start pushes\.$/.test(await waits.innerText()), 'the section does not say that messages wait');
+      await shot('pv-route-unverified');
       await routes.locator('tbody tr', { hasText: 'unverified' }).waitFor();
       await setClip('');
       await routes.locator('.pv-rt-fresh button', { hasText: 'Copy secret' }).click();
@@ -399,6 +402,7 @@ try {
       await routes.locator('.pv-rt-msg', { hasText: 'Verified' }).waitFor();
       await routes.locator('tbody tr .bad', { hasText: 'unverified' }).waitFor({ state: 'detached' });
       assert(await page.evaluate(() => document.activeElement && document.activeElement.classList.contains('pv-rt-verify')), 'focus left Verify');
+      assert(await waits.isHidden(), 'a verified route is still said to push nothing');
       // An armed Confirm survives a redraw with the same routes. Hold the
       // page's next routes read (its 30 s reload), arm Remove with focus
       // elsewhere, then let the read land: the section redraws, Remove stays armed.

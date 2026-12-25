@@ -246,6 +246,24 @@ export function routeSetup(facts, routes) {
   return { editable: true, missing, suggest: grok ? 'grokbot' : 'http', canAdd };
 }
 
+// unverifiedRoute is the route in use when the hub pushes nothing through it, as
+// it never answered a challenge; null when there is none, or the list does not
+// show which one is in use. The hub does not say: a new route of the peer's own
+// takes over at once, and removing one puts back the oldest verified one of its
+// own, else the oldest of its own, else its principal's. So with several, sure is
+// false: it is the newest unless a newer one was removed. instead is whose
+// verified route takes over if this one is removed: 'peer', 'principal' or ''.
+export function unverifiedRoute(facts, routes) {
+  const setup = routeSetup(facts, routes);
+  if (!setup.editable || setup.missing || facts.disabled || facts.archivedAt || !Array.isArray(routes)) return null;
+  const own = routes.filter(r => r.via === 'peer'), route = own.at(-1) || (routes.length === 1 ? routes[0] : null);
+  if (!route || route.verified) return null;
+  const others = own.slice(0, -1), inherited = own.length ? routes.filter(r => r.via !== 'peer') : [];
+  const instead = others.some(r => r.verified) ? 'peer' : !others.length && inherited[0]?.verified ? 'principal' : '';
+  const sure = !others.length && routes.at(-1) === route;
+  return { route, sure, instead };
+}
+
 // normalizeKey takes a pasted routine key: trimmed, one leading "Bearer "
 // dropped (as onboarding accepts). It never echoes the value in an error.
 export function normalizeKey(raw) {

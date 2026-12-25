@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GROK_URL, normalizeKey, ROUTE_KINDS, routeError, routeForm, routeSetup } from '../static/peer-model.js';
+import { GROK_URL, normalizeKey, ROUTE_KINDS, routeError, routeForm, routeSetup, unverifiedRoute } from '../static/peer-model.js';
 
 // The peer page's route controls (peer-routes.js): which peers may edit
 // routes, when a Grok Bot's missing routine is called out, the form checks
@@ -39,6 +39,36 @@ test('routeSetup: the operator, a source, or no row: nothing to edit', () => {
   for (const f of [facts('operator'), facts('source'), null, { id: '', kind: 'session' }]) {
     assert.deepEqual(routeSetup(f, []), { editable: false, missing: false, suggest: 'http', canAdd: false });
   }
+});
+
+// Oldest first, as the hub lists them. No answer names the route in use: each
+// new route of the peer's own takes over (internal/hub/routes.go), and only the
+// removal of a newer one can put another back.
+test('unverifiedRoute: the route in use when nothing is pushed through it', () => {
+  const r = (id, verified, via = 'peer', kind = 'http') => ({ id, via, kind, verified: verified ? '2026-11-01T00:00:00Z' : null });
+  const of = (routes, extra, kind = 'session') => { const got = unverifiedRoute(facts(kind, extra), routes); return got && [got.route.id, got.sure, got.instead]; };
+  assert.deepEqual(of([r('a', false)]), ['a', true, '']);
+  assert.deepEqual(of([r('a', true), r('b', false)]), ['b', false, 'peer'], 'an older verified route does not push meanwhile');
+  assert.deepEqual(of([r('a', false), r('b', false)]), ['b', false, '']);
+  assert.deepEqual(of([r('p', true, 'principal'), r('a', false)]), ['a', true, 'principal']);
+  // The principal's newer route serves the peers that have none at that time.
+  assert.deepEqual(of([r('a', false), r('p', true, 'principal')]), ['a', false, 'principal']);
+  // Without b the hub takes a, which is not verified either.
+  assert.deepEqual(of([r('p', true, 'principal'), r('a', false), r('b', false)]), ['b', false, '']);
+  assert.deepEqual(of([r('p', false, 'principal')]), ['p', true, '']);
+  assert.deepEqual(of([r('g', true, 'peer', 'grokbot'), r('a', false)], {}, 'grokbot'), ['a', false, 'peer']);
+
+  for (const [why, routes, extra] of [
+    ['no route', []], ['not loaded', null], ['verified', [r('a', true)]],
+    ['only an older one is unverified', [r('a', false), r('b', true)]],
+    ['which of its principal\'s is in use is not known', [r('p', false, 'principal'), r('q', true, 'principal')]],
+    ['nothing is pushed to a disabled peer', [r('a', false)], { disabled: true }],
+    ['nor to an archived one', [r('a', false)], { archivedAt: '2026-11-15T00:00:00Z' }],
+  ]) assert.equal(of(routes, extra), null, why);
+  // The missing routine has a notice of its own.
+  assert.equal(of([r('a', false)], {}, 'grokbot'), null);
+  assert.equal(of([r('a', false)], {}, 'operator'), null);
+  assert.equal(unverifiedRoute(null, [r('a', false)]), null);
 });
 
 test('routeError: a verify raced by a URL change says to verify again', () => {
