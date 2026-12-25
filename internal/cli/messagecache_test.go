@@ -264,15 +264,14 @@ func TestReplyAfterWatchStoppedAtItsLine(t *testing.T) {
 		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
 			f := newDisplayFixture(t)
 			getenv := func(k string) string { return f.env[k] }
-			dir, err := cacheDir(getenv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if busy {
-				holdMessageCache(t, dir)
-			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
+			lines := 1
+			if busy { // the stop comes while the watch waits for the cache, before the line
+				lines = 0
+				t.Cleanup(func() { tryCacheLock = platform.TryLock })
+				tryCacheLock = func(*os.File) (bool, error) { cancel(); return false, nil }
+			}
 			out, errs := &stopOutput{text: "live delivery", stop: cancel}, new(hookWatchOutput)
 			done := make(chan int, 1)
 			go func() {
@@ -284,10 +283,10 @@ func TestReplyAfterWatchStoppedAtItsLine(t *testing.T) {
 			case code := <-done:
 				t.Fatalf("exit %d: %s", code, errs.String())
 			}
-			if code := <-done; code != 0 || strings.Count(out.String(), "live delivery") != 1 || errs.String() != "" {
+			if code := <-done; code != 0 || strings.Count(out.String(), "live delivery") != lines || errs.String() != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
 			}
-			if s := readHookState(t, f.path); len(s.Displayed) != 1 {
+			if s := readHookState(t, f.path); len(s.Displayed) != lines {
 				t.Fatalf("displayed = %q", s.Displayed)
 			}
 			if busy {

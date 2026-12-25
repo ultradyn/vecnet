@@ -1,8 +1,13 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -156,14 +161,105 @@ func TestStoppedWatchLeavesBusyRecord(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("the watch did not go on trying: stdout %q, stderr %q", out.String(), errs.String())
 			}
+			dir, err := cacheDir(func(k string) string { return f.env[k] })
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The reader has the line already and may answer it by id.
+			if thread, _ := (cache{dir: dir}).threadOf("msg_1"); thread != "thr_X" || !strings.Contains(out.String(), "live delivery") {
+				t.Fatalf("while the record waits: thread %q, stdout %q", thread, out.String())
+			}
 			if code := stop(); code != 0 || errs.String() != "" || len(f.acks) != 0 {
 				t.Fatalf("exit %d, %d acks, stderr %q", code, len(f.acks), errs.String())
+			}
+			if thread, _ := (cache{dir: dir}).threadOf("msg_1"); thread != "thr_X" {
+				t.Fatalf("after the stop: thread %q", thread)
 			}
 			if s := readHookState(t, f.path); len(s.Displayed) != tc.displayed {
 				t.Fatalf("displayed = %q", s.Displayed)
 			}
 			if l := limits(); len(l) != 3 || l[2] != 0 {
 				t.Fatalf("waits up to %v, want a third attempt without a wait", l)
+			}
+		})
+	}
+}
+
+// recordWatch is a monitor watch with a cache and a delivery state of its own.
+func recordWatch(t *testing.T, state hookState) (*watcher, *hookWatchOutput, *hookWatchOutput) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", "p.json")
+	id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+	state.bind(id)
+	seedState(t, path, state)
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	return &watcher{a: &app{ctx: t.Context(), stdout: out, stderr: errs, getenv: func(string) string { return "" }}, c: newClient(id.Hub, "test"), ch: cache{dir: filepath.Join(dir, "cache")},
+		forMonitor: true, identityOff: true, autoAck: true, seen: newDedupe(dedupeWindow), shown: &stateFile{path}, identity: &id}, out, errs
+}
+
+// A reader can answer a line as soon as it is out, so its id is cached by then.
+func TestWatchCachesLiveMessageBeforeItsLine(t *testing.T) {
+	w, _, errs := recordWatch(t, hookState{})
+	thread := "no line"
+	w.a.stdout = &stopOutput{text: "live delivery", stop: func() { thread, _ = w.ch.threadOf("msg_1") }}
+	raw, _ := json.Marshal(hookEvent(1, "live delivery"))
+	if err := w.handle("delivery", string(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	if thread != "thr_X" || errs.String() != "" {
+		t.Fatalf("thread %q when the line was printed, stderr %q", thread, errs.String())
+	}
+}
+
+// One that a hook showed is cached too: the hook may have found the cache busy.
+func TestWatchCachesMessageShownByHook(t *testing.T) {
+	w, out, errs := recordWatch(t, hookState{Displayed: []string{"dly_1"}})
+	raw, _ := json.Marshal(hookEvent(1, "live delivery"))
+	if err := w.handle("delivery", string(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	if thread, _ := w.ch.threadOf("msg_1"); thread != "thr_X" || out.String() != "" || errs.String() != "" {
+		t.Fatalf("thread %q, stdout %q, stderr %q", thread, out.String(), errs.String())
+	}
+}
+
+// A delivery can be held back for hours. Only its first attempt and its line use
+// the cache, so one that is busy or cannot be written is not told at each retry.
+func TestWatchCachesHeldBackMessage(t *testing.T) {
+	for _, freed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("freed=%t", freed), func(t *testing.T) {
+			setMessageCacheWait(t, time.Millisecond)
+			w, _, errs := recordWatch(t, hookState{Claims: []claimRef{{ID: "dly_1"}}})
+			release := holdMessageCache(t, w.ch.dir)
+			pauses := 0
+			w.sleep = func(context.Context, time.Duration) bool {
+				if pauses++; pauses == 4 {
+					if freed {
+						release()
+					}
+					if err := w.shown.update(t.Context(), func(s *hookState) error { s.Claims = nil; return nil }); err != nil {
+						t.Error(err)
+					}
+				}
+				return pauses < 10
+			}
+			thread := "no line"
+			line := &stopOutput{text: "live delivery", stop: func() { thread, _ = w.ch.threadOf("msg_1") }}
+			w.a.stdout = line
+			raw, _ := json.Marshal(hookEvent(1, "live delivery"))
+			if err := w.handle("delivery", string(raw), false); !errors.Is(err, errStateClaimed) {
+				t.Fatalf("a claimed delivery: %v", err)
+			}
+			if err := w.retryDeferred(); err != nil || pauses != 4 || strings.Count(line.String(), "live delivery") != 1 {
+				t.Fatalf("after %d pauses: %v, stdout %q", pauses, err, line.String())
+			}
+			want, warnings := "thr_X", 1
+			if !freed {
+				want, warnings = "", 2
+			}
+			if thread != want || strings.Count(errs.String(), "warning: message cache: ") != warnings {
+				t.Fatalf("thread %q when the line was printed, stderr %q", thread, errs.String())
 			}
 		})
 	}
