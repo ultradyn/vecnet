@@ -181,13 +181,30 @@ func TestCompactionBoundedReclaimAndDiskPressure(t *testing.T) {
 }
 
 // On a bubble's clock only the waits of the test and of SQLite take time, so a
-// busy machine cannot use up a slice.
+// busy machine cannot use up a slice. SQLite's wait for a lock counts only on a
+// connection that has run a call whose context can end since its busy_timeout was
+// set: until then it is a system call on Linux, which the bubble does not see.
 func TestCompactionPinnedReaderYieldsAndResumes(t *testing.T) {
 	synctest.Test(t, pinnedReaderYieldsAndResumes)
 }
 func pinnedReaderYieldsAndResumes(t *testing.T) {
 	db := openTemp(t)
 	freedPages(t, db)
+	// One such call on each connection of the pool.
+	var pool []*sql.Conn
+	for range 4 {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ExecContext(t.Context(), "SELECT 1"); err != nil {
+			t.Fatal(err)
+		}
+		pool = append(pool, c)
+	}
+	for _, c := range pool {
+		c.Close()
+	}
 	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
 		done <- db.ReadSnapshot(context.Background(), func(c *sql.Conn) error {
@@ -214,7 +231,7 @@ func pinnedReaderYieldsAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	r, err := db.Maintain(context.Background(), store.MaintenanceOptions{ReclaimPages: 128, Target: maintenanceUntimed})
+	r, err := db.Maintain(t.Context(), store.MaintenanceOptions{ReclaimPages: 128, Target: maintenanceUntimed})
 	if err != nil || r.PausedReason != "reader_pinned" || r.Checkpoint.LogPages <= r.Checkpoint.CheckpointedPages || r.ReclaimedPages != 0 {
 		t.Fatalf("reader pin: %+v %v", r, err)
 	}
@@ -237,11 +254,11 @@ func pinnedReaderYieldsAndResumes(t *testing.T) {
 		return 1 << 40, nil
 	}}
 	pages := pragmaInt(t, db, "page_count")
-	expired, err := db.Maintain(context.Background(), opts)
+	expired, err := db.Maintain(t.Context(), opts)
 	if err != nil || expired.PausedReason != "time_budget" || expired.ReclaimedPages != 0 || pragmaInt(t, db, "page_count") != pages {
 		t.Fatalf("slow probe did not exhaust the first slice: %+v %v", expired, err)
 	}
-	resumed, err := db.Maintain(context.Background(), opts)
+	resumed, err := db.Maintain(t.Context(), opts)
 	after := pragmaInt(t, db, "page_count")
 	if err != nil || resumed.ReclaimedPages > 7 || pages-after != resumed.ReclaimedPages {
 		t.Fatalf("bounded resume: %+v %v, physical pages %d -> %d", resumed, err, pages, after)
