@@ -200,7 +200,7 @@ Policy keys on the authenticated sender (and the directory's `created_by` for `p
 
 ACP, native Codex and Paseo jobs work in a directory of their own, named after the job id. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago. The rules are the same for all three backends:
 
-- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a file that differs from the last commit although `git status` does not show it (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
+- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a file that differs from the last commit although `git status` does not show it (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
 - **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit, or less when the launch failed before it: commits, tags, a stash, ignored files and another worktree of it keep it.
 - A workspace stays while another file system or directory is mounted at it or below it, because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
 - An existing project root is never touched.
@@ -208,7 +208,7 @@ ACP, native Codex and Paseo jobs work in a directory of their own, named after t
 
 These limits are accepted:
 
-- Files that Git ignores go with a worktree, unless a `.git` lies among them.
+- Files that Git ignores go with a worktree, unless a `.git` lies among them. A bare repository and a store made with `git init --separate-git-dir` have no `.git` and go too, with commits that are nowhere else: package managers keep bare clones in their caches, and such a cache in an ignored directory would keep every workspace.
 - What a clean filter of the repository leaves out of a commit goes too, for example notebook output under `nbstripout`: Git calls such a file unchanged.
 - With `core.fileMode=false` a changed file mode alone does not count.
 - A commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
