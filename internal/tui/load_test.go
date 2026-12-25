@@ -1295,6 +1295,32 @@ func TestMarkNamesWhatWasShown(t *testing.T) {
 	}
 }
 
+// A dead letter can open a thread whose log is empty while the inbox lists no
+// delivery. Nothing was shown then, and a mark that names nothing would read the
+// whole thread.
+func TestNoMarkWhenNothingWasShown(t *testing.T) {
+	a := pageSeed(0, 0)
+	a.inbox.Deliveries = nil
+	a.inbox.DeadLetters = []opapi.DeadLetter{{DeliveryID: "dly_1", MessageID: "msg_gone", ThreadID: chatHark, Recipient: chatGrok, Sender: chatCodex, Class: "message", UpdatedAt: chatAt(7, 0)}}
+	m, p := newPageModel(t, a, newClock())
+	p.press("1")
+	a.reset()
+	p.press("enter")
+	p.settled()
+	if a.count("History") == 0 || m.CurrentThread != chatHark || !m.upToDate(chatHark) {
+		t.Fatalf("the dead letter's thread did not open: on %s", m.CurrentThread)
+	}
+	if got := a.reads(); len(got) != 0 {
+		t.Fatalf("marked %v read, want no mark", got)
+	}
+	a.arrive(chatHark, 1)
+	p.send(reloadMsg{tags: []string{"inbox", threadPrefix + chatHark}})
+	p.settled()
+	if got := a.reads(); !slices.Equal(got, []string{chatHark}) {
+		t.Fatalf("marked %v read once a message shows, want the thread once", got)
+	}
+}
+
 // The mark of such an item is tried again when it fails, though the log has
 // nothing new: once per reload or opening, never by itself.
 func TestInboxMarkRetries(t *testing.T) {
