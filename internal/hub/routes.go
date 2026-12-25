@@ -34,7 +34,8 @@ const routePrefix ids.Prefix = "route"
 // once. A peer route becomes that peer's route; a principal route becomes
 // the route of every peer of the principal that has none, and serves peers
 // enrolled later (routeFor falls back to it at send time). Queued
-// deliveries of the affected peers that have no route yet pick this one up.
+// deliveries of the affected peers that have no route yet, or one that cannot
+// push, pick this one up (waitsForRoute).
 //
 // The route is not live until Worker.Verify has answered its verification
 // challenge (MarkRouteVerified): ClaimDue skips unverified routes (§3.2).
@@ -79,8 +80,9 @@ type newRoute struct {
 
 // insertRoute inserts r for an existing owner, makes it its peer's route (a
 // principal route: of every peer of the principal that has none), and hands
-// it the queued deliveries of those peers that have no route yet. An unknown
-// owner is 422 invalid_value. It returns the new id and its creation time.
+// it the deliveries of those peers that wait for one (waitsForRoute).
+// An unknown owner is 422 invalid_value. It returns the new id and its creation
+// time.
 func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID, now string, err error) {
 	var one int
 	q := `SELECT 1 FROM peers WHERE peer_id = ?`
@@ -119,12 +121,11 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 	if err != nil {
 		return "", "", fmt.Errorf("hub: assign route: %w", err)
 	}
-	// Backfill: queued deliveries resolved at send time to no route
-	// (pull only) now push through the peer's route.
+	// Backfill. A backoff earned on another route ends, as in rerouteDeliveries.
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE deliveries SET route_id = (SELECT p.route_id FROM peers p WHERE p.peer_id = deliveries.recipient), updated_at = ?
-		 WHERE route_id IS NULL AND state = 'queued'
-		   AND recipient IN (SELECT peer_id FROM peers WHERE route_id = ?)`, now, routeID); err != nil {
+		`UPDATE deliveries SET route_id = ?1, updated_at = ?2,
+		        next_attempt_at = CASE state WHEN 'queued' THEN NULL ELSE next_attempt_at END
+		 WHERE recipient IN (SELECT peer_id FROM peers WHERE route_id = ?1) AND `+waitsForRoute, routeID, now); err != nil {
 		return "", "", fmt.Errorf("hub: backfill route: %w", err)
 	}
 	if err := audit.Record(ctx, tx, "operator", "route_add", []string{routeID, r.ownerID},
@@ -132,6 +133,73 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 		return "", "", err
 	}
 	return routeID, now, nil
+}
+
+// routeRecipients lists the peers with unfinished deliveries on routeID.
+func routeRecipients(ctx context.Context, tx *sql.Tx, routeID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT recipient FROM deliveries WHERE route_id = ? AND state IN ('queued', 'pushed', 'dead_letter')`, routeID)
+	if err != nil {
+		return nil, fmt.Errorf("hub: route recipients: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var peer string
+		if err := rows.Scan(&peer); err != nil {
+			return nil, fmt.Errorf("hub: route recipients: %w", err)
+		}
+		out = append(out, peer)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("hub: route recipients: %w", err)
+	}
+	return out, nil
+}
+
+// rerouteDeliveries gives recipient's unfinished deliveries that match onRoute,
+// a condition on their current route, the route recipient has now, which may be
+// none. Call it after the change that takes the current route away. A backoff
+// earned on that route ends with it; a claim keeps its lease and attempt, so the
+// push in flight still settles it. A dead letter keeps updated_at, which is
+// shown as when it failed.
+func rerouteDeliveries(ctx context.Context, tx *sql.Tx, recipient, now, onRoute string, args ...any) error {
+	route, _, err := routeFor(ctx, tx, recipient)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE deliveries SET route_id = ?,
+		        next_attempt_at = CASE state WHEN 'queued' THEN NULL ELSE next_attempt_at END,
+		        updated_at = CASE state WHEN 'dead_letter' THEN updated_at ELSE ? END
+		 WHERE recipient = ? AND state IN ('queued', 'pushed', 'dead_letter') AND `+onRoute,
+		append([]any{route, now, recipient}, args...)...); err != nil {
+		return fmt.Errorf("hub: reroute deliveries: %w", err)
+	}
+	return nil
+}
+
+// waitsForRoute matches the deliveries that take the next route their recipient
+// gets, because nothing is pushed where they are: they have no route, or one that
+// is not verified, or a drain-mode Grok Bot route that is not their recipient's
+// current one (BeginGrokbotPOST refuses it). Any other verified route still pushes
+// what it has, so that stays there. Claims match too, in case their push fails. A
+// claim holds a lease; a pushed delivery without one is a reaction wake that a
+// notification has already carried (EndDispatch), and is not sent again.
+const waitsForRoute = `state IN ('queued', 'pushed') AND (state = 'queued' OR next_attempt_at IS NOT NULL)
+ AND (route_id IS NULL
+      OR EXISTS (SELECT 1 FROM routes r WHERE r.route_id = deliveries.route_id AND r.verified_at IS NULL)
+      OR EXISTS (SELECT 1 FROM routes r JOIN peers p ON p.peer_id = deliveries.recipient
+                 WHERE r.route_id = deliveries.route_id AND r.grokbot_transport = 'recipient_drain_v1' AND p.route_id != r.route_id))`
+
+// routeWaiting gives recipient's deliveries that wait for a route the one it has
+// now, if any.
+func routeWaiting(ctx context.Context, tx *sql.Tx, recipient, now string) error {
+	route, _, err := routeFor(ctx, tx, recipient)
+	if err != nil || route == nil {
+		return err
+	}
+	return rerouteDeliveries(ctx, tx, recipient, now, waitsForRoute+` AND route_id IS NOT ?`, route)
 }
 
 // RouteInfo is one route as the operator sees it (GET /v1/admin/routes). It
@@ -179,8 +247,9 @@ func (h *Hub) ListRoutes(ctx context.Context) ([]RouteInfo, error) {
 }
 
 // RemoveRoute removes a push route and its keys. Deliveries keep their
-// state, attempts and inbox events, but lose the route, just as for a
-// pull-only owner. An already claimed network request may still finish.
+// state, attempts and inbox events. Unfinished ones move to the route their
+// recipient has left, or to none, just as for a pull-only owner. An already
+// claimed network request may still finish.
 // Run reservations remain until their normal expiry so removal cannot
 // evade the account-wide rolling-hour Grok budget.
 func (h *Hub) RemoveRoute(ctx context.Context, routeID string) error {
@@ -191,15 +260,39 @@ func (h *Hub) RemoveRoute(ctx context.Context, routeID string) error {
 		if err := invalidateGrokbotWakes(ctx, tx, routeID, "", h.nowStr(), false); err != nil {
 			return err
 		}
-		for _, query := range []string{
-			`UPDATE peers SET route_id = NULL WHERE route_id = ?`,
-			`UPDATE deliveries SET route_id = NULL WHERE route_id = ?`,
+		remove := func(queries ...string) error {
+			for _, query := range queries {
+				if _, err := tx.ExecContext(ctx, query, routeID); err != nil {
+					return fmt.Errorf("hub: remove route: %w", err)
+				}
+			}
+			return nil
+		}
+		if err := remove(
+			// A drain-mode route is pushed to only while its peer has it recorded.
+			// One that is not verified is not recorded: the principal's next route
+			// would pass the peer by.
+			`UPDATE peers SET route_id = (SELECT r.route_id FROM routes r WHERE r.owner_kind = 'peer' AND r.owner_id = peers.peer_id
+			  AND r.route_id != ?1 AND r.verified_at IS NOT NULL ORDER BY r.created_at, r.route_id LIMIT 1) WHERE route_id = ?1`,
 			`DELETE FROM route_keys WHERE route_id = ?`,
 			`DELETE FROM routes WHERE route_id = ?`,
-		} {
-			if _, err := tx.ExecContext(ctx, query, routeID); err != nil {
-				return fmt.Errorf("hub: remove route: %w", err)
+		); err != nil {
+			return err
+		}
+		// With the route gone routeFor finds what is left, while the
+		// deliveries still name the route and can be told apart.
+		recipients, err := routeRecipients(ctx, tx, routeID)
+		if err != nil {
+			return err
+		}
+		now := h.nowStr()
+		for _, peer := range recipients {
+			if err := rerouteDeliveries(ctx, tx, peer, now, `route_id = ?`, routeID); err != nil {
+				return err
 			}
+		}
+		if err := remove(`UPDATE deliveries SET route_id = NULL WHERE route_id = ?`); err != nil { // the finished ones
+			return err
 		}
 		return audit.Record(ctx, tx, "operator", "route_remove", []string{routeID}, nil)
 	})

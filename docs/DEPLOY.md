@@ -111,8 +111,9 @@ an empty page with their resume cursor and a `hub_restarting` field. Each stalle
 drain budget, so an unreadable connection may still end with a transport
 error. HTTP shutdown has a 10 s grace period. The last database writes and the
 last operator notifications, side by side, may take the total to 12 s, below the
-existing Fly `kill_timeout = 15`; the current signal, timeout and proxy configuration
-remain unchanged.
+existing Fly `kill_timeout = 15`. Only a disk that is slow to commit one of the hub's
+own last writes makes a stop longer, because the hub waits for that write. The current
+signal, timeout and proxy configuration remain unchanged.
 
 A single-machine deploy can still leave a brief Fly proxy 502/503/504 or
 connection-refused window while the replacement starts. Watch, TUI and the
@@ -170,7 +171,7 @@ Connector setup is in [`docs/connectors/`](connectors/): [dots](connectors/dots.
 
 ## Restarts
 
-`just fly-deploy` (Fly stops the old machine with SIGINT) and `systemctl restart` (SIGTERM) both make the hub announce the restart before it shuts down ([PROTOCOL §21.3](PROTOCOL.md#213-restart-frame-and-long-poll-field)). Every open event stream and the operator's activity stream gets one last frame, `event: hub_restarting` with `{"retry_after_ms":5000}`, and a held long-poll answers with a `hub_restarting` field. Clients then wait about that long and reconnect without counting a failure. `vecnet watch` and the MCP relay say nothing unless the hub is still away after 5 s (see above); the TUI and web UI show "restarting" rather than reconnecting. The hub waits up to 1.25 s for the frames to flush, then closes MCP streams and shuts down, all inside its 10 s shutdown grace. After that it makes one last attempt at each operator notification that is waiting for a retry, for at most 2 s, and logs each one it could not deliver. That, a last database write and the audit rows of refused link codes that still wait run side by side and can take the total to 12 s, which stays under `fly.toml`'s `kill_timeout = 15`. Give any other service manager a stop timeout above 12 s.
+`just fly-deploy` (Fly stops the old machine with SIGINT) and `systemctl restart` (SIGTERM) both make the hub announce the restart before it shuts down ([PROTOCOL §21.3](PROTOCOL.md#213-restart-frame-and-long-poll-field)). Every open event stream and the operator's activity stream gets one last frame, `event: hub_restarting` with `{"retry_after_ms":5000}`, and a held long-poll answers with a `hub_restarting` field. Clients then wait about that long and reconnect without counting a failure. `vecnet watch` and the MCP relay say nothing unless the hub is still away after 5 s (see above); the TUI and web UI show "restarting" rather than reconnecting. The hub waits up to 1.25 s for the frames to flush, then closes MCP streams and shuts down, all inside its 10 s shutdown grace. After that it makes one last attempt at each operator notification that is waiting for a retry, for at most 2 s, and logs each one it could not deliver. That, a last database write and the audit rows of refused link codes that still wait run side by side and can take the total to 12 s, which stays under `fly.toml`'s `kill_timeout = 15`. A stop takes longer only when the disk is slow to commit one of the hub's own last writes, which it waits for. Give any other service manager a stop timeout above 12 s.
 
 `VECNET_RESTART_RETRY_MS` (or `--restart-retry-ms`, 0–60000) sets the hint. The default 5 s suits Fly, where the new machine is usually serving within a few seconds; raise it for a host that takes longer to come back, so clients do not retry into a dead port.
 

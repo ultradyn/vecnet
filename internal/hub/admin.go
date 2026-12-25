@@ -63,7 +63,8 @@ func (h *Hub) PeerPrincipal(ctx context.Context, peerID string) (string, error) 
 // MovePeer reassigns peerID to principal prnID (PROTOCOL §2.12 "peer
 // move", R10): from now on the new principal's credential acts for it and
 // its stream carries the peer's events. A peer served by its old
-// principal's route switches to the new principal's route, or to none.
+// principal's route switches to the new principal's route, or to none, and so
+// do its unfinished deliveries; those on the peer's own route stay there.
 // The operator peer cannot move; an unknown principal is 422
 // invalid_value; an unknown peer 404 not_found.
 func (h *Hub) MovePeer(ctx context.Context, peerID, prnID string) error {
@@ -129,11 +130,15 @@ func (h *Hub) movePeer(ctx context.Context, tx *sql.Tx, peerID, prnID, actor str
 		if _, err := tx.ExecContext(ctx, `UPDATE peers SET route_id = ? WHERE peer_id = ?`, newRoute, peerID); err != nil {
 			return fmt.Errorf("hub: move peer route: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE deliveries SET route_id = ?, updated_at = ? WHERE recipient = ? AND state = 'queued'`,
-			newRoute, now, peerID); err != nil {
-			return fmt.Errorf("hub: move peer deliveries: %w", err)
-		}
+	}
+	// Not only when viaOld: a peer enrolled after its principal's route has no
+	// route of its own recorded, and a delivery can predate the peer's route.
+	if err := rerouteDeliveries(ctx, tx, peerID, now,
+		`route_id IN (SELECT route_id FROM routes WHERE owner_kind = 'principal' AND owner_id = ?)`, oldPrn); err != nil {
+		return err
+	}
+	if err := routeWaiting(ctx, tx, peerID, now); err != nil {
+		return err
 	}
 	return audit.Record(ctx, tx, actor, "peer_move", []string{peerID, oldPrn, prnID}, nil)
 }
@@ -812,22 +817,45 @@ func unknownDeadLetter(dly string) *APIError {
 	return e
 }
 
+func expiredDeadLetter(dly, expires string) *APIError {
+	// The next step first: the TUI cuts the text at the width of the terminal.
+	e := E(http.StatusUnprocessableEntity, "expired", "discard it and send the message again; this delivery has expired")
+	e.Details["delivery_id"] = dly
+	e.Details["expires_at"] = expires
+	return e
+}
+
 // RetryDeadLetter re-queues dead letter dly for push now (PROTOCOL §5.5,
 // R18): same delivery_id, the attempt counter continues, and a fresh budget
-// of PushAttempts attempts. A delivery that is not a dead letter is 404
-// not_found. Callers kick the push worker.
+// of PushAttempts attempts. It goes to the route its recipient has now, which
+// may not be the one that refused it. A delivery that is not a dead letter is
+// 404 not_found; one past its expires_at is 422 expired and stays a dead
+// letter. Callers kick the push worker.
 func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 	var notify []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		now := h.nowStr()
-		res, err := tx.ExecContext(ctx,
-			`UPDATE deliveries SET state = 'queued', attempts_left = ?, next_attempt_at = ?, held = 0, updated_at = ?
-			 WHERE dly_id = ? AND state = 'dead_letter'`, PushAttempts, now, now, dly)
-		if err != nil {
-			return fmt.Errorf("hub: retry dead letter: %w", err)
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		var recipient, expires string
+		err := tx.QueryRowContext(ctx,
+			`SELECT recipient, expires_at FROM deliveries WHERE dly_id = ? AND state = 'dead_letter'`, dly).Scan(&recipient, &expires)
+		if errors.Is(err, sql.ErrNoRows) {
 			return unknownDeadLetter(dly)
+		}
+		if err != nil {
+			return fmt.Errorf("hub: find dead letter: %w", err)
+		}
+		if expires <= now { // ClaimDue would never take it
+			return expiredDeadLetter(dly, expires)
+		}
+		// Before invalidateGrokbotDelivery, which reads the route from the row.
+		route, err := retryRoute(ctx, tx, dly, recipient)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE deliveries SET state = 'queued', route_id = ?, attempts_left = ?, next_attempt_at = ?, held = 0, updated_at = ?
+			 WHERE dly_id = ?`, route, PushAttempts, now, now, dly); err != nil {
+			return fmt.Errorf("hub: retry dead letter: %w", err)
 		}
 		if err := supersedeRequeuedReaction(ctx, tx, dly, now); err != nil {
 			return err
@@ -849,6 +877,33 @@ func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 		h.Log.Notify(notify...)
 	}
 	return err
+}
+
+// retryRoute returns the route for a retry of dead letter dly: the one its
+// recipient has now. Only if that was never verified, so that nothing is pushed
+// there, the delivery stays on a verified route that is still its recipient's. A
+// drain-mode Grok Bot route pushes only as the current route.
+func retryRoute(ctx context.Context, tx *sql.Tx, dly, recipient string) (any, error) {
+	current, _, err := routeFor(ctx, tx, recipient)
+	if err != nil || current == nil {
+		return current, err
+	}
+	var own string
+	err = tx.QueryRowContext(ctx,
+		`SELECT r.route_id FROM deliveries d
+		 JOIN peers p ON p.peer_id = d.recipient
+		 JOIN routes r ON r.route_id = d.route_id
+		 WHERE d.dly_id = ?1 AND r.verified_at IS NOT NULL
+		   AND ((r.owner_kind = 'peer' AND r.owner_id = p.peer_id) OR (r.owner_kind = 'principal' AND r.owner_id = p.prn_id))
+		   AND r.grokbot_transport != 'recipient_drain_v1'
+		   AND EXISTS (SELECT 1 FROM routes c WHERE c.route_id = ?2 AND c.verified_at IS NULL)`, dly, current).Scan(&own)
+	if errors.Is(err, sql.ErrNoRows) {
+		return current, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hub: route of dead letter: %w", err)
+	}
+	return own, nil
 }
 
 // DiscardDeadLetter moves dead letter dly to the terminal state discarded;
