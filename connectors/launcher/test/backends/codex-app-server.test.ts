@@ -313,6 +313,11 @@ for (const [name, change] of [
   ['a commit that only the reflog knows', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'reset', '--hard', 'HEAD~1'); }],
   ['a stash', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'stash', '-u'); }],
   ['a staged file that is gone', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }],
+  ['a tag of a file that is in no commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }],
+  ['a tag of a file, and its own branch gone', async (f, ws) => {
+    await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt')));
+    const branch = await f.git('-C', ws, 'branch', '--show-current'); await f.git('-C', ws, 'switch', '--detach'); await f.git('-C', ws, 'branch', '-D', branch);
+  }],
   ['a worktree elsewhere', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); }],
   ['its repository in another directory', async (f, ws) => { await f.git('-C', ws, 'init', '--separate-git-dir', join(ws, '..', 'elsewhere')); }],
   ['a commit in a submodule that was taken out again', async (f, ws) => {

@@ -65,6 +65,8 @@ export async function unsavedInTemporary(ctx: PluginContext, workspace: string):
   const git = cleanupGit(ctx, workspace);
   if (!await isTop(git, workspace) || await hasChanges(git, workspace)) return full;
   if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return full;
+  // The launcher made one ref, its branch. A tag can name a file that is in no commit.
+  if (!['', 'commit'].includes(await git(['for-each-ref', '--format=%(objecttype)']))) return full;
   for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return full;
   return holdsOther(workspace);
 }
