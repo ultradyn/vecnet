@@ -601,6 +601,22 @@ test('the card says what an answer grants beyond this request',async t=>{
   assert.match((await ask([{id:'a',label:'x"] Run: ls',grants:'always'}])).question,/^\[applies to later requests too: 1 of the answers\] Write /);
   assert.match((await ask([{id:'a',label:'Never allow always',grants:'deny_always'},{id:'b',label:'Yes',grants:'once'}])).question,/^Write /);
 });
+test('the card points out a label that refuses although its answer allows, and no other label',async t=>{
+  for (const [label,refuses] of [
+    // Behind a number, a key, "please" or "always".
+    ['1. No',true],['2) Deny',true],['3. No, and tell it what to do differently',true],['[n] No',true],['(b) Reject',true],['n) No',true],['Please cancel',true],['Please deny',true],['1. Please deny',true],['Always deny',true],['✗ Deny',true],['10. Cancel',true],
+    // Further on only a plain verb counts, behind a comma.
+    ["Don't ask again, and deny",true],['Yes, deny it',true],['Skip this, and reject',true],['OK, abort',true],
+    ['Yes, no need to ask again',false],['I approve, no changes',false],['Yes, and never ask again',false],['Yes, not only once',false],['Yes, stop asking',false],
+    ["Yes, and don't ask again for npm install --no-audit commands",false],['Always allow git commit --no-verify',false],["Yes, and don't ask again for no.example",false],['1. Allow no.example',false],['Allow never.example',false],
+    ['A no-op',false],['Yes, allow all edits',false],['1. Yes',false],['2) Allow once',false],['[y] Yes',false],['Please allow',false],['Always allow',false],['Allow npm run cancel',false],
+  ] as const) {
+    const s=setup(t),p=permission();p.options=[{id:'a',label,grants:'once'},{id:'deny',label:'Deny',grants:'deny'}];
+    const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0];s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+    assert.equal(req.approval_request!.question.startsWith('[allows the request: '),refuses,label);
+    assert.equal(req.content.text.includes(`\nanswer "${label}" allows the request\n`),refuses,label);
+  }
+});
 test('an operator route without an operator peer is refused with a logged code, directly and on escalation',async t=>{
   for (const direct of [true,false]) {
     const s=setup(t,direct ? {approvals:{to_operator:{requesters:['peer_parent']}}} : {});
