@@ -55,13 +55,50 @@ export function chip(text, tone) {
   return h('span', { class: 'chip' + (tone ? ' ' + tone : ''), text });
 }
 
-let toastTimer = 0;
+const topDialog = () => [...document.querySelectorAll('dialog[open]')].pop();
+
+// An open modal dialog leaves the rest of the page inert: under its backdrop
+// and not read out. So the toast sits inside it, and is a popover there, as a
+// dialog may clip or filter what it holds. It is back on the page a task after
+// the dialog closes, or leaves the page without closing, which sends no event.
+// seatToast answers whether it moved.
+let toastEl = null, toastTimer = 0, removal = null;
+const reseat = () => { seatToast(toastEl); };
+function seatToast(el) {
+  const dialog = topDialog(), host = dialog || document.body;
+  if (el.parentNode === host) return false;
+  if (!el.classList.contains('on')) el.textContent = '';
+  if (removal) removal.disconnect();
+  el.removeAttribute('popover');
+  host.append(el);
+  if (dialog) {
+    el.setAttribute('popover', 'manual');
+    if (el.showPopover) el.showPopover();
+    dialog.addEventListener('close', reseat);
+    removal = new MutationObserver(reseat);
+    removal.observe(dialog.parentNode, { childList: true });
+  }
+  return true;
+}
+
+// Screen readers announce a change in a live region they know, not one that
+// arrives with its words.
+const SEAT_MS = 100;
 export function toast(msg, bad) {
-  const el = document.getElementById('toast');
-  el.textContent = clean(msg);
-  el.className = 'on' + (bad ? ' bad' : '');
+  // A closed dialog may have just left the page with the toast in it.
+  const el = toastEl = document.getElementById('toast') || toastEl;
+  const say = () => {
+    el.textContent = clean(msg);
+    el.className = 'on' + (bad ? ' bad' : '');
+    toastTimer = setTimeout(() => { el.className = bad ? 'bad' : ''; }, bad ? 6000 : 2500);
+  };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = bad ? 'bad' : ''; }, bad ? 6000 : 2500);
+  // A dialog that opens later takes the toast in.
+  document.addEventListener('toggle', reseat, true);
+  if (!seatToast(el)) { say(); return; }
+  el.textContent = '';
+  el.className = '';
+  toastTimer = setTimeout(say, SEAT_MS);
 }
 
 // For keydown on a button: Enter clicks again and again while it is held, also
@@ -115,7 +152,7 @@ export async function copyText(text) {
   const back = document.activeElement;
   const ta = h('textarea', { class: 'copybuf', readonly: true, 'aria-hidden': 'true', tabindex: '-1' });
   ta.value = text;
-  const dialog = (back && back.closest && back.closest('dialog[open]')) || [...document.querySelectorAll('dialog[open]')].pop();
+  const dialog = (back && back.closest && back.closest('dialog[open]')) || topDialog();
   (dialog || document.body).append(ta);
   ta.focus({ preventScroll: true });
   ta.select();

@@ -10,6 +10,7 @@ import {
   prefillValues, slug, specIssue, statusSafe, submitBody, submitGate, usableRequestId,
 } from '../static/invite-model.js';
 import { KIND_LABELS, kindLabel } from '../static/format.js';
+import { toast } from '../static/dom.js';
 import { closeInvite, openInvite } from '../static/invite.js';
 import { renderBanner } from '../static/notice.js';
 
@@ -410,9 +411,11 @@ class DomEl {
     }
     return false;
   }
+  get parentNode() { return this.parent; }
+  get classList() { return { contains: c => this.className.split(/\s+/).includes(c) }; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   dispatchEvent(ev) {
-    for (const fn of this.listeners[ev.type] || []) fn({ ...ev, currentTarget: this, target: ev.target || this });
+    for (const fn of [...this.listeners[ev.type] || []]) fn({ ...ev, currentTarget: this, target: ev.target || this });
   }
   append(...xs) {
     for (const x of xs) {
@@ -421,7 +424,7 @@ class DomEl {
       if (x === null) { this.kids.push('null'); continue; }
       if (x == null || x === false) continue;
       if (typeof x !== 'string' && !(x instanceof DomEl)) throw new Error('append got ' + Object.prototype.toString.call(x));
-      if (x instanceof DomEl) x.parent = this;
+      if (x instanceof DomEl) { x.remove(); x.parent = this; }
       this.kids.push(x);
     }
   }
@@ -546,6 +549,7 @@ function queryAll(root, selector) {
 function installDom() {
   const prev = globalThis.document;
   const prevLoc = globalThis.location;
+  const prevObserver = globalThis.MutationObserver;
   const body = new DomEl('body');
     domDoc = {
     body,
@@ -555,6 +559,8 @@ function installDom() {
     querySelector: sel => queryAll(body, sel)[0] || null,
     querySelectorAll: sel => queryAll(body, sel),
     getElementById: id => queryAll(body, '#' + id)[0] || null,
+    toggles: new Set(),
+    addEventListener(type, fn) { if (type === 'toggle') this.toggles.add(fn); },
     // copyText's plain-http fallback. A secure clipboard is not available here.
     // As in a browser, it copies the focused field and answers true even when
     // there is none.
@@ -566,13 +572,18 @@ function installDom() {
   };
   globalThis.document = domDoc;
   globalThis.location = { origin: 'http://127.0.0.1:9' };
+  // What it would report is for the browser (scripts/ui/shell.mjs).
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
   return () => {
     closeInvite();
+    globalThis.MutationObserver = prevObserver;
     globalThis.document = prev;
     globalThis.location = prevLoc;
     domDoc = null;
   };
 }
+// A toast that moves into or out of a dialog shows its words a moment later.
+const seated = () => new Promise(r => setTimeout(r, 150));
 async function flush() {
   for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
 }
@@ -1189,7 +1200,72 @@ test('over plain http, Copy prompt needs its own focus: with none it copies, and
     await flush();
     assert.equal(domDoc.lastCopied, '');
     assert.equal(copy.textContent, 'Copy prompt', 'it claimed a copy that did not happen');
+    await seated();
     assert.equal(toast.textContent, 'Could not copy. Select the text and copy it instead.');
+    // The page outside an open modal dialog is inert: covered by the backdrop
+    // and not read out.
+    assert.equal(toast.closest('dialog'), dialog, 'the message is outside the open dialog');
+    dialog.close();
+    assert.equal(toast.parent, domDoc.body, 'the message went away with the dialog');
+    assert.equal(toast.className, 'on bad');
+    assert.equal(toast.textContent, 'Could not copy. Select the text and copy it instead.');
+  } finally { restore(); }
+});
+
+test('a toast after a dialog took the last one away with it is still shown', async () => {
+  const { dialog, restore } = await openDialog({ agentKinds: () => Promise.resolve({ kinds: catalogue }) });
+  try {
+    const el = domDoc.createElement('div');
+    el.id = 'toast';
+    domDoc.body.append(el);
+    toast('Sent');
+    assert.equal(el.textContent, '', 'a live region must be on the page before its words are');
+    await seated();
+    assert.equal(el.closest('dialog'), dialog);
+    assert.equal(el.textContent, 'Sent');
+    // As in a browser, the close event comes a task after close().
+    const closed = dialog.dispatchEvent;
+    dialog.dispatchEvent = () => {};
+    dialog.close();
+    dialog.remove();
+    dialog.dispatchEvent = closed;
+    toast('Saved');
+    await seated();
+    assert.equal(el.parent, domDoc.body);
+    assert.equal(el.textContent, 'Saved');
+    dialog.dispatchEvent({ type: 'close' });
+    assert.equal(el.textContent, 'Saved');
+    // One that has had its time is not read out again when it moves.
+    openInvite({ api: { agentKinds: () => Promise.resolve({ kinds: catalogue }), hubIdentity: () => Promise.resolve({}), adminPeers: () => Promise.resolve({ peers: [] }) } }, () => {}, null);
+    toast('Later');
+    await seated();
+    el.className = '';
+    const next = domDoc.body.querySelector('dialog.inv');
+    next.close();
+    assert.equal(el.parent, domDoc.body);
+    assert.equal(el.textContent, '');
+  } finally { restore(); }
+});
+
+test('a dialog that opens while a toast shows takes it in', async () => {
+  const { dialog, restore } = await openDialog({ agentKinds: () => Promise.resolve({ kinds: catalogue }) });
+  try {
+    dialog.close();
+    const el = domDoc.createElement('div');
+    el.id = 'toast';
+    domDoc.body.append(el);
+    toast('Not saved');
+    assert.equal(el.parent, domDoc.body);
+    const next = domDoc.createElement('dialog');
+    domDoc.body.append(next);
+    next.showModal();
+    // The browser says so a task later.
+    for (const opened of domDoc.toggles) opened({ target: next });
+    assert.equal(el.parent, next, 'the message is under the dialog');
+    assert.equal(el.className, 'on');
+    assert.equal(el.textContent, 'Not saved');
+    next.close();
+    assert.equal(el.parent, domDoc.body);
   } finally { restore(); }
 });
 

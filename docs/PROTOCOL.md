@@ -62,6 +62,7 @@ Every id is a ULID (Crockford base32, no I/L/O/U) with a type prefix; a wrong pr
 | `apr_` | Approval request | sender, inside `approval_request` [EX04] |
 | `src_` | Inbound webhook source | hub at `source add` |
 | `ntc_` | Hub notice (§21.2) | hub at `notice post` |
+| `host_` | Machine that reports its sessions (§2.12); not a peer | hub at host enrolment |
 
 Cursors are opaque strings matching `^e[0-9]+\.[0-9]+$` (`<epoch>.<seq>`, e.g. `e1.10423`) [SCH, SSE]. The epoch lets the hub detect a cursor from a rebuilt log. Clients MUST treat cursors as opaque.
 
@@ -112,6 +113,8 @@ All endpoints are under the hub's public HTTPS origin. Bodies are JSON unless st
 | `PATCH /v1/peers/{id}` | principal | Disable or re-enable a peer it created and still owns | §18.4 |
 | `POST /v1/ingress/{src_id}` | per-source verification | Inbound webhook source | [T12] |
 | `POST /v1/enrol` | one-time enrolment token | Exchange token for long-lived secret | *(proposed path)* |
+| `POST /v1/hosts/enrol` | host invite, in the body | Exchange the invite for a host credential | §2.12 |
+| `POST /v1/hosts/report` | host credential | Replace the machine's session snapshot | §2.12 |
 | `GET /v1/hub/identity[?challenge=]` | none | The hub's identity key and `public_url`, plus a signature over a client challenge | §21.1 |
 | `GET /v1/hub/notices` | any authenticated caller | Active hub notices | §21.2 |
 | `POST /v1/admin/notices`, `POST /v1/admin/notices/{id}/clear` | operator credential | Post or clear a signed hub notice | §21.2 |
@@ -362,9 +365,12 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 
 | Proposed path | CLI / power | Source |
 |---|---|---|
+| `POST /v1/admin/hosts/invites` | `host invite [--ttl]`: optional body `{ttl_seconds?}` → 201 `{token, expires_at, command}`, `Cache-Control: no-store`: a single-use invite, shown once, and the `command` that redeems it when run on the machine ([below](#machines-that-report-their-sessions-2026-12-25)). `ttl_seconds` defaults to 86400 (24 h) and must be 60–604800 (7 d), else 422 `invalid_value` | 2026-12-25 |
+| `GET /v1/admin/hosts`, `GET /v1/admin/hosts/{id}` | `host list`: the machines and their latest reports | §2.13 |
+| `DELETE /v1/admin/hosts/{id}` | `host revoke <host_id>`: no body → 204. Ends the credential for good and drops the machine's sessions at once; the machine needs a new invite to come back. An unknown or already revoked id is 404 `unknown_host` | 2026-12-25 |
 | `POST /v1/admin/principals` | `principal add --name` → `prn_` id + its credential | [R10] |
 | `PUT /v1/admin/principals/{id}/limits` | `principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K]`: body `{max_peers, creates_per_hour, kinds}`, 204 | §18.4 |
-| `PUT /v1/admin/principals/{id}/default-scopes` | `principal scope <prn> [--allow IDS] [--deny IDS]`: body `{allow?, deny?}`, default scopes for peers it creates later, 204 | §18.4 |
+| `PUT /v1/admin/principals/{id}/default-scopes` | `principal scope <prn> (--allow IDS and/or --deny IDS, or --clear)`: body `{allow?, deny?}`, default scopes for peers it creates later, 204. Replaces both lists; two empty lists remove them, which the CLI sends only for `--clear` | §18.4 |
 | `GET /v1/admin/principals` | `principal list [--json]`: `{principals: […]}`, one row per principal with its limits, created-peer counts and default scopes | §18.4 |
 | `POST /v1/admin/peers` | `peer add --kind --name [--principal]`, `peer invite [--name [--open-name]] [--kind] [--principal] [--ttl]`: body `{kind, name?, principal_id?, enrol_ttl_seconds?, name_open?}` (`name` required unless `name_open`) → 201 `{peer_id, name, name_open, enrol_token, enrol_expires_at, principal_id, hub_url, hub_owner}`. `enrol_ttl_seconds` defaults to 86400 (24 h) and must be 60–604800 (7 d), else 422 `invalid_value`; `hub_url` is the hub's configured public URL, for the invite; a dot's `enrol_token` and `enrol_expires_at` are `""` | [T11, T17, R10] |
 | `POST /v1/admin/peers/{id}/enrol-token` | `peer invite <peer> [--ttl]`: optional body `{enrol_ttl_seconds?}` → 201, the same body as `POST /v1/admin/peers`. Re-issues the token of a peer that has not enrolled (an expired or leaked invite): its unused tokens are spent first. A peer holding a live credential is 409 `already_enrolled` (rotate it instead); a dot is 422 `invalid_value`. Audited as `enrol_reissue` | 2026-11-04 |
@@ -373,7 +379,7 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 | `PATCH /v1/admin/peers/{id}` | `peer rename <id> <name>`: body `{"name"}` → 204. The peer id is unchanged, and so are its threads, routes, scopes and credentials. `name` is required (empty is 422 `invalid_value`, field `name`) and then follows the agent-name rules above: bad shape is 422 `invalid_value`, a reserved skeleton is 422 `name_reserved`, and a skeleton equal to another peer's name is 409 `name_taken`. The peer's current name is a no-op (no audit, no directory event), including a free-form name that would not pass those rules as a new one. A real change is audited as `peer_rename` (actor `operator`, subject the peer id, detail `old_name` and `new_name`) and appends `directory_updated` (`change: updated`, `fields: ["name"]`). An unknown peer is 404 `not_found` | 2026-11-06 |
 | `POST /v1/admin/peers/{id}/move` | `peer move <peer> --principal <prn_>` | [R10] |
 | `POST /v1/admin/peers/{id}/rotate` | `peer rotate`; also spends the peer's unused enrolment tokens, since a rotation answers a leak | [T11, T17] |
-| `PUT /v1/admin/peers/{id}/scopes` | `peer scope` (allow/deny lists) | [T11, T17] |
+| `PUT /v1/admin/peers/{id}/scopes` | `peer scope <peer> (--allow IDS and/or --deny IDS, or --clear)`: body `{allow, deny}`, 204. Replaces both lists; two empty lists let the peer message everyone (§12), which the CLI sends only for `--clear` | [T11, T17] |
 | `PUT /v1/admin/peers/{id}/avatar`, `DELETE …/avatar` | `peer avatar <peer> FILE\|URL\|--clear`: set or clear any peer's avatar, disabled peers included, without the rate limit; audited | §8.1 |
 | `POST /v1/admin/sources`, `GET /v1/admin/sources` | `source add --kind --name --route` → ingress URL + secret; `source list` (never returns a secret) | [T12] |
 | `POST /v1/admin/routes`, `GET /v1/admin/routes`, `PATCH …/routes/{id}`, `POST …/routes/{id}/rotate`, `DELETE …/routes/{id}` | `route add` (kind `http`: push route URL, issues `whsec_`; kind `grokbot`: routine URL and `crsr_` key, live at once); `route list [--json]` (never returns a key, and shows each URL as its `host` only, never its path or query); rotate (`http`: section 3.5; `grokbot`: body `{"key"}` replaces the routine key, 204; CLI `route rotate <route_id> --key-file PATH` reads the raw key from a file, refusing a case-insensitive `Bearer ` prefix, as does `route add --kind grokbot`); `route update <route_id> [--url URL] [--key-file PATH] [--grokbot-transport delivery_v1\|recipient_drain_v1]` is `PATCH …/routes/{id}` with body `{"url"?, "key"?, "grokbot_transport"?}` → 204 (added 2026-11-15): it changes the route in place, keeping its id, owner, `whsec_` keys and queued deliveries; queued deliveries backing off after failures become due at once, their attempts kept. An `http` route's new URL is checked like `route add`'s and clears `verified_at`, so it pushes nothing until `route verify` succeeds again; the `whsec_` is unchanged, so rotate it too when the new receiver belongs to someone else. A `grokbot` route's URL must match the routine pattern and `key` replaces its routine key (as rotate); it stays verified. An unchanged URL is a no-op. A push already claimed may finish against the old URL. Body decoding rejects a missing or non-object body, an unknown field, or a null/non-string `url` or `key` with 400 `invalid_body`. A null/non-string `grokbot_transport` instead returns safe 422 `invalid_value` (field `grokbot_transport`). After decoding, checks run in order: `{}` is 422 `invalid_value`; an unknown route 404 `not_found`; `key` on an `http` route 422 `invalid_value` (field `key`); transport on a non-Grok route or an unknown transport value 422 `invalid_value` (field `grokbot_transport`); then `invalid_key` and `invalid_url`. Supplied values are never echoed; a change is audited as `route_update` with detail `{kind, fields}` naming only which of `url`, `key` and `grokbot_transport` changed. A `route verify` whose challenge went out before the URL changed marks nothing and is 409 `route_changed`: verify again. `route remove <route_id>` deletes the route and keys, audits `route_remove`, returns 204 (404 unknown), and moves pending deliveries to the route their recipient still has (its own, else its principal's); with none left they stay available to pull. An in-flight push may finish; existing run reservations retain their normal expiry | [T11, T17, R25] |
@@ -386,7 +392,7 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 | `GET /v1/admin/thread-stats` | operator thread counts and activity windows | §2.13 |
 | `POST /v1/admin/blobs/{sha256}/purge` | purge bytes, keep tombstone | [T13] |
 | `POST /v1/admin/dot-links` | `peer link <peer>` → 12-character link code shown as `ABCD-EFGH-JKMN` (§20.1), valid 10 min, binding an OAuth principal to a pre-created enabled `dot` or `grokbot` peer; issuing one ends a link-code lockout | [T11, R15, AUD] |
-| `PUT /v1/admin/notify` | operator notification webhooks and filters; each route gets its own `whsec_` | [T15, R23] |
+| `PUT /v1/admin/notify` | `notify set (--url URL --filter F …, or --clear)`: operator notification webhooks and filters; each route gets its own `whsec_`. Replaces every route; an empty list removes them all, which the CLI sends only for `--clear` | [T15, R23] |
 | `POST /v1/admin/notices` | `notice post --kind K --message TEXT [--at TIME] [--new-url URL] [--expires DUR\|TIME]`: body `{kind, message, at?, expires_at?, new_url?}` → 201 `{notice}`, signed; replaces the active notice of that kind | §21.2 |
 | `POST /v1/admin/notices/{id}/clear` | `notice clear ID \| --kind K`: no body, 204; unknown id 404 `not_found` | §21.2 |
 | `GET /v1/admin/update` | web UI only: cached npm version check, `{enabled, current, latest?, checked_at?, update_available, release_url?, one_click, restart, manual_reason?, manual_command?, job?}`; never contacts npm | [OPERATOR: Hub updates](OPERATOR.md#hub-updates) |
@@ -396,6 +402,53 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 | `GET /v1/admin/subscriptions`, `POST …/{id}/pause`, `POST …/{id}/resume`, `DELETE …/{id}` | `subscriptions list\|pause\|resume`: dot subscription health (section 13.4); pause stops one subscription until resume, and a re-subscribe does not lift it. Operator-only DELETE takes no body; removes the exact subscription, its outbox and refresh schedule atomically, audits `subscription_remove` with its ID only, and returns 204 (404 `not_found` when already absent). An in-flight callback may finish. Messages, peer credentials and other subscriptions are retained; an active client can subscribe again with a fresh ID. Emits the existing `operator_view` subscription change; clients invalidate `subs` as well as other operator views. The web peer page offers removal with exact-ID confirmation and visible error recovery | [T02, T19] |
 
 **Principals.** `vecnet principal add --name <n>` creates a principal and prints its `prn_` id and credential. `vecnet peer add … --principal <prn_>` enrols a peer under it. `peer add` without `--principal` creates an implicit single-peer principal with the peer's display name. Only the operator reassigns a peer, with `vecnet peer move <peer> --principal <prn_>` [R10] or, for a dot, by issuing the link code whose consumption moves it (section 4.5). Kind `operator` carries the operator powers of section 16, so `peer add --kind operator` is accepted only under the operator principal (otherwise 422 `invalid_value`).
+
+#### Machines that report their sessions (2026-12-25)
+
+A machine can show the operator which AI client sessions run on it. It is a **host**, not a peer: it has a `host_` id, sends and receives no Messages and is not in the directory. Its credential can only post its own report. Host invites and credentials have their own tables, which only the two routes below check, so every other route that needs a credential answers a host credential with 401.
+
+`POST /v1/hosts/enrol`, no bearer: body `{token, label}` with the invite and the machine's hostname → 200 `{host_id, secret}`, once, `Cache-Control: no-store`. An unknown or used invite is 401 `unauthenticated`, an unused one past its `expires_at` 410 `host_invite_expired`, and a `label` that is empty or over 100 characters 422 `invalid_value`; that last one leaves the invite good. The hub masks credentials in a label, here and in a report. The label is only for display: `host_id` identifies the machine.
+
+`POST /v1/hosts/report`, `Authorization: Bearer vn_host_…` → 204. The body replaces the machine's snapshot. Unknown fields are ignored, because a machine may run a newer release than the hub:
+
+```json
+{
+  "version": "0.3.0",
+  "label": "workstation",
+  "now": "2026-12-24T10:00:02.000Z",
+  "total": 1,
+  "sessions": [
+    {
+      "key": "peer_01J00000000000000000000000",
+      "client": "claude",
+      "id": "0b6cf2a4-5a0f-4a53-9c1e-3f6f3a1d2b11",
+      "name": "astral-golem-k3x9",
+      "unnamed": true,
+      "title": "Fix the importer",
+      "cwd": "/work/app",
+      "model": "",
+      "state": "working",
+      "last_activity": "2026-12-24T10:00:00.000Z",
+      "parent": null
+    }
+  ]
+}
+```
+
+- `key` identifies a session within the report, and `parent` is another session's `key` or null. A `key` is never an id in this hub's directory.
+- `state` is `working`, `idle`, `waiting` or `not_running`; anything else becomes `""`, unknown.
+- `total` counts the sessions before the machine cut the list. A report holds at most 200 sessions (else 422 `invalid_value`) and 256 KiB (else 413 `payload_too_large`). The hub cuts `label` to 100 characters, `cwd` to 1,024 bytes and every other string to 200 characters. An empty `label` keeps the last one.
+- `now` is the machine's clock. The hub moves each `last_activity` by the difference to its own clock, and never past the time of receipt. A time it cannot read becomes `""`.
+- A machine may report once per second. A faster report is 429 `rate_limited` with `details.retry_after_seconds` 1, checked after the credential and before the body is read; it changes nothing.
+- An unknown or revoked credential is 401 `unauthenticated`. A body that is not a report is 400 `invalid_body`. Every field may be missing: a body without `sessions` says that the machine has none.
+
+What a machine does:
+
+- It reports when something other than a time changed, at most every 2 seconds, and otherwise every 30 seconds.
+- When reporting is switched off, it sends one last report with `"total": 0, "sessions": []`.
+- On 401 it keeps its credential and tries again every 10 minutes, because a hub without this route answers 401 as well. On 410 `hub_moved` it stops until reporting is switched on again. After any other failure it waits 2 seconds, then longer each time, up to 60.
+
+A report carries no message text, prompt text, transcript content, command lines or environment, but a `title` may quote a conversation. The hub keeps the latest report in memory only. Its database holds the host's id, label, credential hash, times of creation and revocation, and last report time, saved at most once a minute. After 90 seconds without a report the host is offline and its sessions are dropped.
 
 #### Hub-owned Add agent kinds (2026-11-07)
 
@@ -448,6 +501,8 @@ in section 2.12 is unchanged.
 | `GET /v1/admin/threads/{id}` | none | `{now, row: ThreadRow, files, open_approvals}` |
 | `GET /v1/admin/threads/{id}/deliveries` | `after=<msg_id>`, `limit` | `{recipients, rows, next_after}`: the per-message delivery matrix |
 | `GET /v1/admin/peers` | none | `{peers: [PeerRow…]}` |
+| `GET /v1/admin/hosts` | none | `{now, hosts: [Host…]}`, by label; revoked hosts are left out |
+| `GET /v1/admin/hosts/{id}` | none | `{now, host: Host}`; unknown or revoked 404 `unknown_host` |
 | `GET /v1/admin/loop-cuts` | `hours` | `{since, hours, total, by_reason, recent}` |
 | `GET /v1/admin/delivery-health` | none | `{blocked, failed}` |
 | `GET /v1/admin/route-stats` | exactly one `id` | `{subject, window, retained_deliveries, routes}`; [route statistics](#route-statistics-2026-11-09) below |
@@ -463,6 +518,13 @@ are the delivery and message ids for the next page, respectively, or `null` at
 the end. `hours` is an integer from 1 through 168, default 24. Invalid `limit`,
 `before`, `participant`, `exclude_participant` or `hours` returns 422 `invalid_value` with
 `details.field` naming the parameter, before the view is read.
+
+`Host` is `{host_id, label, online, created_at, last_seen, received_at, version,
+total, sessions}` (§2.12). `online` means a report in the last 90 seconds, decided
+when the host is read. An offline host has `received_at: null`, `version: ""`,
+`total: 0` and `sessions: []`; `last_seen` is null before the first report. `now`
+is the hub's clock just before the hosts were read: of two answers, keep the one
+with the later `now`.
 
 `archived` is exactly `true` or `false`; absent includes both states, and any
 other value (including empty) is 422 `invalid_value`. `q` is a title substring,
@@ -578,18 +640,22 @@ string nor null invalidates nothing.
 
 `GET /v1/admin/activity` is an operator-only SSE stream (same headers and
 `: hb` heartbeat cadence as section 2.3) of committed thread activity, for
-views of threads the operator is not in, which no Event reaches. It is
-ephemeral and lossy: nothing is stored or replayed, frames carry no `id`,
-and `Last-Event-ID` is ignored. Frames, after `retry: 3000`:
+views of threads the operator is not in, and of changed hosts (§2.12). No
+Event reaches either. It is ephemeral and lossy: nothing is stored or
+replayed, frames carry no `id`, and `Last-Event-ID` is ignored. Frames, after
+`retry: 3000`:
 
 - `event: ready`, `data: {}`: the stream is subscribed. Clients refetch the
-  thread lists they show, then apply later frames.
+  thread lists and hosts they show, then apply later frames.
 - `event: message`, `data: {thread_id, message_id, sender, kind, at}`: a
   Message was stored (a send, or the hub's approval-expiry notice), published
   after its transaction commits. `sender` is a peer id (or `hub`); `at` is the
   message's `created_at`. Metadata only: never a body or a title.
 - `event: thread`, `data: {thread_id, at}`: thread metadata changed (a
   rename); clients re-read that thread's row.
+- `event: host`, `data: {host_id, at}`: a machine's report changed something
+  other than times, or the machine went offline or was revoked; clients re-read
+  that host. Never a title, a path or a label.
 - `event: resync`, `data: {}`: this subscriber fell behind (each holds 64
   frames) and frames were dropped. Clients refetch, as on `ready`.
 - `event: hub_restarting`, `retry: N`,
@@ -661,7 +727,7 @@ Repeated attachment, re-cover, replacement, explicit retry/recovery and later ha
 
 **Separate retained-delivery evidence.** `peer_ids` is the selected peer alone; for a peer-owned route, its owner plus current peers whose `route_id` matches; for a principal-owned route, current peers whose `route_id` matches; for a subscription, its peer. `total` counts currently retained Delivery rows for these peers with `since <= updated_at <= until`, once per delivery, with **no 1000-row cap**. `with_push_evidence` counts those with `attempt > 0` or a retained in-window observation for that delivery across **any** route/subscription, before per-route sample limiting. `accepted_without_push_evidence` counts currently accepted rows with neither evidence; other rows need not fall in either subgroup. Empty context gives zero counts. These are not deliveries exclusively through the selected route, or pushed/pulled traffic totals: a claim can supply evidence without a POST, telemetry loss/pruning can remove evidence, and an ack/receipt can update an old delivery into the cohort. `updated_at` is not send time or immutable acceptance time. History retention can reduce this context independently of attempt samples; telemetry adds no history pins.
 
-**Retention, isolation and privacy.** A successful telemetry insert and pruning of that same route to the newest 1000 at/after the write-time seven-day cutoff commit atomically. Physical pruning happens **only on insert**: no periodic/global cleanup or total database bound; idle/deleted-route rows can remain physically older while reads hide them. There is no reconstruction from old claims/logs/receipts or durable all-time counter. Telemetry runs best effort in a separate transaction after the existing outcome/settlement path returns, including actual-call stale/error/shutdown branches. Its detached one-second deadline is a bounded target, not a proven universal wall-clock SLA or zero-contention guarantee. A failed write cannot roll back acceptance/settlement or cause accepted work to retry. Crashes/store failures, and a hub stop that has less than 3 s left, may lose observations; retries/replays may add them. Neither exactly-once telemetry nor complete seven-day traffic is promised.
+**Retention, isolation and privacy.** A successful telemetry insert and pruning of that same route to the newest 1000 at/after the write-time seven-day cutoff commit atomically. Physical pruning happens **only on insert**: no periodic/global cleanup or total database bound; idle/deleted-route rows can remain physically older while reads hide them. There is no reconstruction from old claims/logs/receipts or durable all-time counter. Telemetry runs best effort in a separate transaction after the existing outcome/settlement path returns, including actual-call stale/error/shutdown branches. Its detached deadline (10 s, most of it for the wait behind the hub's other writes, and at most 1 s once the hub stops) is a bounded target, not a proven universal wall-clock SLA or zero-contention guarantee. A failed write cannot roll back acceptance/settlement or cause accepted work to retry. Crashes/store failures, and a hub stop that has less than 3 s left, may lose observations; retries/replays may add them. Neither exactly-once telemetry nor complete seven-day traffic is promised.
 
 `last_error` uses only this closed enumeration: status classes `http_3xx`, `http_4xx`, `http_408`, `http_409`, `http_410`, `http_413`, `http_429`, `http_5xx`, `http_status`; Grok classes `routine_auth`, `routine_rate_limited`, `routine_not_started`; network classes `redirect_refused`, `private_address`, `scheme_refused`, `userinfo_refused`, `invalid_url`, `canceled`, `timeout`, `dns_error`, `tls_error`, `connection_refused`, `connection_reset`, `connection_closed`, `network_error`, `request_failed`. Special status classes precede ranges; unrecognized network reasons become `request_failed`. No payload/response content, headers, key, URL/routine identifier, arbitrary remote/network error text or SQL/driver text enters statistics; hostname/current owner metadata are the only endpoint attribution above (§§12,14). No UI or transport behavior is added by this read contract.
 
@@ -1160,6 +1226,7 @@ When R2 transfers are installed, auto-spilled full message text and raw source w
 | Dots `/mcp` | OAuth 2.1 PKCE access token of the bound ChatGPT principal |
 | Grok Bot | Hosted OAuth `/mcp` by default; alternatively webhook plus its own verified CLI bearer profile (`skip_mcp`), one mode per bot (§4.5) |
 | Dots event push | The `whsec_` ChatGPT supplies at `events/subscribe` |
+| `POST /v1/hosts/report` | Per-machine host secret; every other route refuses it (§2.12) |
 | Admin | Operator credential |
 
 - **Local Codex setup and maintenance.** Enrollment from a supported root records its exact host-provided conversation before redeeming the invitation, saves credentials, and reconciles project hooks, the matching embedded standalone connector/private CLI, and an exact-thread binding. A partial result reports credentials saved/setup pending; `vecnet repair` resumes saved intent without token redemption. Readiness still requires a fresh, live, generation-matching connector observation, never installation or inventory alone. The per-user private project inventory tracks ordinary use and applied artifact paths/version/hash separately from the observed CLI; it contains no credentials or message content and grants no delivery authority. First ordinary use after an upgrade to a newer release schedules bounded background maintenance across registered managed paths, including other projects and user settings; any other version change needs an explicit `vecnet repair`. Missing paths remain deferred; custom hooks, trust and recovery state survive. Upgrades cannot transfer owners or renew expired bindings. `projects list` inspects and `projects forget PATH` removes inventory only. Empty obsolete bindings may be archived only after proving old services/processes are retired; active or unresolved owners remain an explicit conflict. Unsupported hosts retain manual inbox access; Node >=22.18, Linux user systemd or Windows per-user Task Scheduler, and a supported exact-root app-server bridge are required for managed activation.
@@ -1167,9 +1234,9 @@ When R2 transfers are installed, auto-spilled full message text and raw source w
 - **Dots never hold a vecnet secret** [T11]. The hub enforces this (section 2.12), and a link code revokes any peer credential or enrolment token left on the dot from before it did.
 - **CLI profiles:** `~/.config/vecnet/config.toml` holds named profiles, each a hub URL plus a peer, principal or operator credential; `--net` selects; `--as <peer>` picks a principal's peer [T17]. One peer per long-lived agent identity; sessions reuse that identity's stored credential [T17].
 - **Send scopes:** default allow-all among enrolled peers and teams; per-peer allow/deny lists set by the operator; ad hoc group creation respects the same scopes [T11]. Scopes gate sends and group creation only: every peer MAY read the directory, and thread history is readable by participants only [R24] (and by the operator, section 2.8). A send to a team or group is checked per member as if each were addressed directly: a deny on the group or on any member refuses the whole send (403 `scope_denied`, `details.recipient` the member, `details.via` the group); under allow-list scopes each member must be allowed unless the group or team itself is. Group membership is not required to address a group.
-- **Audit:** append-only table of actor (the sending peer id; `operator` for an admin action taken with the operator credential; `hub` for a hub-initiated action; the principal's `prn_` id for a principal's own peer provisioning, §18.4), action (`send`, `ack`, `enrol`, `enrol_reissue`, `enrol_revoke`, `rotate`, group create/change, `purge`, scope change, `event_subscribe` with the callback host only, `subscription_pause`, `subscription_resume` with the reason of the pause it lifted, `subscription_remove`, `oauth_token_reuse`), target ids, timestamp [T11]; loop cuts are also audited [T16].
+- **Audit:** append-only table of actor (the sending peer id; `operator` for an admin action taken with the operator credential; `hub` for a hub-initiated action; the principal's `prn_` id for a principal's own peer provisioning, §18.4), action (`send`, `ack`, `enrol`, `enrol_reissue`, `enrol_revoke`, `rotate`, group create/change, `purge`, scope change, `event_subscribe` with the callback host only, `subscription_pause`, `subscription_resume` with the reason of the pause it lifted, `subscription_remove`, `oauth_token_reuse`, `host_invite`, `host_enrol` with the label and the new `host_` id as actor, `host_revoke`), target ids, timestamp [T11]; loop cuts are also audited [T16].
 - **Logging:** Message bodies and secrets MUST NOT enter logs or audit rows; redaction lives in the logger [T11]. MCP transport diagnostics log each parsed `initialize` and other requests with an allowed foreign Origin at INFO, and Origin/version/session/Accept refusals at WARN, using only client name/version (64 runes each), requested and negotiated protocol versions, Origin presence and normalized foreign origin (100 runes), Accept (100 runes), session-id presence, caller kind and authenticated peer id. They omit Authorization, cookies, bodies and session id values; Origin checks still precede authentication.
-- **Secrets at rest:** bearer, principal, operator and enrolment secrets are stored only as SHA-256 hashes. Signing keys (route and notify `whsec_`, the blob-token `hub_key`) must be usable for HMAC and so are stored in plaintext, protected by the 0700 data directory. Before opening `hub.db` the hub clears group and other permission bits on an existing data directory (a volume mount is often 0755), and refuses to start when it cannot.
+- **Secrets at rest:** bearer, principal, operator, enrolment and host secrets and host invites are stored only as SHA-256 hashes. Signing keys (route and notify `whsec_`, the blob-token `hub_key`) must be usable for HMAC and so are stored in plaintext, protected by the 0700 data directory. Before opening `hub.db` the hub clears group and other permission bits on an existing data directory (a volume mount is often 0755), and refuses to start when it cannot.
 
 ---
 
@@ -1272,10 +1339,10 @@ Setup is advisory, not authority: the user's pasted prompt grants only its state
 ### 13.7 `vecnet` CLI [T17, ADR1]
 
 - [ ] Single static Go binary per OS/arch.
-- [ ] Commands: `send <peer|group> "text" [--thread] [--reply-to] [--wake|--wake-idle|--hold] [--attach FILE]`, `reply <message_id> "text"`, `react <message_id> <emoji|name> [--remove] [--wake|--wake-idle|--hold]` (§17.6), `inbox [--since CURSOR] [--ack] [--limit N] [--include-sender-chain] [--no-display-proof]`, `blob get SHA [--blob-id ID] --out PATH [--json]`, `ack <cursor>`, `watch [--for-monitor] [--once]`, `hook [--event user-prompt|post-tool|session-start] [--auto-ack] [--mcp NAME]`, `hook --client agy [--profile P] [--event session-start|pre-invocation] [--mcp NAME]` (the Antigravity hook: `{}` or one `injectSteps` `systemMessage`, never `userMessage`; see the [agy connector guide](connectors/agy.md)), `hook --client pi [--profile P]` (the pi extension hook: a JSON payload on stdin, `{"additionalContext": …}` or nothing on stdout; see the [pi connector guide](connectors/pi.md)), `hook install [--client claude|codex|agy|pi] [--write] [--settings PATH] [--mcp]` (`--mcp` with `--client claude` or `agy`; `--client agy` writes `<git top-level>/.agents/hooks.json` and, with `--mcp`, `.agents/mcp_config.json` per worktree; `--client pi [--global]` writes the extension `.pi/extensions/vecnet-P.ts`), `hook rebind [--profile P]` (§13.9), `mcp` (the stdio relay below), `threads`, `thread <id> [--after MESSAGE_ID]`, `peers`, `groups create|add|list`, `presence set <state>`, `presence subscribe <all|teams|none>`; admin `principal add|limits|scope|list` (§18.4), `peer add [--principal]|invite|move|link|rotate|scope`, `guide` (the agent manual; no config needed), `source add`, `route add|verify|list|rotate|update|remove|stats` (§§2.12–2.13; `route list [--json]`, `route rotate <route_id> --key-file PATH`, `route update <route_id> [--url URL] [--key-file PATH] [--grokbot-transport delivery_v1|recipient_drain_v1]`, `route remove <route_id>`), `dead-letters list|retry|discard` [R08, R10, R15, R22].
+- [ ] Commands: `send <peer|group> "text" [--thread] [--reply-to] [--wake|--wake-idle|--hold] [--attach FILE]`, `reply <message_id> "text"`, `react <message_id> <emoji|name> [--remove] [--wake|--wake-idle|--hold]` (§17.6), `inbox [--since CURSOR] [--ack] [--limit N] [--include-sender-chain] [--no-display-proof]`, `blob get SHA [--blob-id ID] --out PATH [--json]`, `ack <cursor>`, `watch [--for-monitor] [--once]`, `hook [--event user-prompt|post-tool|session-start] [--auto-ack] [--mcp NAME]`, `hook --client agy [--profile P] [--event session-start|pre-invocation] [--mcp NAME]` (the Antigravity hook: `{}` or one `injectSteps` `systemMessage`, never `userMessage`; see the [agy connector guide](connectors/agy.md)), `hook --client pi [--profile P]` (the pi extension hook: a JSON payload on stdin, `{"additionalContext": …}` or nothing on stdout; see the [pi connector guide](connectors/pi.md)), `hook install [--client claude|codex|agy|pi] [--write] [--settings PATH] [--mcp]` (`--mcp` with `--client claude` or `agy`; `--client agy` writes `<git top-level>/.agents/hooks.json` and, with `--mcp`, `.agents/mcp_config.json` per worktree; `--client pi [--global]` writes the extension `.pi/extensions/vecnet-P.ts`), `hook rebind [--profile P]` (§13.9), `mcp` (the stdio relay below), `threads`, `thread <id> [--after MESSAGE_ID]`, `peers`, `groups create|add|list`, `presence set <state>`, `presence subscribe <all|teams|none>`; admin `principal add|limits|scope|list` (§18.4), `peer add [--principal]|invite|move|link|rotate|scope`, `host invite [--ttl] [--copy]|list|revoke <host_id>` (§2.12), `guide` (the agent manual; no config needed), `source add`, `route add|verify|list|rotate|update|remove|stats` (§§2.12–2.13; `route list [--json]`, `route rotate <route_id> --key-file PATH`, `route update <route_id> [--url URL] [--key-file PATH] [--grokbot-transport delivery_v1|recipient_drain_v1]`, `route remove <route_id>`), `dead-letters list|retry|discard` [R08, R10, R15, R22].
 - [ ] **Route statistics (2026-11-09).** `vecnet --net P route stats <peer_id|route_id|sub_id> [--json]` uses the selected profile and the operator-only [§2.13 contract](#route-statistics-2026-11-09). Exactly one positional selector makes one encoded stats GET; missing/extra selectors are local usage errors before helper client selection. Existing startup/identity requests may still occur. Global `--json` works before or after the verb, before an option terminator; `route -- stats ID` and `route stats -- ID` preserve literal arguments after `--`. Global `--as` adds no query parameter or authority. JSON preserves every shared DTO field/null/empty array; human output labels the newest-1000-per-route/168h sample, shared route-wide data and separate retained-delivery evidence, shows current owner/hostname and last fields, and uses `-` for null while preserving measured zero. Errors retain existing exit classes with fixed sanitized messages, excluding selectors, remote text, URLs and credentials. This read adds no configuration/authentication flow or UI.
 - [ ] **Hub notices and identity (2026-11-05).** `profile show | pin [--accept FP] | repoint URL [--force] | follow` inspects and pins the profile's hub key and verifies a new hub URL before switching (§21.5). Admin `notice post --kind maintenance|restart|moving --message TEXT [--at TIME] [--new-url URL] [--expires DUR|TIME]`, `notice list` and `notice clear ID | --kind K` (§21.2). `notice list` works with any credential; `post` and `clear` refuse a non-operator credential locally, without calling the admin endpoints. `--expires` takes a Go duration (`6h`) or a wire timestamp; `notice post` and `notice list` print `<notice_id> <text>`, the text built as for the `hub_notice` monitor line, carried whole and never cut (2026-12-20, issue #108): the hub caps the message at 1024 bytes but a moving notice's `new_url` only at the 256 KiB request cap, so a valid notice can be a wide line, and no recovery command exists once the notice is cleared, replaced or expired — `notice list` is active-only — so a cut could not be honestly marked.
-- [ ] **Profile selection and bare runs (2026-11-04).** A profile is named by `--net` (hook: `--profile`), else `VECNET_PROFILE`. A run naming neither is *bare*; the config's legacy `default` key no longer selects anything, and enrol never writes it. A config whose `default` names a profile holding a `vn_operator_` credential is refused for every hub command, with the fix (`operator_profile = "<that name>"`).
+- [ ] **Profile selection and bare runs (2026-11-04).** A profile is named by `--net` (hook: `--profile`), else `VECNET_PROFILE`. An empty `--net` (an unset shell variable) is a usage error, not a bare run. A run naming neither is *bare*; the config's legacy `default` key no longer selects anything, and enrol never writes it. A config whose `default` names a profile holding a `vn_operator_` credential is refused for every hub command, with the fix (`operator_profile = "<that name>"`).
   - Agent detection is a pure function of the environment and the terminals: `VECNET_AGENT=1` means agent and wins over `VECNET_HUMAN=1`, which means human; otherwise any non-empty agent marker (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`, `CODEX_THREAD_ID`, `CODEX_CI`, `CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`, `PI_CODING_AGENT`, `OPENCODE`, `CURSOR_AGENT`, `GEMINI_CLI`, `ANTIGRAVITY_AGENT`, `GROK_AGENT`, `MUSE_THREAD_ID`, `MUSE_TOOL_USE_ID`, `AUGMENT_AGENT`, `GOOSE_TERMINAL`, `AGENT`; sources in docs/OPERATOR.md), or stdin or stdout not being a terminal, means agent. It is a guard against mistakes, not a security boundary.
   - A bare run by an agent exits 1 before any request, telling it to pass `--net <profile>`.
   - A bare run by a human uses the profile named by the config's `operator_profile`; it must exist and hold a `vn_operator_` credential, or the run exits 1 before any request.
@@ -1433,7 +1500,7 @@ Normative for peers of kind `launcher` (§18.1) and for requesters that talk to 
 | `failed` | Refused, or the session failed | `{error, reason?, details?}` (codes below) |
 | `cancelled` | The requester cancelled (§5.6), or the requester was retired | `{branch, head_sha, workspace_kept}`, or `{reason: "requester_retired"}` |
 
-`failed` `error` codes: `policy_denied` (with `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon`), `cap_reached` (`details {limit, running, open}`, `limit` naming the cap), `backend_unhealthy`, `backend_error` (with `settled_orphan: true` when a half-started session was found and settled), `invalid_input`, `unsupported`, `session_exited` (a non-resumable process ended), `expired`, and `outcome_unknown` (a session lost across a restart; the launcher never relaunches). The job stays `running` for the session's whole life; per-turn state travels in reply metadata.
+`failed` `error` codes: `policy_denied` (with `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon`), `cap_reached` (`details {limit, running, open}`, `limit` naming the cap), `backend_unhealthy`, `backend_error` (with `settled_orphan: true` when a half-started session was found and settled), `directory_unavailable` (the launcher does not know the requester yet and could not read `GET /v1/peers`; nothing was started, send a new launch later), `invalid_input`, `unsupported`, `session_exited` (a non-resumable process ended), `expired`, and `outcome_unknown` (a session lost across a restart; the launcher never relaunches). The job stays `running` for the session's whole life; per-turn state travels in reply metadata.
 - [ ] Cancel is §5.6's path: the requester posts `job_status {state: "cancelled"}`; the launcher interrupts, settles and reports `cancelled`. The requester's `sequence` is not the job's (§5.6).
 
 **Who is relayed.**
@@ -1452,7 +1519,7 @@ Question answers, approval responses and controls are never relayed as turn inpu
 
 **Turn replies.**
 - [ ] One reply per finished turn, `in_reply_to` the launch message, to the thread's default recipients, with priority `input.reply_priority`.
-- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`. Progress is not posted.
+- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`, or, when the upload failed, `[truncated: N bytes; the full text could not be attached]` and no attachment. Progress is not posted.
 - [ ] `metadata`: `launch.turn` (`completed`, `interrupted`, `failed`, `refused` or `max_tokens`), `launch.turn_id`, `launch.job_id`, and `launch.consumed`, the `msg_` ids the turn consumed, at most 100, with `launch.consumed_truncated: N` when more. A backend that sees only the final text marks it `launch.final_text: "best_effort"`.
 
 **Receipts.** `processed` for every Delivery a finished turn consumed, for a question answer or decision the launcher consumed, and (with a note) for messages it does not relay; `failed` with note `session_ended` for a message to an ended session and for inputs still pending when a session ends, or with note `unconfirmed` for an input that the launcher could not confirm to have reached the agent. The launcher drops `receipt`, `presence` and other non-`delivery` Events before waking anything (§13.1).
@@ -1545,6 +1612,7 @@ Further reason codes, introduced by the core-hub implementation plan (2026-11-01
 - `no_recipients` (422): the recipients (or a thread's defaulted participants) resolve to no peer besides the sender.
 - `not_found` (404): an unknown route, or an unknown peer, dead letter, group or other object named in a path.
 - `internal` (500): an unexpected hub failure; the message carries no detail.
+- `storage_busy` (503): the hub's database was busy for so long that a write could not start: up to 10 s behind the hub's other writes, or 5 s for a lock that another process holds. `details.retry_after_seconds`, plus `Retry-After`. That write stored nothing, but a request that writes several times can have stored an earlier one, so send the same request again; with the same `idempotency_key` a send is then stored once. An MCP tool answers it as a tool error with the same code and details.
 
 Further reason codes, introduced by the connectors implementation plan (2026-11-01).
 
@@ -1810,7 +1878,7 @@ The hub may be reachable from the whole internet (Fly, `docs/DEPLOY.md`). Invita
 **Format.** A link code is 12 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (31 symbols, no `I L O 0 1`): 31^12, about 2^59.4. The hub shows it in groups of four joined by `-`, as `ABCD-EFGH-JKMN`. When it is typed back, case, hyphens and whitespace are ignored. Only the SHA-256 of the 12 characters, ungrouped, is stored. It is valid for 10 minutes and usable once (section 4.5).
 
 **Failure budget.** Each link code refused on the consent form (`POST /oauth/authorize` with a non-empty `link_code` and no valid consent cookie) counts against one hub-wide budget: **20 refusals within 10 minutes**, across all clients. The refusal that spends the budget:
-1. burns every live link code issued so far (marks it used), in one transaction with its audit row, before it answers. If that write fails, for example because the database stays locked for 5 s, the hub refuses those codes from memory instead, until it restarts; the log then has the error, and the audit rows of this refusal and of the lockout are missing;
+1. burns every live link code issued so far (marks it used), in one transaction with its audit row, before it answers. If that write fails, for example because the database stays busy (`storage_busy`, section 15), the hub refuses those codes from memory instead, until it restarts; the log then has the error, and the audit rows of this refusal and of the lockout are missing;
 2. starts a **lockout of 10 minutes**, during which every `POST /oauth/authorize` without a valid consent cookie is answered **429** with `Retry-After` and the consent form saying that every link code was cancelled. Codes are not looked up during a lockout, not even the right one.
 
 Issuing a new code (`POST /v1/admin/dot-links`) ends the lockout and resets the count. A returning principal with a valid consent cookie is never locked out. The count and the lockout are in memory; a restart forgets them, and burned codes stay burned.
@@ -1829,15 +1897,15 @@ Codes typed during a lockout are refused unread and not audited; the per-client 
 
 | Request | Cost |
 |---|---|
-| `POST /v1/enrol`, `POST /oauth/register`, `GET`/`POST /oauth/authorize`, `POST /oauth/token` | one token each |
+| `POST /v1/enrol`, `POST /v1/hosts/enrol`, `POST /oauth/register`, `GET`/`POST /oauth/authorize`, `POST /oauth/token` | one token each |
 | `GET /v1/hub/identity?challenge=` (2026-11-05, §21.1): each signature costs the hub an Ed25519 sign | one token each; without `challenge` the metadata is free |
-| `/v1/ingress/{src}` (401, 403, 404), `GET /v1/blobs/{sha}?t=` (401, 403, 404), `/mcp` (401) | one token per failure; a client with none left is refused before the handler, except an `/mcp` request that carries `Authorization` |
+| `/v1/ingress/{src}` (401, 403, 404), `GET /v1/blobs/{sha}?t=` (401, 403, 404), `/mcp` (401), `POST /v1/hosts/report` (401) | one token per failure; a client with none left is refused before the handler, except an `/mcp` request or a host report that carries `Authorization` |
 | Any other path with a bearer that does not resolve | one token per 401; with none left, 429 instead of the 401 |
 | A credential that resolves; `/healthz`, `/ui`, `/.well-known/*`, `/oauth/consent.css` | free |
 
 So a good credential is never limited by this, even from an address that a broken client has drained. A refused request gets **429 `client_rate_limited`** with `Retry-After` (whole seconds, at least 1) and `details.retry_after_seconds`. The consent form's lockout (20.1) is a separate, HTML 429.
 
-**Read before write.** `POST /v1/enrol` refuses an unknown or spent token, and `POST /oauth/token` an unknown authorization code or refresh token, with a read **before** opening the write transaction, so junk never queues on the store's write lock. A known but spent code or refresh token still goes into the transaction, where reuse revokes its family (section 4.5).
+**Read before write.** `POST /v1/enrol` and `POST /v1/hosts/enrol` refuse an unknown or spent token, and `POST /oauth/token` an unknown authorization code or refresh token, with a read **before** opening the write transaction, so junk never queues on the store's write lock. A known but spent code or refresh token still goes into the transaction, where reuse revokes its family (section 4.5).
 
 ### 20.3 Timeouts, connections and HSTS
 
@@ -1964,7 +2032,7 @@ These are the `vecnet` CLI's rules (§13.7). Other clients that follow moves MUS
 
 **The pin.** A profile's pin is its `hub_pubkey` in `config.toml`, written by `enrol` from the enrol answer (§2.12) or by an explicit `profile pin`, `repoint` or a verified follow. A profile without one is pinned in a sidecar, `<config dir>/state/pins.json` (directory 0700), keyed by profile name: `{Hub, Pubkey, PinnedAt, How, TofuTriedAt?, LastMove?}`, `How` being `tofu`, `accept`, `rotation` or `follow` (every profile a follow rewrote). A sidecar record counts only while its `Hub` equals the profile's normalised hub. A config pin wins over the sidecar. The CLI never rewrites `config.toml` just to record a pin.
 
-**Trust on first use.** The first non-hook command on an unpinned profile makes one public `GET /v1/hub/identity?challenge=` (2 s budget) and requires `public_url` to equal the profile's normalised hub and the challenge to verify; success records `How: tofu`. A failure records `TofuTriedAt`, is retried after 24 hours, and never blocks the command. `vecnet mcp` pins only after its request-free startup refusals. `vecnet hook` never pins, follows or rewrites anything, so it keeps its time budget.
+**Trust on first use.** The first non-hook command on an unpinned profile makes one public `GET /v1/hub/identity?challenge=` (2 s budget) and requires `public_url` to equal the profile's normalised hub and the challenge to verify; success records `How: tofu`. A failure records `TofuTriedAt`, is retried after 24 hours, and never blocks the command. Nothing is recorded for a hub that the profile has left meanwhile, so the record of a move stays. `vecnet mcp` pins only after its request-free startup refusals. `vecnet hook` never pins, follows or rewrites anything, so it keeps its time budget.
 
 **When the key is checked.**
 - At first use, as above.
@@ -1988,9 +2056,15 @@ A profile on an alias of the hub's `public_url` never follows (check 1 below): r
 4. its `issued_at` is later than the last move this profile followed (`LastMove.IssuedAt`), so a replayed notice is refused;
 5. `new_url` serves an identity whose `public_url` equals `new_url`, which signs a fresh client challenge, with a key equal to the pin or endorsed by it one generation back.
 
-Any failure is exit 1 `relocation_unverified` with the reason.
+Any failure is exit 1 `relocation_unverified` with the reason, unless another vecnet process has made the same move meanwhile. Several commands and watches can meet one move together, and only one of them can make it; the others go on at the new hub without following again. A command or a `watch` takes the move over only when, read together under the pins lock:
+- the profile's `hub` equals the notice's `new_url` and its `secret` is the one it used so far;
+- `LastMove` names that notice (`NoticeID`) with the same `From` and `To`;
+- the sidecar record belongs to that hub, its `Pubkey` is set, and neither the profile's `hub_pubkey` nor the pin known before, from the config or the sidecar, differs from it;
+- the notice's `sig` verifies against that `Pubkey`.
 
-**Config edits.** A follow rewrites `hub` and `hub_pubkey` in every profile whose normalised hub is the old hub and whose effective pin is the verified pin, and no other profile. The edit is line-level: comments, order and unknown keys survive. It refuses multi-line strings, duplicate tables or keys and implicit profile tables, re-decodes the result and compares it with the intended change before an atomic replace, and first writes the original to `config.toml.bak`. It runs under the config and pins locks, and is refused (retry the command) when either changed during verification. The sidecar records `LastMove {From, To, NoticeID, IssuedAt}`. The CLI prints `profile <P> now uses <url> (key <fingerprint> verified)`.
+A `watch` that finds the profile moved when it reconnects has no notice yet and applies the other conditions. A command that runs again after a move is refused (retry the command) when the profile's credential has changed since its first attempt, so that it never acts as another peer.
+
+**Config edits.** A follow rewrites `hub` and `hub_pubkey` in every profile whose normalised hub is the old hub and whose effective pin is the verified pin, and no other profile. The edit is line-level: comments, order and unknown keys survive. It refuses multi-line strings, duplicate tables or keys and implicit profile tables, re-decodes the result and compares it with the intended change before an atomic replace, and first writes the original to `config.toml.bak`. When `config.toml` is a symbolic link, the real file is edited, with the backup and the lock beside it, and the link stays. It runs under the config and pins locks, and is refused (retry the command) when the profile it was started for, or its sidecar record, changed during verification other than by the same move. It is refused in the same way when another vecnet process keeps the config lock for more than 2 s, as an enrolment does while it waits for the hub. Another profile that changed meanwhile stays as it is and follows when it is used; one that was added is no obstacle. The sidecar records `LastMove {From, To, NoticeID, IssuedAt}`. The CLI prints `profile <P> now uses <url> (key <fingerprint> verified)`.
 
 **Manual commands.** `profile show` prints the profile, hub, pin fingerprint and how it was pinned, and the last move. `profile pin` verifies the hub with no pin and records its key; if a different key was pinned it refuses with `hub_identity_changed` unless `--accept` equals the served fingerprint (an `--accept` that does not match is also `hub_identity_changed`). `profile repoint URL` needs a pin, verifies `URL` as step 5 above, then rewrites `hub`; `--force` skips verification and drops the pin, so the next command pins by first use.
 

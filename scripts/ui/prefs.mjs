@@ -114,7 +114,7 @@ try {
     await page.locator('#conn.live').waitFor();
     // Nav: Settings sits between Dashboard and Add agent.
     const navIds = await page.locator('nav.side > .nav').first().locator(':scope > a, :scope > button').evaluateAll(els => els.map(e => e.id));
-    assert(navIds.join() === 'nav-inbox,nav-new,nav-dash,nav-threads,nav-peers,nav-settings,nav-add', `sidebar nav ${navIds}`);
+    assert(navIds.join() === 'nav-inbox,nav-new,nav-dash,nav-threads,nav-peers,nav-hosts,nav-settings,nav-add', `sidebar nav ${navIds}`);
     // Appearance is set before first paint; dark here.
     assert(await page.evaluate(() => document.documentElement.dataset.theme) === 'dark', 'theme not set on <html>');
 
@@ -273,6 +273,32 @@ try {
     await page.locator('dialog.st-cf[open]').waitFor();
     for (const [size, vp] of Object.entries(SIZES)) { await page.setViewportSize(vp); await shot(`prefs-policy-confirm-${size}`); }
     await page.setViewportSize(SIZES.desk);
+    // Add agent is opened while a preview is on its way, so the confirmation
+    // opens over that dialog. A toast belongs on top of both.
+    await page.keyboard.press('Escape');
+    await page.locator('dialog.st-cf[open]').waitFor({ state: 'detached' });
+    const releasePreview = await hold('**/v1/admin/prefs/preview');
+    const previewAsked = page.waitForRequest(r => new URL(r.url()).pathname === '/v1/admin/prefs/preview');
+    await page.locator('.st-bar [data-fk=save]').click();
+    await previewAsked;
+    await page.locator('#nav-add').click();
+    await page.locator('dialog.inv[open]').waitFor();
+    await releasePreview();
+    await page.locator('dialog.st-cf[open]').waitFor();
+    const seated = await page.evaluate(async () => {
+      (await import('./dom.js')).toast('Could not copy', true);
+      const el = document.getElementById('toast');
+      await new Promise(r => setTimeout(r, 200)); // the words follow their live region
+      await Promise.all(el.getAnimations().map(a => a.finished));
+      const r = el.getBoundingClientRect();
+      return { text: el.textContent, top: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el, focus: document.activeElement.dataset.cf };
+    });
+    assert(seated.top && seated.text === 'Could not copy' && seated.focus === 'no', `a toast is not seen over the confirmation: ${JSON.stringify(seated)}`);
+    await page.locator('dialog.st-cf [data-cf=no]').click();
+    await page.locator('dialog.st-cf[open]').waitFor({ state: 'detached' });
+    await page.keyboard.press('Escape');
+    await page.locator('dialog.inv').waitFor({ state: 'detached' });
+    await page.locator('.st-bar [data-fk=save]').click();
     await page.locator('dialog.st-cf [data-cf=ok]').click();
     await page.locator('.st-bar').waitFor({ state: 'detached' });
     assert(patches.length === before + 1 && patches.at(-1).body.confirm.length === 1, 'confirmed PATCH missing its one token');

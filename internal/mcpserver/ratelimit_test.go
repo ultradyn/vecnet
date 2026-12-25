@@ -76,3 +76,23 @@ func assertToolRateMessage(t *testing.T, env *testhub.Env, secret string, args m
 		t.Fatalf("tool text = %+v, want %q", res.Content, "rate_limited: "+want)
 	}
 }
+
+// A tool whose transaction cannot start says when to try again, instead of
+// failing the request with an internal error.
+func TestSendToolOnABusyDatabase(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "A")
+	to, _ := env.NewPeer("session", "B")
+	toolOK(t, env, secret, "vecnet_send", sendArgs("before", to, "one"), nil)
+	release := env.LockElsewhere(t)
+	res := callTool(t, env, secret, "vecnet_send", sendArgs("busy", to, "two"))
+	var e toolErrorBody
+	if err := json.Unmarshal(res.StructuredContent, &e); err != nil {
+		t.Fatalf("structuredContent %s: %v", res.StructuredContent, err)
+	}
+	if !res.IsError || e.Error.Code != "storage_busy" || e.Error.Details["retry_after_seconds"] != 1.0 {
+		t.Errorf("answer = %s", res.StructuredContent)
+	}
+	release()
+	toolOK(t, env, secret, "vecnet_send", sendArgs("busy", to, "two"), nil)
+}

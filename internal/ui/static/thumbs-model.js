@@ -13,10 +13,9 @@ export const THUMB_MAX = 10 << 20;
 export const SVG_MAX = 2 << 20;
 const SVG_TYPE = 'image/svg+xml';
 const PARALLEL = 4;
-// A fetch that never ends would hold one of those for good. Each gets the time it
-// needs when all of them share a line of 32 KiB a second, and twice as long after
-// each try that ran out of it (late), up to an hour.
-const limit = (size, late) => Math.min(3600000, (30000 + PARALLEL * size / 32.768) * 2 ** late);
+// A fetch that is stuck would hold one of those for good, so it ends after this
+// long without a byte. One that is only slow goes on.
+const SILENT = 30000;
 // The hub ends each download after 10 minutes (blobTransferTimeout). A fetch lost
 // after CUT may have met that: from then on the images come one at a time, each
 // with the whole line, and one that is cut twice stays a chip.
@@ -53,7 +52,7 @@ export function eligible(att, hosted) {
 // rasterize turns an SVG and shrink any raster image into PNG bytes. full() is
 // a URL of the image as it came (an SVG's raster), until drop() revokes it.
 export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => {} }) {
-  const entries = new Map(); // sha256 -> { state, url, blob, busy, tries, late, cuts, timer, abort }
+  const entries = new Map(); // sha256 -> { state, url, blob, busy, tries, cuts, timer, abort }
   const fulls = new Set();
   const stats = { fetches: 0, created: 0, revoked: 0 };
   let dead = false, near = [], running = 0, width = PARALLEL;
@@ -66,16 +65,17 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
     stats.revoked++;
   };
 
-  function fetchOne(sha, svg, size, e) {
+  function fetchOne(sha, svg, e) {
     const was = e.state, ctl = new AbortController(), ended = () => { clearTimeout(e.timer); e.timer = 0; };
     e.abort = () => ctl.abort();
-    e.timer = setTimeout(() => { e.late++; ctl.abort(); }, limit(size, e.late));
+    const heard = () => { if (ctl.signal.aborted) return; clearTimeout(e.timer); e.timer = setTimeout(e.abort, SILENT); };
+    heard();
     const from = Date.now();
     e.busy = true;
     running++;
     stats.fetches++;
     let p;
-    try { p = Promise.resolve(api.blob(sha, undefined, { signal: ctl.signal })); } catch (err) { p = Promise.reject(err); }
+    try { p = Promise.resolve(api.blob(sha, undefined, { signal: ctl.signal, max: svg ? SVG_MAX : THUMB_MAX, heard })); } catch (err) { p = Promise.reject(err); }
     p.finally(ended).then(async blob => {
       if (dead) return;
       if (svg) {
@@ -126,8 +126,8 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
       if (dead || running >= width) return;
       if (!eligible(att, hosted)) continue;
       let e = entries.get(att.sha256);
-      if (!e) entries.set(att.sha256, e = { state: 'loading', url: null, blob: null, busy: false, tries: 0, late: 0, cuts: 0, timer: 0, abort: null });
-      if (!e.busy && !e.timer && (e.state === 'loading' || e.state === 'retry')) fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, att.size, e);
+      if (!e) entries.set(att.sha256, e = { state: 'loading', url: null, blob: null, busy: false, tries: 0, cuts: 0, timer: 0, abort: null });
+      if (!e.busy && !e.timer && (e.state === 'loading' || e.state === 'retry')) fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, e);
     }
   }
 

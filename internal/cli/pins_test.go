@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -290,6 +291,45 @@ func TestTOFURetryAfter24Hours(t *testing.T) {
 	pub, how := a.effectivePin("p", Profile{Hub: srv.URL})
 	if pub != k.Pubkey() || how != "tofu" || calls.Load() != 1 {
 		t.Fatalf("retry %s %s %d", pub, how, calls.Load())
+	}
+}
+
+// A command that read the profile before a move and pins it after must leave the
+// record of the move: the other commands look for it.
+func TestLateFirstUsePinKeepsMove(t *testing.T) {
+	h := newMovingHubs(t)
+	cfg, err := loadConfig(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cfg.Profiles["p"]
+	before.HubPubkey = ""
+	h.follow(t)
+	h.verify = func(bool) { t.Error("asked a hub for its key") }
+	a := &app{ctx: context.Background(), getenv: h.env}
+	a.ensurePin("p", before)
+	h.followed(t)
+}
+
+// The same for a watch that proved the old hub's key before the move.
+func TestWatchLateFirstUsePinKeepsMove(t *testing.T) {
+	h := newMovingHubs(t)
+	cfg, err := loadConfig(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cfg.Profiles["p"]
+	key := before.HubPubkey
+	before.HubPubkey = ""
+	h.follow(t)
+	a := &app{ctx: context.Background(), getenv: h.env, stderr: io.Discard}
+	w := &watcher{a: a, c: newClient(h.from, before.Secret), name: "p", profile: before}
+	if err := w.savePin("p", before, h.from, "", key); err != nil {
+		t.Fatal(err)
+	}
+	h.followed(t)
+	if _, moved, err := a.movedByOther("p", before.Secret, h.from, key, &h.notice, nil); err != nil || !moved {
+		t.Fatalf("a command that lost the race finds the move: %v %v", moved, err)
 	}
 }
 

@@ -41,6 +41,7 @@ export interface Ledger {
   cursor(): string | null; setCursor(c: string): void;
   admit(row: Omit<IngressRow, "state" | "note">): boolean;                 // false: duplicate delivery_id
   queued(limit: number): IngressRow[]; finishIngress(deliveryId: string, state: "done" | "failed", note?: string): void;
+  deliveryThread(deliveryId: string): string | undefined;                   // the thread of an admitted Delivery
   createJob(row: Omit<JobRow, "statusSeq" | "terminal" | "turns" | "updatedAt" | "reattachPending" | "endedAt">): boolean; // false: job_id exists
   job(jobId: string): JobRow | undefined; jobByThread(threadId: string): JobRow | undefined;
   jobByEscalationThread(threadId: string): JobRow | undefined;
@@ -149,6 +150,7 @@ export function openLedger(path: string, clock: Clock): Ledger {
     admit: row => insert('ingress', row.deliveryId, { ...row, state: 'queued', note: null }),
     queued: limit => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit),
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
+    deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),
     job: id => get<JobRow>('jobs', id),
     jobByThread: id => rows<JobRow>('jobs', "json_extract(data, '$.threadId') = ?", [id])[0],

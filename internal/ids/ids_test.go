@@ -79,3 +79,9 @@ func TestNoticeIDPrefix(t *testing.T) {
 		t.Fatalf("Parse(%q) = %q, %v", id, p, err)
 	}
 }
+
+func TestHostID(t *testing.T) {
+	if id := ids.New(ids.Host); !strings.HasPrefix(id, "host_") || !ids.Is(ids.Host, id) {
+		t.Fatal(id)
+	}
+}

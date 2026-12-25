@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
-import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import type { Harness } from './daemon-harness.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
@@ -42,6 +44,28 @@ test('ingress: duplicate delivery admitted once; cursor saved then acked; receip
   assert.equal(await ingress.cursors.load(), 'e1.8');
   await ingress.cursors.save('e1.9');
   assert.equal(ledger.cursor(), 'e1.9');
+});
+
+test('ingress: a refused ack is tried again after 1, 2, 4 seconds and so on, at most a minute apart, with one line for each outage', async t => {
+  const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
+  t.after(() => ledger.close());
+  let refused = true, took = 0, n = 0;
+  const tries: number[] = [], acked: string[] = [];
+  const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, hub: { async ack(cursor) {
+    tries.push(clock.now()); if (took) await clock.sleep(took);
+    if (refused) throw new HubError(401, 'unauthenticated');
+    acked.push(cursor);
+  } } });
+  /** Lets s seconds pass, with a new event in each of them unless quiet. */
+  const pass = async (s: number, quiet = false) => { for (let i = 0; i < s; i++) { if (!quiet) await ingress.handler(event('presence', {}, `e1.${++n}`)); clock.advance(1000); await settle(0); } };
+  await pass(300);
+  assert.deepEqual(tries.map(at => (at - 1000) / 1000), [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]);
+  assert.deepEqual(log.entries.map(e => [e.level, e.msg]), [['warn', 'cursor ack failed; trying again after a growing wait, at most a minute']]);
+  refused = false; await pass(60, true);
+  assert.deepEqual(acked, [`e1.${n}`]); assert.equal(log.entries.length, 1);
+  // The next outage starts at a second again, counted from the end of a try that took long.
+  await pass(5); refused = true; took = 30_000; tries.length = 0; await pass(35);
+  assert.deepEqual(tries.map(at => at - tries[0]), [0, 31_000]); assert.equal(log.entries.length, 2);
 });
 
 test('launch delivery → accepted → running job_status pair; redelivery after cursor reset launches nothing new', async t => {
@@ -137,6 +161,233 @@ test('unknown sender: the directory refreshes once, then a just-created bot laun
   // A known sender does not refresh again.
   await launched(h);
   assert.equal(h.peersCalls() - before, 1);
+});
+
+const NEW_BOT = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8F';
+/** A launch from a peer that the launcher's directory does not hold yet, although the hub does. */
+function newBotLaunch(h: Harness, bot = NEW_BOT) {
+  h.hub.setPeers([
+    directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
+    directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
+    directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
+    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'session' }),
+  ]);
+  const d = launch(h.clock.now()); d.message.sender = bot;
+  return { d, jobId: d.message.metadata['vecnet.job_id'] as string };
+}
+
+for (const [status, headers, wait] of [[503, {}, 1000], [429, { 'Retry-After': '90' }, 90_000], [401, {}, 1000]] as const) {
+  test(`a launch waits out one ${status} from the directory read, then runs once`, async t => {
+    const h = await harness(t);
+    const { d, jobId } = newBotLaunch(h), before = h.peersCalls();
+    h.hub.failNext('/v1/peers', status, undefined, headers);
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory'), 'the wait');
+    assert.deepEqual(h.log.entries.find(e => e.msg === 'launch waits for the peer directory')!.meta, { jobId });
+    // Only the launch's own thread waits.
+    await launched(h);
+    h.clock.advance(wait - 1); await settle(20);
+    assert.equal(h.peersCalls() - before, 1);
+    h.clock.advance(1);
+    await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch after the wait');
+    assert.equal(h.peersCalls() - before, 2);
+    await h.push('delivery', { ...structuredClone(d), delivery_id: 'dly_01JD3Q5H2A4C6E8G0J2M4N6P9Z', attempt: 2 });
+    await settle();
+    assert.equal(h.launches(), 2); assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+    assert.equal(h.receipts().some(r => r.delivery_id === d.delivery_id), false);
+  });
+}
+
+test('a directory that stays unavailable: eight reads, then one failed job_status directory_unavailable', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h), before = h.peersCalls();
+  for (let n = 0; n < 9; n++) h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  for (let n = 1; n < 8; n++) {
+    await until(() => h.peersCalls() - before === n, `read ${n}`); await settle(20);
+    assert.equal(h.statuses(jobId).length, 0);
+    h.clock.advance(60_000);
+  }
+  await until(() => h.statuses(jobId).length > 0, 'the refusal'); await settle();
+  assert.equal(h.peersCalls() - before, 8);
+  assert.deepEqual(h.statuses(jobId).map(s => ({ seq: s.sequence, state: s.state, output: s.output })),
+    [{ seq: 1, state: 'failed', output: { error: 'directory_unavailable', reason: 'the launcher could not read the peer directory; try again later' } }]);
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch refused: peer directory unavailable').map(e => e.meta), [{ jobId, status: 503, code: 'injected' }]);
+  assert.equal(h.launches(), 0); assert.equal(h.inspect(l => l.queued(10).length), 0);
+});
+
+test('a directory read refused for good, or a Retry-After beyond ten minutes, is reported at once', async t => {
+  const h = await harness(t);
+  for (const [status, headers] of [[403, {}], [503, { 'Retry-After': '86300' }]] as const) {
+    const { d, jobId } = newBotLaunch(h);
+    h.hub.failNext('/v1/peers', status, undefined, headers);
+    await h.push('delivery', d);
+    await until(() => h.statuses(jobId).length > 0, `the refusal after ${status}`);
+    assert.equal(h.statuses(jobId)[0].state, 'failed');
+    assert.equal((h.statuses(jobId)[0].output as { error: string }).error, 'directory_unavailable');
+  }
+  assert.equal(h.launches(), 0);
+});
+
+test('a launch that expires soon is refused while its thread still takes the refusal, not after the wait the hub asks for', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h);
+  d.message.loop = { ...d.message.loop, expires_at: new Date(h.clock.now() + 8 * 60_000).toISOString() };
+  h.hub.failNext('/v1/peers', 503, undefined, { 'Retry-After': '240' }); // Past the margin of 5 minutes, within the 10 minutes of a wait.
+  await h.push('delivery', d);
+  await until(() => h.statuses(jobId).length > 0, 'the refusal');
+  assert.deepEqual(h.statuses(jobId).map(s => [s.state, (s.output as { error: string }).error]), [['failed', 'directory_unavailable']]);
+});
+
+test('a launch cancelled while it waits for the directory, on a backend that starts at once, frees its slot and is settled once', async t => {
+  const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } });
+  // The cancel meets the attach only at one point of the launch: let it take one more microtask each time.
+  let turns = 0;
+  const start = h.backend.launch.bind(h.backend);
+  h.backend.launch = async (...args) => { const handle = await start(...args); for (let n = 0; n < turns; n++) await Promise.resolve(); return handle; };
+  for (; turns < 5; turns++) {
+    const { d, jobId } = newBotLaunch(h, NEW_BOT.slice(0, -2) + '01234'[turns] + 'G'), at = `with ${turns} microtasks`;
+    h.hub.failNext('/v1/peers', 503);
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory' && e.meta!.jobId === jobId), 'the wait');
+    const cancel = message(d.message.thread_id, d.message.sender, 'cancelled');
+    cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
+    await h.push('delivery', cancel);
+    h.clock.advance(1000);
+    await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), `the cancel ${at}`); await settle(20);
+    h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false], at); assert.equal(l.counts().open, 0, at); });
+    assert.deepEqual(h.backend.sessions().filter(s => s.spec.jobId === jobId).map(s => [s.state.kind, s.settles]), [['ended', 1]], at);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state).filter(s => s !== 'running'), ['accepted', 'cancelled'], at);
+  }
+  await launched(h);
+});
+
+test('a follow-up that the launcher could not record as sent goes out by itself, once', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first');
+  await until(() => h.replies(thread).length === 1, 'first turn reply');
+  const heal = failWrites(h, 'UPDATE ON inputs', "json_extract(NEW.data, '$.state') = 'sending'");
+  const d = message(thread, REQUESTER, 'please continue');
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'input kept after a failed send'), 'the kept input');
+  heal();
+  await until(() => { h.clock.advance(1000); return h.inspect(l => l.inputs(jobId, ['sent']).length === 1); }, 'the input to be sent');
+  h.backend.finishTurn(jobId, 'answered');
+  await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+  assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  assert.equal(h.backend.sessions()[0].sent.length, 1);
+});
+
+test('a follow-up that was sent, but whose row could not be finished, gets one receipt, processed', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first');
+  await until(() => h.replies(thread).length === 1, 'first turn reply'); await settle();
+  t.after(failReads(/^INSERT INTO ingress\(.* DO UPDATE/, 1)); // The update of the row to `done`.
+  const d = message(thread, REQUESTER, 'please continue');
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update'); await settle();
+  h.inspect(l => { assert.equal(l.queued(10).length, 0); assert.deepEqual(l.inputs(jobId, ['sent']).map(i => i.deliveryId), [d.delivery_id]); });
+  h.backend.finishTurn(jobId, 'answered');
+  await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id && r.state === 'processed'), 'the receipt'); await settle();
+  assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  assert.deepEqual(h.replies(thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
+  assert.equal(h.backend.sessions()[0].sent.length, 1);
+});
+
+test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  const failed = () => h.log.entries.filter(e => e.msg === 'ingress row failed').map(e => e.meta);
+  let heal = failWrites(h, 'INSERT ON jobs');
+  const d = launch(h.clock.now()); await h.push('delivery', d);
+  await until(() => failed().length === 1, 'the failed launch'); heal();
+  heal = failWrites(h, 'INSERT ON inputs');
+  const m = message(thread, REQUESTER, 'please continue'); await h.push('delivery', m);
+  await until(() => failed().length === 2, 'the failed follow-up'); heal();
+  assert.deepEqual(failed(), [{ deliveryId: d.delivery_id, jobId: d.message.metadata['vecnet.job_id'], code: 'internal_error' }, { deliveryId: m.delivery_id, jobId, code: 'internal_error' }]);
+});
+
+test('an accepted launch that stops at a failed ledger write is logged with its job', async t => {
+  const h = await harness(t), heal = failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'launching'");
+  const d = launch(h.clock.now()); await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch failed'), 'the failed launch'); heal();
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch failed').map(e => e.meta), [{ jobId: d.message.metadata['vecnet.job_id'] }]);
+  assert.equal(h.launches(), 0);
+});
+
+test('a launch whose branch cannot be recorded is logged with its job', async t => {
+  const h = await harness(t), heal = failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'launching' AND json_extract(NEW.data, '$.branch') IS NOT NULL");
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  await until(() => { h.clock.advance(1000); return h.statuses(jobId).some(s => s.state === 'failed'); }, 'the failed status'); heal();
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch failed').map(e => e.meta), [{ jobId, backend: 'fake' }]);
+});
+
+const QUEUE = /FROM ingress WHERE json_extract\(data, '\$\.state'\) = 'queued'/;
+test('failed reads of the delivery queue do not end the dispatcher: a launch and a follow-up go through without a restart, each once', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first'); await until(() => h.replies(thread).length === 1, 'the first reply'); await settle();
+  const lines = () => h.log.entries.filter(e => /^delivery queue/.test(e.msg)).map(e => [e.level, e.msg]);
+  for (let outage = 1; outage <= 2; outage++) {
+    const heal = failReads(QUEUE, 3); t.after(heal);
+    const d = launch(h.clock.now()), m = message(thread, REQUESTER, `follow-up ${outage}`), launchedId = d.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d); await h.push('delivery', m);
+    await until(() => lines().length === 2 * outage - 1, 'the failed read');
+    for (let n = 0; n < 3; n++) { h.clock.advance(30_000); await settle(20); }
+    await until(() => h.statuses(launchedId).some(s => s.state === 'running'), 'the launch');
+    await until(() => h.backend.sessions()[0].sent.length === outage, 'the follow-up'); heal(); await settle();
+    assert.equal(h.launches(), 1 + outage); assert.equal(h.backend.sessions()[0].sent.length, outage);
+  }
+  assert.deepEqual(lines(), [1, 2].flatMap(() => [['error', 'delivery queue not read; trying again'], ['info', 'delivery queue read again']]));
+});
+
+test('while the ledger takes no write a delivery is tried again every 30 s, not without a pause, and launches once afterwards', async t => {
+  const h = await harness(t);
+  const heals = [failWrites(h, 'UPDATE ON ingress'), failWrites(h, 'INSERT ON jobs'), failWrites(h, 'INSERT ON outbox')];
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  const lines = () => h.log.entries.filter(e => /^ingress row/.test(e.msg)).map(e => e.meta!.jobId);
+  await until(() => lines().length >= 2, 'the first try'); await settle(200);
+  assert.deepEqual(lines(), [jobId, jobId], 'one try while the clock stands still');
+  h.clock.advance(30_000); await until(() => lines().length === 4, 'the second try'); await settle();
+  assert.equal(lines().length, 4); assert.equal(h.launches(), 0);
+  for (const heal of heals) heal();
+  h.clock.advance(30_000); await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch'); await settle();
+  assert.equal(h.launches(), 1); assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+});
+
+for (const [name, fail, line] of [
+  ['a failed read of the delivery queue', () => failReads(QUEUE), 'delivery queue not read; trying again'],
+  ['a failure that could not be recorded', (h: Harness) => failWrites(h, 'UPDATE ON ingress'), 'ingress row failure not recorded'],
+] as const) {
+  test(`a stop while the dispatcher waits after ${name} ends at once, and the next start launches`, async t => {
+    const h = await harness(t); await settle();
+    const heal = fail(h); t.after(() => { try { heal(); } catch { /* Healed below. */ } });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === line), 'the failure');
+    let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+    await until(() => stopped, 'the stop, without the clock moving');
+    heal(); await h.restart();
+    await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch'); await settle(); assert.equal(h.launches(), 1);
+  });
+}
+
+test('a stop while a launch waits for the directory leaves it queued; the next start launches it once', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h);
+  h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory'), 'the wait');
+  await h.daemon.stop();
+  assert.deepEqual(h.inspect(l => l.queued(10).map(r => r.deliveryId)), [d.delivery_id]);
+  assert.equal(h.statuses(jobId).length, 0); assert.equal(h.receipts().length, 0);
+  // Unavailable at the start as well: the launch waits again, for a requester nobody knows yet.
+  h.hub.failNext('/v1/peers', 503); h.hub.failNext('/v1/peers', 503);
+  await h.restart();
+  await until(() => h.log.entries.filter(e => e.msg === 'launch waits for the peer directory').length === 2, 'the wait after the restart');
+  h.clock.advance(1000);
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch');
+  assert.equal(h.launches(), 1);
 });
 
 test('requester job_status cancelled → lane.cancel → cancelled', async t => {

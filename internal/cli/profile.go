@@ -77,7 +77,14 @@ func (a *app) cmdProfile(args []string) error {
 		}
 		for i := len(notices) - 1; i >= 0; i-- {
 			if notices[i].Kind == "moving" {
-				_, err = a.follow(a.ctx, name, p, notices[i])
+				pin, _ := a.effectivePin(name, p)
+				if _, err = a.follow(a.ctx, name, p, notices[i]); err != nil {
+					// Another process can have made the same move meanwhile.
+					pause := func(d time.Duration) bool { return sleepCtx(a.ctx, d) }
+					if _, moved, _ := a.movedByOther(name, p.Secret, p.Hub, pin, &notices[i], pause); moved {
+						return nil
+					}
+				}
 				return err
 			}
 		}

@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import type { BlobRef } from '../../hub-client/src/ports.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
@@ -88,6 +89,63 @@ test('turn finished posts exactly one reply in_reply_to the launch message with 
 test('a 100 KiB final text is capped at 60 KiB with the marker and the full text attached via putBlob',async t=>{
   const s=await setup(t);await s.emit(finished('long','x'.repeat(100*1024)));const r=s.replies()[0];assert.ok(Buffer.byteLength(r.content.text)<=60*1024);assert.match(r.content.text,/\[truncated: \d+ bytes; full text attached\]$/);assert.equal(s.blobs[0].bytes.length,100*1024);assert.equal(s.blobs[0].mediaType,'text/markdown');assert.deepEqual(r.attachments,[{sha256:'a'.repeat(64),size:100*1024,media_type:'text/markdown',name:'turn-1.md'}]);
 });
+for (const [name, errors, tries, attached] of [
+  ['fails twice', [new HubError(503, 'unavailable'), new HubError(0, 'network_error')], 3, true],
+  ['keeps failing', Array.from({ length: 9 }, () => new HubError(503, 'unavailable')), 8, false],
+  ['is refused', [new HubError(401, 'unauthenticated')], 1, false],
+] as const) {
+  test(`the upload of a long turn text that ${name} is ${tries > 1 ? 'repeated' : 'not repeated'}, and the reply says whether the text is attached`, async t => {
+    const s = await setup(t), left = [...errors]; let calls = 0;
+    s.deps.hub.putBlob = async bytes => { calls++; const err = left.shift(); if (err) throw err; return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    for (let n = 0; n < 160; n++) { s.clock.advance(250); await tick(); }
+    assert.equal(calls, tries); assert.equal(s.replies().length, 1);
+    const [r] = s.replies();
+    assert.ok(Buffer.byteLength(r.content.text) <= 60 * 1024);
+    assert.equal(r.content.text.slice(r.content.text.lastIndexOf('\n[')), `\n[truncated: ${100 * 1024} bytes; ${attached ? 'full text attached' : 'the full text could not be attached'}]`);
+    assert.deepEqual(r.attachments?.map(a => a.name), attached ? ['turn-1.md'] : undefined);
+    assert.equal(/upload failed/.test(s.log.text()), !attached);
+  });
+}
+for (const [seconds, away] of [[5, new HubError(503, 'unavailable')], [15, new HubError(0, 'network_error')]] as const) {
+  test(`a long turn text is attached although the hub is away for ${seconds} s when the turn ends`, async t => {
+    const s = await setup(t), back = s.clock.now() + seconds * 1000;
+    s.deps.hub.putBlob = async bytes => { if (s.clock.now() < back) throw away; return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    for (let n = 0; n < 160; n++) { s.clock.advance(250); await tick(); }
+    assert.equal(s.replies().length, 1); assert.match(s.replies()[0].content.text, /; full text attached\]$/);
+    assert.deepEqual(s.replies()[0].attachments?.map(a => a.name), ['turn-1.md']);
+  });
+}
+test('an upload that never answers holds the reply for 60 s, tries included', async t => {
+  const s = await setup(t); let calls = 0;
+  s.deps.hub.putBlob = async (_bytes, _type, signal) => { if (++calls === 1) throw new HubError(503, 'unavailable'); await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+  s.clock.advance(1000); await tick(); assert.equal(calls, 2);
+  s.clock.advance(58_999); await tick(); assert.deepEqual(s.rows(), []);
+  s.clock.advance(1); await tick();
+  assert.equal(calls, 2); assert.equal(s.replies().length, 1);
+  assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/); assert.equal(s.replies()[0].attachments, undefined);
+});
+test('an upload that failed only after 30 s is not repeated', async t => {
+  const s = await setup(t); let calls = 0;
+  s.deps.hub.putBlob = async (_bytes, _type, signal) => { calls++; await s.clock.sleep(30_000, signal); throw new HubError(0, 'network_error'); };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 0);
+  s.clock.advance(30_000); await tick();
+  assert.equal(s.replies().length, 1);
+  s.clock.advance(60_000); await tick(); assert.equal(calls, 1);
+});
+for (const [name, upload] of [['is repeated', async () => { throw new HubError(503, 'unavailable'); }],
+  ['gets no answer', (signal?: AbortSignal) => new Promise<BlobRef>((_, reject) => signal?.addEventListener('abort', () => reject(new HubError(0, 'network_error')), { once: true }))]] as const) {
+  test(`a stop while the upload of a long turn text ${name} keeps the reply: not every backend can give the turn again`, async t => {
+    const s = await setup(t); let calls = 0;
+    s.deps.hub.putBlob = async (_bytes, _type, signal) => { calls++; return upload(signal); };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(calls, 1); assert.deepEqual(s.rows(), []);
+    await s.lane.stop(); // Ends without the clock moving.
+    assert.equal(calls, 1); assert.equal(s.replies().length, 1); assert.equal(s.ledger.job('job_one')!.turns, 1);
+    assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
+  });
+}
 test('launch.consumed over 100 ids is capped with launch.consumed_truncated',async t=>{
   const s=await setup(t);const ids=Array.from({length:103},(_,i)=>`msg_${i}`);const r=turnReply(s.job,1,finished(),ids,redactText).req;assert.deepEqual(r.metadata!['launch.consumed'],ids.slice(0,100));assert.equal(r.metadata!['launch.consumed_truncated'],3);
 });
@@ -899,4 +957,46 @@ test('idle.wrapup_turn: an idle settle first runs one wrap-up turn, then settles
 test('without idle.wrapup_turn an idle settle settles at once; the deadline never waits for a wrap-up turn',async t=>{
   const s=await setup(t);await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,0);assert.deepEqual(s.calls,['settle:wrapup']);
   const d=await setup(t,{input:{idle:{wrapup_turn:true}}});await d.lane.settle('wrapup','deadline');assert.equal(d.sends.length,0);assert.deepEqual(d.calls,['settle:wrapup']);
+});
+
+for (const [kind, times] of [['idle', 1], ['idle', 3], ['turn_running', 1], ['turn_running', 3]] as const) {
+  test(`an input whose batch could not be recorded ${times === 1 ? 'once' : 'three times'} (session ${kind}) is sent by the lane itself, and gets one receipt`, async t => {
+    const s = await setup(t, { kind }), d = s.message('follow-up'), mark = s.ledger.markInputs;
+    let left: number = times; const failedAt: number[] = [];
+    s.ledger.markInputs = (ids, patch) => { if (patch.state === 'sending' && left > 0) { left--; failedAt.push(s.clock.now()); throw new Error('disk full'); } mark(ids, patch); };
+    await assert.rejects(s.lane.handleMessage(d));
+    assert.deepEqual(s.ledger.inputs(s.job.jobId, ['buffered']).map(r => r.deliveryId), [d.delivery_id]); assert.equal(s.sends.length, 0);
+    for (let n = 0; n < 20; n++) { s.clock.advance(500); await tick(); }
+    assert.deepEqual(failedAt.map(at => at - 100), [0, 1000, 3000].slice(0, times), 'each wait is twice as long');
+    assert.deepEqual(s.sends.map(b => [b.mode, b.input.items.map(i => i.deliveryId)]), [[kind === 'idle' ? 'start' : 'steer', [d.delivery_id]]]);
+    assert.equal(s.receipts().length, 0);
+    await s.emit(finished('answered')); s.clock.advance(120_000); await tick();
+    assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+    assert.equal(s.sends.length, 1); assert.equal(s.replies().length, 1);
+  });
+}
+
+test('a turn stream that breaks after each event it delivered is read again after a second every time', async t => {
+  const s = await setup(t, { attach: false }); let reads = 0;
+  s.handle.turns = async function* () { reads++; yield { cursor: { value: String(reads) }, event: { type: 'progress', turnId: 'turn-1', summary: 'working' } }; throw new Error('stream lost'); };
+  s.lane.attach(s.handle); await tick(); assert.equal(reads, 1);
+  for (let n = 2; n <= 10; n++) { s.clock.advance(1000); await tick(); assert.equal(reads, n); }
+});
+test('a cancel ahead of the attach in the queue: the job stays ended, and the late handle is settled once', async t => {
+  const s = await setup(t, { attach: false }), cancelled = s.lane.cancel('req');
+  s.lane.attach(s.handle); await cancelled; await tick();
+  assert.deepEqual(s.calls, ['settle:cancel']);
+  const job = s.ledger.job(s.job.jobId)!;
+  assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false]);
+  assert.equal(s.ledger.counts().open, 0); assert.equal(s.ended(), 1);
+  assert.deepEqual(s.statuses().map(r => r.state), ['cancelled']);
+});
+
+test('a late handle that cannot be settled stays marked, so that the retries settle it', async t => {
+  const s = await setup(t, { attach: false }), cancelled = s.lane.cancel('req');
+  s.handle.settle = async () => { throw new Error('offline'); };
+  s.lane.attach(s.handle); await cancelled; await tick();
+  const job = s.ledger.job(s.job.jobId)!;
+  assert.deepEqual([job.state, job.reattachPending], ['ended', true]); assert.equal(s.ledger.counts().open, 0);
+  assert.ok(s.log.entries.some(e => e.msg === 'late session cleanup unavailable' && e.meta!.jobId === s.job.jobId));
 });

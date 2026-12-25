@@ -12,20 +12,22 @@ const ActivityBuffer = 64
 
 // ActivityEvent is one entry of the operator activity feed (PROTOCOL §2.13
 // "Activity feed"): metadata only, never a body or a title. Type "message"
-// carries every field; type "thread" (a thread's metadata changed) carries
-// only ThreadID and At.
+// carries every field but HostID; type "thread" (a thread's metadata changed)
+// carries only ThreadID and At; type "host" (a machine's sessions changed, or
+// it went offline or was revoked) carries only HostID and At.
 type ActivityEvent struct {
 	Type      string `json:"-"`
-	ThreadID  string `json:"thread_id"`
+	ThreadID  string `json:"thread_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
 	Sender    string `json:"sender,omitempty"`
 	Kind      string `json:"kind,omitempty"`
+	HostID    string `json:"host_id,omitempty"`
 	At        string `json:"at"`
 }
 
 // ActivityFeed is an in-memory, lossy broadcaster of committed thread
-// activity to the operator's open feeds. Nothing is stored or replayed:
-// clients refetch on connect and on resync. Publish never blocks.
+// activity and changed hosts to the operator's open feeds. Nothing is stored
+// or replayed: clients refetch on connect and on resync. Publish never blocks.
 type ActivityFeed struct {
 	mu   sync.Mutex
 	subs map[*ActivitySub]struct{}
@@ -88,4 +90,9 @@ func (f *ActivityFeed) Subscribers() int {
 // messageActivity is the feed entry for a stored message.
 func messageActivity(threadID, messageID, sender, kind, at string) ActivityEvent {
 	return ActivityEvent{Type: "message", ThreadID: threadID, MessageID: messageID, Sender: sender, Kind: kind, At: at}
+}
+
+// hostActivity is the feed entry for a host that changed.
+func hostActivity(hostID, at string) ActivityEvent {
+	return ActivityEvent{Type: "host", HostID: hostID, At: at}
 }

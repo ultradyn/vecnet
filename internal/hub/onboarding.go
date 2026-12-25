@@ -172,7 +172,7 @@ func (h *Hub) onboardTx(ctx context.Context, tx *sql.Tx, c auth.Caller, n onboar
 
 func (h *Hub) onboardReplay(ctx context.Context, c auth.Caller, n onboarding.Normalized) (onboarding.SubmitResult, error) {
 	var res onboarding.SubmitResult
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		subject, _, err := h.operatorAuthorized(ctx, tx, c)
 		if err != nil {
 			return err

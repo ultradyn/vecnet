@@ -208,7 +208,7 @@ func (s *server) adminAddPeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &envelope.SchemaError{Path: "/name", Message: "name is required"})
 		return
 	}
-	ttl, err := enrolTTL(top)
+	ttl, err := ttlField(top, "enrol_ttl_seconds")
 	if err != nil {
 		writeError(w, err)
 		return

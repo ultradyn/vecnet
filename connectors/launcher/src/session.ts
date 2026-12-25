@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HubError } from '../../hub-client/src/errors.ts';
+import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
 import { MAX_TURN_INPUT_BYTES } from './backend.ts';
@@ -8,6 +9,7 @@ import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
 import type { JobReporter } from './jobs.ts';
+import { settleUnattached } from './launch.ts';
 import { planInput } from './input-plan.ts';
 import { formatRelayed, relayDecision } from './relay.ts';
 import { redactText } from './redact.ts';
@@ -33,6 +35,10 @@ export interface SessionLane {
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
+/** An upload of a long turn text that fails after this time is not tried again. */
+const UPLOAD_RETRY_MS = 30_000;
+/** The reply waits this long for the upload at most, tries included. */
+const UPLOAD_LIMIT_MS = 60_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
@@ -42,10 +48,10 @@ function prefix(s: string, bytes: number): string {
   while (end > 0 && end < data.length && (data[end] & 0xc0) === 0x80) end--;
   return data.subarray(0, end).toString('utf8');
 }
-export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText): { req: SendRequest; fullText?: Buffer } {
+export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText, attached = true): { req: SendRequest; fullText?: Buffer } {
   const full = redact(ev.finalText).text;
   const size = Buffer.byteLength(full), cap = 60 * 1024;
-  const marker = `\n[truncated: ${size} bytes; full text attached]`;
+  const marker = `\n[truncated: ${size} bytes; ${attached ? 'full text attached' : 'the full text could not be attached'}]`;
   const key = `vl.tr.${job.jobId}.${hash(ev.turnId)}`;
   return {
     req: { idempotency_key: key, kind: 'message', thread_id: job.threadId, in_reply_to: job.launchMessageId,
@@ -358,12 +364,18 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const continuing = inputs.filter(r => { const chunks = parts(r); return chunks && position(r.deliveryId) < chunks.length; });
       const consumed = inputs.filter(r => !continuing.includes(r));
       const ids = consumed.map(r => r.deliveryId);
-      const reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText);
+      let reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText);
       // Upload outside the synchronous transaction. A crash here may orphan a
       // content-addressed blob, but can never publish a reply without its turn row.
       if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
+        const bytes = reply.fullText, began = clock.now(), limit = new AbortController();
+        const alarm = clock.timer(UPLOAD_LIMIT_MS, () => limit.abort());
+        const signal = controller ? AbortSignal.any([controller.signal, limit.signal]) : limit.signal;
         try {
-          const blob = await deps.hub.putBlob(reply.fullText, 'text/markdown', controller?.signal);
+          // The lane and the reply wait for this. The tries outlast a restart of the hub.
+          const blob = await retryHub(() => deps.hub.putBlob(bytes, 'text/markdown', signal).catch((err: unknown) => {
+            throw clock.now() - began < UPLOAD_RETRY_MS ? err : new Error('upload took too long');
+          }), { attempts: 8, clock, signal, maxWaitMs: 30_000 });
           // SendRequest attachments omit server-owned proof. sha256_verified and integrity stay on the BlobRef only.
           const attachment: NonNullable<SendRequest['attachments']>[number] = {
             sha256: blob.sha256, size: blob.size, media_type: 'text/markdown', name: `turn-${n}.md`,
@@ -374,7 +386,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           }
           if (blob.retention_class) attachment.retention_class = blob.retention_class;
           reply.req.attachments = [attachment];
-        } catch { log.warn('turn text attachment upload failed', { jobId }); }
+        } catch {
+          log.warn('turn text attachment upload failed', { jobId });
+          reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText, false);
+        } finally { alarm.cancel(); }
       }
       let fresh = false;
       ledger.tx(() => {
@@ -476,7 +491,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     pump = (async () => {
       for await (const item of next.turns(job().turnCursor ? { value: job().turnCursor! } : undefined, signal)) {
         if (signal.aborted) break;
-        streamAttempts = 0;
         let wait = await serial(() => event(item.event, item.cursor.value));
         while (wait && !signal.aborted) {
           // Fenced: re-run this same completion once its batch is reconciled.
@@ -484,6 +498,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           wait = await serial(() => event(item.event, item.cursor.value));
         }
         if (signal.aborted) break;
+        streamAttempts = 0; // Only now: an event that cannot be recorded is read again, and its text uploaded again.
       }
     })().catch(async error => {
       if (signal.aborted) return;
@@ -551,7 +566,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // The single recovery path: at attach, and on Clock backoff after any
   // rejected send. It resends uncertain batches in their stored order, then
   // releases a held completion, which dispatches next itself; otherwise it
-  // re-drives buffered input for an idle session.
+  // re-drives buffered input: all of it for an idle session, and what was
+  // meant for the running turn for a busy one.
   async function reconcile() {
     if (!handle || stopped || job().state === 'ended') return;
     const batches = new Map<string, InputRow[]>();
@@ -560,21 +576,27 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       batches.set(key, [...(batches.get(key) ?? []), row]);
     }
     for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
-    recoveryAttempts = 0;
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;
     // the recovery fence then reconciles unread turns before new dispatch.
     startPump();
-    if (!held && ['idle', 'parked'].includes(job().sessionKind!)) await flush('start');
+    const kind = job().sessionKind!;
+    if (!held && kind !== 'ended') await flush(['idle', 'parked'].includes(kind) ? 'start' : 'steer');
+    recoveryAttempts = 0;
   }
+  let attached = false;
   const lane: SessionLane = {
     jobId,
     attach(next) {
-      if (stopped || job().state === 'ended') return;
-      if (handle) throw new Error('session lane already attached');
-      handle = next;
-      controller = new AbortController();
+      if (stopped) return;
+      if (attached) throw new Error('session lane already attached');
+      attached = true;
       void serial(async () => {
+        // A cancel ahead of this in the queue ended the job without the handle.
+        if (job().state === 'ended') { await settleUnattached(jobId, next, deps); return; }
+        if (stopped) return;
+        handle = next;
+        controller = new AbortController();
         const state = next.state();
         const awaitingTurn = store.get('awaitingTurn') === '1' ||
           ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '');
@@ -656,7 +678,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           ledger.updateJob(jobId, { lastActivityAt: clock.now() });
         });
         deps.onActivity(jobId);
-        if (plan === 'start' || plan === 'steer') await flush(plan);
+        if (plan === 'start' || plan === 'steer') {
+          // The input is stored, so the lane sends it, also when a ledger write failed and not the send.
+          try { await flush(plan); } catch (error) { scheduleRecovery(); throw error; }
+        }
         return plan === 'buffer' || plan === 'queue-launcher' ? 'buffered' : 'relayed';
       });
     },

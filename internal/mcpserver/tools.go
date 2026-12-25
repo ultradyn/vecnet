@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math/big"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/inboxview"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // mcpIngress is Delivery.ingress of a tool send [SCH].
@@ -184,9 +186,9 @@ func invalidArguments(name string, err error) error {
 		Data: map[string]any{"path": se.Path}}
 }
 
-// toolOutcome renders a handler's return as a CallToolResult. *hub.APIError
-// and a purged cursor are tool-level errors; a schema error from the hub is
-// invalid params; anything else fails the request with ErrInternal.
+// toolOutcome renders a handler's return as a CallToolResult. *hub.APIError, a
+// purged cursor and a busy database are tool-level errors; a schema error from
+// the hub is invalid params; anything else fails the request with ErrInternal.
 func toolOutcome(name string, res any, err error) (any, error) {
 	var api *hub.APIError
 	var purged eventlog.ErrCursorPurged
@@ -212,6 +214,10 @@ func toolOutcome(name string, res any, err error) (any, error) {
 	case errors.As(err, &purged):
 		return toolFailure("cursor_purged", "cursor is from another epoch or below retention",
 			map[string]any{"oldest_cursor": purged.Oldest.String()}), nil
+	case errors.Is(err, store.ErrBusy):
+		slog.Warn("mcp: storage busy", "tool", name, "err", err)
+		return toolFailure("storage_busy", "the hub's database is busy, so this write did not start; try again in a second",
+			map[string]any{"retry_after_seconds": 1}), nil
 	}
 	return nil, invalidArguments(name, err)
 }

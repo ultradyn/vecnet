@@ -3,6 +3,7 @@ import type { Delivery, VecnetEvent } from '../../hub-client/src/wire.ts';
 import type { Ledger } from './ledger.ts';
 
 const ACK_INTERVAL_MS = 1000;
+const LONGEST_ACK_WAIT_MS = 60_000;
 
 function isDelivery(x: unknown): x is Delivery {
   if (!x || typeof x !== 'object') return false;
@@ -18,23 +19,28 @@ function isDelivery(x: unknown): x is Delivery {
  * Admits Deliveries into the ledger, exactly once per delivery_id, and acks
  * the cursor only after the admission and the cursor have committed together.
  * Only `delivery` and `directory_updated` Events do anything (PROTOCOL 13.1).
- * `clock` batches acks to at most one a second; without it acks only coalesce.
+ * `clock` batches acks to at most one a second, and fewer while the hub refuses
+ * them: each refused one costs this address a token. Without it acks only coalesce.
  */
 export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; log: Log; self: string; clock?: Clock;
   onDirectory(data: unknown): void }): { handler(e: VecnetEvent): Promise<void>; cursors: CursorStore } {
   const { ledger, hub, log, clock } = deps;
   let latest: string | null = null, acked: string | null = null;
   let inFlight = false, timer: { cancel(): void } | undefined, lastAckAt = -Infinity;
+  let failures = 0; // Acks refused in a row.
 
   function scheduleAck() {
     if (inFlight || timer || latest === null || latest === acked) return;
-    const wait = clock ? lastAckAt + ACK_INTERVAL_MS - clock.now() : 0;
+    const interval = Math.min(LONGEST_ACK_WAIT_MS, ACK_INTERVAL_MS * 2 ** Math.max(0, failures - 1));
+    const wait = clock ? lastAckAt + interval - clock.now() : 0;
     if (clock && wait > 0) { timer = clock.timer(wait, () => { timer = undefined; scheduleAck(); }); return; }
     const cursor = latest;
     inFlight = true;
     lastAckAt = clock?.now() ?? 0;
-    hub.ack(cursor).then(() => { acked = cursor; },
-      () => log.warn('cursor ack failed; retrying with the next event')).finally(() => {
+    hub.ack(cursor).then(() => { acked = cursor; failures = 0; }, () => {
+      if (failures++ === 0) log.warn('cursor ack failed; trying again after a growing wait, at most a minute');
+      lastAckAt = clock?.now() ?? 0; // The wait begins when the try has failed, which can take long.
+    }).finally(() => {
       inFlight = false;
       if (latest !== acked) scheduleAck();
     });

@@ -159,6 +159,9 @@ test('every method calls its route with the secret only in the header', async ()
     [() => api.agentAdd({ kind: 'session', spec_version: '2026-11-06', request_id: 'req_1', inputs: { name: 'a' } }), 'POST', '/v1/admin/agents'],
     [() => api.onboardingStatus('req/1'), 'GET', '/v1/admin/agents/onboarding/req%2F1'],
     [() => api.hubIdentity(), 'GET', '/v1/hub/identity'],
+    [() => api.hosts(), 'GET', '/v1/admin/hosts'],
+    [() => api.host('host/1'), 'GET', '/v1/admin/hosts/host%2F1'],
+    [() => api.createHostInvite(), 'POST', '/v1/admin/hosts/invites'],
   ];
   for (const [call, method, url] of table) {
     await call();
@@ -239,6 +242,57 @@ test('blob resolves to a Blob and errors like every other call', async () => {
   assert.equal(error.code, 'not_found');
 });
 
+// chunked is a body that comes in pieces; taken counts those it gave, and
+// cancelled says that the reader wants no more.
+function chunked(sizes, { end = c => c.close(), headers = {} } = {}) {
+  const seen = { taken: 0, cancelled: false };
+  const body = new ReadableStream({
+    pull(c) { if (seen.taken === sizes.length) return end(c); c.enqueue(new Uint8Array(sizes[seen.taken++]).fill(65)); },
+    cancel() { seen.cancelled = true; },
+  }, { highWaterMark: 0 });
+  return { seen, answer: () => new Response(body, { headers: { 'Content-Type': 'image/png', ...headers } }) };
+}
+
+test('a blob read tells the caller when the headers and each piece came', async () => {
+  const { answer } = chunked([3, 0, 4]);
+  let heard = 0;
+  const blob = await harness(answer).api.blob('abc', undefined, { max: 7, heard: () => { heard++; } });
+  assert.equal(blob.type, 'image/png');
+  assert.equal(await blob.text(), 'AAAAAAA');
+  assert.equal(heard, 3, 'an empty piece is no byte');
+  // A body that is no stream comes in one piece, or is empty.
+  const whole = bytes => harness(() => Object.assign(Object.create({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'image/gif' }), body: null }), { arrayBuffer: async () => new Uint8Array(bytes).buffer })).api.blob('abc', undefined, { max: 7, heard() {} });
+  assert.deepEqual([(await whole(7)).size, (await whole(7)).type], [7, 'image/gif']);
+  assert.equal((await whole(0)).size, 0);
+  assert.equal((await whole(8).catch(e => e)).code, 'blob_too_large');
+  assert.equal((await harness(() => new Response(null)).api.blob('abc', undefined, { max: 7, heard() {} })).size, 0);
+});
+
+test('a blob read ends as soon as the body is known to be too large', async () => {
+  const read = async c => harness(c.answer).api.blob('abc', undefined, { max: 7, heard() {} }).catch(e => e);
+  const said = chunked([4, 4], { headers: { 'Content-Length': '8' } }), unsaid = chunked([4, 4, 4, 4]);
+  for (const [c, taken] of [[said, 0], [unsaid, 2]]) {
+    const error = await read(c);
+    assert.ok(error instanceof APIError);
+    assert.deepEqual([error.status, error.code], [413, 'blob_too_large']);
+    assert.equal(c.seen.taken, taken);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.seen.cancelled, true, 'the rest was still wanted');
+  }
+});
+
+test('a blob read that is lost or stopped halfway fails as one read whole does', async () => {
+  const read = (end, extra) => harness(chunked([4], { end }).answer).api.blob('abc', undefined, extra).catch(e => e);
+  for (const extra of [undefined, { max: 7, heard() {} }]) {
+    const lost = await read(c => c.error(new TypeError('terminated')), extra);
+    assert.deepEqual([lost.status, lost.code, lost.message], [0, 'network', 'unreadable reply from the hub']);
+    const stopped = await read(c => c.error(new DOMException('stopped', 'AbortError')), extra);
+    assert.deepEqual([stopped.status, stopped.code], [0, 'aborted']);
+  }
+  const missing = await harness(() => json(404, { error: { code: 'not_found', message: 'gone' } })).api.blob('abc', undefined, { max: 7, heard() {} }).catch(e => e);
+  assert.deepEqual([missing.status, missing.code], [404, 'not_found']);
+});
+
 test('activity opens the feed with the bearer in a header, never the URL', async () => {
   const { api, calls } = harness(() => new Response('event: ready\ndata: {}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
   const r = await api.activity();
@@ -260,6 +314,13 @@ test('dotLink asks for a link code for one peer, in the body', async () => {
   const { api, calls } = harness();
   await api.dotLink('peer_dot');
   assert.deepEqual(JSON.parse(calls.at(-1).init.body), { peer_id: 'peer_dot' });
+});
+
+test('the host reads and the host invite end with the caller\'s signal', async () => {
+  const controller = new AbortController(), { api } = harness(parked);
+  const running = [api.hosts, options => api.host('host_1', options), api.createHostInvite].map(call => call({ signal: controller.signal }).catch(e => e.code));
+  controller.abort();
+  assert.deepEqual(await Promise.all(running), ['aborted', 'aborted', 'aborted']);
 });
 
 test('agent kinds, submit and status use the operator routes and an abort signal', async () => {

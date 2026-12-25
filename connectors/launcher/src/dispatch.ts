@@ -4,10 +4,11 @@ import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
 import type { BackendCapabilities, BackendHealth, PermissionMode } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import { parseLaunchRequest } from './contract/launch-input.ts';
-import type { LaunchInput } from './contract/launch-input.ts';
+import type { LaunchInput, LaunchRequest } from './contract/launch-input.ts';
 import type { Directory } from './directory.ts';
 import type { JobReporter } from './jobs.ts';
 import type { IngressRow, JobRow, Ledger } from './ledger.ts';
+import { connectionRefused } from './outbox.ts';
 import type { Outbox } from './outbox.ts';
 import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
@@ -31,6 +32,11 @@ export interface DispatchDeps {
 type Failure = { error: string; reason?: string; details?: Record<string, unknown> };
 
 const BATCH = 500;
+// A launch from a peer the directory does not hold waits for a failed read this often and this long.
+const DIRECTORY_READS = 8;
+const DIRECTORY_WAIT_MS = 600_000;
+/** How long the queue, or a row that cannot be finished, waits after the ledger failed. */
+const LEDGER_RETRY_MS = 30_000;
 const JOB_ID = /^job_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal): Promise<void>; kick(): void } {
@@ -50,6 +56,23 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     });
   }
   function done(row: IngressRow) { ledger.finishIngress(row.deliveryId, 'done'); }
+  /**
+   * Whether the lane has stored this delivery as an input. The lane then sends it
+   * and posts its only receipt: the hub never takes back a failed one.
+   */
+  function laneHolds(row: IngressRow): boolean {
+    const job = ledger.jobByThread(row.threadId);
+    return !!job && ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId);
+  }
+  /** Names a row in the log, with its job when that can be read. */
+  function named(row: IngressRow): Record<string, unknown> {
+    let jobId: string | undefined;
+    try {
+      const id = row.delivery.message.metadata['vecnet.job_id'];
+      jobId = typeof id === 'string' && JOB_ID.test(id) ? id : ledger.jobByThread(row.threadId)?.jobId;
+    } catch { /* The line goes out without the job. */ }
+    return { deliveryId: row.deliveryId, ...(jobId ? { jobId } : {}) };
+  }
   function failureText(f: Failure) { return `failed: ${f.error}${f.reason ? ` (${f.reason})` : ''}`; }
 
   // A refusal without a job row of its own: the thread already belongs to
@@ -102,7 +125,32 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     return { error: g.error, reason: g.reason };
   }
 
-  async function jobRequest(row: IngressRow): Promise<void> {
+  /**
+   * Waits until the directory answers about the requester, so that one failed
+   * read does not lose the launch. False: the row is settled, or was left
+   * queued for the next start because the launcher is stopping.
+   */
+  async function requesterResolved(row: IngressRow, req: LaunchRequest, signal: AbortSignal): Promise<boolean> {
+    // Nothing can be posted once the launch has expired, a refusal included.
+    const giveUpAt = Math.min(clock.now() + DIRECTORY_WAIT_MS, Date.parse(req.expiresAt) - cfg.idle.deadline_margin_ms);
+    for (let read = 1; ; read++) {
+      try { await dir.ensureKnown(req.requester, signal); return true; }
+      catch (err) {
+        if (signal.aborted) return false;
+        const hub = err instanceof HubError ? err : undefined;
+        const wait = Math.max(hub?.retryAfterMs ?? 0, Math.min(60_000, 1000 * 2 ** (read - 1)));
+        if (!hub || !(hub.retryable || connectionRefused(hub)) || read >= DIRECTORY_READS || clock.now() + wait > giveUpAt) {
+          log.warn('launch refused: peer directory unavailable', { jobId: req.jobId, ...(hub ? { status: hub.status, code: hub.code } : {}) });
+          refuse(row, req.jobId, { error: 'directory_unavailable', reason: 'the launcher could not read the peer directory; try again later' });
+          return false;
+        }
+        if (read === 1) log.warn('launch waits for the peer directory', { jobId: req.jobId });
+        try { await clock.sleep(wait, signal); } catch { return false; }
+      }
+    }
+  }
+
+  async function jobRequest(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
     const rawId = m.metadata['vecnet.job_id'];
     const jobId = typeof rawId === 'string' ? rawId : undefined;
@@ -112,7 +160,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     const parsed = parseLaunchRequest(d);
     if (!parsed.ok) { refuse(row, jobId, { error: parsed.error, reason: parsed.reason }); return; }
     const req = parsed.req;
-    await dir.ensureKnown(req.requester);
+    if (!await requesterResolved(row, req, signal)) return;
     // No await between the gate and its commit: concurrent lanes cannot both take the last slot.
     const account = accountKeyFor(policyKeyFor(req.requester, dir, cfg), req.requester), now = clock.now();
     const gate = gateLaunch({ sender: req.requester, req, dir, cfg, counts: ledger.counts(), launchesLastHour: ledger.launchesSince(account, now - 3_600_000),
@@ -136,7 +184,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (accepted) deps.accepted(req.jobId);
   }
 
-  async function route(row: IngressRow): Promise<void> {
+  async function route(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
     if (m.job_request) {
       if (m.job_request.operation !== 'launch') {
@@ -146,7 +194,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         refuse(row, jobId, { error: 'unsupported', reason: 'operation is not supported' });
         return;
       }
-      await jobRequest(row); return;
+      await jobRequest(row, signal); return;
     }
     if (m.kind === 'job_status' && m.job_status?.state === 'cancelled') {
       const job = ledger.job(m.job_status.job_id);
@@ -169,7 +217,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         catch (err) {
           // Once the input is stored the lane owns it: it sends it again and
           // posts its only receipt. The hub never takes back a failed one.
-          if (!ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId)) throw err;
+          if (!laneHolds(row)) throw err;
           log.warn('input kept after a failed send', { jobId: job.jobId, deliveryId: row.deliveryId });
         }
         done(row); return;
@@ -187,18 +235,23 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     finish(row, 'processed', 'not_a_job_thread');
   }
 
-  async function processRow(row: IngressRow): Promise<void> {
-    try { await route(row); }
+  async function processRow(row: IngressRow, signal: AbortSignal): Promise<void> {
+    try { await route(row, signal); }
     catch (err) {
       const code = err instanceof HubError ? err.code : 'internal_error';
       // Never log the error or the body: either can quote message text.
-      log.warn('ingress row failed', { deliveryId: row.deliveryId, code });
+      log.warn('ingress row failed', { ...named(row), code });
       try {
         ledger.tx(() => {
+          if (laneHolds(row)) { done(row); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
-      } catch { log.warn('ingress row failure not recorded', { deliveryId: row.deliveryId }); }
+      } catch {
+        // The row stays queued. Without a pause it would be tried again at once, for as long as the ledger fails.
+        log.warn('ingress row failure not recorded', named(row));
+        await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
+      }
     }
     try { deps.changed?.(); } catch { /* presence is best effort */ }
   }
@@ -208,19 +261,28 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     async run(signal) {
       const threads = new Set<string>();
       const running = new Set<Promise<void>>();
+      let unread = false;
       signal.addEventListener('abort', kick, { once: true });
       while (!signal.aborted) {
         kicked = false;
         let rows: IngressRow[];
         try { rows = ledger.queued(BATCH); }
-        catch { if (signal.aborted) break; throw new Error('ingress queue unavailable'); }
+        catch {
+          if (signal.aborted) break;
+          if (!unread) log.error('delivery queue not read; trying again');
+          unread = true;
+          await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
+          continue;
+        }
+        if (unread) log.info('delivery queue read again');
+        unread = false;
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
           if (blocked.has(row.threadId) || threads.has(row.threadId)) { blocked.add(row.threadId); continue; }
           blocked.add(row.threadId);
           threads.add(row.threadId);
-          const work: Promise<void> = processRow(row).finally(() => { threads.delete(row.threadId); running.delete(work); kick(); });
+          const work: Promise<void> = processRow(row, signal).finally(() => { threads.delete(row.threadId); running.delete(work); kick(); });
           running.add(work);
         }
         if (kicked || signal.aborted) continue;
