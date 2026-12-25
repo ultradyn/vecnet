@@ -1357,9 +1357,51 @@ func TestAdminPauseSubscription(t *testing.T) {
 	if resp, body = env.Do(env.OperatorSecret, "POST", "/v1/admin/subscriptions/"+res.ID+"/resume", nil); resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("resume: %d %s", resp.StatusCode, body)
 	}
+	resumes := func() []string {
+		t.Helper()
+		rows, err := env.Hub.DB.Query(`SELECT actor || ' ' || target_ids || ' ' || detail FROM audit WHERE action = 'subscription_resume' ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var row string
+			if err := rows.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, row)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	want := `operator ["` + res.ID + `"] {"reason":"operator"}`
+	if got := resumes(); len(got) != 1 || got[0] != want {
+		t.Fatalf("resume audit = %q, want one row %q", got, want)
+	}
+	// A resume that lifts nothing leaves no row.
+	if resp, body = env.Do(env.OperatorSecret, "POST", "/v1/admin/subscriptions/"+res.ID+"/resume", nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("second resume: %d %s", resp.StatusCode, body)
+	}
+	if got := resumes(); len(got) != 1 {
+		t.Fatalf("audit after a resume that changed nothing = %q, want one row", got)
+	}
 	stepEvents(t, env)
 	if n := len(cb.Posts()); n != 1 {
 		t.Fatalf("POSTs after resume = %d, want 1", n)
+	}
+	// Clearing the backoff of a subscription that was never paused counts too.
+	cb.OnPost(func(_ int, w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) })
+	sendPriority(t, env, sender, dot, "two", "wake")
+	stepEvents(t, env)
+	if resp, body = env.Do(env.OperatorSecret, "POST", "/v1/admin/subscriptions/"+res.ID+"/resume", nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("resume in backoff: %d %s", resp.StatusCode, body)
+	}
+	want = `operator ["` + res.ID + `"] {}`
+	if got := resumes(); len(got) != 2 || got[1] != want {
+		t.Fatalf("resume audit = %q, want a second row %q with no reason", got, want)
 	}
 }
 

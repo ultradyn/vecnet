@@ -126,7 +126,7 @@ func TestGuideCoversProjectedDetails(t *testing.T) {
 	for topic, needles := range map[string][]string{
 		"replying": {"auto-spills", "history_access", "locked_participants", "max_depth_exceeded", "60 sends/minute", "quota on providers billed per run", "sha256_verified", "blob_id", "job_key", "sequence", "escalate_to_operator", "removing/re-adding", "origin is ignored", "24h", "4096", "64 KiB", "phase grant", "phase complete", "300 seconds", "600 seconds", "HTTP Range", "model context", "30 URL mints", "blob_url_rate_limited", "blob_expired", "blob_purged", "24-hour retention", "blobs.expiry", "Content-Length", "If-None-Match", "x-amz-checksum-sha256", "10 minutes"},
 		"events":   {"weekly_remaining_pct", "Presence is self-reported", "Receipt note is at most 1024", "limit is an integer 1-200"},
-		"start":    {"SVG is refused", "10-second fetch", "changes/hour", "active-peer limit", "not idempotent"},
+		"start":    {"SVG is refused", "10-second fetch", "port 443 only", "changes/hour", "30 url fetches/hour", "active-peer limit", "not idempotent"},
 	} {
 		t.Run(topic, func(t *testing.T) {
 			result := callTool(t, env, secret, "vecnet_guide", map[string]any{"topic": topic})

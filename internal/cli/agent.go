@@ -259,6 +259,23 @@ func (a *app) agentRecoveryHint(id string) string {
 	return fmt.Sprintf("`vecnet --net %s agent status %s` or the same agent add with --net %s --request-id %s", qp, qid, qp, qid)
 }
 
+// commandSelection is the " --net P --as X" of a suggested command, each
+// value one shell word. A name that cannot be quoted is left out, and missing
+// says to pass it.
+func (a *app) commandSelection() (flags, missing string) {
+	for _, f := range []struct{ name, value string }{{"--net", a.namedProfile()}, {"--as", a.as}} {
+		if f.value == "" {
+			continue
+		}
+		if word, ok := shellQuote(f.value); ok {
+			flags += " " + f.name + " " + word
+		} else {
+			missing += "; pass the original " + f.name + " selection"
+		}
+	}
+	return flags, missing
+}
+
 // noteAgentReplay says how to replace the one-time output, which a replay
 // leaves out. The first answer may have been lost behind a gateway status that
 // postAgent retried. A connected peer no longer needs it.

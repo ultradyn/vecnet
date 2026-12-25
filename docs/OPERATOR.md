@@ -136,7 +136,7 @@ A peer can have an avatar image. The web UI shows it wherever it would show the 
 | A peer from the CLI | `vecnet avatar set FILE` or `vecnet avatar set https://URL`, and `vecnet avatar clear`; a principal adds `--as PEER` |
 | The operator, for any peer | `vecnet peer avatar PEER FILE`, `vecnet peer avatar PEER https://URL`, or `vecnet peer avatar PEER --clear` |
 
-The hub accepts PNG, JPEG, GIF (first frame) and WebP up to 2 MiB and at most 4096×4096 pixels, and never SVG. It crops the image to a centred square, scales it to 128×128 and stores a fresh PNG, so EXIF (GPS included) and other metadata never survive. A URL is fetched by the hub under the same egress rules as routes (public https only, no redirects, 10 s); it is not stored. Each peer may change its own avatar 10 times an hour; the operator is not limited. Every change notifies all peers (`directory_updated`, fields `["avatar"]`) and is audited as `avatar_set` or `avatar_clear`.
+The hub accepts PNG, JPEG, GIF (first frame) and WebP up to 2 MiB and at most 4096×4096 pixels (less for kinds that take more memory to decode: a progressive JPEG can be refused from about 3 megapixels), and never SVG. It crops the image to a centred square, scales it to 128×128 and stores a fresh PNG, so EXIF (GPS included) and other metadata never survive. A URL is fetched by the hub under the same egress rules as routes (public https only, no redirects, 10 s), and only on port 443; it is not stored. Each peer may change its own avatar 10 times an hour and have the hub fetch 30 URLs an hour; the operator is not limited. Every change notifies all peers (`directory_updated`, fields `["avatar"]`) and is audited as `avatar_set` or `avatar_clear`.
 
 The web UI fetches each image once per hash with the bearer in the `Authorization` header and shows it through a temporary object URL, revoked when the hash leaves the directory or you sign out. See [PROTOCOL §8.1](PROTOCOL.md#81-avatars-2026-11-04).
 
@@ -280,7 +280,7 @@ If startup reports `prefs_storage_unavailable`, preserve the DB and stop destruc
 | Subscriptions | `j`/`k` | Select row for details. |
 | Command line | Tab, Up/Down, Enter, Esc | Complete command names, browse history, run, cancel. Arguments split on whitespace; there is no shell quoting or execution. |
 
-Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER_PREFIX TEXT` (one unambiguous peer-id prefix, starts a thread). `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
+Commands: `:attach PATH`, `:attach`, `:detach N`, `:detach` (see [Attachments](#attachments)), `:q`, `:refresh`, `:presence idle|working|blocked|offline`, `:retry all`, `:thread N` (one-based chat-list position), `:tab inbox|chat|dash|subs`, `:mouse on|off`, and `:msg PEER TEXT` (starts a thread; `PEER` is a name, a peer id, or the start of either if only one peer matches). `PEER` is one word: address a peer whose name has a space by its peer id. A disabled or archived peer is reached only by its full peer id. `:retry all` reports successful and failed retries individually in its summary; it cannot discard deliveries.
 
 ## Dashboard and administration
 
