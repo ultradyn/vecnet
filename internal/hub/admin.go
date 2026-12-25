@@ -848,7 +848,7 @@ func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 			return expiredDeadLetter(dly, expires)
 		}
 		// Before invalidateGrokbotDelivery, which reads the route from the row.
-		route, _, err := routeFor(ctx, tx, recipient)
+		route, err := retryRoute(ctx, tx, dly, recipient)
 		if err != nil {
 			return err
 		}
@@ -877,6 +877,33 @@ func (h *Hub) RetryDeadLetter(ctx context.Context, dly string) error {
 		h.Log.Notify(notify...)
 	}
 	return err
+}
+
+// retryRoute returns the route for a retry of dead letter dly: the one its
+// recipient has now. Only if that was never verified, so that nothing is pushed
+// there, the delivery stays on a verified route that is still its recipient's. A
+// drain-mode Grok Bot route pushes only as the current route.
+func retryRoute(ctx context.Context, tx *sql.Tx, dly, recipient string) (any, error) {
+	current, _, err := routeFor(ctx, tx, recipient)
+	if err != nil || current == nil {
+		return current, err
+	}
+	var own string
+	err = tx.QueryRowContext(ctx,
+		`SELECT r.route_id FROM deliveries d
+		 JOIN peers p ON p.peer_id = d.recipient
+		 JOIN routes r ON r.route_id = d.route_id
+		 WHERE d.dly_id = ?1 AND r.verified_at IS NOT NULL
+		   AND ((r.owner_kind = 'peer' AND r.owner_id = p.peer_id) OR (r.owner_kind = 'principal' AND r.owner_id = p.prn_id))
+		   AND r.grokbot_transport != 'recipient_drain_v1'
+		   AND EXISTS (SELECT 1 FROM routes c WHERE c.route_id = ?2 AND c.verified_at IS NULL)`, dly, current).Scan(&own)
+	if errors.Is(err, sql.ErrNoRows) {
+		return current, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hub: route of dead letter: %w", err)
+	}
+	return own, nil
 }
 
 // DiscardDeadLetter moves dead letter dly to the terminal state discarded;

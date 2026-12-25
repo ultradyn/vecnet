@@ -841,6 +841,62 @@ func TestRetriedDeadLetterUsesTheCurrentRoute(t *testing.T) {
 	}
 }
 
+// Nothing is pushed on a route that was never verified, so a retry does not take
+// a dead letter there from a verified route that is still its recipient's.
+func TestRetriedDeadLetterStaysOnAVerifiedRoute(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(f *fixture, old, otherPrn string)
+		stays  bool
+	}{
+		"beside a wrong one": {func(*fixture, string, string) {}, true},
+		"no longer verified": {func(f *fixture, old, _ string) {
+			f.exec(`UPDATE routes SET verified_at = NULL WHERE route_id = ?`, old)
+		}, false},
+		"in drain mode, which pushes only as the current one": {func(f *fixture, old, _ string) {
+			f.exec(`UPDATE routes SET grokbot_transport = 'recipient_drain_v1' WHERE route_id = ?`, old)
+		}, false},
+		// A move takes the dead letter along. A hub from before that left it behind.
+		"no longer the recipient's": {func(f *fixture, old, otherPrn string) {
+			f.move(f.b, otherPrn)
+			f.exec(`UPDATE deliveries SET route_id = ?`, old)
+		}, false},
+		"beside one that is verified later": {func(f *fixture, old, _ string) {
+			f.exec(`UPDATE routes SET verified_at = ? WHERE route_id != ?`, envelope.FormatTime(f.env.Now.Now()), old)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, nil)
+			prn, _ := f.env.NewPrincipal("own")
+			otherPrn, _ := f.env.NewPrincipal("other")
+			f.peerOf(prn)
+			status := http.StatusNotFound
+			old, oldRcv := f.routeTo("principal", prn, func(int, hit) reply { return reply{Status: status} })
+			dly := f.wake()
+			f.step()
+			if r := f.row(dly); r.State != "dead_letter" {
+				t.Fatalf("delivery = %+v, want a dead letter", r)
+			}
+			status = http.StatusOK
+			f.wrongRoute("peer", f.b)
+			tc.change(f, old, otherPrn)
+			if err := f.env.Hub.RetryDeadLetter(f.ctx, dly); err != nil {
+				t.Fatal(err)
+			}
+			if stays := f.routeOf(dly) == old; stays != tc.stays {
+				t.Errorf("the delivery stays on the old route: %v, want %v", stays, tc.stays)
+			}
+			f.step()
+			want := 1
+			if tc.stays {
+				want = 2
+			}
+			if n := len(oldRcv.Hits()); n != want {
+				t.Errorf("the old route got %d pushes, want %d", n, want)
+			}
+		})
+	}
+}
+
 // The retry ends the wait of the Grok Bot route it will use, not of the route
 // that refused the delivery.
 func TestRetriedDeadLetterEndsTheWaitOfItsNewRoute(t *testing.T) {
