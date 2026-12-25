@@ -669,7 +669,8 @@ func t1InterposePushSQL(t *testing.T, f *fixture, stage string) *t1SQLFault {
 	wrapped := sql.OpenDB(t1SQLConnector{driver: original.Driver(), dsn: dsn, fault: fault})
 	wrapped.SetMaxOpenConns(4)
 	f.env.Hub.DB.DB, f.env.Hub.DB.Writer = wrapped, nil // writes go through it too
-	t.Cleanup(func() { wrapped.Close(); *f.env.Hub.DB = original })
+	// The gate stays as it is: a timer of a push that has ended may still read it.
+	t.Cleanup(func() { wrapped.Close(); f.env.Hub.DB.DB, f.env.Hub.DB.Writer = original.DB, original.Writer })
 	return fault
 }
 

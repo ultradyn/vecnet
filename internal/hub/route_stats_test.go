@@ -734,7 +734,7 @@ func t2Interpose(t *testing.T, e *testhub.Env, p *t2ReadProbe) *sql.DB {
 	wrapped := sql.OpenDB(t2ReadConnector{base: original.Driver(), dsn: dsn, p: p})
 	wrapped.SetMaxOpenConns(4)
 	e.Hub.DB.DB, e.Hub.DB.Writer = wrapped, nil // writes go through it too
-	t.Cleanup(func() { wrapped.Close(); *e.Hub.DB = original })
+	t.Cleanup(func() { wrapped.Close(); e.Hub.DB.DB, e.Hub.DB.Writer = original.DB, original.Writer })
 	return original.DB
 }
 

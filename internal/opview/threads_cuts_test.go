@@ -60,7 +60,7 @@ func countStatements(t *testing.T, env *testhub.Env, match string) *statementCou
 		dsn: "file:" + filepath.Join(env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=busy_timeout(5000)"}
 	counted := sql.OpenDB(c)
 	env.Hub.DB.DB, env.Hub.DB.Writer = counted, nil // writes go through it too
-	t.Cleanup(func() { *env.Hub.DB = original; counted.Close() })
+	t.Cleanup(func() { env.Hub.DB.DB, env.Hub.DB.Writer = original.DB, original.Writer; counted.Close() })
 	return c
 }
 

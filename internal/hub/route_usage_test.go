@@ -180,7 +180,8 @@ func t1HubInterpose(t *testing.T, env *testhub.Env, stage, raw string) *t1HubFau
 	dsn := "file:" + filepath.Join(env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(t1HubConnector{driver: original.Driver(), dsn: dsn, fault: fault})
 	wrapped.SetMaxOpenConns(4)
-	t.Cleanup(func() { wrapped.Close(); *env.Hub.DB = original })
+	// The gate stays as it is: a timer of a push that has ended may still read it.
+	t.Cleanup(func() { wrapped.Close(); env.Hub.DB.DB, env.Hub.DB.Writer = original.DB, original.Writer })
 	if err := wrapped.Ping(); err != nil {
 		t.Fatal(err)
 	}

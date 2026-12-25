@@ -125,6 +125,7 @@ func TestReadSnapshotDeferredConsistentDuringDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1) // for reads; the writer has its own
 	if _, err := db.Exec(`INSERT INTO events(owner,type,at,data) VALUES ('p','receipt','now','{}')`); err != nil {
 		t.Fatal(err)
 	}
@@ -178,10 +179,8 @@ func TestReadSnapshotDeferredConsistentDuringDelete(t *testing.T) {
 		}()
 		_ = db.ReadSnapshot(ctx, func(*sql.Conn) error { panic("test") })
 	}()
-	if err := db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO counters(name,value) VALUES ('after_snapshot',1)`)
-		return err
-	}); err != nil {
+	// Through the pool for reads: the writer would not notice.
+	if _, err := db.DB.ExecContext(ctx, `INSERT INTO counters(name,value) VALUES ('after_snapshot',1)`); err != nil {
 		t.Fatal("query_only leaked to pool", err)
 	}
 }
@@ -207,10 +206,7 @@ func TestReadSnapshotCancellationReturnsUsableConnection(t *testing.T) {
 	}
 	next, stop := context.WithTimeout(context.Background(), time.Second)
 	defer stop()
-	if err := db.Tx(next, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(next, `INSERT INTO counters(name,value) VALUES ('after_cancel',1)`)
-		return err
-	}); err != nil {
+	if _, err := db.DB.ExecContext(next, `INSERT INTO counters(name,value) VALUES ('after_cancel',1)`); err != nil {
 		t.Fatal("canceled snapshot poisoned pool", err)
 	}
 }
