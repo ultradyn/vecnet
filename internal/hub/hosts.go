@@ -180,9 +180,9 @@ const (
 type hostTable struct {
 	mu   sync.Mutex // never held across a database call or a publish
 	byID map[string]*hostState
-	// saving is held while a report writes its row, one at a time: a write that
-	// waits for the store's lock keeps one of the few connections that every
-	// request needs. A report that finds it held leaves its row to the next one.
+	// saving is held while a report writes its row, one at a time: a write can
+	// wait 10 s for its turn, and a stop gives the open requests no longer than
+	// that. A report that finds it held leaves its row to the next one.
 	saving sync.Mutex
 }
 

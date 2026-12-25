@@ -355,6 +355,14 @@ func (s *inboxScreen) open(row inboxRow, m *Model) tea.Cmd {
 		thread = row.dlq.ThreadID
 	case row.dly != nil:
 		thread = row.dly.ThreadID
+		if row.dly.DeliveryID > m.heard {
+			// Another client may have acked its event before this one's tail began.
+			// Every log is read again whole, so each reaction up to it has its chip.
+			m.heard = row.dly.DeliveryID
+			for id := range m.Data.Thread {
+				m.rewindAll(id)
+			}
+		}
 	default:
 		m.Toast("a subscription has no thread to open", true)
 		return nil

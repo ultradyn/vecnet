@@ -270,6 +270,11 @@ test('the Routes section says that nothing is pushed while the route in use is n
       'The peer\'s newest own route, route_a.example, is not verified. Unless a newer one was removed since, it is the route in use, and ' + waits + 'Press Verify to start pushes, or remove it to use the principal\'s route.');
     assert.equal(await show([listed('route_p', null, 'prn_a')]),
       'The route in use, route_p.example, is not verified, so ' + waits + 'It is the principal\'s: run vecnet route verify route_p to start pushes.');
+    // The hub names the route in use: no guess, and an unverified one beside it is no fault.
+    const used = (...a) => ({ ...listed(...a), used_by: ['peer_a'] });
+    assert.equal(await show([used('route_a', null), listed('route_b', AT)]),
+      'The route in use, route_a.example, is not verified, so ' + waits + 'Press Verify to start pushes, or remove it to use the newer route.');
+    assert.equal(await show([used('route_a', AT), listed('route_b', null)]), null);
     data.peers[0].peer.kind = 'grokbot';
     assert.match(await show([{ ...listed('route_g', AT), kind: 'grokbot' }, listed('route_a', null)]), /new messages are not pushed: they wait undelivered\. /);
   });

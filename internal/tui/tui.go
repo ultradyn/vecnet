@@ -27,7 +27,7 @@ import (
 // API is the subset of *opclient.Client the TUI calls; tests use a fake.
 type API interface {
 	Inbox(ctx context.Context, q opapi.InboxQuery) (opapi.Inbox, error)
-	ReadThread(ctx context.Context, id string) (opapi.ReadResult, error)
+	ReadThread(ctx context.Context, id string, q opapi.ReadThreadQuery) (opapi.ReadResult, error)
 	Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.ThreadPage, error)
 	Thread(ctx context.Context, id string) (opapi.ThreadDetail, error)
 	History(ctx context.Context, id, after string, limit int) (opapi.History, error)

@@ -123,7 +123,8 @@ export function scopeTarget(id) {
 }
 
 // peerRoutes is the push routes that deliver to this peer: its own, and its
-// principal's, which every peer under that principal inherits. via says which.
+// principal's, which every peer under that principal inherits. via says which,
+// and used that the hub names it as the one in use (never before used_by).
 export function peerRoutes(page, peerId, principalId) {
   const rows = page && Array.isArray(page.routes) ? page.routes : [];
   return rows
@@ -131,6 +132,7 @@ export function peerRoutes(page, peerId, principalId) {
     .map(r => ({
       id: str(r.route_id), via: r.owner_id === peerId ? 'peer' : 'principal', kind: str(r.kind), host: str(r.host),
       verified: str(r.verified_at) || null, created: str(r.created_at) || null, runsPerHour: num(r.runs_per_hour),
+      used: Array.isArray(r.used_by) && r.used_by.includes(peerId),
     }));
 }
 
@@ -248,22 +250,33 @@ export function routeSetup(facts, routes) {
 
 // unverifiedRoute is the route in use when the hub pushes nothing through it, as
 // it never answered a challenge; null when there is none, or the list does not
-// show which one is in use. The hub does not say: a new route of the peer's own
-// takes over at once, and removing one puts back the oldest verified one of its
-// own, else the oldest of its own, else its principal's; one that the principal
-// gets later can then take over as well. So with several, sure is false: it is
-// the newest of its own unless a newer one was removed. instead is whose
-// verified route takes over if this one is removed: 'peer', 'principal' or ''.
-// route is null when the newest is verified and an older one, which may be the
-// one in use, is not.
+// show which one is in use. instead is whose verified route takes over if this
+// one is removed: 'older' or 'newer' of the peer's own, 'principal' or ''.
+//
+// The hub then takes the oldest verified one of its own if it had recorded this
+// one for the peer, and else the oldest of its own, verified or not. The list
+// does not say whether it had, so a newer one counts only when it is next in line,
+// where both rules lead to it.
+//
+// A hub before used_by does not name the one in use. There, a new route of the
+// peer's own takes over at once, and removing one puts back the oldest verified
+// one of its own, else the oldest of its own, else its principal's; one that the
+// principal gets later can then take over as well. So with several, sure is
+// false: it is the newest of its own unless a newer one was removed. route is
+// null when the newest is verified and an older one, which may be the one in
+// use, is not.
 export function unverifiedRoute(facts, routes) {
   const setup = routeSetup(facts, routes);
   if (!setup.editable || setup.missing || facts.disabled || facts.archivedAt || !Array.isArray(routes)) return null;
-  const own = routes.filter(r => r.via === 'peer'), route = own.at(-1) || (routes.length === 1 ? routes[0] : null);
+  const own = routes.filter(r => r.via === 'peer'), used = routes.find(r => r.used);
+  const route = used || own.at(-1) || (routes.length === 1 ? routes[0] : null);
+  if (used?.verified) return null;
   if (!route || route.verified) return own.some(r => !r.verified) ? { route: null, sure: false, instead: '' } : null;
-  const others = own.slice(0, -1), inherited = own.length ? routes.filter(r => r.via !== 'peer') : [];
-  const instead = others.some(r => r.verified) ? 'peer' : !others.length && inherited[0]?.verified ? 'principal' : '';
-  return { route, sure: routes.length === 1, instead };
+  const next = own.find(r => r !== route && r.verified), inherited = routes.filter(r => r.via !== 'peer');
+  const ahead = own.indexOf(next) - own.indexOf(route);
+  const instead = route.via !== 'peer' ? '' : next ? (ahead < 0 ? 'older' : ahead === 1 ? 'newer' : '')
+    : own.length === 1 && inherited[0]?.verified ? 'principal' : '';
+  return { route, sure: !!used || routes.length === 1, instead };
 }
 
 // normalizeKey takes a pasted routine key: trimmed, one leading "Bearer "
