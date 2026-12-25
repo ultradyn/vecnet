@@ -103,9 +103,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0;
   const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
   const job = () => ledger.job(jobId)!;
-  function serial<T>(fn: () => Promise<T> | T, quiet = false): Promise<T> {
+  /** The turn stream logs its own failures, until its signal ends it. */
+  function serial<T>(fn: () => Promise<T> | T, stream?: AbortSignal): Promise<T> {
     const work = chain.then(fn).catch(() => {
-      if (!quiet) log.warn('session lane operation failed', { jobId });
+      if (!stream || stream.aborted) log.warn('session lane operation failed', { jobId });
       throw new Error('session lane operation failed');
     });
     chain = work.catch(() => {});
@@ -350,10 +351,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (uploaded) reply.req.attachments = [uploaded.attachment];
       else if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
+        if (cancelling || store.get('cancel')) limit.abort();
         const spare = current.deadlineAt - (deps.deadlineMarginMs ?? 0) - UPLOAD_SPARE_MS - began;
         const alarm = clock.timer(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare)), () => limit.abort());
         const signal = AbortSignal.any([limit.signal, controller?.signal, deps.stopping].filter(s => s !== undefined));
-        upload = limit; if (cancelling || store.get('cancel')) limit.abort();
+        upload = limit;
         try {
           // The lane and the reply wait for this. The tries outlast a restart of the hub.
           const blob = await retryHub(() => deps.hub.putBlob(bytes, 'text/markdown', signal).catch((err: unknown) => {
@@ -461,11 +463,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       for await (const item of next.turns(job().turnCursor ? { value: job().turnCursor! } : undefined, signal)) {
         if (signal.aborted) break;
         streamAttempts = 0; // Also for an event that cannot be recorded: a job that ends before it is read again loses it.
-        let wait = await serial(() => event(item.event, item.cursor.value), true);
+        let wait = await serial(() => event(item.event, item.cursor.value), signal);
         while (wait && !signal.aborted) {
           // Fenced: re-run this same completion once its batch is reconciled.
           await untilReleased(wait.released, signal);
-          wait = await serial(() => event(item.event, item.cursor.value), true);
+          wait = await serial(() => event(item.event, item.cursor.value), signal);
         }
         if (signal.aborted) break;
         if (streamBroken) log.info('session turn stream goes on', { jobId });

@@ -225,6 +225,12 @@ test('a turn that the ledger does not take is read again every second with the s
   assert.deepEqual(s.replies().map(r => r.attachments), [[{ sha256: '1'.repeat(64), size: 100 * 1024, media_type: 'text/markdown', name: 'turn-1.md' }]]);
   assert.deepEqual(s.log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'session turn stream failed; retrying', { jobId: 'job_one' }], ['info', 'session turn stream goes on', { jobId: 'job_one' }]]);
 });
+test('a turn that the ledger does not take during a stop is logged: nothing reads it again in this run', async t => {
+  const s = await setup(t); s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  s.deps.hub.putBlob = (_bytes, _type, signal) => new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new HubError(0, 'network_error')), { once: true }));
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(s.log.entries.length, 0);
+  await s.lane.stop(); assert.deepEqual(s.log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'session lane operation failed', { jobId: 'job_one' }]]);
+});
 for (const [name, change] of [['another text', { finalText: 'y'.repeat(100 * 1024) }], ['another turn', { turnId: 'other' }]] as const) {
   test(`an upload is not used for ${name}`, async t => {
     const s = await unrecorded(t); s.from(ev => ({ ...ev, ...change }));
