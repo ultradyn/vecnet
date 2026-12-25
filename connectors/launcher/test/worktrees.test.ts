@@ -6,17 +6,17 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PluginContext } from '../src/backend.ts';
-import { unsavedWork } from '../src/worktrees.ts';
+import { removeWorktree, unsavedWork } from '../src/worktrees.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 
 const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always'];
 // A repository with one job worktree, and the context that a backend would pass.
 async function lab(t: TestContext) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'vecnet-worktrees-'))); t.after(() => removeTree(dir));
-  const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one'), calls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+  const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one'), calls: Array<{ argv: string[]; timeoutMs: number; env?: Record<string, string> }> = [];
   const exec: PluginContext['exec'] = (argv, opts) => {
-    calls.push({ argv, env: opts.env });
-    return new Promise(resolve => execFile(argv[0], argv.slice(1), { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...opts.env } },
+    calls.push({ argv, timeoutMs: opts.timeoutMs, env: opts.env });
+    return new Promise(resolve => execFile(argv[0], argv.slice(1), { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '1', GIT_EDITOR: 'true', ...opts.env } },
       (error, stdout, stderr) => resolve({ code: error ? Number(error.code) || 1 : 0, stdout, stderr })));
   };
   const git = async (...args: string[]) => {
@@ -63,6 +63,26 @@ for (const [name, reason, change, not] of [
   ['a change that a merge put aside and that has not come back', 'dirty_workspace', async f => {
     await writeFile(join(f.repo, 'more.txt'), 'x'); await commitAll(f, f.repo); await f.git('-C', f.job, 'commit', '--allow-empty', '-m', 'own');
     await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await f.git('-C', f.job, 'merge', '--autostash', '-s', 'ours', '--no-commit', 'master'); await silent(f);
+  }],
+  ...['merge', 'apply'].map(kind => [`a change that a stopped rebase --${kind} put aside`, 'dirty_workspace', async (f: Lab) => {
+    await writeFile(join(f.repo, 'tracked.txt'), 'other\n'); await commitAll(f, f.repo); await writeFile(join(f.job, 'tracked.txt'), 'own\n'); await commitAll(f, f.job);
+    await writeFile(join(f.job, 'inner', 'file.txt'), 'two\n');
+    await f.ctx.exec(['git', ...identity, '-C', f.job, 'rebase', `--${kind}`, '--autostash', 'master'], { timeoutMs: 1 }); await f.git('-C', f.job, 'checkout', '-f', 'launch/job_one'); await silent(f);
+  }]),
+  ['a patch that "git am" could not apply', 'dirty_workspace', async f => {
+    const patch = join(f.dir, 'patch'); await writeFile(join(f.repo, 'tracked.txt'), 'other\n'); await commitAll(f, f.repo); await writeFile(patch, await f.git('-C', f.repo, 'format-patch', '-1', '--stdout') + '\n');
+    await writeFile(join(f.job, 'tracked.txt'), 'own\n'); await commitAll(f, f.job); await f.ctx.exec(['git', ...identity, '-C', f.job, 'am', patch], { timeoutMs: 1 }); await silent(f);
+  }],
+  ['a new file that the untracked cache does not know', 'dirty_workspace', async f => {
+    const old = new Date('2020-01-01T00:00:00Z'), inner = join(f.job, 'inner');
+    for (const [key, value] of [['core.untrackedCache', 'true'], ['core.trustctime', 'false'], ['core.checkStat', 'minimal'], ['status.showUntrackedFiles', 'all']]) await f.git('-C', f.repo, 'config', key, value);
+    for (const dir of [inner, f.job]) await utimes(dir, old, old);
+    await f.git('-C', f.job, 'update-index', '--untracked-cache'); for (let i = 0; i < 2; i++) await f.git('-C', f.job, 'status');
+    await writeFile(join(inner, 'new.txt'), 'work'); await utimes(inner, old, old); await silent(f);
+  }, !linux],
+  ['a changed file that a sparse checkout leaves out and does not expect', 'files_hidden_from_status', async f => {
+    await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); await f.git('-C', f.repo, 'config', 'sparse.expectFilesOutsideOfPatterns', 'true');
+    await mkdir(join(f.job, 'inner')); await writeFile(join(f.job, 'inner', 'file.txt'), 'two\n'); await silent(f);
   }],
   ['a changed file marked assume-unchanged', 'files_hidden_from_status', async f => {
     await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'tracked.txt'); await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await silent(f);
@@ -145,6 +165,15 @@ test('the check writes neither to the index of the workspace nor leaves its own'
   assert.deepEqual(await readdir(scratch), []);
   const own = f.calls.filter(call => call.env?.GIT_INDEX_FILE); assert.equal(own.length, 2);
   for (const call of own) assert.ok(call.env!.GIT_INDEX_FILE.startsWith(scratch));
+  for (const option of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.untrackedCache=false', 'core.splitIndex=false', 'index.sparse=false']) assert.ok(f.calls.every(call => call.argv.includes(option)), option);
+  // What reads every file gets the time for it.
+  for (const call of f.calls) assert.equal(call.timeoutMs, call.argv.some(arg => ['status', 'read-tree', 'ls-tree'].includes(arg)) ? 600000 : 60000, call.argv.join(' '));
+});
+
+test('the removal itself forces nothing', async t => {
+  const f = await lab(t); await writeFile(join(f.job, 'new.txt'), 'work');
+  await assert.rejects(removeWorktree(f.ctx, f.repo, f.job), /git operation failed/);
+  assert.equal(await readFile(join(f.job, 'new.txt'), 'utf8'), 'work');
 });
 
 test('a Git command that fails is an error, whichever it is', async t => {

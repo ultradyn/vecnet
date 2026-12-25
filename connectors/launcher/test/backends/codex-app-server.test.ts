@@ -272,10 +272,22 @@ test('a removal gets ten minutes, and one that fails is reported with its path',
   await f.git('-C', f.repo, 'worktree', 'unlock', path); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
 });
 
+test('cleanup does not take the repository around a temporary workspace for its own', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  // Its own is damaged, and the one around it has one commit and no change.
+  await rm(join(path, '.git', 'HEAD')); await f.git('init', '-b', 'around', root); await writeFile(join(root, '.git', 'info', 'exclude'), 'job_*\n'); await f.git('-C', root, 'commit', '--allow-empty', '-m', 'around');
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'temp_workspace_not_empty', path });
+});
+
 test('a temporary workspace that cannot be deleted is reported with its path', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' || process.getuid?.() === 0 && 'no directory is closed for this user' }, async t => {
   const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
   const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
-  await handle.settle('requested'); await chmod(root, 0o500);
+  await handle.settle('requested');
+  const modules = join(String(handle.ref.extra!.workspace), '.git', 'modules'); await mkdir(modules); await chmod(modules, 0);
+  try { await assert.rejects(backend.cleanupWorkspace!(handle.ref), { code: 'EACCES' }, 'what cannot be read is not empty'); } finally { await chmod(modules, 0o700); }
+  await chmod(root, 0o500);
   try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path: String(handle.ref.extra!.workspace) }); } finally { await chmod(root, 0o700); }
 });
 

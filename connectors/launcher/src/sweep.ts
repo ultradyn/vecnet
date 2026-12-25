@@ -12,7 +12,7 @@ const orphanHooks: SessionHooks = {
 };
 // What stays until a person acts. The log names each such workspace once for each reason.
 const byHand: Record<string, string> = {
-  temp_workspace_not_empty: 'temporary workspace is not empty and stays; remove it by hand when you no longer need it',
+  temp_workspace_not_empty: 'temporary workspace is not empty and stays; look for files, commits and a stash in it, then remove it by hand when you no longer need them',
   removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
   nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
   submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
