@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -617,6 +619,28 @@ func TestHookKeepsWhatArrivedOfOneChunk(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The hub fails first and the time ends only then. That is a failure, also for a
+// decoder that dropped the first error and reads again.
+func TestHookBodyKeepsItsFirstError(t *testing.T) {
+	broken := errors.New("connection reset")
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	body := &hookBody{ctx: ctx, Reader: io.MultiReader(strings.NewReader("part"), iotest.ErrReader(broken))}
+	if raw, err := io.ReadAll(body); string(raw) != "part" || err != broken {
+		t.Fatalf("read %q, %v", raw, err)
+	}
+	stop(errHookPollCut)
+	if _, err := body.Read(make([]byte, 1)); err != broken {
+		t.Fatalf("second read: %v, want the first error", err)
+	}
+	// After the stop any end is the stop, also a clean one.
+	for _, end := range []error{broken, io.EOF, io.ErrUnexpectedEOF} {
+		if _, err := (&hookBody{ctx: ctx, Reader: iotest.ErrReader(end)}).Read(make([]byte, 1)); err != errHookPollCut {
+			t.Fatalf("%v after the stop: %v", end, err)
 		}
 	}
 }
