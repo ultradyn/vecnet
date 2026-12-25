@@ -8,14 +8,14 @@ import type { Log } from '../../hub-client/src/ports.ts';
 export function redactSecrets(s: string): string {
   return redactTokens(s.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'));
 }
-function redactTokens(s: string): string {
-  return s
-    // whsec_ keys are standard Base64 (+ / =); the hub's other secrets are base64url.
-    .replace(/whsec_[A-Za-z0-9+/=_-]+/g, '[redacted]')
-    .replace(/(?:crsr_|vn_[A-Za-z0-9]+_|\bv(?:at|rt|ac)_)[A-Za-z0-9_-]+/g, '[redacted]')
-    // Blob read tokens: base64url of a payload far longer than any identifier.
-    .replace(/\brt_[A-Za-z0-9_-]{32,}/g, '[redacted]');
-}
+const TOKENS = [
+  // whsec_ keys are standard Base64 (+ / =); the hub's other secrets are base64url.
+  /whsec_[A-Za-z0-9+/=_-]+/g,
+  /(?:crsr_|vn_[A-Za-z0-9]+_|\bv(?:at|rt|ac)_)[A-Za-z0-9_-]+/g,
+  // Blob read tokens: base64url of a payload far longer than any identifier.
+  /\brt_[A-Za-z0-9_-]{32,}/g,
+];
+function redactTokens(s: string): string { return TOKENS.reduce((text, token) => text.replace(token, '[redacted]'), s); }
 export function redactText(s: string): { text: string; changed: boolean } {
   const text = redactSecrets(s).replace(/https?:\/\/[^\s)]+/gi, url => {
     try { return `${new URL(url).origin}/[redacted]`; } catch { return '[redacted-url]'; }
@@ -32,22 +32,22 @@ const WORD = /[^ \t\n\\"'`$;|&<>(){]+/y, IN_DOUBLE_QUOTES = /[^\\"`$]+/y, VARIAB
  * The kind of each character of a command, or undefined when it is not certain.
  * Read are plain words, '…', "…", a backslash before one character, $NAME and
  * ${NAME}, a # comment at the start of a word, and operators. Anything else,
- * such as $'…', $(…), a backtick, {a,b} or a here-document, is not guessed at:
- * one misread quote turns all quotes after it around.
+ * such as $'…', $(…), a backtick, {a,b}, a here-document or a line continued
+ * with a backslash, is not guessed at: one misread quote turns all quotes after
+ * it around.
  */
 function readQuotes(s: string): Uint8Array | undefined {
   const kinds = new Uint8Array(s.length);
   let at = 0, double = false, word = false;
   const put = (kind: number, to: number) => { kinds.fill(kind, at, to); at = to; };
   while (at < s.length) {
-    const c = s[at], after = s[at + 1] ?? '', inWord: boolean = word;
+    const c = s[at], after = s[at + 1] ?? '', inWord = word;
     word = true;
     if (c === '"') { double = !double; put(MARK, at + 1); }
     else if (c === '\\') {
-      if (!after) return;
+      if (!after || after === '\n') return;
       // Before any other character in double quotes the backslash stays.
-      if (double && !/[$`"\\\n]/.test(after)) { put(QUOTED, at + 1); continue; }
-      word = inWord || after !== '\n';
+      if (double && !/[$`"\\]/.test(after)) { put(QUOTED, at + 1); continue; }
       put(MARK, at + 1); put(QUOTED, at + 1);
     } else if (c === '$') {
       const end = matchEnd(VARIABLE_NAME, s, at);
@@ -77,32 +77,59 @@ const HIDDEN = '[redacted]', HIDDEN_HOST = '[host-not-readable]';
 const SECRET_START = /(https?:\/\/)|Bearer\s+/gi;
 const HOST = /(?:[\w.-]+|\[[\da-f:.]+\])(?::\d*)?/iy, AFTER_HOST = /[/?#;|&<>()`"']/;
 const SEPARATOR = /[;|&<>()`]/, ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]};|&<>]/;
-// These have a shell read their joined arguments again, so quotes do not keep a word together.
-const JOINING = /\b(?:eval|ssh|watch|parallel)\b/;
+// Programs that run their arguments or read code, wherever one is named, and the options that hand code to others.
+const RUNS = /^(?:(?:ba|da|a|z|k|mk|c|tc|fi|pw|r|s|mo)?sh|powershell|cmd|busybox|toybox|eval|exec|source|command|builtin|coproc|trap|env|xargs|parallel|watch|entr|time|timeout|nohup|nice|ionice|setsid|stdbuf|unbuffer|script|flock|chroot|unshare|nsenter|strace|tmux|screen|at|batch|systemd-run|sudo|su|doas|pkexec|runuser|runas|npx|bunx|uvx|python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|tclsh|expect|osascript|[gmn]?awk|g?sed)[\d.]*(?:\.exe)?$/i;
+const TAKES_CODE = /^-\w*c|^-ok|^--(?:command|exec|eval)\b/;
+const ASSIGNMENT = /[A-Za-z_]\w*\+?=/y, PARAMETER = /&[\w.%[\]-]+=/y;
+/** Whether each token that redactTokens hides is a whole value, and not a piece of a path or name. In a URL, hideSecrets decides. */
+function wholeTokens(s: string): boolean {
+  return s.split(/\s+/).every(word => {
+    const before = word.split(/https?:\/\//i, 1)[0];
+    return TOKENS.every(token => [...before.matchAll(token)].every(m =>
+      /["'=:]/.test(word[m.index - 1] ?? '"') && /["',&)\]}]/.test(word[m.index + m[0].length] ?? '"')));
+  });
+}
+const nameOf = (word: string) => /^https?:/i.test(word) ? '' : word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
+/** Whether program is a plain name, with nothing hidden in it, and no word names something that would read the others again. */
+function plainCall(program: string | undefined, words: string[]): boolean {
+  return program !== undefined && /^(?!\.$)[\w.~/+@%-]+$/.test(program) &&
+    !words.some(word => RUNS.test(nameOf(word)) || TAKES_CODE.test(word) || /\bIFS\b/.test(word));
+}
+/** Whether src is one simple command that plainCall accepts: no operator, and no variable that the shell splits. */
+function isPlainCall(src: string, kinds: Uint8Array): boolean {
+  const words: string[] = [];
+  let word = '', from = 0, start = -1, program: string | undefined;
+  for (let at = 0; at <= src.length; at++) {
+    const kind = at < src.length ? kinds[at] : STOP;
+    if (kind === SPLITTING || (kind === STOP && /[^ \t]/.test(src[at] ?? ' '))) return false;
+    if (kind === MARK || kind === STOP) { word += src.slice(from, at); from = at + 1; }
+    if (kind !== STOP) { if (start < 0) start = at; continue; }
+    if (start < 0) continue;
+    // With a quote in its name, NAME=value is no assignment but the program.
+    if (program === undefined && matchEnd(ASSIGNMENT, src, start) === start) program = word;
+    words.push(word); word = ''; start = -1;
+  }
+  return plainCall(program, words);
+}
 /**
- * redactText for a shell command, or text that may quote one. Hidden are the
- * login, path and query of a URL, bearer values and the token formats above.
- * An approver decides on the result, so quotes, operators and variables stay
- * visible. So does the text after an operator or an unquoted variable, except
- * the value of a name=value pair. When readQuotes is not certain, everything
- * up to the next space is hidden, as redactText does.
- * unsure: a hidden part may be another argument or command, or the host. A
- * hidden part without it is the value of a header in quotes, or continues a
- * word that is shown, also for a second shell that reads quoted text again.
+ * Hides the login, path and query of a URL, and bearer values. read holds the
+ * kind of each character when that is certain; without it everything up to the
+ * next white space is hidden. Quotes, operators and variables stay visible, and
+ * with read so does the text after an operator or an unquoted variable, except
+ * the value of a name=value pair.
+ * loose: a hidden part is not one whole value behind text that is shown.
  */
-export function redactCommandText(s: string): { text: string; changed: boolean; unsure: boolean } {
-  const src = redactTokens(s);
+function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boolean } {
   let found: RegExpExecArray | null | undefined, foundFrom = 0;
   function find(from: number): RegExpExecArray | null {
     if (found === undefined || from < foundFrom || (found && found.index < from)) { SECRET_START.lastIndex = foundFrom = from; found = SECRET_START.exec(src); }
     return found;
   }
-  if (!find(0) && src === s) return { text: s, changed: false, unsure: false };
-  const read = readQuotes(src), kinds = read ?? new Uint8Array(src.length).fill(QUOTED), brace = src.indexOf('{'), joined = JOINING.test(src.replace(/["'\\]/g, ''));
-  // An earlier command can set a variable, and a later one can have a shell read the text again.
-  const several = kinds.some((kind, i) => kind === STOP && /[;|&<>()\n]/.test(src[i]));
-  // alone: the quotes hold nothing but this URL or header.
-  let text = '', done = 0, unsure = false, alone = false, space = -1, stop = -1;
+  if (!find(0)) return { text: src, loose: false };
+  const kinds = read ?? new Uint8Array(src.length).fill(QUOTED), brace = src.indexOf('{');
+  // In text that is nothing but a URL, &name= starts the next part of its query.
+  const onlyURL = !read && /^https?:\/\/\S+$/i.test(src);
+  let text = '', done = 0, loose = false, space = -1, stop = -1;
 
   function spaceFrom(at: number): number {
     if (space < at) for (space = at; space < src.length && !/\s/.test(src[space]);) space++;
@@ -111,31 +138,37 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
   /** Where the URL or value that starts at start is over at the latest. A quote in front of it, as in JSON, ends it too. */
   function endOf(start: number, at: number): number {
     if (stop < at) for (stop = at; stop < spaceFrom(at) && kinds[stop] !== STOP;) stop++;
-    const close = read && kinds[start - 1] === QUOTED && QUOTE.test(src[start - 1]) ? src.indexOf(src[start - 1], at) : -1;
+    // The number that approvalOptions puts behind a label that is already redacted.
+    if (!read) return stop - (/(?:\[redacted\]|…)(\(\d\))$/.exec(src.slice(Math.max(at, stop - 32), stop))?.[1].length ?? 0);
+    const close = kinds[start - 1] === QUOTED && QUOTE.test(src[start - 1]) ? src.indexOf(src[start - 1], at) : -1;
     if (close < 0 || close >= stop || !AFTER_STRING.test(src[close + 1] ?? ' ')) return stop;
     return kinds[close - 1] === MARK && close > at ? close - 1 : close;
-  }
-  /** Whether i is a quote that opens a word, or its value as in --url="…". */
-  function opens(i: number): boolean {
-    return kinds[i] === MARK && QUOTE.test(src[i]) && (i === 0 || kinds[i - 1] === STOP || kinds[i - 1] === PLAIN);
   }
   /** Whether a shell, or a second one, can act on this character. In {url,-o/etc/x} the comma starts another argument. */
   function active(i: number): boolean {
     const c = src[i];
     if (kinds[i] === MARK && c === '\\') return /\s/.test(src[i + 1]) || active(i + 1);
-    return kinds[i] >= VARIABLE || ACTIVE.test(c) || (brace >= 0 && brace < i && /[,}]/.test(c));
+    return kinds[i] >= VARIABLE || (ACTIVE.test(c) && !(onlyURL && matchEnd(PARAMETER, src, i) > i)) || (brace >= 0 && brace < i && /[,}]/.test(c));
   }
-  /** Hides all but the active characters. loose: what is hidden here does not continue a word that is shown. */
-  function hide(at: number, end: number, loose: boolean, label = HIDDEN): void {
+  /** Hides all but the active characters. apart: what is hidden here does not continue a word that is shown. */
+  function hide(at: number, end: number, apart: boolean, label = HIDDEN): void {
+    const start = at;
+    let hidden = false, variable = false;
     for (let from = at; ; at++) {
       if (at < end && !active(at)) continue;
-      if (from < at) { text += src.slice(done, from) + label; done = at; label = HIDDEN; unsure ||= loose || !read; }
-      if (at >= end) return;
-      from = at + 1; loose ||= kinds[at] !== MARK && !(alone && !several && kinds[at] === VARIABLE);
+      if (from < at) {
+        // Behind an active character stands more than the value, unless it only ends a sentence or a list.
+        loose ||= label === HIDDEN_HOST || (apart && (from === start || /[^.,:!?\]]/.test(src.slice(from, at))));
+        text += src.slice(done, from) + label; done = at; label = HIDDEN; hidden = true;
+      }
+      if (at >= end) break;
+      // A quote that the shell removes does not end the value.
+      from = at + 1; variable ||= src[at] === '$'; apart ||= kinds[at] !== MARK || !QUOTE.test(src[at]);
     }
+    loose ||= hidden && variable;
   }
   /** Shows the rest of the word without its values, up to the next secret. Returns where to look for that. */
-  function showRest(at: number, loose = false): number {
+  function showRest(at: number, apart = false): number {
     const end = spaceFrom(at);
     while (at < end) {
       const values = kinds[at] !== STOP || src[at] === '&', part = ++at, next = find(part)?.index ?? Infinity;
@@ -144,14 +177,13 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
         if (values && equals < 0 && src[at] === '=') equals = at;
       // With nothing after the = it is the padding of a token.
       const padding = equals >= 0 && at < next && /^=+["']*$/.test(src.slice(equals, at));
-      if (equals >= 0) hide(padding ? part : equals + 1, at, loose || padding);
+      if (equals >= 0) hide(padding ? part : equals + 1, at, apart || padding);
       if (at >= next) return next;
     }
     return end;
   }
   /** Hides the login and path of a URL. A path is hidden only after a host that is plain text. */
   function hideURL(start: number, at: number): number {
-    alone = !joined && opens(start - 1);
     const end = endOf(start, at);
     // Clients skip extra slashes, and some read \ as one.
     let host = at, sign = -1, odd = false;
@@ -171,21 +203,18 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
     if (!named || (path < end && !AFTER_HOST.test(src[path]))) { hide(host, end, true, HIDDEN_HOST); return showRest(end); }
     // Some clients take a quoted operator as part of the host.
     if (read && path < end && !/[/?#"']/.test(src[path])) return showRest(path, true);
-    if (path < end && /[/?#]/.test(src[path])) path++;
+    const noPath = path < end && !/[/?#]/.test(src[path]);
+    if (path < end && !noPath) path++;
     const next = read && find(path)?.index;
     let over = path;
     while (over < end && over !== next && !(read && (kinds[over] === SPLITTING || SEPARATOR.test(src[over])))) over++;
-    hide(path, over, false);
+    hide(path, over, noPath);
     return over === next ? over : showRest(over);
   }
   function hideToken(start: number, at: number): number {
-    const before = src.slice(Math.max(0, start - 74), start), header = /(?:^|["'])(?:[\w-]{1,64}: {0,8})?$/.exec(before);
-    const first = header ? start - before.length + header.index : -1;
-    alone = !joined && (first === 0 || (opens(first) && kinds[at - 1] === QUOTED));
-    // Outside quotes the next line, and the word after NAME=Bearer, is a command.
-    if (kinds[at - 1] === STOP && (src.slice(start, at).includes('\n') || (before.endsWith('=') && /(?:^|[\s;|&(])[A-Za-z_]\w{0,64}=$/.test(before)))) return at;
     const end = endOf(start, at);
-    hide(at, end, !alone);
+    // Outside quotes the value is a word of its own: another argument or, after NAME=Bearer or a line break, a command.
+    hide(at, end, kinds[at - 1] === STOP || /[\r\n]/.test(src.slice(start, at)));
     return showRest(end);
   }
   for (let scan = 0, m; (m = find(scan));) {
@@ -193,8 +222,39 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
     // The word can end in Bearer, with the value after the space.
     scan = Math.max(at, (m[1] === undefined ? hideToken(m.index, at) : hideURL(m.index, at)) - 6);
   }
-  text += src.slice(done);
-  return { text, changed: text !== s, unsure: unsure || (!read && text !== s) };
+  return { text: text + src.slice(done), loose };
+}
+
+/** unsure: a hidden part may be more than a secret, such as another argument, a command or the host. */
+interface Redacted { text: string; changed: boolean; unsure: boolean }
+/**
+ * redactText for a shell command. An approver decides on the result, so it is
+ * unsure unless all of this is certain: the text is one simple command, no
+ * program in it reads its arguments again, no variable is split or stands in a
+ * hidden part, and each hidden part is one whole value and not the program.
+ */
+export function redactCommandText(s: string): Redacted {
+  const src = redactTokens(s);
+  if (src === s && src.search(SECRET_START) < 0) return { text: s, changed: false, unsure: false };
+  const read = readQuotes(src), { text, loose } = hideSecrets(src, read), changed = text !== s;
+  return { text, changed, unsure: changed && (loose || !read || !isPlainCall(src, read) || !wholeTokens(s)) };
+}
+/** redactCommandText for a command that is given as its words. No shell reads them, unless one of them names it. */
+export function redactArguments(argv: string[]): { argv: string[]; changed: boolean; unsure: boolean } {
+  const words = argv.map(redactTokens), plain = plainCall(words[0], words);
+  const shown = words.map(word => hideSecrets(word, plain ? new Uint8Array(word.length).fill(QUOTED) : readQuotes(word)));
+  const changed = shown.some((word, i) => word.text !== argv[i]);
+  return { argv: shown.map(word => word.text), changed, unsure: changed && (!plain || shown.some(word => word.loose) || !argv.every(wholeTokens)) };
+}
+/** Whether something hidden in a request may be more than a secret: in its command, or in the name of its tool, host, directory or a path. */
+export function hidesMore(p: { command?: { line?: string; argv?: string[]; cwd?: string }; tool?: string; host?: { name: string }; paths?: Array<{ path: string }> }): boolean {
+  return (p.command?.line !== undefined && redactCommandText(p.command.line).unsure) || (p.command?.argv !== undefined && redactArguments(p.command.argv).unsure) ||
+    [p.tool, p.host?.name, p.command?.cwd, ...p.paths?.map(entry => entry.path) ?? []].some(name => name !== undefined && redactShownText(name).changed);
+}
+/** redactText for any other text an approver sees, such as a file's content. It is no command, so nothing in it is read as one. */
+export function redactShownText(s: string): Redacted {
+  const { text, loose } = hideSecrets(redactTokens(s));
+  return { text, changed: text !== s, unsure: loose || !wholeTokens(s) };
 }
 
 /** Every string (and key) in a JSON-like value with credentials redacted, structurally. */

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { PermissionDraft } from '../src/backend.ts';
 import { symlinkSync } from './fixtures/platform.ts';
-import { finishPermission, validateLaunchPermission, approvalOptions, hasShellOperators } from '../src/contract/permission.ts';
+import { finishPermission, finishPermissions, validateLaunchPermission, approvalOptions, hasShellOperators } from '../src/contract/permission.ts';
 const ctx={machineId:'xsm',jobId:'job_00000000000000000000000000',permissionMode:'ask' as const,preset:'sol',backend:'t3',workspaceRoot:'/workspace',home:'/home/test'};
 const draft=():PermissionDraft=>({kind:'edit',backend_method:'test',scope:'once',options:[{id:'yes',label:'Allow',grants:'once'},{id:'no',label:'Deny',grants:'deny'}],paths:[{path:'/workspace/file',access:'write'}],fidelity:{kind:'enforced',command:'none',paths:'enforced',host:'none'},backend_raw:{}});
 test('validateLaunchPermission accepts every valid fixture and rejects every invalid one (unknown key, v 2, bad fidelity)',()=>{
@@ -97,9 +97,26 @@ test('finishPermission keeps the shell text after a URL in the command, reason a
   const p=finishPermission({...draft(),kind:'exec',command:{line},reason:line,backend_raw:{command:line}},ctx);
   assert.equal(p.command!.line,shown);assert.equal(p.reason,shown);assert.deepEqual(p.backend_raw,{command:shown});assert.equal(p.redacted,true);
   const argv=finishPermission({...draft(),kind:'exec',command:{argv:['bash','-lc',line]}},ctx);assert.deepEqual(argv.command!.argv,['bash','-lc',shown]);
-  // An option can name the command it allows from now on.
+  // An option can name the command it allows from now on. It is no command itself, so the text behind the URL is hidden.
   const label=approvalOptions([{id:'a',label:'Always allow curl https://e.com/a;rm *',grants:'always'},{id:'b',label:'Deny',grants:'deny'}],false)[0].label;
-  assert.equal(label,'Always allow curl https://e.com/[redacted];rm *');
+  assert.equal(label,'Always allow curl https://e.com/[redacted];[redacted] *');
+});
+test('finishPermission reads only the command as shell text: a token in any other string stays hidden',()=>{
+  const finish=(change:Partial<PermissionDraft>)=>finishPermissions({...draft(),...change},ctx);
+  for (const raw of [{path:'/srv/.env',content:'PORT=8080\nAPI_AUTHORIZATION=Bearer S3CRET\nLOG_LEVEL=info\n'},{env:'AUTH=Bearer S3CRET'},{env:{AUTH:'Bearer S3CRET'}}]) {
+    const f=finish({kind:'mcp_tool',backend_raw:raw});assert.ok(!JSON.stringify(f).includes('S3CRET'));
+    assert.deepEqual([f.published.redacted,f.unsure],[true,{named:false,raw:false}],JSON.stringify(raw));
+  }
+  const proxy=finish({backend_raw:{content:'HTTP_PROXY=http://user:pa$S3CRETw@proxy.example:8080'}});assert.ok(!JSON.stringify(proxy).includes('S3CRET'));assert.equal(proxy.unsure.raw,true);
+  const title=finish({reason:'echo AUTH=Bearer S3CRET >> .env'});assert.equal(title.published.reason,'echo AUTH=Bearer [redacted] >> .env');
+  for (const line of ['echo API_AUTHORIZATION=Bearer S3CRET >> .env','fly secrets set AUTH=Bearer S3CRET']) {
+    const f=finish({kind:'exec',command:{line},reason:line,backend_raw:{command:line}});
+    assert.ok(!JSON.stringify(f).includes('S3CRET'));assert.equal(f.unsure.named,true);assert.equal(f.published.command!.shell_operators,true);
+  }
+  // Nobody can tell which host, tool or file a hidden name stands for.
+  for (const change of [{paths:[{path:'/workspace/vat_x',access:'write'}]},{kind:'exec',command:{line:'ls',cwd:'/workspace/vat_x'}}] as Array<Partial<PermissionDraft>>) assert.equal(finish(change).unsure.named,true);
+  assert.equal(finish({kind:'exec',command:{line:'ls'},host:{name:'vat_x.example'}}).published.command!.shell_operators,true);
+  assert.equal(finish({host:{name:'vat_x.example'}}).unsure.named,true);assert.equal(finish({tool:'vat_x'}).unsure.named,true);assert.equal(finish({tool:'Bash',host:{name:'e.com'}}).unsure.named,false);
 });
 test('approvalOptions marks a shortened label, trims it, and never cuts a character in half',()=>{
   const label=(text:string)=>approvalOptions([{id:'a',label:text,grants:'always'},{id:'b',label:text,grants:'once'},{id:'c',label:'No',grants:'deny'}],true).map(o=>o.label);

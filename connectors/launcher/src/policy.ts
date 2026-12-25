@@ -5,7 +5,7 @@ import type { ApprovalCategory, Ceiling, LauncherConfig } from './config.ts';
 import type { LaunchRequest } from './contract/launch-input.ts';
 import type { Directory } from './directory.ts';
 import { absolutePath, canonical } from './contract/permission.ts';
-import { redactCommandText } from './redact.ts';
+import { hidesMore } from './redact.ts';
 
 // Task 9 is not a dependency of Task 10. This structural seam is exactly its
 // planned Ledger.counts contract and accepts the real ledger without adaptation.
@@ -113,8 +113,8 @@ export function classifyPermission(p: LaunchPermission, home: string, requested:
   const categories: ApprovalCategory[] = [p.kind];
   if (p.outside_workspace === true && p.paths?.some(path => ['write','delete','move'].includes(path.access))) categories.push('outside_workspace_writes');
   const command = [...(p.command?.line === undefined ? [] : [p.command.line]),...p.command?.argv ?? []];
-  // A command nobody could read, or that the card cannot show whole, may be a privileged one.
-  const unread = command.length ? command.some(word => redactCommandText(word).unsure) : p.kind === 'exec' || p.command !== undefined;
+  // A command nobody could read, or a request that the card cannot show whole, may be a privileged one.
+  const unread = hidesMore(p) || (!command.length && (p.kind === 'exec' || p.command !== undefined));
   const privilegedCommand = unread || command.some(word => PRIVILEGED_COMMANDS.has(basename(word)) || mentionsPrivileged(word));
   const roots = ['/etc','/usr',resolve(home,'.ssh'),resolve(home,'.config')].flatMap(withTarget);
   const privilegedPath = [...p.paths?.map(entry => entry.path) ?? [],...requested]

@@ -3,7 +3,7 @@ import { realpathSync, lstatSync, readlinkSync } from 'node:fs';
 import { dirname, basename, resolve, relative, isAbsolute } from 'node:path';
 import { PermissionRefused } from '../backend.ts';
 import type { LaunchPermission, PermissionDraft, Grant, PermissionMode, PermissionRequest } from '../backend.ts';
-import { redactCommandText, redactText } from '../redact.ts';
+import { hidesMore, redactArguments, redactCommandText, redactShownText, redactText } from '../redact.ts';
 import { readSchema, validateSchema } from './metadata.ts';
 
 const schema = readSchema('launch-permission');
@@ -78,17 +78,17 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
   const root = canonical(ctx.workspaceRoot);
   const path = (p: string) => canonical(absolutePath(p,root,ctx.home));
   const paths = draft.paths?.map(p => { const full = path(p.path); return { ...p, path: full, in_workspace: within(root,full) }; });
-  const command = draft.command && { ...draft.command,
-    ...(draft.command.cwd === undefined ? {} : { cwd: path(draft.command.cwd) }),
+  const given = draft.command && { ...draft.command, ...(draft.command.cwd === undefined ? {} : { cwd: path(draft.command.cwd) }) };
+  const command = given && { ...given,
     // A command the backend mapping or the redaction could not read may hold anything.
-    shell_operators: (draft.command.line === undefined && !draft.command.argv?.length) ||
-      [draft.command.line ?? '',...draft.command.argv ?? []].some(word=>hasShellOperators(word) || redactCommandText(word).unsure),
+    shell_operators: (given.line === undefined && !given.argv?.length) || hidesMore({ ...draft, command:given, paths }) ||
+      [given.line ?? '',...given.argv ?? []].some(hasShellOperators),
   };
   const outside = paths?.some(p=>!p.in_workspace) || (command?.cwd !== undefined && !within(root,command.cwd)) ? true :
     !command && draft.fidelity.paths === 'enforced' && paths !== undefined && paths.length > 0 && paths.every(p=>p.in_workspace) ? false : 'unknown';
   return {
     ...draft, v:1,machine_id:ctx.machineId,job_id:ctx.jobId,permission_mode:ctx.permissionMode,preset:ctx.preset,backend:ctx.backend,
-    workspace_root:root,outside_workspace:outside,redacted:draft.options.some(o=>redactCommandText(o.label).changed),backend_raw_truncated:false,
+    workspace_root:root,outside_workspace:outside,redacted:draft.options.some(o=>redactShownText(o.label).changed),backend_raw_truncated:false,
     command,paths,
   };
 }
@@ -107,30 +107,44 @@ function tooDeep(x: unknown): boolean {
 export function finishPermission(draft: PermissionDraft, ctx: PermissionContext): LaunchPermission {
   return finishPermissions(draft,ctx).published;
 }
-/** full is the redacted copy before anything was shortened. unsure: what is hidden in the command, or in the raw request, may be more than secrets. */
-export interface FinishedPermission { full: LaunchPermission; published: LaunchPermission; unsure: { command: boolean; raw: boolean } }
+/** full is the redacted copy before anything was shortened. unsure: what is hidden in the command, tool, host or paths, or in the raw request, may be more than secrets. */
+export interface FinishedPermission { full: LaunchPermission; published: LaunchPermission; unsure: { named: boolean; raw: boolean } }
 export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): FinishedPermission {
   if (tooDeep(draft.backend_raw)) throw new PermissionRefused('backend permission nested too deeply');
   let raw: string;
   try { raw = JSON.stringify(draft.backend_raw); if (raw === undefined) throw new Error(); }
   catch { throw new PermissionRefused('backend permission must be JSON serialisable'); }
   const sha256 = createHash('sha256').update(raw).digest('hex');
-  const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] }, unsure = { command: false, raw: false };
+  const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] }, unsure = { named: hidesMore({ ...p, command:{ cwd:p.command?.cwd } }), raw: false };
+  // Only the command is read as shell text. The reason and the raw request can repeat it.
+  const commandText = new Map<string,string>();
   // Redact values structurally, never the serialised JSON (a bearer regex could
   // eat quotes and produce invalid JSON). Cover reason, argv and raw keys;
   // option labels are redacted during final normalization below.
-  function scrub(value: unknown, part?: keyof typeof unsure): unknown {
-    if (typeof value === 'string') {
-      const r = redactCommandText(value); if (r.changed) p.redacted = true;
-      if (part && r.unsure) unsure[part] = true;
-      return r.text;
-    }
-    if (Array.isArray(value)) return value.map(v=>scrub(v,part));
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrub(key,part) as string,scrub(v,part)]));
-    return value;
+  function scrubText(value: string, inRaw = false): string {
+    const known = commandText.get(value); if (known !== undefined) return known;
+    const r = redactShownText(value); if (r.changed) p.redacted = true;
+    if (inRaw && r.unsure) unsure.raw = true;
+    return r.text;
   }
-  const { command, backend_raw, ...rest } = JSON.parse(JSON.stringify(p)) as LaunchPermission;
-  const redacted = { ...scrub(rest) as LaunchPermission, ...(command ? { command: scrub(command,'command') as LaunchPermission['command'] } : {}), backend_raw: scrub(backend_raw,'raw') };
+  function scrub(value: unknown, inRaw = false): unknown {
+    if (typeof value === 'string') return scrubText(value,inRaw);
+    if (Array.isArray(value)) return value.map(v=>scrub(v,inRaw));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrubText(key,inRaw),scrub(v,inRaw)]));
+  }
+  const { command, ...rest } = JSON.parse(JSON.stringify(p)) as LaunchPermission;
+  if (command?.line !== undefined) {
+    const r = redactCommandText(command.line); commandText.set(command.line,r.text);
+    p.redacted ||= r.changed; unsure.named ||= r.unsure; command.line = r.text;
+  }
+  if (command?.argv) {
+    const r = redactArguments(command.argv); command.argv.forEach((word,i)=>commandText.set(word,r.argv[i]));
+    p.redacted ||= r.changed; unsure.named ||= r.unsure; command.argv = r.argv;
+  }
+  if (command?.cwd !== undefined) command.cwd = scrubText(command.cwd);
+  const { backend_raw, ...named } = rest;
+  const redacted = { ...scrub(named) as LaunchPermission, ...(command ? { command } : {}), backend_raw: scrub(backend_raw,true) };
   redacted.redacted = p.redacted;
   // Finalize options after request redaction: scrubbing a deduplication suffix
   // can collapse labels again. IDs are opaque; refuse ones unsafe to publish
@@ -247,7 +261,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   // that the tool runs it. Otherwise the raw request is there when it fits.
   const toolFirst = full.kind === 'mcp_tool' || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
   const rawNeeded = toolFirst || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
-  const unsureParts = unsure.command || (rawNeeded && unsure.raw) || offered.some(o=>redactCommandText(o.label).unsure);
+  const unsureParts = unsure.named || (rawNeeded && unsure.raw) || offered.some(o=>redactShownText(o.label).unsure);
   let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),
     ...(line === undefined ? [] : [fence(shownCommand)]),
     `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
@@ -308,7 +322,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
 }
 
 const LABEL_MAX = 64;
-function optionLabel(label: string): string { return visible(redactCommandText(label).text.replace(/[\r\n\t ]+/g,' ')).trim() || 'Option'; }
+function optionLabel(label: string): string { return visible(redactShownText(label).text.replace(/[\r\n\t ]+/g,' ')).trim() || 'Option'; }
 function cutLabel(label: string, max: number): string {
   return label.length <= max ? label : `${label.slice(0,max-1).replace(/[\uD800-\uDBFF]$/,'').trimEnd()}…`;
 }
