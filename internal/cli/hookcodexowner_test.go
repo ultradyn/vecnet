@@ -383,7 +383,7 @@ func TestCodexLegacyHookAsksForNoKnownIdentity(t *testing.T) {
 	noVecnetProfile(env)
 	writeCodexAuthority(t, env, codexRow(t, env, "peer_other", time.Now().Add(-time.Hour)))
 	limited := verifiedState(hub, "peer_A")
-	limited.LastPostToolPoll = time.Now().Add(time.Hour) // The clock is not under test.
+	limited.LastPostToolPoll, limited.PollStalls = time.Now(), 5 // A minute's pause: the clock is not under test.
 	seedState(t, path, limited)
 	for _, session := range []string{"S1", "S2"} { // Rate limited, and a session that does not own the profile.
 		if out, errs := runPostTool(t, env, session); out != "" || errs != "" || h.whoami.Load() != 0 {

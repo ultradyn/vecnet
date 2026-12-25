@@ -970,7 +970,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this %s\n", hint.profile, owner.noun())
 			}
 		}
-		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPause(s.PollStalls) {
+		// A last poll that lies in the future was recorded before the clock was set back.
+		if since := now.Sub(s.LastPostToolPoll); event == "post-tool" && since >= 0 && since < hookPause(s.PollStalls) {
 			if outcome == admitRebound {
 				// The run answered an explicit rebind window with a success
 				// diagnostic: keep the new owner even though this run's poll
@@ -1203,28 +1204,39 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		return finish(s)
 	}
-	inTime := func(s *hookState) {
+	// The run was counted as a stall when it began. It was none if it ends in time.
+	inTime := func(s *hookState) error {
 		if ctx.Err() == nil {
 			s.PollStalls = 0
 		}
+		return nil
 	}
-	e = f.update(ctx, func(s *hookState) error {
-		err := claim(s)
-		inTime(s)
-		return err
-	})
-	if e != nil {
+	endInTime := func() {
 		if ctx.Err() == nil {
-			_ = f.update(ctx, func(s *hookState) error { inTime(s); return nil })
+			_ = f.update(ctx, inTime)
 		}
-		return hookResult{}
 	}
 	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
 	// installer refuses --auto-ack for pi). A hand-written pi integration
 	// passing the flag gets delivery without the ack.
-	if !o.has("auto-ack") || pi || !ackSafe || processed == "" || ctx.Err() != nil {
+	acks := func() bool { return o.has("auto-ack") && !pi && ackSafe && processed != "" }
+	e = f.update(ctx, func(s *hookState) error {
+		if err := claim(s); err != nil {
+			return err
+		}
+		if !acks() { // else the run goes on
+			return inTime(s)
+		}
+		return nil
+	})
+	if e != nil {
+		endInTime()
 		return hookResult{}
 	}
+	if !acks() || ctx.Err() != nil {
+		return hookResult{}
+	}
+	defer endInTime()
 	// Check the backlog only now: the messages are printed and committed, so a
 	// slow or failed check can withhold the ack but never the messages.
 	if !backlogClear {

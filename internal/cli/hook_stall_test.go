@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,7 +35,7 @@ func newStallHub() *stallHub {
 }
 
 // run is one hook run at now, and reports how many polls it made.
-func (h *stallHub) run(t *testing.T, env map[string]string, now time.Time, event string) (polls int, out string) {
+func (h *stallHub) run(t *testing.T, env map[string]string, now time.Time, event string, args ...string) (polls int, out string) {
 	t.Helper()
 	previous := hookNow
 	hookNow = func() time.Time { return now }
@@ -45,10 +46,22 @@ func (h *stallHub) run(t *testing.T, env map[string]string, now time.Time, event
 	h.end, h.polls = cancel, nil
 	h.mu.Unlock()
 	var stdout, stderr bytes.Buffer
-	if code := RunContext(ctx, []string{"hook", "--event", event}, strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] }); code != 0 {
+	if code := RunContext(ctx, append([]string{"hook", "--event", event}, args...), strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] }); code != 0 {
 		t.Fatalf("hook exit %d, stderr=%q", code, stderr.String())
 	}
 	return len(h.asked()), stdout.String()
+}
+
+// settled is the state once the worker of a stalled run, which outlives the run,
+// has let go of it.
+func (h *stallHub) settled(t *testing.T, path string) hookState {
+	t.Helper()
+	unlock, err := lockPath(t.Context(), path+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	return readHookState(t, path)
 }
 
 func TestHookPause(t *testing.T) {
@@ -147,14 +160,76 @@ func TestHookStallAfterAPurgedCursorCounts(t *testing.T) {
 	env, path := hookFixture(t, h.serve)
 	seedHook(t, path, "e1.3")
 	h.run(t, env, time.Now(), "user-prompt")
-	unlock, err := lockPath(t.Context(), path+".lock") // the worker outlives its run
-	if err != nil {
-		t.Fatal(err)
-	}
-	unlock()
-	if s := readHookState(t, path); s.PollCursor != "e1.7" || s.PollStalls != 1 {
+	if s := h.settled(t, path); s.PollCursor != "e1.7" || s.PollStalls != 1 {
 		t.Fatalf("state=%+v, want the resumption point and one stall", s)
 	}
+}
+
+// A clock that was set back must not stop tool hooks until it has caught up.
+func TestHookPollsAfterTheClockWasSetBack(t *testing.T) {
+	h := newStallHub()
+	env, path := hookFixture(t, h.serve)
+	now := time.Now()
+	seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, LastPostToolPoll: now.Add(time.Hour)})
+	if polls, _ := h.run(t, env, now, "post-tool"); polls != 1 {
+		t.Fatalf("%d polls, want 1", polls)
+	}
+	if polls, _ := h.run(t, env, now.Add(4*time.Second), "post-tool"); polls != 0 {
+		t.Fatal("the rate limit does not count from the new time")
+	}
+}
+
+// The messages are out by the time of the check before an ack, but a tool call
+// waits for it all the same.
+func TestHookStallInTheAckCheckCounts(t *testing.T) {
+	for name, request := range map[string]string{"check": "/v1/events", "ack": "/v1/ack"} {
+		t.Run(name, func(t *testing.T) {
+			h := newStallHub()
+			h.deliveries(1, "text")
+			hang := true
+			env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				h.mu.Lock()
+				hung, end := hang && r.URL.Path == request && r.URL.Query().Get("after") == "", h.end
+				h.mu.Unlock()
+				if hung {
+					_, _ = io.Copy(io.Discard, r.Body) // else the server does not see the client go
+					end()
+					<-r.Context().Done()
+					return
+				}
+				h.serve(w, r)
+			})
+			now := time.Now()
+			seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, PollStalls: 2})
+			if _, out := h.run(t, env, now, "post-tool", "--auto-ack"); !strings.Contains(out, "delivery=dly_1 ") {
+				t.Fatalf("out=%q", out)
+			}
+			if s := h.settled(t, path); s.PollStalls != 3 || s.PollCursor != "e1.1" || len(s.Displayed) != 1 {
+				t.Fatalf("state=%+v, want the message and one more stall", s)
+			}
+			if polls, _ := h.run(t, env, now.Add(19*time.Second), "post-tool", "--auto-ack"); polls != 0 {
+				t.Fatal("no pause after the third stall")
+			}
+			h.mu.Lock()
+			hang = false
+			h.mu.Unlock()
+			h.run(t, env, now.Add(20*time.Second), "post-tool", "--auto-ack")
+			if s := h.settled(t, path); s.PollStalls != 0 || len(h.acks) != 1 {
+				t.Fatalf("state=%+v acks=%q, want an ack and no stalls", s, h.acks)
+			}
+		})
+	}
+	// A check that ends in time without an ack is no stall.
+	t.Run("check finds an unread message", func(t *testing.T) {
+		h := newStallHub()
+		h.deliveries(2, "text")
+		env, path := hookFixture(t, h.serve)
+		seedState(t, path, hookState{PollCursor: "e1.1", Shown: []string{}, PollStalls: 2})
+		h.run(t, env, time.Now(), "post-tool", "--auto-ack")
+		if s := h.settled(t, path); s.PollStalls != 0 || s.BacklogClear || len(h.acks) != 0 {
+			t.Fatalf("state=%+v acks=%q", s, h.acks)
+		}
+	})
 }
 
 // Another hub owes nothing for the old one's stalls, and the key must not stay
