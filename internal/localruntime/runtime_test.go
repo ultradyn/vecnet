@@ -345,8 +345,53 @@ func TestSystemdEscaping(t *testing.T) {
 	o.Node = "/opt/space %n $NODE/node"
 	r := ensure(t, o)
 	unit := string(read(t, r.Unit))
-	if !strings.Contains(unit, "%%n") || !strings.Contains(unit, "$$NODE") || !strings.Contains(unit, `\"quote\"`) {
-		t.Fatalf("unsafe systemd expansion: %s", unit)
+	for _, want := range []string{
+		`ExecStart="/opt/space %%n $NODE/node" `,
+		`/space %%n $HOME \"quote\""`,  // Environment=
+		`/space %%n $$HOME \"quote\"/`, // the script, an argument
+	} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("unsafe systemd expansion, want %s in: %s", want, unit)
+		}
+	}
+}
+
+// systemd's own parser reads the unit, without the user's manager, and has to
+// find the program.
+func TestSystemdFindsNode(t *testing.T) {
+	o, _ := fixture(t)
+	analyze, err := exec.LookPath("systemd-analyze")
+	if err != nil {
+		t.Skip("no systemd-analyze")
+	}
+	localruntime.StageFewAssets(t)
+	const missing = "is not executable"
+	verify := func(t *testing.T, unit string) string {
+		t.Helper()
+		dir := privateHome(t)
+		file := filepath.Join(dir, "vecnet-test.service")
+		write(t, file, unit)
+		c := exec.Command(analyze, "--user", "--man=no", "verify", file)
+		c.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_RUNTIME_DIR=" + dir, "SYSTEMD_UNIT_PATH=" + dir + ":/usr/lib/systemd/user"}
+		out, _ := c.CombinedOutput() // its exit status also judges the host's own units
+		return string(out)
+	}
+	if out := verify(t, "[Service]\nExecStart=/nonexistent/node\n"); !strings.Contains(out, "/nonexistent/node "+missing) {
+		t.Skipf("systemd-analyze does not look for the program here: %s", out)
+	}
+	for _, dir := range []string{"plain", "a $NODE b", "a ${NODE} b", "a $$ b", "a %n b", "a %% b", `a "q" \ b`} {
+		t.Run(dir, func(t *testing.T) {
+			o := o
+			o.Home = privateHome(t)
+			o.Node = filepath.Join(t.TempDir(), dir, "node")
+			write(t, o.Node, "#!/bin/sh\n")
+			if err := os.Chmod(o.Node, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if out := verify(t, string(read(t, ensure(t, o).Unit))); strings.Contains(out, missing) {
+				t.Errorf("systemd does not find %s: %s", o.Node, out)
+			}
+		})
 	}
 }
 func TestConcurrentEnsureSerializesActivation(t *testing.T) {

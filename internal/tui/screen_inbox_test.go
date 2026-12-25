@@ -95,7 +95,7 @@ func (f *inboxAPI) Answer(ctx context.Context, a opapi.OpenApproval, option int)
 	return err
 }
 
-func (f *inboxAPI) ReadThread(ctx context.Context, id string) (opapi.ReadResult, error) {
+func (f *inboxAPI) ReadThread(ctx context.Context, id string, _ opapi.ReadThreadQuery) (opapi.ReadResult, error) {
 	f.note(&f.read, id)
 	return opapi.ReadResult{Marked: 1}, f.hit(ctx, "ReadThread")
 }
