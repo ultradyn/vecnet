@@ -395,8 +395,11 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 	}
 	delete(s.mustMark, id)
 	q := opapi.ReadThreadQuery{Through: last}
-	if listed := m.Data.Inbox.Deliveries; len(listed) > 0 { // newest first
-		q.UnlistedThrough = listed[0].DeliveryID
+	for _, d := range m.Data.Inbox.Deliveries { // newest first
+		if d.DeliveryID <= m.heard {
+			q.UnlistedThrough = d.DeliveryID
+			break
+		}
 	}
 	if q == (opapi.ReadThreadQuery{}) {
 		return nil // nothing was shown, and without a bound the hub marks everything

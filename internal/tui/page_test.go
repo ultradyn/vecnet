@@ -142,11 +142,13 @@ func (a *pageAPI) Matrix(ctx context.Context, id, after string, limit int) (opap
 	return out, nil
 }
 
-// Inbox counts the unread messages of each thread, as the hub does.
-func (a *pageAPI) Inbox(ctx context.Context, q opapi.InboxQuery) (opapi.Inbox, error) {
-	out, err := a.fakeAPI.Inbox(ctx, q)
+// Inbox counts the unread messages of each thread, as the hub does. A held one
+// answers with what the hub has when it is released.
+func (a *pageAPI) Inbox(ctx context.Context, _ opapi.InboxQuery) (opapi.Inbox, error) {
+	err := a.hit(ctx, "Inbox")
 	a.cmu.Lock()
 	defer a.cmu.Unlock()
+	out := a.inbox
 	out.UnreadByThread = map[string]int{}
 	for id, n := range a.unread {
 		if n > 0 {
@@ -156,8 +158,27 @@ func (a *pageAPI) Inbox(ctx context.Context, q opapi.InboxQuery) (opapi.Inbox, e
 	return out, err
 }
 
+// list puts a reaction that woke the operator at the top of the inbox.
+func (a *pageAPI) list(delivery string) {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	a.inbox.Deliveries = append([]opapi.InboxDelivery{{DeliveryID: delivery, MessageID: "msg_reaction", ThreadID: chatHark, Sender: chatCodex, Kind: "reaction", Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}, a.inbox.Deliveries...)
+}
+
+// unreadListed is the deliveries that the inbox lists as unread, newest first.
+func (a *pageAPI) unreadListed() (ids []string) {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	for _, d := range a.inbox.Deliveries {
+		if d.ReadAt == nil {
+			ids = append(ids, d.DeliveryID)
+		}
+	}
+	return ids
+}
+
 // ReadThread leaves unread, as the hub does, what came after the newest message
-// that the mark names.
+// that the mark names, and the reactions after the delivery that it names.
 func (a *pageAPI) ReadThread(ctx context.Context, id string, q opapi.ReadThreadQuery) (opapi.ReadResult, error) {
 	if a.onRead != nil {
 		a.onRead()
@@ -165,6 +186,12 @@ func (a *pageAPI) ReadThread(ctx context.Context, id string, q opapi.ReadThreadQ
 	a.cmu.Lock()
 	a.readIDs = append(a.readIDs, id)
 	a.marks = append(a.marks, q)
+	a.cmu.Unlock()
+	if err := a.hit(ctx, "ReadThread"); err != nil {
+		return opapi.ReadResult{}, err
+	}
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
 	later := 0
 	if q.Through != "" {
 		msgs := a.byID[id].messages
@@ -172,8 +199,14 @@ func (a *pageAPI) ReadThread(ctx context.Context, id string, q opapi.ReadThreadQ
 	}
 	marked := max(a.unread[id]-later, 0)
 	a.unread[id] -= marked
-	a.cmu.Unlock()
-	return opapi.ReadResult{Marked: marked}, a.hit(ctx, "ReadThread")
+	a.inbox.Deliveries = slices.Clone(a.inbox.Deliveries) // an answer under way has the old ones
+	for i, d := range a.inbox.Deliveries {
+		if d.ThreadID == id && d.Kind == "reaction" && d.ReadAt == nil && d.DeliveryID <= q.UnlistedThrough {
+			a.inbox.Deliveries[i].ReadAt = new(chatAt(7, 30))
+			marked++
+		}
+	}
+	return opapi.ReadResult{Marked: marked}, nil
 }
 
 // requests is what the hub was asked since the last reset, and the matrix

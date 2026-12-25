@@ -303,6 +303,7 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 		msg.err = &receivedHubError{checked: &checked, cause: msg.err}
 	}
 	delete(m.inflight, msg.key)
+	heard := m.heard
 	if msg.err == nil {
 		delete(m.Data.Errs, msg.key)
 		msg.apply(m)
@@ -345,6 +346,14 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 	var follow tea.Cmd
 	if msg.key == "inbox" && msg.err == nil && m.Data.Inbox.Me.PeerID != "" && !m.Data.MineKnown && !m.inflight["mine"] && !m.stopped() {
 		follow = m.Reload("mine", "other")
+	}
+	if m.heard != heard {
+		// This inbox stood in for events (Model.heard). A log that was read
+		// before it may be missing a reaction that it lists.
+		for id := range m.Data.Thread {
+			m.rewindAll(id)
+		}
+		follow = tea.Batch(follow, m.startLoads([]string{threadPrefix + m.CurrentThread}, nil))
 	}
 	return tea.Batch(again, follow, m.broadcast(Loaded{Key: msg.key, Err: msg.err}))
 }
@@ -455,10 +464,17 @@ func (m *Model) fetch(key string) tea.Cmd {
 	api, ctx, now := m.API, m.ctx, m.Now
 	switch key {
 	case "inbox":
+		gaps := m.gaps
 		return func() tea.Msg {
 			v, err := api.Inbox(ctx, opapi.InboxQuery{Limit: pageLimit})
 			return loadMsg{key: key, err: err, hubNow: v.Now, at: now(), apply: func(m *Model) {
 				m.Data.Inbox = v
+				if gaps == m.gaps && gaps != m.heardGaps {
+					m.heardGaps = gaps
+					if len(v.Deliveries) > 0 { // newest first
+						m.heard = max(m.heard, v.Deliveries[0].DeliveryID)
+					}
+				}
 				for _, st := range m.Data.Thread {
 					if st.BlobStates == nil {
 						st.BlobStates = map[string]blobwire.State{}
@@ -1002,6 +1018,15 @@ func (m *Model) onTailBatch(msg tailBatchMsg) tea.Cmd {
 		}
 		tags = append(tags, eventTags...)
 		if ev.Type == "delivery" {
+			var d envelope.Delivery
+			if json.Unmarshal(ev.Data, &d) == nil {
+				m.heard = max(m.heard, d.DeliveryID)
+				if d.Message.Reaction != nil {
+					// The reaction event, which does this too, comes after it and
+					// so may be in the next batch.
+					m.rewindTo(d.Message.ThreadID, d.Message.Reaction.Target)
+				}
+			}
 			for _, tag := range eventTags {
 				if strings.HasPrefix(tag, threadPrefix) {
 					m.accepting[tag] = true
@@ -1028,6 +1053,7 @@ func (m *Model) onTailBatch(msg tailBatchMsg) tea.Cmd {
 		}
 	}
 	if msg.batch.Reset {
+		m.gaps++
 		// A purged cursor skipped events, reactions among them, which change
 		// held messages in place: every held thread's next load fetches it
 		// again whole.
