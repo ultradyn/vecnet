@@ -1,8 +1,8 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink as link, utimes, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink as link, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import type { PluginContext } from '../src/backend.ts';
@@ -11,9 +11,29 @@ import { standInMounts } from './fixtures/mounts.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 
 const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always'];
-// A repository with one job worktree, and the context that a backend would pass.
+// A repository with one job worktree, and the context that a backend would pass. Git makes it once and each test gets a copy:
+// a process that starts Git takes about 0.1 s on Windows.
+let made: ReturnType<typeof make> | undefined;
+after(async () => { if (made) await removeTree((await made).dir); });
 async function lab(t: TestContext) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'vecnet-worktrees-'))); t.after(() => removeTree(dir));
+  const first = await (made ??= make()), f = await place(); t.after(() => removeTree(f.dir));
+  await cp(first.dir, f.dir, { recursive: true, preserveTimestamps: true });
+  const record = join(f.repo, '.git', 'worktrees', 'job_one'), slashes = (path: string) => path.replaceAll('\\', '/');
+  await writeFile(join(record, 'gitdir'), slashes(join(f.job, '.git')) + '\n'); await writeFile(join(f.job, '.git'), `gitdir: ${slashes(record)}\n`);
+  await f.git('-C', f.job, 'update-index', '--refresh'); // The copies are new files to the index, and a sparse checkout leaves such files alone.
+  return f;
+}
+async function make() {
+  const f = await place(), { repo, git } = f;
+  await git('init', '-b', 'master', repo);
+  await mkdir(join(repo, 'inner')); await writeFile(join(repo, 'inner', 'file.txt'), 'one\n'); await writeFile(join(repo, 'tracked.txt'), 'one\n');
+  await git('-C', repo, 'add', '.'); await git('-C', repo, 'commit', '-m', 'fixture');
+  await writeFile(join(repo, '.git', 'info', 'exclude'), 'ignored/\n');
+  await git('-C', repo, 'worktree', 'add', '-b', 'launch/job_one', f.job);
+  return f;
+}
+async function place() {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'vecnet-worktrees-')));
   const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one'), calls: Array<{ argv: string[]; timeoutMs: number; env?: Record<string, string> }> = [];
   const exec: PluginContext['exec'] = (argv, opts) => {
     calls.push({ argv, timeoutMs: opts.timeoutMs, env: opts.env });
@@ -24,11 +44,6 @@ async function lab(t: TestContext) {
     const r = await exec(['git', ...identity, ...args], { timeoutMs: 1 }); calls.pop();
     assert.equal(r.code, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim();
   };
-  await git('init', '-b', 'master', repo);
-  await mkdir(join(repo, 'inner')); await writeFile(join(repo, 'inner', 'file.txt'), 'one\n'); await writeFile(join(repo, 'tracked.txt'), 'one\n');
-  await git('-C', repo, 'add', '.'); await git('-C', repo, 'commit', '-m', 'fixture');
-  await writeFile(join(repo, '.git', 'info', 'exclude'), 'ignored/\n');
-  await git('-C', repo, 'worktree', 'add', '-b', 'launch/job_one', job);
   const ctx = { exec } as unknown as PluginContext;
   return { dir, repo, job, git, calls, ctx, check: () => unsavedWork(ctx, job) };
 }
@@ -151,14 +166,14 @@ for (const [name, reason, change, not] of [
   }],
 ] as Array<[string, string, (f: Lab) => Promise<void>, boolean?]>) {
   test(`a workspace stays with ${name}`, { skip: not ? 'this system cannot make it' : false }, async t => {
-    const f = await lab(t); assert.equal(await f.check(), undefined, 'clean before');
-    await change(f);
+    const f = await lab(t); await change(f);
     assert.equal(await f.check(), reason);
   });
 }
 
 // Nothing in these is lost, so the workspace must go: one that stays for no reason stays for ever.
 for (const [name, change, not] of [
+  ['nothing but its last commit', async () => {}],
   ['files that Git ignores', async f => { await mkdir(join(f.job, 'ignored', 'deep'), { recursive: true }); await writeFile(join(f.job, 'ignored', 'deep', 'out.log'), 'x'); }],
   ['commits on its branch', async f => { await writeFile(join(f.job, 'new.txt'), 'x'); await commitAll(f, f.job); }],
   ['a sparse checkout', async f => { await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); assert.deepEqual((await readdir(f.job)).sort(), ['.git', 'tracked.txt']); }],
