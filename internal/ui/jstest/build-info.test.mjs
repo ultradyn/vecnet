@@ -81,12 +81,12 @@ test('a hub that went back to the version of the page needs no reload', async t 
 });
 
 test('a failed read keeps the last good line, and a later one replaces the unknown line', async t => {
-  const h = shown(t, [new Error('down'), 503, A, new Error('down'), 502, B]);
+  const h = shown(t, [new Error('down'), 503, A, new Error('down'), 502, null, { ok: true }, B]);
   await settle();
   assert.equal(h.root.textContent, 'vecnet dev · unknown · unknown · unknown');
   const lines = [];
-  for (let i = 0; i < 5; i++) { h.info.refresh(); await settle(); lines.push([h.root.textContent.split(' · ')[0], !!h.button()]); }
-  assert.deepEqual(lines, [['vecnet dev', false], ['vecnet 0.2.6', false], ['vecnet 0.2.6', false], ['vecnet 0.2.6', false], ['vecnet 0.2.7', true]]);
+  for (let i = 0; i < 7; i++) { h.info.refresh(); await settle(); lines.push([h.root.textContent.split(' · ')[0], !!h.button()]); }
+  assert.deepEqual(lines, [['vecnet dev', false], ...Array(5).fill(['vecnet 0.2.6', false]), ['vecnet 0.2.7', true]]);
 });
 
 test('a read asked for while one runs follows it, so the old hub does not have the last word', async t => {

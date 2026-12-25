@@ -47,8 +47,9 @@ export function createBuildInfo(root, { reload, loaded = '', onLoaded = () => {}
     const limit = deadline(75000);
     try {
       const r = await fetch('/healthz', { cache: 'no-store', signal: limit.signal });
-      if (!r.ok) return;
-      info = await r.json();
+      const next = r.ok && await r.json();
+      if (!next || !next.version) return;
+      info = next;
     } catch { return; /* the last good line stays */ } finally { limit.done(); }
     if (!loaded) onLoaded(loaded = buildOf(info));
     draw();

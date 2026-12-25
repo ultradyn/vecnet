@@ -340,7 +340,7 @@ test('blob reads, the activity stream and the poll have no 75 s limit', async t 
 const r2 = (f, extra = {}) => createApi({ secret: 'vn_op', fetch: f.fetch, XHR: f.XHR, now: f.now, ...extra });
 const refOf = o => ({ sha256: o.sha256, blob_id: o.blob_id });
 
-test('completing an upload waits as long as storage takes', async t => {
+test('completing an upload waits as long as storage takes', { timeout: 30000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fakeR2();
   let completing, release;
