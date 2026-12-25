@@ -543,6 +543,14 @@ func (r *mcpRelay) replyError(id json.RawMessage, err error) error {
 	if errors.As(err, &binding) {
 		return r.rpcError(id, -32602, binding.message)
 	}
+	var refusal *mcpRefusalError
+	if errors.As(err, &refusal) {
+		body := map[string]any{"code": refusal.code, "message": refusal.message}
+		if refusal.data != nil {
+			body["data"] = refusal.data
+		}
+		return r.emitValue(map[string]any{"jsonrpc": "2.0", "id": id, "error": body})
+	}
 	var hub *hubError
 	if errors.As(err, &hub) {
 		code := hub.Code
@@ -565,6 +573,89 @@ func mcpRelayCode(code string) bool {
 		}
 	}
 	return true
+}
+
+// The JSON-RPC errors a hub sends with a non-2xx status and a client acts on:
+// an unknown method, a request that names no revision, and the two of MCP
+// 2026-07-28 from which it corrects the revision it speaks (PROTOCOL §4.1).
+const (
+	mcpMethodNotFound     = -32601
+	mcpInvalidParams      = -32602
+	mcpHeaderMismatch     = -32020
+	mcpUnsupportedVersion = -32022
+)
+
+// mcpRefusalError is such an error with only what may reach stdout. It is
+// still the hubError that every other part of the relay looks for.
+type mcpRefusalError struct {
+	hub     error
+	code    int
+	message string
+	data    map[string]any
+}
+
+func (e *mcpRefusalError) Error() string { return e.hub.Error() }
+func (e *mcpRefusalError) Unwrap() error { return e.hub }
+
+// refusal reads the body of a non-2xx answer to the request id, sent in the
+// revision requested. It is nil for anything but one of the errors above.
+func (r *mcpRelay) refusal(body []byte, id json.RawMessage, requested string) *mcpRefusalError {
+	var reply mcpRelayMessage
+	var e struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(body, &reply) != nil || reply.JSONRPC != "2.0" || reply.Method != "" || len(reply.Result) > 0 ||
+		len(id) == 0 || mcpRequestID(reply.ID) != mcpRequestID(id) || json.Unmarshal(reply.Error, &e) != nil {
+		return nil
+	}
+	secret := func(s string) bool { return r.c.secret != "" && strings.Contains(s, r.c.secret) }
+	out := &mcpRefusalError{code: e.Code}
+	switch e.Code {
+	case mcpMethodNotFound, mcpInvalidParams, mcpHeaderMismatch:
+	case mcpUnsupportedVersion:
+		// requested is the relay's own knowledge, not the hub's word for it.
+		out.data = map[string]any{"requested": requested}
+		var data map[string]json.RawMessage
+		_ = json.Unmarshal(e.Data, &data)
+		for _, key := range []string{"supported", "supportedVersions"} {
+			var listed []string
+			if json.Unmarshal(data[key], &listed) != nil || listed == nil {
+				continue
+			}
+			versions := []string{}
+			for _, v := range listed {
+				if len(versions) < mcpRefusalVersions && mcpRevisionName(v) && !secret(v) {
+					versions = append(versions, v)
+				}
+			}
+			out.data[key] = versions
+		}
+	default:
+		return nil
+	}
+	out.message = strings.TrimSpace(displayText(e.Message))
+	if out.message == "" || secret(out.message) {
+		out.message = "the hub refused the request"
+	}
+	out.message = firstRunes(out.message, mcpRefusalRunes)
+	return out
+}
+
+const (
+	mcpRefusalRunes    = 200 // of the hub's message
+	mcpRefusalVersions = 16  // in each list
+)
+
+// mcpRevisionName reports whether v can be a protocol revision, today a date.
+func mcpRevisionName(v string) bool {
+	for _, c := range v {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return len(v) > 0 && len(v) <= 32
 }
 
 var errMCPListenEnded = errors.New("subscription stream ended")
@@ -850,11 +941,28 @@ func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, em
 	if version != "" {
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	resp, err := r.c.send(req)
+	// As client.send, which would drop the body of a refusal.
+	resp, err := r.c.hc.Do(req)
 	if err != nil {
-		return err
+		if requestCanceled(ctx, err) {
+			return context.Canceled
+		}
+		return &netError{err: err, deadline: requestExpired(ctx, err)}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		err := readHubError(resp, r.c.allowHTTP)
+		// What the hub says of the relay's own requests is not the client's
+		// answer: nothing of a recovery's initialize (no st), and of a
+		// catalogue fetch only that the client's revision is refused.
+		if refusal := r.refusal(body, msg.ID, version); refusal != nil && st != nil && (emit || refusal.code == mcpHeaderMismatch || refusal.code == mcpUnsupportedVersion) {
+			refusal.hub = err
+			return refusal
+		}
+		return err
+	}
 	if resp.StatusCode == http.StatusNoContent {
 		return errPeerDisabled
 	}

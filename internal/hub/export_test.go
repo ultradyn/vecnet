@@ -40,6 +40,14 @@ func (h *Hub) ReachQueued(peerID string) string {
 	return h.reachUnwritten[peerID].value
 }
 
+// OutcomesWaiting is how many outcomes wait for the next transaction that stores
+// them.
+func (h *Hub) OutcomesWaiting() int {
+	h.outcomeMu.Lock()
+	defer h.outcomeMu.Unlock()
+	return len(h.outcomes)
+}
+
 // HoldReachWrites makes every reachability write wait until release runs.
 func (h *Hub) HoldReachWrites() (release func()) {
 	h.reachTurn.Lock()
