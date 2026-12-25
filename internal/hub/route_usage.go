@@ -54,14 +54,14 @@ func (h *Hub) NoteRouteAttempt(ctx context.Context, a RouteAttemptObservation) {
 	}
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), statisticsWait)
 	defer cancel()
-	release := context.AfterFunc(ctx, func() {
+	stop := context.AfterFunc(ctx, func() {
 		if stopNearlyOver(ctx) {
 			cancel()
 			return
 		}
 		time.AfterFunc(statisticsGrace, cancel)
 	})
-	defer release()
+	defer stop()
 	if err := store.InsertRouteAttempt(bounded, h.DB, row, h.Now()); err != nil {
 		stage := "normalize"
 		var failure *store.RouteAttemptWriteError

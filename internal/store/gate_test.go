@@ -348,6 +348,21 @@ func TestAFailedWriteGivesItsTurnBack(t *testing.T) {
 	}
 }
 
+func TestCloseClosesTheWriteConnectionToo(t *testing.T) {
+	db, _ := gateDB(t)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, pool := range map[string]*sql.DB{"reads": db.DB, "writes": db.Writer} {
+		if n := pool.Stats().OpenConnections; n != 0 || pool.Ping() == nil {
+			t.Errorf("%d connections for %s after Close", n, name)
+		}
+	}
+	if err := db.SetMeta(t.Context(), "k", "v"); err == nil || errors.Is(err, ErrBusy) {
+		t.Errorf("a write after Close: %v", err)
+	}
+}
+
 func TestADBWithoutAGateWrites(t *testing.T) {
 	gated, _ := gateDB(t)
 	db := &DB{DB: gated.DB}

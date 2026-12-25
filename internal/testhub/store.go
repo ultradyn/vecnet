@@ -117,8 +117,8 @@ func (e *Env) OneConnection(t *testing.T) {
 
 // closeUnsynced closes a finished fixture. The last connection to close, which is
 // one for reads, checkpoints, and under NORMAL that flushes the whole file to disk
-// just before the test directory is deleted. A leaked connection costs one second here and
-// loses the saving, nothing else.
+// just before the test directory is deleted. A leaked connection costs one second
+// here and loses the saving, nothing else.
 func closeUnsynced(db *store.DB) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
