@@ -127,8 +127,9 @@ function newKey() {
   return 'ui-blob-' + [...b].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
-// readBounded reads at most max bytes; null when the body runs longer.
-async function readBounded(r, max) {
+// readBounded reads at most max bytes; null when the body runs longer. heard is
+// called for each piece that came.
+async function readBounded(r, max, heard = () => {}) {
   if (!r.body || typeof r.body.getReader !== 'function') {
     const b = new Uint8Array(await r.arrayBuffer());
     return b.length > max ? null : b;
@@ -138,6 +139,7 @@ async function readBounded(r, max) {
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (value.length) heard();
     n += value.length;
     if (n > max) { reader.cancel().catch(() => {}); return null; }
     parts.push(value);
@@ -183,7 +185,9 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
 
   // meta: resolve to { status, etag, body } so a caller can use the ETag; a
   // 304 (If-None-Match matched) resolves to { status: 304, etag, body: null }.
-  async function exchange(method, path, { body, headers, signal, read = 'json', meta = false }) {
+  // heard, for a blob: the body is read in pieces, no further than max bytes,
+  // and heard() is called when the answer begins and for each piece.
+  async function exchange(method, path, { body, headers, signal, read = 'json', meta = false, max = Infinity, heard }) {
     const hd = { Authorization: 'Bearer ' + secret, Accept: 'application/json', ...headers };
     if (body !== undefined) hd['Content-Type'] = 'application/json';
     let r;
@@ -200,7 +204,15 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     // null means 204 and nothing else: the pump reads it as "peer disabled".
     if (r.status === 204) return null;
     if (r.ok && read === 'blob') {
-      try { return await r.blob(); } catch (e) { throw transportError(e, UNREADABLE); }
+      let bytes = null;
+      try {
+        if (!heard) return await r.blob();
+        heard();
+        if (Number(r.headers.get('Content-Length')) > max) { if (r.body) r.body.cancel().catch(() => {}); }
+        else bytes = await readBounded(r, max, heard);
+      } catch (e) { throw transportError(e, UNREADABLE); }
+      if (!bytes) throw new APIError(413, 'blob_too_large', 'the file is larger than expected');
+      return new Blob([bytes], { type: r.headers.get('Content-Type') || '' });
     }
     let j = null;
     try {
@@ -507,8 +519,9 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     startUpdate: () => post('/v1/admin/update'),
     prefs, patchPrefs, previewPrefs,
     // blob(sha) reads a hub-hosted blob; blob(sha, id) a direct R2 one.
-    // Both accept a third options argument to cancel the entire body read.
-    blob: (sha, id, { signal } = {}) => (id ? download({ sha256: sha, blob_id: id }, { signal }) : get('/v1/blobs/' + seg(sha), { read: 'blob', signal })),
+    // Both accept a third options argument to cancel the entire body read; max
+    // and heard (exchange) are for the first alone.
+    blob: (sha, id, { signal, max, heard } = {}) => (id ? download({ sha256: sha, blob_id: id }, { signal }) : get('/v1/blobs/' + seg(sha), { read: 'blob', signal, max, heard })),
     capabilities, download,
     // Metadata only (no link, no mint): an R2 file's state on the hub clock.
     blobStatus: (sha, id, { signal } = {}) => get('/v1/blobs/' + seg(sha) + '/status' + query({ blob_id: id }), { signal }),
