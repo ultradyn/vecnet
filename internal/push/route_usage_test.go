@@ -535,8 +535,8 @@ func TestRouteAttemptGrokClassificationAndBudget(t *testing.T) {
 }
 
 // A connector wraps the real SQLite driver. A telemetry Begin is identified by
-// its detached <=1s context; insert/prune/commit faults require route_attempts
-// SQL. No trigger or fault targets a settlement table.
+// its deadline, which outcomes do not have; insert/prune/commit faults require
+// route_attempts SQL. No trigger or fault targets a settlement table.
 type t1SQLFault struct {
 	mu                        sync.Mutex
 	stage                     string
@@ -570,7 +570,7 @@ type t1SQLConn struct {
 
 func (c *t1SQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	c.telemetry = false
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= time.Second {
+	if deadline, ok := ctx.Deadline(); ok {
 		c.telemetry = true
 		c.fault.mu.Lock()
 		c.fault.begins++
@@ -663,13 +663,14 @@ func (tx *t1SQLTx) Rollback() error {
 
 func t1InterposePushSQL(t *testing.T, f *fixture, stage string) *t1SQLFault {
 	t.Helper()
-	original := f.env.Hub.DB.DB
+	original := *f.env.Hub.DB
 	fault := &t1SQLFault{stage: stage}
 	dsn := "file:" + filepath.Join(f.env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(t1SQLConnector{driver: original.Driver(), dsn: dsn, fault: fault})
 	wrapped.SetMaxOpenConns(4)
-	f.env.Hub.DB.DB = wrapped
-	t.Cleanup(func() { wrapped.Close(); f.env.Hub.DB.DB = original })
+	f.env.Hub.DB.DB, f.env.Hub.DB.Writer = wrapped, nil // writes go through it too
+	// The gate stays as it is: a timer of a push that has ended may still read it.
+	t.Cleanup(func() { wrapped.Close(); f.env.Hub.DB.DB, f.env.Hub.DB.Writer = original.DB, original.Writer })
 	return fault
 }
 
