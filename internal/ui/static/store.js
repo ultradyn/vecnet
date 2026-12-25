@@ -297,6 +297,8 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
       accepting.clear();
       return late ? { rs } : undefined;
     };
+    const refused = () => ({ rs: unpaid() });
+    const loadSkipped = () => { for (const r of waiting()) r.mark('delivery'); };
     while (!aborted()) {
       try {
         if (unshown) {
@@ -367,7 +369,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         owed = after;
       } catch (e) {
         if (aborted() || e.status === 401 || e.status === 403) break;
-        if (skipped) for (const r of waiting()) r.mark('delivery');
+        if (skipped) loadSkipped();
         skipped = false;
         const oldest = e.status === 409 && e.details && e.details.oldest_cursor;
         if (oldest) {
@@ -385,7 +387,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (!unshown) setConn('reconnecting');
         // A plain refusal of the ack will not change on retry.
         if (e.status >= 400 && e.status < 500 && e.status !== 429) {
-          if (owed) unshown = { rs: unpaid() };
+          if (owed) unshown = refused();
           owed = undefined;
         }
         await sleep(retryDelay(backoff, random), signal, tab);

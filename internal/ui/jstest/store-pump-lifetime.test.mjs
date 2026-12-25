@@ -57,7 +57,7 @@ const batch = cursor => ({
   next_cursor: cursor,
 });
 
-function fixture(t, script) {
+function fixture(t, script, refusals = []) {
   const observed = observedController();
   t.after(() => observed.controller.abort());
   const polls = [], acks = [], sleeps = [], order = [];
@@ -70,7 +70,11 @@ function fixture(t, script) {
       if (value instanceof Error) throw value;
       return value;
     },
-    async ack(cursor) { acks.push(cursor); order.push(`ack:${cursor}`); },
+    async ack(cursor) {
+      if (refusals.length) throw refusals.shift();
+      acks.push(cursor);
+      order.push(`ack:${cursor}`);
+    },
   };
   const store = createStore({
     api, random: () => 0.5,
@@ -419,10 +423,12 @@ async function collected(refs) {
 const arrival = (cursor, extra = {}) => ({
   events: [{ type: 'delivery', data: { message: { thread_id: 'thr_1' } }, ...extra }], next_cursor: cursor,
 });
-for (const [label, script, options, fail, parks] of [
+for (const [label, script, options, fail, parks, refusals = []] of [
   ['a batch', [() => arrival('e7.1')], {}, 0, 2],
   ['a batch whose views load after the ack', [() => arrival('e7.1')], { afterAck: true }, 0, 2],
   ['a batch whose load failed once', [() => arrival('e7.1')], {}, 1, 2],
+  ['an ack that failed', [() => arrival('e7.1')], { afterAck: true }, 0, 2, [error(503)]],
+  ['an ack that was refused', [() => arrival('e7.1')], { afterAck: true }, 0, 2, [error(404)]],
   ['an outage', [() => arrival('e7.1'), () => error(503), () => ({ events: [], next_cursor: 'e7.1' })], {}, 0, 4],
 ]) {
   test(`${label} leaves a closed view and its events to the garbage collector`, { timeout: 5000 }, async t => {
@@ -432,7 +438,7 @@ for (const [label, script, options, fail, parks] of [
       const value = step();
       if (value.events && value.events.length) refs.push(new WeakRef(value.events[0]));
       return value;
-    }), () => parked.promise]);
+    }), () => parked.promise], [...refusals]);
     // In a function of its own, so that this test's frame does not hold them.
     const open = () => {
       const view = { elements: new Array(1000).fill('message') };
@@ -448,7 +454,7 @@ for (const [label, script, options, fail, parks] of [
     const running = h.run();
     await until(() => h.polls.length === parks);
     await h.store.settled();
-    assert.deepEqual(h.acks, ['e7.1']);
+    assert.deepEqual(h.acks, refusals.some(e => e.status === 404) ? [] : ['e7.1']);
     close();
     close = null;
     assert.deepEqual(await collected(refs), refs.map(() => true));
