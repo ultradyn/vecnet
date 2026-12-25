@@ -360,11 +360,31 @@ try {
       assert(await form.locator('select').inputValue() === 'http', 'a session peer did not start on Webhook');
       assert(await form.locator('input[type=password]').isHidden(), 'the key field shows for a webhook');
       await form.locator('input[type=url]').fill(hookURL);
+      // A routes read that the hub answered before the add lands after it.
+      const routesPath = u => u.pathname === '/v1/admin/routes';
+      let land, started;
+      const answered = new Promise(resolve => { land = resolve; });
+      const begun = new Promise(resolve => { started = resolve; });
+      const late = async r => {
+        if (r.request().method() !== 'GET') return r.continue();
+        const response = await r.fetch();
+        started();
+        await answered;
+        await r.fulfill({ response });
+      };
+      await page.route(routesPath, late);
+      assert((await asPeer('sleuth', 'POST', '/v1/presence', { state: 'working', at: new Date().toISOString() })).ok, 'presence for sleuth');
+      await begun;
       await form.locator('button[type=submit]').click();
       const secret = routes.locator('.pv-rt-secret');
       await secret.waitFor();
       const whsec = await secret.textContent();
       assert(/^whsec_/.test(whsec), 'no whsec_ shown');
+      land();
+      await routes.locator('tbody tr', { hasText: 'unverified' }).waitFor();
+      await page.unroute(routesPath, late);
+      await quiet();
+      assert(await secret.count() === 1 && await secret.textContent() === whsec, 'a redraw closed the signing secret');
       await routes.locator('tbody tr', { hasText: 'unverified' }).waitFor();
       await setClip('');
       await routes.locator('.pv-rt-fresh button', { hasText: 'Copy secret' }).click();
@@ -382,7 +402,6 @@ try {
       // An armed Confirm survives a redraw with the same routes. Hold the
       // page's next routes read (its 30 s reload), arm Remove with focus
       // elsewhere, then let the read land: the section redraws, Remove stays armed.
-      const routesPath = u => u.pathname === '/v1/admin/routes';
       const reads = countRequests(req => routesPath(new URL(req.url())));
       const releaseRoutes = await hold(routesPath);
       for (const t = Date.now(); countRequests(req => routesPath(new URL(req.url()))) === reads; ) {

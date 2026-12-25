@@ -40,7 +40,7 @@ async function page(mount, extra, fn) {
   const every = ms => timers.filter(t => t.ms === ms).forEach(t => t.run());
   const reload = async () => { store.invalidate('peers', 'threads', 'subs'); await store.settled(); };
   const at = (sel, tag) => root.querySelector(sel).querySelectorAll(tag);
-  try { await store.settled(); await fn({ root, store, data, clock, names, every, reload, at }); }
+  try { await store.settled(); await fn({ root, store, api, data, clock, names, every, reload, at }); }
   finally { stop(); restore(); Object.assign(globalThis, { setInterval, clearInterval }); }
 }
 const focus = el => { el.focus(); assert.equal(document.activeElement, el); return el; };
@@ -163,6 +163,67 @@ test('a peer page reload or age tick leaves its nodes alone; a change keeps focu
     focus(link(at('.pv-health', 'a'), '#thread/thr_1')); data.health.failed[1].last_error = 'refused'; await reload();
     assert.equal(document.activeElement, link(at('.pv-health', 'a'), '#thread/thr_1'));
   });
+});
+
+test('a signing secret shown once stays through every redraw, until Done or the page is left', async () => {
+  const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
+  globalThis.CSS ??= { escape: String };
+  const listed = id => ({ route_id: id, owner_kind: 'peer', owner_id: 'peer_a', kind: 'http', host: id + '.example', verified_at: AT, created_at: AT });
+  let left;
+  await page(mountPeer, extra, async ({ root, store, api, reload, every }) => {
+    let routes = [], gate = null;
+    api.routes = async () => { const seen = JSON.parse(JSON.stringify({ routes })); await gate; return seen; };
+    api.addRoute = async () => { routes = [listed('route_new')]; return { route_id: 'route_new', whsec: 'whsec_first' }; };
+    api.rotateRoute = async id => ({ route_id: id, whsec: 'whsec_of_' + id });
+    api.removeRoute = async id => { routes = routes.filter(r => r.route_id !== id); return null; };
+    await reload();
+    const section = root.querySelector('#pv-routes');
+    const button = text => section.querySelectorAll('button').filter(b => b.textContent === text).at(-1);
+    const shown = () => section.querySelectorAll('.pv-rt-secret').map(el => el.textContent);
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    left = shown;
+
+    // A read that began before the route was added lands after it.
+    let land; gate = new Promise(resolve => { land = resolve; });
+    store.invalidate('peers'); await turn();
+    button('Add route').on.click({});
+    const form = section.querySelector('form'), kind = form.querySelector('select');
+    kind.value = 'http'; kind.on.change();
+    form.querySelectorAll('input')[0].value = 'https://hooks.example/x';
+    await form.on.submit({ preventDefault() {} });
+    assert.deepEqual(shown(), ['whsec_first']);
+    const kept = section.querySelector('.pv-rt-secret');
+    land(); gate = null; await turn(); await store.settled();
+    assert.deepEqual(shown(), ['whsec_first'], 'a read from before the add closed it');
+
+    // An event for the peer, the timed reload, a failed read, a route gone.
+    await reload(); every(30000); await store.settled();
+    const { routes: read } = api;
+    api.routes = async () => { throw new Error('offline'); }; await reload();
+    api.routes = read; routes = [listed('route_other')]; await reload();
+    assert.equal(section.querySelector('.pv-rt-secret'), kept, 'a redraw replaced it');
+
+    // Another route's new secret goes beside it.
+    routes = [listed('route_new'), listed('route_other')]; await reload();
+    const rotate = async () => { button('New secret').on.click({}); button('Confirm new secret').on.click({}); await turn(); await store.settled(); };
+    await rotate();
+    assert.deepEqual(shown(), ['whsec_first', 'whsec_of_route_other']);
+    const said = section.querySelectorAll('.pv-rt-fresh').map(el => el.textContent);
+    assert.match(said[0], /route_new/); assert.match(said[1], /route_other/);
+    await rotate();
+    assert.deepEqual(shown(), ['whsec_first', 'whsec_of_route_other'], 'a newer secret of the same route replaces its last one');
+    const attrs = el => [...el.attributes.map(a => a.value), ...el.children.flatMap(attrs)];
+    assert.ok(!attrs(root).some(v => v.includes('whsec_')), 'a secret is in an attribute');
+
+    // Done closes its own, and so does removing its route here.
+    section.querySelectorAll('.pv-rt-fresh')[0].querySelectorAll('button').find(b => b.textContent === 'Done').on.click({});
+    assert.deepEqual(shown(), ['whsec_of_route_other']);
+    button('Remove').on.click({}); button('Confirm remove').on.click({}); await turn(); await store.settled();
+    assert.deepEqual(shown(), []);
+    routes = [listed('route_last')]; await reload(); await rotate();
+    assert.deepEqual(shown(), ['whsec_of_route_last']);
+  });
+  assert.deepEqual(left(), [], 'it outlived the page');
 });
 
 // The matrix needs a dialog, a location and element styles on top.
