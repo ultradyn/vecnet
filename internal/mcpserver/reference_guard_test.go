@@ -23,6 +23,8 @@ import (
 
 // Canonical baseline fixtures are frozen at fcc71a10e9c2bf7c496983b7cb0dc363f6382d16.
 // R-C61 updates only compact MCP inbox tool/resource views to omit ancestry.
+// The tool-*.json files were written anew once for the order of object keys,
+// which is now that of the result types; their values stayed the same.
 // No UPDATE_GOLDEN path: storage changes must preserve canonical bytes.
 const guardA = "peer_00000000000000000000000001"
 const guardB = "peer_00000000000000000000000002"

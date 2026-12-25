@@ -11,7 +11,6 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -208,31 +207,35 @@ func serverInfo() map[string]any {
 }
 
 // completeResult adds the current era's envelope without mutating the
-// handler's result or discarding other metadata.
-func completeResult(res any) (map[string]any, error) {
+// handler's result or discarding other metadata. Only the envelope is
+// decoded: a result can be a full inbox page.
+func completeResult(res any) (map[string]json.RawMessage, error) {
 	b, err := json.Marshal(res)
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	if err := dec.Decode(&result); err != nil {
+	var result, meta map[string]json.RawMessage
+	if err := json.Unmarshal(b, &result); err != nil {
 		return nil, err
 	}
 	if result == nil {
-		result = map[string]any{}
+		result = map[string]json.RawMessage{}
 	}
-	meta, ok := result["_meta"].(map[string]any)
-	if !ok {
-		if result["_meta"] != nil {
+	if raw, ok := result["_meta"]; ok {
+		if err := json.Unmarshal(raw, &meta); err != nil {
 			return nil, errors.New("mcp: result _meta must be an object")
 		}
-		meta = map[string]any{}
 	}
-	meta["io.modelcontextprotocol/serverInfo"] = serverInfo()
-	result["_meta"] = meta
-	result["resultType"] = "complete"
+	if meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	if meta["io.modelcontextprotocol/serverInfo"], err = json.Marshal(serverInfo()); err != nil {
+		return nil, err
+	}
+	if result["_meta"], err = json.Marshal(meta); err != nil {
+		return nil, err
+	}
+	result["resultType"] = json.RawMessage(`"complete"`)
 	return result, nil
 }
 
@@ -508,11 +511,12 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 		return
 	}
 	if err == nil && sess.Proto == ProtoCurrent {
-		res, err = completeResult(res)
+		var result map[string]json.RawMessage
+		result, err = completeResult(res)
 		if err == nil && req.Method == "tools/list" {
-			result := res.(map[string]any)
-			result["ttlMs"], result["cacheScope"] = 0, "private"
+			result["ttlMs"], result["cacheScope"] = json.RawMessage("0"), json.RawMessage(`"private"`)
 		}
+		res = result
 	}
 	if err != nil {
 		var re *RPCError
