@@ -331,21 +331,58 @@ func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 	}
 }
 
-// A read-only config never becomes writable by waiting, so enrol says so while
-// the invitation is still good.
+// A config that is read-only, or that this user may not replace, never becomes
+// writable by waiting, so enrol says so while the invitation is still good.
 func TestEnrolRefusesReadOnlyConfig(t *testing.T) {
-	path, env := pinTestEnv(t, "")
-	if err := os.Chmod(path, 0400); err != nil {
-		t.Fatal(err)
+	setACL := func(t *testing.T, path, sddl string) {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() { os.Chmod(path, 0600) })
-	var redeemed atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { redeemed.Add(1) }))
-	t.Cleanup(srv.Close)
-	waits := onBusy(t, func(int) {})
-	code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
-	if code != 1 || redeemed.Load() != 0 || len(*waits) != 0 || !strings.Contains(errs, "read-only") || !strings.Contains(errs, "invitation was not redeemed") {
-		t.Fatalf("exit %d, redeemed %d, waited %d times: %s", code, redeemed.Load(), len(*waits), errs)
+	for name, tc := range map[string]struct {
+		deny func(t *testing.T, path string)
+		want string
+	}{
+		"attribute": {func(t *testing.T, path string) {
+			if err := os.Chmod(path, 0400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(path, 0600) })
+		}, "read-only"},
+		"rights": {func(t *testing.T, path string) {
+			user, err := windows.GetCurrentProcessToken().GetTokenUser()
+			if err != nil {
+				t.Fatal(err)
+			}
+			allow := "(A;;FA;;;" + user.User.Sid.String() + ")"
+			// FILE_DELETE_CHILD for the directory, DELETE and every write for the file.
+			for at, denied := range map[string]string{filepath.Dir(path): "0x00000040", path: "0x00010156"} {
+				setACL(t, at, "D:P(D;;"+denied+";;;WD)"+allow)
+				t.Cleanup(func() { setACL(t, at, "D:P"+allow) })
+			}
+		}, "replace "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, "")
+			tc.deny(t, path)
+			var redeemed atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { redeemed.Add(1) }))
+			t.Cleanup(srv.Close)
+			waits := onBusy(t, func(int) {})
+			code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+			if code != 1 || redeemed.Load() != 0 || len(*waits) != 0 || !strings.Contains(errs, tc.want) || !strings.Contains(errs, "invitation was not redeemed") {
+				t.Fatalf("exit %d, redeemed %d, waited %d times: %s", code, redeemed.Load(), len(*waits), errs)
+			}
+		})
 	}
 }
 

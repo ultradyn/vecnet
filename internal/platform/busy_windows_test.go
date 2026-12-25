@@ -306,3 +306,105 @@ func TestReplaceIfKeepsEditMadeWhileWaiting(t *testing.T) {
 		}
 	}
 }
+
+// denyRights takes rights to path from everybody. The ACL is changed through a
+// handle opened before, because Wine opens nothing without the right to read.
+func denyRights(t *testing.T, path string) (deny func(rights string)) {
+	t.Helper()
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, e := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	sid, e := currentSID()
+	if e != nil {
+		t.Fatal(e)
+	}
+	set := func(denied string) {
+		t.Helper()
+		sd, e := windows.SecurityDescriptorFromString("D:P" + denied + "(A;;FA;;;" + sid.String() + ")")
+		if e != nil {
+			t.Fatal(e)
+		}
+		acl, _, e := sd.DACL()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
+	t.Cleanup(func() {
+		set("")
+		windows.CloseHandle(h)
+	})
+	return func(rights string) { set("(D;;" + rights + ";;;WD)") }
+}
+
+// Missing rights do not come by waiting either, and the error says no more than
+// that. A file in the middle of a replacement is refused with the same error.
+func TestMissingRightsReturnAtOnce(t *testing.T) {
+	next, target := busyFiles(t)
+	// The right to delete a file also comes from its directory. Wine knows only
+	// the right to write, and replaces without asking for any unless a reader is there.
+	denyFile, denyDir := denyRights(t, target), denyRights(t, filepath.Dir(target))
+	denyDir("0x00000040")  // FILE_DELETE_CHILD
+	denyFile("0x00010156") // DELETE and every write
+	reader, e := os.Open(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reader.Close()
+	waits := onBusy(t, func(int) {})
+	for name, e := range map[string]error{"Replace": Replace(next, target), "Replaceable": Replaceable(target)} {
+		if !errors.Is(e, os.ErrPermission) || Busy(e) || !strings.Contains(e.Error(), target) {
+			t.Errorf("%s: %v", name, e)
+		}
+	}
+	reader.Close()
+	denyFile("FR")
+	for name, read := range map[string]func() error{
+		"ReadFile": func() error { _, e := ReadFile(target); return e },
+		"Open":     func() error { _, e := Open(target); return e },
+		"OpenFile": func() error { _, e := OpenFile(target, os.O_RDONLY, 0); return e },
+	} {
+		if e := read(); !errors.Is(e, os.ErrPermission) || Busy(e) {
+			t.Errorf("%s: %v", name, e)
+		}
+	}
+	if len(*waits) != 0 {
+		t.Errorf("waited %v for missing rights", sum(*waits))
+	}
+}
+
+// A file that waits for its last handle to be deleted is refused as if rights
+// were missing, but it goes away.
+func TestReadWaitsForDeletion(t *testing.T) {
+	_, target := busyFiles(t)
+	p, e := windows.UTF16PtrFromString(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, e := windows.CreateFile(p, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	remove := byte(1)
+	if e = windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &remove, 1); e != nil {
+		t.Fatal(e)
+	}
+	waits := onBusy(t, func(attempt int) {
+		if attempt == 2 {
+			windows.CloseHandle(h)
+			if e := os.WriteFile(target, []byte("new"), 0600); e != nil {
+				t.Error(e)
+			}
+		}
+	})
+	if raw, e := ReadFile(target); e != nil || string(raw) != "new" || len(*waits) != 2 {
+		t.Fatalf("read %q after %d waits: %v", raw, len(*waits), e)
+	}
+}

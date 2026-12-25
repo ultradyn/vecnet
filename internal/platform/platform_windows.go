@@ -159,7 +159,7 @@ func openAt(dir *os.File, name string, flags int, directory, create bool) (*os.F
 		limit = BusyLimit
 	}
 	var h windows.Handle
-	e = whileBusy(filepath.Join(dir.Name(), name), limit, windows.FILE_ATTRIBUTE_DIRECTORY, func() error {
+	e = whileBusy(filepath.Join(dir.Name(), name), limit, windows.FILE_ATTRIBUTE_DIRECTORY, access, func() error {
 		var ios windows.IO_STATUS_BLOCK
 		return ntError(windows.NtCreateFile(&h, access, &oa, &ios, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, options, 0, 0))
 	})
@@ -351,6 +351,33 @@ func isBusy(e error) bool {
 	return errors.Is(e, windows.ERROR_ACCESS_DENIED) || errors.Is(e, windows.ERROR_SHARING_VIOLATION)
 }
 
+// openStatus opens path for access, sharing everything, closes it and returns
+// the NT status. A Win32 error is the same for missing rights and for a file
+// that is just being replaced; the status is not.
+func openStatus(path string, access uint32) error {
+	dir, e := os.Open(filepath.Dir(path))
+	if e != nil {
+		return e
+	}
+	defer dir.Close()
+	name, e := windows.NewNTUnicodeString(filepath.Base(path))
+	if e != nil {
+		return e
+	}
+	oa := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})), RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	options := uint32(windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	if access&windows.DELETE != 0 {
+		options |= windows.FILE_OPEN_REPARSE_POINT // a link is replaced itself
+	}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	var h windows.Handle
+	var ios windows.IO_STATUS_BLOCK
+	if e = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &oa, &ios, nil, 0, share, windows.FILE_OPEN, options, 0, 0); e == nil {
+		windows.CloseHandle(h)
+	}
+	return e
+}
+
 // hasAttribute reports whether path exists with one of the given attributes.
 func hasAttribute(path string, attributes uint32) bool {
 	p, e := windows.UTF16PtrFromString(path)
@@ -362,14 +389,22 @@ func hasAttribute(path string, attributes uint32) bool {
 }
 
 // whileBusy repeats op while Windows refuses it because another process has
-// path open. A path with one of the final attributes is refused with the same
-// error and stays so, which ends the attempts. The limit counts the waits, not
-// the clock, so a process that was stopped for a while still gets all of them.
-func whileBusy(path string, limit time.Duration, final uint32, op func() error) error {
+// path open. A path with one of the final attributes, or without the right to
+// the access that op needs, is refused with the same error and stays so, which
+// ends the attempts. The limit counts the waits, not the clock, so a process that
+// was stopped for a while still gets all of them.
+func whileBusy(path string, limit time.Duration, final, access uint32, op func() error) error {
+	asked := false
 	for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
 		e := op()
 		if limit <= 0 || !isBusy(e) || hasAttribute(path, final) {
 			return e
+		}
+		if !asked && errors.Is(e, windows.ERROR_ACCESS_DENIED) {
+			asked = true
+			if openStatus(path, access) == windows.STATUS_ACCESS_DENIED {
+				return e
+			}
 		}
 		pause = min(pause, limit)
 		BusySleep(pause)
@@ -394,8 +429,11 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	if e != nil {
 		return e
 	}
-	checked := false
-	e = whileBusy(new, limit, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_READONLY, func() error {
+	checked, access := false, uint32(windows.DELETE)
+	if check != nil {
+		access |= windows.GENERIC_READ // the check reads new
+	}
+	e = whileBusy(new, limit, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_READONLY, access, func() error {
 		if check != nil {
 			if e := check(); e != nil {
 				checked = !isBusy(e)
@@ -408,24 +446,23 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 		return e
 	}
 	if errors.Is(e, windows.ERROR_ACCESS_DENIED) {
-		e = whyDenied(new, b, e)
+		e = whyDenied(new, access, e)
 	}
 	return &os.LinkError{Op: "rename", Old: old, New: new, Err: e}
 }
 
 // whyDenied tells what kept path from being replaced. Windows denies access for
 // a read-only file and for one that another process has open, as it does for
-// missing rights. Only missing rights also deny an open for deletion.
-func whyDenied(path string, p *uint16, denied error) error {
-	if e := Replaceable(path); e != nil {
+// missing rights. Only missing rights also deny an open for access.
+func whyDenied(path string, access uint32, denied error) error {
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_DIRECTORY) {
+		return denied
+	}
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_READONLY) {
 		return errReadOnly
 	}
-	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	h, e := windows.CreateFile(p, windows.DELETE, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if e == nil {
-		windows.CloseHandle(h)
-	}
-	if e == nil || errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
+	switch openStatus(path, access) {
+	case nil, windows.STATUS_SHARING_VIOLATION, windows.STATUS_DELETE_PENDING:
 		return windows.ERROR_SHARING_VIOLATION
 	}
 	return denied
@@ -443,13 +480,16 @@ func Replaceable(path string) error {
 	if hasAttribute(path, windows.FILE_ATTRIBUTE_READONLY) && !hasAttribute(path, windows.FILE_ATTRIBUTE_DIRECTORY) {
 		return &os.PathError{Op: "replace", Path: path, Err: errReadOnly}
 	}
+	if openStatus(path, windows.DELETE) == windows.STATUS_ACCESS_DENIED {
+		return &os.PathError{Op: "replace", Path: path, Err: windows.ERROR_ACCESS_DENIED}
+	}
 	return nil
 }
 
 // Open is os.Open for a file that vecnet replaces. Windows refuses to open it
 // at the moment of the replacement, so a refusal is retried like Replace's.
 func Open(path string) (f *os.File, e error) {
-	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, func() error {
+	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, windows.GENERIC_READ, func() error {
 		f, e = os.Open(path)
 		return e
 	})
@@ -458,7 +498,7 @@ func Open(path string) (f *os.File, e error) {
 
 // ReadFile is os.ReadFile with the retry of Open.
 func ReadFile(path string) (raw []byte, e error) {
-	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, func() error {
+	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, windows.GENERIC_READ, func() error {
 		raw, e = os.ReadFile(path)
 		return e
 	})
