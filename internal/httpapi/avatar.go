@@ -18,7 +18,8 @@ import (
 // at avatar.MaxBytes (2 MiB) instead of the 256 KiB request cap; the hub
 // sniffs the bytes and ignores the declared type, except that
 // image/svg+xml is refused outright. A body of Content-Type
-// application/json is instead {"url": "https://…"}, which the hub fetches.
+// application/json is instead {"url": "https://…"}, which the hub fetches;
+// it is capped at MaxBodyBytes like any other JSON body.
 
 func (s *server) avatarRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/peers/me/avatar", s.putMyAvatar)
@@ -42,6 +43,13 @@ func isAvatarUpload(r *http.Request) bool {
 	return ok && id != "" && !strings.Contains(id, "/")
 }
 
+// isAvatarURL reports an avatar PUT that names a URL, whose body is capped at
+// MaxBodyBytes after all.
+func isAvatarURL(r *http.Request) bool {
+	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return mt == "application/json"
+}
+
 // avatarBody is a decoded avatar PUT: image bytes, or a URL to fetch.
 type avatarBody struct {
 	data []byte
@@ -61,6 +69,9 @@ func (s *server) readAvatarBody(r *http.Request) (avatarBody, func(), error) {
 }
 
 func (s *server) holdAvatarBody(r *http.Request) (b avatarBody, release func(), err error) {
+	if isAvatarURL(r) && r.ContentLength > MaxBodyBytes {
+		return avatarBody{}, nil, &http.MaxBytesError{Limit: MaxBodyBytes}
+	}
 	place, err := s.Hub.HoldAvatarImage(r.Context())
 	if err != nil {
 		return avatarBody{}, nil, err
@@ -81,18 +92,18 @@ func (s *server) holdAvatarBody(r *http.Request) (b avatarBody, release func(), 
 }
 
 func parseAvatarBody(r *http.Request) (avatarBody, error) {
-	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if mt == "image/svg+xml" {
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "image/svg+xml" {
 		e := hub.E(http.StatusUnsupportedMediaType, "unsupported_media_type", "an avatar must be a PNG, JPEG, GIF or WebP image")
 		e.Details["accepted"] = []string{"image/png", "image/jpeg", "image/gif", "image/webp"}
 		return avatarBody{}, e
 	}
-	raw, err := io.ReadAll(r.Body)
+	if !isAvatarURL(r) {
+		raw, err := io.ReadAll(r.Body)
+		return avatarBody{data: raw}, err
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxBodyBytes))
 	if err != nil {
 		return avatarBody{}, err
-	}
-	if mt != "application/json" {
-		return avatarBody{data: raw}, nil
 	}
 	top, err := decodeObject(raw, []string{"url"}, []string{"url"})
 	if err != nil {

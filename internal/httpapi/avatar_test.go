@@ -264,6 +264,51 @@ func TestAvatarOversizeBody(t *testing.T) {
 	}
 }
 
+// Security: the hub gives a JSON body's place back before it fetches the URL, so
+// one that could be as large as an image would be memory without a limit.
+func TestAvatarJSONBodyLimit(t *testing.T) {
+	env := testhub.Start(t)
+	_, sec := env.NewPeer("session", "A")
+	hits := countFetches(env, http.StatusOK, testPNG(t, 8, 8, color.White))
+	body := func(size int) string {
+		const head, tail = `{"url": "https://example.com/`, `"}`
+		return head + strings.Repeat("a", size-len(head)-len(tail)) + tail
+	}
+	for _, path := range []string{"/v1/peers/me/avatar", "/v1/admin/peers/" + env.OperatorPeer + "/avatar"} {
+		secret := sec
+		if strings.Contains(path, "/admin/") {
+			secret = env.OperatorSecret
+		}
+		for _, size := range []int{httpapi.MaxBodyBytes + 1, avatar.MaxBytes, avatar.MaxBytes + 1} {
+			for form, r := range map[string]io.Reader{"declared": strings.NewReader(body(size)), "streamed": onlyReader{strings.NewReader(body(size))}} {
+				resp, raw := putAvatar(t, env, secret, path, "application/json; charset=utf-8", r)
+				e := mustErr(t, resp, raw, http.StatusRequestEntityTooLarge, "payload_too_large")
+				if e.Error.Details["limit"] != float64(httpapi.MaxBodyBytes) {
+					t.Errorf("%s, %d bytes %s: limit = %v, want %d", path, size, form, e.Error.Details["limit"], httpapi.MaxBodyBytes)
+				}
+			}
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("%d URLs of refused bodies were fetched", n)
+	}
+	for _, size := range []int{60, httpapi.MaxBodyBytes} {
+		if resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", "application/json", strings.NewReader(body(size))); resp.StatusCode != http.StatusOK {
+			t.Errorf("a JSON body of %d bytes = %d %s, want 200", size, resp.StatusCode, raw)
+		}
+	}
+
+	// An image may still take all of its 2 MiB, whatever its type is called.
+	img := append(testPNG(t, 8, 8, color.Black), make([]byte, avatar.MaxBytes)...)[:avatar.MaxBytes]
+	for _, ctype := range []string{"image/png", "application/octet-stream", ""} {
+		if resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", ctype, bytes.NewReader(img)); resp.StatusCode != http.StatusOK {
+			t.Errorf("a 2 MiB image as %q = %d %s, want 200", ctype, resp.StatusCode, raw)
+		}
+	}
+	resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", "multipart/form-data; boundary=x", bytes.NewReader(make([]byte, avatar.MaxBytes)))
+	mustErr(t, resp, raw, http.StatusUnsupportedMediaType, "unsupported_media_type") // read, and no image
+}
+
 // heldAvatars are uploads that take every place the hub has for an image and do
 // not finish by themselves.
 type heldAvatars struct {
@@ -427,14 +472,24 @@ func TestAvatarPanicGivesPlaceBack(t *testing.T) {
 
 // A client that sends all of a large body before it reads still learns why its
 // upload was refused.
-func TestAvatarBusyAnswersWholeBody(t *testing.T) {
+func TestAvatarRefusalAnswersWholeBody(t *testing.T) {
 	patient, quick := avatarHubs(t)
 	_, patientSec := patient.NewPeer("session", "A")
 	_, quickSec := quick.NewPeer("session", "B")
 	holdAvatarBodies(t, patient, patientSec)
 	waitAvatarBusy(t, quick, quickSec)
+	resp, body := putWholeBody(t, quick, quickSec, "image/png", avatar.MaxBytes)
+	mustAvatarBusy(t, resp, body)
+	// A declared size needs no place to be refused.
+	resp, body = putWholeBody(t, quick, quickSec, "application/json", avatar.MaxBytes)
+	mustErr(t, resp, body, http.StatusRequestEntityTooLarge, "payload_too_large")
+}
 
-	conn, err := net.Dial("tcp", strings.TrimPrefix(quick.URL, "http://"))
+// putWholeBody uploads size zero bytes over a link of about 3 MB/s and reads
+// the answer only then.
+func putWholeBody(t *testing.T, env *testhub.Env, secret, ctype string, size int) (*http.Response, []byte) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(env.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,14 +497,14 @@ func TestAvatarBusyAnswersWholeBody(t *testing.T) {
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	// Small buffers, so that the body does not fit in them.
 	_ = conn.(*net.TCPConn).SetWriteBuffer(32 << 10)
-	if _, err := fmt.Fprintf(conn, "PUT /v1/peers/me/avatar HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", quickSec, avatar.MaxBytes); err != nil {
+	if _, err := fmt.Fprintf(conn, "PUT /v1/peers/me/avatar HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", secret, ctype, size); err != nil {
 		t.Fatal(err)
 	}
-	for range avatar.MaxBytes >> 16 {
+	for range size >> 16 {
 		if _, err := conn.Write(make([]byte, 1<<16)); err != nil {
 			t.Fatalf("the hub cut the body off: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond) // a link of about 3 MB/s
+		time.Sleep(20 * time.Millisecond)
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
@@ -460,7 +515,7 @@ func TestAvatarBusyAnswersWholeBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustAvatarBusy(t, resp, body)
+	return resp, body
 }
 
 // A sender that stalls keeps its place only until the server's ReadTimeout.
