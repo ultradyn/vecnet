@@ -212,8 +212,9 @@ not inferred from the version number. Missing capabilities, custom/conflicting
 services and unavailable host bridges leave setup pending with a specific reason.
 Routine enrollment does not require a source checkout or a separate installer. Managed activation currently requires `XDG_CONFIG_HOME` unset or equal to `$HOME/.config`; another user systemd configuration directory is reported unsupported before installation.
 
-First ordinary use after an npm update or direct binary replacement schedules
-background maintenance. Ordinary commands check local version metadata; complete integrity checks run in the background, with another check due after ten minutes of managed use. `vecnet repair --json` explicitly reconciles all
+First ordinary use after an npm update or direct binary replacement by a newer release schedules
+background maintenance; any other version change needs an explicit `vecnet repair`
+([which builds maintenance replaces](codex.md#local-inventory-and-maintenance)). Ordinary commands check local version metadata; complete integrity checks run in the background, with another check due after ten minutes of managed use. `vecnet repair --json` explicitly reconciles all
 registered managed artifacts, the managed runtime/private CLI and pending
 enrollments. `vecnet repair --status --json` reads the last maintenance result without changing files. `vecnet projects list --json` shows installation inventory and
 pending/deferred project work; it is not a live owner-health check. Inspect
@@ -232,7 +233,9 @@ vecnet --net P codex setup
 vecnet --net P codex status
 ```
 
-It stages content-addressed assets and backs up replaced CLI/unit files. Review
+It stages content-addressed assets and backs up replaced CLI/unit files. Automatic
+maintenance leaves its unit alone, but still updates hooks and launchers and retries saved
+enrollments; `vecnet repair` replaces the unit with the managed one. Review
 and stop older delivery services before manual activation. An older
 `vecnet-delivery@` runner uses a separate registry: preserve it and its ledger and
 review each exact owner. Verified obsolete sources, including empty legacy binding
@@ -263,8 +266,10 @@ unsettled CLI ambiguity fence. Do not run an older launcher against the retained
 compatibility mirror after switching modes; drain shared recovery and review
 original ownership before rolling back.
 
-To roll back software, stop the new service, restore the saved CLI/unit and restart
-the previous service only after reviewing its ownership state. Never restore an
+To roll back managed software, install the older CLI and run `vecnet repair` with it;
+automatic maintenance never moves to an older version. To roll back a manual
+installation, stop the new service, restore the saved CLI/unit and restart
+the previous service. Do either only after reviewing its ownership state. Never restore an
 old binding snapshot over newer ownership or delete a ledger to resolve a send.
 
 The existing `scripts/codex-appserver-smoke.mjs` documents earlier live evidence;
