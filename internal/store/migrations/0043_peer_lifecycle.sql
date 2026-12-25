@@ -89,8 +89,8 @@ FROM ended_logins_0043 ORDER BY prn_id;
 -- rotation paused them at once, so after one, what is not paused was resumed. A
 -- resume after an archive or a link code shows only in an audit row, which hubs up
 -- to 0.2.8 did not write: such a subscription is paused once more. So is one that was
--- resumed before the latest archive or used link code. That one may have found no bearer
--- to revoke, so the revoked bearers alone do not tell its time.
+-- resumed before the latest archive or used link code. Those can find no bearer to
+-- revoke, so the revoked bearers alone do not tell when the latest was.
 CREATE TABLE resumed_0043 (sub_id TEXT PRIMARY KEY, at TEXT NOT NULL) STRICT;
 INSERT INTO resumed_0043
 SELECT json_extract(target_ids, '$[0]'), max(at) FROM audit

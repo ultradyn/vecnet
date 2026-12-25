@@ -109,6 +109,7 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 			('peer_operator','prn_a','operator','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_archived','prn_a','archived','session','2026-11-02T00:00:00.000Z','prn_a',1,'2026-11-05T00:00:00.000Z'),
 			('peer_unarchived','prn_a','unarchived','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
+			('peer_unarchived_last','prn_a','unarchived last','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_silent','prn_a','no rows','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_by_hand','prn_a','disabled by hand','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_enrolled','prn_a','enrolled','session','2026-11-02T00:00:00.000Z',NULL,1,NULL),
@@ -126,6 +127,10 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 			('2026-11-03T00:00:00.000Z','prn_a','peer_disable','["peer_unarchived"]'),
 			('2026-11-05T00:00:00.000Z','operator','peer_archive','["peer_unarchived"]'),
 			('2026-11-06T00:00:00.000Z','operator','peer_unarchive','["peer_unarchived"]'),
+			('2026-11-03T00:00:00.000Z','operator','peer_archive','["peer_unarchived_last"]'),
+			('2026-11-04T00:00:00.000Z','prn_a','peer_enable','["peer_unarchived_last"]'),
+			('2026-11-05T00:00:00.000Z','prn_a','peer_disable','["peer_unarchived_last"]'),
+			('2026-11-06T00:00:00.000Z','operator','peer_unarchive','["peer_unarchived_last"]'),
 			('2026-11-03T00:00:00.000Z','prn_a','peer_disable','["peer_by_hand"]'),
 			('2026-11-04T00:00:00.000Z','prn_a','peer_enable','["peer_by_hand"]'),
 			('2026-11-03T00:00:00.000Z','operator','peer_disable','["peer_enrolled"]'),
@@ -138,7 +143,7 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 	}
 	peerLifecycleMigrate(t, db)
 	for peer, want := range map[string]string{
-		"peer_own": "prn_a", "peer_operator": "operator", "peer_archived": "operator", "peer_unarchived": "operator",
+		"peer_own": "prn_a", "peer_operator": "operator", "peer_archived": "operator", "peer_unarchived": "operator", "peer_unarchived_last": "operator",
 		"peer_silent": "operator", "peer_by_hand": "operator", "peer_enrolled": "operator", "peer_rotated": "prn_a", "peer_enabled": "",
 	} {
 		var got string
