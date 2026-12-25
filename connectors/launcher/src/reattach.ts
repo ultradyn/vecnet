@@ -85,7 +85,8 @@ export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome)
     const job = deps.ledger.job(jobId);
     if (job?.state === 'ended' && job.reattachPending) jobs.push(job);
   }
-  for (const job of jobs) {
+  for (const {jobId} of jobs) {
+    const job = deps.ledger.job(jobId)!; // It can have ended while the pass was at an earlier job.
     if (!job.reattachPending || !pendingDue(job,deps)) continue;
     const result = await reattach(job,deps);
     results.push(result); each?.(result);

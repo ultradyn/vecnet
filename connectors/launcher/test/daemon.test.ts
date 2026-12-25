@@ -377,6 +377,23 @@ test('a reattach pass asks for the job with the nearest deadline first, and for 
   assert.deepEqual(asked, [soon, late.jobId, ended.jobId]);
 });
 
+test('a job cancelled while a reattach pass is at another job gets no note that its backend is unreachable', async t => {
+  const h = await harness(t), first = await launched(h), second = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  h.backend.failReattach(Infinity);
+  await h.restart();
+  await tick(h, 280_000); // A note is due 5 minutes after the outage began.
+  const asked: string[] = [];
+  h.backend.reattach = async ref => { asked.push(ref.id); await h.clock.sleep(90_000); throw new Error('fake backend unreachable'); };
+  await tick(h); assert.deepEqual(asked, [first.jobId]);
+  const cancel = message(second.thread, REQUESTER, 'cancel');
+  cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: second.jobId, sequence: 1, state: 'cancelled' };
+  await h.push('delivery', cancel); await until(() => h.statuses(second.jobId).some(s => s.state === 'cancelled'), 'the cancelled status');
+  await tick(h, 90_000); await settle();
+  assert.deepEqual(h.replies(second.thread), []);
+  assert.equal(h.replies(first.thread).length, 1, 'the open job has its note');
+});
+
 test('a launcher that starts within the margin asks its backend again before it ends the job', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
