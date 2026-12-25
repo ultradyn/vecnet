@@ -54,7 +54,7 @@ type Batch = { stub: string; entries: { key: string; value: string }[]; deliveri
  * `key` is the last of them. Without `retryAt` only a person starts the next turn. */
 type FailedTurn = { turnId: string; kind?: string; step: number; key?: string; retryAt?: number };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
-const timeout = 5000, blockedMs = 600_000;
+const timeout = 5000, blockedMs = 600_000, day = 86_400_000;
 const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 60_000;
 /** Codex's own code for "Server overloaded; retry later." */
 const overloaded = -32001;
@@ -256,7 +256,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   /** In steps of a minute, because timers can stand still while a machine sleeps. */
   function scheduleFailedRetry() {
     if (!running || failedRetry || failed?.retryAt === undefined || clock.now() >= failed.retryAt) return;
-    failedRetry = clock.timer(Math.min(failed.retryAt - clock.now(), 60_000), () => {
+    let wait = failed.retryAt - clock.now();
+    // A clock that is set back would stretch a delay. The reset of a limit is a time of its own.
+    if (wait > failureDelay(failed.step) && !failed.kind?.endsWith('LimitExceeded')) {
+      wait = failureDelay(failed.step); failed = { ...failed, retryAt: clock.now() + wait };
+    }
+    failedRetry = clock.timer(Math.min(wait, 60_000), () => {
       failedRetry = undefined; scheduleFailedRetry();
       if (!failedRetry) arm(0);
     });
@@ -286,7 +291,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const step = saved && (known || (saved.key !== undefined && holds(turn, saved.key))) ? saved.step : 0;
     const now = clock.now(), delayed = Math.min(turnTime(turn.completedAt) ?? now, now) + failureDelay(step);
     const retryAt = retry === 'never' ? undefined : known && saved.retryAt !== undefined ? saved.retryAt
-      : retry === 'delay' ? delayed : limitReset === undefined ? undefined : Math.max(limitReset, delayed);
+      : retry === 'delay' ? delayed : limitReset === undefined || limitReset > now + 35 * day ? undefined : Math.max(limitReset, delayed);
     if (!known) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
     setFailure({ turnId, step, ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
   }
@@ -851,7 +856,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     try {
       const connection = await d.openRpc({ codexHome: b.codexHome, euid: d.euid, env: d.env, log, timeoutMs: timeout });
       if (!running) { connection.close(); return; }
-      rpc = connection;
+      rpc = connection; limitReset = undefined; // It does not explain an error that came meanwhile.
       // RPC handshake already validates SemVer. Retain only bounded metadata.
       serverVersion = connection.version.length <= 128 ? connection.version : undefined;
       connection.onClose(() => disconnected(connection));

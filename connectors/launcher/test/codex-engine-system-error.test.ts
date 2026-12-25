@@ -284,3 +284,30 @@ for (const held of ['claim', 'guard'] as const) test(`a refusal that comes and g
   assert.equal(h.sends().length, 0); assert.deepEqual(h.engine.liveness(), failed('tooManyDenials')); assert.deepEqual(h.rows(), []);
   h.fake.personTurn(threadId); await h.sync(); await h.tick(second); await eventually(() => h.sends().length === 1, 'released for the next turn');
 });
+
+test('a limit that is hit while the connection is down gets no reset from an earlier one', { skip }, async t => {
+  const h = await harness(t, { status: active }), first = inHours(h, 1);
+  await queue(h, 'wake_idle'); await fail(h, 'usageLimitExceeded', { primary: window(100, first) }); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', first));
+  h.disconnect(); await eventually(() => h.engine.state() === 'unreachable');
+  h.fake.personTurn(threadId); h.fake.failTurn(threadId, 'usageLimitExceeded');
+  await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync();
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded')); await h.tick(2 * hour); assert.equal(starts(h), 0);
+});
+
+test('a clock that is set back does not stretch a delay', { skip }, async t => {
+  const h = await harness(t, { status: active, binding: { expiresAt: 1000 * hour } }), { now } = h.clock; let back = 0; h.clock.now = () => now() - back;
+  await h.tick(2 * day); await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded');
+  back = day; await h.tick(minute);
+  assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= minute, 'the delay is counted from now');
+  assert.equal(starts(h), 0); await h.tick(minute); await eventually(() => starts(h) === 1); assert.equal(starts(h), 1);
+  // The same for a restart that finds the old time in the ledger.
+  await fail(h, 'serverOverloaded'); await queue(h); back += day; await h.restart(); await h.tick(second);
+  assert.ok(Date.parse((h.engine.liveness() as any).retry_at) - h.clock.now() <= 5 * minute);
+});
+
+test('a reset more than 35 days ahead is no known reset', { skip }, async t => {
+  const h = await harness(t, { status: active }), near = inHours(h, 34 * 24), far = inHours(h, 36 * 24);
+  await fail(h, 'usageLimitExceeded', { primary: window(100, near) }); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', near));
+  h.fake.personTurn(threadId); await h.sync(); await fail(h, 'usageLimitExceeded', { primary: window(100, far) });
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded'));
+});
