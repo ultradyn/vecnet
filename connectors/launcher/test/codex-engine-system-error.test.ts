@@ -331,3 +331,14 @@ test('history that cannot be read is asked for once a minute, not every few seco
   assert.ok(reads >= 3 && reads <= 5, `${reads} reads in four minutes`); assert.equal(h.sends().length, 0);
   broken = false; await h.tick(minute); await h.tick(second); await eventually(() => starts(h) === 1, 'the first delay is long over');
 });
+
+for (const last of ['interrupted', 'completed'] as const) test(`an error that history never names holds the thread after a reload too (last turn ${last})`, { skip }, async t => {
+  const h = await harness(t, { status: active }); await queue(h, 'wake_idle');
+  if (last === 'interrupted') h.fake.interruptTurn(threadId);
+  h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); await h.sync(); for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
+  await unload(h); await h.tick(minute); await idle(h); await h.tick(5 * second);
+  assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
+  await h.restart(); await h.tick(minute); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
+  h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a newer turn ends it');
+});

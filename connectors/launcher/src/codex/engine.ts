@@ -125,7 +125,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // One record for each thread: a restart must not begin the delays again.
   const failedKey = 'failed_turn:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
   let failed: FailedTurn | undefined, failedRetry: { cancel(): void } | undefined, lookForFailure = false;
-  let turnEpoch = 0, readEpoch = 0, limitReset: number | undefined;
+  let turnEpoch = 0, readEpoch = 0, unexplained = false, limitReset: number | undefined;
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -276,23 +276,25 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   /** The newest turn of the history decides whether, and when, vecnet starts another. */
   function observeTurn(turn: RecordValue | undefined) {
-    const failure = parseTurnFailure(turn);
-    if (!turn || !failure) {
+    const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
+    // Codex can stop on an error that no turn shows, and forgets it when it loads the
+    // thread again. Until there is a newer turn, that is an error without a kind.
+    if (!shown && !known && mapStatus(status) !== 'system_error') {
       const held = failed !== undefined; forgetFailure();
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (held) arm(0);
       return;
     }
     if (isActive(mapStatus(status))) return; // The list does not have the running turn yet.
-    const turnId = String(turn.id), { kind, retry } = failure;
-    if (failed?.turnId === turnId && failed.kind === kind) { scheduleFailedRetry(); return; }
-    const saved = savedFailure(), known = saved?.turnId === turnId;
+    unexplained = !shown;
+    const { kind, retry } = shown ?? { retry: 'never' };
+    if (failed?.turnId === turnId && (failed.kind === kind || !shown)) { scheduleFailedRetry(); return; }
     // A turn that began with vecnet's last wake goes on with the delays.
-    const step = saved && (known || (saved.key !== undefined && holds(turn, saved.key))) ? saved.step : 0;
-    const now = clock.now(), delayed = Math.min(turnTime(turn.completedAt) ?? now, now) + failureDelay(step);
+    const step = saved && (known || (turn && saved.key !== undefined && holds(turn, saved.key))) ? saved.step : 0;
+    const now = clock.now(), delayed = Math.min(turnTime(turn?.completedAt) ?? now, now) + failureDelay(step);
     const retryAt = retry === 'never' ? undefined : known && saved.retryAt !== undefined ? saved.retryAt
       : retry === 'delay' ? delayed : limitReset === undefined || limitReset > now + 35 * day ? undefined : Math.max(limitReset, delayed);
-    if (!known) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
+    if (shown && (!known || failed?.turnId === turnId)) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
     setFailure({ turnId, step, ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
   }
   function reason(requireSubscription = true): DormantReason | undefined {
@@ -1180,7 +1182,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function heartbeat() {
     minute = clock.timer(60_000, () => {
-      resumeWatch(); lookForFailure ||= !failed;
+      resumeWatch(); lookForFailure ||= !failed || unexplained;
       enqueue(async () => {
         try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); }
         finally { if (running) heartbeat(); }
