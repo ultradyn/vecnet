@@ -729,7 +729,7 @@ func readUnit(home string) ([]byte, error) {
 		return nil, fmt.Errorf("custom, empty or symlinked managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", p)
 	}
 	if e = owned(st); e != nil {
-		return nil, e
+		return nil, fmt.Errorf("managed delivery unit %s: %w; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", p, e)
 	}
 	return os.ReadFile(p)
 }

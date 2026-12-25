@@ -262,6 +262,28 @@ func TestWindowsConflictsAndCustomTasksWriteNothing(t *testing.T) {
 		})
 	}
 }
+
+// A definition that another user can write is refused, and the refusal says which file it is.
+func TestWindowsSharedTaskDefinitionIsNamed(t *testing.T) {
+	o, _ := windowsFixture(t)
+	ensureWindowsTest(t, o)
+	p := unitPath(o.Home)
+	everyone, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if e != nil {
+		t.Fatal(e)
+	}
+	acl, _, e := everyone.DACL()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+		t.Fatal(e)
+	}
+	_, e = Ensure(context.Background(), o)
+	if e == nil || !strings.Contains(e.Error(), p) || !strings.Contains(e.Error(), "vecnet repair") || !strings.Contains(e.Error(), "another Windows user") {
+		t.Fatalf("the refusal must name %s, the reason and the next step: %v", p, e)
+	}
+}
 func TestWindowsRepairBacksUpAndRestarts(t *testing.T) {
 	o, h := windowsFixture(t)
 	r := ensureWindowsTest(t, o)
