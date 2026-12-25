@@ -137,6 +137,19 @@ func pinFrom(records map[string]pinRecord, name string, p Profile) (pubkey, how 
 	}
 	return "", ""
 }
+
+// leftHub reports that the profile name has moved since p was read. A first-use
+// pin saved then, for the hub of p, would replace the record of that move, which
+// other commands look for. The caller holds the pins lock.
+func leftHub(config, name string, p Profile) (bool, error) {
+	cfg, err := loadConfig(config)
+	if err != nil {
+		return false, err
+	}
+	latest, ok := cfg.Profiles[name]
+	return ok && latest.Hub != p.Hub, nil
+}
+
 func (a *app) ensurePin(name string, p Profile) {
 	if a.inHook {
 		return
@@ -171,11 +184,8 @@ func (a *app) ensurePin(name string, p Profile) {
 				return nil
 			}
 		}
-		// Since p was read, the profile can have moved. The record of that must stay.
-		if cfg, e := loadConfig(config); e != nil {
+		if left, e := leftHub(config, name, p); e != nil || left {
 			return e
-		} else if latest, ok := cfg.Profiles[name]; ok && latest.Hub != p.Hub {
-			return nil
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		doc, _, e := verifyHub(ctx, hub, "", p.AllowInsecureHTTP || a.getenv(insecureEnv) == "1")

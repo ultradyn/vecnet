@@ -755,9 +755,15 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 		w.heldPin = heldPin{}
 		return nil
 	}
-	var err error
+	path, err := configPath(w.a.getenv)
+	if err != nil {
+		return err
+	}
 	if stored == "" {
 		err = w.a.updatePins(func(records map[string]pinRecord) error {
+			if left, e := leftHub(path, name, p); e != nil || left {
+				return e
+			}
 			current, _ := pinFrom(records, name, p)
 			if current != "" && current != key {
 				return fmt.Errorf("pin changed during identity verification")
@@ -769,10 +775,6 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 			return nil
 		})
 	} else {
-		path, e := configPath(w.a.getenv)
-		if e != nil {
-			return e
-		}
 		err = w.a.editProfileSnapshot(path, name, p, stored, map[string]string{"hub_pubkey": key}, func(records map[string]pinRecord) {
 			r := records[name]
 			r.Hub, r.Pubkey, r.How = hub, key, "rotation"

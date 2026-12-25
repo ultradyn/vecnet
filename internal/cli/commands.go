@@ -2421,8 +2421,10 @@ func scopeLists(cmd string, o opts) (map[string][]string, error) {
 			continue
 		}
 		given = true
-		if len(lists[name]) == 0 {
-			return nil, usageErr(fmt.Sprintf("%s: --%s names no id; nothing was changed (to remove both lists, pass --clear alone)", cmd, name))
+		for _, id := range strings.Split(strings.Join(o.all(name), ","), ",") {
+			if strings.TrimSpace(id) == "" { // an unset variable beside a set one: the rest is not what was meant
+				return nil, usageErr(fmt.Sprintf("%s: --%s has an empty id; nothing was changed (to remove both lists, pass --clear alone)", cmd, name))
+			}
 		}
 	}
 	switch {

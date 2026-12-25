@@ -1169,6 +1169,9 @@ func TestPeerScopeKeepsListsWithoutClear(t *testing.T) {
 		{"--allow", " , "},
 		{"--deny", ""},
 		{"--allow", env.OperatorPeer, "--deny", ""},
+		{"--deny", other, "--deny", ""}, // --deny "$A" --deny "$B" without B
+		{"--deny", other + ","},         // --deny "$A,$B" without B
+		{"--allow", " ," + env.OperatorPeer},
 		{"--clear", "--allow", env.OperatorPeer},
 		{"--clear", "--deny="},
 	} {
@@ -1239,7 +1242,7 @@ func TestPrincipalScopeKeepsListsWithoutClear(t *testing.T) {
 	if want := "scopes set for " + prn + ": allow 1 deny 1: peers it creates later may message only the allowed, never the denied\n"; out != want {
 		t.Fatalf("scope printed %q, want %q", out, want)
 	}
-	for _, args := range [][]string{nil, {"--allow", ""}, {"--deny", " , "}, {"--clear", "--deny", denied}} {
+	for _, args := range [][]string{nil, {"--allow", ""}, {"--deny", " , "}, {"--deny", denied, "--deny", ""}, {"--clear", "--deny", denied}} {
 		code, out, errs := op.run(append([]string{"principal", "scope", prn}, args...)...)
 		if code != 1 || out != "" || !strings.Contains(errs, "--clear") {
 			t.Fatalf("principal scope %q = %d %q %q, want a usage error that names --clear", args, code, out, errs)
