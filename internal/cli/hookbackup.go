@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -231,9 +232,10 @@ func writeCodexHookBackup(dir *os.File, name, target string, raw []byte) error {
 }
 
 // pruneCodexHookBackups keeps the newest backups of target and the first that has
-// more in it than vecnet's own handlers: when hooks change often, only that one
-// still holds the user's file as it was. A backup that cannot be read stays. The
-// caller holds the target's lock.
+// something of the user's in it: when hooks change often, only that one still holds
+// the user's file as it was. While there is none, it keeps the first of no file or
+// one with nothing in it. A backup that cannot be read stays. The caller holds the
+// target's lock.
 func (a *app) pruneCodexHookBackups(target string) {
 	dir, err := a.hookStateDirectory(false)
 	if err != nil {
@@ -246,19 +248,19 @@ func (a *app) pruneCodexHookBackups(target string) {
 		return
 	}
 	older, newest := backups[:len(backups)-hookNewestBackups], backups[len(backups)-hookNewestBackups:]
-	firstName, first := "", codexHookBackup{}
+	firstName, first, worth := "", codexHookBackup{}, 0
 	var unneeded []hookBackupFile
 	for _, file := range older {
 		backup, err := readCodexHookBackup(dir, file.name)
 		if err != nil {
 			continue
 		}
-		if firstName == "" && (!backup.Existed || !onlyOwnedCodexHooks(backup.Before)) {
-			firstName, first = file.name, backup
-			continue
+		if w := codexHookWorth(backup.Before); w > worth {
+			firstName, first, worth = file.name, backup, w
 		}
 		unneeded = append(unneeded, file)
 	}
+	unneeded = slices.DeleteFunc(unneeded, func(file hookBackupFile) bool { return file.name == firstName })
 	// A rollback accepts only the result of its own installation. If the way from
 	// the newest back to the first leads through backups that go now, the first must
 	// accept the result at which the newest end, before the others are gone. That way
@@ -326,6 +328,27 @@ func parseCodexHookBackup(raw []byte) (codexHookBackup, error) {
 		return backup, errors.New("invalid hook backup")
 	}
 	return backup, nil
+}
+
+// codexHookWorth says what a hooks file has in it: 2 something of the user's, 1
+// nothing at all, 0 only vecnet's own handlers.
+func codexHookWorth(raw []byte) int {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 1
+	}
+	root, err := parseJSONNode(raw)
+	if err != nil || root.kind != '{' {
+		return 2
+	}
+	hooks := root.member("hooks")
+	empty := func(event *jsonNode) bool { return event.kind == '[' && len(event.vals) == 0 }
+	switch {
+	case len(root.keys) == 0, len(root.keys) == 1 && hooks != nil && hooks.kind == '{' && !slices.ContainsFunc(hooks.vals, func(event *jsonNode) bool { return !empty(event) }):
+		return 1
+	case onlyOwnedCodexHooks(raw):
+		return 0
+	}
+	return 2
 }
 
 // onlyOwnedCodexHooks reports that raw has vecnet's handlers, of any version, and

@@ -170,8 +170,9 @@ matches the installed result, so rollback cannot overwrite subsequent edits.
 
 Each installation that changes the file saves a backup in the private directory
 `~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
-backups of a hooks file and the first one that holds more than vecnet's own
-handlers, and deletes the others. A backup is a base64 copy of the file as it was,
+backups of a hooks file and the first one that holds something of your own, or, while
+there is none, the first one from before vecnet's handlers were in the file. It deletes
+the others. A backup is a base64 copy of the file as it was,
 so it holds any token in it. Without a home directory, or when that directory is not
 private, the installer does not write and says why.
 

@@ -104,23 +104,34 @@ func TestOnlyOwnedCodexHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		raw  string
-		want bool
+		raw   string
+		want  bool
+		worth int
 	}{
-		{string(shared), true},
-		{strings.ReplaceAll(string(shared), " hook --client codex --event ", " hook --profile p --event "), true},
-		{strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), false},
-		{strings.Replace(string(shared), `"timeout": 5`, `"timeout": 9`, 1), false},
-		{strings.Replace(string(shared), "{", `{"mine":1,`, 1), false},
-		{strings.Replace(string(shared), `"hooks": {`, `"hooks": {"Stop":[{"hooks":[]}],`, 1), false},
-		{hookBackupUserFile, false},
-		{`{"hooks":{}}`, false},
-		{"{}", false},
-		{"", false},
-		{"not JSON", false},
+		{string(shared), true, 0},
+		{strings.ReplaceAll(string(shared), " hook --client codex --event ", " hook --profile p --event "), true, 0},
+		{strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), false, 2},
+		{strings.Replace(string(shared), `"timeout": 5`, `"timeout": 9`, 1), false, 2},
+		{strings.Replace(string(shared), "{", `{"mine":1,`, 1), false, 2},
+		{strings.Replace(string(shared), `"hooks": {`, `"hooks": {"Stop":[{"hooks":[]}],`, 1), false, 2},
+		{hookBackupUserFile, false, 2},
+		{`{"hooks":{"Stop":[{"hooks":[]}]}}`, false, 2},
+		{`{"hooks":{"Stop":{}}}`, false, 2},
+		{`{"hooks":[]}`, false, 2},
+		{`{"mine":1}`, false, 2},
+		{"[]", false, 2},
+		{"not JSON", false, 2},
+		{`{"hooks":{"Stop":[]}}`, false, 1},
+		{`{"hooks":{}}`, false, 1},
+		{"{}", false, 1},
+		{" \n", false, 1},
+		{"", false, 1},
 	} {
 		if got := onlyOwnedCodexHooks([]byte(tc.raw)); got != tc.want {
 			t.Errorf("onlyOwnedCodexHooks = %v, want %v: %s", got, tc.want, tc.raw)
+		}
+		if got := codexHookWorth([]byte(tc.raw)); got != tc.worth {
+			t.Errorf("codexHookWorth = %v, want %v: %s", got, tc.worth, tc.raw)
 		}
 	}
 }
@@ -410,6 +421,37 @@ func TestCodexHookRollbackReachesTheFirstBackupAfterARollback(t *testing.T) {
 	}
 }
 
+// A backup from before there was anything in the file gives way to the first one
+// that holds the user's own file: no other kept backup would have that.
+func TestCodexHookBackupsKeepTheFirstFileOfTheUser(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before []byte
+	}{{"no file", nil}, {"an empty file", []byte{}}, {"a file without hooks", []byte("{}\n")}} {
+		for _, installs := range [][]int{{2, 3, 2, 3}, {2, 5, 4, 2, 3}, {2, 3, 2, 3, 2, 3}, {2, 3, 4, 5, 6, 7}} {
+			t.Run(fmt.Sprintf("%s, then %v", tc.name, installs), func(t *testing.T) {
+				t.Parallel()
+				path := hookBackupRolledBack(t, tc.before, 0644)
+				if err := cliFixtureWriteFile(path, []byte(hookBackupUserFile), 0644); err != nil {
+					t.Fatal(err)
+				}
+				hookBackupInstalls(t, path, installs...)
+				backups := hookBackupsNewestFirst(t, path)
+				if len(backups) > 5 {
+					t.Errorf("%d backups are kept", len(backups))
+				}
+				if !slices.ContainsFunc(backups, func(b string) bool { return hookBackupPreimage(t, b) == hookBackupUserFile }) {
+					t.Error("no kept backup holds the user's file")
+				}
+				for range 2 { // and again from there
+					hookBackupRollBack(t, path, backups...)
+					hookBackupRequire(t, path, hookBackupUserFile)
+				}
+			})
+		}
+	}
+}
+
 // While the newest four lead to the user's file by themselves, the first backup
 // goes on accepting the result of its own installation.
 func TestCodexHookFirstBackupKeepsItsResultWhileItIsNotNeeded(t *testing.T) {
@@ -473,7 +515,6 @@ func TestCodexHookRollbackKeepsAnEditAfterARollback(t *testing.T) {
 		{"the user's hooks, edited after one", user, 1, edit, `"mine"`},
 		{"the user's hooks, edited after two", user, 2, edit, `"mine"`},
 		{"the user's hooks, edited after four", user, 4, edit, `"mine"`},
-		{"no file, created with hooks", nil, 0, write(hookBackupUserFile), "FAKE-TOKEN"},
 		{"no file, edited after one", nil, 1, edit, `"mine"`},
 		{"no file, edited after four", nil, 4, edit, `"mine"`},
 		{"no file, created empty", nil, 0, write(""), "vecnet"},
