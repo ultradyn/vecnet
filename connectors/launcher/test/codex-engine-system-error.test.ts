@@ -416,57 +416,29 @@ test('history that names the error wins, also when it is read later', { skip }, 
   assert.equal((h.engine.liveness() as any).error, 'serverOverloaded'); await startsAt(h, at, 'the first delay');
 });
 
-// A turn in another Codex process leaves this app-server at systemError.
+// While Codex says systemError, no turn in the history ends that, whenever it began.
 /** Start times are whole seconds, so the turn must be a second old to be seen as earlier. */
 async function elsewhere(h: RecoveryHarness, ended?: object) { h.fake.addTurns(threadId, 1, ended); await h.tick(second); }
 async function reconnect(h: RecoveryHarness) { h.disconnect(); await h.sync(); await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); }
 for (const [name, read] of [['reconnect', reconnect], ['restart', h => h.restart()]] as [string, (h: RecoveryHarness) => Promise<void>][]) {
-  test(`a turn that ended well in another Codex ends a refusal after a ${name}`, { skip }, async t => {
-    const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute);
-    await elsewhere(h); await read(h); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the wake goes out');
-    await idle(h); for (const ms of [minute, hour]) await h.tick(ms); assert.equal(starts(h), 1); assert.deepEqual(h.engine.liveness(), { live: true });
-  });
-  for (const [what, ended, kind] of [['failed', { status: 'failed', error: { message: '', codexErrorInfo: 'cyberPolicy' } }, 'cyberPolicy'], ['was interrupted', { status: 'interrupted' }, undefined]] as const) {
+  for (const [what, ended, kind] of [['ended well', {}, undefined], ['failed', { status: 'failed', error: { message: '', codexErrorInfo: 'cyberPolicy' } }, 'cyberPolicy'], ['was interrupted', { status: 'interrupted' }, undefined]] as const) {
     test(`a turn that ${what} in another Codex does not end a refusal after a ${name}`, { skip }, async t => {
       const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute);
       await elsewhere(h, ended); await read(h); for (const ms of [5 * second, minute, hour]) await h.tick(ms);
       assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed(kind));
       await unload(h); await h.tick(minute); await idle(h); await h.tick(hour); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed(kind));
+      h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a turn in this Codex ends it');
     });
   }
 }
 
-test('a turn that still runs in another Codex ends the refusal once it has ended well', { skip }, async t => {
-  let runs = false; // Codex calls a turn of another process interrupted while it runs.
-  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
-  await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute); runs = true; await elsewhere(h); await reconnect(h); await h.tick(2 * minute);
-  assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
-  runs = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat sees that it ended');
-});
-
-for (const seen of [true, false]) test(`a turn that was seen to run in another Codex is over when the thread is loaded again (its end was ${seen ? '' : 'not '}seen before)`, { skip }, async t => {
-  let runs = false;
-  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
-  await fail(h, 'cyberPolicy'); await h.tick(minute); runs = true; await elsewhere(h); await reconnect(h); assert.deepEqual(h.engine.liveness(), failed());
-  runs = false; if (seen) { await h.tick(minute); await h.tick(second); assert.deepEqual(h.engine.liveness(), { live: true }); }
-  await unload(h); await h.tick(minute); await idle(h); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out');
-});
-
-test('a good turn in another Codex brings the waiting wake also when the failure was never read', { skip }, async t => {
-  let broken = false;
-  const h = await harness(t, { status: active, wrap: wrapped({ before: m => { if (m === 'thread/turns/list' && broken) throw new CodexRpcError(-32603, 'internal error'); } }) });
-  broken = true; await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute); assert.deepEqual(h.engine.liveness(), failed());
-  h.fake.addTurns(threadId, 1); broken = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat reads history');
-});
-
 for (const how of ['reconnect', 'restart'] as const) test(`a good turn does not hide an error that came after it before a ${how}`, { skip }, async t => {
-  const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute);
+  const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute); await elsewhere(h);
   if (how === 'restart') await h.engine.stop(); else { h.disconnect(); await eventually(() => h.engine.state() === 'unreachable'); }
-  // A turn in this Codex, and then an error that no turn shows.
-  h.fake.personTurn(threadId); for (const type of ['idle', 'systemError']) h.fake.setThread({ id: threadId, status: { type } });
+  // The app-server starts again, and then there is an error that no turn shows.
+  for (const type of ['notLoaded', 'idle', 'systemError']) h.fake.setThread({ id: threadId, status: { type } });
   if (how === 'restart') await h.restart(); else { await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); }
   for (const ms of [5 * second, minute, hour]) await h.tick(ms); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
-  h.fake.addTurns(threadId, 1); await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'a good turn elsewhere after that ends it');
 });
 
 test('a refused turn that is missing from history does not end the refusal', { skip }, async t => {
@@ -477,9 +449,11 @@ test('a refused turn that is missing from history does not end the refusal', { s
   assert.equal(starts(h), 0); assert.equal((h.engine.liveness() as any).reason, 'system_error');
 });
 
-test('a turn that ended well in another Codex ends the wait for a delay too', { skip }, async t => {
-  const h = await harness(t, { status: active }); await fail(h, 'serverOverloaded'); const at = later(h, 1); await h.tick(10 * second); h.fake.addTurns(threadId, 1);
-  await queue(h, 'wake_idle'); await startsAt(h, at, 'the wake at the end of the delay'); await idle(h); await h.tick(hour); assert.equal(starts(h), 1);
+test('a clock that is set back does not make an old good turn the end of a new error', { skip }, async t => {
+  const h = await harness(t), { now } = h.clock; let back = 0; h.clock.now = () => now() - back; await h.tick(2 * hour);
+  h.fake.personTurn(threadId); await h.sync(); await idle(h); await h.tick(minute);
+  back = 40 * minute; h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); await h.sync(); await queue(h, 'wake_idle');
+  for (const ms of [5 * second, minute, hour]) await h.tick(ms); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
 });
 
 // A message that Codex has recorded in a turn is settled, also when that turn fails.
