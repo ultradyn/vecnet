@@ -214,7 +214,7 @@ These limits are accepted:
 - Something that is written between the check and the removal can be lost.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
-For a workspace that a person has to look at, the launcher's log has one line with its path for each reason. To remove one by hand, look at what is in it first. `git status` shows neither an inner repository in an ignored directory, nor files in the directory of a submodule, nor a changed file that Git was told not to check, and `worktree remove` can delete them without a question:
+For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first. `git status` shows neither an inner repository in an ignored directory, nor files in the directory of a submodule, nor a changed file that Git was told not to check, and `worktree remove` can delete them without a question:
 
 ```sh
 cd /path/to/workspaces/JOB_ID

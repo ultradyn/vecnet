@@ -164,7 +164,7 @@ test('the check writes neither to the index of the workspace nor leaves its own'
   assert.deepEqual([await readFile(index, 'hex'), (await stat(index)).mtimeMs], was);
   assert.deepEqual(await readdir(scratch), []);
   const own = f.calls.filter(call => call.env?.GIT_INDEX_FILE); assert.equal(own.length, 2);
-  for (const call of own) assert.ok(call.env!.GIT_INDEX_FILE.startsWith(scratch));
+  for (const call of own) { assert.ok(call.env!.GIT_INDEX_FILE.startsWith(scratch)); assert.ok(call.argv.includes('core.sparseCheckout=false')); }
   for (const option of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.untrackedCache=false', 'core.splitIndex=false', 'index.sparse=false']) assert.ok(f.calls.every(call => call.argv.includes(option)), option);
   // What reads every file gets the time for it.
   for (const call of f.calls) assert.equal(call.timeoutMs, call.argv.some(arg => ['status', 'read-tree', 'ls-tree'].includes(arg)) ? 600000 : 60000, call.argv.join(' '));
