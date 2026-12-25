@@ -442,6 +442,14 @@ test('a turn that still runs in another Codex ends the refusal once it has ended
   runs = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat sees that it ended');
 });
 
+test('a turn that was seen to run in another Codex stays over when the thread is loaded again', { skip }, async t => {
+  let runs = false;
+  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
+  await fail(h, 'cyberPolicy'); await h.tick(minute); h.fake.addTurns(threadId, 1); runs = true; await reconnect(h); assert.deepEqual(h.engine.liveness(), failed());
+  runs = false; await h.tick(minute); await h.tick(second); assert.deepEqual(h.engine.liveness(), { live: true });
+  await unload(h); await h.tick(minute); await idle(h); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out');
+});
+
 test('a refused turn that is missing from history does not end the refusal', { skip }, async t => {
   let missing = false;
   const h = await harness(t, { wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && missing) result.data = result.data.length > 1 ? result.data.slice(1) : []; } }) });
@@ -512,6 +520,23 @@ for (const arrived of [true, false]) test(`a turn whose answer is lost uses its 
   if (arrived) await fail(h, 'serverOverloaded');
   const at = Date.parse((h.engine.liveness() as any).retry_at); assert.ok(at - failedAt > 5 * minute && at - failedAt < 7 * minute);
   await startsAt(h, at, 'the turn after the second delay'); asks(h); assert.equal(n, 3); assert.deepEqual(h.rows(), []);
+});
+
+test('one wake is followed up when only history tells that the failed turn has it', { skip }, async t => {
+  // The answer and the notice of the message are lost, and the turn fails while the connector is away.
+  const h = await harness(t, { wrap: rpc => ambiguousAfterAccept()({ ...rpc, onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/')) fn(m, p); }); } }) });
+  await queue(h); await eventually(() => starts(h) === 1); h.fake.failTurn(threadId, 'serverOverloaded'); await h.tick(2 * second); await eventually(() => h.engine.state() === 'ready'); await h.sync();
+  assert.deepEqual(h.rows(), [], 'the scan has settled it'); await h.tick(minute); await eventually(() => starts(h) === 2, 'the turn after the first delay'); asks(h); assert.equal(carried(h).length, 1);
+});
+
+test('one wake is followed up when Codex records it just after an error', { skip }, async t => {
+  let sent = 0;
+  const h = await harness(t, { wrap: wrapped({ before: m => { if (m === 'turn/start' && !sent) h.fake.withholdNextItem(); }, after: m => {
+    if (m !== 'turn/start' || sent++) return;
+    h.fake.recordLater(ids(h)[0], h.clock.now()); h.fake.failTurn(threadId, 'serverOverloaded'); throw new CodexRpcError(-32603, 'internal error');
+  } }) });
+  await queue(h); assert.equal(starts(h), 1); assert.deepEqual(h.rows(), [], 'released, because Codex did not take it');
+  await h.tick(minute); await eventually(() => starts(h) === 2, 'the turn after the first delay'); asks(h); assert.equal(carried(h).length, 1); assert.deepEqual(h.rows(), []);
 });
 
 test('a turn of a person ends it, and their own failed turn is not repeated', { skip }, async t => {
