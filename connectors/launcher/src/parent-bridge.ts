@@ -321,7 +321,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     return d.message.thread_id===row.threadId;
   }
   /** Tells whoever sent d, where they sent it, that their answer changed nothing. Once per approval and person. */
-  function answerLost(row: ApprovalRow, d: Delivery, purpose: 'late' | 'superseded', text: string) {
+  function answerLost(row: ApprovalRow, d: Delivery, purpose: 'late' | 'superseded' | 'answered', text: string) {
     // The hub refuses a reply to a message over 24 hours old, and the daemon
     // ends a session whose job thread refuses a post as expired. The first
     // message of the thread lives as long as the session.
@@ -331,7 +331,21 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       thread_id:d.message.thread_id,...(parent ? {in_reply_to:parent} : {}),recipients:[d.message.sender],content:{text}},row.jobId);
     receipt(d);
   }
-  function superseded(row: ApprovalRow, d: Delivery) { answerLost(row,d,'superseded','This approval was superseded. Your answer was not applied.'); }
+  /** Whether an answer only repeats the one that counted. */
+  function repeats(row: ApprovalRow, sender: string, label: string): boolean {
+    return row.decidedBy===sender && row.options.some(o=>o.optionId===row.decision && o.label===label);
+  }
+  const DENIED: Partial<Record<ApprovalRow['state'], string>> = {
+    expired:'The request had expired, so the launcher had already denied it.',
+    abandoned:'The turn that asked had ended or the launcher had restarted, so the request was already denied.',
+  };
+  /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */
+  function replyLost(row: ApprovalRow, d: Delivery) {
+    let last=row;
+    for (let next=ledger.approval(row.escalatedTo ?? '');next;next=ledger.approval(next.escalatedTo ?? '')) last=next;
+    const why=DENIED[last.state] ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
+    answerLost(row,d,row.state==='superseded' || row.state==='escalated' ? 'superseded' : row.state==='decided' ? 'answered' : 'late',`${why} Your reply was not passed on.`);
+  }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
       return {onQuestion:(q,s)=>ask(job,q,s),
@@ -353,9 +367,11 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       const sender=d.message.sender;
       if (!(sender===row.addressee || (sender==='hub' && response.decision==='expired'))) {receipt(d,'not_relayed');return 'consumed';}
       if (row.state!=='open') {
-        if (row.state==='superseded' || row.state==='escalated') superseded(row,d);
-        else if (row.state==='expired') answerLost(row,d,'late','Your answer was not applied. The request had expired, so the launcher had already denied it.');
-        else if (row.state==='abandoned') answerLost(row,d,'late','Your answer was not applied. The turn that asked had ended or the launcher had restarted, so the request was already denied.');
+        const denied=DENIED[row.state];
+        if (denied) answerLost(row,d,'late',`Your answer was not applied. ${denied}`);
+        // The answer that escalated the request can arrive again.
+        else if ((row.state==='superseded' && !repeats(row,sender,response.decision)) || (row.state==='escalated' && response.decision!=='escalate')) answerLost(row,d,'superseded','This approval was superseded. Your answer was not applied.');
+        else if (row.state==='decided' && !repeats(row,sender,response.decision)) replyLost(row,d);
         else receipt(d);
         return 'consumed';
       }
@@ -388,11 +404,11 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
                 metadata:buildApprovalClosed({approval_id:original.approvalId,superseded_by:'operator',decision:option.label})},row.jobId);
               return true;
             });
-            if (!overridden) {superseded(row,d);return 'consumed';}
-          } else {superseded(row,d);return 'consumed';}
+            if (!overridden) {replyLost(row,d);return 'consumed';}
+          } else if (!repeats(row,d.message.sender,option.label)) {replyLost(row,d);return 'consumed';}
           receipt(d);return 'consumed';
         }
-        if (row.state!=='open' && d.message.sender===row.addressee) {superseded(row,d);return 'consumed';}
+        if (row.state!=='open' && d.message.sender===row.addressee) {replyLost(row,d);return 'consumed';}
         receipt(d,'not_relayed');return 'consumed';
       }
       const q=parent ? ledger.questionByMessage(parent) : undefined;

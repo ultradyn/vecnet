@@ -630,6 +630,53 @@ for (const to of ['requester','operator'] as const) test(`a very late answer fro
   await s.bridge.handleApprovalResponse(s.response(req,'Allow once',to==='operator' ? 'peer_operator' : 'peer_parent'));
   assert.equal(lateNotes(s)[0].in_reply_to,to==='operator' ? sent.message_id : 'msg_launch');
 });
+for (const to of ['requester','operator'] as const) test(`a reply to a card the ${to} already decided says so, and never that the answer did not count`,async t=>{
+  const s=setup(t,to==='operator' ? {approvals:{to_operator:{requesters:['peer_parent']}}} : {}),sender=to==='operator' ? 'peer_operator' : 'peer_parent';
+  const pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0],reply=s.reply(req,'go ahead, and use the staging host',sender),answer=s.response(req,'Allow once',sender);
+  await s.bridge.handleApprovalResponse(answer);assert.equal((await pending).optionId,'allow-once');
+  const before=s.sends().length;
+  // The same answer again needs no word.
+  assert.equal(await s.bridge.handleApprovalResponse(s.response(req,'Allow once',sender)),'consumed');assert.equal(s.sends().length,before);
+  assert.equal(await s.bridge.handleThreadReply(reply),'consumed');assert.equal(await s.bridge.handleApprovalResponse(s.response(req,'Deny',sender)),'consumed');
+  const notes=s.sends().slice(before);assert.equal(notes.length,1);
+  assert.equal(notes[0].content.text,'This request was already answered. Your reply was not passed on.');assert.deepEqual(notes[0].recipients,[sender]);assert.ok(s.receipt(reply));
+  assert.equal(s.ledger.approval(req.approval_request!.approval_id)?.decision,'allow-once');
+});
+test('a reply to a closed card says what became of the request',async t=>{
+  const text=async (close:(s:Setup,req:SendRequest,reply:Delivery)=>unknown)=>{
+    const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0],reply=s.reply(req,'please go ahead');
+    await close(s,req,reply);const before=s.sends().length;
+    assert.equal(await s.bridge.handleThreadReply(reply),'consumed');const notes=s.sends().slice(before);
+    s.bridge.abandonAll(s.job.jobId,'restart');await pending;assert.equal(notes.length,1);return notes[0].content.text;
+  };
+  const lost=' Your reply was not passed on.';
+  assert.equal(await text(s=>s.clock.advance(900000)),`The request had expired, so the launcher had already denied it.${lost}`);
+  assert.equal(await text(s=>s.bridge.abandonAll(s.job.jobId,'restart')),`The turn that asked had ended or the launcher had restarted, so the request was already denied.${lost}`);
+  const escalate=async (s:Setup,req:SendRequest)=>{ await s.bridge.handleApprovalResponse(s.response(req,'escalate'));return s.prompts()[0]; };
+  assert.equal(await text(escalate),`The operator has been asked to answer this request.${lost}`);
+  assert.equal(await text(async(s,req)=>{ const operator=await escalate(s,req);s.deliverSend(operator);await s.bridge.handleApprovalResponse(s.response(operator,'Allow once','peer_operator')); }),`This request was already answered.${lost}`);
+  // The operator's card is the one that counts, also when nobody answered it.
+  assert.equal(await text(async(s,req)=>{ await escalate(s,req);s.clock.advance(s.cfg.approvals.operator_expires_ms); }),`The request had expired, so the launcher had already denied it.${lost}`);
+  assert.equal(await text((s,_,reply)=>{ const override=structuredClone(reply);override.delivery_id='dly_override';override.message.sender='peer_operator';override.message.metadata={'launch.decision':'Deny'};return s.bridge.handleThreadReply(override); }),`This request was already answered.${lost}`);
+});
+test('a different answer to a decided card gets the note, and an escalation that arrives twice does not',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0];s.deliverSend(req);
+  await s.bridge.handleApprovalResponse(s.response(req,'Allow once'));await pending;const before=s.sends().length;
+  await s.bridge.handleApprovalResponse(s.response(req,'Deny'));
+  assert.deepEqual(s.sends().slice(before).map(r=>r.content.text),['This request was already answered. Your reply was not passed on.']);
+  const e=setup(t),open=e.hooks.onPermissionRequest(permission(),signal()),parent=e.prompts()[0];e.deliverSend(parent);
+  await e.bridge.handleApprovalResponse(e.response(parent,'escalate'));const sent=e.sends().length,again=e.response(parent,'escalate');
+  assert.equal(await e.bridge.handleApprovalResponse(again),'consumed');assert.equal(e.sends().length,sent);assert.ok(e.receipt(again));
+  await e.bridge.handleApprovalResponse(e.response(parent,'Deny'));assert.match(e.sends().at(-1)!.content.text,/^This approval was superseded\. Your answer was not applied\.$/);
+  e.bridge.abandonAll(e.job.jobId,'restart');await open;
+});
+test('an operator decision that arrives twice counts once and gets no note',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0],first=s.reply(req,'','peer_operator',{'launch.decision':'Allow once'});
+  const other=structuredClone(first);other.delivery_id='dly_other';other.message.metadata={'launch.decision':'Deny'};
+  await s.bridge.handleThreadReply(first);assert.equal((await pending).optionId,'allow-once');const before=s.sends().length;
+  await s.bridge.handleThreadReply(first);assert.equal(s.sends().length,before);
+  await s.bridge.handleThreadReply(other);assert.equal(s.sends().at(-1)!.content.text,'This request was already answered. Your reply was not passed on.');assert.equal(s.sends().length,before+1);
+});
 test('a card the hub expires after an override posts no note to a person who did not answer',async t=>{
   const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0];
   await s.bridge.handleThreadReply(s.reply(req,'','peer_operator',{'launch.decision':'Deny'}));await pending;
