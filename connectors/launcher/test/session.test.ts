@@ -19,7 +19,7 @@ import { createJobReporter } from '../src/jobs.ts';
 import { createLane, turnReply } from '../src/session.ts';
 import { createUploadGate } from '../src/uploads.ts';
 import type { UploadGate } from '../src/uploads.ts';
-import type { LaneDeps } from '../src/session.ts';
+import type { LaneDeps, SessionLane } from '../src/session.ts';
 import { redactText } from '../src/redact.ts';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
@@ -312,7 +312,7 @@ async function waitingUpload(t: TestContext, opts: Parameters<typeof setup>[1] =
 }
 const notAttached = /\n\[truncated: 1048577 bytes; the full text could not be attached\]$/;
 test('a long text waits for its place without being read, for as long as it takes, and the 60 s of its upload begin with the place', async t => {
-  const s = await waitingUpload(t); s.publish(s.event('long')); await tick();
+  const s = await waitingUpload(t); s.ledger.updateJob('job_one', { deadlineAt: 7200_000 }); s.publish(s.event('long')); await tick();
   s.clock.advance(3600_000); await tick(); assert.equal(s.reads(), 0); assert.deepEqual(s.turns(), []); assert.equal(s.blobs.length, 0);
   s.deps.hub.putBlob = async (_bytes, _type, signal) => { await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
   s.others[0].leave(); await tick(); assert.equal(s.reads(), 1);
@@ -376,6 +376,36 @@ test('a turn that cannot be recorded when its long text gets its place gives the
   s.ledger.inputs = (...args) => { if (fail) throw new Error('disk full'); return inputs(...args); };
   next.leave(); await tick(); assert.equal(s.deps.uploads.enter().open, true);
   fail = false; s.others[1].leave(); s.clock.advance(60_000); await tick(); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments!.length, 1);
+});
+for (const opens of [false, true]) {
+  test(`a long text that ${opens ? 'gets its place just before' : 'has no place'} 5 s before the job is settled for its deadline ${opens ? 'still has 3 s for its upload' : 'goes out without its file'}`, async t => {
+    const s = await waitingUpload(t), end = s.job.deadlineAt - 20_000 - 5000; s.deps.deadlineMarginMs = 20_000;
+    s.deps.hub.putBlob = async (_bytes, _type, signal) => { await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
+    await s.emit(s.event('long')); s.clock.advance(end - 1 - s.clock.now()); await tick(); assert.deepEqual(s.turns(), []);
+    if (opens) { s.others[0].leave(); await tick(); s.clock.advance(2999); await tick(); assert.deepEqual(s.turns(), []); }
+    s.clock.advance(1); await tick(); assert.equal(s.turns().length, 1); assert.match(s.turns()[0].content.text, notAttached);
+    s.others[1].leave(); assert.equal(s.deps.uploads.enter().open, true); assert.equal(s.deps.uploads.enter().open, opens); // Its place in the line is free.
+  });
+}
+for (const [how, act] of [['the stop of the launcher', (_: SessionLane, stopping: AbortController) => stopping.abort()], ['a cancel behind other deliveries', (lane: SessionLane) => lane.endUpload()]] as const) {
+  test(`${how} ends the wait of a long text at once`, async t => {
+    const stopping = new AbortController(), s = await waitingUpload(t, { attach: false }); s.deps.stopping = stopping.signal; s.lane.attach(s.handle); await tick();
+    await s.emit(s.event('long')); await s.lane.handleMessage(s.message('go on')); assert.deepEqual(s.turns(), []);
+    act(s.lane, stopping); await tick(); assert.equal(s.turns().length, 1); assert.match(s.turns()[0].content.text, notAttached); assert.equal(s.blobs.length, 0);
+    assert.equal(s.sends.length, stopping.signal.aborted ? 0 : 1); s.others[0].leave(); assert.equal(s.deps.uploads.enter().open, true);
+  });
+}
+test('a long text whose requester already cancels takes no place in the line', async t => {
+  const s = await waitingUpload(t); let entered = 0; s.deps.uploads.enter = () => { entered++; throw new Error('not needed'); };
+  s.handle.interrupt = async () => { throw new Error('unreachable'); }; await s.lane.cancel('req');
+  await s.emit(s.event('long')); assert.equal(entered, 0); assert.equal(s.turns().length, 1); assert.match(s.turns()[0].content.text, notAttached);
+});
+test('the kept upload of a long turn that the ledger did not take needs no place', async t => {
+  const s = await waitingUpload(t), record = s.ledger.recordTurn; s.others[0].leave();
+  s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  await s.emit(s.event('long')); assert.equal(s.blobs.length, 1); assert.equal(s.deps.uploads.enter().open, true); // Both are taken again.
+  s.clock.advance(1000); await tick(); s.ledger.recordTurn = record; s.clock.advance(1000); await tick();
+  assert.equal(s.blobs.length, 1); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments![0].size, s.long.length);
 });
 test('a wrap-up turn whose long text waits gives its summary to the settle that ends the wait', async t => {
   const s = await waitingUpload(t, { input: { idle: { wrapup_turn: true } } });
