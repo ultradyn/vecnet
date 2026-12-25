@@ -149,8 +149,8 @@ type Model struct {
 	// heard is the newest delivery that an event announced. The inbox may list a
 	// later one, whose reaction the log does not have before its event. What came
 	// before the tail began, or was skipped by a reset, has no event: the first
-	// inbox asked for after that announces it. gaps counts these, heardGaps is
-	// the last one so covered.
+	// inbox asked for after that announces it, and so does opening a delivery
+	// from the inbox. gaps counts these, heardGaps is the last one so covered.
 	heard           string
 	gaps, heardGaps int
 }

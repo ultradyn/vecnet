@@ -1545,3 +1545,32 @@ func TestFirstLoadFailsAfterLive(t *testing.T) {
 		})
 	}
 }
+
+// Another client of the operator acked dly_2 before this one's first event request, so
+// the tail never announces it. Opening it from the inbox reads it all the same.
+func TestOpenFromTheInboxReadsWhatNoEventAnnounced(t *testing.T) {
+	a := pageSeed(5, 0)
+	a.list("dly_1")
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	a.react(5)
+	a.list("dly_2")
+	p.run(m.startLoads([]string{"inbox"}, nil))
+	p.settled()
+	if left := a.unreadListed(); len(left) != 1 {
+		t.Fatalf("before it is opened, unread: %v", left)
+	}
+	row := m.Data.Inbox.Deliveries[0]
+	for _, s := range m.screens {
+		if in, ok := s.(*inboxScreen); ok {
+			p.run(in.open(inboxRow{dly: &row}, m))
+		}
+	}
+	p.settled()
+	if n := len(m.Data.Thread[chatHark].Messages[4].Reactions); n != 1 {
+		t.Errorf("%d reactions on the message, want 1", n)
+	}
+	if left := a.unreadListed(); len(left) != 0 {
+		t.Errorf("opened from the inbox, still unread: %v", left)
+	}
+}
