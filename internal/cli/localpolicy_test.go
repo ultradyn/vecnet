@@ -376,6 +376,82 @@ func TestReplacedSharedHooksStayOpenToReleases(t *testing.T) {
 	}
 }
 
+// localPolicyExecutable runs the test as an installed CLI in dir, below the root
+// directory. Nothing exists there.
+func localPolicyExecutable(t *testing.T, dir ...string) string {
+	t.Helper()
+	exe := filepath.Join(filepath.VolumeName(os.TempDir())+string(filepath.Separator), filepath.Join(dir...), platform.Exe("vecnet"))
+	previous := localExecutable
+	localExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { localExecutable = previous })
+	return exe
+}
+
+// The hooks that a release wrote are its hooks, also in a project that it could
+// not finish: an older release must not take them for its predecessor's.
+func TestHooksOfUnfinishedProjectBelongToTheReleaseThatWroteThem(t *testing.T) {
+	for _, tc := range []struct {
+		name, why string
+		obstruct  func(t *testing.T, a *app, root, home string)
+	}{
+		{"launcher of the source installer", "vecnet-launcher.service", func(t *testing.T, _ *app, _, home string) {
+			unit := filepath.Join(home, ".config", "systemd", "user", "vecnet-launcher.service")
+			if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"another hook file is missing", "managed hook file is missing", func(t *testing.T, a *app, root, _ string) {
+			dir := filepath.Join(root, "sub")
+			if err := cliFixtureMkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(localPolicyHook(t, a, dir, "0.2.8")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, home := localRegistryFixture(t)
+			path := localPolicyHook(t, a, root, "0.2.8")
+			tc.obstruct(t, a, root, home)
+			localPolicyVersion(t, "0.3.0")
+			if err := localPolicyBackground(t, a); err == nil {
+				t.Fatal("the project was finished")
+			}
+			hooks, err := os.ReadFile(path)
+			if err != nil || string(hooks) == localPolicyHooks {
+				t.Fatalf("release did not take over the hooks: %s %v", hooks, err)
+			}
+			projects, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p := projects[0]; p.Status == "ready" || !strings.Contains(p.Error, tc.why) || p.AppliedVersion != "" {
+				t.Fatalf("the project does not wait for its real reason: %#v", p)
+			}
+			for _, art := range projects[0].Artifacts {
+				if art.Path == path && art.Version != "0.3.0" {
+					t.Errorf("hooks of 0.3.0 are recorded as those of %s", art.Version)
+				}
+			}
+			// A development build's report says nothing about the hooks.
+			report := localRepairReport{localSetupResult: localSetupResult{State: "pending"}, Version: "dev+0123456789abcdef", BinarySHA256: strings.Repeat("a", 64), AttemptedAt: time.Now().Add(-time.Hour)}
+			if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+				t.Fatal(err)
+			}
+			localPolicyVersion(t, "0.2.9")
+			localPolicyExecutable(t, "opt", "old")
+			_ = localPolicyBackground(t, a)
+			if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, hooks) {
+				t.Fatalf("0.2.9 replaced hooks that 0.3.0 wrote: %s %v", raw, err)
+			}
+		})
+	}
+}
+
 // A newer CLI can install hooks while an older one's automatic pass is under way.
 // Hook installation does not take the repair lock.
 func TestBackgroundRepairLeavesHooksInstalledMeanwhile(t *testing.T) {
@@ -1122,11 +1198,7 @@ func TestPendingEnrollmentSaysThatRepairReplacesRuntime(t *testing.T) {
 // localPolicyWorktree runs the test as a CLI built in a git worktree.
 func localPolicyWorktree(t *testing.T) string {
 	t.Helper()
-	exe := filepath.Join(filepath.VolumeName(os.TempDir())+string(filepath.Separator), "opt", "repo", ".worktrees", "wip", platform.Exe("vecnet"))
-	previous := localExecutable
-	localExecutable = func() (string, error) { return exe, nil }
-	t.Cleanup(func() { localExecutable = previous })
-	return exe
+	return localPolicyExecutable(t, "opt", "repo", ".worktrees", "wip")
 }
 
 func TestRepairFromWorktreeLeavesHooks(t *testing.T) {
@@ -1960,6 +2032,52 @@ func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	}
 	if raw := enroll(); bytes.Equal(raw, before) {
 		t.Fatal("enrollment kept hooks that call a deleted copy")
+	}
+}
+
+// Enrollment through an older copy follows the records, so they must name the
+// release that wrote the hooks although the project could not finish.
+func TestEnrollmentKeepsHooksOfUnfinishedProject(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.now = time.Now().UTC()
+	project, err := canonicalCodexPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localLauncherTasks: func(context.Context) ([]string, error) { return nil, nil }, localRuntime: func(context.Context) error { return nil }}
+	dir := filepath.Join(project, ".codex")
+	if err := cliFixtureMkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := localPolicyHook(t, a, dir, "0.2.8")
+	if err := os.Remove(localPolicyHook(t, a, project, "0.2.8")); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyVersion(t, "0.3.0")
+	if err := localPolicyBackground(t, a); err == nil {
+		t.Fatal("the project with a missing hook file was finished")
+	}
+	before, err := os.ReadFile(path)
+	if err != nil || string(before) == localPolicyHooks {
+		t.Fatalf("release did not take over the hooks: %s %v", before, err)
+	}
+	localPolicyVersion(t, "0.2.9")
+	localPolicyExecutable(t, "opt", "old")
+	intent := prepareEnrollmentFixture(t, a, "p")
+	commitEnrollmentFixture(t, a, intent, "peer_A")
+	if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" {
+		t.Fatalf("%#v", got)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		t.Fatalf("enrollment through 0.2.9 replaced hooks that 0.3.0 wrote: %s %v", raw, err)
 	}
 }
 

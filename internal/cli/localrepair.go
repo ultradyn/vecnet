@@ -757,25 +757,33 @@ func (a *app) hooksInstalledMeanwhile(root string, art localArtifact) (localArti
 	return art, errHooksKept
 }
 
-// claimLocalHooks records this CLI in every project's row that would keep it from
-// maintaining the hooks it just wrote to path, also for projects that are gone or
-// cannot finish. It does nothing once the file no longer has that hash. known, if
-// not nil, is the inventory before the write: rows that changed since belong to a
-// later installation of the same content.
+// claimLocalHooks records this CLI in every project's row of the hooks it just
+// wrote to path, also for projects that are gone or cannot finish: any other
+// version there would misjudge who may replace them. It does nothing once the
+// file no longer has that hash. known, if not nil, is the inventory before the
+// write: a row that changed since belongs to a later installation of the same
+// content, which then keeps every record as it is.
 func (a *app) claimLocalHooks(path, hash string, known []localProject) error {
 	return a.mutateLocalRegistry(false, func(doc *localRegistryDocument) error {
 		if raw, err := readLocalHooks(path); err != nil || hookDigest(raw) != hash {
 			return nil
 		}
+		var stale []*localArtifact
 		for _, p := range doc.Projects {
 			for i, art := range p.Artifacts {
-				seen := known == nil || slices.ContainsFunc(known, func(k localProject) bool {
-					return k.Root == p.Root && slices.ContainsFunc(k.Artifacts, func(old localArtifact) bool { return sameLocalArtifact(old, art) })
-				})
-				if seen && art.Path == path && art.Kind == "codex-hooks" && !localBuildReplaceable(art.Version) {
-					p.Artifacts[i].Version, p.Artifacts[i].Hash = localSoftwareVersion(), hash
+				if art.Path != path || art.Kind != "codex-hooks" || art.Version == localSoftwareVersion() {
+					continue
 				}
+				if known != nil && !slices.ContainsFunc(known, func(k localProject) bool {
+					return k.Root == p.Root && slices.ContainsFunc(k.Artifacts, func(old localArtifact) bool { return sameLocalArtifact(old, art) })
+				}) {
+					return nil
+				}
+				stale = append(stale, &p.Artifacts[i])
 			}
+		}
+		for _, art := range stale {
+			art.Version, art.Hash = localSoftwareVersion(), hash
 		}
 		return nil
 	})
