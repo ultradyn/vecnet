@@ -78,7 +78,7 @@ function readQuotes(s: string): Uint8Array | undefined {
 }
 
 const HIDDEN = '[redacted]', HIDDEN_HOST = '[host-not-readable]';
-const SECRET_START = /(https?:\/\/)|Bearer\s+/gi;
+const SECRET_START = /(https?:\/\/)|Bearer\\*\s+/gi;
 const HOST = /(?:[\w.-]+|\[[\da-f:.]+\])(?::\d*)?/iy, AFTER_HOST = /[/?#;|&<>()`"']/;
 const ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]}]/;
 // Programs that run their arguments or read code, wherever one is named, and the options that hand code to others.

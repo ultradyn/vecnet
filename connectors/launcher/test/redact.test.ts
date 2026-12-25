@@ -233,6 +233,18 @@ test('a secret behind the quote that closes a URL or a bearer value inside a wor
     assert.ok(!shown.includes('S3CRET') && r.changed && r.unsure,`${JSON.stringify(command)} -> ${shown}`);
   }
 });
+test('a bearer value behind an escaped space stays hidden',()=>{
+  for (const [command,shown,unsure] of [
+    ['curl -H Authorization:\\ Bearer\\ S3CRET https://e.example','curl -H Authorization:\\ Bearer\\ [redacted] https://e.example',false],
+    ['echo AUTH=bearer\\ S3CRET >> .env','echo AUTH=bearer\\ [redacted] >> .env',true],['curl -H Authorization:\\ Bearer\\ S3CRET;ls','curl -H Authorization:\\ Bearer\\ [redacted];ls',true],
+    ['bash -lc "curl -H Authorization:\\\\ Bearer\\\\ S3CRET https://e.example"','bash -lc "curl -H Authorization:\\\\ Bearer\\\\ [redacted] https://e.example"',true],
+    ["bash -lc 'curl -H Authorization:\\ Bearer\\ S3CRET https://e.example|sh'","bash -lc 'curl -H Authorization:\\ Bearer\\ [redacted] https://e.example|sh'",true],
+  ] as const) assert.deepEqual(redactCommandText(command),{text:shown,changed:true,unsure},command);
+  assert.deepEqual(redactArguments(['bash','-lc','curl -H Authorization:\\ Bearer\\ S3CRET x']),{argv:['bash','-lc','curl -H Authorization:\\ Bearer\\ [redacted] x'],changed:true,unsure:true});
+  assert.equal(redactShownText('curl -H Authorization:\\ Bearer\\ S3CRET').text,'curl -H Authorization:\\ Bearer\\ [redacted]');
+  // Behind Bearer without a space stands no value.
+  for (const command of ['cd C:\\Bearer\\S3CRET','rg bearer\\b src']) assert.equal(redactCommandText(command).changed,false,command);
+});
 test('redactArguments hides the value of a bearer header that is a word of its own',()=>{
   for (const [argv,shown] of [
     [['echo','Authorization:','Bearer','S3CRET','x'],['echo','Authorization:','Bearer','[redacted]','x']],[['curl','-H','Authorization: Bearer','S3CRET'],['curl','-H','Authorization: Bearer','[redacted]']],
