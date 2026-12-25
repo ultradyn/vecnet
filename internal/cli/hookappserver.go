@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 )
@@ -154,6 +155,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	// Verify before update: refusal must not create, lock or rewrite
 	// a state or binding file, including when the flags themselves are invalid.
 	var id hookIdentity
+	var answered time.Duration // how long the hub took
 	{
 		if normalizeHub(c.base) != normalizeHub(o.str("expect-hub")) {
 			refuse()
@@ -165,7 +167,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			_ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"state_damaged\",\"retry\":true}\n"))
 			return hookResult{}
 		}
+		start := time.Now()
 		caller, e := a.codexBindCaller(c)
+		answered = time.Since(start)
 		if errors.As(e, new(codexCallerMismatch)) {
 			refuse()
 			return hookResult{}
@@ -433,7 +437,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if waiting || len(claimed) > 0 && !readTime.more() {
 			return finish(true)
 		}
-		after, size := s.AppCursor, hookPollLimit
+		after, size := s.AppCursor, readTime.limit(hookPollLimit, answered)
 		page, e := read(hookRead{after: after, limit: size, patient: len(claimed) == 0})
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
@@ -501,7 +505,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if page.cut || len(claimed) == hookMaxItems || !page.more || !readTime.more() {
 				break
 			}
-			after, size = page.NextCursor, hookNextLimit(size, len(claimed) > before)
+			after, size = page.NextCursor, readTime.next(size, page, len(claimed) > before)
 			next, e := read(hookRead{after: after, limit: size})
 			if hubFailed || hookPurged(e) {
 				break // the place is saved; the engine asks again

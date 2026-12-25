@@ -38,6 +38,8 @@ type appHookFixture struct {
 	acked    string
 	acks     int
 	identity string
+	// identityWait is how long the hub takes to say who the caller is.
+	identityWait time.Duration
 }
 type appHookOutput struct {
 	Version int    `json:"version"`
@@ -70,6 +72,7 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.URL.Path == "/v1/peers/me" {
+			time.Sleep(f.identityWait)
 			switch f.identity {
 			case "outage":
 				http.Error(w, "unavailable", 500)

@@ -33,6 +33,23 @@ func TestHookAppServerReadsPastPagesWithoutAWake(t *testing.T) {
 	}
 }
 
+// The claim has asked the hub who it is, so it knows how far away the hub is.
+func TestHookAppServerLastReadAsksForAWholePage(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range 400 {
+		f.add(t, "hold", "later", "")
+	}
+	f.add(t, "wake", "one", "")
+	f.mu.Lock()
+	f.identityWait = 1200 * time.Millisecond
+	f.mu.Unlock()
+	got, out := f.runCut(t, 2*time.Second, "c1", "wake")
+	appHookIDs(t, got, "dly_401")
+	if got.Again || !slices.Equal(f.asked, []string{"e1.0 500"}) {
+		t.Fatalf("polls=%q output=%q", f.asked, out)
+	}
+}
+
 func TestHookAppServerAsksForAnotherClaimWhenTimeRunsShort(t *testing.T) {
 	f := newAppHookFixture(t)
 	for range 40 {

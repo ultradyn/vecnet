@@ -249,6 +249,43 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 	})
 }
 
+func TestHookReadLimit(t *testing.T) {
+	now := time.Now()
+	run := hookReadTime{last: now.Add(10 * time.Hour), save: now.Add(12 * time.Hour)}
+	for _, tc := range []struct {
+		took time.Duration
+		want int
+	}{
+		{0, 32}, {5 * time.Hour, 32},
+		{7 * time.Hour, hookPageLimit},  // the read after this one could start, but not end
+		{11 * time.Hour, hookPageLimit}, // it could not start
+	} {
+		if got := run.limit(32, tc.took); got != tc.want {
+			t.Errorf("limit after a request of %s = %d, want %d", tc.took, got, tc.want)
+		}
+	}
+	if got := (hookReadTime{}).limit(32, time.Hour); got != 32 {
+		t.Errorf("limit in a run without an end = %d, want 32", got)
+	}
+}
+
+// With a distant hub a run has time for few reads, so its last one asks for all it
+// can get.
+func TestHookLastReadAsksForAWholePage(t *testing.T) {
+	h := (&pagingHub{}).receipts(400).deliveries(1, "behind the receipts")
+	h.answer = func(int, http.ResponseWriter, *http.Request) bool {
+		time.Sleep(1700 * time.Millisecond)
+		return false
+	}
+	env, path := hookFixture(t, h.serve)
+	seedHook(t, path, "e1.0")
+	endHookPollsAfter(t, 3*time.Second)
+	out, _ := runHook(t, env, "--event", "user-prompt")
+	if got := h.asked(); !strings.Contains(out, "behind the receipts") || !slices.Equal(got, []string{"e1.0 32", "e1.32 500"}) {
+		t.Fatalf("polls=%q out=%q", got, out)
+	}
+}
+
 // A page that fails after others were read costs nothing that they held.
 func TestHookKeepsItsPlaceWhenALaterPageFails(t *testing.T) {
 	h := (&pagingHub{}).receipts(40).deliveries(1, "after the failure")

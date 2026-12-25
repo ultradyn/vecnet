@@ -41,7 +41,7 @@ const (
 	hookPauseMax      = time.Minute
 	hookPageLimit     = 500
 	// hookPollLimit is what a run asks for once it has a cursor. It shows at most
-	// hookMaxItems, and reads on with hookNextLimit.
+	// hookMaxItems, and reads on with larger pages (hookReadTime.next).
 	hookPollLimit = 32
 	// hookAnswerGrace is what agy's {} may take once hookBudget is spent. The
 	// installed 5 s timeout leaves room for it.
@@ -323,6 +323,7 @@ type hookEvents struct {
 	ids  []string // the delivery id of each event, "" for other types
 	more bool     // events may follow the last one, so a count is a lower bound
 	cut  bool     // the rest of the answer had not arrived in time
+	took time.Duration
 }
 
 func (p *hookEvents) add(ev envelope.Event) {
@@ -351,15 +352,6 @@ func newHookEvents(body pollBody) hookEvents {
 	}
 	p.NextCursor, p.more = body.NextCursor, p.full(0)
 	return p
-}
-
-// hookNextLimit is what a run asks for after a page of limit events. Each page
-// costs a round trip, so they grow until one has news.
-func hookNextLimit(limit int, news bool) int {
-	if news {
-		return hookPollLimit
-	}
-	return min(4*limit, hookPageLimit)
 }
 
 // unread counts the deliveries that s does not have, by id.
@@ -407,6 +399,25 @@ func newHookReadTime(ctx context.Context) hookReadTime {
 // more reports whether the run may start another read.
 func (t hookReadTime) more() bool { return t.last.IsZero() || time.Now().Before(t.last) }
 
+// limit is how many events a read asks for: size, or a whole page when the time is
+// too short for this read and another, going by what the last request took.
+func (t hookReadTime) limit(size int, took time.Duration) int {
+	now := time.Now()
+	if !t.last.IsZero() && (now.Add(took).After(t.last) || now.Add(2*took).After(t.save)) {
+		return hookPageLimit
+	}
+	return size
+}
+
+// next is limit for the read after a page that was asked for with size. Each page
+// costs a round trip, so they grow until one has news.
+func (t hookReadTime) next(size int, page hookEvents, news bool) int {
+	if news {
+		return hookPollLimit
+	}
+	return t.limit(min(4*size, hookPageLimit), page.took)
+}
+
 // hookRead is one read of the log. It stops with the events that are complete
 // when its time is up (hookPollShare).
 type hookRead struct {
@@ -446,6 +457,7 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 		}
 	}).Stop()
 	var page hookEvents
+	start := time.Now()
 	err := a.hookPollInto(ctx, c, a.pollQuery(r.after, 0, r.limit), &page, func() {
 		if !arrived.Swap(true) && late.Load() {
 			time.AfterFunc(hookPollTime(time.Until(end)), func() { stop(errHookPollCut) })
@@ -468,7 +480,7 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 	if err := hubnotice.ValidateBatch(page.Events, a.receivedHTTP(c)); err != nil {
 		return hookEvents{}, err
 	}
-	page.more = page.cut || page.full(r.limit)
+	page.more, page.took = page.cut || page.full(r.limit), time.Since(start)
 	return page, nil
 }
 
@@ -1180,7 +1192,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if cut || page.cut || len(items) == hookMaxItems || !page.more || processed == "" || processed == after || !readTime.more() {
 				break
 			}
-			after, size = processed, hookNextLimit(size, len(items) > before)
+			after, size = processed, readTime.next(size, page, len(items) > before)
 			further := hookRead{after: after, limit: size}
 			if len(items) > 0 {
 				further.by = readTime.save
