@@ -122,20 +122,17 @@ export default definePlugin<CodexConfig>({
       if (!Array.isArray(r.data)) throw new Error('Codex returned invalid turn history');
       return { turns: r.data, next: typeof r.nextCursor === 'string' ? r.nextCursor : undefined };
     }
-    /** The newest turns, newest first, in the default summary view: ids and
-     * status are exact, but it hides steered input and all tool output. It holds
-     * the answers, so long ones can make even this page too large. */
+    /** The newest turns, newest first: only ids and status. The default summary
+     * view holds the answers, so a long one could make its page too large. */
     async function recentTurns(id: string) {
-      const page = await turnPage(id, { limit: 5 }).catch(e => {
-        if (e instanceof CodexRpcError && e.message === 'response_too_large') return turnPage(id, { limit: 1 });
-        throw e;
-      });
+      const page = await turnPage(id, { limit: 5, itemsView: 'notLoaded' });
       return { turns: page.turns.map(t => ({ id: t.id as string, status: t.status })), next: page.next };
     }
     const activeTurn = async (id: string) => (await recentTurns(id)).turns.find(t => t.status === 'inProgress');
     /** What pick keeps of every whole turn, newest first. A turn that cannot be
-     * read whole comes in the summary view, as unread: one over the limit, and
-     * with slowTries one that ran into the time limit that often. */
+     * read whole comes as unread: one over the limit, and with slowTries one that
+     * ran into the time limit that often. It comes in the summary view, or
+     * without its items when its answer alone is too much. */
     async function* wholeTurns<T extends { id: string }>(id: string, pick: (turn: Obj, unread: boolean) => T, stop: AbortSignal,
       { limit = 5, slowTries = 0 } = {}): AsyncGenerator<T> {
       let cursor: string | undefined, slow = 0;
@@ -145,6 +142,7 @@ export default definePlugin<CodexConfig>({
         const page = await turnPage(id, { ...params, ...(cursor ? { cursor } : {}) });
         return { turns: page.turns.map(turn => pick(turn, unread)), next: page.next };
       }, stop);
+      const unreadable = (e: unknown) => e instanceof CodexRpcError && (e.message === 'response_too_large' || slowTries > 0 && e.message === 'response_timeout');
       for (;;) {
         let page: Awaited<ReturnType<typeof read>>;
         try { page = await read({ limit, itemsView: 'full' }, false); }
@@ -153,8 +151,8 @@ export default definePlugin<CodexConfig>({
           // Turns that are too large or too slow together may each be read alone.
           if (limit > 1 && (why === 'response_too_large' || why === 'response_timeout')) { limit = 1; continue; }
           if (why === 'response_timeout' && ++slow < slowTries) continue;
-          if (why !== 'response_too_large' && !(why === 'response_timeout' && slowTries)) throw e;
-          page = await read({ limit: 1 }, true);
+          if (!unreadable(e)) throw e;
+          page = await read({ limit: 1 }, true).catch(e => { if (!unreadable(e)) throw e; return read({ limit: 1, itemsView: 'notLoaded' }, true); });
         }
         slow = 0;
         for (const turn of page.turns) if (!seen.has(turn.id)) { seen.add(turn.id); yield turn; }

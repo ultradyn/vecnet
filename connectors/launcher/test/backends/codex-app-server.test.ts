@@ -371,17 +371,15 @@ test('a history over 4 MiB stays readable, and its session can be cancelled and 
   assert.equal(aborted, false); assert.equal(f.daemon.connections(), 1);
 });
 
-test('status questions read a few turns in the summary view', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+test('status questions read a few turns without their items', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
-  // Long answers can make even this page too large.
-  f.daemon.nextResponse('thread/turns/list', result => ({ ...result, more: 'x'.repeat(64 * 1024 * 1024) }));
   assert.equal((await handle.activity()).turnRunning, true);
   assert.equal((await handle.send(input(['steered']), 'steer')).mode, 'steer');
   await handle.interrupt('requested');
   await backend.settleOwned!(handle.ref, 'lost');
   const reads = f.methods('thread/turns/list').map(r => r.params);
-  assert.equal(reads.length, 5); assert.equal(f.daemon.connections(), 1);
-  for (const params of reads) { assert.equal(params.itemsView, undefined); assert.ok(params.limit <= 5); }
+  assert.equal(reads.length, 4); assert.equal(f.daemon.connections(), 1);
+  for (const params of reads) { assert.equal(params.itemsView, 'notLoaded'); assert.ok(params.limit <= 5); }
 });
 
 test('turns() reads back to its cursor and no further, and reads no whole turn when nothing is new', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
@@ -489,7 +487,7 @@ test('results that wait to be handed on take their UTF-8 size, few wait at a tim
   await handle.settle('requested'); assert.equal((await idle).done, true);
 });
 
-for (const [name, tries] of [['a page', 1], ['one turn', 3]] as const) {
+for (const [name, tries] of [['a page', 1], ['one turn', 3], ['one turn, also in the summary view,', 4]] as const) {
   test(`${name} whose whole read takes too long is ${tries > 1 ? 'reported without its text after three tries' : 'read one turn at a time'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
     thread.turns.length = 0; store(f, handle.ref.id, tries > 1 ? ['a'] : ['a', 'b']);
@@ -947,6 +945,20 @@ for (const lost of ['before Codex took it', 'after Codex took it', 'without an a
     assert.equal(turns.length, lost === 'without an answer on a live connection' ? 1 : 2);
   });
 }
+
+test('a job goes on behind an answer over the read limit: it is reported without its text, and later messages and the settle work', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, { jobId, thread } = await launched(h, s.input), turns = s.thread().turns;
+  f.daemon.setTurnSize(turns[0].id, 65 * 1024 * 1024, true); f.daemon.complete(turns[0].id, [final('long')]);
+  await until(() => h.replies(thread).length === 1, 'the first reply'); assert.match(h.replies(thread)[0].content.text, /too large to read/);
+  assert.equal(h.replies(thread)[0].metadata!['launch.turn'], 'completed');
+  await h.push('delivery', message(thread, REQUESTER, 'a short one, please')); await until(() => turns.length === 2, 'the next message');
+  f.daemon.complete(turns[1].id, [final('short')]); await until(() => h.replies(thread).length === 2, 'the next reply'); assert.equal(h.replies(thread)[1].content.text, 'short');
+  // The long one is the newest again, and it runs: nothing but the settle ends it.
+  turns.push(turns.shift()!); turns[1].status = 'inProgress';
+  const end = message(thread, REQUESTER, 'settle'); end.message.metadata = { 'launch.control': 'settle' }; await h.push('delivery', end);
+  await until(() => h.statuses(jobId).some(x => x.state === 'succeeded'), 'the settle');
+  assert.deepEqual(f.methods('turn/interrupt').map(r => r.params.turnId), [turns[1].id]); assert.equal(s.thread().archived, true); assert.equal(f.daemon.peers(), 1);
+});
 
 for (const later of ['waits when the launcher dies', 'arrives before the proof', 'arrives before the prompt is given up'] as const) {
   test(`the launch prompt goes first when a later message ${later}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

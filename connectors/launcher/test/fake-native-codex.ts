@@ -60,7 +60,7 @@ export async function startFakeNativeCodex(dir: string) {
   let rejectZeroInputResumes = false;
   let connection = 0, threadId = 0, turnId = 0, requestId = 10000;
   let listVisible = true, pageSize = 100, replayPending = false;
-  const sizes = new Map<string, number>();
+  const sizes = new Map<string, number>(), answers = new Set<string>();
   let threadPages: Params[] | undefined;
   const snapshot = (t: NativeThread, turns = true) => {
     const { effective: _, ...thread } = t;
@@ -72,6 +72,7 @@ export async function startFakeNativeCodex(dir: string) {
   /** The default view hides everything between the first input and the answer. */
   const summary = (turn: NativeTurn) => ({ ...turn, itemsView: 'summary', items: [
     ...turn.items.filter(i => i.type === 'userMessage').slice(0, 1), ...turn.items.filter(i => i.type === 'agentMessage').slice(-1)] });
+  const withoutItems = (turn: NativeTurn) => ({ ...turn, itemsView: 'notLoaded', items: [] });
   /** A reply of the stated size, in the real field order, without building its JSON. */
   function sendLarge(peer: Peer, id: number, bytes: number) {
     const start = Buffer.from(`{"id":${id},"result":{"data":["`), header = Buffer.alloc(10), part = Buffer.alloc(1024 * 1024, 0x78);
@@ -156,9 +157,10 @@ export async function startFakeNativeCodex(dir: string) {
       const offset = params.cursor ? Number(String(params.cursor).replace('native-page:', '')) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) { error(-32602, 'bad cursor'); return; }
       const all = [...t.turns].reverse(), limit = Math.min(params.limit ?? 100, pageSize);
-      const page = all.slice(offset, offset + limit), bytes = page.reduce((sum, turn) => sum + (sizes.get(turn.id) ?? 0), 0);
-      if (params.itemsView === 'full' && bytes > 64 * 1024 * 1024) { sendLarge(peer, message.id, bytes); return; }
-      respond({ data: params.itemsView === 'full' ? page : page.map(summary), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
+      const page = all.slice(offset, offset + limit), view = params.itemsView ?? 'summary';
+      const bytes = page.reduce((sum, turn) => sum + (view === 'full' || view === 'summary' && answers.has(turn.id) ? sizes.get(turn.id) ?? 0 : 0), 0);
+      if (bytes > 64 * 1024 * 1024) { sendLarge(peer, message.id, bytes); return; }
+      respond({ data: view === 'full' ? page : page.map(view === 'summary' ? summary : withoutItems), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
     }
     if (method === 'turn/start' || method === 'turn/steer') {
       // clientUserMessageId identifies a receipt; the real server does NOT
@@ -259,8 +261,8 @@ export async function startFakeNativeCodex(dir: string) {
       return { received, release };
     },
     setPageSize(value: number) { pageSize = value; },
-    /** The size that whole reads of this turn have on the wire. */
-    setTurnSize(id: string, bytes: number) { sizes.set(id, bytes); },
+    /** The size that whole reads of this turn have on the wire. An answer of that size is in the summary view too. */
+    setTurnSize(id: string, bytes: number, answer = false) { sizes.set(id, bytes); if (answer) answers.add(id); else answers.delete(id); },
     setReplayPending(value: boolean) { replayPending = value; },
     connections: () => connection,
     peers: () => peers.size,
