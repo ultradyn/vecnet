@@ -66,6 +66,29 @@ test('authority rejects duplicate JSON properties including escaped names at eve
   assert.equal(readBindings(path, (process.geteuid?.() ?? -1)).state, 'ok');
 });
 
+// The CLI keys the delivery state by the directory of the stored config path. With another
+// key here, a file that `codex bind` wrote could stop every binding.
+test('rows share delivery state by the directory of the config path, not of what it leads to', { skip: process.platform === 'win32' && 'file symlinks need a privilege' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-ca-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'bindings');
+  for (const d of ['home', 'one', 'two', 'dotfiles']) mkdirSync(join(dir, d));
+  for (const f of ['one/plain', 'dotfiles/a', 'dotfiles/b']) writeFileSync(join(dir, f), '');
+  symlinkSync(join(dir, 'dotfiles', 'a'), join(dir, 'one', 'config')); symlinkSync(join(dir, 'dotfiles', 'b'), join(dir, 'two', 'config'));
+  symlinkSync(join(dir, 'one'), join(dir, 'alias'));
+  const row = (i: number, config: string) => ({ config_path: join(dir, config), codex_home: join(dir, 'home'), generation: String(i).padStart(32, '0'),
+    thread_id: '00000000-0000-4000-8000-00000000000' + i, profile: 'p', caller: 'peer' + i, hub: 'https://hub.invalid',
+    created_at: '2026-11-01T00:00:00Z', expires_at: '2026-12-01T00:00:00Z' });
+  const read = (...bindings: unknown[]) => {
+    writePrivate(path, JSON.stringify({ version: 1, bindings }));
+    return readBindings(path, (process.geteuid?.() ?? -1)).state;
+  };
+  assert.equal(read(row(1, 'one/config'), row(2, 'two/config')), 'ok', 'two directories whose configs lead to one');
+  assert.equal(read(row(1, 'one/config'), row(2, 'dotfiles/b')), 'ok', 'a symlinked config and one in its target directory');
+  assert.equal(read(row(1, 'one/config'), row(2, 'one/plain')), 'invalid', 'one directory, although one config leads elsewhere');
+  assert.equal(read(row(1, 'one/config'), row(2, 'alias/plain')), 'invalid', 'one directory under two names');
+});
+
 test('a row with a missing config or home is set aside, and its reservation still counts', t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-ca-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

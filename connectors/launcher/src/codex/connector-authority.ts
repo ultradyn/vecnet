@@ -54,7 +54,7 @@ function present(path: string, kind: 'isFile' | 'isDirectory'): boolean {
   try { return statSync(path)[kind](); } catch { return false; }
 }
 
-function parseRow(x: unknown): { binding: Binding; missing?: UnusableBinding['missing'] } | undefined {
+function parseRow(x: unknown): { binding: Binding; stateDir: string; missing?: UnusableBinding['missing'] } | undefined {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return;
   const r = x as Record<string, unknown>;
   const { profile, hub, caller, config_path: config, codex_home: home, thread_id: thread,
@@ -71,7 +71,8 @@ function parseRow(x: unknown): { binding: Binding; missing?: UnusableBinding['mi
   if (attended !== undefined && typeof attended !== 'boolean') return;
   const configPath = resolvedPath(config), codexHome = resolvedPath(home);
   const missing = !present(configPath, 'isFile') ? 'config' : !present(codexHome, 'isDirectory') ? 'codex_home' : undefined;
-  return { missing, binding: { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
+  // As in the CLI: the state is beside the config path as it was bound, not beside what a symlink there leads to.
+  return { missing, stateDir: resolvedPath(dirname(config)), binding: { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
     threadId: thread, createdAt, expiresAt, attended: attended === true, origin: 'explicit',
     ...(typeof idle === 'number' && idle > 0 ? { idleDormantMs: Math.round(idle * 3_600_000) } : {}) } };
 }
@@ -121,9 +122,9 @@ export function readBindings(path: string | undefined, euid: number, env?: Envir
   for (const row of f.bindings) {
     const parsed = parseRow(row);
     if (!parsed) return { state: 'invalid', reason: 'binding' };
-    const { binding: b, missing } = parsed;
+    const { binding: b, missing, stateDir } = parsed;
     const recipient = JSON.stringify([b.hub, b.as || b.caller]), thread = threadKey(b);
-    const profile = JSON.stringify([dirname(b.configPath!), b.profile, b.as ?? '']);
+    const profile = JSON.stringify([stateDir, b.profile, b.as ?? '']);
     if (recipients.has(recipient) || threads.has(thread) || profiles.has(profile)) return { state: 'invalid', reason: 'conflict' };
     recipients.add(recipient); threads.add(thread); profiles.add(profile);
     if (missing) unusable.push({ threadId: b.threadId, missing }); else bindings.push(b);
