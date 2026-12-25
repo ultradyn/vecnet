@@ -19,6 +19,25 @@ WHERE action IN ('peer_add', 'peer_create', 'peer_disable', 'peer_enable', 'peer
   AND json_type(target_ids, '$[0]') = 'text'
 GROUP BY 1, 2, 3;
 
+CREATE TABLE last_archive_0043 (peer_id TEXT PRIMARY KEY, at TEXT NOT NULL, id INT NOT NULL) STRICT;
+INSERT INTO last_archive_0043
+SELECT peer_id, max(last_at), max(last_id) FROM peer_changes_0043 WHERE action = 'peer_archive' GROUP BY peer_id;
+
+-- An older hub let a principal enable its peer after the operator had archived it.
+-- That stop holds again, unless the operator enabled the peer too.
+CREATE TABLE stopped_0043 (peer_id TEXT PRIMARY KEY) STRICT;
+INSERT INTO stopped_0043
+SELECT p.peer_id FROM peers p JOIN last_archive_0043 a ON a.peer_id = p.peer_id
+WHERE p.archived_at IS NOT NULL AND p.disabled = 0
+  AND EXISTS (SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id
+              AND c.action = 'peer_enable' AND c.actor = p.created_by AND c.last_id > a.id)
+  AND NOT EXISTS (SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id
+                  AND c.action = 'peer_enable' AND c.actor IS NOT p.created_by AND c.last_id > a.id);
+UPDATE peers SET disabled = 1 WHERE peer_id IN (SELECT peer_id FROM stopped_0043);
+INSERT INTO audit(at, actor, action, target_ids, detail)
+SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'hub', 'peer_disable', json_array(peer_id), '{"reason":"archived"}'
+FROM stopped_0043 ORDER BY peer_id;
+
 -- Only a stop that was the principal's own, and is the peer's latest change, is
 -- the principal's. What the audit log does not tell is the operator's.
 UPDATE peers SET disabled_by = coalesce((
@@ -29,26 +48,27 @@ UPDATE peers SET disabled_by = coalesce((
 WHERE disabled = 1;
 
 -- Unarchive used to blank enrolled_at. The idle sweep leaves a peer alone while
--- it knows no time of it, so a peer that had none starts its idle time now: with
--- old dates only, the next sweep would archive it.
-UPDATE peers SET enrolled_at = added.at, unarchived_at = coalesce(unarchived_at,
-    CASE WHEN last_seen != '' THEN (
+-- it knows no time of it, so a peer without any keeps none: its date stays unknown.
+-- The sweep goes by the latest time, so for the others these only put it off.
+UPDATE peers SET enrolled_at = added.at, unarchived_at = coalesce(unarchived_at, (
         SELECT max(c.last_at) FROM peer_changes_0043 c
-        WHERE c.peer_id = peers.peer_id AND c.action = 'peer_unarchive') END,
+        WHERE c.peer_id = peers.peer_id AND c.action = 'peer_unarchive'),
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 FROM (SELECT peer_id, min(first_at) AS at FROM peer_changes_0043
       WHERE action IN ('peer_add', 'peer_create') GROUP BY peer_id) AS added
-WHERE peers.enrolled_at = '' AND added.peer_id = peers.peer_id;
+WHERE peers.enrolled_at = '' AND added.peer_id = peers.peer_id
+  AND (peers.last_seen != '' OR peers.unarchived_at != '');
 
--- Archive used to leave a peer's OAuth binding and unused codes. They end here
--- where the login is older than the archive and the peer is still archived or
--- disabled. A peer in use keeps its login, and so does one that was enabled while
--- archived and linked since.
+-- Archive used to leave a peer's OAuth binding and unused codes. They end here if
+-- they are older than the archive and the peer was not enabled since. A login on a
+-- peer that was cannot be told from one in use, so it stays.
 CREATE TABLE ended_logins_0043 (prn_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL) STRICT;
 INSERT INTO ended_logins_0043(prn_id, peer_id)
 SELECT o.prn_id, o.peer_id FROM oauth_principals o JOIN peers p ON p.peer_id = o.peer_id
-WHERE (p.archived_at IS NOT NULL OR p.disabled = 1) AND o.created_at <= coalesce(p.archived_at, (
-    SELECT max(c.last_at) FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id AND c.action = 'peer_archive'));
+LEFT JOIN last_archive_0043 a ON a.peer_id = p.peer_id
+WHERE p.disabled = 1 AND o.created_at <= coalesce(p.archived_at, a.at)
+  AND (p.peer_id IN (SELECT peer_id FROM stopped_0043) OR NOT EXISTS (
+    SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id AND c.action = 'peer_enable' AND c.last_id > a.id));
 
 UPDATE oauth_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE revoked_at IS NULL AND principal_id IN (SELECT prn_id FROM ended_logins_0043);
@@ -59,5 +79,19 @@ INSERT INTO audit(at, actor, action, target_ids)
 SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'hub', 'oauth_principal_retire', json_array(peer_id, prn_id)
 FROM ended_logins_0043 ORDER BY prn_id;
 
+-- An archive and a link code used to leave what the peer's bearer had subscribed.
+-- Both, like a rotation, revoke every bearer of the peer. So the one that subscribed
+-- is gone unless a bearer that is as old as the last subscribe still works. A
+-- subscription that the operator has resumed since stays: that was a decision.
+UPDATE event_subscriptions SET paused_reason = 'credential_rotated', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE principal_kind = 'vecnet' AND principal_id = peer_id AND coalesce(paused_reason, '') NOT IN ('operator', 'credential_rotated')
+  AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id AND c.revoked_at IS NULL
+                  AND c.created_at <= coalesce(last_refresh_at, event_subscriptions.created_at))
+  AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.action = 'subscription_resume'
+                  AND a.at > (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id)
+                  AND json_extract(a.target_ids, '$[0]') = sub_id AND json_extract(a.detail, '$.reason') = 'credential_rotated');
+
 DROP TABLE ended_logins_0043;
+DROP TABLE stopped_0043;
+DROP TABLE last_archive_0043;
 DROP TABLE peer_changes_0043;
