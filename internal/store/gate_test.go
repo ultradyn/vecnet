@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -356,7 +357,7 @@ func TestADBWithoutAGateWrites(t *testing.T) {
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error { return addCounter(t.Context(), tx, "tx") }); err != nil {
 		t.Error(err)
 	}
-	end, ok := db.TryWrite()
+	end, ok := db.TryWrite(t.Context())
 	if !ok {
 		t.Fatal("TryWrite refused without a gate")
 	}
@@ -366,16 +367,26 @@ func TestADBWithoutAGateWrites(t *testing.T) {
 	}
 }
 
-func TestTryWriteYieldsToEveryWrite(t *testing.T) {
+func TestTryWriteWaitsForItsTurnForAWhile(t *testing.T) {
 	db, _ := gateDB(t)
 	release := holdWrite(t, db)
-	if _, ok := db.TryWrite(); ok {
+	db.gate.tryWait = 50 * time.Millisecond
+	if _, ok := db.TryWrite(t.Context()); ok {
 		t.Error("took the turn beside a write")
 	}
-	release()
-	end, ok := db.TryWrite()
+	db.gate.tryWait = time.Hour
+	ctx, stop := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, stop)
+	if _, ok := db.TryWrite(ctx); ok {
+		t.Error("took the turn beside a write once the hub stops")
+	}
+	if n := db.WritesWaiting(); n != 0 {
+		t.Errorf("%d still wait", n)
+	}
+	time.AfterFunc(50*time.Millisecond, release)
+	end, ok := db.TryWrite(t.Context())
 	if !ok {
-		t.Fatal("refused without a write")
+		t.Fatal("refused although the write before it is over")
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -389,9 +400,9 @@ func TestTryWriteYieldsToEveryWrite(t *testing.T) {
 	}
 }
 
-// Reclaiming pages yields to a write that has the turn or waits for it, also
-// before that write has SQLite's lock. Writes that come meanwhile wait for their
-// turn like for any other write.
+// Reclaiming pages waits for its turn, also behind a write that does not have
+// SQLite's lock yet, and that wait is not part of the slice's time. Writes that
+// come meanwhile wait for their turn like for any other write.
 func TestMaintainTakesTurnsWithWrites(t *testing.T) {
 	db, _ := gateDB(t)
 	freed := func() {
@@ -402,15 +413,32 @@ func TestMaintainTakesTurnsWithWrites(t *testing.T) {
 	}
 	freed()
 	opts := MaintenanceOptions{ReclaimPages: 8, Target: time.Minute, AvailableBytes: func(context.Context) (int64, error) { return 1 << 40, nil }}
-	end, ok := db.TryWrite()
+	end, ok := db.TryWrite(t.Context())
 	if !ok {
 		t.Fatal("the turn is taken")
 	}
+	db.gate.tryWait = 50 * time.Millisecond
 	r, err := db.Maintain(t.Context(), opts)
 	if err != nil || r.PausedReason != "lock_pressure" || r.ReclaimedPages != 0 {
 		t.Errorf("beside a write: %+v, %v", r, err)
 	}
-	end()
+	db.gate.tryWait = time.Hour
+	ctx, stop := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, stop)
+	if r, err = db.Maintain(ctx, opts); err == nil || r.ReclaimedPages != 0 {
+		t.Errorf("a stop while it waits: %+v, %v", r, err)
+	}
+	const slice = 3 * time.Second
+	opts.Target = slice
+	time.AfterFunc(slice+500*time.Millisecond, end)
+	if r, err = db.Maintain(t.Context(), opts); err != nil || r.PausedReason != "" || r.ReclaimedPages == 0 {
+		t.Errorf("after a wait longer than the slice: %+v, %v", r, err)
+	}
+	if took := time.Duration(r.ElapsedNanos); took > slice {
+		t.Errorf("a slice of %v, want one without the wait", took)
+	}
+	opts.Target = time.Minute
+	freed()
 
 	probes := 0
 	written := make(chan error, 1)
@@ -443,11 +471,52 @@ func TestMaintainTakesTurnsWithWrites(t *testing.T) {
 	if r, err := db.Maintain(t.Context(), opts); err == nil {
 		t.Errorf("with a failing probe: %+v", r)
 	}
-	if end, ok := db.TryWrite(); !ok {
+	if end, ok := db.TryWrite(t.Context()); !ok {
 		t.Error("a failed slice kept the turn")
 	} else {
 		end()
 	}
+}
+
+// keepWriting keeps a queue of writes that never empties, until the test ends.
+func keepWriting(t *testing.T, db *DB) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	var writers sync.WaitGroup
+	t.Cleanup(func() { stop(); writers.Wait() })
+	for range 4 {
+		writers.Go(func() {
+			for ctx.Err() == nil {
+				if err := db.Tx(ctx, func(*sql.Tx) error { time.Sleep(5 * time.Millisecond); return nil }); err != nil && ctx.Err() == nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	waitWaiting(t, db, 3)
+}
+
+// Maintenance runs once an hour. If it gave way to every write, a busy hub would
+// never get to it.
+func TestMaintainGetsATurnBesideSteadyWrites(t *testing.T) {
+	db, _ := gateDB(t)
+	if _, err := db.Exec(`CREATE TABLE big(body BLOB); INSERT INTO big VALUES (zeroblob(1000000)); DELETE FROM big`); err != nil {
+		t.Fatal(err)
+	}
+	keepWriting(t, db)
+	opts := MaintenanceOptions{ReclaimPages: 8, Target: 5 * time.Second, AvailableBytes: func(context.Context) (int64, error) { return 1 << 40, nil }}
+	paused := map[string]int{}
+	for range 100 { // a writer's own snapshot can hold back a checkpoint
+		r, err := db.Maintain(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.ReclaimedPages > 0 {
+			return
+		}
+		paused[r.PausedReason]++
+	}
+	t.Errorf("no slice reclaimed a page: %v", paused)
 }
 
 // The end of a stop tells by this whether a write waits for another process.
