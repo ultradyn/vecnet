@@ -293,6 +293,23 @@ func TestTOFURetryAfter24Hours(t *testing.T) {
 	}
 }
 
+// A command that read the profile before a move and pins it after must leave the
+// record of the move: the other commands look for it.
+func TestLateFirstUsePinKeepsMove(t *testing.T) {
+	h := newMovingHubs(t)
+	cfg, err := loadConfig(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cfg.Profiles["p"]
+	before.HubPubkey = ""
+	h.follow(t)
+	h.verify = func(bool) { t.Error("asked a hub for its key") }
+	a := &app{ctx: context.Background(), getenv: h.env}
+	a.ensurePin("p", before)
+	h.followed(t)
+}
+
 func TestMCPTOFUAfterPreflight(t *testing.T) {
 	key := testIdentityKey(t, "1")
 	var identities, posts atomic.Int32
