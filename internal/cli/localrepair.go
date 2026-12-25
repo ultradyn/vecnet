@@ -392,6 +392,13 @@ func localHookFiles(projects []localProject) map[string]localHookFile {
 			file.own = file.own || art.Version == localSoftwareVersion()
 			file.older = file.older || selfupdate.Newer(localSoftwareVersion(), art.Version)
 		}
+		if file.kept && (file.own || file.older) {
+			// Builds that ran from one path wrote the same hooks. Which of them
+			// counts does not matter once that path is gone.
+			raw, err := readLocalHooks(path)
+			owners := codexHookOwners(raw, localBinary())
+			file.kept = err != nil || len(owners) == 0 || slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.gone() })
+		}
 		files[path] = file
 	}
 	return files

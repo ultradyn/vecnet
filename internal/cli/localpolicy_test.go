@@ -347,6 +347,49 @@ func TestSharedHooksFollowRowsOfPresentContent(t *testing.T) {
 	}
 }
 
+// Hooks name the path of a CLI, not its build, so the rows of two builds that ran
+// from one path match the file equally well. Hooks that cannot run protect nobody.
+func TestSharedHooksOfDeletedExecutableAreOpenToReleases(t *testing.T) {
+	for _, deleted := range []bool{true, false} {
+		t.Run(map[bool]string{true: "deleted", false: "still there"}[deleted], func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			hooks := localPolicyCopyHooks(t)
+			path, gone := localPolicySharedHook(t, a, root, hooks, "0.2.8", "dev+0123456789abcdef")
+			if err := os.Remove(gone); err != nil {
+				t.Fatal(err)
+			}
+			if deleted {
+				if err := os.Remove(codexHookOwners([]byte(hooks), "vecnet")[0].binary); err != nil {
+					t.Fatal(err)
+				}
+			}
+			localPolicyVersion(t, "0.3.0")
+			if err := localPolicyBackground(t, a); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replaced := string(raw) != hooks; replaced != deleted {
+				t.Fatalf("release replaced the hooks: %t, want %t", replaced, deleted)
+			}
+			projects, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range projects {
+				if own := p.Artifacts[0].Version == "0.3.0"; own != deleted {
+					t.Fatalf("%s records %s", p.Root, p.Artifacts[0].Version)
+				}
+			}
+			if report := localPolicyReport(t, a); report.State != "ready" {
+				t.Fatalf("%#v", report)
+			}
+		})
+	}
+}
+
 // Once a release took the shared hooks over, the outdated row must not come back
 // into force because the project with the right row could not finish.
 func TestReplacedSharedHooksStayOpenToReleases(t *testing.T) {
