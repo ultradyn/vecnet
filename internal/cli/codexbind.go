@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -192,6 +193,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	}
 	now := nowTime().UTC()
 	var binding codexBinding
+	var c *client
 	if args[0] == "bind" {
 		ttl, err := codexBindDuration(o, "ttl", 24*time.Hour)
 		if err != nil {
@@ -247,7 +249,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		// Bind is a non-hook command: record best-effort first-use trust before
 		// looking up the authenticated caller, as ordinary hub commands do.
 		a.ensurePin(name, p)
-		c := newClient(p.Hub, p.Secret)
+		c = newClient(p.Hub, p.Secret)
 		c.allowHTTP = p.AllowInsecureHTTP || a.getenv(insecureEnv) == "1"
 		if label := a.operatorLabel(p); label != nil {
 			c.clientHeader = label.Header()
@@ -317,6 +319,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			file.Bindings = []codexBinding{}
 		}
 	}
+	stored := slices.Clone(file.Bindings)
 	switch args[0] {
 	case "bindings":
 		type listedBinding struct {
@@ -516,6 +519,11 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			file.Bindings = append(file.Bindings, binding)
 		}
 	}
+	if args[0] == "bind" && binding.Generation != "" && !slices.ContainsFunc(stored, func(b codexBinding) bool { return b.Generation == binding.Generation }) {
+		if err := a.codexStartCursor(c, binding); err != nil {
+			return err
+		}
+	}
 	encoded, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
@@ -546,6 +554,39 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	}
 	fmt.Fprintf(a.stdout, "bound %s to Codex thread %s; the launcher connector picks it up within 10 s%s\n", binding.Profile, binding.ThreadID, hint)
 	return nil
+}
+
+// codexStartCursor marks where a new binding begins, so that a wake that comes
+// before the connector's first claim is delivered. What waited before that stays with
+// the hooks and the inbox. A cursor that an earlier binding left is kept.
+func (a *app) codexStartCursor(c *client, b codexBinding) error {
+	path, err := a.codexOwnerStatePath(b)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	worker := *a
+	worker.ctx = ctx
+	return codexUpdateState(ctx, path, true, func(s *hookState) error {
+		s.bind(hookIdentity{Hub: b.Hub, As: b.As, Cred: hookCredential(c.secret), Caller: b.Caller})
+		if s.AppCursor != "" {
+			return nil
+		}
+		head, err := worker.poll(c, "head", 0)
+		if err != nil {
+			var he *hubError
+			if errors.As(err, &he) {
+				return err
+			}
+			return usageErr("cannot read the hub's event log, so nothing was bound; run the command again")
+		}
+		if head.NextCursor == "" {
+			return usageErr("the hub answered without a cursor, so nothing was bound; run the command again")
+		}
+		s.AppCursor = head.NextCursor
+		return nil
+	})
 }
 
 // Acting as a peer addresses that peer's inbox; the credential's principal is

@@ -30,6 +30,11 @@ legacy/mismatched rows are quarantined instead of released through a replacement
 profile. An uncertain send is reconciled against exact-thread receipts before
 retry. Accepted, presented, processed and acknowledged are distinct states.
 
+A binding starts where the hub's event log ends when you bind. Every wake after that is
+delivered, also one that comes before the connector is ready. Messages that waited before
+stay in the inbox. `codex bind` fails if the hub cannot read the event log. A profile
+that Codex delivery served before continues where that delivery stopped.
+
 A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
 and then every 15 seconds, but not within 5 seconds of the last send. This covers
 a hub that cannot answer, a guard that fails while ownership is unchanged, a
