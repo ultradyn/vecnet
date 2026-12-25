@@ -56,6 +56,6 @@ export function mapStatus(s: unknown): 'idle' | 'turn_running' | 'waiting_approv
   if (r.activeFlags.length) return 'unknown';
   return 'turn_running';
 }
-export function buildTurnsPage(threadId: string, cursor?: string): Record<string, unknown> {
-  return { threadId, itemsView: 'full', limit: 5, ...(cursor !== undefined ? { cursor } : {}) };
+export function buildTurnsPage(threadId: string, cursor?: string, limit = 5): Record<string, unknown> {
+  return { threadId, itemsView: 'full', limit, ...(cursor !== undefined ? { cursor } : {}) };
 }

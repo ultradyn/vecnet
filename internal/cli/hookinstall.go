@@ -130,14 +130,81 @@ func defaultBin(exe string) (bin, warning string) {
 	if err != nil {
 		return "vecnet", "cannot resolve executable; using vecnet from PATH"
 	}
-	rel, err := filepath.Rel(os.TempDir(), absolute)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if inTemporary(absolute) {
 		return "vecnet", "executable is temporary; using vecnet from PATH"
 	}
-	if strings.Contains(filepath.ToSlash(absolute), "/.worktrees/") {
-		return absolute, "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+	if inWorktree(absolute) {
+		return absolute, worktreeBinWarning
 	}
 	return absolute, ""
+}
+
+// inTemporary recognizes places that are emptied without notice: temporary
+// directories and npm's cache of packages that npx runs. The shared /tmp counts
+// for a process with its own TMPDIR too; macOS keeps it in /private/tmp.
+func inTemporary(path string) bool {
+	if inNPXCache(path) {
+		return true
+	}
+	dirs := []string{os.TempDir()}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, "/tmp", "/private/tmp")
+	}
+	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })
+}
+
+func inNPXCache(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "_npx")
+}
+
+// vecnetOnPath reports whether the hosts that run hooks can find vecnet by name.
+// npx puts its cache on the PATH of the copy it runs, and only of that one.
+func vecnetOnPath(search string) bool {
+	names := []string{"vecnet"}
+	if runtime.GOOS == "windows" {
+		names = []string{"vecnet.exe", "vecnet.cmd", "vecnet.ps1"}
+	}
+	for _, dir := range filepath.SplitList(search) {
+		if !filepath.IsAbs(dir) || inNPXCache(dir) {
+			continue
+		}
+		for _, name := range names {
+			if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hookPathBelow reports whether path is in dir, as written or with symlinks resolved.
+func hookPathBelow(path, dir string) bool {
+	below := func(path, dir string) bool {
+		rel, err := filepath.Rel(dir, path)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return below(path, dir) || below(hookResolvePath(path), hookResolvePath(dir))
+}
+
+const worktreeBinWarning = "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+
+// inWorktree recognizes the usual worktree directories by name and any other
+// linked worktree by its .git file.
+func inWorktree(path string) bool {
+	if slash := filepath.ToSlash(path); strings.Contains(slash, "/.worktrees/") || strings.Contains(slash, "/.claude/worktrees/") {
+		return true
+	}
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if st, err := os.Lstat(filepath.Join(dir, ".git")); err == nil && st.Mode().IsRegular() {
+			return true
+		}
+		if filepath.Dir(dir) == dir {
+			return false
+		}
+	}
 }
 
 func (a *app) cmdHookInstall(args []string) error {
@@ -231,11 +298,11 @@ func (a *app) cmdHookInstall(args []string) error {
 		if bin == "" {
 			return usageErr("hook install: --bin must not be empty")
 		}
-		if strings.Contains(filepath.ToSlash(bin), "/.worktrees/") {
-			a.warn("executable is in a worktree; the path will disappear when the worktree is cleaned up")
+		if inWorktree(bin) {
+			a.warn("%s", worktreeBinWarning)
 		}
 	} else {
-		exe, err := os.Executable()
+		exe, err := localExecutable()
 		if err != nil {
 			return err
 		}
@@ -372,7 +439,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		a.agyAdvice(mcp)
 		return nil
 	}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := platform.ReadFile(path); err == nil {
 		if others := otherHookProfiles(raw, profile); len(others) > 0 {
 			also := ""
 			if mcp != "" {
@@ -425,7 +492,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		target = path
 	}
 	mode := os.FileMode(0644)
-	existing, err := os.ReadFile(target)
+	existing, err := platform.ReadFile(target)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -443,7 +510,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	if !changed {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 	} else {
-		if err := writeHookSettings(target, merged, mode); err != nil {
+		if err := writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing)); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
@@ -488,6 +555,7 @@ func (a *app) registerMCP(dir, name string, add []string) {
 		}
 		cmd := exec.CommandContext(ctx, executable, arguments...)
 		platform.Background(cmd)
+		platform.CancelTree(cmd)
 		cmd.Dir = dir
 		cmd.WaitDelay = 100 * time.Millisecond
 		out, err := cmd.CombinedOutput()
@@ -518,7 +586,7 @@ func (a *app) warnNestedCheckouts(path string) {
 	root := filepath.Dir(filepath.Dir(path))
 	home := platform.Home(a.getenv)
 	report := func(dir, rel string) {
-		raw, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
+		raw, err := platform.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
 		if err != nil {
 			return
 		}
@@ -537,8 +605,7 @@ func (a *app) warnNestedCheckouts(path string) {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "worktree", "list", "--porcelain")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "worktree", "list", "--porcelain")
 	out, err := cmd.Output()
 	if err != nil {
 		return
@@ -561,16 +628,25 @@ func (a *app) warnNestedCheckouts(path string) {
 	}
 }
 
+// gitProbe is a git command that ends with ctx. On Windows git is a launcher,
+// and the real git it starts would otherwise outlive the time limit and hold
+// the project's directory.
+func gitProbe(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	platform.CancelTree(cmd)
+	// Also bound pipe teardown if a misbehaving git child retains stdout.
+	cmd.WaitDelay = 100 * time.Millisecond
+	return cmd
+}
+
 // hookGit runs one bounded `git -C dir rev-parse <arg>` and returns its
 // trimmed output.
 func (a *app) hookGit(dir, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", arg)
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", arg)
 	// Untranslated messages, so hookNotGitRepo can recognise git's answer.
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	// Also bound pipe teardown if a misbehaving git child retains stdout.
-	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
 	if err != nil && ctx.Err() != nil {
 		err = fmt.Errorf("git timed out: %w", ctx.Err())
@@ -640,8 +716,7 @@ func (a *app) checkCodexUntracked(root, path string) error {
 func (a *app) checkUntracked(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--error-unmatch", "--", rel)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "ls-files", "--error-unmatch", "--", rel)
 	err := cmd.Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
@@ -657,8 +732,7 @@ func (a *app) checkUntracked(root, rel, path, advice string) error {
 func (a *app) checkUntrackedCaseFolded(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--", ":(icase)"+rel)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "ls-files", "--", ":(icase)"+rel)
 	out, err := cmd.Output()
 	if err != nil {
 		// Windows reports a context-killed process as exit status 1.
@@ -773,8 +847,9 @@ func symlinkSettingsRefused(p, what, escape string) error {
 }
 
 // Settings have different permissions from secret config and shown-state,
-// so do not use writeFileAtomic (which always writes 0600) here.
-func writeHookSettings(path string, body []byte, mode os.FileMode) error {
+// so do not use writeFileAtomic (which always writes 0600) here. The check is
+// platform.ReplaceIf's: the client and editors write these files too.
+func writeHookSettings(path string, body []byte, mode os.FileMode, check func() error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -795,7 +870,14 @@ func writeHookSettings(path string, body []byte, mode os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return platform.Replace(f.Name(), path)
+	return platform.ReplaceIf(f.Name(), path, platform.BusyLimit, check)
+}
+
+// unchangedSettings refuses to replace target, given as path, once it is not
+// what was read any more; existing is nil when it was missing.
+func unchangedSettings(target, path string, existing []byte) func() error {
+	return platform.Unchanged(target, existing, existing != nil,
+		fmt.Errorf("hook install: another program changed %s meanwhile, so it was left as it is; run the command again", path))
 }
 
 // Objects retain source-ordered raw keys; scalars retain their original
@@ -1196,11 +1278,25 @@ func hookDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)
 // The backup carries the exact preimage and the expected postimage hash. A
 // rollback never overwrites changes made since installation, including modes.
 func (a *app) installCodexHooks(path, bin string, o opts) error {
-	return a.installCodexHooksExpected(path, bin, o, "")
+	err := a.installCodexHooksExpected(path, bin, o, "", func() error {
+		if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
+			return errHooksKept
+		}
+		return nil
+	})
+	if err == errHooksKept {
+		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+		return nil
+	}
+	return err
 }
 
+var errHooksKept = errors.New("hooks belong to a build that this one may not replace unasked")
+
 // An unattended repair carries the inspected preimage through lock acquisition.
-func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string) error {
+// check, if not nil, runs under the lock and stops the installation with its
+// error: an installer records its hooks before it releases the lock.
+func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
 	target, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -1228,7 +1324,12 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		}
 		defer unlock()
 	}
-	before, err := os.ReadFile(target)
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	before, err := platform.ReadFile(target)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1292,9 +1393,10 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	}
 	// Recheck after preparing the new content; other installer processes are
 	// serialized by the lock, and pre-existing external edits are refused.
-	current, e := os.ReadFile(target)
+	drift := errors.New("hook migration refused: settings drift while preparing update")
+	current, e := platform.ReadFile(target)
 	if (e == nil) != existed || (e != nil && !errors.Is(e, os.ErrNotExist)) || !bytes.Equal(current, before) {
-		return errors.New("hook migration refused: settings drift while preparing update")
+		return drift
 	}
 	if !o.has("rollback") {
 		backup := codexHookBackup{Version: 1, Target: target, Existed: existed, Mode: uint32(mode), Before: before, AfterSHA256: hookDigest(after)}
@@ -1324,7 +1426,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	if remove {
 		err = os.Remove(target)
 	} else {
-		err = writeHookSettings(target, after, mode)
+		err = writeHookSettings(target, after, mode, platform.Unchanged(target, before, existed, drift))
 	}
 	if err != nil {
 		return err

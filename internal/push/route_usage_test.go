@@ -543,6 +543,8 @@ type t1SQLFault struct {
 	begins, inserts, hits     int
 	deadline, mixedSettlement bool
 	settlementDelay           time.Duration
+	commitDelay               atomic.Int64   // a time.Duration: each commit holds the write lock for so long, as on a slow disk
+	onExec                    func(q string) // runs before each write, inside its transaction
 }
 
 type t1SQLConnector struct {
@@ -607,8 +609,11 @@ func (c *t1SQLConn) checkSettlement(q string) {
 func (c *t1SQLConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.checkSettlement(q)
 	upper := strings.ToUpper(strings.TrimSpace(q))
-	if strings.HasPrefix(upper, "UPDATE DELIVERIES") && c.fault.settlementDelay > 0 {
+	if strings.HasPrefix(upper, "UPDATE DELIVERIES") {
 		time.Sleep(c.fault.settlementDelay)
+	}
+	if c.fault.onExec != nil {
+		c.fault.onExec(upper)
 	}
 	if strings.Contains(upper, "ROUTE_ATTEMPTS") {
 		c.fault.mu.Lock()
@@ -636,6 +641,7 @@ type t1SQLTx struct {
 
 func (tx *t1SQLTx) Commit() error {
 	defer func() { tx.conn.telemetry = false }()
+	time.Sleep(time.Duration(tx.conn.fault.commitDelay.Load()))
 	if tx.conn.telemetry && tx.conn.fault.stage == "commit" {
 		tx.conn.fault.mu.Lock()
 		tx.conn.fault.hits++
@@ -727,7 +733,7 @@ func TestRouteAttemptFailureCannotRollbackPushOutcome(t *testing.T) {
 
 func TestRouteAttemptStaleAndShutdownObservation(t *testing.T) {
 	for _, transport := range []string{"http", "grokbot"} {
-		for _, scenario := range []string{"stale", "shutdown", "claim_only"} {
+		for _, scenario := range []string{"stale", "shutdown", "shutdown with a cause", "claim_only"} {
 			t.Run(transport+"/"+scenario, func(t *testing.T) {
 				f := setup(t, nil)
 				if transport == "grokbot" {
@@ -738,8 +744,12 @@ func TestRouteAttemptStaleAndShutdownObservation(t *testing.T) {
 				dly := f.send(f.aSec, f.msg("wake")).Deliveries[0].DeliveryID
 				d := t1Claim(t, f)
 				before := f.row(dly)
-				ctx, cancel := context.WithCancel(f.ctx)
-				defer cancel()
+				ctx, cancel := context.WithCancelCause(f.ctx)
+				defer cancel(nil)
+				var cause error
+				if scenario == "shutdown with a cause" {
+					scenario, cause = "shutdown", hub.StopCause{By: time.Now().Add(time.Hour)}
+				}
 				calls := 0
 				transport := http.DefaultTransport.(*http.Transport).Clone()
 				t.Cleanup(transport.CloseIdleConnections)
@@ -750,9 +760,9 @@ func TestRouteAttemptStaleAndShutdownObservation(t *testing.T) {
 						return nil, err
 					}
 					if scenario == "shutdown" {
-						cancel()
+						cancel(cause)
 						resp.Body.Close()
-						return nil, context.Canceled
+						return nil, context.Cause(req.Context()) // as http.Transport does
 					}
 					// Simulate an outcome that moved on while the request was in flight.
 					if _, err := f.env.Hub.DB.Exec(`UPDATE deliveries SET state='accepted',attempt=attempt+1,last_status=202 WHERE dly_id=?`, dly); err != nil {

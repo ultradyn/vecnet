@@ -47,6 +47,8 @@ type appHookOutput struct {
 	More       int               `json:"more"`
 	Pointer    bool              `json:"pointer"`
 	Refused    string            `json:"refused"`
+	Retry      bool              `json:"retry"`
+	Again      bool              `json:"again"`
 }
 type appHookRef struct{ ID, After, Priority, Claim string }
 type appHookState struct {
@@ -64,9 +66,18 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.URL.Path == "/v1/peers/me" {
-			if f.identity == "outage" {
+			switch f.identity {
+			case "outage":
 				http.Error(w, "unavailable", 500)
 				return
+			case "limited":
+				http.Error(w, "slow down", 429)
+				return
+			case "unauthorized":
+				http.Error(w, "unauthorized", 401)
+				return
+			case "reset":
+				panic(http.ErrAbortHandler)
 			}
 			if f.identity != "" {
 				fmt.Fprint(w, f.identity)
@@ -102,6 +113,10 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			fmt.Fprint(w, "garbage")
 			return
 		}
+		if f.failure == "no cursor" {
+			fmt.Fprint(w, "{}")
+			return
+		}
 		if f.purged[after] {
 			w.WriteHeader(409)
 			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.0"}}}`)
@@ -127,7 +142,12 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		if len(f.events) > 0 {
 			next = f.events[len(f.events)-1].Cursor
 		}
-		hookPage(w, f.events[start:], next)
+		page := f.events[start:]
+		if len(page) > hookPageLimit {
+			page = page[:hookPageLimit]
+			next = page[len(page)-1].Cursor
+		}
+		hookPage(w, page, next)
 	})
 	f.env["CODEX_HOME"] = filepath.Join(filepath.Dir(f.path), "codex")
 	f.env["VECNET_CODEX_BINDINGS"] = filepath.Join(f.env["HOME"], ".local", "state", "vecnet", "codex", "bindings.json")
@@ -229,9 +249,18 @@ func appHookIDs(t *testing.T, got appHookOutput, want ...string) {
 		t.Fatalf("deliveries %v, want %v", got.Deliveries, want)
 	}
 }
+func (f *appHookFixture) setIdentity(identity string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.identity = identity
+}
+func (f *appHookFixture) releaseOutput(t *testing.T, nonce string) (string, string) {
+	t.Helper()
+	return runHookFormatting(t, f.env, "hook", "--release", "--claim", nonce, "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration, "--expect-hub", f.hub, "--expect-caller", "peer_test")
+}
 func (f *appHookFixture) release(t *testing.T, nonce string, n int) {
 	t.Helper()
-	out, _ := runHookFormatting(t, f.env, "hook", "--release", "--claim", nonce, "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration, "--expect-hub", f.hub, "--expect-caller", "peer_test")
+	out, _ := f.releaseOutput(t, nonce)
 	var result struct {
 		Released *int `json:"released"`
 	}
@@ -569,6 +598,187 @@ func TestHookAppServerRefusesChangedIdentity(t *testing.T) {
 			out, _ := runHook(t, f.env, args...)
 			if out != "{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n" || !bytes.Equal(before, f.bytes(t)) {
 				t.Fatalf("refusal output=%q, changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+		})
+	}
+}
+
+// A hub that cannot answer proves nothing about identity. Refusing would make
+// the engine disable the binding until it has a new generation.
+func TestHookAppServerHubFailureAsksForRetry(t *testing.T) {
+	for _, tc := range []struct{ name, identity string }{
+		{"server error", "outage"},
+		{"rate limited", "limited"},
+		{"unauthorized", "unauthorized"},
+		{"dropped connection", "reset"},
+		{"unusable JSON", "garbage"},
+		{"no identity", "{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.setIdentity(tc.identity)
+			_, out, _ := f.run(t, "c1", "wake")
+			if out != "{\"version\":1,\"deliveries\":[],\"retry\":true}\n" || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+			f.setIdentity("")
+			got, _, _ := f.run(t, "c2", "wake")
+			appHookIDs(t, got, "dly_1")
+			// A release that cannot check identity must keep the claim.
+			held := f.bytes(t)
+			f.setIdentity(tc.identity)
+			out, _ = f.releaseOutput(t, "c2")
+			if out != "{\"version\":1,\"deliveries\":[],\"retry\":true}\n" || !bytes.Equal(held, f.bytes(t)) {
+				t.Fatalf("release output=%q, state changed=%v", out, !bytes.Equal(held, f.bytes(t)))
+			}
+			f.setIdentity("")
+			f.release(t, "c2", 1)
+		})
+	}
+}
+
+// The identity check can pass just before the event log fails. An empty answer
+// would read as "no wake waiting" and leave the wake for some later event.
+func TestHookAppServerEventFailureAsksForRetry(t *testing.T) {
+	for _, failure := range []string{"500", "garbage", "no cursor"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.failure = failure
+			got, out, _ := f.run(t, "c1", "wake")
+			if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+			}
+			f.failure = ""
+			got, _, _ = f.run(t, "c2", "wake")
+			appHookIDs(t, got, "dly_1")
+		})
+	}
+}
+
+// "Nothing claimed" must mean that no wake waits: the engine then waits for
+// another event.
+func TestHookAppServerStateFailureAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	good := f.bytes(t)
+	f.seed(t, `{"poll_cursor":"e1.0","poll_cursor":"e1.0","app_cursor":"e1.0","shown":[]}`)
+	before := f.bytes(t)
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+		t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+	}
+	f.seed(t, string(good))
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// A save that fails may still have replaced the file, so the claim is in doubt.
+// Without output the engine releases exactly this claim and tries again.
+func TestHookAppServerUnsavedClaimPrintsNothing(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions that bind this user")
+	}
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	dir, prev := filepath.Dir(f.path), hookAfterPoll
+	defer func() { hookAfterPoll = prev; _ = os.Chmod(dir, 0700) }()
+	hookAfterPoll = func() {
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Error(err)
+		}
+	}
+	out, _ := runHookFormatting(t, f.env, "hook", "--event", "app-server", "--claim", "c1", "--priorities", "wake", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration)
+	if out != "" {
+		t.Fatalf("output=%q", out)
+	}
+	hookAfterPoll = prev
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// The hub answers at most hookPageLimit events. The watch announces a wake that
+// lies behind them once, so the engine must be told to read on.
+func TestHookAppServerFullPageAsksForAnother(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range hookPageLimit {
+		f.add(t, "hold", "later", "")
+	}
+	f.add(t, "wake", "one", "")
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
+		t.Fatalf("full page: %q", out)
+	}
+	got, out, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, fmt.Sprintf("dly_%d", hookPageLimit+1))
+	if got.Again {
+		t.Fatalf("last page: %q", out)
+	}
+	if got, out, _ = f.run(t, "c3", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
+		t.Fatalf("end of the log: %q", out)
+	}
+}
+
+// Retention can overtake the oldest cursor that the hub has just named.
+func TestHookAppServerPurgedAgainAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	f.purged["e1.0"] = true
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
+		t.Fatalf("output=%q", out)
+	}
+	delete(f.purged, "e1.0")
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// The binding can expire between the engine's own check and this one. Nobody
+// changed, and a renewal keeps the generation, so a refusal would outlive it.
+func TestHookAppServerExpiredClaimAsksForRetry(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	before := f.bytes(t)
+	f.updateOwner(t, func(b *codexBinding) {
+		b.CreatedAt, b.ExpiresAt = time.Now().Add(-time.Hour), time.Now().Add(-time.Millisecond)
+	})
+	got, out, _ := f.run(t, "c1", "wake")
+	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+		t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
+	}
+	f.updateOwner(t, func(b *codexBinding) { b.ExpiresAt = time.Now().Add(time.Hour) })
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+	f.updateOwner(t, func(b *codexBinding) {
+		b.ExpiresAt = time.Now().Add(-time.Millisecond)
+		b.Generation = strings.Repeat("b", 32)
+	})
+	if got, out, _ = f.run(t, "c3", "wake"); got.Refused != "identity_changed" || got.Retry {
+		t.Fatalf("expired binding with another generation: %q", out)
+	}
+}
+
+// An answer that names someone else is a real change, whichever check sees it.
+func TestHookAppServerRefusesAnotherIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, identity string }{
+		{"another peer", `{"kind":"peer","peer_id":"peer_other"}`},
+		{"operator", `{"kind":"operator"}`},
+		{"principal without --as", `{"kind":"principal","principal_id":"prn_other","recipient_id":"peer_test"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			before := f.bytes(t)
+			f.setIdentity(tc.identity)
+			got, out, _ := f.run(t, "c1", "wake")
+			if got.Refused != "identity_changed" || got.Retry || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
 			}
 		})
 	}

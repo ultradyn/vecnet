@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -85,6 +84,18 @@ func localRegistryCanonical(path string) (string, error) {
 		tail = append(tail, filepath.Base(probe))
 		probe = filepath.Dir(probe)
 	}
+}
+
+// localUnsafeStateError is a refusal of private state for its owner or
+// permissions. fix is the command that corrects it, or empty.
+type localUnsafeStateError struct{ path, problem, fix string }
+
+func (e *localUnsafeStateError) Error() string {
+	text := "unsafe local inventory: " + e.path + " " + e.problem
+	if e.fix != "" {
+		text += "; run `" + e.fix + "`"
+	}
+	return text
 }
 func (a *app) localRegistryDirectory(create bool) (*os.File, error) {
 	if a.getenv == nil {
@@ -366,8 +377,7 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
 	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery.
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {

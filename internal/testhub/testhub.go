@@ -176,6 +176,9 @@ func startDB(t *testing.T, db *store.DB, dir string, clock *FakeClock, cfgFn fun
 	t.Cleanup(func() {
 		close(env.stop) // ends session watchers and open streams
 		srv.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		h.EndLinkWrites(ctx)
 		closeUnsynced(db)
 	})
 

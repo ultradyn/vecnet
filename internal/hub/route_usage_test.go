@@ -50,6 +50,8 @@ type t1HubFault struct {
 	begins, inserts, prunes, commits    int
 	hits                                int
 	deadline, detached, mixedSettlement bool
+	releases, releaseCommits            int    // dispatch claims ended, and the commits that ended any
+	onReleaseCommit                     func() // runs before each such commit, inside its transaction
 }
 
 type t1HubConnector struct {
@@ -71,6 +73,8 @@ type t1HubConn struct {
 	driver.Conn
 	fault *t1HubFault
 	inTx  bool
+
+	releasing bool // this transaction ends dispatch claims
 }
 
 func (c *t1HubConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -117,6 +121,10 @@ func (c *t1HubConn) ExecContext(ctx context.Context, q string, args []driver.Nam
 	if insert {
 		c.fault.inserts++
 	}
+	if strings.HasPrefix(qUpper, "UPDATE DELIVERIES SET DISPATCHING=DISPATCHING-1") {
+		c.fault.releases++
+		c.releasing = true
+	}
 	if prune {
 		c.fault.prunes++
 	}
@@ -137,9 +145,15 @@ type t1HubTx struct {
 }
 
 func (tx *t1HubTx) Commit() error {
-	defer func() { tx.conn.inTx = false }()
+	defer func() { tx.conn.inTx, tx.conn.releasing = false, false }()
+	if tx.conn.releasing && tx.conn.fault.onReleaseCommit != nil {
+		tx.conn.fault.onReleaseCommit()
+	}
 	tx.conn.fault.mu.Lock()
 	tx.conn.fault.commits++
+	if tx.conn.releasing {
+		tx.conn.fault.releaseCommits++
+	}
 	fail := tx.conn.fault.stage == "commit"
 	if fail {
 		tx.conn.fault.hits++
@@ -155,7 +169,7 @@ func (tx *t1HubTx) Commit() error {
 }
 
 func (tx *t1HubTx) Rollback() error {
-	tx.conn.inTx = false
+	tx.conn.inTx, tx.conn.releasing = false, false
 	return tx.Tx.Rollback()
 }
 

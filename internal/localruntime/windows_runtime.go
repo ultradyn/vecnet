@@ -310,6 +310,11 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
+	if o.Automatic {
+		if m := automaticKeeps(o.Version, func(m *manifest) bool { return m.Release == release }, old, pending); m != nil {
+			return Result{}, &KeptError{Installed: m.kept(), Running: o.Version, Active: state.State == 4 && pending == nil}
+		}
+	}
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
 	valid = verifyRelease(ctx, release, files) == nil
 	if !valid && !repairAllowed {
@@ -358,7 +363,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 				return Result{}, e
 			}
 		}
-		if e = atomicWrite(desired.Unit, unit, 0600); e != nil {
+		if e = atomicWriteIf(desired.Unit, unit, 0600, platform.Unchanged(desired.Unit, current, len(current) > 0, errCustomTask)); e != nil {
 			return Result{}, e
 		}
 	}
@@ -439,6 +444,9 @@ func previewWindowsRelease(ctx context.Context, release string, files map[string
 	}
 	return false, safeBackupTree(ctx, release)
 }
+
+var errCustomTask = errors.New("custom or modified managed delivery task definition; refusing replacement")
+
 func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest, []byte, error) {
 	old, e := optionalManifest(home, manifestName)
 	if e != nil {
@@ -460,7 +468,7 @@ func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest,
 			}
 		}
 		if !recognized {
-			return nil, nil, nil, errors.New("custom or modified managed delivery task definition; refusing replacement")
+			return nil, nil, nil, errCustomTask
 		}
 	}
 	if e = acceptTask(state, home, old, pending); e != nil {

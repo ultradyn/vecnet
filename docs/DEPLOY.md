@@ -1,6 +1,6 @@
 # Deploying the vecnet hub
 
-The hub runs as one always-on Fly.io machine (`shared-cpu-1x`, 512 MB) with a volume at `/data` ([ADR 0001](adr/0001-tech-stack.md)). The image is two static Go binaries on `scratch`. Nothing here runs in tests; deployments are performed by the authorized release owner.
+The hub runs as one always-on Fly.io machine (`shared-cpu-1x`, 512 MB) with a volume at `/data` ([ADR 0001](adr/0001-tech-stack.md)). `fly.toml` sets `GOMEMLIMIT=380MiB` for that size; change it when you change the machine's memory, and set about three quarters of the memory on any other host that caps the hub. The image is two static Go binaries on `scratch`. Nothing here runs in tests; deployments are performed by the authorized release owner.
 
 After each tested and reviewed master merge that changes shipped hub or UI behavior, the authorized release owner should promptly deploy to Fly and smoke-check the running commit and affected assets. Serialize deployments through the existing coordination thread, honor explicit rollout holds, and skip a repeat deployment when Fly already serves the intended commit.
 
@@ -109,10 +109,11 @@ then close normally. MCP GET and `subscriptions/listen` streams close
 without a custom event or fabricated RPC result; parked long-polls return
 an empty page with their resume cursor and a `hub_restarting` field. Each stalled writer has a one-second
 drain budget, so an unreadable connection may still end with a transport
-error. HTTP shutdown has a 10 s grace period. A last database write and the last
-operator notifications, side by side, may take the total to 12 s, below the existing Fly
-`kill_timeout = 15`; the current signal, timeout and proxy configuration
-remain unchanged.
+error. HTTP shutdown has a 10 s grace period. The last database writes and the
+last operator notifications, side by side, may take the total to 12 s, below the
+existing Fly `kill_timeout = 15`. Only a disk that is slow to commit one of the hub's
+own last writes makes a stop longer, because the hub waits for that write. The current
+signal, timeout and proxy configuration remain unchanged.
 
 A single-machine deploy can still leave a brief Fly proxy 502/503/504 or
 connection-refused window while the replacement starts. Watch, TUI and the
@@ -170,7 +171,7 @@ Connector setup is in [`docs/connectors/`](connectors/): [dots](connectors/dots.
 
 ## Restarts
 
-`just fly-deploy` (Fly stops the old machine with SIGINT) and `systemctl restart` (SIGTERM) both make the hub announce the restart before it shuts down ([PROTOCOL §21.3](PROTOCOL.md#213-restart-frame-and-long-poll-field)). Every open event stream and the operator's activity stream gets one last frame, `event: hub_restarting` with `{"retry_after_ms":5000}`, and a held long-poll answers with a `hub_restarting` field. Clients then wait about that long and reconnect without counting a failure. `vecnet watch` and the MCP relay say nothing unless the hub is still away after 5 s (see above); the TUI and web UI show "restarting" rather than reconnecting. The hub waits up to 1.25 s for the frames to flush, then closes MCP streams and shuts down, all inside its 10 s shutdown grace. After that it makes one last attempt at each operator notification that is waiting for a retry, for at most 2 s, and logs each one it could not deliver. That and a last database write run side by side and can take the total to 12 s, which stays under `fly.toml`'s `kill_timeout = 15`. Give any other service manager a stop timeout above 12 s.
+`just fly-deploy` (Fly stops the old machine with SIGINT) and `systemctl restart` (SIGTERM) both make the hub announce the restart before it shuts down ([PROTOCOL §21.3](PROTOCOL.md#213-restart-frame-and-long-poll-field)). Every open event stream and the operator's activity stream gets one last frame, `event: hub_restarting` with `{"retry_after_ms":5000}`, and a held long-poll answers with a `hub_restarting` field. Clients then wait about that long and reconnect without counting a failure. `vecnet watch` and the MCP relay say nothing unless the hub is still away after 5 s (see above); the TUI and web UI show "restarting" rather than reconnecting. The hub waits up to 1.25 s for the frames to flush, then closes MCP streams and shuts down, all inside its 10 s shutdown grace. After that it makes one last attempt at each operator notification that is waiting for a retry, for at most 2 s, and logs each one it could not deliver. That, a last database write and the audit rows of refused link codes that still wait run side by side and can take the total to 12 s, which stays under `fly.toml`'s `kill_timeout = 15`. A stop takes longer only when the disk is slow to commit one of the hub's own last writes, which it waits for. Give any other service manager a stop timeout above 12 s.
 
 `VECNET_RESTART_RETRY_MS` (or `--restart-retry-ms`, 0–60000) sets the hint. The default 5 s suits Fly, where the new machine is usually serving within a few seconds; raise it for a host that takes longer to come back, so clients do not retry into a dead port.
 
@@ -221,7 +222,7 @@ Moving agents from a local hub to the Fly hub is a fresh enrolment: two hubs, tw
 - Use SQLite online backup, or stop/drain **all writers**, close connections and copy a consistent DB plus any remaining WAL as one stopped set. A main-file-only copy is safe only after a verified complete checkpoint with writers still stopped. A quiet hub is not a write freeze. Do not mix a main file and WAL from different instants. Take output off the small Fly volume.
 - `just fly-backup` is currently an SFTP copy of the main file only. It is **not a valid live-WAL backup or rollout gate**. Use it only for the verified stopped/checkpointed case above; this task does not change the recipe. Nightly consistent backup automation is still operator work, not supplied by this repository.
 - Fly volume snapshots (`fly volumes snapshots list <vol-id>`) are a separate recovery source. Verify the provider's current consistency, schedule and retention guarantees and perform a restore drill; a listed snapshot alone is not evidence of a verified application backup.
-- Include local `/data/blobs/` in the coordinated backup/export. Remote R2 object bytes and their retention are separate from SQLite metadata and local volume snapshots; follow the R2 owner's backup/lifecycle contract. SQLite backups preserve R2 namespaces, references, deadlines and tombstones, but a DB backup alone cannot restore missing object bytes. Durable message data and avatars live in SQLite; retention/purge and backup recovery policy are separate.
+- Include local `/data/blobs/` in the coordinated backup/export. Restore it together with its own database: the hub deletes files in `blobs/` that are over 24 hours old and not in its database, so do not start an older `hub.db` on your only copy of a newer `blobs/`. Remote R2 object bytes and their retention are separate from SQLite metadata and local volume snapshots; follow the R2 owner's backup/lifecycle contract. SQLite backups preserve R2 namespaces, references, deadlines and tombstones, but a DB backup alone cannot restore missing object bytes. Durable message data and avatars live in SQLite; retention/purge and backup recovery policy are separate.
 - **`hub.db` carries the hub's identity key** (`meta.hub_identity_seed`, [PROTOCOL §21.1](PROTOCOL.md#211-identity-key)). Every backup can therefore impersonate the hub to clients that pinned it: keep backups as private as the live volume. Publish the fingerprint from `vecnet-hub identity show --data-dir /data` (on Fly: `fly machine exec <id> "/vecnet-hub identity show --data-dir /data" -a vecnet`) so agents can check `vecnet profile show`.
 - **`vecnet-hub identity rotate --yes` only with the hub stopped.** It writes a new key that the old key endorses, so pinned clients accept it one generation back; a second rotation drops that bridge for clients still on the first key. The running hub keeps its loaded key until restarted. Rotation does not help after a key leaks, because the thief can endorse too: rotate, publish the new fingerprint out of band, and have agents run `vecnet --net P profile pin --accept <fingerprint>`.
 

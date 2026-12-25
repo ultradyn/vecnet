@@ -160,6 +160,9 @@ type Hub struct {
 	// EgressPolicy().Client(AvatarFetchTimeout). Tests swap in a client
 	// that trusts their TLS server.
 	AvatarClient *http.Client
+	// AvatarWait is how long an avatar set waits for each of its places; 0
+	// means DefaultAvatarWait.
+	AvatarWait time.Duration
 	// NotifyRetry is the wait before each retry of a failed notification;
 	// nil means DefaultNotifyRetry (3 retries over 30 s).
 	NotifyRetry []time.Duration
@@ -180,12 +183,20 @@ type Hub struct {
 
 	linkGuard linkGuard // refused link codes (DotLinkFailed)
 
+	avatarFetches avatarFetches // self-service avatar URL fetches (SetAvatarURL)
+
 	reachMu        sync.Mutex           // guards the four fields below; never held across a database call
 	streams        map[string]int       // peer → open SSE streams
 	reachUnwritten map[string]reachMark // peer → newest observation not yet written
 	reachStored    map[string]reachMark // peer → observation last written; absent when unknown
 	draining       bool                 // DrainStreams ran
 	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
+
+	own ownWrites // of outcomes, and of what a stop writes beside them
+
+	outcomeMu   sync.Mutex // guards outcomes
+	outcomes    []*outcome // waiting for storeOutcome
+	outcomeTurn sync.Mutex // held by the one caller storing outcomes; taken before outcomeMu
 
 	notifyMu     sync.Mutex         // guards notifyBusy and the closing of notifyStop
 	notifyBusy   map[string]int     // notify route → its notifications in flight; absent when none
@@ -268,6 +279,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
 		streams: map[string]int{}, notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
 	h.notifyCtx, h.notifyCancel = context.WithCancel(context.Background())
+	h.linkGuard.writeCtx, h.linkGuard.writeStop = context.WithCancel(context.Background())
 	if err := h.loadIdentity(context.Background()); err != nil {
 		return nil, err
 	}

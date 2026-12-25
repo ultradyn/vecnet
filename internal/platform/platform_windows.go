@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,11 +155,18 @@ func openAt(dir *os.File, name string, flags int, directory, create bool) (*os.F
 	} else {
 		options |= windows.FILE_NON_DIRECTORY_FILE
 	}
+	// Only a read of an existing file can meet a replacement in progress.
+	limit := time.Duration(0)
+	if !directory && !create && flags == os.O_RDONLY {
+		limit = BusyLimit
+	}
 	var h windows.Handle
-	var ios windows.IO_STATUS_BLOCK
-	e = windows.NtCreateFile(&h, access, &oa, &ios, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, options, 0, 0)
+	e = whileBusy(filepath.Join(dir.Name(), name), limit, windows.FILE_ATTRIBUTE_DIRECTORY, access, func() error {
+		var ios windows.IO_STATUS_BLOCK
+		return ntError(windows.NtCreateFile(&h, access, &oa, &ios, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, options, 0, 0))
+	})
 	if e != nil {
-		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir.Name(), name), Err: ntError(e)}
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir.Name(), name), Err: e}
 	}
 	f := os.NewFile(uintptr(h), filepath.Join(dir.Name(), name))
 	var info windows.ByHandleFileInformation
@@ -336,7 +345,100 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 	}
 }
 func SyncDir(f *os.File) error { return nil }
-func Replace(old, new string) error {
+
+// BusySleep waits between two attempts on a busy file. Tests replace it.
+var BusySleep = time.Sleep
+
+func isBusy(e error) bool {
+	return errors.Is(e, windows.ERROR_ACCESS_DENIED) || errors.Is(e, windows.ERROR_SHARING_VIOLATION) || errors.Is(e, ErrChanging)
+}
+
+// ntPath returns the name that the NT calls use for path.
+func ntPath(path string) (string, error) {
+	path, e := filepath.Abs(path)
+	if e != nil {
+		return "", e
+	}
+	switch {
+	case strings.HasPrefix(path, `\\?\`), strings.HasPrefix(path, `\\.\`):
+		path = path[4:]
+	case strings.HasPrefix(path, `\\`):
+		path = `UNC\` + path[2:]
+	}
+	return `\??\` + path, nil
+}
+
+// openStatus opens path for access, sharing everything, closes it and returns
+// the NT status. A Win32 error is the same for missing rights and for a file
+// that is just being replaced; the status is not. The directory stays closed,
+// because the user can lack the rights to that too.
+func openStatus(path string, access uint32) error {
+	path, e := ntPath(path)
+	if e != nil {
+		return e
+	}
+	name, e := windows.NewNTUnicodeString(path)
+	if e != nil {
+		return e
+	}
+	oa := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	options := uint32(windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	if access&windows.DELETE != 0 {
+		options |= windows.FILE_OPEN_REPARSE_POINT // a link is replaced itself
+	}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	var h windows.Handle
+	var ios windows.IO_STATUS_BLOCK
+	if e = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &oa, &ios, nil, 0, share, windows.FILE_OPEN, options, 0, 0); e == nil {
+		windows.CloseHandle(h)
+	}
+	return e
+}
+
+// hasAttribute reports whether path exists with one of the given attributes.
+func hasAttribute(path string, attributes uint32) bool {
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		return false
+	}
+	found, e := windows.GetFileAttributes(p)
+	return e == nil && found&attributes != 0
+}
+
+// whileBusy repeats op while Windows refuses it because another process has
+// path open. A path with one of the final attributes, or without the right to
+// the access that op needs, is refused with the same error and stays so, which
+// ends the attempts. The limit counts the waits, not the clock, so a process that
+// was stopped for a while still gets all of them.
+func whileBusy(path string, limit time.Duration, final, access uint32, op func() error) error {
+	asked := false
+	for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
+		e := op()
+		if limit <= 0 || !isBusy(e) || hasAttribute(path, final) {
+			return e
+		}
+		if !asked && errors.Is(e, windows.ERROR_ACCESS_DENIED) {
+			asked = true
+			if openStatus(path, access) == windows.STATUS_ACCESS_DENIED {
+				return e
+			}
+		}
+		pause = min(pause, limit)
+		BusySleep(pause)
+		limit -= pause
+	}
+}
+
+// Replace renames old over new. Windows refuses that while any process has new
+// open, even for reading, so a refusal is retried for BusyLimit.
+func Replace(old, new string) error { return ReplaceIf(old, new, BusyLimit, nil) }
+
+// ReplaceIf is Replace with another limit and, for a file that other programs
+// write too, a check. The program that new is waited for may be changing it, so
+// check runs before each attempt, and its error ends them. While check itself
+// finds the file busy, or returns ErrChanging, the wait goes on, so it needs no
+// retry of its own.
+func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	a, e := windows.UTF16PtrFromString(old)
 	if e != nil {
 		return e
@@ -345,7 +447,96 @@ func Replace(old, new string) error {
 	if e != nil {
 		return e
 	}
-	return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	checked, access := false, uint32(windows.DELETE)
+	if check != nil {
+		access |= windows.GENERIC_READ // the check reads new
+	}
+	e = whileBusy(new, limit, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_READONLY, access, func() error {
+		if check != nil {
+			if e := check(); e != nil {
+				checked = !isBusy(e)
+				return e
+			}
+		}
+		return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	})
+	if e == nil || checked {
+		return e
+	}
+	if errors.Is(e, windows.ERROR_ACCESS_DENIED) {
+		e = whyDenied(new, access, e)
+	}
+	return &os.LinkError{Op: "rename", Old: old, New: new, Err: e}
+}
+
+// whyDenied tells what kept path from being replaced. Windows denies access for
+// a read-only file and for one that another process has open, as it does for
+// missing rights. Only missing rights also deny an open for access.
+func whyDenied(path string, access uint32, denied error) error {
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_DIRECTORY) {
+		return denied
+	}
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_READONLY) {
+		return errReadOnly
+	}
+	switch openStatus(path, access) {
+	case nil, windows.STATUS_SHARING_VIOLATION, windows.STATUS_DELETE_PENDING:
+		return windows.ERROR_SHARING_VIOLATION
+	}
+	return denied
+}
+
+// Busy reports that a file could not be read or replaced because another program
+// had it open, which nobody has to repair.
+func Busy(e error) bool { return errors.Is(e, windows.ERROR_SHARING_VIOLATION) }
+
+var errReadOnly = fmt.Errorf("the file is read-only: %w", windows.ERROR_ACCESS_DENIED)
+
+// Replaceable reports a file that Replace can never replace. A file that is
+// missing, or only busy now, is no such file.
+func Replaceable(path string) error {
+	if hasAttribute(path, windows.FILE_ATTRIBUTE_READONLY) && !hasAttribute(path, windows.FILE_ATTRIBUTE_DIRECTORY) {
+		return &os.PathError{Op: "replace", Path: path, Err: errReadOnly}
+	}
+	if openStatus(path, windows.DELETE) == windows.STATUS_ACCESS_DENIED {
+		return &os.PathError{Op: "replace", Path: path, Err: windows.ERROR_ACCESS_DENIED}
+	}
+	return nil
+}
+
+// Open is os.Open for a file that vecnet replaces. Windows refuses to open it
+// at the moment of the replacement, so a refusal is retried like Replace's.
+func Open(path string) (f *os.File, e error) {
+	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, windows.GENERIC_READ, func() error {
+		f, e = os.Open(path)
+		return e
+	})
+	return f, e
+}
+
+// ReadFile is os.ReadFile with the retry of Open.
+func ReadFile(path string) (raw []byte, e error) {
+	e = whileBusy(path, BusyLimit, windows.FILE_ATTRIBUTE_DIRECTORY, windows.GENERIC_READ, func() error {
+		raw, e = os.ReadFile(path)
+		return e
+	})
+	return raw, e
+}
+
+// ReadSettled is one os.ReadFile, without a retry, that finds the file busy while
+// a program has it open for writing: one that saves in place empties it first.
+func ReadSettled(path string) ([]byte, error) {
+	p, e := windows.UTF16PtrFromString(path)
+	if e != nil {
+		return nil, e
+	}
+	h, e := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if e != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: e}
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Background avoids a console flash for noninteractive maintenance.
@@ -395,4 +586,88 @@ func IsReparse(path string) (bool, error) {
 		return false, &os.PathError{Op: "attributes", Path: path, Err: e}
 	}
 	return attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+// CancelTree makes the end of cmd's context stop the processes cmd started as
+// well. By itself os/exec stops only cmd: git on Windows is a launcher that
+// starts the real git and waits, so the real one would run on and keep its
+// working directory from being deleted. Call it before cmd starts; cmd must
+// come from exec.CommandContext.
+func CancelTree(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		var killed error
+		// The handle keeps cmd's process id from being given to another process
+		// until its children have been looked up.
+		err := cmd.Process.WithHandle(func(h uintptr) {
+			killed = cmd.Process.Kill()
+			killChildren(windows.Handle(h), uint32(cmd.Process.Pid), time.Now().Add(time.Second))
+		})
+		if err != nil {
+			return cmd.Process.Kill()
+		}
+		return killed
+	}
+}
+
+// killChildren waits for pid, whose open handle is parent and which has been
+// told to end, and then ends its children and theirs. It waits until the given
+// time at most, for all of them together. Left alone is what cannot be looked
+// at or ended, and a process whose own parent had ended before.
+func killChildren(parent windows.Handle, pid uint32, until time.Time) {
+	// Ending a process takes a moment, and until then it may start another.
+	_, _ = windows.WaitForSingleObject(parent, uint32(max(0, time.Until(until).Milliseconds())))
+	life, ok := processLife(parent)
+	if !ok {
+		return
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ParentProcessID == pid {
+			killChild(entry.ProcessID, pid, life, until)
+		}
+	}
+}
+
+// killChild ends pid and what is below it if it is a child of parent, which
+// lived for life. Windows reuses process ids, so the snapshot's word is not
+// enough: the open process has to name the parent itself, and one that started
+// outside the parent's life is the child of another process with the same id.
+func killChild(pid, parent uint32, life lifetime, until time.Time) {
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	var info windows.PROCESS_BASIC_INFORMATION
+	if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) != nil ||
+		info.InheritedFromUniqueProcessId != uintptr(parent) {
+		return
+	}
+	if own, ok := processLife(h); !ok || own.born < life.born || own.born > life.ended {
+		return
+	}
+	_ = windows.TerminateProcess(h, 1)
+	killChildren(h, pid, until)
+}
+
+// lifetime is when a process started and ended, in nanoseconds. One that still
+// runs ends at the largest number.
+type lifetime struct{ born, ended int64 }
+
+func processLife(h windows.Handle) (lifetime, bool) {
+	var created, exited, kernel, user windows.Filetime
+	if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return lifetime{}, false
+	}
+	life := lifetime{born: created.Nanoseconds(), ended: math.MaxInt64}
+	// The exit time means nothing before the process has ended.
+	if state, err := windows.WaitForSingleObject(h, 0); err == nil && state == windows.WAIT_OBJECT_0 {
+		life.ended = exited.Nanoseconds()
+	}
+	return life, true
 }
