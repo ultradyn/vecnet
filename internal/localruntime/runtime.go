@@ -86,6 +86,13 @@ type manifest struct {
 	UnitHash string `json:"unit_sha256"`
 }
 
+// validHash checks the form of a recorded digest. What the running build would
+// generate is no test for it: another release may have generated the unit.
+func validHash(s string) bool {
+	_, e := hex.DecodeString(s)
+	return e == nil && len(s) == 2*sha256.Size
+}
+
 func (m manifest) result(changed bool) Result {
 	return Result{Version: m.Version, Release: m.Release, Unit: m.Unit, Changed: changed}
 }
@@ -381,7 +388,7 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		}
 	}
 	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(home), Node: o.Node}
-	unit := makeUnit(home, o.Node, release, true)
+	unit := makeUnit(home, o.Node, release)
 	desired.UnitHash = sum(unit)
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
 	repaired, e := stage(ctx, home, release, files, repairAllowed, func() error { return writeManifest(home, pendingName, desired) })
@@ -597,10 +604,10 @@ func serviceState(ctx context.Context, o Options) (map[string]string, error) {
 		return nil, errors.New("incompatible or masked managed delivery unit")
 	}
 	if m["DropInPaths"] != "" {
-		return nil, errors.New("custom managed delivery systemd drop-ins; refusing replacement")
+		return nil, fmt.Errorf("custom managed delivery systemd drop-ins %s; refusing replacement. Once they are moved away, run `systemctl --user daemon-reload` and `vecnet repair`", m["DropInPaths"])
 	}
 	if p := m["FragmentPath"]; p != "" && p != unitPath(o.Home) {
-		return nil, errors.New("custom managed delivery unit outside managed HOME path; refusing replacement")
+		return nil, fmt.Errorf("custom managed delivery unit %s outside managed HOME path; refusing replacement. Once that file is moved away, run `systemctl --user daemon-reload` and `vecnet repair`", p)
 	}
 	return m, nil
 }
@@ -628,7 +635,7 @@ func readUnit(home string) ([]byte, error) {
 		return nil, e
 	}
 	if !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, errors.New("custom, empty or symlinked managed delivery unit")
+		return nil, fmt.Errorf("custom, empty or symlinked managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", p)
 	}
 	if e = owned(st); e != nil {
 		return nil, e
@@ -647,7 +654,7 @@ func acceptUnit(home string, b []byte, old, pending *manifest) error {
 	if legacyUnit(home, b) {
 		return nil
 	}
-	return errors.New("custom or modified managed delivery unit; refusing replacement")
+	return fmt.Errorf("custom or modified managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", unitPath(home))
 }
 func quote(s string, exec bool) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
@@ -658,20 +665,27 @@ func quote(s string, exec bool) string {
 	}
 	return "\"" + s + "\""
 }
-func makeUnit(home, node, release string, managed bool) []byte {
-	lines := []string{}
-	if managed {
-		lines = append(lines, "# vecnet managed standalone delivery v1")
-	}
-	lines = append(lines, "[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077")
-	for _, env := range []string{"HOME=" + home, "VECNET_BIN=" + filepath.Join(release, "vecnet"), "PATH=" + filepath.Dir(node) + ":/usr/local/bin:/usr/bin:/bin"} {
+
+// makeUnit generates the managed unit. A release may change the text: an installed
+// unit is recognized by its recorded hash. Tests replace it to be such a release.
+var makeUnit = func(home, node, release string) []byte {
+	lines := []string{"# vecnet managed standalone delivery v1", "[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077"}
+	for _, env := range []string{"HOME=" + home, "VECNET_BIN=" + filepath.Join(release, "vecnet"), "PATH=" + filepath.Dir(node) + ":/usr/local/bin:/usr/bin:/bin", "VECNET_LOCAL_MAINTENANCE=0"} {
 		lines = append(lines, "Environment="+quote(env, false))
 	}
-	if managed {
-		lines = append(lines, "Environment="+quote("VECNET_LOCAL_MAINTENANCE=0", false))
-	}
-	lines = append(lines, "ExecStart="+quote(node, managed)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), managed), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
+	lines = append(lines, "ExecStart="+quote(node, true)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), true), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
 	return []byte(strings.Join(lines, "\n"))
+}
+
+// standaloneUnit is the unit that scripts/install-codex-delivery.py has written.
+// Nothing else records those, so this text stays as it is when makeUnit changes.
+func standaloneUnit(home, node, release string) string {
+	return strings.Join([]string{"[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077",
+		"Environment=" + quote("HOME="+home, false),
+		"Environment=" + quote("VECNET_BIN="+filepath.Join(release, "vecnet"), false),
+		"Environment=" + quote("PATH="+filepath.Dir(node)+":/usr/local/bin:/usr/bin:/bin", false),
+		"ExecStart=" + quote(node, false) + " --disable-warning=ExperimentalWarning --experimental-strip-types " + quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), false),
+		"Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", ""}, "\n")
 }
 
 // Recognize only the exact standalone installer template, at its private release
@@ -704,7 +718,7 @@ func legacyUnit(home string, b []byte) bool {
 	release := filepath.Dir(bin)
 	base := filepath.Base(release)
 	_, e := hex.DecodeString(base)
-	return node != "" && filepath.IsAbs(node) && len(base) == 20 && e == nil && filepath.Dir(release) == root(home) && filepath.Base(bin) == "vecnet" && text == string(makeUnit(home, node, release, false))
+	return node != "" && filepath.IsAbs(node) && len(base) == 20 && e == nil && filepath.Dir(release) == root(home) && filepath.Base(bin) == "vecnet" && text == standaloneUnit(home, node, release)
 }
 
 // Preview checks installation prerequisites and reports the proposed software
@@ -739,7 +753,7 @@ func previewLinux(ctx context.Context, o Options, binary []byte) (Result, error)
 		return Result{}, e
 	}
 	release := filepath.Join(root(o.Home), releaseDigest(o.Version, files))
-	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(makeUnit(o.Home, o.Node, release, true))}
+	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(makeUnit(o.Home, o.Node, release))}
 	valid := verifyRelease(ctx, release, files) == nil
 	r := desired.result(!valid || old == nil || *old != desired || pending != nil || sum(current) != desired.UnitHash || state["ActiveState"] != "active" || state["UnitFileState"] != "enabled")
 	r.BinarySHA256 = sum(binary)

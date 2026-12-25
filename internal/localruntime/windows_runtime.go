@@ -373,7 +373,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	if e = acceptTask(state, o.Home, old, pending); e != nil {
+	if e = acceptTask(state, o.Home, current, old, pending); e != nil {
 		return Result{}, e
 	}
 	if !state.Exists || state.Definition != definition {
@@ -465,10 +465,10 @@ func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest,
 			}
 		}
 		if !recognized {
-			return nil, nil, nil, errors.New("custom or modified managed delivery task definition; refusing replacement")
+			return nil, nil, nil, customTask(home)
 		}
 	}
-	if e = acceptTask(state, home, old, pending); e != nil {
+	if e = acceptTask(state, home, b, old, pending); e != nil {
 		return nil, nil, nil, e
 	}
 	return old, pending, b, nil

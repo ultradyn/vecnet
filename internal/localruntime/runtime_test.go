@@ -480,11 +480,16 @@ func TestProbeAndSystemdFailuresPrecedeWrites(t *testing.T) {
 		})
 	}
 }
+
+// standaloneUnit is the unit that scripts/install-codex-delivery.py writes.
+func standaloneUnit(home string) string {
+	release := filepath.Join(home, ".local/share/vecnet-codex/0123456789abcdefabcd")
+	return "[Unit]\nDescription=vecnet isolated Codex delivery\nAfter=network-online.target\n[Service]\nType=simple\nUMask=0077\nEnvironment=\"HOME=" + home + "\"\nEnvironment=\"VECNET_BIN=" + release + "/vecnet\"\nEnvironment=\"PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin\"\nExecStart=\"/opt/node/bin/node\" --disable-warning=ExperimentalWarning --experimental-strip-types \"" + release + "/connectors/launcher/src/codex/delivery-main.ts\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=45\n[Install]\nWantedBy=default.target\n"
+}
 func TestCompatibleStandaloneInstallerUnitIsAdopted(t *testing.T) {
 	o, _ := fixture(t)
-	release := filepath.Join(o.Home, ".local/share/vecnet-codex/0123456789abcdefabcd")
 	unit := filepath.Join(o.Home, ".config/systemd/user/vecnet-codex-delivery.service")
-	write(t, unit, "[Unit]\nDescription=vecnet isolated Codex delivery\nAfter=network-online.target\n[Service]\nType=simple\nUMask=0077\nEnvironment=\"HOME="+o.Home+"\"\nEnvironment=\"VECNET_BIN="+release+"/vecnet\"\nEnvironment=\"PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin\"\nExecStart=\"/opt/node/bin/node\" --disable-warning=ExperimentalWarning --experimental-strip-types \""+release+"/connectors/launcher/src/codex/delivery-main.ts\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=45\n[Install]\nWantedBy=default.target\n")
+	write(t, unit, standaloneUnit(o.Home))
 	if r := ensure(t, o); !r.Changed {
 		t.Fatal("legacy standalone not adopted")
 	}

@@ -5,7 +5,6 @@ package localruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -168,9 +167,7 @@ func readManifest(home, name string) (manifest, error) {
 	if dec.Decode(new(any)) != io.EOF {
 		return m, errors.New("invalid runtime manifest trailing data")
 	}
-	hash := filepath.Base(m.Release)
-	_, hexErr := hex.DecodeString(hash)
-	if m.Schema != 1 || m.Version == "" || unsafeString(m.Version) || len(hash) != 64 || hexErr != nil || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeString(m.Node) || m.UnitHash != sum(makeUnit(home, m.Node, m.Release, true)) {
+	if m.Schema != 1 || m.Version == "" || unsafeString(m.Version) || !validHash(filepath.Base(m.Release)) || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeString(m.Node) || !validHash(m.UnitHash) {
 		return m, errors.New("incompatible or unsafe runtime manifest; setup pending")
 	}
 	return m, nil

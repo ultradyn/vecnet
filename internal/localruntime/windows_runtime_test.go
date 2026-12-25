@@ -669,3 +669,71 @@ func TestWindowsPendingReadConflictsWithCommitHandle(t *testing.T) {
 		t.Fatalf("pending read during commit window: %v", e)
 	}
 }
+
+// changeWindowsTemplate makes the running build generate a different task, as a
+// later release may, until the test ends.
+func changeWindowsTemplate(t *testing.T) {
+	t.Helper()
+	before := windowsDefinition
+	windowsDefinition = func(home, node, release string) ([]byte, error) {
+		b, e := before(home, node, release)
+		changed := strings.Replace(string(b), `\"-NoLogo\" `, "", 1)
+		if e == nil && changed == string(b) {
+			e = errors.New("the test did not change the template")
+		}
+		return []byte(changed), e
+	}
+	t.Cleanup(func() { windowsDefinition = before })
+}
+func TestWindowsUpgradeAcrossTemplateChange(t *testing.T) {
+	o, h := windowsFixture(t)
+	old := ensureWindowsTest(t, o)
+	changeWindowsTemplate(t)
+	if r, e := Read(o.Home); e != nil || r.Version != "v1" {
+		t.Fatalf("installation of an earlier template is unreadable: %+v %v", r, e)
+	}
+	o.Version = "v2"
+	h.fail = "start"
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "start") {
+		t.Fatalf("upgrade stopped before activation: %v", e)
+	}
+	h.fail = ""
+	r := ensureWindowsTest(t, o)
+	if !r.Changed || r.Release == old.Release || strings.Contains(h.task.Definition.Arguments, "-NoLogo") {
+		t.Fatalf("upgrade kept the earlier task: %+v %+v", r, h.task.Definition)
+	}
+	if ensureWindowsTest(t, o).Changed {
+		t.Fatal("repeat changed the installation")
+	}
+}
+
+// One failed registration leaves the definition file ahead of the task, and the
+// file can be missing. Both recover, but an edited task is still refused.
+func TestWindowsTaskRecognition(t *testing.T) {
+	o, h := windowsFixture(t)
+	ensureWindowsTest(t, o)
+	o.Version = "v2"
+	h.fail = "register"
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Fatal("failed registration accepted")
+	}
+	h.fail = ""
+	r := ensureWindowsTest(t, o)
+	if e := os.Remove(r.Unit); e != nil {
+		t.Fatal(e)
+	}
+	if !ensureWindowsTest(t, o).Changed {
+		t.Fatal("missing definition was not restored")
+	}
+	h.task.Definition.Arguments += " -Edited"
+	calls := len(h.calls)
+	_, e := Ensure(context.Background(), o)
+	if e == nil || !strings.Contains(e.Error(), h.task.Definition.Name) || !strings.Contains(e.Error(), r.Unit) {
+		t.Fatalf("refusal does not name the task and its definition: %v", e)
+	}
+	for _, op := range h.calls[calls:] {
+		if op != "inspect" {
+			t.Fatalf("refused call changed the scheduler: %s", op)
+		}
+	}
+}

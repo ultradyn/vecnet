@@ -5,7 +5,6 @@ package localruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -208,17 +207,8 @@ func readManifest(home, name string) (manifest, error) {
 	if e = decodePrivateJSON(b, &m); e != nil {
 		return m, errors.New("invalid runtime manifest JSON")
 	}
-	hash := filepath.Base(m.Release)
-	_, he := hex.DecodeString(hash)
-	if m.Schema != 1 || m.Version == "" || len(m.Version) > 256 || unsafeString(m.Version) || len(hash) != 64 || he != nil || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeWindowsPath(m.Node) {
+	if m.Schema != 1 || m.Version == "" || len(m.Version) > 256 || unsafeString(m.Version) || !validHash(filepath.Base(m.Release)) || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeWindowsPath(m.Node) || !validHash(m.UnitHash) {
 		return m, errors.New("incompatible or unsafe runtime manifest; setup pending")
-	}
-	unit, e := windowsDefinition(home, m.Node, m.Release)
-	if e != nil {
-		return m, e
-	}
-	if m.UnitHash != sum(unit) {
-		return m, errors.New("incompatible Windows runtime task definition; setup pending")
 	}
 	return m, nil
 }

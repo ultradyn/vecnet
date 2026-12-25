@@ -1,0 +1,73 @@
+//go:build !windows
+
+package localruntime_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/XertroV/vecnet/internal/localruntime"
+)
+
+func slowerStop(unit string) string {
+	return strings.Replace(unit, "TimeoutStopSec=45", "TimeoutStopSec=60", 1)
+}
+
+func TestUpgradeAcrossUnitTemplateChange(t *testing.T) {
+	o, h := fixture(t)
+	old := ensure(t, o)
+	localruntime.ChangeUnitTemplate(t, slowerStop)
+	if r, e := localruntime.Read(o.Home); e != nil || r.Version != "v1" {
+		t.Fatalf("installation of an earlier template is unreadable: %+v %v", r, e)
+	}
+	o.Version = "v2"
+	h.restartErr = true
+	if _, e := localruntime.Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "restart") {
+		t.Fatalf("upgrade stopped before activation: %v", e)
+	}
+	h.restartErr = false
+	r := ensure(t, o)
+	if !r.Changed || r.Release == old.Release || !strings.Contains(string(read(t, r.Unit)), "TimeoutStopSec=60") {
+		t.Fatalf("upgrade kept the earlier unit: %+v", r)
+	}
+	if ensure(t, o).Changed {
+		t.Fatal("repeat changed the installation")
+	}
+	// The recorded hash, not the template, decides what counts as an edit.
+	write(t, r.Unit, slowerStop(string(read(t, r.Unit)))+"Environment=EDITED=1\n")
+	if _, e := localruntime.Read(o.Home); e == nil {
+		t.Fatal("edited unit reported current")
+	}
+	if _, e := localruntime.Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), r.Unit) {
+		t.Fatalf("refusal does not name the edited unit: %v", e)
+	}
+}
+
+func TestStandaloneUnitIsAdoptedAfterTemplateChange(t *testing.T) {
+	o, _ := fixture(t)
+	localruntime.ChangeUnitTemplate(t, slowerStop)
+	unit := filepath.Join(o.Home, ".config/systemd/user/vecnet-codex-delivery.service")
+	write(t, unit, standaloneUnit(o.Home))
+	if r := ensure(t, o); !r.Changed || !strings.Contains(string(read(t, unit)), "TimeoutStopSec=60") {
+		t.Fatalf("standalone installation was not adopted: %+v", r)
+	}
+}
+
+func TestManifestWithMalformedUnitHashIsRefused(t *testing.T) {
+	for _, hash := range []string{"", "abc", strings.Repeat("z", 64), strings.Repeat("a", 66)} {
+		o, _ := fixture(t)
+		r := ensure(t, o)
+		manifest := filepath.Join(filepath.Dir(r.Release), "manifest.json")
+		text := string(read(t, manifest))
+		i := strings.Index(text, `"unit_sha256": "`) + len(`"unit_sha256": "`)
+		if e := os.WriteFile(manifest, []byte(text[:i]+hash+text[i+64:]), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := localruntime.Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "manifest") {
+			t.Fatalf("unit hash %q accepted: %v", hash, e)
+		}
+	}
+}

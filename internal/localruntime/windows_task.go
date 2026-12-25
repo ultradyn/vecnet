@@ -81,7 +81,13 @@ func windowsQuote(s string) string {
 	b.WriteByte('"')
 	return b.String()
 }
-func windowsDefinition(home, node, release string) ([]byte, error) {
+
+// windowsDefinition generates the managed task. A release may change it: an
+// installed task is recognized by its recorded definition. ProjectTask below is
+// not part of that record, so a release that changes the description or the
+// settings there has to accept the earlier ones too. Tests replace this function
+// to be such a release.
+var windowsDefinition = func(home, node, release string) ([]byte, error) {
 	sid, e := windowsSID()
 	if e != nil {
 		return nil, e
@@ -101,6 +107,7 @@ func windowsDefinition(home, node, release string) ([]byte, error) {
 	}
 	return json.MarshalIndent(windowsTask{1, taskName(home, sid), sid, "vecnet managed standalone Codex delivery v1", ps, strings.Join(q, " "), release}, "", "  ")
 }
+
 func windowsRunner(o Options) func(context.Context, string, ...string) ([]byte, error) {
 	wr, _ := windowsRoot()
 	sys, _ := systemDirectory()
@@ -152,10 +159,10 @@ func taskCommand(ctx context.Context, o Options, op string, definition windowsTa
 		return state, errors.New("invalid Task Scheduler response; setup pending")
 	}
 	if len(state.Conflicts) > 0 {
-		return state, errors.New("conflicting running launcher or legacy delivery task; inspect and stop or migrate it before managed delivery activation")
+		return state, fmt.Errorf("conflicting running launcher or legacy delivery task %s; inspect and stop or migrate it before managed delivery activation", strings.Join(state.Conflicts, ", "))
 	}
 	if state.Exists && !state.Safe {
-		return state, errors.New("custom, foreign-owned or unsafe managed delivery task; refusing replacement")
+		return state, fmt.Errorf("custom, foreign-owned or unsafe managed delivery task %s; refusing replacement. Look at it in Task Scheduler; once it is deleted, `vecnet repair` installs the managed task", definition.Name)
 	}
 	return state, nil
 }
@@ -171,7 +178,16 @@ func bytesWithoutBOM(b []byte) []byte {
 func inspectTask(ctx context.Context, o Options, d windowsTask) (taskState, error) {
 	return taskCommand(ctx, o, "inspect", d, "")
 }
-func acceptTask(state taskState, home string, old, pending *manifest) error {
+func sameTask(raw []byte, task windowsTask) bool {
+	var known windowsTask
+	return decodePrivateJSON(raw, &known) == nil && known == task
+}
+
+// acceptTask recognizes the scheduled task by what vecnet recorded about it: the
+// definition file, when a manifest names its hash. After a failed registration that
+// file is one release ahead of the task, and it can be missing, so what this build
+// generates for the manifests counts as well.
+func acceptTask(state taskState, home string, unit []byte, old, pending *manifest) error {
 	if !state.Exists {
 		return nil
 	}
@@ -179,17 +195,24 @@ func acceptTask(state taskState, home string, old, pending *manifest) error {
 		if m == nil {
 			continue
 		}
-		raw, e := windowsDefinition(home, m.Node, m.Release)
+		generated, e := windowsDefinition(home, m.Node, m.Release)
 		if e != nil {
 			return e
 		}
-		var expected windowsTask
-		_ = json.Unmarshal(raw, &expected)
-		if expected == state.Definition {
+		if sameTask(generated, state.Definition) || sum(unit) == m.UnitHash && sameTask(unit, state.Definition) {
 			return nil
 		}
 	}
-	return errors.New("custom or modified managed delivery task; refusing replacement")
+	return customTask(home)
+}
+
+// customTask names both places, because either can hold what was not recognized.
+func customTask(home string) error {
+	sid, e := windowsSID()
+	if e != nil {
+		return e
+	}
+	return fmt.Errorf("custom or modified managed delivery task; refusing replacement. Look at the scheduled task %s and at %s; once both are deleted, `vecnet repair` installs the managed task", taskName(home, sid), unitPath(home))
 }
 func windowsReadUnit(home string) ([]byte, error) {
 	if e := checkPath(home, root(home)); e != nil {
