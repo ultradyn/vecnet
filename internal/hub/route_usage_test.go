@@ -81,7 +81,7 @@ func (c *t1HubConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.
 	c.fault.mu.Lock()
 	c.fault.begins++
 	d, ok := ctx.Deadline()
-	c.fault.deadline = ok && time.Until(d) > 0 && time.Until(d) <= time.Second
+	c.fault.deadline = ok && time.Until(d) > 0 && time.Until(d) <= 10*time.Second
 	c.fault.detached = ctx.Err() == nil
 	fail := c.fault.stage == "begin"
 	if fail {
@@ -175,16 +175,16 @@ func (tx *t1HubTx) Rollback() error {
 
 func t1HubInterpose(t *testing.T, env *testhub.Env, stage, raw string) *t1HubFault {
 	t.Helper()
-	original := env.Hub.DB.DB
+	original := *env.Hub.DB
 	fault := &t1HubFault{stage: stage, raw: raw}
 	dsn := "file:" + filepath.Join(env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(t1HubConnector{driver: original.Driver(), dsn: dsn, fault: fault})
 	wrapped.SetMaxOpenConns(4)
-	t.Cleanup(func() { wrapped.Close(); env.Hub.DB.DB = original })
+	t.Cleanup(func() { wrapped.Close(); *env.Hub.DB = original })
 	if err := wrapped.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	env.Hub.DB.DB = wrapped
+	env.Hub.DB.DB, env.Hub.DB.Writer = wrapped, nil // writes go through it too
 	return fault
 }
 
@@ -326,7 +326,7 @@ func TestRouteAttemptTelemetryDeadlineAndNoRetry(t *testing.T) {
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 					if stage == "canceled_parent" || stage == "lock" {
-						cancel() // completed observation must use a detached context
+						cancel() // completed observation must use a detached context, for 1s more
 					}
 					var locker *sql.Conn
 					if stage == "lock" {

@@ -17,7 +17,9 @@ func retentionSlicePageReads(t *testing.T, h *hub.Hub) (hub.EventRetentionStatus
 	t.Helper()
 	previous := h.DB.Stats().MaxOpenConnections
 	h.DB.SetMaxOpenConns(1)
-	defer h.DB.SetMaxOpenConns(previous)
+	writer := h.DB.Writer
+	h.DB.Writer = nil // writes use that connection too
+	defer func() { h.DB.Writer = writer; h.DB.SetMaxOpenConns(previous) }()
 	pages := func(reset bool) int {
 		t.Helper()
 		conn, err := h.DB.Conn(context.Background())

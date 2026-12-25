@@ -431,6 +431,8 @@ func t1EventFault(t *testing.T, env *testhub.Env, operation string) *atomic.Int6
 	// idle fixture connections so the trigger cannot miss its scalar hook.
 	env.Hub.DB.SetMaxIdleConns(0)
 	env.Hub.DB.SetMaxIdleConns(4)
+	env.Hub.DB.Writer.SetMaxIdleConns(0)
+	env.Hub.DB.Writer.SetMaxIdleConns(1)
 	// The external scalar counter proves the failing telemetry statement was
 	// reached even though RAISE(ROLLBACK) undoes every database write.
 	if _, err := env.Hub.DB.Exec(`CREATE TRIGGER t1_event_failure BEFORE ` + operation + ` ON route_attempts BEGIN SELECT ` + fn + `(); SELECT RAISE(ROLLBACK,'synthetic telemetry failure'); END`); err != nil {

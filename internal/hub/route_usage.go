@@ -24,6 +24,15 @@ type RouteAttemptObservation struct {
 	CompletedAt               time.Time
 }
 
+const (
+	// statisticsWait is how long an observation may take to store. Most of that is
+	// the wait for its turn: writes start in order, so a shorter limit would drop
+	// every observation while the queue is longer than that.
+	statisticsWait = 10 * time.Second
+	// statisticsGrace is what is left of it once the hub stops.
+	statisticsGrace = time.Second
+)
+
 // NoteRouteAttempt is the best-effort boundary after authoritative settlement.
 // ctx is the attempt's: once a stop that is nearly over has ended it, nothing is
 // recorded.
@@ -43,8 +52,16 @@ func (h *Hub) NoteRouteAttempt(ctx context.Context, a RouteAttemptObservation) {
 	if class != "" {
 		row.ErrorClass = &class
 	}
-	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), statisticsWait)
 	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		if stopNearlyOver(ctx) {
+			cancel()
+			return
+		}
+		time.AfterFunc(statisticsGrace, cancel)
+	})
+	defer stop()
 	if err := store.InsertRouteAttempt(bounded, h.DB, row, h.Now()); err != nil {
 		stage := "normalize"
 		var failure *store.RouteAttemptWriteError

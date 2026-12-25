@@ -98,8 +98,8 @@ func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 		}
 	}
 	for range 50 { // the writers start in their own time
-		if n := env.Hub.DB.Stats().InUse; n > 1 {
-			t.Fatalf("%d connections in use, want the held one", n)
+		if n := env.Hub.DB.Stats().InUse; n > 0 {
+			t.Fatalf("%d of the connections for reads in use, want none", n)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -111,23 +111,17 @@ func TestWaitingRefusedLinkRowsShareATransaction(t *testing.T) {
 	env := testhub.Start(t)
 	ctx := context.Background()
 	var commits atomic.Int32
-	env.Hub.DB.SetMaxIdleConns(4) // keep every connection, and so its hook
-	conns := make([]*sql.Conn, 4)
-	for i := range conns {
-		var err error
-		if conns[i], err = env.Hub.DB.Conn(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := conns[i].Raw(func(c any) error {
-			c.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 { commits.Add(1); return 0 })
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	conn, err := env.Hub.DB.Writer.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, conn := range conns {
-		conn.Close()
+	if err := conn.Raw(func(c any) error {
+		c.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 { commits.Add(1); return 0 })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+	conn.Close()
 	release := holdWriter(t, env)
 	for range hub.DotLinkFailureBudget - 1 {
 		env.Hub.DotLinkFailed()
@@ -162,16 +156,16 @@ func TestFailedRefusedLinkWriteGivesUpOneRow(t *testing.T) {
 	}
 }
 
-// The hub's own workers can wait for the same write lock with all but one of
-// the pool's 4 connections. Refused codes leave that one to reads, also the
-// code that spends the budget and waits for its write.
+// Slow reads can have all but one of the 4 connections for reads. Refused codes
+// leave that one to the others, also the code that spends the budget and waits for
+// its write.
 func TestRefusedLinkCodesLeaveTheLastConnection(t *testing.T) {
 	for _, guesses := range []int{1, hub.DotLinkFailureBudget} {
 		t.Run(fmt.Sprint(guesses), func(t *testing.T) {
 			env := testhub.Start(t)
 			ctx := context.Background()
 			conns := make([]*sql.Conn, 4)
-			for i := range 2 {
+			for i := range 3 {
 				var err error
 				if conns[i], err = env.Hub.DB.Conn(ctx); err != nil {
 					t.Fatal(err)

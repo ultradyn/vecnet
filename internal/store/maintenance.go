@@ -14,7 +14,8 @@ import (
 
 // MaintenanceOptions bounds a cooperative slice. ReclaimPages=0 performs only
 // a PASSIVE checkpoint. Reclaim is independently opt-in and capped at 128 pages.
-// Target=0 uses 50ms, including connection acquisition and checkpoint time.
+// Target=0 uses 50ms, including connection acquisition and checkpoint time, but
+// not the wait for the slice's turn to write.
 // AvailableBytes overrides only the filesystem probe, for disposable fixtures.
 // It must report available bytes excluding reserved blocks.
 type MaintenanceOptions struct {
@@ -99,7 +100,8 @@ func lowHeadroom(s StorageStats, o MaintenanceOptions) bool {
 }
 
 // Maintain never runs a full VACUUM, converts NONE, evicts readers or requests
-// RESTART/TRUNCATE. A pinned reader or writer yields immediately. Vacuum runs
+// RESTART/TRUNCATE. It yields to a pinned reader or another process's writer
+// immediately, and to this process's writes after a second. Vacuum runs
 // one page at a time, checking capacity and time between statements. SQLite's
 // statement execution itself is not a hard real-time latency guarantee.
 func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r MaintenanceResult, err error) {
@@ -153,7 +155,7 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 			case errors.As(err, &coded) && (coded.Code()&255 == 5 || coded.Code()&255 == 6):
 				r.PausedReason = "lock_pressure"
 				err = nil
-			case ctx.Err() == nil && slice.Err() != nil:
+			case ctx.Err() == nil && slice.Err() == context.DeadlineExceeded:
 				r.PausedReason = "time_budget"
 				err = nil
 			default:
@@ -179,12 +181,19 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 		// Transactional probes are only for budgeting. Publish After once
 		// reclaim commits and a complete post-transaction sample is available.
 		r.After = StorageStats{}
-		// Every write of the hub goes before a slice of maintenance.
-		end, ok := db.TryWrite()
+		// Without the write lock. The slice goes on with the time it had left.
+		waiting := time.Now()
+		end, ok := db.TryWrite(ctx)
+		start = start.Add(time.Since(waiting))
 		if !ok {
-			r.PausedReason = "lock_pressure"
-			return r, nil
+			if err = ctx.Err(); err == nil {
+				r.PausedReason = "lock_pressure"
+			}
+			return r, err
 		}
+		var stop context.CancelFunc
+		slice, stop = context.WithDeadline(ctx, start.Add(o.Target))
+		defer stop()
 		end = sync.OnceFunc(end)
 		defer end() // after the rollback below
 		// Pin the writer lock across page accounting and reclaim. Concurrent

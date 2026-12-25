@@ -16,18 +16,23 @@ import (
 // for a lock that another process holds.
 const maxWriteWait = 10 * time.Second
 
+// maintenanceWait bounds how long a slice of maintenance waits for its turn. It
+// runs again at a later tick anyway.
+const maintenanceWait = time.Second
+
 // ErrBusy is a write that waited too long to start, behind this process's other
 // writes or for a lock that another process holds. Its transaction did not
 // start, so it stored nothing.
 var ErrBusy = errors.New("the database is busy")
 
-// gate gives this process's writes their turns, first come, first served. A
-// write that waits here has no connection, so reads keep the rest of the pool;
-// SQLite's own wait takes one, and serves whoever polls at the right moment. A
-// nil gate lets everyone through.
+// gate gives this process's writes their turns, first come, first served, and
+// with the turn the one connection for writes. SQLite's own wait takes a
+// connection for each write, and serves whoever polls at the right moment. A nil
+// gate lets everyone through.
 type gate struct {
-	turn chan struct{} // full while a write has the turn; blocked senders are served in order
-	wait time.Duration
+	turn    chan struct{} // full while a write has the turn; blocked senders are served in order
+	wait    time.Duration
+	tryWait time.Duration // the wait of TryWrite
 
 	mu      sync.Mutex // guards the rest
 	waiting int
@@ -38,7 +43,9 @@ type gate struct {
 	holder  string // with nesting, the goroutine that has the turn
 }
 
-func newGate() *gate { return &gate{turn: make(chan struct{}, 1), wait: maxWriteWait} }
+func newGate() *gate {
+	return &gate{turn: make(chan struct{}, 1), wait: maxWriteWait, tryWait: maintenanceWait}
+}
 
 // enter waits for the turn until ctx ends. leave gives it back.
 func (g *gate) enter(ctx context.Context) error {
@@ -120,16 +127,20 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 		return nil, nil, err
 	}
 	end = func() { cancel(nil); db.gate.leave() }
-	tx, err = db.BeginTx(starting, nil)
+	pool := db.Writer
+	if pool == nil {
+		pool = db.DB
+	}
+	tx, err = pool.BeginTx(starting, nil)
 	if !limit.Stop() {
 		cancel(ErrBusy) // the timer's own call may still be on its way
 	}
 	switch {
 	case context.Cause(starting) == ErrBusy:
 		if err == nil { // too late by a moment
-			_ = tx.Rollback()
+			db.rollback(tx)
 		}
-		err = fmt.Errorf("%w: waited %v, at last for the lock or a connection", ErrBusy, wait)
+		err = fmt.Errorf("%w: waited %v, at last for a lock that another process holds", ErrBusy, wait)
 	case sqliteBusy(err):
 		err = fmt.Errorf("%w: %w", ErrBusy, err)
 	}
@@ -139,6 +150,18 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 	}
 	db.gate.gotLock()
 	return tx, end, nil
+}
+
+// rollback returns once tx is over and its connection is free, so that whoever has
+// the next turn finds both the lock and the connection. When its context ends,
+// database/sql rolls tx back by itself and does not say when that is done.
+func (db *DB) rollback(tx *sql.Tx) {
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) || db.Writer == nil {
+		return
+	}
+	if conn, err := db.Writer.Conn(context.Background()); err == nil {
+		conn.Close()
+	}
 }
 
 func sqliteBusy(err error) bool {
@@ -160,21 +183,21 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (res s
 	return res, nil
 }
 
-// TryWrite takes the turn if no write has it or waits for it, for maintenance
-// that yields to every other write. The caller begins its own transaction,
-// without waiting for the lock, and calls end once that is over.
-func (db *DB) TryWrite() (end func(), ok bool) {
+// TryWrite waits for the turn like a write, but not for long, for maintenance: a
+// short slice of it delays the writes behind it by no more than itself, and if it
+// gave way to all of them, a busy hub would never get to it. The caller begins its
+// own transaction, without waiting for the lock, and calls end once that is over.
+func (db *DB) TryWrite(ctx context.Context) (end func(), ok bool) {
 	if db.gate == nil {
 		return func() {}, true
 	}
-	select {
-	case db.gate.turn <- struct{}{}:
-		db.gate.entered()
-		db.gate.gotLock()
-		return db.gate.leave, true
-	default:
+	ctx, cancel := context.WithTimeout(ctx, db.gate.tryWait)
+	defer cancel()
+	if db.gate.enter(ctx) != nil {
 		return nil, false
 	}
+	db.gate.gotLock()
+	return db.gate.leave, true
 }
 
 // WritesWaiting is how many writes wait for their turn. Tests order writes by it.

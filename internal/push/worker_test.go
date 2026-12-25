@@ -3,6 +3,7 @@ package push_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -1443,6 +1444,59 @@ func TestObservationDoesNotOutlastTheStop(t *testing.T) {
 			}
 			if reach != "reachable" {
 				t.Errorf("reachability after the stop = %q, want reachable", reach)
+			}
+		})
+	}
+}
+
+// Statistics wait for their turn as long as any write of the hub, but a stop ends
+// that wait: soon while it has time, at once when only outcomes have time left.
+// This runs in real time: the wait for a turn does not use the fake clock.
+func TestStatisticsWaitForTheirTurn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		left   time.Duration // of the stop that begins while they wait; 0 for none
+		within time.Duration // of the stop
+		want   int
+	}{
+		"a long queue":                         {want: 1},
+		"a stop begins":                        {left: time.Hour, within: 2500 * time.Millisecond},
+		"a stop begins, the drain took it all": {left: 2 * time.Second, within: 900 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, always(http.StatusOK))
+			d := f.claim(f.wake())
+			ctx, stop := context.WithCancelCause(f.ctx)
+			defer stop(nil)
+			held, let, wrote := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			go func() {
+				wrote <- f.env.Hub.DB.Tx(f.ctx, func(*sql.Tx) error { close(held); <-let; return nil })
+			}()
+			<-held
+			noted := make(chan struct{})
+			go func() {
+				defer close(noted)
+				f.env.Hub.NoteRouteAttempt(ctx, hub.RouteAttemptObservation{RouteID: d.RouteID, DeliveryID: d.DeliveryID,
+					Kind: hub.RouteKindHTTP, Attempted: true, HTTPStatus: http.StatusOK, CompletedAt: f.env.Now.Now()})
+			}()
+			if tc.left == 0 {
+				time.Sleep(1500 * time.Millisecond)
+				close(let)
+				<-noted
+			} else {
+				time.Sleep(200 * time.Millisecond)
+				start := time.Now()
+				stop(hub.StopCause{By: start.Add(tc.left)})
+				<-noted
+				if took := time.Since(start); took > tc.within {
+					t.Errorf("the statistics held up the stop for %v", took)
+				}
+				close(let)
+			}
+			if err := <-wrote; err != nil {
+				t.Fatal(err)
+			}
+			if n := len(t1PushRows(t, f)); n != tc.want {
+				t.Errorf("%d attempts recorded, want %d", n, tc.want)
 			}
 		})
 	}
