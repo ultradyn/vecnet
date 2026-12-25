@@ -13,12 +13,13 @@ const orphanHooks: SessionHooks = {
 // What stays until a person acts. The log names each such workspace once for each reason.
 const byHand: Record<string, string> = {
   temp_workspace_not_empty: 'temporary workspace is not empty and stays; look at what is in it as the launcher guide says, then remove it by hand when you no longer need that',
-  workspace_unverifiable: 'workspace could not be checked and stays; Git reported an error or a directory in it cannot be read; repair that, and the next look decides again',
+  workspace_unverifiable: 'workspace could not be checked and stays; Git reported an error or a directory in it cannot be read; repair that, and the next look decides again; if an earlier line says that it could not be removed, remove it by hand as the launcher guide says',
+  workspace_mismatch: 'workspace is not the directory below workspace_root that the launcher made, or core.worktree in its Git configuration names another one, and stays; look at what is in it as the launcher guide says, then remove it by hand when you no longer need that',
   removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
   mounted_directory: 'workspace has another file system or directory mounted in it and stays; unmount it, and the next look decides again',
   nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
   submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
-  files_hidden_from_status: 'workspace has changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',
+  files_hidden_from_status: 'workspace has new or changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',
 };
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {
   const report: SweepReport = {settled:[],workspacesRemoved:[],skipped:[]};
