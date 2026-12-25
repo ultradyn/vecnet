@@ -175,9 +175,12 @@ test('a failed Load more recovers without a thread event', async () => {
  });
 });
 
-// A hub's thread list: at most 200 rows a page, the cursor naming the last one.
+// A hub's thread list, last message first: at most 200 rows a page, the cursor
+// naming the last one. A thread the list did not start with is newer than all.
 function threadHub(n) {
  const hub = { ids: Array.from({ length: n }, (_, i) => 't' + i), calls: [] };
+ const start = new Map(hub.ids.map((id, i) => [id, new Date(Date.parse('2026-11-15T01:00:00Z') - i).toISOString()]));
+ const threadRow = id => ({ ...rowOf(id), last_message_at: start.get(id) || '2026-11-15T01:00:01.000Z' });
  hub.threads = async q => {
   hub.calls.push(q);
   const from = q.cursor ? hub.ids.indexOf(q.cursor) + 1 : 0, ids = hub.ids.slice(from, from + Math.min(200, q.limit));
@@ -185,6 +188,7 @@ function threadHub(n) {
  };
  return hub;
 }
+const rowOf = id => threadRow(id);
 const loadTo = async (list, n) => { await list.load({}); while (list.state().rows.length < n) await list.more(); };
 
 test('a refresh keeps more than 200 loaded threads and swaps them in one step', async () => {
@@ -199,6 +203,25 @@ test('a refresh keeps more than 200 loaded threads and swaps them in one step', 
  hub.ids.length = 210; await list.refresh();
  assert.equal(list.state().rows.length, 210); assert.equal(list.state().next, null, 'stops where the list ends');
  list.close();
+});
+test('a thread that moves up between two pages of a refresh keeps its row', async () => {
+ for (const moved of ['t240', 't249']) {
+  const hub = threadHub(310), page = hub.threads, list = createThreadList(hub, 'me');
+  await loadTo(list, 250); hub.calls.length = 0;
+  hub.threads = async q => { const r = await page(q); if (hub.calls.length === 1) hub.ids = [moved, ...hub.ids.filter(id => id !== moved)]; return r; };
+  await list.refresh();
+  const ids = list.state().rows.map(r => r.thread.thread_id);
+  assert.equal(ids[0], moved); assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(Array.from({ length: 250 }, (_, i) => 't' + i).filter(id => !ids.includes(id)), []);
+  assert.deepEqual(hub.calls.map(q => [q.limit, q.cursor]), [[200, undefined], [50, 't199'], [200, undefined]]);
+  // Nothing moves: no third read, also when a new thread pushes the last one out.
+  hub.calls.length = 0; hub.threads = page; hub.ids.unshift('new'); await list.refresh();
+  assert.equal(hub.calls.length, 2); assert.equal(list.state().rows[0].thread.thread_id, 'new');
+  // One that is gone costs one more read, not a row that comes back.
+  hub.calls.length = 0; hub.ids = hub.ids.filter(id => id !== 't100'); await list.refresh();
+  assert.equal(hub.calls.length, 3); assert.equal(list.state().rows.some(r => r.thread.thread_id === 't100'), false);
+  list.close();
+ }
 });
 test('a refresh that fails or is replaced part way leaves the rows alone', async () => {
  const hub = threadHub(310), list = createThreadList(hub, 'me'), page = hub.threads;
