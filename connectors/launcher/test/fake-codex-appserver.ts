@@ -8,7 +8,7 @@ import type { Clock } from '../../hub-client/src/ports.ts';
 type Params = Record<string, unknown>;
 type ThreadInput = { id: string; status: unknown; activeTurnId?: string; approvalPolicy?: string; approvalsReviewer?: string; source?: string };
 type Item = { id: string; type: 'userMessage' | 'commandExecution'; clientId?: string; content: unknown };
-type Turn = { id: string; status: string; items: Item[]; error: null | { message: string; codexErrorInfo?: unknown } };
+type Turn = { id: string; status: string; items: Item[]; error: null | { message: string; codexErrorInfo?: unknown }; completedAt?: number };
 type Thread = ThreadInput & { turns: Turn[]; members: Set<number>; other: number; unload?: { cancel(): void } };
 type Peer = { id: number; socket: Socket; optOuts: string[]; send(value: unknown): void };
 export interface FakeCodex {
@@ -302,7 +302,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
       if (!turn) throw new Error('no fake turn to fail');
       const error = { message: 'fake failure', codexErrorInfo };
       if (limits !== undefined) subscribers(threadId, 'account/rateLimits/updated', { rateLimits: limits });
-      Object.assign(turn, { status: 'failed', error }); t.activeTurnId = undefined;
+      Object.assign(turn, { status: 'failed', error, completedAt: clock.now() / 1000 }); t.activeTurnId = undefined;
       status(t, { type: 'systemError' });
       subscribers(threadId, 'error', { threadId, turnId: turn.id, error, willRetry: false });
       subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });

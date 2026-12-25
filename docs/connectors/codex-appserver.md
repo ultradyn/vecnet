@@ -58,10 +58,28 @@ is `delivery_unresolved` until it works.
 
 ### After a failed turn
 
-Codex keeps a thread in `systemError` after a turn that ended with an error, such as
-a usage limit, a lost connection or a policy refusal, until another turn starts. The
-status is then `system_error`, and wakes wait until a person starts a turn. A hub
-that does not know `system_error` is told `not_loaded` instead.
+Codex keeps a thread in `systemError` after a turn that ended with an error, until
+another turn starts. The status is then `system_error`, and `codex status` shows the
+error kind and the next try. A hub that does not know `system_error` is told
+`not_loaded` instead.
+
+If messages wait, the connector starts a turn itself only after an error that is
+known to be temporary. It reads the kind from the failed turn's `codexErrorInfo`,
+never from the error text:
+
+| Error kind | Next try |
+|---|---|
+| `serverOverloaded` | After 1, 5, 15, 30 and then every 60 minutes |
+| `responseStreamDisconnected`, `responseStreamConnectionFailed` without an HTTP status or with 5xx | The same |
+| `httpConnectionFailed` with 5xx | The same |
+| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named that time, but not before the delay above |
+| Everything else, such as a policy refusal, `other` or no kind | Never: a person must start a turn in the thread |
+
+Each delay allows one wake. The delays start again after a turn that a person starts
+or that ends well. The connector remembers them across a restart, and a failed turn
+still counts after Codex has loaded the thread again. Codex reports some lost
+connections as `other`, which it also uses for refusals, so those wait for a person.
+Messages that Codex had already recorded in the failed turn are not sent again.
 
 ### Hub errors and identity changes
 

@@ -15,7 +15,7 @@ import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '.
 import { createWatchPool, spawnWatchChild } from '../delivery/watch-pool.ts';
 import type { WatchPool, WatchRequest } from '../delivery/watch-pool.ts';
 import type { RuntimeSnapshot } from './runtime-status.ts';
-import { buildThreadResume, buildThreadUnsubscribe, buildTurnStart, buildTurnSteer, buildTurnsPage, mapStatus, parseResumePolicy } from './protocol.ts';
+import { buildThreadResume, buildThreadUnsubscribe, buildTurnStart, buildTurnSteer, buildTurnsPage, mapStatus, parseLimitReset, parseResumePolicy, parseTurnFailure } from './protocol.ts';
 
 export interface Binding {
   configPath?: string; generation?: string;
@@ -30,7 +30,8 @@ export type InflightRow = {
   threadId: string; key: string; claim: string; deliveries: string[]; method: 'turn/start' | 'turn/steer';
   attemptTurnId: string | null; priorTurnId: string | null; acceptedAt: number | null; state: 'sending' | 'pending' | 'unresolved';
 };
-export type Liveness = { live: true } | { live: false; reason: DormantReason };
+/** `error` and `retry_at` belong to system_error: Codex's error kind and vecnet's next try. */
+export type Liveness = { live: true } | { live: false; reason: DormantReason; error?: string; retry_at?: string };
 export interface EngineDeps {
   clock: Clock; log: Log; kv: KeyValue; vecnetBin: string; env: Record<string, string>;
   openRpc: typeof openCodexRpc; euid: number; debounceMs?: number; minGapMs?: number;
@@ -49,12 +50,17 @@ export function vecnetConfigPath(env: Record<string, string | undefined>): strin
 }
 type RecordValue = Record<string, any>;
 type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
+/** The newest turn, which failed. `step` counts the wakes since it began to fail, and
+ * `key` is the last of them. Without `retryAt` only a person starts the next turn. */
+type FailedTurn = { turnId: string; kind?: string; step: number; key?: string; retryAt?: number };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000;
+const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 60_000;
 /** Codex's own code for "Server overloaded; retry later." */
 const overloaded = -32001;
 /** Another client has the thread loaded. An error does not say who loaded it. */
 const shownLoaded = (s: ReturnType<typeof mapStatus>) => s !== 'not_loaded' && s !== 'unknown' && s !== 'system_error';
+const isActive = (s: ReturnType<typeof mapStatus>) => s === 'turn_running' || s === 'waiting_approval' || s === 'waiting_input';
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
 /** Go could not settle a receipt. The proof is kept, with a retry of its own. */
@@ -115,6 +121,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const receipts = new Set<string>(), waitingRetry = new Map<string, Batch>(), waitForIdle = new Set<string>();
   const blockedRequests = new Map<string | number, { method: string; at: number; logged: boolean }>();
   let waitingSince: number | undefined, blockedLogged = false, rejectedKey: string | undefined;
+  // One record for each thread: a restart must not begin the delays again.
+  const failedKey = 'failed_turn:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
+  let failed: FailedTurn | undefined, failedRetry: { cancel(): void } | undefined, lookForFailure = false;
+  let turnEpoch = 0, limitReset: number | undefined;
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -228,6 +238,56 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (settlementProofs.delete(r.key)) settlementRetryIndex = 0;
     if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; }
   }
+  /** The status as delivery sees it. A failed turn holds the thread while it is the
+   * newest one, also when Codex has loaded the thread again and calls it idle.
+   * Once its retry is due, the thread counts as idle. */
+  function phase(): ReturnType<typeof mapStatus> {
+    const s = mapStatus(status);
+    if (!failed || (s !== 'idle' && s !== 'system_error')) return s;
+    return failed.retryAt !== undefined && clock.now() >= failed.retryAt ? 'idle' : 'system_error';
+  }
+  function forgetFailure() { failed = undefined; failedRetry?.cancel(); failedRetry = undefined; }
+  function setFailure(next: FailedTurn) {
+    forgetFailure(); failed = next;
+    const { kind: _, ...saved } = next; kv.set(failedKey, JSON.stringify(saved));
+    if (phase() === 'idle') arm(0); else scheduleFailedRetry();
+  }
+  /** In steps of a minute, because timers can stand still while a machine sleeps. */
+  function scheduleFailedRetry() {
+    if (!running || failedRetry || failed?.retryAt === undefined || clock.now() >= failed.retryAt) return;
+    failedRetry = clock.timer(Math.min(failed.retryAt - clock.now(), 60_000), () => {
+      failedRetry = undefined;
+      if (phase() === 'system_error') scheduleFailedRetry(); else arm(0);
+    });
+  }
+  function savedFailure(): FailedTurn | undefined {
+    try {
+      const r = obj(JSON.parse(kv.get(failedKey) ?? 'null'));
+      if (typeof r.turnId === 'string' && Number.isInteger(r.step) && r.step >= 0 && (r.key === undefined || typeof r.key === 'string') &&
+        (r.retryAt === undefined || Number.isFinite(r.retryAt))) return r as FailedTurn;
+    } catch { /* As if there were none. */ }
+    return undefined;
+  }
+  /** The newest turn of the history decides whether, and when, vecnet starts another. */
+  function observeTurn(turn: RecordValue | undefined) {
+    const failure = parseTurnFailure(turn);
+    if (!turn || !failure) {
+      const held = failed !== undefined; forgetFailure();
+      if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
+      if (held) arm(0);
+      return;
+    }
+    const turnId = String(turn.id), { kind, retry } = failure;
+    if (failed?.turnId === turnId && failed.kind === kind) { scheduleFailedRetry(); return; }
+    const saved = savedFailure(), known = saved?.turnId === turnId;
+    // A turn that began with vecnet's last wake goes on with the delays.
+    const step = saved && (known || (saved.key !== undefined && holds(turn, saved.key))) ? saved.step : 0;
+    const now = clock.now(), delayed = Math.min(turnTime(turn.completedAt) ?? now, now) + failureDelay(step);
+    const retryAt = retry === 'never' ? undefined : known && saved.retryAt !== undefined ? saved.retryAt
+      : retry === 'delay' ? delayed : limitReset === undefined ? undefined : Math.max(limitReset, delayed);
+    if (!known) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
+    setFailure({ turnId, step, ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
+  }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';
     if (identityChanged) return 'identity_changed';
@@ -242,7 +302,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (archived) return 'archived';
     if (overLimit) return 'over_limit';
     if (policyDenied) return 'approval_policy';
-    const s = mapStatus(status);
+    const s = phase();
     if (cold || s === 'not_loaded' || s === 'unknown' || !running || !rpc) return 'not_loaded';
     if (s === 'system_error') return s;
     if (s === 'idle' && b.idleDormantMs !== undefined && clock.now() - lastActivity >= b.idleDormantMs) return 'idle_stale';
@@ -252,7 +312,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (requireSubscription && settlementProofs.size && settlementRetryIndex > 2) return 'delivery_unresolved';
     return undefined;
   }
-  function liveness(): Liveness { const r = reason(); return r ? { live: false, reason: r } : { live: true }; }
+  function liveness(): Liveness {
+    const r = reason();
+    if (!r) return { live: true };
+    return { live: false, reason: r, ...(r === 'system_error' && failed?.kind ? { error: failed.kind } : {}),
+      ...(r === 'system_error' && failed?.retryAt !== undefined ? { retry_at: new Date(failed.retryAt).toISOString() } : {}) };
+  }
   function runtimeStatus(): RuntimeSnapshot {
     const version = serverVersion;
     const snapshot = (state: RuntimeSnapshot['state'], delivery: RuntimeSnapshot['delivery'], why?: string): RuntimeSnapshot =>
@@ -327,11 +392,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   /** Whoever turns a push away, or gives up work that was to end in one, must
    * leave something that tries again. Without a subscription that is the next one.
-   * A prompt that is answered changes the status, and an unresolved row has a retry
-   * of its own. Any other reason is newer than the last reconcile() and can end
+   * A prompt that is answered changes the status, and an unresolved row and a failed
+   * turn have a retry of their own. Any other reason is newer than the last reconcile() and can end
    * before the next one sees it, as when an expired binding is renewed. */
   function pushLater(why = reason()) {
-    if (attached && why !== 'waiting_approval' && why !== 'waiting_input' && why !== 'delivery_unresolved') scheduleDeliveryRetry();
+    if (attached && why !== 'waiting_approval' && why !== 'waiting_input' && why !== 'system_error' && why !== 'delivery_unresolved') scheduleDeliveryRetry();
   }
   async function releaseUnsentClaim(claim: string) {
     try { await release(claim); kv.delete('claiming:' + claim); return true; }
@@ -455,7 +520,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           const read = await call('thread/read', { threadId: b.threadId });
           if (closedEpoch !== epoch || rejectedResume) return;
           const next = obj(read.thread).status, s = mapStatus(next);
-          if (shownLoaded(s)) cold = false;
+          // After a turn of another client, its error is as good as idle.
+          if (shownLoaded(s) || (s === 'system_error' && independentResumeActivity)) cold = false;
           updateStatus(next); archived = obj(read.thread).archived === true;
           await reconcile(); arm(0);
         } catch { scheduleWarmCheck(1000); }
@@ -468,6 +534,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
+    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); }
+    if (s === 'system_error' && before !== s) lookForFailure = true;
     if (s === 'not_loaded') {
       closedEpoch++; attached = false; independentResumeActivity = false;
       if (!attaching) rejectedResume = false;
@@ -475,7 +543,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // Retain independent activity through the entire resume guard, including
     // after unsubscribe. A delayed startup must not erase this evidence, and
     // a cold resume's own idle broadcast must never supply it.
-    if (s === 'turn_running' || s === 'waiting_approval' || s === 'waiting_input') independentResumeActivity = true;
+    if (isActive(s)) independentResumeActivity = true;
     if (!attaching && shownLoaded(s)) {
       // A later external unload/load cycle invalidates the old policy verdict.
       // Resume still checks the current policy before allowing any delivery.
@@ -483,7 +551,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // A cold resume can emit its own idle broadcast even after the guard.
       // Active status (including waiting flags), or turn/started mapped to
       // active, proves independent activity and permits a fresh warm attach.
-      if (s === 'turn_running' || s === 'waiting_approval' || s === 'waiting_input') rejectedResume = false;
+      if (isActive(s)) rejectedResume = false;
       if (!rejectedResume) {
         if (clock.now() - resumeAt > 2000) cold = false;
         else if (cold) scheduleWarmCheck();
@@ -600,6 +668,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       return;
     }
     if (method === 'serverRequest/resolved') blockedRequests.delete(p.requestId);
+    // It names no thread, and comes just before the error that it explains.
+    if (method === 'account/rateLimits/updated') { limitReset = parseLimitReset(p); return; }
     if (p.threadId !== b.threadId && obj(p.thread).id !== b.threadId) return;
     if (method === 'thread/status/changed') updateStatus(p.status);
     if (method === 'thread/closed') { updateStatus({ type: 'notLoaded' }); cold = true; }
@@ -632,7 +702,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         }
       }
     }
-    if (method === 'turn/completed') { completionScans = 0; recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
+    if (method === 'turn/completed') { completionScans = 0; lookForFailure = true; recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
     enqueue(reconcile);
   }
   async function reconcile(allowLoad = true) {
@@ -656,11 +726,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       }
       r = reason(false);
     }
-    if (r && r !== 'waiting_approval' && r !== 'waiting_input') { await unsubscribe(); return; }
+    if (r && r !== 'waiting_approval' && r !== 'waiting_input' && r !== 'system_error') { await unsubscribe(); return; }
+    if (lookForFailure && r === 'system_error') {
+      try { await latest(); lookForFailure = false; }
+      catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
+    }
     if (!attached) {
       if (!allowLoad) return;
       const s = mapStatus(status);
-      if (!['idle', 'turn_running', 'waiting_approval', 'waiting_input'].includes(s)) return;
+      if (!isActive(s) && s !== 'idle' && s !== 'system_error') return;
       const epoch = closedEpoch; attaching = true; independentResumeActivity = false;
       try {
         const result = await call('thread/resume', buildThreadResume(b.threadId));
@@ -697,9 +771,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
   }
   async function latest(): Promise<RecordValue | undefined> {
-    const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
-    return Array.isArray(result.data) ? result.data[0] : undefined;
+    const epoch = turnEpoch, result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
+    if (epoch !== turnEpoch) return latest(); // Another turn began, and this answer may not have it.
+    if (!Array.isArray(result.data)) return undefined;
+    observeTurn(result.data[0]); return result.data[0];
   }
+  const turnTime = (at: unknown): number | undefined => {
+    const ms = typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : NaN;
+    return Number.isFinite(ms) ? ms : undefined;
+  };
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
   const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
     if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
@@ -777,9 +857,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const read = await call('thread/read', { threadId: b.threadId });
       updateStatus(obj(read.thread).status); archived = obj(read.thread).archived === true;
       const turn = await latest();
-      const at = turn?.completedAt ?? turn?.startedAt;
-      if (typeof at === 'number' && Number.isFinite(at)) lastActivity = at * 1000;
-      else if (typeof at === 'string' && Number.isFinite(Date.parse(at))) lastActivity = Date.parse(at);
+      lastActivity = turnTime(turn?.completedAt ?? turn?.startedAt) ?? lastActivity;
       await reconcile();
       if (rootVerified) await recover();
       await verifyWatch();
@@ -835,9 +913,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
         await releaseInflight(r); scheduleDeliveryRetry(); return;
       }
+      const waited = failed;
       try {
         write(r); lastPush = clock.now();
-        const found = receipts.has(r.key), result = found ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
+        const found = receipts.has(r.key);
+        // The wake uses up its delay first, so that no crash and no lost answer can
+        // bring a second one.
+        if (waited && !found && r.method === 'turn/start') setFailure({ ...waited, key: r.key, step: waited.step + 1, retryAt: clock.now() + failureDelay(waited.step + 1) });
+        const result = found ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
         r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
@@ -883,12 +966,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           cold = true; status = { type: 'notLoaded' }; closedEpoch++;
           await unsubscribe(); await releaseInflight(r); return;
         }
-        if (!fallback && /additionalContext/.test(e.message)) { fallback = true; continue; }
+        if (!fallback && /additionalContext/.test(e.message)) {
+          fallback = true; if (waited && failed) setFailure(waited); // This wake is still to come.
+          continue;
+        }
         if (e.code !== overloaded) rejectedKey = r.key;
         await releaseInflight(r);
         // Other codes can be permanent, such as a policy refusal. Try three
         // more times, then wait for an event instead of repeating it forever.
-        if (e.code !== overloaded && ++rejections > 3) {
+        if (e.code !== overloaded && !failed && ++rejections > 3) {
           if (rejections === 4) log.warn('codex_send_rejected', { threadId: b.threadId, code: e.code });
           return;
         }
@@ -913,7 +999,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     for (const r of rows()) {
       const batch = waitingRetry.get(r.key);
       if (batch) {
-        const state = mapStatus(status);
+        const state = phase();
         if (waitForIdle.has(r.key) && state !== 'idle') return;
         let turn: RecordValue | undefined;
         try { turn = await latest(); }
@@ -935,7 +1021,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       }
     }
     if (rows().some(r => r.state !== 'pending')) return;
-    const s = mapStatus(status);
+    const s = phase();
     if (s !== 'idle' && s !== 'turn_running') return;
     const action = s === 'idle' ? 'start' : 'steer';
     const priorities = (['wake', 'wake_idle'] as const).filter(p => planInput(p, s, { steer: true, queue: 'launcher' }) === action);
@@ -1084,7 +1170,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function heartbeat() {
     minute = clock.timer(60_000, () => {
-      resumeWatch();
+      resumeWatch(); lookForFailure ||= !failed;
       enqueue(async () => {
         try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); }
         finally { if (running) heartbeat(); }
@@ -1101,7 +1187,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
-      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel();
+      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
       cancelCompletionRecovery();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.
