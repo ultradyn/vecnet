@@ -256,8 +256,8 @@ export default definePlugin<CodexConfig>({
       /** The files of each change that Codex announced, until its turn ends. Its
        * approval request does not name them, also not when it is replayed. */
       private changes = new Map<string, Obj[]>();
-      /** Each ends the wait of one turns() loop. */
-      private wakes = new Set<() => void>();
+      /** Each ends the wait of one turns() loop: a turn completed, or the connection was lost. */
+      private wakes = new Set<(why: 'news' | 'lost') => void>();
       private closed = new AbortController();
       constructor(o: Owned, hooks: SessionHooks) { this.o = o; this.ref = ref(o); this.hooks = hooks; this.subscribedTo = undefined; }
       /** Subscribes on r, unless Codex already did at the start of the thread, and
@@ -280,10 +280,10 @@ export default definePlugin<CodexConfig>({
       }
       async checkAttached() { if (!this.o.parked) await this.ensure(); }
       state(): SessionState { return this.current; }
-      disconnected() { for (const c of this.pending.values()) c.abort(); this.pending.clear(); this.subscribedTo = undefined; this.verified = false; this.wake(); }
+      disconnected() { for (const c of this.pending.values()) c.abort(); this.pending.clear(); this.subscribedTo = undefined; this.verified = false; this.wake('lost'); }
       /** Ends the reads of a settled session, also while they wait for their turn. */
       close() { this.closed.abort(); handles.delete(this.ref.id); }
-      private wake() { for (const fn of this.wakes) fn(); }
+      private wake(why: 'news' | 'lost') { for (const fn of this.wakes) fn(why); }
       private forgetChanges(drop: (turnId: string) => boolean) { for (const key of this.changes.keys()) if (drop(key.slice(0, key.indexOf(':')))) this.changes.delete(key); }
       update(t: Obj) {
         const s = obj(t.status);
@@ -301,7 +301,7 @@ export default definePlugin<CodexConfig>({
         if (method === 'item/started' && item.type === 'fileChange' && typeof item.id === 'string' && Array.isArray(item.changes)) this.changes.set(String(p.turnId) + ':' + item.id, item.changes);
         if (method === 'thread/status/changed') this.update({ status: p.status });
         if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
-        if (method === 'turn/completed') { this.activeTurn = undefined; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake(); }
+        if (method === 'turn/completed') { this.activeTurn = undefined; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
       }
       private async ensure(unpark = true) {
         if (this.o.parked && !unpark) return;
@@ -469,13 +469,19 @@ export default definePlugin<CodexConfig>({
         }
         // A completion or a lost connection ends the wait. The interval is for a
         // notice that never came: a parked session gets none.
-        const interval = config.poll_ms ?? 10_000, stop = signal ? AbortSignal.any([signal, this.closed.signal]) : this.closed.signal;
-        let news = new AbortController();
-        const wake = () => news.abort();
-        this.wakes.add(wake); signal?.addEventListener('abort', wake);
+        const interval = config.poll_ms ?? 10_000, soon = Math.min(1000, interval);
+        const stop = signal ? AbortSignal.any([signal, this.closed.signal]) : this.closed.signal;
+        let wait = new AbortController(), news = false, lost = false;
+        const wake = (why: 'news' | 'lost') => { if (why === 'news') news = true; else if (lost) return; else lost = true; wait.abort(); };
+        const end = () => wait.abort();
+        const sleep = async (ms: number) => {
+          try { await ctx.sleep(ms, wait.signal); }
+          catch { if (!wait.signal.aborted) throw new Error('Codex polling interrupted'); }
+        };
+        this.wakes.add(wake); stop.addEventListener('abort', end);
         try {
-          for (let woken = false; !signal?.aborted && !this.o.settled; woken = news.signal.aborted) {
-            news = new AbortController(); // Before the read: a notice during it counts.
+          for (let woken = false, retry = soon; !stop.aborted && !this.o.settled;) {
+            wait = new AbortController(); news = lost = false; // Before the read: a notice during it counts.
             await this.ensure(false);
             const finished = await finishedTurns(this.ref.id, stop, last).catch(e => { if (stop.aborted) return; throw e; });
             if (!finished) return;
@@ -488,11 +494,18 @@ export default definePlugin<CodexConfig>({
                 consumed: turn.inputs.flatMap(id => JSON.parse(ctx.store.get('consumed:' + id) ?? '[]') as string[]) } };
             }
             if (finished.more) continue;
+            const looked = ctx.now().getTime();
             // The notice can come before the history shows its turn: look again soon.
-            try { await ctx.sleep(woken ? Math.min(1000, interval) : interval, news.signal); }
-            catch { if (signal?.aborted) return; if (!news.signal.aborted) throw new Error('Codex polling interrupted'); }
+            await sleep(woken ? soon : interval);
+            woken = news || lost;
+            if (!lost || news) { retry = soon; continue; }
+            // A connection that is lost behind each read must not make this loop spin.
+            wait = new AbortController(); if (stop.aborted) return;
+            const left = Math.min(retry, retry - (ctx.now().getTime() - looked));
+            if (left > 0) await sleep(left);
+            retry = Math.min(retry * 2, interval);
           }
-        } finally { this.wakes.delete(wake); signal?.removeEventListener('abort', wake); }
+        } finally { this.wakes.delete(wake); stop.removeEventListener('abort', end); }
       }
       async interrupt(_reason: string) {
         const active = await activeTurn(this.ref.id);

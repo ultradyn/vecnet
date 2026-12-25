@@ -527,9 +527,25 @@ test('a completion during the history read is not lost', { ...timeout, skip: pro
 test('a lost connection ends the wait, so that the session subscribes again at once', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await sleepingStream(t), asleep = s.asleep(), pending = s.turns.next(); await asleep;
   s.f.daemon.threads.get(s.handle.ref.id)!.turns[0].status = 'completed'; s.turn.items.push(final('missed notice'));
-  s.f.daemon.disconnect();
+  s.f.clock.advance(1000); s.f.daemon.disconnect();
   assert.deepEqual(texts([(await pending).value!]), ['missed notice']);
   assert.equal(s.f.methods('thread/resume').length, 1);
+});
+
+test('a connection that is lost behind each history read is not opened again and again', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await sleepingStream(t), asleep = s.asleep(), pending = s.turns.next(); await asleep;
+  const lose = async () => { const again = s.asleep(); s.f.daemon.disconnect(); await again; return s.sleeps.at(-1)!; };
+  const pass = async (ms: number) => { const again = s.asleep(); s.f.clock.advance(ms); await again; };
+  for (const wait of [1000, 2000, 4000, 8000, 10_000, 10_000]) {
+    assert.equal(await lose(), wait); const count = s.f.daemon.connections();
+    s.f.clock.advance(wait - 1); await settle(10); assert.equal(s.f.daemon.connections(), count);
+    await pass(1); assert.equal(s.f.daemon.connections(), count + 1);
+  }
+  // One wait without a loss, and the next loss is waited out for 1 s again.
+  await pass(1000); assert.equal(await lose(), 1000);
+  // A completion ends this wait too, once something else has connected.
+  await s.handle.activity(); s.f.daemon.complete(s.turn.id, [final('no wait')]);
+  assert.deepEqual(texts([(await pending).value!]), ['no wait']);
 });
 
 test('restart and reconnect resume owned threads without overriding model or permissions', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
