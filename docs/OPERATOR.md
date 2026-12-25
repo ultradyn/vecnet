@@ -381,15 +381,18 @@ Clicking **Update & restart** and then **Confirm** sends `POST /v1/admin/update`
 - **What the job installs.** The job reads npm again and continues only while npm still names that same version `latest`. It redoes the checks above, then runs:
 
 ```sh
+<prefix>/bin/npm cache add --registry=https://registry.npmjs.org/ --strict-ssl=true --loglevel=error vecnet@<version>
 <prefix>/bin/npm install --global --prefix <prefix> --registry=https://registry.npmjs.org/ --strict-ssl=true --ignore-scripts --no-audit --no-fund --loglevel=error vecnet@<version>
 ```
+
+The first command only downloads: npm moves the old package away before it downloads the new one, so an interruption during a slow download would leave no working package. If it fails, the second one still runs.
 
 npm runs:
 
 - from `/`, without a shell, in its own process group;
 - pinned to the registry the hub checked (`--registry` overrides any `.npmrc` registry setting) with TLS verification forced on;
 - with a minimal environment that excludes every `VECNET_*` variable;
-- with a 10-minute limit. On timeout, or if the hub is stopped meanwhile, the whole process group gets SIGTERM, then SIGKILL 5 s later if it is still running. An interrupted npm can leave the package half replaced: reinstall the version named in the log (`reinstall=`) before restarting.
+- with a 10-minute limit for both commands together. On timeout, or if the hub is stopped meanwhile, the whole process group gets SIGTERM, then SIGKILL 5 s later if it is still running. An interrupted npm can leave the package half replaced: reinstall the version named in the log (`reinstall=`) before restarting. If npm then reports `ENOTEMPTY`, see [below](#recover-an-interrupted-npm-install).
 
 The hub logs at most the last 4 KiB of npm's output.
 
@@ -404,6 +407,15 @@ Only after that does the hub restart. It drains the same way as for a signal: it
 The card reports progress (checking, installing, verifying, restarting). It then watches for up to 2 minutes: **Restarting into 0.2.7…** while the hub is away, **Updated to 0.2.7** once the new process answers, or **Update not confirmed** if the new version has not answered by then. An open page keeps running the scripts it was loaded with: the version line at the foot of the sidebar changes to the new version and offers **Reload to use the new version**. The page never reloads by itself, and it asks first if Settings has unsaved changes or a message, reply or file is not sent yet. If npm fails or times out, or the result fails verification, the job ends **failed** and nothing restarts. The hub keeps running the old version, and the message says how to reinstall. Details are in the hub log.
 
 **No fallback copy.** npm replaces the package in place, and the hub keeps no copy of the previous binary. If verification fails after npm has already replaced the files, the running hub is unaffected, but its next start runs whatever npm left. Reinstall the version named in the message (`npm install -g vecnet@<version>`), or the previous one, before restarting. If this machine also runs vecnet's managed delivery runtime, going back to an older version needs `vecnet repair` as well: automatic maintenance only moves to newer releases.
+
+#### Recover an interrupted npm install
+
+When npm is killed while it replaces the package, by the hub, by a second Ctrl-C or by a power loss, it can leave the previous version as `.vecnet-<random>` beside a partial `vecnet`. Every later `npm install -g` and `npm uninstall -g` of the package then fails with `ENOTEMPTY`. `npm root -g` prints the folder that holds both.
+
+- To reinstall, delete `.vecnet-*` from that folder and run `npm install -g vecnet@<version>` again.
+- If the registry cannot be reached, do not delete it: it is the previous version, complete. Delete the partial `vecnet` folder and rename `.vecnet-<random>` to `vecnet`. On Linux, also rename `.vecnet-<random>` and `.vecnet-hub-<random>` in `<prefix>/bin` to `vecnet` and `vecnet-hub`.
+
+vecnet never deletes these folders itself, because one of them can be the only complete copy.
 
 ## Hub notices
 
