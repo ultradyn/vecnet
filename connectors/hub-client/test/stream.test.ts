@@ -127,6 +127,34 @@ test('401 stops without retrying', async () => {
   for(const status of [401,403] as const){const h=harness([new Response(null,{status})]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'auth',status});assert.equal(h.requests.length,1);assert.deepEqual(h.waits,[]);}
 });
 test('204 stops', async () => {const h=harness([new Response(null,{status:204})]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'disabled'});assert.equal(h.requests.length,1);});
+const refusal = (status: number, code: string, headers: Record<string,string> = {}) => new Response(JSON.stringify({error:{code,message:'server text',details:{new_url:'https://elsewhere.invalid'}}}),{status,headers:{'Content-Type':'application/json',...headers}});
+test('410 stops with reason moved, without following the address in the answer', async () => {
+  for(const body of [refusal(410,'hub_moved'),new Response(null,{status:410})]){
+    const h=harness([body]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'moved',status:410});
+    assert.equal(h.requests.length,1);assert.deepEqual(h.waits,[]);assert.ok(!h.log.text().includes('elsewhere'));
+  }
+});
+test('other refusals are logged once for each outage, with status and code and no server text', async () => {
+  const h=harness([refusal(404,'not_found'),refusal(503,'unavailable'),frame('e1.1'),refusal(400,'invalid_cursor'),refusal(400,'invalid_cursor')]);
+  const run=h.stream.run(async()=>{},h.abort.signal);
+  for(let n=1;n<=5;n++)await h.retry(n);
+  assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:404,code:'not_found'}},{level:'warn',msg:'Event stream refused',meta:{status:400,code:'invalid_cursor'}}]);
+  h.abort.abort();await run;
+});
+test('a 409 that names no cursor is logged once, whatever its body', async () => {
+  const h=harness([refusal(409,'conflict'),new Response('<html>',{status:409}),refusal(409,'conflict')]);const run=h.stream.run(async()=>{},h.abort.signal);
+  for(let n=1;n<=3;n++)await h.retry(n);
+  assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:409,code:'conflict'}}]);
+  h.abort.abort();await run;
+});
+test('a refusal whose code is missing or is not a code is logged by its status only', async () => {
+  for(const [body,type] of [['<html>secret page</html>','text/html'],[JSON.stringify({error:{code:'Secret text https://elsewhere.invalid'}}),'application/json'],[JSON.stringify({error:{code:7}}),'application/json'],['null','application/json']] as const){
+    const h=harness([new Response(body,{status:502,headers:{'Content-Type':type}})]);const run=h.stream.run(async()=>{},h.abort.signal);
+    await until(()=>h.waits.length===1);
+    assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:502,code:'unknown'}}]);
+    h.abort.abort();await run;
+  }
+});
 const purged = () => new Response(JSON.stringify({error:{code:'cursor_purged',details:{oldest_cursor:'e2.0'}}}),{status:409});
 test('409 waits for explicit thread-history reconciliation before oldest_cursor resume', async () => {
   let release!:()=>void, reconciling=false;

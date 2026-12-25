@@ -137,3 +137,60 @@ test('sent callback writes commit with the sent row; a callback failure leaves a
   assert.deepEqual(keys, ['atomic', 'atomic']); assert.equal(l.kv('questions').get('message_id'), 'msg_sent');
   assert.deepEqual(l.pendingOutbox(10, 0), []);
 });
+
+/** A hub that answers every call with `status` until `answer` is cleared, on the given ledger. */
+function blockedHub(answer: HubError) {
+  const calls: string[] = [];
+  const hub = {
+    answer: answer as HubError | undefined, calls,
+    async send(req: SendRequest) { calls.push(req.idempotency_key); if (hub.answer) throw hub.answer; return response(); },
+    async receipt(req: { delivery_id: string }) { calls.push(req.delivery_id); if (hub.answer) throw hub.answer; },
+  };
+  return hub;
+}
+
+for (const [status, code] of [[401, 'unauthenticated'], [410, 'hub_moved']] as const) {
+  test(`outbox: ${status} ${code} keeps every row, retries the head each minute, and sends all in order once it ends`, async t => {
+    const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    const hub = blockedHub(new HubError(status, code, { new_url: 'https://elsewhere.invalid' }));
+    const o = createOutbox({ledger: l, clock, log, hub}); let rejected = 0; o.onRejected(() => rejected++);
+    o.enqueue('send', 'first', request('first'), 'job_one'); o.enqueue('receipt', 'second', {delivery_id: 'dly_two', state: 'processed'}, 'job_one'); o.enqueue('send', 'third', request('third'), 'job_two');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush();
+    assert.deepEqual(hub.calls, ['first']); assert.equal(l.pendingOutbox(10, clock.now()).length, 3);
+    clock.advance(59_999); o.kick(); await flush(); assert.deepEqual(hub.calls, ['first']);
+    clock.advance(1); await flush(); assert.deepEqual(hub.calls, ['first', 'first']);
+    const lines = () => log.entries.filter(e => e.msg === 'outbox blocked');
+    assert.deepEqual(lines(), [{ level: 'error', msg: 'outbox blocked', meta: { status, code } }], 'one line for the whole outage');
+    assert.ok(!log.text().includes('elsewhere'));
+    hub.answer = undefined; clock.advance(60_000); await flush();
+    assert.deepEqual(hub.calls.slice(2), ['first', 'dly_two', 'third']); assert.equal(rejected, 0);
+    assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+    hub.answer = new HubError(status, code); o.enqueue('send', 'fourth', request('fourth'), 'job_two'); await flush();
+    assert.equal(lines().length, 2, 'a later outage is logged again');
+    stop.abort(); await running;
+  });
+
+  test(`outbox: a restart after ${status} ${code} sends at once`, async t => {
+    const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
+    const hub = blockedHub(new HubError(status, code));
+    const first = createOutbox({ledger: l, clock, log: memoryLog(), hub}); first.enqueue('send', 'result', request('result'), 'job_one');
+    let stop = new AbortController(), running = first.run(stop.signal); await flush(); stop.abort(); await running;
+    assert.deepEqual(hub.calls, ['result']);
+    hub.answer = undefined; stop = new AbortController(); running = createOutbox({ledger: l, clock, log: memoryLog(), hub}).run(stop.signal); await flush();
+    assert.deepEqual(hub.calls, ['result', 'result'], 'no wait is left over from the last run'); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+    stop.abort(); await running;
+  });
+}
+
+test('outbox: a 403, a 404 and another 410 are about the message: the row fails with a line that names the job, and the next goes out', async t => {
+  for (const [status, code] of [[403, 'scope_denied'], [403, 'not_participant'], [404, 'not_found'], [410, 'blob_expired']] as const) {
+    const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    const calls: string[] = [], rejected: string[] = [];
+    const o = createOutbox({ledger: l, clock, log, hub: {async send(req) { calls.push(req.idempotency_key); if (calls.length === 1) throw new HubError(status, code); return response(); }, async receipt() {}}});
+    o.onRejected((row, err) => rejected.push(`${row.key} ${err.code}`));
+    o.enqueue('send', 'first', request('first'), 'job_one'); o.enqueue('send', 'second', request('second'), 'job_two');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+    assert.deepEqual(calls, ['first', 'second']); assert.deepEqual(rejected, [`first ${code}`]); assert.deepEqual(l.pendingOutbox(10, 0), []);
+    assert.deepEqual(log.entries, [{ level: 'warn', msg: 'outbox rejected', meta: { status, code, key: 'first', tag: 'job_one' } }]);
+  }
+});

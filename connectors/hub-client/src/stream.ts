@@ -22,6 +22,7 @@ export function createEventStream(opts: {
       let cursor = await opts.cursors.load();
       let recoveryAfter: string | undefined;
       let retryMs = 3000, failures = 0, frameless = 0, pollUntil = 0;
+      let refusalLogged = false; // One line for each outage; a connection ends it.
       const maxBackoff = opts.maxBackoffMs ?? 60_000;
       async function advance(next: string): Promise<void> {
         await opts.cursors.save(next);
@@ -35,6 +36,11 @@ export function createEventStream(opts: {
         }
         await handler(value);
         await advance(id ?? value.cursor);
+      }
+      function refused(status: number, body: unknown): void {
+        if (refusalLogged || signal.aborted) return;
+        refusalLogged = true;
+        opts.log.warn('Event stream refused',{status,code:errorCode(body)});
       }
       while (!signal.aborted) {
         const polling = opts.clock.now() < pollUntil;
@@ -62,9 +68,13 @@ export function createEventStream(opts: {
             await response.body?.cancel();
             return {reason:'auth',status:response.status};
           }
+          if (response.status === 410) {
+            await response.body?.cancel();
+            return {reason:'moved',status:410};
+          }
           if (response.status === 204) return {reason:'disabled'};
           if (response.status === 409) {
-            const body: unknown = await abortable(response.json(),connectionSignal);
+            const body: unknown = await abortable(response.json(),connectionSignal).catch(()=>undefined);
             const oldest = oldestCursor(body);
             if (oldest !== undefined && recoveryAfter !== oldest) {
               opts.log.warn('cursor_purged; thread-history reconciliation required');
@@ -78,8 +88,9 @@ export function createEventStream(opts: {
               if (signal.aborted) break;
               recoveryAfter = oldest;
               resync = true;
-            }
+            } else refused(409,body);
           } else if (response.ok) {
+            refusalLogged = false;
             if (recoveryAfter !== undefined) {cursor = recoveryAfter;recoveryAfter = undefined;}
             opts.onState?.('connected');
             if (polling) {
@@ -123,7 +134,9 @@ export function createEventStream(opts: {
               }
             }
           } else {
-            await response.body?.cancel();
+            // Only the line for this outage needs the body.
+            if (!refusalLogged) refused(response.status,await abortable(response.json(),connectionSignal).catch(()=>undefined));
+            else await response.body?.cancel();
           }
         } catch (err) {
           if (!signal.aborted && err === reconciliationFailed) throw new HubError(409,'cursor_purged');
@@ -153,6 +166,12 @@ export function createEventStream(opts: {
 function isEvent(value: unknown): value is VecnetEvent {
   return !!value && typeof value === 'object' && 'cursor' in value && typeof value.cursor === 'string'
     && 'type' in value && typeof value.type === 'string' && 'at' in value && typeof value.at === 'string' && 'data' in value;
+}
+// Only something shaped like a code: any other text in a refusal is the server's.
+function errorCode(body: unknown): string {
+  const error = body && typeof body === 'object' && 'error' in body ? body.error : undefined;
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? code : 'unknown';
 }
 function oldestCursor(body: unknown): string | undefined {
   if (!body || typeof body !== 'object' || !('error' in body)) return;

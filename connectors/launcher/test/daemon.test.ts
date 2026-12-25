@@ -193,6 +193,44 @@ test('a fatal event stream end stops the daemon: stopped settles, exit code 1, o
   assert.equal(h.presence().filter(p => p.state === 'offline').length, 2);
 });
 
+for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'hub_moved', 'moved']] as const) {
+  test(`a turn that ends while the hub answers ${status} ${code} is kept: the daemon stops with ${reason}, and a restart sends the reply and its receipt once`, async t => {
+    const h = await harness(t);
+    const { d, jobId, thread } = await launched(h);
+    await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+    await h.daemon.stop();
+    const previous = process.exitCode;
+    t.after(() => { process.exitCode = previous; });
+    const body = { error: { code, details: { new_url: 'https://elsewhere.invalid' } } };
+    h.hub.failNext('/v1/events', 503); h.hub.failNext('/v1/events', status, body);
+    h.hub.failNext('/v1/messages', status, body);
+    h.backend.finishTurn(jobId, 'the result');
+    // The real client and event stream, against the fake hub.
+    const credential = join(h.dir, 'credential'); writePrivate(credential, h.hub.bearer);
+    const client: HubApi & { me(): Promise<unknown> } = { ...createHubClient({ baseUrl: h.hub.url, credential: h.hub.bearer }), me: async () => ({ kind: 'peer', peer_id: LAUNCHER }) };
+    const daemon = await startDaemon({ cfg: { ...h.cfg, hub: { url: h.hub.url, credential_file: credential } }, hub: client, clock: h.clock, log: h.log,
+      env: { VECNET_CODEX_BINDINGS: join(h.dir, 'codex-bindings.json') }, backends: new Map([['fake', h.backend]]) });
+    t.after(() => daemon.stop());
+    await until(() => h.log.entries.some(e => e.msg === 'outbox blocked'), 'the outbox to be refused');
+    let stopped = false; void daemon.stopped.then(() => { stopped = true; });
+    for (let n = 0; n < 10 && !stopped; n++) { h.clock.advance(1000); await settle(20); }
+    await until(() => stopped, 'the daemon to stop itself');
+    assert.equal(process.exitCode, 1); process.exitCode = previous;
+    assert.deepEqual(h.log.entries.find(e => e.msg === 'event stream stopped'), { level: 'error', msg: 'event stream stopped', meta: { reason } });
+    assert.ok(!h.log.text().includes('elsewhere'));
+    const before = h.replies(thread).length;
+    assert.equal(before, 1, 'only the refused attempt');
+    assert.deepEqual(h.inspect(l => l.pendingOutbox(10, h.clock.now()).map(r => r.kind)), ['send', 'receipt']);
+    // The clock stands still: a restart does not wait out the last refusal.
+    await h.restart();
+    await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt after the restart');
+    await settle();
+    assert.equal(h.replies(thread).length, before + 1);
+    assert.equal(h.replies(thread).at(-1)!.content.text, 'the result');
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+  });
+}
+
 test('daemon idle clock parks at 2 s and settles at 4 s of logical time', async t => {
   const h = await harness(t, { cfg: {
     idle: { park_after: '2s', settle_opaque: '4s', settle_observable: '4s', check_every: '250ms', deadline_margin: '1s' },
