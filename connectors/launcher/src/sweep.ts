@@ -14,7 +14,6 @@ const orphanHooks: SessionHooks = {
 const byHand: Record<string, string> = {
   temp_workspace_not_empty: 'temporary workspace is not empty and stays; remove it by hand when you no longer need it',
   removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
-  worktree_record_damaged: 'workspace stays, because a file .git/worktrees/*/gitdir of its repository holds no path, so an inner worktree could be missed; repair that worktree with git worktree repair, or remove its directory in .git/worktrees',
 };
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {
   const report: SweepReport = {settled:[],workspacesRemoved:[],skipped:[]};

@@ -110,8 +110,8 @@ async function cleanupLab(t: TestContext) {
   const dir = await acpTestDir(t, 'vecnet-acp-cleanup-', async () => { for (const h of handles) await h.settle('cancel'); });
   const repo = join(dir, 'repo'), root = join(dir, 'jobs'), clock = fakeClock(Date.parse('2026-11-08T00:00:00Z')), log = memoryLog(), ledger = openLedger(':memory:', clock);
   t.after(() => ledger.close());
-  const exec: PluginContext['exec'] = argv => new Promise(resolve => {
-    execFile(argv[0], argv.slice(1), { timeout: 30000, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } },
+  const exec: PluginContext['exec'] = (argv, opts) => new Promise(resolve => {
+    execFile(argv[0], argv.slice(1), { timeout: 30000, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...opts.env } },
       (error, stdout, stderr) => resolve({ code: error ? Number(error.code) || 1 : 0, stdout, stderr }));
   });
   const git = async (cwd: string, ...args: string[]) => {
@@ -165,7 +165,7 @@ for (const [name, reason, change] of [
   ['a changed file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); }],
   ['a changed file marked assume-unchanged', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--assume-unchanged', 'tracked.txt'); }],
   ['a changed file marked skip-worktree', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--skip-worktree', 'tracked.txt'); }],
-  ['a checked-out submodule', 'removal_failed', async (f, path) => { await addSubmodule(f, path); }],
+  ['a checked-out submodule', 'submodule_not_empty', async (f, path) => { await addSubmodule(f, path); }],
   ['a change in a submodule that the Git configuration hides', 'dirty_workspace', async (f, path) => { await addSubmodule(f, path); await writeFile(join(path, 'sub', 'only.txt'), 'two\n'); await f.git(f.repo, 'config', 'diff.ignoreSubmodules', 'all'); }],
   ['another branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '-c', 'elsewhere'); }],
   ['commits on no branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '--detach'); await f.git(path, 'commit', '--allow-empty', '-m', 'loose'); }],
@@ -227,7 +227,7 @@ test('cleanupWorkspace keeps a worktree while another one lies in an ignored dir
   await writeFile(join(f.repo, '.git', 'info', 'exclude'), '.worktrees/\n'); await f.git(path, 'worktree', 'add', '-b', 'side', side);
   await writeFile(join(side, 'tracked.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
   assert.equal(await f.git(path, 'status', '--porcelain'), '');
-  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'nested_worktree' });
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'nested_repository' });
   assert.equal(await readFile(join(side, 'tracked.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
   await f.git(f.repo, 'worktree', 'remove', '--force', side);
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
@@ -298,7 +298,7 @@ test('a removal that failed is reported with its path, also when the launcher en
   const limits = new Set<number>(), set = f.ctx.store.set; let stop: () => { code: number; stdout: string; stderr: string } = () => ({ code: -1, stdout: '', stderr: '' });
   // Git deletes a file and is then stopped.
   f.ctx.exec = async (argv, opts) => {
-    if (!argv.includes('remove')) { assert.equal(opts.timeoutMs, 60000); return exec(argv, opts); }
+    if (!argv.includes('remove')) return exec(argv, opts);
     limits.add(opts.timeoutMs); await unlink(join(path, 'tracked.txt')); return stop();
   };
   const left = { removed: false, reason: 'removal_failed', path };

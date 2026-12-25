@@ -2,164 +2,172 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink as link, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink as link, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hasNestedWorktree, unsavedWork } from '../src/worktrees.ts';
+import type { PluginContext } from '../src/backend.ts';
+import { unsavedWork } from '../src/worktrees.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 
-// A repository with one job worktree, and the function that a backend would pass.
+const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always'];
+// A repository with one job worktree, and the context that a backend would pass.
 async function lab(t: TestContext) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'vecnet-worktrees-'))); t.after(() => removeTree(dir));
-  const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one');
-  const git = (args: string[]) => new Promise<string>((resolve, reject) => {
-    execFile('git', args, { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
-  });
-  await git(['init', '-b', 'master', repo]);
-  await git(['-C', repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture']);
-  await git(['-C', repo, 'worktree', 'add', '-b', 'launch/job_one', job]);
-  const add = (path: string, branch: string) => git(['-C', repo, 'worktree', 'add', '-b', branch, path]);
-  return { dir, repo, job, git, add };
+  const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one'), calls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+  const exec: PluginContext['exec'] = (argv, opts) => {
+    calls.push({ argv, env: opts.env });
+    return new Promise(resolve => execFile(argv[0], argv.slice(1), { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...opts.env } },
+      (error, stdout, stderr) => resolve({ code: error ? Number(error.code) || 1 : 0, stdout, stderr })));
+  };
+  const git = async (...args: string[]) => {
+    const r = await exec(['git', ...identity, ...args], { timeoutMs: 1 }); calls.pop();
+    assert.equal(r.code, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim();
+  };
+  await git('init', '-b', 'master', repo);
+  await mkdir(join(repo, 'inner')); await writeFile(join(repo, 'inner', 'file.txt'), 'one\n'); await writeFile(join(repo, 'tracked.txt'), 'one\n');
+  await git('-C', repo, 'add', '.'); await git('-C', repo, 'commit', '-m', 'fixture');
+  await writeFile(join(repo, '.git', 'info', 'exclude'), 'ignored/\n');
+  await git('-C', repo, 'worktree', 'add', '-b', 'launch/job_one', job);
+  const ctx = { exec } as unknown as PluginContext;
+  return { dir, repo, job, git, calls, ctx, check: () => unsavedWork(ctx, job) };
+}
+type Lab = Awaited<ReturnType<typeof lab>>;
+const windows = process.platform === 'win32', linux = process.platform === 'linux';
+const silent = async (f: Lab) => assert.equal(await f.git('-C', f.job, 'status', '--porcelain'), '', 'plain "git status" does not show it');
+const commitAll = async (f: Lab, where: string) => { await f.git('-C', where, 'add', '.'); await f.git('-C', where, 'commit', '-m', 'more'); };
+/** A submodule in the last commit. "worktree add" leaves its directory empty. */
+async function addSubmodule(f: Lab) {
+  const lib = join(f.dir, 'lib'); await f.git('init', '-b', 'master', lib); await f.git('-C', lib, 'commit', '--allow-empty', '-m', 'lib');
+  await f.git('-C', f.repo, 'submodule', 'add', lib, 'lib'); await f.git('-C', f.repo, 'commit', '-m', 'lib'); await f.git('-C', f.job, 'merge', '--ff-only', 'master');
+  assert.deepEqual(await readdir(join(f.job, 'lib')), []);
 }
 
-test('only another worktree below the workspace counts as nested', async t => {
-  const f = await lab(t);
-  await f.add(join(f.dir, 'jobs', 'job_one-side'), 'beside'); await f.add(join(f.dir, 'jobs', '..job'), 'dots');
-  assert.equal(await hasNestedWorktree(f.job), false);
-  await f.add(join(f.job, '..side'), 'below');
-  assert.equal(await hasNestedWorktree(f.job), true);
-  assert.equal(await hasNestedWorktree(join(f.dir, 'jobs', 'job_one-side')), false);
+// Work that removing the workspace would delete, the reason that names it, and a system that cannot make it.
+for (const [name, reason, change, not] of [
+  ['an untracked file', 'dirty_workspace', async f => { await writeFile(join(f.job, 'new.txt'), 'work'); }],
+  ['a staged change whose file is back at the last commit', 'dirty_workspace', async f => {
+    await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await f.git('-C', f.job, 'add', '.'); await writeFile(join(f.job, 'tracked.txt'), 'one\n');
+  }],
+  ['an untracked file that status.showUntrackedFiles hides', 'dirty_workspace', async f => {
+    await f.git('-C', f.repo, 'config', 'status.showUntrackedFiles', 'no'); await writeFile(join(f.job, 'new.txt'), 'work'); await silent(f);
+  }],
+  ['a new file whose name differs only in case, under core.ignoreCase', 'dirty_workspace', async f => {
+    await f.git('-C', f.repo, 'config', 'core.ignoreCase', 'true'); await writeFile(join(f.job, 'TRACKED.TXT'), 'work'); await silent(f);
+  }, !linux],
+  ['a change that a file monitor does not report', 'dirty_workspace', async f => {
+    const monitor = join(f.dir, 'monitor'); await writeFile(monitor, '#!/bin/sh\nprintf "token\\0"\n', { mode: 0o755 });
+    await f.git('-C', f.repo, 'config', 'core.fsmonitorHookVersion', '2'); await f.git('-C', f.repo, 'config', 'core.fsmonitor', monitor);
+    await f.git('-C', f.job, 'update-index', '--fsmonitor'); await f.git('-C', f.job, 'update-index', '--fsmonitor-valid', 'tracked.txt');
+    await writeFile(join(f.job, 'tracked.txt'), 'changed\n'); await silent(f);
+  }, windows],
+  ['a change that a merge put aside and that has not come back', 'dirty_workspace', async f => {
+    await writeFile(join(f.repo, 'more.txt'), 'x'); await commitAll(f, f.repo); await f.git('-C', f.job, 'commit', '--allow-empty', '-m', 'own');
+    await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await f.git('-C', f.job, 'merge', '--autostash', '-s', 'ours', '--no-commit', 'master'); await silent(f);
+  }],
+  ['a changed file marked assume-unchanged', 'files_hidden_from_status', async f => {
+    await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'tracked.txt'); await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await silent(f);
+  }],
+  ['a changed file marked skip-worktree', 'files_hidden_from_status', async f => {
+    await f.git('-C', f.job, 'update-index', '--skip-worktree', 'tracked.txt'); await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await silent(f);
+  }],
+  ['a file in the place of a directory with a file marked skip-worktree', 'dirty_workspace', async f => {
+    await f.git('-C', f.job, 'update-index', '--skip-worktree', 'inner/file.txt'); await rm(join(f.job, 'inner'), { recursive: true }); await writeFile(join(f.job, 'inner'), 'work');
+  }],
+  ['a change that left the size and time of the file as they were', 'files_hidden_from_status', async f => {
+    const file = join(f.job, 'tracked.txt'), old = new Date('2020-01-01T00:00:00Z');
+    await f.git('-C', f.repo, 'config', 'core.checkStat', 'minimal'); await f.git('-C', f.repo, 'config', 'core.trustctime', 'false');
+    await utimes(file, old, old); await f.git('-C', f.job, 'update-index', '--refresh'); await writeFile(file, 'two\n'); await utimes(file, old, old); await silent(f);
+  }],
+  ['a file in the directory of a submodule that is not checked out', 'submodule_not_empty', async f => { await addSubmodule(f); await writeFile(join(f.job, 'lib', 'new.c'), 'work'); await silent(f); }],
+  ['a submodule that is checked out', 'submodule_not_empty', async f => { await addSubmodule(f); await f.git('-C', f.job, 'submodule', 'update', '--init'); await silent(f); }],
+  ['a submodule whose name is not UTF-8, so that its directory cannot be looked up', 'submodule_not_empty', async f => {
+    await f.git('-C', f.job, 'config', 'alias.addlatin', `!git update-index --add --cacheinfo "160000,$(git rev-parse HEAD),$(printf 'l\\351b')" #`);
+    await f.git('-C', f.job, 'addlatin'); await f.git('-C', f.job, 'commit', '-m', 'lib');
+    await mkdir(Buffer.concat([Buffer.from(join(f.job, 'l')), Buffer.from([0xe9]), Buffer.from('b')])); await silent(f);
+  }, !linux],
+  ['another worktree in an ignored directory', 'nested_repository', async f => { await f.git('-C', f.repo, 'worktree', 'add', '-b', 'side', join(f.job, 'ignored', 'side')); await silent(f); }],
+  ['another worktree that was moved there without Git', 'nested_repository', async f => {
+    await f.git('-C', f.repo, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); await mkdir(join(f.job, 'ignored')); await rename(join(f.dir, 'side'), join(f.job, 'ignored', 'side'));
+  }],
+  ['another worktree whose record in the repository is damaged', 'nested_repository', async f => {
+    await f.git('-C', f.repo, 'worktree', 'add', '-b', 'side', join(f.job, 'ignored', 'side')); await writeFile(join(f.repo, '.git', 'worktrees', 'side', 'gitdir'), '');
+  }],
+  ['a clone in an ignored directory', 'nested_repository', async f => { await f.git('clone', '-q', f.repo, join(f.job, 'ignored', 'deep', 'clone')); await silent(f); }],
+  ['a repository in a directory with tracked files', 'nested_repository', async f => { await f.git('-C', join(f.job, 'inner'), 'init'); await silent(f); }],
+  ['a repository whose .git has capital letters', 'nested_repository', async f => { await mkdir(join(f.job, 'ignored', '.GIT'), { recursive: true }); }],
+  ['a repository below a name that is not UTF-8', 'nested_repository', async f => {
+    const latin = Buffer.concat([Buffer.from(join(f.job, 'ignored', 'w')), Buffer.from([0xe9])]);
+    await mkdir(latin, { recursive: true }); await writeFile(Buffer.concat([latin, Buffer.from('/.git')]), 'gitdir: elsewhere\n');
+  }, !linux],
+  ['a repository below a name with a line break', 'nested_repository', async f => { await mkdir(join(f.job, 'ignored', 'a\nb\n', '.git'), { recursive: true }); }, windows],
+  ['the repository that it belongs to, without a .git to find', 'nested_repository', async f => {
+    await mkdir(join(f.job, 'ignored')); await rename(join(f.repo, '.git'), join(f.job, 'ignored', 'store')); await f.git('-C', join(f.job, 'ignored', 'store'), 'worktree', 'repair', f.job);
+  }],
+  ['a configuration that names other files as its own', 'workspace_mismatch', async f => {
+    const other = join(f.dir, 'other'); await mkdir(other); await f.git('-C', f.repo, 'config', 'extensions.worktreeConfig', 'true'); await f.git('-C', f.job, 'config', '--worktree', 'core.worktree', other);
+  }],
+] as Array<[string, string, (f: Lab) => Promise<void>, boolean?]>) {
+  test(`a workspace stays with ${name}`, { skip: not ? 'this system cannot make it' : false }, async t => {
+    const f = await lab(t); assert.equal(await f.check(), undefined, 'clean before');
+    await change(f);
+    assert.equal(await f.check(), reason);
+  });
+}
+
+// Nothing in these is lost, so the workspace must go: one that stays for no reason stays for ever.
+for (const [name, change, not] of [
+  ['files that Git ignores', async f => { await mkdir(join(f.job, 'ignored', 'deep'), { recursive: true }); await writeFile(join(f.job, 'ignored', 'deep', 'out.log'), 'x'); }],
+  ['commits on its branch', async f => { await writeFile(join(f.job, 'new.txt'), 'x'); await commitAll(f, f.job); }],
+  ['a sparse checkout', async f => { await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); assert.deepEqual((await readdir(f.job)).sort(), ['.git', 'tracked.txt']); }],
+  ['a sparse checkout with a sparse index', async f => { await mkdir(join(f.job, 'other')); await writeFile(join(f.job, 'other', 'file.txt'), 'x'); await commitAll(f, f.job); await f.git('-C', f.job, 'sparse-checkout', 'set', '--cone', '--sparse-index', 'other'); }],
+  ['a split index', async f => { await f.git('-C', f.job, 'update-index', '--split-index'); }],
+  ['a submodule that is not checked out', async f => { await addSubmodule(f); }],
+  ['a link to a repository elsewhere', async f => { await mkdir(join(f.job, 'ignored')); await symlink(f.repo, join(f.job, 'ignored', 'link')); }],
+  ['worktrees of the repository beside it, one with a damaged record', async f => {
+    for (const side of ['job_one-side', '..job']) await f.git('-C', f.repo, 'worktree', 'add', '-b', side.replaceAll('.', ''), join(f.dir, 'jobs', side));
+    await writeFile(join(f.repo, '.git', 'worktrees', 'job_one-side', 'gitdir'), '');
+  }],
+] as Array<[string, (f: Lab) => Promise<void>, boolean?]>) {
+  test(`a workspace may go with ${name}`, { skip: not ? 'this system cannot make it' : false }, async t => {
+    const f = await lab(t); await change(f); assert.equal(await f.check(), undefined);
+  });
+}
+
+test('the check writes neither to the index of the workspace nor leaves its own', async t => {
+  const f = await lab(t), scratch = join(f.dir, 'scratch'), index = join(f.repo, '.git', 'worktrees', 'job_one', 'index'), before = { ...process.env };
+  await mkdir(scratch); t.after(() => { for (const key of ['TMPDIR', 'TEMP', 'TMP']) if (before[key] === undefined) delete process.env[key]; else process.env[key] = before[key]; });
+  for (const key of ['TMPDIR', 'TEMP', 'TMP']) process.env[key] = scratch;
+  // A file with a new time makes Git want to write what it learned about it.
+  await utimes(join(f.job, 'tracked.txt'), new Date(), new Date(Date.now() - 60000));
+  const was = [await readFile(index, 'hex'), (await stat(index)).mtimeMs];
+  assert.equal(await f.check(), undefined);
+  assert.deepEqual([await readFile(index, 'hex'), (await stat(index)).mtimeMs], was);
+  assert.deepEqual(await readdir(scratch), []);
+  const own = f.calls.filter(call => call.env?.GIT_INDEX_FILE); assert.equal(own.length, 2);
+  for (const call of own) assert.ok(call.env!.GIT_INDEX_FILE.startsWith(scratch));
 });
 
-test('a nested worktree that Git knows by a path through a link counts, and one whose directory is gone does not', async t => {
-  const f = await lab(t), outside = join(f.dir, 'outside'), inside = join(f.job, 'moved');
-  await f.add(join(outside, 'side'), 'side');
-  await rename(outside, inside); await symlink(inside, outside);
-  assert.equal(await hasNestedWorktree(f.job), true);
-  await rm(inside, { recursive: true });
-  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes('side'));
-  assert.equal(await hasNestedWorktree(f.job), false);
-  // The same for one that Git knows by its path in the workspace.
-  await f.add(join(f.job, 'gone'), 'gone'); await rm(join(f.job, 'gone'), { recursive: true });
-  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes('job_one/gone')); // Git writes / on Windows too.
-  assert.equal(await hasNestedWorktree(f.job), false);
+test('a Git command that fails is an error, whichever it is', async t => {
+  const f = await lab(t); await f.check(); const count = f.calls.length; assert.ok(count >= 6);
+  for (let failing = 0; failing < count; failing++) {
+    let at = 0; const ctx = { exec: (argv, opts) => at++ === failing ? Promise.resolve({ code: -1, stdout: '', stderr: '' }) : f.ctx.exec(argv, opts) } as PluginContext;
+    await assert.rejects(unsavedWork(ctx, f.job), /git operation failed/, f.calls[failing].argv.join(' '));
+  }
+  await assert.rejects(unsavedWork(f.ctx, join(f.dir, 'missing')));
 });
 
-test('a nested worktree whose name is not UTF-8 counts', { skip: process.platform !== 'linux' ? 'the file system takes no such name' : false }, async t => {
-  const f = await lab(t);
-  await f.git(['-C', f.repo, 'config', 'alias.addlatin', `!git worktree add -b latin "$(printf '%s/w\\351t' "$1")" #`]);
-  await f.git(['-C', f.repo, 'addlatin', f.job]);
-  assert.equal(await hasNestedWorktree(f.job), true);
-  // Git knows it by a link outside with such a name, in a directory with such a name.
-  const latin = (...parts: string[]) => Buffer.from(join(...parts), 'latin1'), side = latin(f.job, 'w\xe9t'), out = latin(f.dir, 'o\xfct');
-  await rename(side, join(f.job, 'moved')); await mkdir(out); await link(join(f.job, 'moved'), latin(f.dir, 'o\xfct', 'l\xefnk'));
-  await writeFile(latin(f.repo, '.git', 'worktrees', 'w\xe9t', 'gitdir'), latin(f.dir, 'o\xfct', 'l\xefnk', '.git\n'));
-  assert.match(await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain']), /worktree .*o\uFFFDt\/l\uFFFDnk$/m);
-  assert.equal(await hasNestedWorktree(f.job), true, 'known by a link outside');
-  await rename(out, latin(f.dir, 'u\xfct'));
-  assert.equal(await hasNestedWorktree(f.job), false, 'the link is gone, and another name is there');
-});
-
-test('a nested worktree with a line break in its path counts, whatever the rest of the name looks like', { skip: process.platform === 'win32' ? 'the file system takes no such name' : false }, async t => {
-  const f = await lab(t); // A Git before 2.36 can only list these so that they look like other records.
-  for (const [i, name] of ['a\nb', 'ends\n', 'a\nHEAD 1', 'a\nlocked', `a\nHEAD ${'0'.repeat(40)}\ndetached\n\nworktree ${f.dir}/other`].entries()) {
-    const path = join(f.job, name);
-    await f.add(path, `break-${i}`);
-    assert.equal(await hasNestedWorktree(f.job), true, JSON.stringify(name));
-    await rm(join(f.job, name.split('/')[0]), { recursive: true });
-    assert.equal(await hasNestedWorktree(f.job), false, JSON.stringify(name) + ' is gone');
+const closed = { skip: windows || process.getuid?.() === 0 ? 'no directory is closed for this user' : false };
+test('a directory that cannot be read, or whose files cannot be reached, is an error', closed, async t => {
+  for (const [path, mode] of [['ignored', 0o000], ['ignored', 0o300], ['inner', 0o600]] as const) {
+    const f = await lab(t), dir = join(f.job, path); await mkdir(dir, { recursive: true });
+    if (path === 'inner') await writeFile(join(dir, 'file.txt'), 'work\n'); // Git only warns that it cannot look.
+    await chmod(dir, mode);
+    try { await assert.rejects(f.check(), { code: 'EACCES' }, `${path} ${mode.toString(8)}`); } finally { await chmod(dir, 0o700); }
   }
 });
 
-test('a nested worktree that Git knows by a relative path counts', async t => {
-  const f = await lab(t); await f.add(join(f.job, 'side'), 'side');
-  await writeFile(join(f.repo, '.git', 'worktrees', 'side', 'gitdir'), '../../../../jobs/job_one/side/.git\n'); // As "worktree add --relative-paths" of Git 2.48.
-  assert.equal(await hasNestedWorktree(f.job), true);
-  await rm(join(f.job, 'side'), { recursive: true });
-  assert.equal(await hasNestedWorktree(f.job), false);
-});
-
-test('a repository inside the workspace that the workspace belongs to counts, and a workspace that is its own repository has none', async t => {
-  const f = await lab(t);
-  assert.equal(await hasNestedWorktree(f.repo), false);
-  await f.add(join(f.repo, 'side'), 'side');
-  assert.equal(await hasNestedWorktree(f.repo), true);
-  const inner = join(f.job, 'inner'); await rename(f.repo, inner); await f.git(['-C', inner, 'worktree', 'repair', f.job]);
-  await rm(join(inner, '.git', 'worktrees', 'side'), { recursive: true });
-  assert.equal(await hasNestedWorktree(f.job), true);
-});
-
-test('worktrees that cannot be read are an error, and so are records without the workspace', async t => {
-  const f = await lab(t), records = join(f.repo, '.git', 'worktrees'), side = join(records, 'side', 'gitdir');
-  await assert.rejects(hasNestedWorktree(join(f.dir, 'missing')), { code: 'ENOENT' });
-  await mkdir(join(f.dir, 'plain')); await assert.rejects(hasNestedWorktree(join(f.dir, 'plain')), { code: 'ENOENT' });
-  await f.add(join(f.job, 'side'), 'side');
-  for (const damaged of ['', '\0\0\0', join(f.job, 'si')]) {
-    await writeFile(side, damaged); await assert.rejects(hasNestedWorktree(f.job), /record is damaged/);
-    await writeFile(join(f.repo, '.git', 'info', 'exclude'), 'side/\n'); assert.equal(await unsavedWork(f.git, f.job), 'worktree_record_damaged');
-  }
-  await rm(side); await mkdir(side); await assert.rejects(hasNestedWorktree(f.job));
-  await rm(join(records, 'side'), { recursive: true }); assert.equal(await hasNestedWorktree(f.job), false);
-  await writeFile(join(records, 'job_one', 'gitdir'), join(f.dir, 'elsewhere', '.git\n'));
-  await assert.rejects(hasNestedWorktree(f.job), /workspace is not a worktree/);
-});
-
-const closed = { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false };
-test('worktrees that this user cannot reach are an error', closed, async t => {
-  const f = await lab(t), records = join(f.repo, '.git', 'worktrees'), away = join(f.dir, 'away');
-  await f.add(join(f.job, 'side'), 'side'); await chmod(records, 0o300);
-  await assert.rejects(hasNestedWorktree(f.job), { code: 'EACCES' }); await chmod(records, 0o700);
-  // Git knows the inner one by a link outside.
-  await mkdir(away); await link(join(f.job, 'side'), join(away, 'link')); await writeFile(join(records, 'side', 'gitdir'), join(away, 'link', '.git\n'));
-  assert.equal(await hasNestedWorktree(f.job), true); await chmod(away, 0);
-  await assert.rejects(hasNestedWorktree(f.job), { code: 'EACCES' }); await chmod(away, 0o700);
-});
-
-test('a file that Git was told not to check counts when its directory cannot be opened', closed, async t => {
-  const f = await lab(t), inner = join(f.job, 'inner');
-  await mkdir(inner); await writeFile(join(inner, 'file'), 'one\n'); await f.git(['-C', f.job, 'add', '.']);
-  await f.git(['-C', f.job, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'file']);
-  await f.git(['-C', f.job, 'update-index', '--skip-worktree', 'inner/file']); await chmod(inner, 0);
-  const said = await unsavedWork(async args => args.includes('status') ? '' : f.git(args), f.job); await chmod(inner, 0o700);
-  assert.equal(said, 'files_hidden_from_status');
-});
-
-test('a workspace whose .git is a link to, or a copy of, a worktree record of a repository belongs to that repository', { skip: process.platform === 'win32' ? 'Windows lets no user make such a link' : false }, async t => {
-  const f = await lab(t), record = join(f.repo, '.git', 'worktrees', 'job_one'), dotGit = join(f.job, '.git');
-  await rm(dotGit); await link(record, dotGit);
-  assert.equal(await hasNestedWorktree(f.job), false);
-  await f.git(['-C', f.job, 'worktree', 'add', '-b', 'side', join(f.job, 'side')]);
-  assert.equal(await hasNestedWorktree(f.job), true, 'a link');
-  await rm(dotGit); await mkdir(dotGit);
-  for (const file of ['HEAD', 'index', 'gitdir']) await writeFile(join(dotGit, file), await readFile(join(record, file)));
-  await writeFile(join(dotGit, 'commondir'), join(f.repo, '.git\n'));
-  assert.equal(await hasNestedWorktree(f.job), true, 'a copy');
-});
-
-test('a repository that keeps its files in another directory is its own main worktree', async t => {
-  const f = await lab(t), work = join(f.dir, 'work'); // The name ends in the byte A0, which trim() takes for a space.
-  await f.git(['init', '-b', 'master', '--separate-git-dir', join(f.dir, 'voil\u00e0'), work]);
-  await f.git(['-C', work, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture']);
-  assert.equal(await hasNestedWorktree(work), false);
-  await f.git(['-C', work, 'worktree', 'add', '-b', 'side', join(work, 'side')]);
-  assert.equal(await hasNestedWorktree(work), true);
-});
-
-test('unsaved work is found whatever the Git configuration hides, and the quoted list is read only for a name that needs it', async t => {
-  const f = await lab(t), calls: string[][] = [], git = (args: string[]) => { calls.push(args); return f.git(args); };
-  const commit = (message: string) => f.git(['-C', f.job, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', message]);
-  for (const name of ['plain.txt', '\u6587\u5b57.txt']) await writeFile(join(f.job, name), 'one\n');
-  assert.equal(await unsavedWork(git, f.job), 'dirty_workspace');
-  await f.git(['-C', f.repo, 'config', 'status.showUntrackedFiles', 'no']);
-  assert.equal(await f.git(['-C', f.job, 'status', '--porcelain']), '');
-  assert.equal(await unsavedWork(git, f.job), 'dirty_workspace', 'untracked files that the configuration hides');
-  await f.git(['-C', f.job, 'add', '.']); await commit('two files');
-  assert.equal(await unsavedWork(git, f.job), undefined);
-  await f.git(['-C', f.job, 'update-index', '--skip-worktree', '\u6587\u5b57.txt']);
-  assert.equal(await unsavedWork(git, f.job), 'files_hidden_from_status');
-  await rm(join(f.job, '\u6587\u5b57.txt')); assert.equal(await unsavedWork(git, f.job), undefined);
-  assert.deepEqual(calls.filter(args => args.includes('ls-files') && !args.includes('-z')), []);
-  await f.git(['-C', f.job, 'update-index', '--assume-unchanged', 'plain.txt']); await writeFile(join(f.job, 'plain.txt'), 'two\n');
-  assert.equal(await unsavedWork(git, f.job), 'files_hidden_from_status');
-  await assert.rejects(unsavedWork(() => Promise.reject(new Error('timed out')), f.job), /timed out/);
+test('the workspace stays when its .git is a link to its record in the repository and another worktree lies in it', { skip: windows ? 'Windows lets no user make such a link' : false }, async t => {
+  const f = await lab(t), dotGit = join(f.job, '.git'); await rm(dotGit); await link(join(f.repo, '.git', 'worktrees', 'job_one'), dotGit);
+  await f.git('-C', f.job, 'worktree', 'add', '-b', 'side', join(f.job, 'ignored', 'side'));
+  assert.equal(await f.check(), 'nested_repository');
 });

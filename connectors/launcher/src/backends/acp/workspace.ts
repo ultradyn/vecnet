@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, unsavedWork, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -16,8 +16,8 @@ export function workspaceRoot(configured?: string): string {
   if (!isAbsolute(root)) throw new Error('acp_workspace_root_must_be_absolute');
   return resolve(root);
 }
-export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal, timeoutMs = 60000): Promise<string> {
-  const r = await ctx.exec(['git', ...args], { timeoutMs, signal });
+export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal): Promise<string> {
+  const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
   if (r.code !== 0) throw new Error('acp_workspace_git_failed');
   return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
 }
@@ -84,16 +84,13 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
   }
   const { repo, branch } = ws;
   if (!repo || !branch) return kept('missing_workspace_metadata');
-  // The agent could write the repository's configuration: run no hook and no file monitor that it names. Git has no such switch for a clean filter.
-  const run = (args: string[], timeoutMs?: number) => git(ctx, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], undefined, timeoutMs);
   try {
-    if (resolve(await run(['-C', ws.path, 'rev-parse', '--show-toplevel'])) !== ws.path) return kept('workspace_mismatch');
-    if (await run(['-C', ws.path, 'branch', '--show-current']) !== branch) return kept('branch_mismatch');
-    await run(['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch]);
-    const unsaved = await unsavedWork(run, ws.path);
+    if (await cleanupGit(ctx, ws.path)(['branch', '--show-current']) !== branch) return kept('branch_mismatch');
+    await cleanupGit(ctx, repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]);
+    const unsaved = await unsavedWork(ctx, ws.path);
     if (unsaved) return kept(unsaved);
     begin(); begun = true;
-    await run(['-C', repo, 'worktree', 'remove', '--', ws.path], REMOVE_MS);
+    await cleanupGit(ctx, repo)(['worktree', 'remove', '--', ws.path], REMOVE_MS);
     return { removed: true };
   } catch { return kept('workspace_unverifiable'); }
 }

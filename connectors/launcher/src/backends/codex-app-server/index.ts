@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { definePlugin, isUntouched, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, isUntouched, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -489,10 +489,9 @@ export default definePlugin<CodexConfig>({
           await rm(workspace, { recursive: true });
           return { removed: true };
         }
-        if (await git(['-C', workspace, 'rev-parse', '--show-toplevel']) !== workspace) return { removed: false, reason: 'workspace_mismatch' };
-        if (await git(['-C', workspace, 'branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
-        await git(['-C', o.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
-        const unsaved = await unsavedWork(git, workspace);
+        if (await cleanupGit(ctx, workspace)(['branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
+        await cleanupGit(ctx, o.repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
+        const unsaved = await unsavedWork(ctx, workspace);
         if (unsaved) return { removed: false, reason: unsaved };
         await git(['-C', o.repo, 'worktree', 'remove', '--', workspace]);
         return { removed: true };

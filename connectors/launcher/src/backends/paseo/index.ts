@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
-import { definePlugin, localPlatform, unsavedWork } from '../../backend.ts';
+import { cleanupGit, definePlugin, localPlatform, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -135,7 +135,7 @@ class PaseoBackend implements Backend {
     try {
       const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
-      const git = (args: string[]) => this.bridge.git(['-C', ws, ...args]);
+      const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
       const records = (await git(['worktree', 'list', '--porcelain'])).split('\n\n');
@@ -143,7 +143,7 @@ class PaseoBackend implements Backend {
         const lines = record.split('\n');
         if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
-      const unsaved = await unsavedWork(args => this.bridge.git(args), ws);
+      const unsaved = await unsavedWork(this.ctx, ws);
       if (unsaved) return { removed: false, reason: unsaved };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
       await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);

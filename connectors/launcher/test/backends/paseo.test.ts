@@ -257,7 +257,7 @@ test('cleanup keeps a workspace while another worktree lies in an ignored direct
   const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), side=join(ws,'.worktrees','side');
   await writeFile(join(h.repo,'.git','info','exclude'),'.worktrees/\n'); await h.git('worktree','add','-b','side',side);
   await writeFile(join(side,'file'),'changed'); await writeFile(join(side,'new'),'uncommitted');
-  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'nested_worktree'});
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'nested_repository'});
   assert.equal(await readFile(join(side,'file'),'utf8'),'changed'); assert.equal(await readFile(join(side,'new'),'utf8'),'uncommitted');
   await h.git('worktree','remove','--force',side);
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));

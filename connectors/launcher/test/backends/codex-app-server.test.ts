@@ -58,7 +58,7 @@ async function fixture(t: TestContext) {
       execFile(argv[0], argv.slice(1), { timeout: opts.timeoutMs, signal: opts.signal, maxBuffer: 1024 * 1024,
         env: { PATH: process.env.PATH, HOME: daemon.home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_AUTHOR_NAME: 'Native test', GIT_AUTHOR_EMAIL: 'native@example.invalid',
-          GIT_COMMITTER_NAME: 'Native test', GIT_COMMITTER_EMAIL: 'native@example.invalid' },
+          GIT_COMMITTER_NAME: 'Native test', GIT_COMMITTER_EMAIL: 'native@example.invalid', ...opts.env },
       }, (error, stdout, stderr) => {
         if (error && typeof error.code !== 'number') { reject(error); return; }
         resolve({ code: error?.code as number ?? 0, stdout, stderr });
@@ -241,7 +241,7 @@ test('cleanup keeps a worktree while another one lies in an ignored directory of
   await f.git('-C', workspace, 'worktree', 'add', '-b', 'side', side);
   await writeFile(join(side, 'tracked.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
   await handle.settle('requested'); assert.ok(backend.cleanupWorkspace);
-  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: false, reason: 'nested_worktree' });
+  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: false, reason: 'nested_repository' });
   assert.equal(await readFile(join(side, 'tracked.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
   await f.git('-C', workspace, 'worktree', 'remove', '--force', side);
   assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: true });
