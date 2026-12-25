@@ -48,9 +48,24 @@ export function vecnetConfigPath(env: Record<string, string | undefined>): strin
     : userHome(env) ? join(userHome(env)!, '.config', 'vecnet', 'config.toml') : undefined;
 }
 type RecordValue = Record<string, any>;
-type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[] };
+type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000;
+/** Codex's own code for "Server overloaded; retry later." */
+const overloaded = -32001;
+const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
+const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
+/** Go could not settle a receipt. The proof is kept, with a retry of its own. */
+class SettlementDeferred extends Error {}
+
+// A full history page can be 64 MiB, and every engine shares this process's
+// memory, so they read such pages in turn.
+let fullPage: Promise<unknown> = Promise.resolve();
+function readFullPage<T>(read: () => Promise<T>): Promise<T> {
+  const next = fullPage.then(read);
+  fullPage = next.then(() => {}, () => {}); // Drops the page itself.
+  return next;
+}
 
 /** One serial delivery lane. Only Go renders peer input and claims delivery ids. */
 export function createEngine(b: Binding, d: EngineDeps): Engine {
@@ -82,23 +97,28 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let cold = false, rejectedResume = false, independentResumeActivity = false, queue: Promise<void> = Promise.resolve();
   let debounce: { cancel(): void } | undefined, gap: { cancel(): void } | undefined;
   let reconnect: { cancel(): void } | undefined, minute: { cancel(): void } | undefined;
-  let claimRecovery: { cancel(): void } | undefined, warmCheck: { cancel(): void } | undefined;
-  let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0;
+  let deliveryRetry: { cancel(): void } | undefined, deliveryRetryIndex = 0, rejections = 0, failedReleases = 0, warmCheck: { cancel(): void } | undefined;
+  let historyRetry: { cancel(): void } | undefined, historyRetryIndex = 0, rescan = false;
+  let scanRetry: { cancel(): void } | undefined, scanRetryIndex = 0, scanRetryAt = 0;
   let completionPending = false, completionAgain = false, completionNeeded = false, completionEpoch = 0;
-  let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0;
+  let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
   const completionRows = new Set<string>();
   const settlementProofs = new Map<string, InflightRow>();
   const receiptClears = new Map<string, { row: InflightRow; confirmed: boolean }>();
   let settlementRetry: { cancel(): void } | undefined, settlementRetryIndex = 0;
   const children = new Set<ChildProcess>();
-  const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>();
+  const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>(), unreadable = new Set<string>();
+  /** Priorities the watch announced and no claim has asked for since. */
+  const announced = new Set<string>();
   const receipts = new Set<string>(), waitingRetry = new Map<string, Batch>(), waitForIdle = new Set<string>();
   const blockedRequests = new Map<string | number, { method: string; at: number; logged: boolean }>();
-  let waitingSince: number | undefined, blockedLogged = false;
+  let waitingSince: number | undefined, blockedLogged = false, rejectedKey: string | undefined;
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
   }
+  /** Expiry is not a new owner: reason() reports it, and a renewal ends it. */
+  const ownsBinding = () => verifyOwner(env, owner, d.euid, -Infinity);
   const quarantined = new Set<string>();
   function quarantine(key: string) {
     ownershipChanged = true; stopWatch();
@@ -131,6 +151,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function rows(): InflightRow[] {
     return kv.keys('inflight:').map(parseRow).filter((r): r is InflightRow => r !== undefined);
   }
+  const unresolved = () => rows().filter(r => r.state === 'unresolved' && !waitingRetry.has(r.key));
   const write = (r: InflightRow) => kv.set('inflight:' + r.key, JSON.stringify(r));
   function proofBlocksDelivery(): boolean {
     // A received item can arrive during an awaited checkpoint/claim, before
@@ -162,7 +183,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         // Cleanup never loads, resumes or revives a dormant delivery lane.
         if (running && !proofBlocksDelivery()) {
           await verifyAdmission();
-          if (liveness().live) { await verifyWatch(); arm(0); }
+          if (liveness().live) { await verifyWatch(); arm(0); } else pushLater();
         }
       });
     });
@@ -183,16 +204,27 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (!settlementProofs.has(r.key)) settlementProofs.set(r.key, { ...r, owner: { ...owner }, deliveries: [...r.deliveries] });
       const proof = settlementProofs.get(r.key)!;
       try {
+        if (proof.acceptedAt === null) {
+          // Go takes a receipt only for a claim that a guard has marked, and after
+          // an error or a crash the mark can be missing. If it is there, this
+          // guard fails, and the receipt is enough.
+          const guard = await acquireGuard(d.vecnetBin, env, proof.owner!, proof.claim, proof.attempt!, clock).catch(() => undefined);
+          await guard?.finish('accepted').catch(() => {});
+        }
         await runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
           '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
-      } catch (e) { scheduleSettlementRetry(); throw e; }
+      } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
     }
-    kv.delete('inflight:' + r.key); kv.delete('releasing:' + r.claim); kv.delete('diagnostic:unresolved:' + r.key);
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key);
+    // The row that a retry starts from goes last, in case the ledger fails here.
+    const done = ['inflight:' + r.key, 'diagnostic:unresolved:' + r.key, 'releasing:' + r.claim];
+    try { for (const key of outcome === 'accepted' ? done.reverse() : done) kv.delete(key); }
+    catch (e) { if (outcome === 'accepted') scheduleSettlementRetry(); throw e; }
+    waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
+    if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
     const pending = receiptClears.get(r.key);
     if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
-    settlementProofs.delete(r.key);
-    if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0; }
+    if (settlementProofs.delete(r.key)) settlementRetryIndex = 0;
+    if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; }
   }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';
@@ -201,7 +233,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (clock.now() >= b.expiresAt) return 'expired';
     if (authenticatedConfig !== configSignature()) return 'identity_unverified';
     if (watchStopped) return 'watch_stopped';
-    if (requireSubscription && rows().some(r => r.state === 'unresolved' && !waitingRetry.has(r.key))) return 'delivery_unresolved';
+    if (requireSubscription && unresolved().length) return 'delivery_unresolved';
+    // push() waits for this row, so say so once a few releases have failed.
+    if (requireSubscription && failedReleases > 2 && rows().some(r => r.state === 'sending' && kv.get('releasing:' + r.claim))) return 'delivery_unresolved';
     if (ownershipChanged) return 'ownership_changed';
     if (archived) return 'archived';
     if (overLimit) return 'over_limit';
@@ -211,6 +245,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (s === 'idle' && b.idleDormantMs !== undefined && clock.now() - lastActivity >= b.idleDormantMs) return 'idle_stale';
     if (s === 'waiting_approval' || s === 'waiting_input') return s;
     if (requireSubscription && !attached) return 'not_loaded';
+    // push() waits for a receipt, so say so once a few settlements have failed.
+    if (requireSubscription && settlementProofs.size && settlementRetryIndex > 2) return 'delivery_unresolved';
     return undefined;
   }
   function liveness(): Liveness { const r = reason(); return r ? { live: false, reason: r } : { live: true }; }
@@ -265,52 +301,94 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const complete = result.remaining === undefined ? result.released >= expected : result.remaining === 0;
     if (result.refused || !Number.isInteger(result.released) || result.released < 0 || !complete) throw new Error('claim_release_refused');
   }
-  function scheduleClaimRecovery() {
-    if (!running || claimRecovery) return;
-    claimRecovery = clock.timer(1000, () => {
-      claimRecovery = undefined;
-      enqueue(async () => { await recoverClaims(); arm(0); });
+  // The one retry for failed releases and for wakes that were not sent. The
+  // index resets only once a send is accepted or nothing is left to send.
+  function scheduleDeliveryRetry() {
+    if (!running || deliveryRetry) return;
+    const ms = [1000, 2000, 4000, 8000, 15000][Math.min(deliveryRetryIndex++, 4)];
+    deliveryRetry = clock.timer(ms, () => {
+      deliveryRetry = undefined;
+      // A failed check may have stopped the watch; the heartbeat is a minute away.
+      enqueue(async () => {
+        try {
+          await recoverClaims();
+          if (rescan && rpc && rootVerified) {
+            for (const r of rows()) if (r.state !== 'pending' && !waitingRetry.has(r.key)) await scan(r);
+            rescan = false;
+          }
+          if (!watchStopped) await verifyWatch();
+          arm(0);
+        } catch (e) { scheduleDeliveryRetry(); throw e; }
+      });
     });
   }
+  /** Whoever turns a push away, or gives up work that was to end in one, must
+   * leave something that tries again. Without a subscription that is the next one.
+   * A prompt that is answered changes the status, and an unresolved row has a retry
+   * of its own. Any other reason is newer than the last reconcile() and can end
+   * before the next one sees it, as when an expired binding is renewed. */
+  function pushLater(why = reason()) {
+    if (attached && why !== 'waiting_approval' && why !== 'waiting_input' && why !== 'delivery_unresolved') scheduleDeliveryRetry();
+  }
   async function releaseUnsentClaim(claim: string) {
-    try { await release(claim); kv.delete('claiming:' + claim); }
-    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleClaimRecovery(); }
+    try { await release(claim); kv.delete('claiming:' + claim); return true; }
+    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); return false; }
   }
   async function releaseInflight(r: InflightRow) {
+    if (receipts.has(r.key) && !kv.get('releasing:' + r.claim)) {
+      // Codex has the message after all. Released, it would be claimed and sent
+      // again, so the attempt counts as accepted, and its receipt is settled.
+      r.state = 'pending'; write(r);
+      waitingRetry.delete(r.key); waitForIdle.delete(r.key); deliveryRetryIndex = rejections = 0;
+      await settle(r); return;
+    }
     // A definite rejection (or proven absence) needs cleanup, not another
     // history scan. Persist that fact before invoking the fallible child.
     // Accepted claims can survive a rejected settle; a zero release is not
     // proof of cleanup, so keep both rows until the CLI confirms release.
     kv.set('releasing:' + r.claim, JSON.stringify(r));
-    waitingRetry.delete(r.key); waitForIdle.delete(r.key);
-    try { await release(r.claim, r.attempt, r.deliveries.length); await clear(r, 'released'); }
-    catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleClaimRecovery(); }
+    // The same deliveries give the same key. If only this release was left over,
+    // a newer claim can own the row by now.
+    const row = parseRow('inflight:' + r.key), newer = row !== undefined && row.claim !== r.claim;
+    if (!newer) { waitingRetry.delete(r.key); waitForIdle.delete(r.key); }
+    try {
+      await release(r.claim, r.attempt, r.deliveries.length);
+      if (newer) kv.delete('releasing:' + r.claim); else await clear(r, 'released');
+      failedReleases = 0;
+    }
+    catch { failedReleases++; log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
   }
   async function releaseDormantRetries() {
     const dormant = reason(false);
     if (!dormant || dormant === 'waiting_approval' || dormant === 'waiting_input') return;
     // Only these batches are known unsent or definitely rejected. Pending and
     // ambiguous attempts still require receipt/checkpoint recovery while dormant.
-    for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
+    for (const r of rows()) if (waitingRetry.has(r.key)) { await releaseInflight(r); pushLater(dormant); }
   }
-  async function recoverClaims() {
+  async function recoverClaims(limit = 4) {
     if (!validOwner(owner)) return;
     for (const key of kv.keys('releasing:')) {
       const r = parseRow(key);
       if (r) await releaseInflight(r);
     }
     const owned = new Set(rows().map(r => r.claim));
+    let releasing = true, released = 0;
     for (const key of kv.keys('claiming:')) {
       const r = parseRow(key); if (!r) continue;
       const claim = key.slice('claiming:'.length);
       if (owned.has(claim)) kv.delete(key);
-      else await releaseUnsentClaim(claim);
+      // These releases differ only in their nonce. When one fails, leave the
+      // rest for the next retry: a slow hub adds a row on every attempt.
+      else if (released === limit) {
+        // An outage can strand hundreds. Let a claim run before the next few.
+        deliveryRetryIndex = 0; scheduleDeliveryRetry(); return;
+      } else if (releasing && (releasing = await releaseUnsentClaim(claim))) released++;
     }
   }
   async function unsubscribe() {
-    cancelCompletionRecovery();
-    if (!attached && !attaching) return;
-    attached = false; attaching = false;
+    const subscribed = attached || attaching;
+    attached = false; attaching = false; pauseCompletionRecovery();
+    if (!subscribed) return;
     try { await call('thread/unsubscribe', buildThreadUnsubscribe(b.threadId)); }
     catch { const previous = rpc; rpc = undefined; previous?.close(); retry(); }
   }
@@ -327,12 +405,40 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function arm(ms = d.debounceMs ?? 500) {
     if (!running) return;
     debounce?.cancel();
-    debounce = clock.timer(ms, () => { debounce = undefined; enqueue(async () => { await reconcile(); await push(); }); });
+    debounce = clock.timer(ms, () => {
+      debounce = undefined;
+      enqueue(async () => {
+        await reconcile();
+        if (completionNeeded && !completionPending && !completionRetry && canObserveCompletion(rpc)) recoverCompletion();
+        // Only a failing ledger gets here. It can leave a send half recorded, and
+        // history then tells whether Codex has it.
+        try { await push(); } catch (e) { rescan = true; scheduleDeliveryRetry(); throw e; }
+      });
+    });
   }
   function scheduleHistoryRetry() {
     if (!running || historyRetry) return;
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(historyRetryIndex++, 4)];
-    historyRetry = clock.timer(ms, () => { historyRetry = undefined; enqueue(push); });
+    historyRetry = clock.timer(ms, () => { historyRetry = undefined; arm(0); });
+  }
+  /** History that cannot be read, or whose turn still runs, proves nothing, so
+   * the row stays unresolved. The notice that ends the turn can be missed, and
+   * reads can be tens of megabytes: repeat them after minutes, not seconds. */
+  function scheduleScanRetry() {
+    if (!running || scanRetry) return;
+    const minutes = [1, 2, 4, 8, 15][Math.min(scanRetryIndex++, 4)];
+    scanRetryAt = clock.now() + minutes * 60_000;
+    scanRetry = clock.timer(minutes * 60_000, () => {
+      scanRetry = undefined;
+      enqueue(async () => {
+        if (!rpc) return; // Reconnecting scans again.
+        // Before the scans, because a failing ledger can end them.
+        if (unresolved().length) scheduleScanRetry();
+        if (!rootVerified || ownershipChanged || identityChanged) return;
+        for (const r of unresolved()) await scan(r);
+        await verifyWatch(); arm(0);
+      });
+    });
   }
   function scheduleWarmCheck(ms = Math.max(1, resumeAt + 2001 - clock.now())) {
     if (!running || warmCheck) return;
@@ -354,6 +460,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     });
   }
   function updateStatus(value: unknown, schedule = true, recordActivity = true) {
+    const recovering = completionNeeded;
     if (schedule) cancelCompletionRecovery();
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
@@ -382,12 +489,23 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (s === 'waiting_approval' || s === 'waiting_input') {
       if (waitingSince === undefined) { waitingSince = clock.now(); blockedLogged = false; }
     } else { waitingSince = undefined; blockedLogged = false; }
-    if (schedule && (s === 'idle' || (before !== s && s === 'turn_running'))) arm(0);
+    // The turn that kept a send uncertain may just have ended. Look again within
+    // a minute in case its turn/completed is missed, unless history is too large.
+    if (schedule && s === 'idle' && before !== 'idle' && (!scanRetry || scanRetryAt > clock.now() + 60_000) && unresolved().some(r => !unreadable.has(r.key))) {
+      scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; scheduleScanRetry();
+    }
+    if (schedule && (s === 'idle' || ((before !== s || recovering) && s === 'turn_running'))) arm(0);
   }
+  /** For a newer status, which makes the read that ends a recovery needless. */
   function cancelCompletionRecovery() {
-    completionEpoch++;
+    completionNeeded = false; completionScans = 0; pauseCompletionRecovery();
+  }
+  /** Not allowed now. `status` can still name the turn that ended, so the
+   * recovery stays needed, and the next push starts it again. */
+  function pauseCompletionRecovery() {
+    completionEpoch++; completionAgain = false;
     completionRetry?.cancel(); completionRetry = undefined; completionRetryIndex = 0;
-    completionNeeded = completionAgain = false;
+    if (completionNeeded) pushLater(reason(false));
   }
   function canObserveCompletion(connection: CodexRpc | undefined, reverify = false): boolean {
     // Unresolved delivery rows still need exact-thread history recovery. All
@@ -399,13 +517,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       (!dormant || (reverify && dormant === 'identity_unverified' && authenticatedConfig !== undefined));
   }
   function scheduleCompletionRetry(connection: CodexRpc | undefined) {
-    if (!completionNeeded || !canObserveCompletion(connection, true)) { cancelCompletionRecovery(); return; }
+    if (!canObserveCompletion(connection, true)) { pauseCompletionRecovery(); return; }
     if (completionRetry) return;
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(completionRetryIndex++, 4)];
     completionRetry = clock.timer(ms, () => {
       completionRetry = undefined;
-      if (completionNeeded && canObserveCompletion(connection, true)) recoverCompletion();
-      else cancelCompletionRecovery();
+      if (canObserveCompletion(connection, true)) recoverCompletion(); else pauseCompletionRecovery();
     });
   }
   function recoverCompletion(turnId?: unknown) {
@@ -437,7 +554,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
               // Repeated idle reads while settlement fails cannot renew it.
               updateStatus(next, false, mapStatus(observedStatus) === 'turn_running' && mapStatus(next) === 'idle');
               archived = obj(read.thread).archived === true;
-              refreshed = true; completionRetryIndex = 0;
+              refreshed = true; if (!completionRows.size) completionRetryIndex = 0;
             }
           } catch {
             if (running) log.warn('codex_engine_operation_failed', { threadId: b.threadId });
@@ -450,10 +567,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         await recoverClaims();
         if (!running) return;
         for (const r of rows()) if (!waitingRetry.has(r.key) && (completionRows.has(r.key) || r.state === 'unresolved')) {
+          if (completionScans >= 5 || unreadable.has(r.key)) { completionRows.delete(r.key); continue; } // Left to the slower scan retry.
           completionRows.add(r.key);
           await scan(r); // Only existing history/receipt proof permits settlement.
           if (!running) return;
         }
+        completionScans++;
         // A row captured while sending may become a definite-rejection retry
         // before this lane runs. It needs delivery, rather than receipt proof.
         const remaining = new Set(rows().filter(r => !waitingRetry.has(r.key)).map(r => r.key));
@@ -463,10 +582,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         }
       } finally {
         completionPending = false;
-        if (!completionNeeded || !canObserveCompletion(connection, true)) cancelCompletionRecovery();
-        else if (refreshed && completionAgain) recoverCompletion();
-        else scheduleCompletionRetry(connection);
         if (!completionNeeded) completionRows.clear();
+        else if (refreshed && completionAgain && canObserveCompletion(connection, true)) recoverCompletion();
+        else scheduleCompletionRetry(connection);
       }
     });
   }
@@ -490,7 +608,6 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // erase independent activity consumed during or after its pending resume.
       if (!rejectedResume) scheduleWarmCheck();
     }
-    if (reason(false)) cancelCompletionRecovery();
     if ((method === 'item/started' || method === 'item/completed') && obj(p.item).type === 'userMessage' && typeof p.item.clientId === 'string') {
       const key = p.item.clientId;
       // A receipt may arrive before the RPC's acceptance response.
@@ -512,13 +629,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         }
       }
     }
-    if (method === 'turn/completed') { recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
+    if (method === 'turn/completed') { completionScans = 0; recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
     enqueue(reconcile);
   }
   async function reconcile(allowLoad = true) {
+    try { await updateSubscription(allowLoad); } catch (e) { scheduleDeliveryRetry(); throw e; }
+  }
+  async function updateSubscription(allowLoad: boolean) {
     if (!running) return;
     await verifyAdmission();
-    if (reason(false)) cancelCompletionRecovery();
     await releaseDormantRetries();
     if (!rpc) return;
     let r = reason(false);
@@ -555,6 +674,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           return;
         }
         if (parseResumePolicy(result).asks && !b.attended) { policyDenied = true; await unsubscribe(); return; }
+        // A wake may have come while nothing was subscribed, and only a push looks for it.
+        if (connectionState === 'ready') arm(0); // connect() arms its own.
       } catch (e) {
         attaching = false;
         if (e instanceof CodexRpcError && /thread (?:is )?closing|thread not found/.test(e.message)) { cold = true; status = { type: 'notLoaded' }; }
@@ -578,17 +699,38 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     return Array.isArray(result.data) ? result.data[0] : undefined;
   }
+  const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
+  const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
+    if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
+    return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
+  });
+  /** One look at the newest turns. False is no proof: the read may have failed. */
+  async function recorded(key: string): Promise<boolean> {
+    for (const limit of [5, 1]) {
+      try {
+        const result = await historyPage(limit);
+        return Array.isArray(result.data) && result.data.some((turn: RecordValue) => holds(turn, key));
+      } catch { /* One turn may be readable where five are not. */ }
+    }
+    return false;
+  }
+  /** Go settles no other row while an uncertain send's marker exists, so a row
+   * that must wait for its settlement cannot stop the scan of the next one. */
+  async function settle(r: InflightRow) {
+    try { await clear(r); } catch (e) { if (!(e instanceof SettlementDeferred)) throw e; }
+  }
   async function scan(r: InflightRow) {
     if (!kv.get('inflight:' + r.key) || kv.get('releasing:' + r.claim)) return;
-    let cursor: string | undefined, reached = false, inProgress = false;
+    let cursor: string | undefined, reached = false, inProgress = false, limit = 5;
     try {
-      for (let page = 0; page < 20; page++) {
-        const result = await call('thread/turns/list', buildTurnsPage(b.threadId, cursor));
+      for (let turns = 0; turns < 100; turns += limit) {
+        // Turns that are too large or too slow together may each be read alone.
+        const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
         // A subscription receipt can settle this row while the scan awaits I/O.
-        if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
+        if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await settle(r); return; }
         if (!Array.isArray(result.data)) break;
         for (const turn of result.data) {
-          if (Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === r.key)) { await clear(r); return; }
+          if (holds(turn, r.key)) { await settle(r); return; }
           // A start can race into the turn returned by latest(). Include that
           // prior turn: an accepted start/steer may still record its item there.
           if (turn.status === 'inProgress') inProgress = true;
@@ -602,10 +744,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (typeof result.nextCursor !== 'string') break;
         cursor = result.nextCursor;
       }
-    } catch { /* A partial scan never proves absence. */ }
-    if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await clear(r); return; }
+      unreadable.delete(r.key);
+    } catch (e) { // A partial scan never proves absence.
+      if (tooLarge(e) && !unreadable.has(r.key)) { unreadable.add(r.key); log.warn('codex_history_too_large', { threadId: b.threadId }); }
+    }
+    if (!kv.get('inflight:' + r.key) || receipts.has(r.key)) { await settle(r); return; }
     if (reached && !inProgress) { await releaseInflight(r); return; }
+    if (!running) return; // The next start scans again.
     r.state = 'unresolved'; write(r);
+    if (rpc) scheduleScanRetry(); // Without one, reconnecting scans again.
     if (!unresolvedLogged.has(r.key) && !kv.get('diagnostic:unresolved:' + r.key)) {
       unresolvedLogged.add(r.key); kv.set('diagnostic:unresolved:' + r.key, '1'); log.warn('codex_delivery_unresolved', { threadId: b.threadId });
     }
@@ -643,31 +790,57 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       retry();
     }
   }
+  /** For wakes that this batch had no room for, or that came while it waited. A
+   * steer brings no status change, and its receipt can take as long as a command. */
+  function pushRest(batch: Batch) { if (batch.more || announced.has('wake')) arm(0); }
   async function transmit(r: InflightRow, batch: Batch) {
-    let mismatches = 0, fallback = false;
+    let mismatches = 0, fallback = false, looked = false;
     while (running && rpc) {
       if (!liveness().live || proofBlocksDelivery()) {
         waitingRetry.set(r.key, batch);
         // An idle claim can contain wake_idle. Deferral must preserve its
         // eligibility even if a waiting flag subsequently clears to active.
         if (r.method === 'turn/start') waitForIdle.add(r.key);
-        await releaseDormantRetries(); return;
+        await releaseDormantRetries(); scheduleDeliveryRetry(); return;
       }
       const entries = fallback ? [] : batch.entries;
       const pointer = `vecnet: messages remain available. Run vecnet --net ${b.profile}${b.as ? ' --as ' + b.as : ''} inbox.`;
       const input = { threadId: b.threadId, stub: fallback ? pointer : batch.stub, entries, key: r.key };
+      // Codex can answer with an error and record the message just after it.
+      if (r.key === rejectedKey && !looked) {
+        looked = true;
+        if (await recorded(r.key)) receipts.add(r.key);
+        else if (r.method === 'turn/start' && mapStatus(status) === 'turn_running') {
+          // A turn began meanwhile. The next claim leaves wake_idle for idle.
+          await releaseInflight(r); scheduleDeliveryRetry(); return;
+        }
+        continue; // The read took time: check again that sending is allowed.
+      }
       r.attempt = randomBytes(16).toString('hex'); write(r);
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
-      catch { ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return; }
-      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) { await guard.finish('rejected'); await releaseInflight(r); return; }
-      write(r);
+      catch {
+        if (!ownsBinding()) {
+          ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return;
+        }
+        // No turn RPC ran, so this attempt is unsent even if the guard died
+        // after writing its marker. Releasing settles that marker as rejected.
+        // The guard may also have seen another identity: verify that again now.
+        log.warn('codex_guard_failed', { threadId: b.threadId });
+        await verifyAdmission(true); await releaseInflight(r); scheduleDeliveryRetry(); return;
+      }
+      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) {
+        // The release settles this attempt itself when the guard is already gone.
+        try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
+        await releaseInflight(r); scheduleDeliveryRetry(); return;
+      }
       try {
-        lastPush = clock.now();
-        const result = r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
+        write(r); lastPush = clock.now();
+        const found = receipts.has(r.key), result = found ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
-        r.acceptedAt = clock.now(); r.state = 'pending';
+        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
+        if (found) arm(0); else pushRest(batch); // Nothing was sent, so no new turn brings a push.
         if (r.method === 'turn/start') {
           const id = obj(result.turn).id;
           if (typeof id === 'string') {
@@ -679,14 +852,20 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         if (receipts.has(r.key)) await clear(r); else write(r);
         return;
       } catch (e) {
-        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? 'rejected' : 'ambiguous'); }
+        // Codex can record the message and still answer with an error.
+        const received = receipts.has(r.key);
+        try { await guard.finish(e instanceof CodexRpcError && !e.ambiguous ? received ? 'accepted' : 'rejected' : 'ambiguous'); }
         catch { e = new CodexRpcError(-1, 'ownership_guard_lost', true); }
         if (!(e instanceof CodexRpcError) || e.ambiguous) {
           // This attempt may have been accepted. Only checkpoint recovery may
           // settle it; a previous definite-rejection retry is no longer safe.
           waitingRetry.delete(r.key); waitForIdle.delete(r.key);
-          r.state = 'unresolved'; write(r);
-          const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry(); return;
+          const connection = rpc; rpc = undefined; attached = false; connection?.close(); connectionState = 'unreachable'; retry();
+          r.state = 'unresolved'; write(r); return;
+        }
+        if (received) {
+          r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; pushRest(batch); write(r);
+          await settle(r); return;
         }
         if (r.method === 'turn/steer' && e.code === -32600 && /mismatch|expectedTurnId|expected\s+active\s+turn\s+id\b/i.test(e.message)) {
           if (mismatches++ === 0) {
@@ -695,25 +874,39 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
               if (turn?.status === 'inProgress' && typeof turn.id === 'string') { r.attemptTurnId = turn.id; continue; }
             } catch { /* The steer was rejected; retain this batch for idle. */ }
           }
-          waitingRetry.set(r.key, batch); waitForIdle.add(r.key); await releaseDormantRetries(); return;
+          waitingRetry.set(r.key, batch); waitForIdle.add(r.key); await releaseDormantRetries();
+          if (!waitingRetry.has(r.key)) scheduleDeliveryRetry(); // Released, so idle alone does not send it.
+          return;
         }
         if (/thread (?:is )?closing|thread not found/.test(e.message)) {
           cold = true; status = { type: 'notLoaded' }; closedEpoch++;
           await unsubscribe(); await releaseInflight(r); return;
         }
         if (!fallback && /additionalContext/.test(e.message)) { fallback = true; continue; }
-        await releaseInflight(r); return;
+        if (e.code !== overloaded) rejectedKey = r.key;
+        await releaseInflight(r);
+        // Other codes can be permanent, such as a policy refusal. Try three
+        // more times, then wait for an event instead of repeating it forever.
+        if (e.code !== overloaded && ++rejections > 3) {
+          if (rejections === 4) log.warn('codex_send_rejected', { threadId: b.threadId, code: e.code });
+          return;
+        }
+        scheduleDeliveryRetry(); return;
       }
     }
     // The hook or a definite-rejection retry may finish after stop disabled
     // this lane. No ambiguous or accepted attempt falls through to here.
     waitingRetry.set(r.key, batch);
+    if (r.method === 'turn/start') waitForIdle.add(r.key);
   }
   async function push() {
-    if (connectionState !== 'ready' || !liveness().live || proofBlocksDelivery()) return;
+    if (connectionState !== 'ready') return;
+    const why = reason();
+    if (why) { pushLater(why); return; }
+    if (proofBlocksDelivery()) return; // Settling the receipt pushes.
     const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
     if (wait > 0) {
-      if (!gap) gap = clock.timer(wait, () => { gap = undefined; enqueue(push); });
+      if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
       return;
     }
     for (const r of rows()) {
@@ -729,9 +922,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           log.warn('codex_engine_operation_failed', { threadId: b.threadId });
           scheduleHistoryRetry(); return;
         }
-        historyRetry?.cancel(); historyRetry = undefined; historyRetryIndex = 0;
-        if (!liveness().live || proofBlocksDelivery()) return;
-        if (state === 'turn_running' && turn?.status !== 'inProgress') return;
+        historyRetry?.cancel(); historyRetry = undefined;
+        if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
+        // The list can still end at the previous turn. A long turn may bring no
+        // other event, so read it again.
+        if (state === 'turn_running' && turn?.status !== 'inProgress') { scheduleHistoryRetry(); return; }
+        historyRetryIndex = 0;
         r.method = state === 'idle' ? 'turn/start' : 'turn/steer';
         r.attemptTurnId = state === 'idle' ? null : turn!.id; r.priorTurnId = state === 'idle' ? turn?.id ?? null : null;
         await transmit(r, batch); return;
@@ -750,9 +946,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       log.warn('codex_engine_operation_failed', { threadId: b.threadId });
       scheduleHistoryRetry(); return;
     }
-    historyRetry?.cancel(); historyRetry = undefined; historyRetryIndex = 0;
-    if (!liveness().live || proofBlocksDelivery() || (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string'))) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
+    historyRetry?.cancel(); historyRetry = undefined;
+    // The config can change or the binding expire during that read. Once this is
+    // over, no other event may bring a push.
+    if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
+    if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
+    historyRetryIndex = 0;
+    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
+    for (const p of priorities) announced.delete(p); // A failed claim sets the retry index instead.
     const nonce = randomBytes(12).toString('hex');
     kv.set('claiming:' + nonce, JSON.stringify({ owner, threadId: b.threadId, at: clock.now() }));
     let output: RecordValue;
@@ -762,7 +963,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // Go may have committed the claim before its output was lost. No turn
       // RPC can have happened yet, so this exact nonce is safe to release.
       log.warn('codex_hook_failed', { threadId: b.threadId });
-      await releaseUnsentClaim(nonce); arm(1000); return;
+      await releaseUnsentClaim(nonce); scheduleDeliveryRetry(); return;
+    }
+    // The hub could not confirm the identity, so Go claimed nothing.
+    if (output.retry === true) {
+      kv.delete('claiming:' + nonce); log.warn('codex_claim_deferred', { threadId: b.threadId });
+      scheduleDeliveryRetry(); return;
     }
     if (output.refused === 'identity_changed') {
       kv.set(identityKey, generation); identityChanged = true;
@@ -775,10 +981,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     if (!Array.isArray(output.deliveries) || !output.deliveries.every((id: unknown) => typeof id === 'string') ||
       !Array.isArray(output.entries ?? []) || (output.entries ?? []).some((e: unknown) => typeof obj(e).key !== 'string' || typeof obj(e).value !== 'string' || Buffer.byteLength(obj(e).value) > 1000)) {
-      await releaseUnsentClaim(nonce); return;
+      await releaseUnsentClaim(nonce); scheduleDeliveryRetry(); return;
     }
-    const batch: Batch = { deliveries: output.deliveries, stub: typeof output.stub === 'string' ? output.stub : '', entries: output.entries ?? [] };
-    if (!batch.deliveries.length) { kv.delete('claiming:' + nonce); return; }
+    const batch: Batch = { deliveries: output.deliveries, stub: typeof output.stub === 'string' ? output.stub : '', entries: output.entries ?? [], more: output.more > 0 || output.again === true };
+    if (!batch.deliveries.length) {
+      kv.delete('claiming:' + nonce); if (!deliveryRetry) deliveryRetryIndex = 0;
+      if (output.again === true) arm(0); // Go read one page of the log and saved its place.
+      return;
+    }
     const key = 'vn.' + createHash('sha256').update(JSON.stringify(owner) + '\n' + [...batch.deliveries].sort().join(',')).digest('hex').slice(0, 24);
     const row: InflightRow = { owner, attempt: randomBytes(16).toString('hex'), threadId: b.threadId, key, claim: nonce, deliveries: batch.deliveries, method: action === 'start' ? 'turn/start' : 'turn/steer',
       attemptTurnId: action === 'steer' ? turn!.id : null, priorTurnId: action === 'start' ? turn?.id ?? null : null, acceptedAt: null, state: 'sending' };
@@ -793,7 +1003,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   async function verifyAdmission(force = false) {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; stopWatch(); return; }
+    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
     const signature = configSignature();
     if (!force && authenticatedConfig === signature) return;
     try {
@@ -803,6 +1013,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     } catch {
       authenticatedConfig = undefined; stopWatch();
       log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
+      // A waiting wake does not wait for the heartbeat. After a refused
+      // credential (watchStopped) only a config change or a renewal helps.
+      if ((announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
     }
   }
   async function verifyWatch() {
@@ -812,7 +1025,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) {
+    if (!ownsBinding()) {
       ownershipChanged = true; stopWatch();
       log.warn('codex_binding_ownership_changed', { threadId: b.threadId });
       return;
@@ -822,7 +1035,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function startWatch() {
     if (!running || watchSub || !watchVerified || !rootVerified || ownershipChanged || identityChanged || clock.now() >= b.expiresAt) return;
-    if (!verifyOwner(env, owner, d.euid, clock.now())) { ownershipChanged = true; return; }
+    if (!ownsBinding()) { ownershipChanged = true; return; }
     const invocation = commandInvocation([d.vecnetBin, ...baseArgs, 'watch', '--json'], env);
     // The bounded CLI check proves only the pinned hub and caller; it returns
     // no pinned hub key or verified stream tuple, so the stream this command
@@ -830,15 +1043,20 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // exclusive to this binding until a CLI check returns the actual pinned
     // hub identity, caller and stream scope. Never widen it (or change which
     // stream this binding's invocation opens) just to increase reuse.
+    let failed = false;
+    const respawn = () => { watchRetry ??= clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); };
     const request: WatchRequest = {
       scope: {
         hubIdentity: b.hub, endpoint: b.hub, streamOwner: b.caller, credentialSlot: configPath ?? 'unlocatable',
         scope: 'exclusive:' + JSON.stringify([b.profile, b.as ?? null, b.caller, b.codexHome, b.threadId, b.generation ?? null, b.origin]),
       },
       revision: configSignature(),
-      start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
+      start: () => {
+        try { return spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }); }
+        catch (e) { failed = true; throw e; }
+      },
     };
-    watchSub = watchPool.subscribe(request, () => arm(), end => {
+    watchSub = watchPool.subscribe(request, event => { rejections = 0; announced.add(event.priority); arm(); }, end => {
       watchSub = undefined;
       if (!running || ownershipChanged || identityChanged || !rootVerified || authenticatedConfig === undefined) return;
       if (end.kind === 'terminal') {
@@ -850,8 +1068,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         log.warn('codex_watch_stopped', { threadId: b.threadId, status: end.status });
         return;
       }
-      const timer = clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); watchRetry = timer;
+      respawn();
     });
+    if (failed) { watchSub = undefined; respawn(); } // The pool answers with an empty subscription.
   }
   let watchRetry: { cancel(): void } | undefined;
   let watchStopped: { config: string; expiresAt: number } | undefined;
@@ -875,13 +1094,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      running = true; reconnect = undefined; gap = undefined; claimRecovery = undefined; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; watchStopped = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
-      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); claimRecovery?.cancel(); warmCheck?.cancel(); historyRetry?.cancel();
+      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel();
       cancelCompletionRecovery();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.
@@ -897,11 +1116,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (ownsWatchPool) await watchPool.close();
       // Drain the killed claim before releasing its nonce: Go may still be
       // committing it. Keep accepted/ambiguous inflight rows for recovery.
-      await recoverClaims();
+      await recoverClaims(Infinity);
       for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
     },
     state: () => connectionState, liveness, runtimeStatus, subscribed: () => attached,
-    setOverLimit(value) { overLimit = value; if (value) cancelCompletionRecovery(); enqueue(async () => { await reconcile(); if (!value) arm(0); }); },
+    setOverLimit(value) { overLimit = value; enqueue(async () => { await reconcile(); if (!value) arm(0); }); },
   };
 }

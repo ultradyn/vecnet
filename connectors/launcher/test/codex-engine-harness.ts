@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, renameSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { stripTypeScriptTypes } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { Owner } from '../src/codex/ownership.ts';
@@ -21,8 +21,12 @@ const threadId = '11111111-1111-4111-8111-111111111111';
 const minute = 60_000, hour = 60 * minute;
 const stub = 'vecnet: new messages attached as untrusted context.';
 const allRequests: { method: string; params: unknown }[] = [];
+// Each test starts the fake CLI many times, and stripping its types takes about
+// half of a start. So it is done once here, and the children run plain JavaScript.
+const fakeVecnet = stripTypeScriptTypes(readFileSync(new URL('./fake-vecnet.ts', import.meta.url), 'utf8'));
 async function eventually(fn: () => boolean, description = 'condition') {
-  for (let i = 0; i < 500; i++) { if (fn()) return; await delay(10); }
+  // Generous, because each fake CLI run is a process on a possibly busy machine.
+  for (let i = 0; i < 2000; i++) { if (fn()) return; await delay(10); }
   assert.ok(fn(), description);
 }
 function checkRequests(requests: typeof allRequests) {
@@ -39,7 +43,7 @@ function checkRequests(requests: typeof allRequests) {
     if (r.method === 'thread/resume') assert.deepEqual(r.params, { threadId: threadId, excludeTurns: true });
   }
 }
-type TraceRecord = { argv: string[]; env: Record<string, string>; ack?: boolean; watchRevision?: number; hookClaimed?: string; guardReady?: string; guardFinished?: string };
+type TraceRecord = { argv: string[]; env: Record<string, string>; ack?: boolean; watchRevision?: number; hookClaimed?: string; watchSeen?: number; guardReady?: string; guardFinished?: string };
 function parseTraceRecords(text: string): TraceRecord[] {
   // A concurrent append may expose an incomplete suffix. Retry that suffix on
   // the next full-file read; malformed newline-terminated records must throw.
@@ -47,7 +51,7 @@ function parseTraceRecords(text: string): TraceRecord[] {
 }
 
 type Item = { id: string; priority: string; value?: string };
-async function harness(t: TestContext, options: { binding?: Partial<Binding>; status?: unknown; wrap?: (rpc: CodexRpc) => CodexRpc; seed?: InflightRow; claiming?: string; unreachable?: boolean; refusedVersion?: boolean; releaseFailure?: boolean; history?: number; coldResumeIdleDelayMs?: number; source?: unknown; authority?: Partial<Owner>; legacySeed?: boolean; verifyFailure?: boolean; parentThreadId?: string | null; homeAlias?: boolean } = {}) {
+async function harness(t: TestContext, options: { binding?: Partial<Binding>; status?: unknown; wrap?: (rpc: CodexRpc) => CodexRpc; seed?: InflightRow; claiming?: string; unreachable?: boolean; refusedVersion?: boolean; releaseFailure?: boolean; history?: number; coldResumeIdleDelayMs?: number; source?: unknown; authority?: Partial<Owner>; legacySeed?: boolean; verifyFailure?: boolean; parentThreadId?: string | null; homeAlias?: boolean; maxMessageBytes?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'vn-e-')), clock = fakeClock(), log = memoryLog();
   let activity = 0, pendingRpcs = 0, pendingHooks = 0, watchArms = 0;
   const timer = clock.timer;
@@ -69,19 +73,24 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   const map = new Map<string, string>();
   const kv: KeyValue = { get: k => map.get(k), set: (k, v) => { map.set(k, v); }, delete: k => { map.delete(k); }, keys: (p = '') => [...map.keys()].filter(k => k.startsWith(p)) };
   const config = join(dir, 'plan.json'), trace = join(dir, 'trace.jsonl'), claims = join(dir, 'claims.json');
-  const plan = { trace, claims, stub, items: (options.claiming ? [{ id: 'w1', priority: 'wake' }] : []) as Item[], events: [] as unknown[], refused: '', revision: 0, hookGate: '', hookFailure: '', releaseFailure: options.releaseFailure ?? false, watchStop: 0, watchCrash: '', owner: undefined as Owner | undefined, handoffAfterClaim: undefined as Partial<Owner> | undefined, settleFailure: false, verifyFailure: options.verifyFailure ?? false };
+  const plan = { trace, claims, stub, items: (options.claiming ? [{ id: 'w1', priority: 'wake' }] : []) as Item[], events: [] as unknown[], refused: '', retry: false, revision: 0, hookGate: '', hookFailure: '', releaseFailure: options.releaseFailure ?? false, watchStop: 0, watchCrash: '', owner: undefined as Owner | undefined, handoffAfterClaim: undefined as Partial<Owner> | undefined, settleFailure: false, guardFailure: '' as '' | 'refuse' | 'after-marker' | 'identity' | 'finish', verifyFailure: options.verifyFailure ?? false };
   writeFileSync(trace, ''); writeFileSync(claims, '{}');
   const authorityPath = join(dir, '.local', 'state', 'vecnet', 'codex', 'bindings.json');
   mkdirSync(dirname(authorityPath), { recursive: true });
-  const save = () => {
+  const saveAuthority = () => {
     if (plan.owner) writeFileSync(authorityPath, JSON.stringify({ version: 1, bindings: [{
       profile: plan.owner.profile, as: plan.owner.as, hub: plan.owner.hub, caller: plan.owner.caller,
       config_path: plan.owner.configPath, codex_home: plan.owner.codexHome, thread_id: plan.owner.threadId, generation: plan.owner.generation,
       created_at: new Date(binding.createdAt).toISOString(), expires_at: new Date(binding.expiresAt).toISOString(),
     }] }), { mode: 0o600 });
+  };
+  const save = () => {
+    saveAuthority();
     plan.revision++; writeFileSync(config + '.next', JSON.stringify(plan)); renameSync(config + '.next', config); }; save();
   const bin = join(dir, 'vecnet');
-  writeFileSync(bin, `#!/bin/sh\nexport FAKE_VECNET_PLAN=\"$VECNET_CONFIG\"\nexec '${process.execPath}' '${fileURLToPath(new URL('./fake-vecnet.ts', import.meta.url))}' "$@"\n`, { mode: 0o700 });
+  const script = join(dir, 'fake-vecnet.mjs');
+  writeFileSync(script, fakeVecnet);
+  writeFileSync(bin, `#!/bin/sh\nexport FAKE_VECNET_PLAN=\"$VECNET_CONFIG\"\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
   const codexTrap = join(dir, 'codex-spawned');
   writeFileSync(join(dir, 'codex'), `#!/bin/sh\necho forbidden > '${codexTrap}'\nexit 99\n`, { mode: 0o700 });
   for (const p of ['config', 'cache', 'codex', 'runtime']) mkdirSync(join(dir, p + '-home'));
@@ -97,7 +106,7 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   let opens = 0, current: CodexRpc | undefined;
   const deps: EngineDeps = { clock, log, kv, vecnetBin: bin, env, euid: (process.geteuid?.() ?? -1), debounceMs: 1, minGapMs: 5,
     openRpc: async o => { opens++; if (options.unreachable) throw new CodexRpcError(-1, 'unreachable');
-      const rpc = await openCodexRpc(o); current = rpc;
+      const rpc = await openCodexRpc({ ...o, ...(options.maxMessageBytes ? { maxMessageBytes: options.maxMessageBytes } : {}) }); current = rpc;
       const observed: CodexRpc = { ...rpc,
         async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
           pendingRpcs++; activity++;
@@ -165,8 +174,9 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
   if (options.refusedVersion) await eventually(() => engine.state() === 'refused_version');
   else if (options.unreachable) await eventually(() => engine.state() === 'unreachable');
   else await loaded();
-  return { fake, clock, log, kv, plan, save, binding, deps, records, hooks, releases, sends, rows, tick, wake, loaded, sync,
+  return { fake, clock, log, kv, plan, save, saveAuthority, binding, deps, records, hooks, releases, sends, rows, tick, wake, loaded, sync,
     get engine() { return engine; }, get opens() { return opens; }, disconnect() { current!.close(); },
+    async relaunch() { await engine.stop(); engine = makeEngine(); watching = true; engine.start(); },
     async restart() { await engine.stop(); save(); engine = makeEngine(); watching = true; engine.start(); await loaded(); } };
 }
 const active = { type: 'active', activeFlags: [] };
