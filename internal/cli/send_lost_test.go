@@ -373,12 +373,14 @@ func TestSendRefusedThenAConnectionThatClosed(t *testing.T) {
 		}}
 		defer transport.CloseIdleConnections()
 		old := http.DefaultTransport
-		http.DefaultTransport = onConnection{transport, func() {
+		// The connection of the request before goes back to the pool first, so
+		// there is only one.
+		http.DefaultTransport = beforeRequest{onConnection{transport, func() {
 			if posts.Load() > 0 {
 				kept.Close()
 				synctest.Wait()
 			}
-		}}
+		}}, synctest.Wait}
 		defer func() { http.DefaultTransport = old }()
 		var out, errs bytes.Buffer
 		code := cli.RunContext(t.Context(), []string{"send", "peer_00000000000000000000000002", "text", "--hold"}, strings.NewReader(""), &out, &errs, u.getenv)
