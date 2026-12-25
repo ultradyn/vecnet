@@ -267,9 +267,9 @@ func (f *appHookFixture) claimArgs(nonce, priorities string) []string {
 }
 
 // runCut is run where a read of the log stops soon.
-func (f *appHookFixture) runCut(t *testing.T, nonce, priorities string) (appHookOutput, string) {
+func (f *appHookFixture) runCut(t *testing.T, after time.Duration, nonce, priorities string) (appHookOutput, string) {
 	t.Helper()
-	endHookPollsAfter(t, 500*time.Millisecond)
+	endHookPollsAfter(t, after)
 	out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
 	var got appHookOutput
 	if e := json.Unmarshal([]byte(out), &got); e != nil {

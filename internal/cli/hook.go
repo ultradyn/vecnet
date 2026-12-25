@@ -38,6 +38,7 @@ const (
 	hookMaxItems      = 8
 	hookMaxUnits      = 6000
 	hookPostToolEvery = 5 * time.Second
+	hookPauseMax      = time.Minute
 	hookPageLimit     = 500
 	// hookPollLimit is what a run asks for once it has a cursor. It shows at most
 	// hookMaxItems, and reads on when a page holds none.
@@ -476,6 +477,14 @@ func (a *app) hookPollInto(ctx context.Context, c *client, q url.Values, body *p
 	return nil
 }
 
+// hookPause is the least time between a poll and that of the next tool hook. It
+// doubles with each run in a row that used up its time, so a hub that does not
+// answer holds up fewer tool calls. The longest pause is also how late a message
+// can be, once the hub is back, in a turn without a prompt.
+func hookPause(stalls int) time.Duration {
+	return min(hookPostToolEvery<<max(min(stalls, 5)-1, 0), hookPauseMax)
+}
+
 type hookResult struct {
 	diagnostics []byte
 }
@@ -869,7 +878,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this %s\n", hint.profile, owner.noun())
 			}
 		}
-		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPostToolEvery {
+		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPause(s.PollStalls) {
 			if outcome == admitRebound {
 				// The run answered an explicit rebind window with a success
 				// diagnostic: keep the new owner even though this run's poll
@@ -880,6 +889,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return errHookRateLimited
 		}
 		s.LastPostToolPoll = now
+		s.PollStalls++ // a run whose time is up saves nothing more, so count it now
 		return nil
 	})
 	if stop || e != nil {
@@ -945,7 +955,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	read := func(after string, limit int, patient bool) (hookEvents, error) {
 		return polled(a.hookPoll(c, after, limit, patient))
 	}
-	e = f.update(ctx, func(s *hookState) error {
+	claim := func(s *hookState) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -1094,8 +1104,21 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			a.rememberEvents(ch, claimed)
 		}
 		return finish(s)
+	}
+	inTime := func(s *hookState) {
+		if ctx.Err() == nil {
+			s.PollStalls = 0
+		}
+	}
+	e = f.update(ctx, func(s *hookState) error {
+		err := claim(s)
+		inTime(s)
+		return err
 	})
 	if e != nil {
+		if ctx.Err() == nil {
+			_ = f.update(ctx, func(s *hookState) error { inTime(s); return nil })
+		}
 		return hookResult{}
 	}
 	// The pi hook never acknowledges anything (docs/connectors/pi.md; the

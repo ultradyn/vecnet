@@ -331,7 +331,11 @@ func TestHookFirstRunKeepsAPartialCount(t *testing.T) {
 				return n == 2
 			}
 			env, path := hookFixture(t, tc.hub.serve)
-			endHookPollsAfter(t, 500*time.Millisecond)
+			wait := 500 * time.Millisecond
+			if tc.name == "deliveries" {
+				wait = 2 * time.Second // what is counted must arrive before it
+			}
+			endHookPollsAfter(t, wait)
 			out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
 			ctx := contextOf(t, out)
 			if !strings.Contains(ctx, tc.want) {
@@ -344,6 +348,20 @@ func TestHookFirstRunKeepsAPartialCount(t *testing.T) {
 				t.Fatalf("state=%+v acks=%q", s, tc.hub.acks)
 			}
 		})
+	}
+}
+
+// Messages can wait behind a whole page of receipts, which the first run does not
+// read past.
+func TestHookFirstRunFullPageWithoutADelivery(t *testing.T) {
+	h := (&pagingHub{}).receipts(hookPageLimit).deliveries(1, "text")
+	env, path := hookFixture(t, h.serve)
+	out, _ := runHook(t, env, "--event", "user-prompt")
+	if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || strings.Contains(ctx, "are waiting") {
+		t.Fatalf("context=%q", ctx)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.501" || s.BacklogClear {
+		t.Fatalf("state=%+v", s)
 	}
 }
 

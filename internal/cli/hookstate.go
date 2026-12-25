@@ -49,7 +49,10 @@ type hookState struct {
 	// written before this field, means not proved.
 	BacklogClear     bool      `json:"backlog_clear,omitempty"`
 	LastPostToolPoll time.Time `json:"last_post_tool_poll,omitzero"`
-	hookBinding      `json:"-"`
+	// PollStalls counts the hook runs in a row that used up their time. It sets
+	// how long tool hooks leave the hub alone (hookPause).
+	PollStalls  int `json:"poll_stalls,omitempty"`
+	hookBinding `json:"-"`
 }
 
 // bindingPath is the binding file beside a state file: <key>+session.json.
@@ -281,7 +284,7 @@ func (f stateFile) updateBy(ctx context.Context, fn func(*hookState) error, stri
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -399,6 +402,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
 		s.BacklogClear = false
+		s.PollStalls = 0
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {

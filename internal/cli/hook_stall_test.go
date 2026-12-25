@@ -1,0 +1,173 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// stallHub is a pagingHub that can stop answering. A run that meets it then ends
+// at once, as if its time were over, so no test waits for a real limit.
+type stallHub struct {
+	pagingHub
+	hung func(n int) bool
+	end  context.CancelFunc
+}
+
+func newStallHub() *stallHub {
+	h := &stallHub{hung: func(int) bool { return false }}
+	h.answer = func(n int, _ http.ResponseWriter, r *http.Request) bool {
+		if h.hung(n) {
+			h.end()
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+	return h
+}
+
+// run is one hook run at now, and reports how many polls it made.
+func (h *stallHub) run(t *testing.T, env map[string]string, now time.Time, event string) (polls int, out string) {
+	t.Helper()
+	previous := hookNow
+	hookNow = func() time.Time { return now }
+	defer func() { hookNow = previous }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.mu.Lock()
+	h.end, h.polls = cancel, nil
+	h.mu.Unlock()
+	var stdout, stderr bytes.Buffer
+	if code := RunContext(ctx, []string{"hook", "--event", event}, strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] }); code != 0 {
+		t.Fatalf("hook exit %d, stderr=%q", code, stderr.String())
+	}
+	return len(h.asked()), stdout.String()
+}
+
+func TestHookPause(t *testing.T) {
+	for stalls, want := range map[int]time.Duration{-1: 5, 0: 5, 1: 5, 2: 10, 3: 20, 4: 40, 5: 60, 6: 60, 1 << 40: 60} {
+		if got := hookPause(stalls); got != want*time.Second {
+			t.Errorf("pause after %d stalls = %s, want %s", stalls, got, want*time.Second)
+		}
+	}
+}
+
+func TestHookPausesWhileTheHubDoesNotAnswer(t *testing.T) {
+	h := newStallHub()
+	env, path := hookFixture(t, h.serve)
+	seedHook(t, path, "e1.0")
+	h.hung = func(int) bool { return true }
+	now := time.Now()
+	for i, pause := range []time.Duration{5, 10, 20, 40, 60, 60} {
+		pause *= time.Second
+		if polls, _ := h.run(t, env, now, "post-tool"); polls != 1 {
+			t.Fatalf("stall %d: %d polls, want 1", i+1, polls)
+		}
+		if polls, _ := h.run(t, env, now.Add(pause-time.Second), "post-tool"); polls != 0 {
+			t.Fatalf("polled again within %s after %d stalls", pause, i+1)
+		}
+		now = now.Add(pause)
+	}
+	// A prompt always polls, and its stall counts too.
+	if polls, _ := h.run(t, env, now.Add(-time.Second), "user-prompt"); polls != 1 {
+		t.Fatalf("a prompt made %d polls during the pause, want 1", polls)
+	}
+	if polls, _ := h.run(t, env, now.Add(50*time.Second), "post-tool"); polls != 0 {
+		t.Fatal("the prompt's stall did not start another pause")
+	}
+	// Once the hub answers a prompt, tool calls poll at the ordinary rate.
+	h.hung = func(int) bool { return false }
+	h.mu.Lock()
+	h.deliveries(1, "text")
+	h.mu.Unlock()
+	if _, out := h.run(t, env, now.Add(51*time.Second), "user-prompt"); !strings.Contains(out, "delivery=dly_1 ") {
+		t.Fatalf("out=%q", out)
+	}
+	if polls, _ := h.run(t, env, now.Add(56*time.Second), "post-tool"); polls != 1 {
+		t.Fatal("still paused after the hub answered")
+	}
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_stalls") {
+		t.Fatalf("state=%s, %v", raw, err)
+	}
+}
+
+// A failure that costs no time is no reason to wait.
+func TestHookQuickFailureEndsThePause(t *testing.T) {
+	purged := func(w http.ResponseWriter, oldest string) {
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprintf(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":%q}}}`, oldest)
+	}
+	for name, answer := range map[string]func(w http.ResponseWriter){
+		"401":       func(w http.ResponseWriter) { http.Error(w, "unauthorized", http.StatusUnauthorized) },
+		"503":       func(w http.ResponseWriter) { http.Error(w, "unavailable", http.StatusServiceUnavailable) },
+		"no answer": func(http.ResponseWriter) { panic(http.ErrAbortHandler) },
+		"garbage":   func(w http.ResponseWriter) { fmt.Fprint(w, "garbage") },
+		"purged":    func(w http.ResponseWriter) { purged(w, "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newStallHub()
+			h.answer = func(_ int, w http.ResponseWriter, _ *http.Request) bool { answer(w); return true }
+			env, path := hookFixture(t, h.serve)
+			now := time.Now()
+			seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, PollStalls: 4, LastPostToolPoll: now.Add(-time.Minute)})
+			if polls, _ := h.run(t, env, now, "post-tool"); polls == 0 {
+				t.Fatal("no poll after the pause")
+			}
+			if s := readHookState(t, path); s.PollStalls != 0 {
+				t.Fatalf("state=%+v, want no stalls", s)
+			}
+			if polls, _ := h.run(t, env, now.Add(5*time.Second), "post-tool"); polls == 0 {
+				t.Fatal("paused after a quick failure")
+			}
+		})
+	}
+}
+
+// The new place in the log is saved although the poll from there stalled, and
+// that does not make the run a success.
+func TestHookStallAfterAPurgedCursorCounts(t *testing.T) {
+	h := newStallHub()
+	h.hung = func(n int) bool { return n == 2 }
+	stall := h.answer
+	h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.7"}}}`)
+			return true
+		}
+		return stall(n, w, r)
+	}
+	env, path := hookFixture(t, h.serve)
+	seedHook(t, path, "e1.3")
+	h.run(t, env, time.Now(), "user-prompt")
+	unlock, err := lockPath(t.Context(), path+".lock") // the worker outlives its run
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if s := readHookState(t, path); s.PollCursor != "e1.7" || s.PollStalls != 1 {
+		t.Fatalf("state=%+v, want the resumption point and one stall", s)
+	}
+}
+
+// Another hub owes nothing for the old one's stalls, and the key must not stay
+// behind in a strictly updated state file.
+func TestHookStallsResetWithIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	id := hookIdentity{Hub: "http://hub", Caller: "peer_a", Cred: "0123456789abcdef"}
+	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred, PollCursor: "e1.5", PollStalls: 3})
+	id.Hub = "http://other"
+	if err := (stateFile{path}).updateMode(t.Context(), func(s *hookState) error { s.bind(id); return nil }, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_stalls") {
+		t.Fatalf("stalls survived the reset: %s, %v", raw, err)
+	}
+}

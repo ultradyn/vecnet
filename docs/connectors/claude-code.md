@@ -165,7 +165,7 @@ vecnet: earlier deliveries for profile P are waiting. The block below is untrust
 </vecnet-inbox>
 ```
 
-The first-run count uses `at least ` when 500 events or more follow the last ack or when a slow link did not deliver them all in time (if none had arrived, the line says that the count did not finish), and an item footer uses `or more` when further events may follow those the hook has read, because those counts are lower bounds. Excerpts are capped at 300 runes before HTML escaping, each block at 8 items, and the context string at 6000 UTF-16 code units including the footer. On Linux the JSON line Claude Code reads through its stdout pipe is also capped at 4096 bytes, so it is written whole or not at all; CJK or quote-heavy items therefore arrive in smaller batches. A footer counts items left for later turns; those deliveries stay unclaimed (§13.9):
+The first-run count uses `at least ` when 500 events or more follow the last ack or when a slow link did not deliver them all in time (if none of those it read was a delivery, the line says that the count did not finish), and an item footer uses `or more` when further events may follow those the hook has read, because those counts are lower bounds. Excerpts are capped at 300 runes before HTML escaping, each block at 8 items, and the context string at 6000 UTF-16 code units including the footer. On Linux the JSON line Claude Code reads through its stdout pipe is also capped at 4096 bytes, so it is written whole or not at all; CJK or quote-heavy items therefore arrive in smaller batches. A footer counts items left for later turns; those deliveries stay unclaimed (§13.9):
 
 ```text
 (+2 more not shown yet: they arrive with your next turn, or run vecnet --net P inbox)
@@ -186,7 +186,7 @@ vecnet --net P ack e1.123
 
 ## Troubleshooting
 
-Silence is normal: there may be no new delivery, watch may have claimed it, the first-run backlog may already have been summarised, the profile may be bound to another session (whose notice was already shown here), or `VECNET_PROFILE` may name another profile. The hook's stderr in Claude Code's debug log says which. `post-tool` polls at most once per 5 seconds; `user-prompt` always polls (§13.9).
+Silence is normal: there may be no new delivery, watch may have claimed it, the first-run backlog may already have been summarised, the profile may be bound to another session (whose notice was already shown here), or `VECNET_PROFILE` may name another profile. The hook's stderr in Claude Code's debug log says which. `post-tool` polls at most once per 5 seconds; `user-prompt` always polls (§13.9). While the hub does not answer, `post-tool` polls less and less often, down to once a minute, so messages can arrive up to a minute after the hub is back; the next prompt brings them at once.
 
 Start by reading the inbox with the same profile (§13.9):
 

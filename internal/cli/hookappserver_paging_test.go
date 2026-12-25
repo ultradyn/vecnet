@@ -42,7 +42,7 @@ func TestHookAppServerAsksForAnotherClaimWhenTimeRunsShort(t *testing.T) {
 		time.Sleep(700 * time.Millisecond)
 		return false
 	})
-	got, out := f.runCut(t, "c1", "wake")
+	got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
 	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || f.state(t).AppCursor != "e1.32" {
 		t.Fatalf("output=%q state=%+v", out, f.state(t))
 	}
@@ -118,7 +118,7 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	t.Run("first claim", func(t *testing.T) {
 		f := fixture(t, "")
 		stall(f, 2, 3)
-		got, out := f.runCut(t, "c1", "wake")
+		got, out := f.runCut(t, 2*time.Second, "c1", "wake")
 		if len(got.Entries) != 1 || got.Retry || !strings.Contains(got.Entries[0].Value, "at least 3 unacked deliveries waiting") || f.state(t).AppCursor != "e1.10" {
 			t.Fatalf("output=%q state=%+v", out, f.state(t))
 		}
@@ -126,7 +126,7 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	t.Run("first claim, nothing counted", func(t *testing.T) {
 		f := fixture(t, "")
 		stall(f, 2, 0)
-		got, out := f.runCut(t, "c1", "wake")
+		got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
 		if len(got.Entries) != 1 || got.Retry || !strings.Contains(got.Entries[0].Value, "did not finish") || strings.Contains(got.Entries[0].Value, "are waiting") || f.state(t).AppCursor != "e1.10" {
 			t.Fatalf("output=%q state=%+v", out, f.state(t))
 		}
@@ -134,7 +134,7 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	t.Run("later claim", func(t *testing.T) {
 		f := fixture(t, "e1.0")
 		stall(f, 1, 3)
-		got, out := f.runCut(t, "c1", "wake")
+		got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
 		appHookIDs(t, got, "dly_1", "dly_2", "dly_3")
 		if s := f.state(t); !got.Again || got.Retry || s.AppCursor != "e1.3" || len(s.Claims) != 3 {
 			t.Fatalf("output=%q state=%+v", out, s)
@@ -156,7 +156,7 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 		f.run(t, "c1", "wake")
 		f.add(t, "wake", "new", "")
 		stall(f, 2, 0)
-		got, out := f.runCut(t, "c2", "wake,wake_idle")
+		got, out := f.runCut(t, 500*time.Millisecond, "c2", "wake,wake_idle")
 		if len(got.Deliveries) == 0 || got.Deliveries[0] != "dly_1" || !got.Again || got.Retry {
 			t.Fatalf("output=%q state=%+v", out, f.state(t))
 		}
