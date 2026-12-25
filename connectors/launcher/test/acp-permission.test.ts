@@ -136,7 +136,7 @@ test('ACP: no part of the card has a secret behind an operator or a quote in a q
   const url = 'https://api.example/v1/me?token=4242|S3CRET', line = `curl -s '${url}'`, body = '{"url":"https://h.example/hook","secret":"S3CRET"}', hook = `curl -d '${body}' https://api.example/hooks`;
   for (const tool of [{ rawInput: { command: line } }, { rawInput: { command: `curl -s "${url}"` } }, { rawInput: { command: ['curl', '-s', url] } }, { rawInput: { command: 'curl', args: ['-s', url] } }, { title: line, rawInput: { command: line } },
     { kind: 'fetch', name: 'WebFetch', title: `Fetch ${url}`, rawInput: { url } }, { title: `see ${line}`, rawInput: { command: 'ls' } }, { rawInput: { command: 'curl https://hooks.example/$TEAM/S3CRET' } }, { rawInput: { command: 'curl https://api.example/$VERSION/me?S3CRET' } },
-    { title: hook, rawInput: { command: hook } }, { rawInput: { command: ['curl', '-d', body] } }]) {
+    { title: hook, rawInput: { command: hook } }, { rawInput: { command: ['curl', '-d', body] } }, { rawInput: { command: ['curl', '-H', 'Authorization: Bearer', 'S3CRET'] } }, { rawInput: { command: 'curl', args: ['AUTH=Bearer', 'S3CRET'] } }]) {
     const r = permissionRequest(request({ name: 'Bash', kind: 'execute', ...tool }), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
     const c = approvalCard(finished, r.summary, r.options, r.inputUnread);
     assert.ok(!JSON.stringify([c, finished.published]).includes('S3CRET'), c.text);

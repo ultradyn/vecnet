@@ -271,7 +271,8 @@ export function redactCommandText(s: string): Redacted {
 export function redactArguments(argv: string[]): { argv: string[]; changed: boolean; unsure: boolean } {
   const words = argv.map(redactTokens), plain = plainCall(words[0], words);
   const code = words.findIndex((_, i) => i < 16 && CODE_IN_WORDS.test(words.slice(0, i).map(word => /^\S+$/.test(word) ? word : '""').join(' ')));
-  const shown = words.map((word, i) => hideSecrets(word, i === code ? readCode(word) : new Uint8Array(word.length).fill(QUOTED)));
+  // As in -H 'Authorization: Bearer' VALUE, the value can be the next word.
+  const shown = words.map((word, i) => /bearer\s*$/i.test(words[i - 1] ?? '') ? { text: word && HIDDEN, loose: true } : hideSecrets(word, i === code ? readCode(word) : new Uint8Array(word.length).fill(QUOTED)));
   const changed = shown.some((word, i) => word.text !== argv[i]);
   return { argv: shown.map(word => word.text), changed, unsure: changed && (!plain || shown.some(word => word.loose) || !argv.every(wholeTokens)) };
 }

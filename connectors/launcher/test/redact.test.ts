@@ -228,6 +228,13 @@ test('a secret behind the quote that closes a URL or a bearer value inside a wor
     assert.ok(!shown.includes('S3CRET') && r.changed && r.unsure,`${JSON.stringify(command)} -> ${shown}`);
   }
 });
+test('redactArguments hides the value of a bearer header that is a word of its own',()=>{
+  for (const [argv,shown] of [
+    [['echo','Authorization:','Bearer','S3CRET','x'],['echo','Authorization:','Bearer','[redacted]','x']],[['curl','-H','Authorization: Bearer','S3CRET'],['curl','-H','Authorization: Bearer','[redacted]']],
+    [['echo','AUTH=bearer ','S3CRET'],['echo','AUTH=bearer ','[redacted]']],[['echo','whsec_a=Bearer','S3CRET'],['echo','[redacted]Bearer','[redacted]']],
+  ]) { assert.deepEqual(redactArguments(argv),{argv:shown,changed:true,unsure:true},argv.join(' '));assert.deepEqual(redactArguments(shown).argv,shown); }
+  assert.equal(redactArguments(['echo','Bearer token','x','Bearer']).argv[2],'x');
+});
 test('a token pattern does not swallow the start of the secret behind it',()=>{
   for (const front of ['whsec_','whsec_auth=','whsec_ab/','crsr_','vn_api_','vn_proxy_auth-','vat_','vat_header-']) for (const value of ['Bearer S3CRET.sig','bearer S3CRET.sig','https://u:S3CRET@e.com/S3CRET']) {
     const s=front+value;
