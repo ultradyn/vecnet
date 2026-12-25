@@ -74,7 +74,7 @@ from the failed turn's `codexErrorInfo`, never from the error text:
 | `serverOverloaded` | After 1, 5, 15, 30 and then every 60 minutes |
 | `responseStreamDisconnected`, `responseStreamConnectionFailed` without an HTTP status or with 5xx | The same |
 | `httpConnectionFailed` with 5xx (without a status it can also be a refused access) | The same |
-| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named a time within 35 days, but not before the delay above. A reset more than 24 hours after the first failure brings a turn only for a new message; the earlier message stays in the inbox, and the status names no next try |
+| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named a time within 35 days, but not before the delay above. If the failed turn already has the messages, a reset more than 24 hours after the first failure brings a turn only for a new message: the earlier ones stay in the inbox, and the status names no next try |
 | Everything else, such as a policy refusal, `other`, no kind, or `httpConnectionFailed` without a status | Never: a person must start a turn in the thread |
 
 Each delay allows one turn. The delays start again after a turn that a person starts
