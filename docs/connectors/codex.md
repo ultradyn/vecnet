@@ -113,7 +113,8 @@ enrollments alone, and a `pending` report stays until a complete repair. An expl
 repair with it still updates the managed runtime, which keeps a private copy, and reports
 hooks and saved enrollments that need the installed CLI. Enrollment through a temporary or
 `npx` copy writes hooks that call `vecnet` from `PATH`, and warns if there is none: install
-it with `npm install -g vecnet`.
+it with `npm install -g vecnet`. Enrollment through a build in a worktree writes hooks that
+call that build, and warns: run `vecnet repair` with the installed CLI before you delete it.
 
 While registered hooks call a missing executable, for example a development build that
 you have since deleted, `vecnet repair --status` says `pending` and names the project. Run

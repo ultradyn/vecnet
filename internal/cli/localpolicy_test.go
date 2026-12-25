@@ -2162,6 +2162,75 @@ func TestEnrollmentSaysWhenHooksCannotFindVecnet(t *testing.T) {
 	}
 }
 
+// Hooks written by a build in a worktree stop working when it is deleted, and the
+// installed CLI does not move them by itself.
+func TestEnrollmentSaysWhenHooksCallWorktreeBuild(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	const inWorktree, notOnPath = "hooks call this executable, which is in a worktree", "npm install -g vecnet"
+	for _, tc := range []struct {
+		name     string
+		worktree bool
+		hooks    string // there before
+		warning  string
+	}{
+		{name: "worktree", worktree: true, warning: inWorktree},
+		{name: "worktree beside hooks of a working copy", worktree: true, hooks: localPolicyCopyHooks(t)},
+		{name: "worktree beside hooks that need PATH", worktree: true, hooks: localPolicyHooks, warning: notOnPath},
+		{name: "installed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.now = time.Now().UTC()
+			project := t.TempDir()
+			t.Chdir(project)
+			f.env["CODEX_THREAD_ID"] = bindT1
+			f.bind("p", bindT1)
+			writeSetupStatus(t, f)
+			path := filepath.Join(project, ".codex", "hooks.json")
+			if tc.hooks != "" {
+				if err := cliFixtureMkdir(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := cliFixtureWriteFile(path, []byte(tc.hooks), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exe := localPolicyExecutable(t, "opt", "installed")
+			if tc.worktree {
+				exe = localPolicyWorktree(t)
+			}
+			var errs bytes.Buffer
+			a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &errs, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
+			intent := prepareEnrollmentFixture(t, a, "p")
+			commitEnrollmentFixture(t, a, intent, "peer_A")
+			got := a.reconcileLocalEnrollment(*intent)
+			if got.State != "ready" {
+				t.Fatalf("%#v", got)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owners := codexHookOwners(raw, exe)
+			if len(owners) == 0 || (owners[0].binary == exe) != (tc.hooks == "") {
+				t.Fatalf("hooks call %#v", owners)
+			}
+			for _, warning := range []string{inWorktree, notOnPath} {
+				want := 0
+				if warning == tc.warning {
+					want = 1
+				}
+				if strings.Count(got.Reason, warning) != want || strings.Count(errs.String(), warning) != want {
+					t.Fatalf("reason=%q stderr=%q, want %q %d times", got.Reason, errs.String(), warning, want)
+				}
+			}
+		})
+	}
+}
+
 // Enrollment installs hooks as a side effect, so it follows the same rule.
 func TestEnrollmentKeepsHooksOfAnotherBuild(t *testing.T) {
 	localSetupPlainDirectoryGit(t)

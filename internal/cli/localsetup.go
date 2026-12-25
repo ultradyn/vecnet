@@ -328,9 +328,9 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	}
 	// From here on setup only reads, and other config changes wait only 2s.
 	configUnlock()
-	missing := worker.hooksMissVecnet(settings)
-	if missing != "" {
-		a.warn("%s", missing)
+	warning := worker.temporaryHooksWarning(settings)
+	if warning != "" {
+		a.warn("%s", warning)
 	}
 	// A reload first publishes the newly launched engine as unverified; its
 	// ready status may not be published until the following 10s heartbeat.
@@ -352,7 +352,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 			if current.Profiles[r.Profile].EnrollmentIntent != r.IntentID {
 				return stop("superseded", superseded)
 			}
-			result.State, result.Reason = "ready", missing
+			result.State, result.Reason = "ready", warning
 			break
 		}
 		result.Reason = report.Reason
@@ -373,15 +373,26 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	return result
 }
 
-// hooksMissVecnet says what to do when a copy that will disappear set up hooks
-// that call vecnet by name, and there is none on PATH.
-func (a *app) hooksMissVecnet(path string) string {
+// temporaryHooksWarning says what to do about hooks that a copy that will disappear
+// set up: they call that copy, or vecnet by name while there is none on PATH.
+func (a *app) temporaryHooksWarning(path string) string {
 	why := localTemporary()
-	if why == "" || vecnetOnPath(a.getenv("PATH")) {
+	if why == "" {
 		return ""
 	}
 	raw, err := readLocalHooks(path)
-	if err != nil || !slices.ContainsFunc(codexHookOwners(raw, localBinary()), func(o codexHookOwner) bool { return o.binary == "vecnet" }) {
+	if err != nil {
+		return ""
+	}
+	bin := localBinary()
+	owners := codexHookOwners(raw, bin)
+	call := func(name string) bool {
+		return slices.ContainsFunc(owners, func(o codexHookOwner) bool { return o.binary == name })
+	}
+	if bin != "vecnet" && call(bin) {
+		return "hooks call this executable, which " + strings.TrimPrefix(why, "executable ") + "; run `vecnet repair` with the installed CLI before you delete it"
+	}
+	if !call("vecnet") || vecnetOnPath(a.getenv("PATH")) {
 		return ""
 	}
 	return "hooks call vecnet from PATH, because the running " + why + ", but PATH has no vecnet, so they cannot run; install it with `npm install -g vecnet`"
