@@ -248,8 +248,10 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   }
   for (let scan = 0, m; (m = find(scan));) {
     const at = m.index + m[0].length;
-    // The word can end in Bearer, with the value after the space.
-    scan = Math.max(at, (m[1] === undefined ? hideToken(m.index, at) : hideURL(m.index, at)) - 6);
+    scan = m[1] === undefined ? hideToken(m.index, at) : hideURL(m.index, at);
+    // The word can end in Bearer, and in backslashes behind it, with the value after the space.
+    while (scan > at && src[scan - 1] === '\\') scan--;
+    scan = Math.max(at, scan - 6);
   }
   return { text: text + src.slice(done), loose };
 }

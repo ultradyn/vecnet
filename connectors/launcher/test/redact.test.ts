@@ -253,8 +253,10 @@ test('a bearer value behind an escaped space stays hidden',()=>{
     ['X=Bearer \\rm -rf /srv','X=Bearer [redacted] -rf /srv'],['mycli --type bearer \\/etc/shadow','mycli --type bearer [redacted]'],
     ['mycli --type bearer \\--delete-all x','mycli --type bearer [redacted] x'],['A=Bearer \\\\curl https://e.com','A=Bearer \\\\[redacted] https://e.com'],
     ['curl -H Authorization:\\ Bearer\\  \\rm x','curl -H Authorization:\\ Bearer\\  [redacted] x'],
-    ["rg 'Bearer \\S+' src","rg 'Bearer \\[redacted]' src"],['X=Bearer \\ rm -rf /srv','X=Bearer \\ [redacted] -rf /srv'],
+    ["rg 'Bearer \\S+' src","rg 'Bearer \\[redacted]' src"],['mycli --type bearer \\ /etc/shadow','mycli --type bearer \\ [redacted]'],
   ] as const) assert.deepEqual(redactCommandText(command),{text:shown,changed:true,unsure:true},command);
+  // The hidden word can end in Bearer itself.
+  for (const command of ['curl Bearer X=Bearer S3CRET','curl Bearer X=Bearer\\ S3CRET','curl Bearer X=Bearer\\\\ S3CRET','curl Bearer \\ X=Bearer\\\\ S3CRET']) assert.ok(!redactCommandText(command).text.includes('S3CRET'),command);
   // Behind Bearer without a space stands no value.
   for (const command of ['cd C:\\Bearer\\S3CRET','rg bearer\\b src']) assert.equal(redactCommandText(command).changed,false,command);
 });
