@@ -226,6 +226,32 @@ try {
     await opened(others, 'grok-reviewer ↔ claw-ops', 'Can you look at the push route?', 'sb-untitled-pair');
     await opened(mineList, 'grok-reviewer, pag-hark-sleuth +2', 'Huddle on the push route.', 'sb-untitled-group');
 
+    // A press outlives the redraws of a live update: the click opens the row it
+    // was made on, and the list catches up after it.
+    const press = async (row, during) => {
+      const href = await row.getAttribute('href');
+      await row.hover();
+      await page.mouse.down();
+      await during();
+      await quiet();
+      await page.mouse.up();
+      await page.waitForFunction(to => location.hash === to, href, { timeout: 5000 }).catch(() => { throw new Error(`a click on ${href} was lost to a redraw`); });
+      await quiet(); // the opened page has taken the focus
+    };
+    const redraw = async () => { fresh = drawn(); await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); await fresh; };
+    const soloLink = `#thread/${solo.thread_id}`;
+    await press(mineList.locator(`a[href^="#thread/"]:not([href="${soloLink}"])`).nth(2), async () => {
+      const counted = await page.locator('#inbox-count').textContent();
+      await send('codex', { thread_id: solo.thread_id, content: { text: 'Are you there?' } });
+      await page.waitForFunction(was => document.getElementById('inbox-count').textContent !== was, counted);
+    });
+    await page.waitForFunction(to => document.querySelector('#threads a').getAttribute('href') === to, soloLink);
+    await press(others.locator('a[href^="#thread/"]').nth(1), redraw);
+    await page.locator('#search-q').fill('grok');
+    await press(page.locator('#results .sr-peer a').first(), redraw);
+    await page.locator('#search-q').press('Escape');
+    await page.locator('#lists').waitFor();
+
     // Error: the first load fails, so there is nothing stale to show.
     await page.evaluate(() => { location.hash = '#inbox'; });
     await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();

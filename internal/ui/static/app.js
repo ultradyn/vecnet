@@ -81,6 +81,24 @@ function parseRoute(hash) {
 
 let session = null;
 
+// The lists are drawn afresh, and a browser sends no click for a press whose
+// element went before the release. So they wait while a row is pressed.
+let pressed = false, owed = false, releasing = 0;
+$('app').addEventListener('pointerdown', e => {
+  if (e.button > 1 || !e.target.closest('#threads, #others, #results')) return;
+  clearTimeout(releasing);
+  pressed = true;
+}, true);
+const letGo = ms => { if (pressed) { clearTimeout(releasing); releasing = setTimeout(release, ms); } };
+window.addEventListener('click', () => letGo(0), true);
+// A press may end without a click, and after a tap the click takes a moment.
+for (const type of ['pointerup', 'pointercancel', 'dragend', 'contextmenu', 'blur']) window.addEventListener(type, () => letGo(100));
+function release() {
+  pressed = false;
+  if (owed && session) renderNav(session, parseRoute(session.shownHash || location.hash));
+  owed = false;
+}
+
 function showLogin(msg, secret = '') {
   if (document.title !== LOGIN_TITLE) document.title = LOGIN_TITLE;
   document.body.dataset.route = 'login';
@@ -131,6 +149,7 @@ function renderNav(s, route) {
   $('nav-add').disabled = !s.ctx; // the invite needs the session's api
   const now = s.store.hubNow(), mineRes = s.mine;
   if (s.search) s.search.refresh(); // a directory rename also updates the scope chip
+  if (pressed) { owed = true; return; }
   // Search replaces the thread lists; closing it redraws their current state.
   const open = !!(s.search && s.search.state().open);
   $('lists').hidden = open;
