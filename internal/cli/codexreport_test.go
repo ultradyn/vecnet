@@ -456,8 +456,8 @@ func TestCodexReportDispatchDoesNotFollowSignedRelocation(t *testing.T) {
 			f.now = time.Now().UTC()
 			key := testIdentityKey(t, "1")
 			var destinationCalls, sourceReports atomic.Int32
-			destination := httptest.NewUnstartedServer(nil)
-			destination.Config.Handler = OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
+			var destination *httptest.Server
+			destination = ownPathServer(t, "/hub", func(w http.ResponseWriter, r *http.Request) {
 				destinationCalls.Add(1)
 				if r.URL.Path == "/v1/hub/identity" {
 					sig, err := key.SignChallenge(destination.URL, r.URL.Query().Get("challenge"))
@@ -473,7 +473,6 @@ func TestCodexReportDispatchDoesNotFollowSignedRelocation(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(map[string]string{"kind": "peer", "peer_id": "peer_A"})
 			})
-			destination.Start()
 			t.Cleanup(destination.Close)
 			var moving atomic.Bool
 			var notice envelope.HubNotice
