@@ -671,11 +671,7 @@ func TestBackgroundRepairLeavesHooksInstalledMeanwhile(t *testing.T) {
 			// The backup of the first file shows that the pass has read its rows.
 			// Reading the inventory here would make its replacement fail on Windows.
 			for working := false; !working; time.Sleep(time.Millisecond) {
-				entries, err := os.ReadDir(filepath.Dir(paths["1-done"]))
-				if err != nil {
-					t.Fatal(err)
-				}
-				working = slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.Contains(e.Name(), ".vecnet-backup-") })
+				working = len(hookBackups(t, a.getenv("HOME"))) > 0
 				select {
 				case err := <-done:
 					t.Fatalf("repair did not wait for the hook file in use: %v", err)

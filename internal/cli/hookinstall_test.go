@@ -1198,7 +1198,7 @@ func TestHookInstallCodexPrintsStanza(t *testing.T) {
 			t.Fatalf("installed forbidden event %s", event)
 		}
 	}
-	for _, want := range []string{"git top-level; Codex project hooks", "codex: trust these hooks in /hooks before they run; new or changed hooks are skipped until trusted", "codex: project hooks load only in a trusted project; to keep this file personal, list .codex/hooks.json in .git/info/exclude"} {
+	for _, want := range []string{"git top-level; Codex project hooks", "codex: trust these hooks in /hooks before they run; new or changed hooks are skipped until trusted", "codex: project hooks load only in a trusted project; to keep its files personal, list .codex/hooks.json* in .git/info/exclude"} {
 		if !strings.Contains(errs, want) {
 			t.Fatalf("missing %q: %q", want, errs)
 		}

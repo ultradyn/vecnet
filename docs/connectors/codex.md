@@ -167,6 +167,21 @@ The preview shows the proposed migration. Only identifiable vecnet-owned command
 handlers are replaced. Foreign/custom shell commands remain unchanged and require
 manual inspection. A saved backup permits rollback only while the current file
 matches the installed result, so rollback cannot overwrite subsequent edits.
+
+Each installation that changes the file saves a backup in the private directory
+`~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
+backups of a hooks file and the first one that holds more than its own current
+handlers, and deletes the others. A backup is a base64 copy of the file as it was,
+so it holds any token in it. Without a home directory, or when that directory is not
+private, the installer does not write and says why.
+
+Versions up to 0.2.8 wrote each backup beside the hooks file, as
+`hooks.json.vecnet-backup-*`. The installer leaves those alone and prints how many
+there are. Delete them once you no longer need them. A lock file,
+`hooks.json.vecnet.lock`, still appears there. To keep all of these out of git, list
+`.codex/hooks.json*` in `.git/info/exclude`; `.codex/hooks.json` matches only the
+hooks file.
+
 Review user-level hooks, nested projects, and neighboring worktrees too: Codex loads
 matching hooks from multiple config layers. Never assume one project file replaces
 another layer. New or changed hook definitions require trust review in `/hooks`;

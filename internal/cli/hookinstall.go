@@ -270,7 +270,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	codexAdvice := func() {
 		if client == "codex" {
 			fmt.Fprintln(a.stderr, "codex: trust these hooks in /hooks before they run; new or changed hooks are skipped until trusted")
-			fmt.Fprintln(a.stderr, "codex: project hooks load only in a trusted project; to keep this file personal, list .codex/hooks.json in .git/info/exclude")
+			fmt.Fprintln(a.stderr, "codex: project hooks load only in a trusted project; to keep its files personal, list .codex/hooks.json* in .git/info/exclude")
 		}
 	}
 	profile := o.str("profile")
@@ -1288,6 +1288,13 @@ func (a *app) installCodexHooks(path, bin string, o opts) error {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 		return nil
 	}
+	if err == nil && o.has("write") && !o.has("rollback") {
+		if target, e := hookTarget(path); e == nil {
+			if n := oldCodexHookBackups(target); n > 0 {
+				a.warn("an earlier version left %d backup(s) beside %s; each can hold a copy of the hooks file and any secret in it. Delete %s.vecnet-backup-* once you no longer need them for --rollback", n, target, target)
+			}
+		}
+	}
 	return err
 }
 
@@ -1297,28 +1304,12 @@ var errHooksKept = errors.New("hooks belong to a build that this one may not rep
 // check, if not nil, runs under the lock and stops the installation with its
 // error: an installer records its hooks before it releases the lock.
 func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
-	target, err := filepath.Abs(path)
+	target, err := hookTarget(path)
 	if err != nil {
 		return err
 	}
-	if resolved, e := platform.Canonical(target); e == nil {
-		target = resolved
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
-	} else {
-		if st, e := os.Lstat(target); e == nil && st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("hook install: dangling settings symlink")
-		}
-		// Canonicalize an existing parent even for a new file.
-		if parent, e := platform.Canonical(filepath.Dir(target)); e == nil {
-			target = filepath.Join(parent, filepath.Base(target))
-		}
-	}
 	if o.has("write") {
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return err
-		}
-		unlock, err := lockPath(a.ctx, target+".vecnet.lock")
+		unlock, err := a.lockCodexTarget(target)
 		if err != nil {
 			return err
 		}
@@ -1355,12 +1346,12 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		if e != nil {
 			return e
 		}
-		var backup codexHookBackup
-		if _, e := parseJSONNode(raw); e != nil {
-			return fmt.Errorf("invalid hook backup: %w", e)
+		backup, e := parseCodexHookBackup(raw)
+		if e != nil {
+			return e
 		}
-		if json.Unmarshal(raw, &backup) != nil || backup.Version != 1 || backup.Target != target || backup.Mode > 0777 {
-			return errors.New("invalid hook backup or target mismatch")
+		if backup.Target != target {
+			return fmt.Errorf("this hook backup is of %s, not of %s", backup.Target, target)
 		}
 		if !existed || hookDigest(before) != backup.AfterSHA256 || uint32(mode) != backup.Mode {
 			return errors.New("hook rollback refused: settings drift since migration")
@@ -1398,30 +1389,12 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	if (e == nil) != existed || (e != nil && !errors.Is(e, os.ErrNotExist)) || !bytes.Equal(current, before) {
 		return drift
 	}
+	saved := ""
 	if !o.has("rollback") {
-		backup := codexHookBackup{Version: 1, Target: target, Existed: existed, Mode: uint32(mode), Before: before, AfterSHA256: hookDigest(after)}
-		raw, e := json.MarshalIndent(backup, "", "  ")
+		saved, e = a.saveCodexHookBackup(codexHookBackup{Version: 1, Target: target, Existed: existed, Mode: uint32(mode), Before: before, AfterSHA256: hookDigest(after)})
 		if e != nil {
-			return e
+			return fmt.Errorf("hook install: %s was not changed, because no backup of it could be saved: %w", path, e)
 		}
-		f, e := platform.CreateTemp(filepath.Dir(target), filepath.Base(target)+".vecnet-backup-*")
-		if e != nil {
-			return e
-		}
-		name := f.Name()
-		_, e = f.Write(raw)
-		if e == nil {
-			e = f.Sync()
-		}
-		closeErr := f.Close()
-		if e == nil {
-			e = closeErr
-		}
-		if e != nil {
-			_ = os.Remove(name)
-			return e
-		}
-		fmt.Fprintf(a.stderr, "backup %s; rollback: vecnet hook install --client codex --settings %s --rollback %s --write\n", name, hookShellWord(path), hookShellWord(name))
 	}
 	if remove {
 		err = os.Remove(target)
@@ -1429,11 +1402,16 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		err = writeHookSettings(target, after, mode, platform.Unchanged(target, before, existed, drift))
 	}
 	if err != nil {
+		if saved != "" {
+			_ = os.Remove(saved) // of an installation that did not happen
+		}
 		return err
 	}
 	if o.has("rollback") {
 		fmt.Fprintf(a.stderr, "restored %s\n", path)
 	} else {
+		a.pruneCodexHookBackups(target)
+		fmt.Fprintf(a.stderr, "backup %s; rollback: vecnet hook install --client codex --settings %s --rollback %s --write\n", saved, hookShellWord(path), hookShellWord(saved))
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
 		// An unattended repair owns registry publication through its inspected
 		// preimage CAS; explicit installation/adoption registers immediately.
