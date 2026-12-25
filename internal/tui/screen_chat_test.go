@@ -138,7 +138,7 @@ func (a *chatAPI) Matrix(ctx context.Context, id, _ string, _ int) (opapi.Matrix
 	return th.matrix, nil
 }
 
-func (a *chatAPI) ReadThread(ctx context.Context, id string) (opapi.ReadResult, error) {
+func (a *chatAPI) ReadThread(ctx context.Context, id string, _ opapi.ReadThreadQuery) (opapi.ReadResult, error) {
 	a.cmu.Lock()
 	a.readIDs = append(a.readIDs, id)
 	marked := 1

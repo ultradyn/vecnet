@@ -174,8 +174,15 @@ func (c *Client) Inbox(ctx context.Context, q opapi.InboxQuery) (out opapi.Inbox
 	err = c.do(ctx, "GET", queryPath("/v1/admin/inbox", params), nil, &out)
 	return
 }
-func (c *Client) ReadThread(ctx context.Context, id string) (out opapi.ReadResult, err error) {
-	err = c.do(ctx, "POST", threadPath(id)+"/read", nil, &out)
+func (c *Client) ReadThread(ctx context.Context, id string, q opapi.ReadThreadQuery) (out opapi.ReadResult, err error) {
+	params := url.Values{}
+	if q.Through != "" {
+		params.Set("through", q.Through)
+	}
+	if q.UnlistedThrough != "" {
+		params.Set("unlisted_through", q.UnlistedThrough)
+	}
+	err = c.do(ctx, "POST", queryPath(threadPath(id)+"/read", params), nil, &out)
 	return
 }
 func (c *Client) Threads(ctx context.Context, q opapi.ThreadQuery) (out opapi.ThreadPage, err error) {
