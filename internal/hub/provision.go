@@ -284,7 +284,8 @@ func principalPeerCap(ctx context.Context, tx *sql.Tx, prn string, limit int) (*
 }
 
 // SetOwnPeerDisabled requires both immutable creator provenance and current
-// ownership. Even a moved operator-enrolled peer remains outside this power.
+// ownership. Even a moved operator-enrolled peer remains outside this power, and
+// so does the enable of a peer that the principal did not stop itself.
 func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID string, disabled bool) (*ProvisionedPeer, error) {
 	var result ProvisionedPeer
 	var cut *APIError
@@ -303,7 +304,8 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 			return refuse(E(http.StatusForbidden, "forbidden", "a principal credential is required"))
 		}
 		var archived bool
-		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled,archived_at IS NOT NULL FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled, &archived)
+		var stoppedBy string
+		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled,coalesce(disabled_by,?),archived_at IS NOT NULL FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, stoppedByOperator, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled, &stoppedBy, &archived)
 		if errors.Is(err, sql.ErrNoRows) {
 			return refuse(unknownPeer(peerID))
 		}
@@ -317,6 +319,11 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 			return nil
 		}
 		if !disabled {
+			if stoppedBy != c.PrincipalID {
+				api := E(http.StatusForbidden, "operator_disabled", "the operator stopped this peer; ask the operator to enable it")
+				api.Details["peer_id"] = peerID
+				return refuse(api)
+			}
 			snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
 			if err != nil {
 				return err

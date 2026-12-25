@@ -479,7 +479,7 @@ A principal (for example pag-chat's `pagd`) may create and disable its own peers
 - `--creates-per-hour` (at least 1; 60 suits pag-chat's roughly 200 creates a day) bounds a create-and-disable loop: 429 `peer_create_rate_limited`.
 - `--kinds` is the allowlist. `operator`, `source`, `session` and `dot` can never be allowed.
 - Set default scopes **before** raising `--max-peers`. They apply only to peers created afterwards; `principal limits` warns when the principal's other peers are scoped but its defaults are empty, because created peers would then be unscoped.
-- Created peers show `created_by` in the directory and get no credential of their own; you keep every power over them (rotate, scope, move, disable). Every create, disable, enable and refusal is audited.
+- Created peers show `created_by` in the directory and get no credential of their own; you keep every power over them (rotate, scope, move, disable). A peer you disable or archive stays stopped until you enable it: its principal gets 403 `operator_disabled` and can undo only its own disable. Every create, disable, enable and refusal is audited.
 
 ## Reconnect and credential changes
 

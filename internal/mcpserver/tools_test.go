@@ -1961,6 +1961,27 @@ func TestPeerCreateToolIdempotentLikeHTTP(t *testing.T) {
 	}
 }
 
+// What the operator stopped, its principal cannot start again, over MCP as over
+// HTTP.
+func TestPeerSetDisabledToolOperatorStop(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := peerToolPrincipal(t, env, 2)
+	created := peerToolHTTP(t, env, secret, http.MethodPost, "/v1/peers",
+		map[string]any{"kind": "pagchat-bot", "name": "own bot", "idempotency_key": "own-bot"}, http.StatusCreated)
+	id := created["peer"].(map[string]any)["peer_id"].(string)
+	enable := func(status int, code string) map[string]any {
+		t.Helper()
+		return peerToolErrorLikeHTTP(t, env, secret, "vecnet_peer_set_disabled", map[string]any{"peer_id": id, "disabled": false},
+			http.MethodPatch, "/v1/peers/"+id, map[string]any{"disabled": false}, status, code).Error.Details
+	}
+	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": id, "action": "disable"}, nil)
+	if details := enable(http.StatusForbidden, "operator_disabled"); !reflect.DeepEqual(details, map[string]any{"peer_id": id}) {
+		t.Fatalf("details = %v", details)
+	}
+	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": id, "action": "archive"}, nil)
+	enable(http.StatusUnprocessableEntity, "invalid_value")
+}
+
 func TestPeerSetDisabledTool(t *testing.T) {
 	env := testhub.Start(t)
 	principal, secret := peerToolPrincipal(t, env, 2)

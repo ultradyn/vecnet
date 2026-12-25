@@ -591,7 +591,7 @@ func (h *Hub) SetPeerDisabled(ctx context.Context, peerID string, disabled bool)
 	var changed bool
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		changed, err = h.setPeerDisabledTx(ctx, tx, peerID, disabled, "operator")
+		changed, err = h.setPeerDisabledTx(ctx, tx, peerID, disabled, stoppedByOperator)
 		return err
 	})
 	if err != nil {
@@ -604,12 +604,18 @@ func (h *Hub) SetPeerDisabled(ctx context.Context, peerID string, disabled bool)
 	return nil
 }
 
+// stoppedByOperator is the peers.disabled_by of a peer that the operator disabled,
+// archived or unarchived, or the idle sweep archived. NULL, which older hubs left,
+// counts as the same. The other value is the principal that created the peer.
+const stoppedByOperator = "operator"
+
 // setPeerDisabledTx shares the operator guard, directory event and audit with
-// principal provisioning. The caller notifies readers after commit.
+// principal provisioning. The caller notifies readers after commit. actor is
+// stoppedByOperator or the peer's principal.
 func (h *Hub) setPeerDisabledTx(ctx context.Context, tx *sql.Tx, peerID string, disabled bool, actor string) (changed bool, err error) {
-	var kind string
+	var kind, by string
 	var was, archived bool
-	err = tx.QueryRowContext(ctx, `SELECT kind, disabled, archived_at IS NOT NULL FROM peers WHERE peer_id = ?`, peerID).Scan(&kind, &was, &archived)
+	err = tx.QueryRowContext(ctx, `SELECT kind, disabled, coalesce(disabled_by, ?), archived_at IS NOT NULL FROM peers WHERE peer_id = ?`, stoppedByOperator, peerID).Scan(&kind, &was, &by, &archived)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, unknownPeer(peerID)
 	}
@@ -623,16 +629,24 @@ func (h *Hub) setPeerDisabledTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		return false, enableArchived()
 	}
 	if was == disabled {
-		return false, nil
+		if !disabled || actor != stoppedByOperator || by == stoppedByOperator {
+			return false, nil
+		}
+		// The peer's principal had stopped it. The operator's stop takes over.
+		if _, err := tx.ExecContext(ctx, `UPDATE peers SET disabled_by = ? WHERE peer_id = ?`, actor, peerID); err != nil {
+			return false, fmt.Errorf("hub: disable peer: %w", err)
+		}
+		return false, audit.Record(ctx, tx, actor, "peer_disable", []string{peerID}, nil)
 	}
 	if err := invalidateGrokbotWakes(ctx, tx, "", peerID, h.nowStr(), !disabled); err != nil {
 		return false, err
 	}
 	v, action, change := 0, "peer_enable", "enrolled"
+	var stoppedBy any
 	if disabled {
-		v, action, change = 1, "peer_disable", "removed"
+		v, action, change, stoppedBy = 1, "peer_disable", "removed", actor
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE peers SET disabled = ? WHERE peer_id = ?`, v, peerID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE peers SET disabled = ?, disabled_by = ? WHERE peer_id = ?`, v, stoppedBy, peerID); err != nil {
 		return false, fmt.Errorf("hub: disable peer: %w", err)
 	}
 	fields := enrolledFields
@@ -745,11 +759,11 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 			return err
 		}
 		if archived {
-			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=?, disabled=1 WHERE peer_id=?`, now, peerID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=?, disabled=1, disabled_by=? WHERE peer_id=?`, now, stoppedByOperator, peerID); err != nil {
 				return fmt.Errorf("hub: archive peer: %w", err)
 			}
 		} else {
-			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=NULL, disabled=1, unarchived_at=? WHERE peer_id=?`, now, peerID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=NULL, disabled=1, disabled_by=?, unarchived_at=? WHERE peer_id=?`, stoppedByOperator, now, peerID); err != nil {
 				return fmt.Errorf("hub: unarchive peer: %w", err)
 			}
 		}

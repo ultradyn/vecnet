@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -139,4 +141,130 @@ func TestUnarchiveKeepsEnrolledAt(t *testing.T) {
 	if at := enrolledAt(); at != nil {
 		t.Fatalf("an unknown enrolled_at = %q, want null", *at)
 	}
+}
+
+// A principal undoes its own stop of a peer it created, and no other. Whoever
+// stopped the peer is the one whose stop came last, except that a principal's
+// disable does not take over the operator's.
+func TestOperatorStopIsFinalForPrincipal(t *testing.T) {
+	ctx := context.Background()
+	type act func(*testing.T, *testhub.Env, auth.Caller, string)
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	own := func(disabled bool) act {
+		return func(t *testing.T, env *testhub.Env, c auth.Caller, peer string) {
+			t.Helper()
+			_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, disabled)
+			must(t, err)
+		}
+	}
+	operator := func(disabled bool) act {
+		return func(t *testing.T, env *testhub.Env, _ auth.Caller, peer string) {
+			t.Helper()
+			must(t, env.Hub.SetPeerDisabled(ctx, peer, disabled))
+		}
+	}
+	archive := func(archived bool) act {
+		return func(t *testing.T, env *testhub.Env, _ auth.Caller, peer string) {
+			t.Helper()
+			must(t, env.Hub.SetPeerArchived(ctx, peer, archived))
+		}
+	}
+	sweep := func(t *testing.T, env *testhub.Env, _ auth.Caller, peer string) {
+		t.Helper()
+		old := envelope.FormatTime(env.Now.Now().Add(-72 * time.Hour))
+		archiveExec(t, env, `UPDATE peers SET kind='session', last_seen=?1, enrolled_at=?1 WHERE peer_id=?2`, old, peer)
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); err != nil || n != 1 {
+			t.Fatalf("sweep=%d %v", n, err)
+		}
+	}
+	unknown := func(t *testing.T, env *testhub.Env, _ auth.Caller, peer string) {
+		t.Helper()
+		archiveExec(t, env, `UPDATE peers SET disabled=1, disabled_by=NULL WHERE peer_id=?`, peer)
+	}
+	for name, tc := range map[string]struct {
+		acts    []act
+		refused bool
+	}{
+		"its own stop":                    {acts: []act{own(true)}},
+		"its own stop, twice":             {acts: []act{own(true), own(true)}},
+		"its own after the operator's":    {acts: []act{operator(true), operator(false), own(true)}},
+		"operator":                        {acts: []act{operator(true)}, refused: true},
+		"operator, then its own":          {acts: []act{operator(true), own(true)}, refused: true},
+		"its own, then the operator":      {acts: []act{own(true), operator(true)}, refused: true},
+		"archived and unarchived":         {acts: []act{archive(true), archive(false)}, refused: true},
+		"its own, archived, unarchived":   {acts: []act{own(true), archive(true), archive(false)}, refused: true},
+		"archived by the sweep":           {acts: []act{sweep, archive(false)}, refused: true},
+		"disabled before it was recorded": {acts: []act{unknown}, refused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, c, _ := provisionSetup(t, 2, 60)
+			peer := createProvisioned(t, env, c, "stopped").Peer.PeerID
+			for _, act := range tc.acts {
+				act(t, env, c, peer)
+			}
+			r, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
+			if !tc.refused {
+				if err != nil || r.Disabled {
+					t.Fatalf("enable = %+v, %v", r, err)
+				}
+				if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 0 AND disabled_by IS NULL`, peer); n != 1 {
+					t.Fatal("an enabled peer still names who stopped it")
+				}
+				return
+			}
+			e := provisionError(t, err, 403, "operator_disabled")
+			if len(e.Details) != 1 || e.Details["peer_id"] != peer {
+				t.Fatalf("details = %v, want peer_id alone", e.Details)
+			}
+			provisionAudit(t, env, "peer_patch_refused", c.PrincipalID, "operator_disabled", 1)
+			if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 1`, peer); n != 1 {
+				t.Fatal("the refused enable changed the peer")
+			}
+			// The operator's enable hands the peer back to its principal.
+			operator(false)(t, env, c, peer)
+			own(true)(t, env, c, peer)
+			own(false)(t, env, c, peer)
+		})
+	}
+}
+
+// The refusal does not depend on the peer cap: a full principal learns who has to
+// act, not that it should disable another peer.
+func TestOperatorStopBeforePeerCap(t *testing.T) {
+	env, c, _ := provisionSetup(t, 1, 60)
+	ctx := context.Background()
+	peer := createProvisioned(t, env, c, "stopped").Peer.PeerID
+	if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	createProvisioned(t, env, c, "replacement")
+	_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
+	provisionError(t, err, 403, "operator_disabled")
+}
+
+// The operator's disable of a peer its principal had stopped changes only whose
+// stop it is. That is audited once, and the directory hears nothing new.
+func TestOperatorTakesOverPrincipalStop(t *testing.T) {
+	env, c, _ := provisionSetup(t, 2, 60)
+	ctx := context.Background()
+	peer := createProvisioned(t, env, c, "stopped").Peer.PeerID
+	if _, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, actor := range []string{c.PrincipalID, "operator"} {
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE action = 'peer_disable' AND actor = ? AND target_ids = json_array(?)`, actor, peer); n != 1 {
+			t.Errorf("peer_disable audits by %s = %d, want 1", actor, n)
+		}
+	}
+	provisionDirectoryEvent(t, env, env.OperatorPeer, peer, "removed", 1)
 }
