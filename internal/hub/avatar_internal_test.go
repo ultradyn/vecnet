@@ -164,6 +164,10 @@ func TestAvatarImageShares(t *testing.T) {
 		releases = append(releases, take("a"))
 	}
 	waits("a", MaxAvatarImagesPerCaller)
+	// A place given back frees one place, not the caller's whole share.
+	releases[0]()
+	releases[0] = take("a")
+	waits("a", MaxAvatarImagesPerCaller)
 	got := make(chan error, 1)
 	go func() {
 		release, err := shares.take(patient, "a")
