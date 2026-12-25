@@ -57,18 +57,21 @@ export async function unsavedWork(ctx: PluginContext, workspace: string): Promis
   if (await differsFromCommit(git)) return 'files_hidden_from_status';
 }
 
-/** The same for a temporary workspace: undefined when it holds nothing but the launcher's own first commit. Its repository goes with
- * it, so commits, a stash, ignored files and what its other worktrees and submodules keep there count as well. */
+/** The same for a temporary workspace: undefined when it holds nothing but the launcher's own first commit, or not even that after a
+ * launch that failed. Its repository goes with it, so commits, a stash, ignored files and what its other worktrees and submodules
+ * keep there count as well. */
 export async function unsavedInTemporary(ctx: PluginContext, workspace: string): Promise<string | undefined> {
   const names = await readdir(workspace), dotGit = join(workspace, '.git'), full = 'temp_workspace_not_empty';
+  if (!names.length) return 'removal_failed'; // The caller has tried to remove an empty one.
   if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return full;
   const git = cleanupGit(ctx, workspace);
   if (!await isTop(git, workspace) || await hasChanges(git, workspace)) return full;
-  if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return full;
-  // The launcher made one ref, its branch. A tag can name a file that is in no commit.
-  if (!['', 'commit'].includes(await git(['for-each-ref', '--format=%(objecttype)']))) return full;
+  // The launcher makes one commit and one ref, its branch. A tag can name a file that is in no commit.
+  const made = `${await git(['rev-list', '--all', '--reflog', '--count'])} ${await git(['for-each-ref', '--format=%(objecttype)'])}`;
+  if (!['1 commit', '1 ', '0 '].includes(made)) return full;
   for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return full;
-  return holdsOther(workspace);
+  const other = await holdsOther(workspace);
+  return other === 'nested_repository' ? full : other;
 }
 
 /** Never forces: Git looks for changes once more itself. */

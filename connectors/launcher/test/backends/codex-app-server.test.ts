@@ -3,7 +3,8 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import fsPromises, { chmod, mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import plugin from '../../src/backends/codex-app-server/index.ts';
@@ -301,8 +302,11 @@ test('a temporary workspace that cannot be deleted is reported with its path', {
   await handle.settle('requested');
   const modules = join(String(handle.ref.extra!.workspace), '.git', 'modules'); await mkdir(modules); await chmod(modules, 0);
   try { await assert.rejects(backend.cleanupWorkspace!(handle.ref), { code: 'EACCES' }, 'what cannot be read is not empty'); } finally { await chmod(modules, 0o700); }
-  await chmod(root, 0o500);
-  try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path: String(handle.ref.extra!.workspace) }); } finally { await chmod(root, 0o700); }
+  for (const what of ['its first commit', 'nothing']) {
+    if (what === 'nothing') await rm(join(String(handle.ref.extra!.workspace), '.git'), { recursive: true });
+    await chmod(root, 0o500);
+    try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path: String(handle.ref.extra!.workspace) }, what); } finally { await chmod(root, 0o700); }
+  }
 });
 
 // The whole repository goes with a temporary workspace, so only one with nothing in it may go.
@@ -337,6 +341,39 @@ for (const [name, change] of [
 async function commitFile(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
   await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'work');
 }
+
+// What a launch leaves that failed before its first commit.
+for (const [name, fails, change, reason] of [
+  ['an empty directory', 'init', async () => {}, undefined],
+  ['an empty repository', 'commit', async () => {}, undefined],
+  ['a file and no repository', 'init', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }, 'temp_workspace_not_empty'],
+  ['a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }, 'temp_workspace_not_empty'],
+  ['a staged file that is gone in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }, 'temp_workspace_not_empty'],
+  ['a tag of a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }, 'temp_workspace_not_empty'],
+  ['something under modules in an empty repository', 'commit', async (f, ws) => { await mkdir(join(ws, '.git', 'modules', 'lib'), { recursive: true }); }, 'temp_workspace_not_empty'],
+] as Array<[string, string, (f: Awaited<ReturnType<typeof fixture>>, workspace: string) => Promise<void>, string | undefined]>) {
+  test(`cleanup ${reason ? 'keeps' : 'removes'} what a failed launch left of a temporary workspace: ${name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t), exec = f.ctx.exec, path = join(root, 'job_temporary');
+    f.ctx.exec = async (argv, opts) => argv.includes(fails) ? { code: 1, stdout: '', stderr: '' } : exec(argv, opts);
+    const backend = await f.create(); await assert.rejects(backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks));
+    f.ctx.exec = exec; await change(f, path);
+    const ref = { backend: backend.id, host: f.ctx.host, id: '', extra: { tag: 'vl-job_temporary' } };
+    assert.deepEqual(await backend.cleanupWorkspace!(ref), reason ? { removed: false, reason, path } : { removed: true });
+    if (reason) await stat(path); else await assert.rejects(stat(path), { code: 'ENOENT' });
+  });
+}
+
+test('an empty temporary directory is never deleted with what is written to it meanwhile', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t), exec = f.ctx.exec, path = join(root, 'job_temporary');
+  f.ctx.exec = async (argv, opts) => argv.includes('init') ? { code: 1, stdout: '', stderr: '' } : exec(argv, opts);
+  const backend = await f.create(); await assert.rejects(backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks));
+  const real = fsPromises.rmdir, mock = t.mock.method(fsPromises, 'rmdir', async (...args: Parameters<typeof real>) => {
+    if (args[0] === path) await writeFile(join(path, 'late.txt'), 'work\n'); return Reflect.apply(real, fsPromises, args);
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(await backend.cleanupWorkspace!({ backend: backend.id, host: f.ctx.host, id: '', extra: { tag: 'vl-job_temporary' } }), { removed: false, reason: 'temp_workspace_not_empty', path });
+  assert.equal(await readFile(join(path, 'late.txt'), 'utf8'), 'work\n');
+});
 
 test('invalid workspace modes and scratch-metadata combinations reject before Git or workspace mutation', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();

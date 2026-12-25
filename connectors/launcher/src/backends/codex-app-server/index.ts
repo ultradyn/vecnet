@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
 import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
@@ -488,6 +488,8 @@ export default definePlugin<CodexConfig>({
         catch { return { removed: false, reason: 'missing_workspace_metadata' }; }
         if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
         if (o.workspaceMode === 'temp') {
+          // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.
+          if (await rmdir(workspace).then(() => true, () => false)) return { removed: true };
           const unsaved = await unsavedInTemporary(ctx, workspace);
           if (unsaved) return { removed: false, reason: unsaved, path: workspace };
           try { await rm(workspace, { recursive: true }); return { removed: true }; }
