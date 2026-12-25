@@ -442,3 +442,34 @@ test('messages of an earlier binding of the thread are not asked for', { skip },
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await h.engine.stop();
   h.binding.generation = 'b'.repeat(32); h.plan.owner = ownerOf(h.binding); await h.restart(); await h.tick(day); assert.equal(starts(h), 1);
 });
+
+test('an error does not say that another client has loaded the thread', { skip }, async t => {
+  // A resume that loads the thread itself is given up, and only another client's activity permits the next one.
+  const h = await harness(t, { status: { type: 'notLoaded' } }), resumes = () => h.fake.requests.filter(r => r.method === 'thread/resume').length;
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.notify('thread/closed', { threadId }); await h.sync(); await h.tick(3 * second);
+  const before = resumes(); h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); await h.sync(); await h.tick(3 * second);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'not_loaded' }); assert.equal(resumes(), before);
+});
+
+test('a thread that the launcher loads into an error does not count as loaded', { skip }, async t => {
+  let loads = 0;
+  const h = await harness(t, { binding: { origin: 'launcher', ensureLoaded: async () => { loads++; h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); return true; } } });
+  await unload(h); const resumes = () => h.fake.requests.filter(r => r.method === 'thread/resume').length, before = resumes();
+  await h.tick(2 * minute); assert.equal(loads, 1); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'not_loaded' }); assert.equal(resumes(), before);
+});
+
+test('a turn that begins and ends while history is read counts, not the older answer', { skip }, async t => {
+  let during = false, reads = 0;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    onNotification(fn) { rpc.onNotification((m, p) => { if (m !== 'turn/completed') fn(m, p); }); }, // Nothing else asks for another read.
+    async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
+      const result = await rpc.call<T>(m, p, ms);
+      if (m === 'thread/turns/list') reads++;
+      if (m === 'thread/turns/list' && during) {
+        during = false; h.fake.personTurn(threadId); h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await rpc.call('thread/read', { threadId }, ms);
+      }
+      return result;
+    } }) });
+  during = true; reads = 0; await fail(h, 'cyberPolicy'); assert.equal(during, false); assert.ok(reads >= 2, 'read again at once');
+  assert.deepEqual(h.engine.liveness(), { live: true }, 'the older answer does not hold the thread');
+});
