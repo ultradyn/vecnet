@@ -2,7 +2,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, symlink as link, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hasNestedWorktree } from '../src/worktrees.ts';
@@ -51,6 +51,14 @@ test('a nested worktree whose name is not UTF-8 counts', { skip: process.platfor
   await f.git(['-C', f.repo, 'config', 'alias.addlatin', `!git worktree add -b latin "$(printf '%s/w\\351t' "$1")" #`]);
   await f.git(['-C', f.repo, 'addlatin', f.job]);
   assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), true);
+  // Git knows it by a link outside with such a name, in a directory with such a name.
+  const latin = (...parts: string[]) => Buffer.from(join(...parts), 'latin1'), side = latin(f.job, 'w\xe9t'), out = latin(f.dir, 'o\xfct');
+  await rename(side, join(f.job, 'moved')); await mkdir(out); await link(join(f.job, 'moved'), latin(f.dir, 'o\xfct', 'l\xefnk'));
+  await writeFile(latin(f.repo, '.git', 'worktrees', 'w\xe9t', 'gitdir'), latin(f.dir, 'o\xfct', 'l\xefnk', '.git\n'));
+  assert.match(await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain']), /worktree .*o\uFFFDt\/l\uFFFDnk$/m);
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), true, 'known by a link outside');
+  await rename(out, latin(f.dir, 'u\xfct'));
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false, 'the link is gone, and another name is there');
 });
 
 test('Git without "worktree list -z" is asked again without it, and a list that cannot be read is an error', async t => {
@@ -58,6 +66,12 @@ test('Git without "worktree list -z" is asked again without it, and a list that 
   assert.equal(await hasNestedWorktree(old, f.repo, f.job), false);
   await f.add(join(f.job, 'side'), 'side');
   assert.equal(await hasNestedWorktree(old, f.repo, f.job), true);
+  await f.git(['-C', f.repo, 'worktree', 'remove', join(f.job, 'side')]);
+  await f.git(['-C', f.repo, 'worktree', 'lock', f.job]); // Every kind of line that such a Git writes.
+  await f.git(['-C', f.repo, 'worktree', 'add', '--detach', join(f.dir, 'gone')]); await rm(join(f.dir, 'gone'), { recursive: true });
+  assert.match(await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain']), /^detached\nprunable /m);
+  assert.equal(await hasNestedWorktree(old, f.repo, f.job), false);
+  if (process.platform !== 'win32') { await f.add(join(f.job, 'a\nb'), 'break'); assert.equal(await hasNestedWorktree(old, f.repo, f.job), true); }
   await assert.rejects(hasNestedWorktree(f.git, join(f.dir, 'missing'), f.job));
   await assert.rejects(hasNestedWorktree(() => Promise.reject(new Error('timed out')), f.repo, f.job), /timed out/);
 });

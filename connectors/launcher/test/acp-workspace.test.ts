@@ -243,7 +243,26 @@ test('cleanupWorkspace removes a clean sparse worktree, whose absent files carry
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
 });
 
-test('cleanupWorkspace keeps a worktree with a changed file marked skip-worktree whose name is not UTF-8', { skip: process.platform !== 'linux' ? 'the file system takes no such name' : false }, async t => {
+const latin = { skip: process.platform !== 'linux' ? 'the file system takes no such name' : false };
+test('cleanupWorkspace removes a clean sparse worktree that leaves out names that are not UTF-8', latin, async t => {
+  const f = await cleanupLab(t), e9 = Buffer.from([0xe9]), extra = join(f.repo, 'extra'), dir = Buffer.concat([Buffer.from(join(f.repo, 'd')), e9]);
+  await mkdir(extra); await writeFile(Buffer.concat([Buffer.from(join(extra, 'caf')), e9]), 'x');
+  await mkdir(dir); await writeFile(Buffer.concat([dir, Buffer.from('/plain.txt')]), 'x'); await f.git(f.repo, 'add', '.'); await f.git(f.repo, 'commit', '-m', 'more');
+  const h = await f.launch('job_sparse', 'worktree'), path = join(f.root, 'job_sparse'); await h.settle('requested');
+  await f.git(path, 'sparse-checkout', 'init', '--cone');
+  assert.equal((await f.git(path, 'ls-files', '-v')).split('\n').filter(line => line.startsWith('S ')).length, 2);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
+});
+
+test('a launch refuses a directory that is there already, and cleanup keeps it', async t => {
+  const f = await cleanupLab(t), path = join(f.root, 'job_there');
+  await mkdir(f.root); await f.git(f.repo, 'worktree', 'add', '-b', 'launch/job_there', path); await writeFile(join(f.repo, '.git', 'info', 'exclude'), 'result.txt\n'); await writeFile(join(path, 'result.txt'), 'result\n');
+  await assert.rejects(f.launch('job_there', 'worktree'), /acp_launch_failed/);
+  const removed = await f.backend.cleanupWorkspace!({ backend: 'acp', host: 'test-host', id: '', extra: { tag: 'vl-job_there' } });
+  assert.equal(removed.removed, false); assert.equal(await readFile(join(path, 'result.txt'), 'utf8'), 'result\n');
+});
+
+test('cleanupWorkspace keeps a worktree with a changed file marked skip-worktree whose name is not UTF-8', latin, async t => {
   const f = await cleanupLab(t), h = await f.launch('job_latin', 'worktree'), path = join(f.root, 'job_latin'), name = Buffer.concat([Buffer.from(join(path, 'caf')), Buffer.from([0xe9])]);
   await writeFile(name, 'one\n'); await f.git(path, 'add', '.'); await f.git(path, 'commit', '-m', 'latin'); await h.settle('requested');
   await f.git(path, 'config', 'alias.marklatin', `!git update-index --skip-worktree "$(printf 'caf\\351')" #`); await f.git(path, 'marklatin'); await writeFile(name, 'two\n');

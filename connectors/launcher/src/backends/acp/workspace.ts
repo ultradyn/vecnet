@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { garbled, hasNestedWorktree, userHome } from '../../backend.ts';
+import { hasNestedWorktree, onDisk, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -30,6 +30,7 @@ async function prospectiveCanonical(path: string): Promise<string> {
     return join(await prospectiveCanonical(parent), basename(path));
   }
 }
+const there = (path: string | Buffer): Promise<boolean> => lstat(path).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT');
 /** intend() gets the worktree before Git makes it: a "worktree add" that fails can leave files, and cleanup needs to know them. */
 export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginContext, signal?: AbortSignal, intend?: (ws: Workspace) => void): Promise<Workspace> {
   const mode = spec.workspaceMode ?? 'worktree';
@@ -60,6 +61,7 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   const repo = await realpath(spec.project.repoRoot), branch = `launch/${spec.jobId}`;
   const base = await git(ctx, ['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${spec.project.baseRef}^{commit}`], signal);
   const ws: Workspace = { mode, path, repo, branch };
+  if (await there(path)) throw new Error('acp_workspace_exists'); // Cleanup may remove only what this launch makes.
   intend?.(ws);
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
   return ws;
@@ -71,7 +73,7 @@ const REMOVE_MS = 10 * 60000;
 async function hidesFiles(run: (args: string[]) => Promise<string>, path: string): Promise<boolean> {
   for (const line of (await run(['-C', path, 'ls-files', '-v', '-z'])).split('\0')) {
     if (/^[a-z] /.test(line)) return true;
-    if (line.startsWith('S ') && (garbled(line) || await lstat(join(path, line.slice(2))).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT'))) return true;
+    if (line.startsWith('S ')) for (const file of await onDisk(join(path, line.slice(2)))) if (await there(file)) return true;
   }
   return false;
 }

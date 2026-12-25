@@ -2,6 +2,7 @@ import { writePrivate, makePublicReadable, makeOwnerPrivate } from './fixtures/p
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -115,27 +116,30 @@ test('pluginContext: exec scrubs VECNET_* and *_API_KEY from the child env; reda
 // One command that starts a helper outside its process group, which keeps the output open, as a Git filter can.
 function execLab(t: TestContext) {
   const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids');
-  t.after(() => ledger.close());
+  t.after(() => { clock.advance(1000); ledger.close(); }); // A test that failed half way leaves no command behind.
   const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
   const start = (then: string) => ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
-    const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
     fs.writeSync(1, 'answer'); fs.writeFileSync(${JSON.stringify(pids + '.new')}, process.pid + ' ' + helper.pid); fs.renameSync(${JSON.stringify(pids + '.new')}, ${JSON.stringify(pids)}); ${then}`], { timeoutMs: 1000 });
   const started = async () => {
-    while (!existsSync(pids)) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let i = 0; i < 3000 && !existsSync(pids); i++) await new Promise(resolve => setTimeout(resolve, 10));
     const [command, helper] = readFileSync(pids, 'utf8').split(' ').map(Number);
     t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* has ended */ } });
     return command;
   };
-  return { clock, pids, start, started };
+  return { clock, ctx, dir, pids, start, started };
 }
+// These wait without letting the event loop run: for a file, and for a child that has ended and that Node has not seen yet.
+const until = (done: () => boolean) => { for (let i = 0; !done(); i++) { assert.ok(i < 3000, 'nothing happened'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } };
+const ended = (pid: number) => spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z');
 const groups = { skip: process.platform === 'win32' ? 'no process groups' : false };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test('exec ends at its time limit although a process that left the group still holds its output', groups, async t => {
-  const f = execLab(t), running = f.start('setTimeout(() => {}, 20000);');
+  const f = execLab(t), running = f.start('setTimeout(() => {}, 5000);');
   await f.started(); const from = performance.now(); f.clock.advance(1000);
   assert.equal((await running).code, -1);
-  assert.ok(performance.now() - from < 10_000, 'it waited for the helper');
+  assert.ok(performance.now() - from < 3000, 'it waited for the helper');
 });
 
 test('exec keeps the answer of a command that ended before the limit and left such a process behind', groups, async t => {
@@ -145,12 +149,53 @@ test('exec keeps the answer of a command that ended before the limit and left su
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
 
-test('exec does not call a command good when its limit comes before its output was read, as after a suspend', groups, async t => {
-  const f = execLab(t), running = f.start('process.exit(0);'), pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  // Nothing here lets the event loop run, so exec sees neither the output nor the exit.
-  for (let i = 0; i < 3000 && !existsSync(f.pids); i++) pause(10);
-  pause(300); f.clock.advance(1000); await f.started();
-  assert.equal((await running).code, -1);
+test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', groups, async t => {
+  const f = execLab(t), running = f.start('process.exit(0);');
+  until(() => existsSync(f.pids)); until(() => ended(Number(readFileSync(f.pids, 'utf8').split(' ')[0])));
+  f.clock.advance(1000); await f.started(); // exec has seen neither the output nor the exit.
+  assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
+});
+
+const unread = { code: -1, stdout: '', stderr: '' };
+for (const [what, answer] of [['limit', { code: 0, stdout: ' M work.txt\n', stderr: '' }], ['abort', unread], ['abort in the next turn', unread]] as const) test(`exec gives no good code without the output when its ${what} comes between the exit and the output`, groups, async t => {
+  const f = execLab(t), go = join(f.dir, 'go'), pid = join(f.dir, 'pid'), wrote = join(f.dir, 'wrote'), stop = new AbortController();
+  const running = f.ctx.exec(['/bin/sh', '-c', 'echo $$ > "$2"; while [ ! -e "$1" ]; do sleep 0.01; done; echo " M work.txt"', 'sh', go, pid], { timeoutMs: 1000, signal: stop.signal });
+  // One poll of the loop returns the end of another child and a readable pipe. The pipe comes first, and in its callback the
+  // command writes and ends. Node then looks at all children, so it sees this exit before it reads the output.
+  const other = spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'ignore' }), readable = spawn('/bin/sh', ['-c', 'echo x; : > "$1"; exec sleep 5', 'sh', wrote], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { readable.kill('SIGKILL'); });
+  let seen = false;
+  readable.stdout.once('data', () => {
+    until(() => existsSync(pid) && readFileSync(pid, 'utf8').endsWith('\n')); writeFileSync(go, '');
+    until(() => ended(Number(readFileSync(pid, 'utf8')))); seen = true;
+  });
+  // The first exit after that callback is in the same turn; nothing of the command's output has been read yet.
+  other.once('exit', () => {
+    assert.ok(seen);
+    if (what === 'limit') queueMicrotask(() => f.clock.advance(1000));
+    else if (what === 'abort') queueMicrotask(() => stop.abort());
+    else { setTimeout(() => stop.abort(), 1); setImmediate(() => { const from = performance.now(); while (performance.now() - from < 5); }); } // Timers come before pipes.
+  });
+  until(() => existsSync(wrote)); until(() => ended(other.pid!));
+  assert.deepEqual(await running, answer);
+});
+
+test('exec refuses, and the launcher goes on, when no file descriptor is left for the pipes', groups, t => {
+  const src = (name: string) => JSON.stringify(new URL(`../src/${name}`, import.meta.url).href);
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" --input-type=module -e "$1"', process.execPath, `import { openSync } from 'node:fs';
+    import { pluginContext } from ${src('plugins.ts')}; import { openLedger } from ${src('ledger.ts')};
+    const clock = { now: () => 0, sleep: async () => {}, timer: () => ({ cancel() {} }) }, log = { info() {}, warn() {}, error() {} };
+    const ctx = pluginContext({ host: 'h', log, ledger: openLedger(':memory:', clock), id: 'fake', clock });
+    try { for (;;) openSync('/dev/null'); } catch {}
+    const said = await ctx.exec(['/bin/true'], { timeoutMs: 1000 }).then(() => 'ran', error => error.message);
+    setTimeout(() => console.log(said), 50);`], { cwd: tmp(t), encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.stdout, 'exec failed\n', run.stderr);
+});
+
+test('exec fails a command that writes more than 16 MiB, and takes 16 MiB', async t => {
+  const f = execLab(t), write = (stream: string, more: number) => f.ctx.exec([process.execPath, '-e', `process.${stream}.write(Buffer.alloc(16 * 1024 * 1024 + ${more}, 'x'))`], { timeoutMs: 1000 });
+  const full = await write('stdout', 0); assert.equal(full.code, 0); assert.equal(full.stdout.length, 16 * 1024 * 1024);
+  assert.equal((await write('stdout', 1)).code, -1); assert.equal((await write('stderr', 1)).code, -1);
 });
 
 test('pluginContext.sleep runs on the daemon Clock, never a real timer', async t => {
