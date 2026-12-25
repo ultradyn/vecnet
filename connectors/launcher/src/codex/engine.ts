@@ -54,8 +54,10 @@ type RecordValue = Record<string, any>;
 type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
 /** The newest turn, which failed. `step` counts the wakes since turns began to fail, at
  * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn.
- * If that is when a limit resets, and not the end of a delay, `reset` is the same time. */
-type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number; reset?: number };
+ * If that is when a limit resets, and not the end of a delay, `reset` is the same time.
+ * `stopped`: Codex said systemError and the turn does not show why, so it does not end the note
+ * of that error, also when the ledger took this record and refused the note. */
+type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number; reset?: number; stopped?: true };
 /** An error that no turn shows. `turnId` is the newest turn that history had while Codex
  * said systemError, or else at the first read after that. Until a read, `at` tells what is newer. */
 type ThreadError = { at: number; turnId?: string };
@@ -147,12 +149,18 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // history when it comes, and once the thread is loaded again its status is idle.
   const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
   let threadError: ThreadError | undefined, lastStart = -Infinity;
-  try { const r = obj(JSON.parse(kv.get(errorKey) ?? 'null')); if (dateTime(r.at) !== undefined) threadError = r as ThreadError; } catch { /* As if there were none. */ }
-  /** Goes by what the ledger has, so the next call makes up for a write that failed. */
+  let noted = kv.get(errorKey); // What the ledger has. Not caught: a note that could not be read would be taken for none.
+  try { const r = obj(JSON.parse(noted ?? 'null')); if (dateTime(r.at) !== undefined) threadError = r as ThreadError; } catch { /* As if there were none. */ }
   function noteError(next?: ThreadError) {
     threadError = next;
     const text = next && JSON.stringify(next);
-    try { if (text === kv.get(errorKey)) return; if (text) kv.set(errorKey, text); else kv.delete(errorKey); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+    if (text === noted) return;
+    try { if (text) kv.set(errorKey, text); else kv.delete(errorKey); noted = text; } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+  }
+  /** Makes up for a write that failed, unless another connector has noted something since. */
+  function noteErrorAgain() {
+    try { if (kv.get(errorKey) !== noted) return; } catch { return; }
+    noteError(threadError);
   }
 
   function enqueue(fn: () => Promise<void>) {
@@ -402,7 +410,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const stopped = mapStatus(status) === 'system_error', startedAt = turnTime(turn?.startedAt) ?? -Infinity; lastStart = Math.max(lastStart, startedAt);
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
     // thread again. Until a newer turn has ended well, that is an error without a kind.
-    const over = !stopped && threadError !== undefined && turn?.status === 'completed' &&
+    const over = !stopped && !(known && saved.stopped) && threadError !== undefined && turn?.status === 'completed' &&
       (threadError.turnId === undefined ? !known && startedAt > threadError.at : turnId !== threadError.turnId);
     if (shown) noteError();
     else if (threadError && turn && (stopped || threadError.turnId === undefined) && threadError.turnId !== turnId) noteError({ ...threadError, turnId });
@@ -424,7 +432,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const retryAt = retry === 'never' ? undefined : kept ? saved.retryAt
       : retry === 'delay' ? delayed : limitReset === undefined || limitReset > now + 35 * day ? undefined : Math.max(limitReset, delayed);
     if (shown && (!known || failed?.turnId === turnId)) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
-    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}), ...(retryAt !== undefined && retryAt === reset ? { reset } : {}) });
+    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}), ...(retryAt !== undefined && retryAt === reset ? { reset } : {}), ...(!shown && (stopped || (known && saved.stopped)) ? { stopped: true } : {}) });
   }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';
@@ -1349,7 +1357,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function heartbeat() {
     minute = clock.timer(60_000, () => {
-      resumeWatch(); noteError(threadError); lookForFailure ||= !failed || unexplained;
+      resumeWatch(); noteErrorAgain(); lookForFailure ||= !failed || unexplained;
       enqueue(async () => {
         try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); await settleArrived(); }
         finally { if (running) heartbeat(); }
@@ -1387,6 +1395,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       await recoverClaims(Infinity);
       for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
+      noteErrorAgain();
     },
     state: () => connectionState, liveness, runtimeStatus, subscribed: () => attached,
     setAside: () => [...new Set([...setAside].filter(([key, r]) => r.acceptedAt !== null || arrived.has(key)).flatMap(([, r]) => r.deliveries))].sort(),

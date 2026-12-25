@@ -541,20 +541,47 @@ function faultyNote(h: RecoveryHarness, what: 'set' | 'delete') {
   kv[what] = (key, value) => { if (fault.on && key.startsWith('thread_error:')) { fault.on = false; throw new Error('database is locked'); } real(key, value); };
   return fault;
 }
-test('a newer error that no turn shows is kept across a restart, also when the first write of it fails', { skip }, async t => {
-  const h = await harness(t, { status: active }), fault = faultyNote(h, 'set'); await stops(h); await h.tick(minute);
-  h.disconnect(); await eventually(() => h.engine.state() === 'unreachable');
-  h.fake.personTurn(threadId); for (const type of ['idle', 'systemError']) h.fake.setThread({ id: threadId, status: { type } });
-  fault.on = true; await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); await h.tick(2 * minute); assert.equal(fault.on, false, 'a write failed');
-  await h.engine.stop(); for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
-  await h.restart(); await queue(h, 'wake_idle'); await held(h);
-});
+/** The ledger takes nothing more, so stop() cannot make up for a write either. */
+async function crash(h: RecoveryHarness) {
+  const { set, delete: remove } = h.kv; h.kv.set = h.kv.delete = () => { throw new Error('gone'); };
+  await h.engine.stop(); h.kv.set = set; h.kv.delete = remove;
+}
+for (const [name, minutes, end] of [['two minutes later', 2, h => h.engine.stop()], ['by a stop right after it', 0, h => h.engine.stop()], ['by a crash right after it', 0, crash]] as [string, number, (h: RecoveryHarness) => Promise<void>][]) {
+  test(`a newer error that no turn shows is kept across a restart ${name}, also when the write of it fails`, { skip }, async t => {
+    const h = await harness(t, { status: active }), fault = faultyNote(h, 'set'); await stops(h); await h.tick(minute); await h.tick(5 * second);
+    h.disconnect(); await eventually(() => h.engine.state() === 'unreachable');
+    h.fake.personTurn(threadId); for (const type of ['idle', 'systemError']) h.fake.setThread({ id: threadId, status: { type } });
+    fault.on = true; await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); await h.tick(minutes * minute); assert.equal(fault.on, false, 'a write failed');
+    await end(h); for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
+    await h.restart(); await queue(h, 'wake_idle'); await held(h);
+    h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a good turn here still ends it');
+  });
+}
 
-test('a refusal that history shows leaves no note behind, also when the first delete of it fails', { skip }, async t => {
+for (const minutes of [2, 0]) test(`a refusal that history shows leaves no note behind ${minutes ? 'after a while' : 'at a stop right after it'}, also when the delete of it fails`, { skip }, async t => {
   const h = await harness(t, { status: active }), fault = faultyNote(h, 'delete'); await h.tick(minute);
-  fault.on = true; await fail(h, 'cyberPolicy'); await h.tick(2 * minute); assert.equal(fault.on, false, 'a delete failed'); assert.deepEqual(h.kv.keys('thread_error:'), []);
+  fault.on = true; await fail(h, 'cyberPolicy'); await h.tick(minutes * minute); assert.equal(fault.on, false, 'a delete failed');
+  if (!minutes) await h.engine.stop(); assert.deepEqual(h.kv.keys('thread_error:'), []);
   await h.engine.stop(); h.fake.personTurn(threadId); h.fake.interruptTurn(threadId); await h.restart(); await queue(h, 'wake_idle');
   await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Another connector can take over the thread before the engine of the old one has stopped.
+for (const how of ['stop', 'heartbeat'] as const) for (const had of ['no note', 'an older note', 'a note that was not written', 'a note that was not deleted'] as const) {
+  test(`an engine with ${had} leaves what another connector noted since (${how})`, { skip }, async t => {
+    const h = await harness(t, { status: active }), key = 'thread_error:' + JSON.stringify([h.binding.configPath, h.binding.codexHome, h.binding.threadId]), newer = JSON.stringify({ at: 99_000_000, turnId: 'newer' });
+    if (had === 'an older note') await stops(h);
+    if (had.startsWith('a note')) { const fault = faultyNote(h, had.endsWith('written') ? 'set' : 'delete'); fault.on = true; if (had.endsWith('written')) await stops(h); else await fail(h, 'cyberPolicy'); assert.equal(fault.on, false, 'a write failed'); }
+    h.kv.set(key, newer); if (how === 'stop') await h.engine.stop(); else await h.tick(minute); assert.equal(h.kv.get(key), newer);
+  });
+}
+
+test('a note that cannot be read at the start is not deleted', { skip }, async t => {
+  const h = await harness(t, { status: active }), { get } = h.kv; h.engine.setOverLimit(true); await h.sync(); await stops(h); const saved = h.kv.get(h.kv.keys('thread_error:')[0]); assert.ok(saved);
+  await h.engine.stop(); for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
+  h.kv.get = key => { if (key.startsWith('thread_error:')) throw new Error('disk I/O error'); return get(key); };
+  await assert.rejects(h.relaunch(), /disk I\/O error/, 'the connector starts it again at its next look'); h.kv.get = get;
+  assert.equal(h.kv.get(h.kv.keys('thread_error:')[0]), saved); await h.restart(); await queue(h, 'wake_idle'); await held(h);
 });
 
 test('a turn without a start time is not newer than an unread error', { skip }, async t => {
@@ -695,6 +722,17 @@ test('a ledger that fails at the due time does not end the tries', { skip }, asy
 test('messages of an earlier binding of the thread are not asked for', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await h.engine.stop();
   h.binding.generation = 'b'.repeat(32); h.plan.owner = ownerOf(h.binding); await h.restart(); await aDay(h); assert.equal(starts(h), 1);
+});
+
+// Codex took w1 for the earlier binding, its receipt never came, and Go hands it out again.
+for (const state of ['idle', 'serverOverloaded'] as const) test(`a claim with nothing left to send starts no turn and uses up no delay (${state})`, { skip }, async t => {
+  const h = await harness(t, { status: active }); h.fake.withholdNextItem(); await h.wake(); assert.equal(h.sends().length, 1); await h.engine.stop();
+  Object.assign(h.binding, { generation: 'b'.repeat(32), createdAt: h.clock.now() }); h.plan.owner = ownerOf(h.binding); h.save(); writeFileSync(h.plan.claims, '{}');
+  if (state === 'idle') h.fake.setThread({ id: threadId, status: { type: 'idle' } }); else h.fake.failTurn(threadId, state);
+  await h.restart(); for (let i = 0; i < 8; i++) await h.tick(15 * second);
+  assert.equal(h.sends().length, 1, 'w1 is not sent again'); assert.ok(h.hooks().length > 0, 'it was claimed');
+  await queue(h, 'wake_idle'); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the next message goes out at once');
+  assert.deepEqual(carried(h).filter(k => k === 'vecnet_w1').length, 1);
 });
 
 test('an error does not say that another client has loaded the thread', { skip }, async t => {
