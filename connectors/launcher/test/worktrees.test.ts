@@ -98,6 +98,13 @@ for (const [name, reason, change, not] of [
   ['a changed file marked skip-worktree', 'files_hidden_from_status', async f => {
     await f.git('-C', f.job, 'update-index', '--skip-worktree', 'tracked.txt'); await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await silent(f);
   }],
+  ...['assume-unchanged', 'skip-worktree'].map(mark => [`a new file that only "git add -N" named, marked ${mark}`, 'files_hidden_from_status', async (f: Lab) => {
+    await writeFile(join(f.job, 'inner', 'new.txt'), 'work'); await f.git('-C', f.job, 'add', '-N', 'inner/new.txt'); await f.git('-C', f.job, 'update-index', `--${mark}`, 'inner/new.txt'); await silent(f);
+  }]),
+  ['such a new file, then a commit of others', 'files_hidden_from_status', async f => {
+    await writeFile(join(f.job, 'new.txt'), 'work'); await f.git('-C', f.job, 'add', '-N', 'new.txt'); await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'new.txt');
+    await writeFile(join(f.job, 'more.txt'), 'x'); await commitAll(f, f.job); await silent(f);
+  }],
   ['a file in the place of a directory with a file marked skip-worktree', 'dirty_workspace', async f => {
     await f.git('-C', f.job, 'update-index', '--skip-worktree', 'inner/file.txt'); await rm(join(f.job, 'inner'), { recursive: true }); await writeFile(join(f.job, 'inner'), 'work');
   }],
@@ -200,7 +207,7 @@ test('the check writes neither to the index of the workspace nor leaves its own'
   for (const call of own) { assert.ok(call.env!.GIT_INDEX_FILE.startsWith(scratch)); assert.ok(call.argv.includes('core.sparseCheckout=false')); }
   for (const option of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.untrackedCache=false', 'core.splitIndex=false', 'index.sparse=false']) assert.ok(f.calls.every(call => call.argv.includes(option)), option);
   // What reads every file gets the time for it.
-  for (const call of f.calls) assert.equal(call.timeoutMs, call.argv.some(arg => ['status', 'read-tree', 'ls-tree'].includes(arg)) ? 600000 : 60000, call.argv.join(' '));
+  for (const call of f.calls) assert.equal(call.timeoutMs, call.argv.some(arg => ['status', 'read-tree', 'ls-tree', 'diff-index'].includes(arg)) ? 600000 : 60000, call.argv.join(' '));
 });
 
 test('the removal itself forces nothing', async t => {

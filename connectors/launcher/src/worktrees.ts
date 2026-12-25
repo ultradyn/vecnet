@@ -97,12 +97,16 @@ async function isTop(git: Git, workspace: string): Promise<boolean> {
 /** Compares every file with the last commit through an index that knows nothing yet. Marks such as assume-unchanged, a file
  * monitor and old file times hide a change only in the index of the workspace. */
 async function differsFromCommit(git: Git): Promise<boolean> {
+  // Such a mark also hides a new file that only "git add -N" named, and the fresh index would not know it. This compares names and
+  // contents in the index of the workspace, whatever the marks. "git diff --cached" leaves such a file out.
+  if (await git(['diff-index', '--cached', '--ignore-submodules=none', '--name-only', 'HEAD', '--'], LONG_MS)) return true;
   const dir = await mkdtemp(join(tmpdir(), 'vecnet-index-')), env = { GIT_INDEX_FILE: join(dir, 'index') };
   try {
     const full = ['-c', 'core.sparseCheckout=false'];
     await git([...full, 'read-tree', 'HEAD'], LONG_MS, env);
     // An absent file is no work. The status before this one shows a deletion; what is left is what a sparse checkout leaves out.
-    // It also shows every new file. This one would take ignored files for new when their .gitignore is among what is left out.
+    // It also shows every new file, as the index of the workspace now has no name that HEAD lacks. This one would take ignored files
+    // for new when their .gitignore is among what is left out.
     return (await git([...full, ...status, '--untracked-files=no'], LONG_MS, env)).split('\0').some(entry => entry && !entry.startsWith(' D '));
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
