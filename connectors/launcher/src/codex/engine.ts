@@ -142,7 +142,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // read history at that moment, and once the thread is loaded again its status is idle.
   const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
   // A turn that ends well in another Codex process leaves this one at systemError.
-  let errorAt = dateTime(Number(kv.get(errorKey) ?? NaN)), errorOver = false;
+  const [notedAt, seenTo] = (kv.get(errorKey) ?? 'NaN').split(' ').map(Number);
+  let errorAt = dateTime(notedAt), errorOver = false;
+  // While there is no connection: until when this connector saw the thread stay at
+  // systemError. A turn that began after that can have run in this Codex.
+  let sawErrorTo: number | undefined = dateTime(seenTo) ?? -Infinity;
+  const loseSight = () => { sawErrorTo ??= mapStatus(status) === 'system_error' ? clock.now() : -Infinity; };
   function noteError(at?: number) {
     if (at === errorAt) return;
     errorAt = at;
@@ -303,7 +308,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
     // thread again. Until there is a newer turn, that is an error without a kind.
-    const stopped = mapStatus(status) === 'system_error', newer = errorAt !== undefined && startedAfter(turn, errorAt);
+    const stopped = mapStatus(status) === 'system_error';
+    // After a gap the error can be a new one, unless the turn began before the gap.
+    if (stopped && sawErrorTo !== undefined && !(startedAfter(turn, errorAt ?? Infinity) && !startedAfter(turn, sawErrorTo - 1000))) noteError(clock.now());
+    sawErrorTo = undefined;
+    const newer = errorAt !== undefined && startedAfter(turn, errorAt);
     const good = newer && turn?.status === 'completed', ends = stopped && good && !errorOver; errorOver = stopped && good;
     if (!shown && (good || (!known && !stopped && (newer || errorAt === undefined)))) {
       const waited = failed !== undefined || ends; forgetFailure(); if (!stopped) noteError(); // Until then the next read needs it.
@@ -504,7 +513,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     catch { const previous = rpc; rpc = undefined; previous?.close(); retry(); }
   }
   function retry() {
-    cancelCompletionRecovery();
+    cancelCompletionRecovery(); loseSight();
     if (!running || reconnect || connectionState === 'refused_version') return;
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(retryIndex++, 4)];
     reconnect = clock.timer(ms, () => { reconnect = undefined; enqueue(connect); });
@@ -579,8 +588,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const s = mapStatus(status);
     if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); }
     if (before !== s) errorOver = false;
-    // After a restart the ledger can know when that was.
-    if (s === 'system_error' && before !== s && (before !== 'not_loaded' || errorAt === undefined)) noteError(clock.now());
+    // After a gap the ledger can know when that was, see observeTurn().
+    if (s === 'system_error' && before !== s && (sawErrorTo === undefined || errorAt === undefined)) noteError(clock.now());
     // An unloaded thread can have had a turn elsewhere.
     if (before !== s && (s === 'system_error' || before === 'not_loaded')) lookForFailure = true;
     if (s === 'not_loaded') {
@@ -1253,7 +1262,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     async stop() {
       if (!running) return;
       running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
-      cancelCompletionRecovery();
+      cancelCompletionRecovery(); loseSight();
+      if (errorAt !== undefined) try { kv.set(errorKey, `${errorAt} ${sawErrorTo}`); } catch { /* As after a crash. */ }
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.
       completionProbe?.close();
