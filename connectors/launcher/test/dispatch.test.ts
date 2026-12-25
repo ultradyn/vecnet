@@ -303,8 +303,8 @@ for (const [what, sender, control, note] of [['a settle', REQUESTER, 'settle', u
     t.after(failReads(/^INSERT INTO ingress\(.* DO UPDATE/, 1)); // The update of the row to `done`.
     const d = message(thread, sender, 'x'); if (control) d.message.metadata['launch.control'] = control;
     await h.push('delivery', d);
-    await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update'); await settle();
-    assert.equal(h.inspect(l => l.queued(10).length), 0);
+    await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update');
+    await until(() => h.inspect(l => l.queued(10).length === 0 && l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'nothing left to post');
     assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed', ...(note ? { note } : {}) }]);
   });
 }

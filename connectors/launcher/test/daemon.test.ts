@@ -599,8 +599,8 @@ for (const [what, rows] of [['the requester settles', [[10, 1], [40, 5], [100, 2
     if (/requester/.test(what)) await h.push('delivery', m);
     if (/stops/.test(what)) { await h.daemon.stop(); h.backend.lose(jobId); await h.restart(); }
     await until(() => h.statuses(jobId).length === 3, 'the final status'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
-    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the finished result']);
-    // A stop can cut off the answer to the receipt, which then goes out again as it was.
+    // A stop can cut off the answer to a post, which then goes out again with its key.
+    assert.deepEqual([...new Map(h.replies(thread).map(r => [r.idempotency_key, r.content.text])).values()], ['the finished result']);
     assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => `${r.state} ${r.note}`))], ['processed undefined']);
   });
 }

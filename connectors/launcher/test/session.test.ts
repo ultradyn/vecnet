@@ -151,6 +151,16 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
   });
 }
+for (const [name, takes, attached] of [['an upload of 2.5 s is still attached', 2500, true], ['one without an answer holds the reply for 3 s', 300_000, false]] as const) {
+  test(`a long turn that ends 1 s before the job is settled for its deadline: ${name}`, async t => {
+    const s = await setup(t), margin = 5000; s.deps.deadlineMarginMs = margin;
+    s.clock.advance(s.job.deadlineAt - margin - 1000 - s.clock.now());
+    s.deps.hub.putBlob = async (bytes, _type, signal) => { await s.clock.sleep(takes, signal); return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    s.clock.advance(Math.min(takes, 3000) - 1); await tick(); assert.equal(s.replies().length, 0);
+    s.clock.advance(1); await tick(); assert.equal(s.replies().length, 1); assert.equal(s.replies()[0].attachments !== undefined, attached);
+  });
+}
 /** A lane whose uploads wait for `answer()` or for their signal, and the posts it made. */
 async function uploading(t: TestContext, change: (deps: LaneDeps) => Partial<LaneDeps> = () => ({})) {
   const s = await setup(t, { attach: false }); let answer!: () => void; const answered = new Promise<void>(resolve => { answer = resolve; });
