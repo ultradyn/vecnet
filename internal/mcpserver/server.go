@@ -51,7 +51,8 @@ const (
 
 // maxSessionsPerCaller bounds one credential's live 2025 sessions; minting
 // past it evicts that caller's least recently used session, and one with an
-// open GET stream only when all of them have one.
+// open GET stream only when all of them have one. Streams therefore take
+// places from sessions that only POST: beside 63 of them there is one left.
 const maxSessionsPerCaller = 64
 
 // Version is serverInfo.version.
