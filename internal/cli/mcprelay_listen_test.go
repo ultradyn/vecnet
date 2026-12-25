@@ -294,6 +294,86 @@ func TestMCPRelayInputEndStopsListenDuringCall(t *testing.T) {
 	})
 }
 
+// A slow reader of stdout is not a hub that answers nothing: what waits
+// behind the answer it holds up is still sent.
+func TestMCPRelayInputEndGraceDuringWrite(t *testing.T) {
+	for _, name := range []string{"stdin ends before the write", "stdin ends during the write"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := true
+				s := startBubbleRelayOn(t, func(_ context.Context, msg mcpRelayMessage) (*http.Response, error) {
+					if string(msg.ID) == "1" {
+						time.Sleep(time.Second)
+					}
+					return bubbleAnswer(msg), nil
+				}, func(s *bubbleRelay) io.Writer {
+					return relayWriter(func(p []byte) (int, error) {
+						if first {
+							first = false
+							time.Sleep(12 * time.Second)
+						}
+						return s.out.Write(p)
+					})
+				})
+				for id := 1; id <= 3; id++ {
+					s.send(id, "ping", `{}`)
+				}
+				if name == "stdin ends during the write" {
+					time.Sleep(2 * time.Second)
+				}
+				s.stdin.Close()
+				<-s.done
+				if out := s.out.String(); s.err != nil || strings.Count(out, `"result":{}`) != 3 {
+					t.Fatalf("err %v, stdout %s", s.err, out)
+				}
+			})
+		})
+	}
+	t.Run("writes do not restart it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := startBubbleRelay(t, func(ctx context.Context, _ mcpRelayMessage) (*http.Response, error) {
+				select {
+				case <-time.After(4 * time.Second):
+					return nil, errors.New("connection refused")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			for id := 1; id <= 5; id++ {
+				s.send(id, "tools/call", `{"name":"vecnet_send"}`)
+			}
+			s.stdin.Close()
+			time.Sleep(mcpInputGrace)
+			if !s.ended() || strings.Count(s.out.String(), "hub unreachable") != 5 {
+				t.Fatalf("ended %v, stdout %s", s.ended(), s.out.String())
+			}
+		})
+	})
+	t.Run("a call that stalls after the write", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := startBubbleRelayOn(t, func(ctx context.Context, msg mcpRelayMessage) (*http.Response, error) {
+				if string(msg.ID) == "1" {
+					return bubbleAnswer(msg), nil
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}, func(s *bubbleRelay) io.Writer {
+				return relayWriter(func(p []byte) (int, error) {
+					time.Sleep(12 * time.Second)
+					return s.out.Write(p)
+				})
+			})
+			s.send(1, "ping", `{}`)
+			s.send(2, "tools/call", `{"name":"vecnet_send"}`)
+			s.stdin.Close()
+			time.Sleep(12*time.Second + mcpInputGrace + 12*time.Second)
+			if !s.ended() || !strings.HasSuffix(s.out.String(), fmt.Sprintf(relayUnreachable, 2)) {
+				t.Fatalf("ended %v, stdout %s", s.ended(), s.out.String())
+			}
+		})
+	})
+}
+
 // Many requests wait behind a stalled one: the end of stdin must show all the
 // same, or neither the subscription nor the relay ends in time.
 func TestMCPRelayInputEndShowsBehindLongQueue(t *testing.T) {
@@ -922,4 +1002,100 @@ func TestMCPRelayWaitKeepsLiveStream(t *testing.T) {
 			t.Fatalf("wait = %q, %v with %d streams", status, err, streams)
 		}
 	})
+}
+
+const bubbleWake = `data: {"cursor":"e1.5","type":"delivery","data":{"message":{"priority":"wake"}}}` + "\n\n"
+
+// startBubbleAgy is a relay with the agy opt-in, and events in place of the
+// hub's event stream.
+func startBubbleAgy(t *testing.T, hub bubbleHub, events func(*http.Request) *http.Response) *bubbleRelay {
+	t.Helper()
+	s := startBubbleRelay(t, hub)
+	s.relay.agy = true
+	calls := s.relay.c.hc.Transport
+	s.relay.c.hc.Transport = relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return events(req), nil
+		}
+		return calls.RoundTrip(req)
+	})
+	return s
+}
+
+// The end of stdin ends a pending vecnet_wait at once, also while a stalled
+// call keeps the relay running: a wake that comes then is not answered.
+func TestMCPRelayInputEndStopsWaitDuringCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		waitEnded := make(chan time.Time, 1)
+		s := startBubbleAgy(t, func(ctx context.Context, _ mcpRelayMessage) (*http.Response, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, func(req *http.Request) *http.Response {
+			context.AfterFunc(req.Context(), func() { waitEnded <- time.Now() })
+			reader, writer := io.Pipe()
+			go func() {
+				select {
+				case <-time.After(5 * time.Second):
+					_, _ = io.WriteString(writer, bubbleWake)
+					<-req.Context().Done()
+				case <-req.Context().Done():
+				}
+				writer.CloseWithError(req.Context().Err())
+			}()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}
+		})
+		s.send(1, "tools/call", `{"name":"vecnet_wait"}`)
+		s.send(2, "tools/call", `{"name":"vecnet_send"}`)
+		synctest.Wait()
+		closed := time.Now()
+		s.stdin.Close()
+		<-s.done
+		if at := <-waitEnded; !at.Equal(closed) {
+			t.Errorf("the wait ended %v after stdin", at.Sub(closed))
+		}
+		if out := s.out.String(); s.err != nil || out != fmt.Sprintf(relayUnreachable, 2) {
+			t.Errorf("err %v, stdout %s", s.err, out)
+		}
+	})
+}
+
+// Only an ack that succeeded, in the scope the waits read, says where the next
+// wait starts. The stream's query shows it: a wake already announced is passed
+// over in any case.
+func TestMCPRelayAgyPlaceAfterAck(t *testing.T) {
+	for _, tc := range []struct{ name, arguments, result, after string }{
+		{"acked", `{"cursor":"e1.5"}`, `{}`, ""},
+		{"refused", `{"cursor":"e1.5"}`, `{"isError":true}`, "e1.5"},
+		{"another scope", `{"cursor":"e1.5","peer":"peer_X"}`, `{}`, "e1.5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var places []string
+				s := startBubbleAgy(t, func(_ context.Context, msg mcpRelayMessage) (*http.Response, error) {
+					answer := bubbleAnswer(msg)
+					answer.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, msg.ID, tc.result)))
+					return answer, nil
+				}, func(req *http.Request) *http.Response {
+					after := req.URL.Query().Get("after")
+					places = append(places, after)
+					if after != "" {
+						return bubbleStream(req.Context(), "")
+					}
+					return bubbleStream(req.Context(), bubbleWake)
+				})
+				s.send(1, "tools/call", `{"name":"vecnet_wait"}`)
+				synctest.Wait()
+				s.send(2, "tools/call", `{"name":"vecnet_ack","arguments":`+tc.arguments+`}`)
+				synctest.Wait()
+				s.send(3, "tools/call", `{"name":"vecnet_wait"}`)
+				synctest.Wait()
+				if out := s.out.String(); strings.Count(out, "message_available") != 1 || !strings.Contains(out, `"id":2`) {
+					t.Fatalf("stdout = %s", out)
+				}
+				if len(places) != 2 || places[0] != "" || places[1] != tc.after {
+					t.Fatalf("the waits started after %q, want the second one after %q", places, tc.after)
+				}
+			})
+		})
+	}
 }

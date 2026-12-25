@@ -81,11 +81,11 @@ type mcpRelay struct {
 	// a signal, and mcpInputGrace after stdin does. Nil means the app's own.
 	requests    context.Context
 	endRequests context.CancelFunc
-	// listenMu guards listeners (by request id) and grace, which is set once
+	// listenMu guards listeners (by request id) and grace, which starts once
 	// stdin has ended. listening tracks the subscriptions' goroutines.
 	listenMu  sync.Mutex
 	listeners map[string]*mcpListener
-	grace     *time.Timer
+	grace     mcpGrace
 	listening sync.WaitGroup
 	// waitMu guards waitCursor, the cursor of the last wake a wait returned
 	// since the last ack, waitAcks, which counts the acks, and waitTold, which
@@ -396,7 +396,7 @@ func (r *mcpRelay) openListener(l *mcpListener) {
 	r.listenMu.Lock()
 	defer r.listenMu.Unlock()
 	l.open = true
-	if r.grace != nil {
+	if r.grace.timer != nil {
 		l.ended = true
 		l.cancel()
 	}
@@ -409,7 +409,7 @@ func (r *mcpRelay) endInput() {
 	r.waitCancel()
 	r.listenMu.Lock()
 	defer r.listenMu.Unlock()
-	r.grace = time.AfterFunc(mcpInputGrace, r.endRequests)
+	r.grace.start(r.endRequests)
 	for _, l := range r.listeners {
 		if l.open {
 			l.ended = true
@@ -427,9 +427,56 @@ func (r *mcpRelay) answered(err error) {
 	}
 	r.listenMu.Lock()
 	defer r.listenMu.Unlock()
-	if r.grace != nil {
-		r.grace.Reset(mcpInputGrace)
+	r.grace.restart()
+}
+
+// mcpGrace is the time the hub has after stdin's end. It stands still while
+// the relay writes to stdout: a slow reader there is not a silent hub.
+type mcpGrace struct {
+	timer *time.Timer // nil until stdin has ended
+	held  bool
+	ends  time.Time     // while it runs
+	left  time.Duration // while it is held
+}
+
+func (g *mcpGrace) start(end func()) {
+	g.timer = time.AfterFunc(mcpInputGrace, end)
+	g.restart()
+}
+
+func (g *mcpGrace) restart() { g.set(mcpInputGrace) }
+
+func (g *mcpGrace) hold() {
+	g.held = true
+	g.set(time.Until(g.ends))
+}
+
+func (g *mcpGrace) release() {
+	g.held = false
+	g.set(g.left)
+}
+
+func (g *mcpGrace) set(left time.Duration) {
+	g.left, g.ends = left, time.Now().Add(left)
+	switch {
+	case g.timer == nil:
+	case g.held:
+		g.timer.Stop()
+	default:
+		g.timer.Reset(left)
 	}
+}
+
+// writeStdout writes b with the grace held. The caller holds emitMu.
+func (r *mcpRelay) writeStdout(b []byte) error {
+	r.listenMu.Lock()
+	r.grace.hold()
+	r.listenMu.Unlock()
+	_, err := r.a.stdout.Write(b)
+	r.listenMu.Lock()
+	r.grace.release()
+	r.listenMu.Unlock()
+	return err
 }
 
 // mcpRequestID is a JSON-RPC id as a map key: 1 and "1" are two ids, and the
@@ -480,8 +527,7 @@ func (r *mcpRelay) emitJSON(raw []byte) error {
 	if err := r.a.ctx.Err(); err != nil {
 		return err
 	}
-	_, err := r.a.stdout.Write(b.Bytes())
-	return err
+	return r.writeStdout(b.Bytes())
 }
 
 type mcpBindingError struct{ message string }
