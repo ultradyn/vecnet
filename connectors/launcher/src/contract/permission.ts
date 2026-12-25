@@ -116,13 +116,14 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
   catch { throw new PermissionRefused('backend permission must be JSON serialisable'); }
   const sha256 = createHash('sha256').update(raw).digest('hex');
   const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] }, unsure = { named: hidesMore({ ...p, command:{ cwd:p.command?.cwd } }), raw: false };
-  // Only the command is read as shell text. The reason and the raw request can repeat it.
+  // Only the command is read as shell text. The reason and the raw request can repeat it. No other field is
+  // looked up here: an argument can also equal the workspace root, a kind or the tool's name.
   const commandText = new Map<string,string>();
   // Redact values structurally, never the serialised JSON (a bearer regex could
   // eat quotes and produce invalid JSON). Cover reason, argv and raw keys;
   // option labels are redacted during final normalization below.
   function scrubText(value: string, inRaw = false): string {
-    const known = commandText.get(value); if (known !== undefined) return known;
+    const known = inRaw ? commandText.get(value) : undefined; if (known !== undefined) return known;
     const r = redactShownText(value); if (r.changed) p.redacted = true;
     if (inRaw && r.unsure) unsure.raw = true;
     return r.text;
@@ -160,8 +161,9 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
     p.redacted ||= r.changed; unsure.named ||= r.unsure; command.argv = r.argv;
   }
   if (command?.cwd !== undefined) command.cwd = scrubText(command.cwd);
-  const { backend_raw, ...named } = rest;
-  const redacted = { ...scrub(named) as LaunchPermission, ...(command ? { command } : {}), backend_raw: scrub(backend_raw,true) };
+  const { backend_raw, reason, ...named } = rest;
+  const redacted = { ...scrub(named) as LaunchPermission, ...(command ? { command } : {}),
+    ...(reason === undefined ? {} : { reason: commandText.get(reason) ?? scrubText(reason) }), backend_raw: scrub(backend_raw,true) };
   redacted.redacted = p.redacted;
   // Finalize options after request redaction: scrubbing a deduplication suffix
   // can collapse labels again. IDs are opaque; refuse ones unsafe to publish

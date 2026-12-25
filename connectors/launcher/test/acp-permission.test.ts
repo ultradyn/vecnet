@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { permissionRequest, CANCEL_OPTION } from '../src/backends/acp/permission.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { approvalCard, canonical as canonicalPath, finishPermission, finishPermissions, validateLaunchPermission } from '../src/contract/permission.ts';
+import type { LaunchPermission } from '../src/backend.ts';
+import { approvalCard, canonical as canonicalPath, canonicalPermission, finishPermission, finishPermissions, validateLaunchPermission } from '../src/contract/permission.ts';
 import { classifyPermission } from '../src/policy.ts';
 
 function request(toolCall: Record<string, unknown> = {}) {
@@ -167,6 +168,25 @@ test('ACP: no part of the card has a secret behind an operator or a quote in a q
     assert.ok(!JSON.stringify([c, finished.published]).includes('S3CRET'), c.text);
     if ('command' in tool.rawInput && tool.rawInput.command !== 'ls') assert.match(c.question, /^\[parts hidden, which may be commands or the host\] Run: curl /);
   }
+});
+test('ACP: whatever word stands behind Bearer, the request gets a card and only the command and its copies change', () => {
+  const root = canonicalPath(tmpdir()), file = join(root, 'a.ts'), ctx = { machineId: 'build-host', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: root, home: process.cwd() };
+  let seed = 20261226, hidden = 0;
+  const random = (max: number) => { seed = (seed + 0x6D2B79F5) | 0; let v = Math.imul(seed ^ (seed >>> 15), 1 | seed); v = (v + Math.imul(v ^ (v >>> 7), 61 | v)) ^ v; return ((v ^ (v >>> 14)) >>> 0) % max; };
+  const pick = <T>(from: readonly T[]): T => from[random(from.length)];
+  // Everyday words, and every kind of value that the published request holds beside the command.
+  const names = ['Bash', 'run_tests', 'mcp__db__query'], words = ['src', 'README.md', 'main', '-n', '.', 'x', '', root, file, ctx.machineId, ctx.jobId, ctx.permissionMode, ctx.preset, ctx.backend, ...names, 'e.example', 'https',
+    'exec', 'edit', 'network', 'mcp_tool', 'other', 'once', 'session', 'always', 'deny', 'cancel', 'read', 'write', 'delete', 'reported', 'none', 'line', 'argv', 'unknown', 'session/request_permission'];
+  for (let i = 0; i < 2000; i++) {
+    const argv = [pick(['rg', 'grep', 'mycli']), ...Array.from({ length: random(3) }, () => pick(words)), pick(['bearer', 'Bearer', '--type=bearer', 'Authorization: Bearer', 'plain']), ...Array.from({ length: 1 + random(2) }, () => pick(words))];
+    const rawInput = { ...pick([{ command: argv }, { command: argv[0], args: argv.slice(1) }, { url: 'https://e.example/a', argv }]), ...(random(2) ? { cwd: file } : {}) };
+    const r = permissionRequest(request({ kind: pick(['execute', 'edit', 'fetch', 'read', 'other']), name: pick(names), title: pick(words), rawInput, ...(random(2) ? { locations: [{ path: file }] } : {}) }), 'request');
+    const given = canonicalPermission({ ...r.permission, options: r.options }, ctx), { published } = finishPermissions(given, ctx), why = JSON.stringify(rawInput);
+    const own = ({ command, reason, backend_raw, backend_raw_truncated, backend_raw_sha256, redacted, options, ...rest }: LaunchPermission) => JSON.parse(JSON.stringify(rest));
+    assert.deepEqual(own(published), own(given), why); assert.equal(published.command!.cwd, given.command!.cwd, why); assert.deepEqual(published.options.map(o => o.grants), given.options.map(o => o.grants), why);
+    if (published.command!.argv!.includes('[redacted]')) { hidden++; assert.equal(published.redacted, true, why); }
+  }
+  assert.ok(hidden > 1000, `${hidden} with a hidden word`);
 });
 const mapped = (rawInput: Record<string, unknown>) => {
   const p = permissionRequest(request({ kind: 'execute', rawInput }), 'request').permission;
