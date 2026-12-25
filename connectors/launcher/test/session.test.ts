@@ -10,7 +10,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import type { BlobRef } from '../../hub-client/src/ports.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
-import type { SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
+import type { Delivery, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import { attachmentReferenceErrors } from './attachment-reference.ts';
 import { openLedger } from '../src/ledger.ts';
 import type { JobRow } from '../src/ledger.ts';
@@ -119,6 +119,13 @@ for (const [seconds, away] of [[5, new HubError(503, 'unavailable')], [15, new H
     assert.deepEqual(s.replies()[0].attachments?.map(a => a.name), ['turn-1.md']);
   });
 }
+test('the time limit of an upload does not outlive it: its timer would hold the text', async t => {
+  const s = await setup(t), timer = s.clock.timer, open = new Set<object>();
+  s.clock.timer = (ms, fn) => { const entry = timer(ms, () => { open.delete(entry); fn(); }), cancel = entry.cancel; open.add(entry); entry.cancel = () => { open.delete(entry); cancel(); }; return entry; };
+  await s.emit(finished('taken', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 1); assert.equal(open.size, 0);
+  s.deps.hub.putBlob = async () => { throw new HubError(401, 'unauthenticated'); };
+  await s.emit(finished('refused', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 2); assert.equal(open.size, 0);
+});
 test('an upload that never answers holds the reply for 60 s, tries included', async t => {
   const s = await setup(t); let calls = 0;
   s.deps.hub.putBlob = async (_bytes, _type, signal) => { if (++calls === 1) throw new HubError(503, 'unavailable'); await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
@@ -146,6 +153,147 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     await s.lane.stop(); // Ends without the clock moving.
     assert.equal(calls, 1); assert.equal(s.replies().length, 1); assert.equal(s.ledger.job('job_one')!.turns, 1);
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
+  });
+}
+for (const [name, takes, attached] of [['an upload of 2.5 s is still attached', 2500, true], ['one without an answer holds the reply for 3 s', 300_000, false]] as const) {
+  test(`a long turn that ends 1 s before the job is settled for its deadline: ${name}`, async t => {
+    const s = await setup(t), margin = 5000; s.deps.deadlineMarginMs = margin;
+    s.clock.advance(s.job.deadlineAt - margin - 1000 - s.clock.now());
+    s.deps.hub.putBlob = async (bytes, _type, signal) => { await s.clock.sleep(takes, signal); return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    s.clock.advance(Math.min(takes, 3000) - 1); await tick(); assert.equal(s.replies().length, 0);
+    s.clock.advance(1); await tick(); assert.equal(s.replies().length, 1); assert.equal(s.replies()[0].attachments !== undefined, attached);
+  });
+}
+/** A lane whose uploads wait for `answer()` or for their signal, and the posts it made. */
+async function uploading(t: TestContext, change: (deps: LaneDeps) => Partial<LaneDeps> = () => ({})) {
+  const s = await setup(t, { attach: false }); let answer!: () => void; const answered = new Promise<void>(resolve => { answer = resolve; });
+  s.deps.hub.putBlob = async (bytes, _type, signal) => {
+    await Promise.race([answered, new Promise((_, reject) => { const cut = () => reject(new HubError(0, 'network_error')); if (signal!.aborted) cut(); signal!.addEventListener('abort', cut, { once: true }); })]);
+    return { sha256: 'a'.repeat(64), size: bytes.length };
+  };
+  const lane = createLane(s.job, { ...s.deps, ...change(s.deps) }); lane.attach(s.handle); await tick(); t.after(() => lane.stop());
+  return { ...s, lane, answer, posts: () => s.rows().filter(r => r.kind === 'send').map(r => { const p = r.payload as SendRequest; return p.job_status?.state ?? (p.attachments ? 'full reply' : 'cut reply'); }) };
+}
+const long = () => finished('long', 'x'.repeat(100 * 1024));
+test('a cancel ends the upload of a long turn text at once, and the reply goes out before the final status', async t => {
+  const s = await uploading(t); await s.emit(long());
+  void s.lane.cancel('other').catch(() => {}); await tick(); assert.deepEqual(s.posts(), [], 'only the requester or the operator can');
+  void s.lane.cancel('req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('a cancel also ends an upload that has not begun when it comes', async t => {
+  const s = await uploading(t), activity = s.handle.activity.bind(s.handle); let go!: () => void; const held = new Promise<void>(resolve => { go = resolve; });
+  s.handle.activity = async () => { await held; return activity(); };
+  void s.lane.activity(); await tick(); await s.emit(long());
+  void s.lane.cancel('req').catch(() => {}); go(); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('an upload does not begin when the requester\'s cancel waits in the queue, but no other waiting message stops it', async t => {
+  const s = await uploading(t); let n = 0;
+  const wait = (change: Partial<Delivery['message']>) => {
+    const delivery = s.message('next', 'wake', change.sender); Object.assign(delivery.message, { kind: 'job_status', job_status: { job_id: 'job_one', sequence: 1, state: 'cancelled' } }, change);
+    s.ledger.admit({ deliveryId: delivery.delivery_id, cursor: String(++n), threadId: delivery.message.thread_id, messageId: delivery.message.message_id, sender: delivery.message.sender, delivery, receivedAt: 0 });
+  };
+  wait({ kind: 'message', job_status: undefined }); wait({ sender: 'op' }); wait({ thread_id: 'thr_two' });
+  wait({ job_status: { job_id: 'job_two', sequence: 1, state: 'cancelled' } }); wait({ job_status: { job_id: 'job_one', sequence: 1, state: 'running' } });
+  await s.emit(long()); assert.deepEqual(s.posts(), []); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+  wait({}); await s.emit(finished('longer', 'y'.repeat(100 * 1024))); assert.deepEqual(s.posts(), ['full reply', 'cut reply']);
+});
+test('a long turn is posted although the queue cannot be read for a waiting cancel', async t => {
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queued() { throw new Error('disk I/O error'); } } }));
+  await s.emit(long()); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+});
+test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
+  const s = await uploading(t), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  void s.lane.cancel('req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), []);
+  await s.emit(long()); assert.deepEqual(s.posts(), ['cut reply']);
+  s.handle.interrupt = interrupt; s.clock.advance(1000); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('a cancel that the ledger did not take leaves later uploads alone', async t => {
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, kv: ns => ({ ...ledger.kv(ns), set(k, v) { if (k === 'cancel') throw new Error('disk full'); ledger.kv(ns).set(k, v); } }) } }));
+  await assert.rejects(s.lane.cancel('req')); await s.emit(long()); assert.deepEqual(s.posts(), []);
+  s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+});
+test('a settle does not end the upload of a long turn text', async t => {
+  const s = await uploading(t); await s.emit(long());
+  void s.lane.control('settle', 'req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), []);
+  s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply', 'succeeded']);
+});
+test('two turns that end before the job is settled for its deadline are both posted, whatever the upload of the first one does', async t => {
+  const lost: string[] = [], late: string[] = [], margin = 5000;
+  for (const answers of [true, false]) for (const back of [3, 8, 15, 25]) for (const before of [5, 10, 15, 20, 30]) {
+    const s = await setup(t), settleAt = s.job.deadlineAt - margin, end = settleAt - before * 1000; s.deps.deadlineMarginMs = margin;
+    s.clock.timer(settleAt - s.clock.now(), () => void s.lane.settle('wrapup', 'deadline')); s.clock.advance(end - s.clock.now());
+    s.deps.hub.putBlob = async (bytes, _type, signal) => {
+      if (s.clock.now() < end + back * 1000) { if (!answers) await s.clock.sleep(300_000, signal); throw new HubError(503, 'unavailable'); }
+      return { sha256: 'a'.repeat(64), size: bytes.length };
+    };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024))); await s.emit(finished('second'));
+    let posted = 0; const name = `${answers ? 'refused' : 'no answer'} for ${back} s, ${before} s before`;
+    for (let n = 0; n < 500 && !s.statuses().length; n++) { s.clock.advance(250); await tick(); if (!posted && s.replies().length) posted = s.clock.now(); }
+    if (s.replies().length !== 2) lost.push(name); if (posted > settleAt - (before > 8 ? 5000 : 2000)) late.push(name);
+    assert.deepEqual(s.statuses().map(r => r.state), ['succeeded']);
+  }
+  assert.deepEqual([lost, late], [[], []]);
+});
+/** A lane that reads a finished long turn again every second, because the ledger does not take it before `heal()`. */
+async function unrecorded(t: TestContext, ref: () => Partial<BlobRef> = () => ({})) {
+  const s = await setup(t), record = s.ledger.recordTurn, turns = s.handle.turns.bind(s.handle), texts: string[] = [];
+  let change = (ev: TurnEvent) => ev;
+  s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  s.handle.turns = async function* (after, signal) { for await (const item of turns(after, signal)) yield { ...item, event: change(item.event) }; };
+  s.deps.hub.putBlob = async bytes => { texts.push(Buffer.from(bytes).toString()); return { sha256: String(texts.length).repeat(64), size: bytes.length, ...ref() }; };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(texts.length, 1);
+  return { ...s, texts, from(fn: (ev: Extract<TurnEvent, { type: 'turn_finished' }>) => TurnEvent) { change = ev => ev.type === 'turn_finished' ? fn(ev) : ev; },
+    async pass(seconds: number) { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } },
+    async heal() { s.ledger.recordTurn = record; s.clock.advance(1000); await tick(); } };
+}
+test('a turn that the ledger does not take is read again every second with the same upload, and the log has one line for it', async t => {
+  const s = await unrecorded(t); let reads = 0; s.from(ev => { reads++; return ev; });
+  await s.pass(30); assert.equal(reads, 30); assert.equal(s.texts.length, 1); assert.deepEqual(s.rows(), []);
+  await s.heal(); assert.equal(s.texts.length, 1);
+  assert.deepEqual(s.replies().map(r => r.attachments), [[{ sha256: '1'.repeat(64), size: 100 * 1024, media_type: 'text/markdown', name: 'turn-1.md' }]]);
+  assert.deepEqual(s.log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'session turn stream failed; retrying', { jobId: 'job_one' }], ['info', 'session turn stream goes on', { jobId: 'job_one' }]]);
+});
+test('a turn that the ledger does not take during a stop is logged: nothing reads it again in this run', async t => {
+  const s = await setup(t); s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  s.deps.hub.putBlob = (_bytes, _type, signal) => new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new HubError(0, 'network_error')), { once: true }));
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(s.log.entries.length, 0);
+  await s.lane.stop(); assert.deepEqual(s.log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'session lane operation failed', { jobId: 'job_one' }]]);
+});
+for (const [name, change] of [['another text', { finalText: 'y'.repeat(100 * 1024) }], ['another turn', { turnId: 'other' }]] as const) {
+  test(`an upload is not used for ${name}`, async t => {
+    const s = await unrecorded(t); s.from(ev => ({ ...ev, ...change }));
+    await s.pass(5); assert.equal(s.texts.length, 2); await s.heal();
+    assert.equal(s.texts[1][0], 'finalText' in change ? 'y' : 'x'); assert.equal(s.texts.length, 2);
+    assert.deepEqual(s.replies().map(r => [r.content.text[0], r.metadata!['launch.turn_id'], r.attachments![0].sha256]), [[s.texts[1][0], 'turnId' in change ? 'other' : 'long', '2'.repeat(64)]]);
+  });
+}
+test('an upload that expires in less than a minute is not used', async t => {
+  let now = () => 0; const ends = () => new Date(now() + 90_000).toISOString();
+  const s = await unrecorded(t, () => ({ blob_id: 'blo_1', retention_class: '1h', expires_at: ends() })); now = s.clock.now;
+  await s.pass(29); assert.equal(s.texts.length, 1);
+  await s.pass(1); assert.equal(s.texts.length, 2);
+  const last = ends(); await s.pass(10); await s.heal();
+  assert.equal(s.texts.length, 2); assert.equal(s.replies()[0].attachments![0].expires_at, last);
+});
+test('an upload without an end is not used after a day: the hub deletes one that no message names', async t => {
+  const s = await unrecorded(t); s.clock.advance(86_338_000); await tick(); assert.equal(s.texts.length, 1);
+  await s.pass(3); assert.equal(s.texts.length, 2);
+  await s.heal(); assert.equal(s.replies()[0].attachments![0].sha256, '2'.repeat(64));
+});
+for (const back of [true, false]) {
+  test(`an upload that failed is tried again while the ledger does not take the turn (the hub ${back ? 'takes it in the end' : 'keeps refusing it'})`, async t => {
+    const s = await setup(t), record = s.ledger.recordTurn; let calls = 0, refuse = true;
+    s.ledger.recordTurn = () => { throw new Error('disk full'); };
+    s.deps.hub.putBlob = async bytes => { calls++; if (refuse) throw new HubError(413, 'too_large'); return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    for (let n = 0; n < 9; n++) { s.clock.advance(1000); await tick(); }
+    assert.equal(calls, 10); assert.deepEqual(s.rows(), []);
+    refuse = !back; s.clock.advance(1000); await tick(); s.clock.advance(1000); await tick();
+    assert.equal(calls, back ? 11 : 12); s.ledger.recordTurn = record; s.clock.advance(1000); await tick();
+    assert.equal(s.replies().length, 1); assert.deepEqual(s.replies()[0].attachments?.map(a => a.name), back ? ['turn-1.md'] : undefined);
+    assert.match(s.replies()[0].content.text, back ? /; full text attached\]$/ : /the full text could not be attached\]$/);
+    assert.deepEqual(s.log.entries.map(e => e.msg), ['session turn stream failed; retrying', ...(back ? [] : ['turn text attachment upload failed']), 'session turn stream goes on']);
   });
 }
 test('an upload gate opens two places at once and the rest in order; leaving gives a place back once', async () => {

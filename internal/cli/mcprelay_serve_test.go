@@ -90,7 +90,11 @@ func TestMCPRelaySignalEndsRequestInFlight(t *testing.T) {
 	})
 	s := openRelayRun(t, profileUser(t, server.URL, "relay-test-secret"))
 	s.send(relayCall(1, "vecnet_peers", map[string]any{}))
-	<-started
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the relay did not send the request")
+	}
 	s.signal()
 	s.exits(20 * time.Second)
 	// The hub was reachable: a local shutdown must not be blamed on it.

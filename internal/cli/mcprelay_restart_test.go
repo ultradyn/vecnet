@@ -205,7 +205,7 @@ func TestMCPRelayReconnectsSubscriptionHints(t *testing.T) {
 	for _, sustained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sustained=%t", sustained), func(t *testing.T) {
 			var calls int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "POST" {
 					t.Errorf("unexpected %s", r.Method)
 				}
@@ -254,7 +254,7 @@ func TestMCPRelayReconnectsSubscriptionHints(t *testing.T) {
 
 func TestMCPRelayDoesNotReplayAmbiguousMutation(t *testing.T) {
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", "300")
@@ -279,7 +279,7 @@ func TestMCPRelayProxyRetryClasses(t *testing.T) {
 		for _, code := range []int{502, 503, 504, 401, 204} {
 			t.Run(fmt.Sprintf("%s/%d", method, code), func(t *testing.T) {
 				calls := 0
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 					calls++
 					if calls == 1 {
 						w.WriteHeader(code)

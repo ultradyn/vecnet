@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 )
@@ -54,6 +56,12 @@ func codexReceiptKey(b codexBinding, ids []string) string {
 	return fmt.Sprintf("vn.%x", sum[:12])
 }
 
+// codexUnprovenReceipt means that the state file has no evidence of the send. That
+// does not change by trying again.
+type codexUnprovenReceipt struct{ error }
+
+func (e codexUnprovenReceipt) Unwrap() error { return e.error }
+
 // Caller holds the authority lock. Matching receipt publication and claim
 // retirement commit together under the state lock, before deleting recovery
 // evidence. A lost successful response can safely repeat this exact proof.
@@ -76,34 +84,44 @@ func (a *app) codexRecordReceipt(b codexBinding, nonce, key, deliveries string, 
 	if err != nil {
 		return err
 	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil // Moved away, as for a damaged file. The next one starts afresh and has no claim to retire.
+	}
 	return codexUpdateState(a.ctx, path, false, func(s *hookState) error {
 		if s.Hub != b.Hub || s.Caller != b.Caller || s.As != b.As {
-			return usageErr("receipt state identity changed")
+			return codexUnprovenReceipt{usageErr("receipt state identity changed")}
 		}
 		matched := 0
 		for _, r := range s.Claims {
 			if r.Generation == b.Generation && r.Claim == nonce {
 				if requireAccepted && !r.Accepted {
-					return usageErr("receipt has no pending or accepted send evidence")
+					return codexUnprovenReceipt{usageErr("receipt has no pending or accepted send evidence")}
 				}
 				if !set[r.ID] {
-					return usageErr("receipt omits claimed delivery")
+					return codexUnprovenReceipt{usageErr("receipt omits claimed delivery")}
 				}
 				matched++
 			} else if set[r.ID] {
-				return usageErr("receipt delivery belongs to another claim")
+				return codexUnprovenReceipt{usageErr("receipt delivery belongs to another claim")}
 			}
+		}
+		// A claim leaves its ids in this file, also when it is released. Without any of
+		// them this file is newer than the send, and the claim went with the one before.
+		if !slices.ContainsFunc(ids, func(id string) bool {
+			return s.has(id) || slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id })
+		}) {
+			return nil
 		}
 		if matched == 0 {
 			for _, id := range ids {
 				if !slices.Contains(s.Displayed, id) {
-					return usageErr("receipt claim missing")
+					return codexUnprovenReceipt{usageErr("receipt claim missing")}
 				}
 			}
 			return nil
 		}
 		if matched != len(ids) {
-			return usageErr("receipt delivery set differs from claim")
+			return codexUnprovenReceipt{usageErr("receipt delivery set differs from claim")}
 		}
 		for _, id := range ids {
 			s.recordDisplay(id)

@@ -1,5 +1,5 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. Launcher daemon, dispatch and outbox files, 2026-12-26: estimates from local whole-file runs before and after new tests (64 to 85 s, 17 to 22 s for daemon and dispatch), scaled with the hosted values that this table had; daemon split by registration on both systems, dispatch on Windows only.",
   "profiles": {
     "linux": {
       "connectors/hub-client/test/client.test.ts": {
@@ -37,7 +37,7 @@
         "seconds": 0.506
       },
       "connectors/launcher/test/outbox.test.ts": {
-        "seconds": 0.529
+        "seconds": 1.2
       },
       "connectors/launcher/test/policy.test.ts": {
         "seconds": 0.587
@@ -70,7 +70,8 @@
         "seconds": 0.559
       },
       "connectors/launcher/test/daemon.test.ts": {
-        "seconds": 2.889
+        "seconds": 26,
+        "shards": 4
       },
       "connectors/launcher/test/idle.test.ts": {
         "seconds": 0.524
@@ -153,7 +154,7 @@
         "seconds": 0.664
       },
       "connectors/launcher/test/dispatch.test.ts": {
-        "seconds": 1.303
+        "seconds": 5
       },
       "connectors/launcher/test/jobs.test.ts": {
         "seconds": 0.508
@@ -209,7 +210,7 @@
         "seconds": 0.511
       },
       "connectors/launcher/test/outbox.test.ts": {
-        "seconds": 0.895
+        "seconds": 2.1
       },
       "connectors/launcher/test/policy.test.ts": {
         "seconds": 0.802
@@ -243,7 +244,8 @@
         "seconds": 0.504
       },
       "connectors/launcher/test/daemon.test.ts": {
-        "seconds": 10.472
+        "seconds": 90,
+        "shards": 4
       },
       "connectors/launcher/test/idle.test.ts": {
         "seconds": 0.528
@@ -325,7 +327,8 @@
         "seconds": 0.701
       },
       "connectors/launcher/test/dispatch.test.ts": {
-        "seconds": 6.544
+        "seconds": 25,
+        "shards": 2
       },
       "connectors/launcher/test/jobs.test.ts": {
         "seconds": 0.51

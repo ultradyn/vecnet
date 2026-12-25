@@ -216,13 +216,26 @@ a.plink:hover,span.plink:hover{color:var(--violet);border-bottom-color:var(--vio
 /* This browser's appearance (appearance.js; set before first paint by
    appearance-boot.js). Light inverts the dark palette, hue kept, until a
    dedicated light palette exists; pictures, the logo and emoji glyphs (not a
-   chip's face) are put back. Top-layer dialogs, and a toast over one, are out of
-   the root filter's reach and invert themselves, a dialog over a light scrim;
-   the image viewer stays a dark lightbox. */
-:root[data-theme=light]{filter:invert(1) hue-rotate(180deg)}
+   chip's face) are put back. Each part of the page has the filter, not :root,
+   whose filter Firefox applies to the top layer too, and not #app, which would
+   then hold its position:fixed parts. The parts are opaque, so that see-through
+   colours mix before they invert; #ecf0fa is --bg inverted. Dialogs, and a toast
+   over one, invert themselves, a dialog over a light scrim; the image viewer
+   stays a dark lightbox. */
+:root[data-theme=light],:root[data-theme=light] body{background:#ecf0fa}
+/* No filter reaches the page's own scrollbar: it keeps its dark track. */
+:root[data-theme=light]{scrollbar-color:var(--line2) var(--bg)}
+:root[data-theme=light]:hover{scrollbar-color:#3d4a73 var(--bg)}
+:root[data-theme=light] :is(#login,#toast,.skip,.notices,.side,main:not(:has(>#view>.rx-pick)),#view:has(>.rx-pick)>*,aside){filter:invert(1) hue-rotate(180deg)}
+/* The reaction picker shows over the Details button, so a thread's main is not
+   one layer: its rows have the filter, and its scrollbar the inverted colours.
+   A highlighted message (.msg.target) reaches 12px past the list. */
+:root[data-theme=light] main:has(>#view>.rx-pick){background:none;scrollbar-color:#bdc8e7 transparent}
+:root[data-theme=light] main:has(>#view>.rx-pick):hover{scrollbar-color:#a8b5de transparent}
+:root[data-theme=light] #view:has(>.rx-pick)>:is(.thead,.msgs){background:var(--bg);box-shadow:-12px 0 0 var(--bg),12px 0 0 var(--bg)}
+:where(:root[data-theme=light]) :is(.login,.va main,.va aside){background:var(--bg)}
 :root[data-theme=light] :is(img,video,canvas,.logo,.rx-g){filter:invert(1) hue-rotate(180deg)}
-/* Not one :is(): the id in it would outweigh the viewer's rule below. */
-:root[data-theme=light] dialog[open],:root[data-theme=light] #toast[popover]{filter:invert(1) hue-rotate(180deg)}
+:root[data-theme=light] dialog[open]{filter:invert(1) hue-rotate(180deg)}
 :root[data-theme=light] dialog[open]:not(.viewer){box-shadow:0 24px 60px #fff3}
 :root[data-theme=light] dialog[open]:not(.viewer)::backdrop{background:#c8cfe0b3}
 :root[data-theme=light] :is(dialog.viewer,dialog.viewer img){filter:none}

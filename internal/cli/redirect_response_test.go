@@ -21,13 +21,13 @@ func TestReceivedRedirectDiagnostics(t *testing.T) {
 	for _, location := range []string{"https://bad.example:T2_LOCATION_PORT/", "https://[T2_LOCATION_IPV6/", "https://bad.example/T2_LOCATION_ESCAPE%zz"} {
 		t.Run(location, func(t *testing.T) {
 			var source, destinations atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				source.Add(1)
 				w.Header().Set("Location", location)
 				w.WriteHeader(302)
 			}))
 			defer srv.Close()
-			c := newClient(srv.URL, "")
+			c := newClient(srv.URL, "vn_operator_synthetic")
 			wire := &http.Transport{}
 			defer wire.CloseIdleConnections()
 			c.hc.Transport = receivedRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -89,7 +89,7 @@ func TestReceivedEnrolRelocation(t *testing.T) {
 	for _, tc := range append(receivedURLCases("https://next.example/Vecnet/%2Fexact/"), receivedURLCase{"safe", "https://next.example/Vecnet/%2Fexact/", ""}) {
 		t.Run(tc.name, func(t *testing.T) {
 			var destinations atomic.Int32
-			dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { destinations.Add(1) }))
+			dst := receivedDestination(t, &destinations)
 			defer dst.Close()
 			details := map[string]any{"new_url": tc.value, "unknown": "T2_UNKNOWN"}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

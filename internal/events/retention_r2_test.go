@@ -142,9 +142,7 @@ func retentionExhaustedLegacyCallbackSurvivesReplay(t *testing.T) {
 	}
 	env.Now.Advance(8 * 24 * time.Hour)
 	step(t, env)
-	if _, err := env.Hub.PruneEventSlice(ctx); err != nil {
-		t.Fatal(err)
-	}
+	pruneEvents(ctx, t, env.Hub)
 	var n int
 	if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM events WHERE seq=9`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -196,9 +194,7 @@ func retentionExhaustedLegacyCallbackSurvivesReplay(t *testing.T) {
 	if terminal != nil {
 		t.Fatal("rearmed callback did not settle successfully")
 	}
-	if _, err := env.Hub.PruneEventSlice(ctx); err != nil {
-		t.Fatal(err)
-	}
+	pruneEvents(ctx, t, env.Hub)
 	floor, err = env.Hub.Log.OldestFor(ctx, []string{guardB})
 	if err != nil || floor.Seq < 9 {
 		t.Fatalf("successful replay did not release prefix: floor=%v err=%v", floor, err)

@@ -175,11 +175,13 @@ export function failReads(sql: RegExp, times = Infinity): () => void {
   return () => { DatabaseSync.prototype.prepare = prepare; };
 }
 
-/** Push a launch and wait for its accepted and running reports. */
+/** Push a launch and wait for its accepted and running reports, and until the launcher has noted them as sent. */
 export async function launched(h: Harness, extra: Record<string, unknown> = {}): Promise<{ d: Delivery; jobId: string; thread: string }> {
   const d = launch(h.clock.now(), extra);
   const jobId = d.message.metadata['vecnet.job_id'] as string;
   await h.push('delivery', d);
   await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'running job_status');
+  // Its answer too: a launcher that is stopped before that posts it again, with the same key.
+  await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the post noted as sent');
   return { d, jobId, thread: d.message.thread_id };
 }

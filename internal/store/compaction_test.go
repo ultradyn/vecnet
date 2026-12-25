@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/store"
@@ -178,9 +179,32 @@ func TestCompactionBoundedReclaimAndDiskPressure(t *testing.T) {
 		t.Fatalf("diagnostic exposes SQL or paths: %s %v", b, err)
 	}
 }
+
+// On a bubble's clock only the waits of the test and of SQLite take time, so a
+// busy machine cannot use up a slice. SQLite's wait for a lock counts only on a
+// connection that has run a call whose context can end since its busy_timeout was
+// set: until then it is a system call on Linux, which the bubble does not see.
 func TestCompactionPinnedReaderYieldsAndResumes(t *testing.T) {
+	synctest.Test(t, pinnedReaderYieldsAndResumes)
+}
+func pinnedReaderYieldsAndResumes(t *testing.T) {
 	db := openTemp(t)
 	freedPages(t, db)
+	// One such call on each connection of the pool.
+	var pool []*sql.Conn
+	for range 4 {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ExecContext(t.Context(), "SELECT 1"); err != nil {
+			t.Fatal(err)
+		}
+		pool = append(pool, c)
+	}
+	for _, c := range pool {
+		c.Close()
+	}
 	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
 		done <- db.ReadSnapshot(context.Background(), func(c *sql.Conn) error {
@@ -207,7 +231,7 @@ func TestCompactionPinnedReaderYieldsAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	r, err := db.Maintain(context.Background(), store.MaintenanceOptions{ReclaimPages: 128, Target: maintenanceUntimed})
+	r, err := db.Maintain(t.Context(), store.MaintenanceOptions{ReclaimPages: 128, Target: maintenanceUntimed})
 	if err != nil || r.PausedReason != "reader_pinned" || r.Checkpoint.LogPages <= r.Checkpoint.CheckpointedPages || r.ReclaimedPages != 0 {
 		t.Fatalf("reader pin: %+v %v", r, err)
 	}
@@ -230,29 +254,17 @@ func TestCompactionPinnedReaderYieldsAndResumes(t *testing.T) {
 		return 1 << 40, nil
 	}}
 	pages := pragmaInt(t, db, "page_count")
-	var resumed store.MaintenanceResult
-	for slice := 0; slice < 3; slice++ {
-		before := pragmaInt(t, db, "page_count")
-		resumed, err = db.Maintain(context.Background(), opts)
-		after := pragmaInt(t, db, "page_count")
-		t.Logf("resume slice %d: %+v, err=%v, physical pages=%d -> %d", slice+1, resumed, err, before, after)
-		if err != nil || resumed.ReclaimedPages < 0 || resumed.ReclaimedPages > 7 || before-after != resumed.ReclaimedPages || pages-after > 7 {
-			t.Fatalf("bounded resume: %+v %v", resumed, err)
-		}
-		if slice == 0 && (resumed.PausedReason != "time_budget" || resumed.ReclaimedPages != 0) {
-			t.Fatalf("slow probe did not exhaust the first slice: %+v", resumed)
-		}
-		if resumed.ReclaimedPages > 0 {
-			break
-		}
-		// Only a cooperative expiration permits a later slice. A permanent
-		// reader pin or checkpoint-only/no-op reclaim must still fail.
-		if resumed.PausedReason != "time_budget" {
-			t.Fatalf("reclaim did not resume after reader exit: %+v", resumed)
-		}
+	expired, err := db.Maintain(t.Context(), opts)
+	if err != nil || expired.PausedReason != "time_budget" || expired.ReclaimedPages != 0 || pragmaInt(t, db, "page_count") != pages {
+		t.Fatalf("slow probe did not exhaust the first slice: %+v %v", expired, err)
 	}
-	if err != nil || resumed.ReclaimedPages < 1 || resumed.Checkpoint.LogPages != resumed.Checkpoint.CheckpointedPages {
-		t.Fatalf("reclaim did not resume after reader exit: %+v %v", resumed, err)
+	resumed, err := db.Maintain(t.Context(), opts)
+	after := pragmaInt(t, db, "page_count")
+	if err != nil || resumed.ReclaimedPages > 7 || pages-after != resumed.ReclaimedPages {
+		t.Fatalf("bounded resume: %+v %v, physical pages %d -> %d", resumed, err, pages, after)
+	}
+	if resumed.ReclaimedPages < 1 || resumed.Checkpoint.LogPages != resumed.Checkpoint.CheckpointedPages {
+		t.Fatalf("reclaim did not resume after reader exit: %+v", resumed)
 	}
 	// All four pool connections retain writer settings after maintenance.
 	var conns []*sql.Conn

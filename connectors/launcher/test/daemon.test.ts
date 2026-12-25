@@ -81,7 +81,8 @@ test('a crash after HTTP status acceptance but before durable acknowledgement re
     }
     return count;
   };
-  const { jobId } = await launched(h);
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; // Not launched(): that waits for the acknowledgement.
+  await h.push('delivery', d); await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'running job_status');
   assert.equal(crashed, true);
   const snapshot = () => {
     const db = new DatabaseSync(join(h.dir, 'ledger.sqlite'), { readOnly: true });
@@ -570,18 +571,139 @@ for (const [name, on, reply] of [['the write after a send', 'UPDATE ON outbox', 
   });
 }
 
-test('a long turn that cannot be recorded for 5 minutes is not uploaded every second, and is posted once when the ledger takes it', async t => {
+test('a long turn that cannot be recorded for 5 minutes is uploaded once, and is posted once when the ledger takes it', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h);
   await settle(); // The start of the turn is read.
   const heal = failWrites(h, 'INSERT ON turns'), uploads = () => h.hub.requests.filter(r => r.method === 'PUT' && r.path === '/v1/blobs').length;
-  h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
-  await until(() => uploads() === 1, 'the first upload');
-  for (let s = 0; s < 300; s++) await tick(h, 1000, 5);
-  assert.ok(uploads() >= 5 && uploads() <= 20, `${uploads()} uploads`); assert.deepEqual(h.replies(thread), []);
-  await settle(); heal(); await tick(h); // No upload is under way: the clock would jump over its limit.
+  const before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => h.log.entries.length > before, 'the first failure'); // The hub has answered: from here the clock may move.
+  for (let s = 0; s < 300; s++) await tick(h, 1000, 2);
+  assert.equal(uploads(), 1); assert.deepEqual(h.replies(thread), []);
+  heal(); await tick(h, 1000);
   await until(() => h.replies(thread).length > 0, 'the reply'); await tick(h); await settle();
-  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']);
+  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']); assert.equal(uploads(), 1);
+  assert.deepEqual(h.log.entries.slice(before).map(e => e.msg).filter(m => m !== 'turn consumed mismatch'), ['session turn stream failed; retrying', 'session turn stream goes on']);
 });
+
+for (const [what, rows] of [['the requester settles', [[10, 1], [40, 5], [100, 20]]], ['the requester cancels', [[10, 2], [40, 20]]],
+  ['the job is settled for its deadline', [[45, 10], [100, 20]]], ['the launcher stops, and its backend loses the session', [[10, 2], [40, 10]]]] as const) {
+  for (const [down, after] of rows) test(`a turn that the ledger did not take for ${down} s is posted although ${what} ${after} s after it works again`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    if (/deadline/.test(what)) { h.clock.advance(DAY - 5 * 60_000 - (down + after) * 1000); await settle(); }
+    const heal = failWrites(h, 'INSERT ON turns'); h.backend.finishTurn(jobId, 'the finished result'); await settle(20);
+    for (let s = 0; s < down; s++) await tick(h, 1000, 2);
+    assert.deepEqual(h.replies(thread), []); heal();
+    for (let s = 0; s < after; s++) await tick(h, 1000, 3);
+    const m = message(thread, REQUESTER, 'end');
+    if (/settles$/.test(what)) m.message.metadata['launch.control'] = 'settle';
+    else Object.assign(m.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (/requester/.test(what)) await h.push('delivery', m);
+    if (/stops/.test(what)) { await h.daemon.stop(); h.backend.lose(jobId); await h.restart(); }
+    await until(() => h.statuses(jobId).length === 3, 'the final status'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+    // A stop can cut off the answer to a post, which then goes out again with its key.
+    assert.deepEqual([...new Map(h.replies(thread).map(r => [r.idempotency_key, r.content.text])).values()], ['the finished result']);
+    assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => `${r.state} ${r.note}`))], ['processed undefined']);
+  });
+}
+
+/** For a harness made after it: every upload is refused, or gets no answer. Returns how many there were. */
+function failUploads(t: TestContext, answer: 'refused' | 'unanswered'): () => number {
+  const real = globalThis.fetch; let uploads = 0;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => {
+    // No request of an upload reaches the hub, so none is under way while the clock moves.
+    if (new URL(String(url)).pathname === '/v1/blob-capabilities') return Promise.resolve(new Response('{}', { status: 404 }));
+    if (init?.method !== 'PUT') return real(url, init);
+    uploads++;
+    if (answer === 'refused') return Promise.resolve(new Response('{"error":{"code":"blob_unavailable"}}', { status: 503 }));
+    return new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+  };
+  return () => uploads;
+}
+for (const answer of ['refused', 'unanswered'] as const) for (const margin of [1, 20, 30]) for (const before of [5, 20]) {
+  test(`the reply is out before the deadline although its upload is ${answer} (margin ${margin} s, the turn ends ${before} s before it)`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t, { cfg: { idle: { settle_opaque_ms: '1h', settle_observable_ms: '2h', deadline_margin_ms: `${margin}s` } } });
+    const { jobId, thread } = await launched(h);
+    await settle(); h.clock.advance(DAY - (margin + before) * 1000); await settle();
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result');
+    let left = 0;
+    for (let n = 0; n < 2 * (before + 40) && h.statuses(jobId).length < 3; n++) {
+      await tick(h, 500, 5);
+      if (left || !h.log.entries.some(e => e.msg === 'turn text attachment upload failed')) continue;
+      left = T0 + DAY - h.clock.now(); await until(() => h.replies(thread).length > 0, 'the reply');
+    }
+    assert.ok(left > margin * 1000, `${left} ms left`); await until(() => h.statuses(jobId).length === 3, 'the final status');
+    assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[1]?.content.text, 'the second result');
+  });
+}
+
+for (const what of ['stop', 'cancel'] as const) for (const answer of ['refused', 'unanswered'] as const) for (const waiting of [false, true]) {
+  test(`a ${what} ends an upload that is ${answer} at once${waiting ? ', also when a follow-up waits for the session' : ''}`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    // The clock does not move. A daemon that waits for it could not stop at the end of the test either.
+    const soon = (cond: () => boolean, name: string) => until(cond, name).catch(err => { h.daemon.crash(); throw err; });
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    const m = message(thread, REQUESTER, 'next'), c = message(thread, REQUESTER, 'cancel');
+    Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (waiting) { await h.push('delivery', m); await settle(); }
+    let expected: string[] = [];
+    if (what === 'cancel') { await h.push('delivery', c); await soon(() => h.statuses(jobId).length === 3, 'the final status'); expected = ['cancelled']; }
+    else {
+      let stopped = false; void h.daemon.stop().then(() => { stopped = true; }); await soon(() => stopped, 'the stop');
+      await h.restart(); await until(() => h.replies(thread).length > 0, 'the reply');
+      if (waiting) { h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply'); expected = ['the second result']; }
+    }
+    await settle(); const [reply, ...rest] = h.sends().filter(s => s.thread_id === thread).slice(2);
+    assert.match(reply.content.text, /the full text could not be attached\]$/); assert.deepEqual(rest.map(s => s.job_status?.state ?? s.content.text), expected);
+    const receipts = (id: string) => [...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))];
+    assert.deepEqual([receipts(d.delivery_id), receipts(m.delivery_id)], [['processed'], !waiting ? [] : what === 'cancel' ? ['failed session_ended'] : ['processed']]);
+  });
+}
+
+test('a long reply is posted although its file is deleted on the hub before the ledger takes the turn', async t => {
+  const real = globalThis.fetch; let gone = false; t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => gone && /"turn-1\.md"/.test(String(init?.body)) ? Promise.resolve(new Response('{"error":{"code":"unknown_blob"}}', { status: 422 })) : real(url, init);
+  const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+  const heal = failWrites(h, 'INSERT ON turns'), before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => h.log.entries.length > before, 'the first failure'); gone = true; heal(); await tick(h, 1000);
+  await until(() => h.replies(thread).length > 0, 'the reply'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[0].attachments, undefined);
+  h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply');
+  assert.deepEqual(h.replies(thread).slice(1).map(r => r.content.text), ['the second result']);
+});
+
+for (const answer of ['refused', 'unanswered'] as const) {
+  test(`a cancel behind a follow-up also ends an upload that has not begun when it comes and is then ${answer}`, async t => {
+    let go: (() => void) | undefined, held: Promise<void> | undefined, asked = 0;
+    const uploads = failUploads(t, answer), backend = createFakeBackend(), start = backend.launch.bind(backend);
+    backend.launch = async (...args) => { const s = await start(...args), activity = s.activity.bind(s); s.activity = async () => { if (held) { asked++; await held; } return activity(); }; return s; };
+    const h = await harness(t, { backend }), { jobId, thread } = await launched(h); await settle();
+    held = new Promise(resolve => { go = resolve; }); h.clock.advance(60_000); await until(() => asked > 0, 'the idle probe'); // The lane waits for the backend.
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await settle(); await h.push('delivery', message(thread, REQUESTER, 'next')); await settle();
+    const c = message(thread, REQUESTER, 'cancel'); Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', c); await settle(); assert.equal(uploads(), 0); held = undefined; go!(); // From here the clock does not move.
+    await until(() => h.statuses(jobId).length === 3, 'the final status').catch(err => { h.daemon.crash(); throw err; });
+    assert.deepEqual(h.sends().filter(s => s.thread_id === thread).slice(2).map(s => s.job_status?.state ?? /the full text could not be attached\]$/.test(s.content.text)), [true, 'cancelled']);
+  });
+}
+
+for (const when of ['before the turn ends', 'during the upload'] as const) {
+  test(`a follow-up that came ${when} is not sent to the backend while the launcher stops, but at the next start`, async t => {
+    const uploads = failUploads(t, 'unanswered'), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    const m = message(thread, REQUESTER, 'next'); m.message.priority = 'wake_idle';
+    if (/before/.test(when)) { await h.push('delivery', m); await settle(); }
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    if (/during/.test(when)) { await h.push('delivery', m); await settle(); }
+    let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+    await until(() => stopped, 'the stop').catch(err => { h.daemon.crash(); throw err; });
+    assert.equal(h.backend.sessions()[0].sent.length, 0); assert.deepEqual(h.inspect(l => l.inputs(jobId, ['buffered', 'sending', 'sent']).map(i => [i.deliveryId, i.state])), [[m.delivery_id, 'buffered']]);
+    await h.restart(); await until(() => h.backend.sessions()[0].sent.length > 0, 'the follow-up'); h.backend.finishTurn(jobId, 'the second result');
+    await until(() => h.replies(thread).length > 1, 'the second reply'); await until(() => h.receipts().some(r => r.delivery_id === m.delivery_id), 'its receipt'); await settle();
+    assert.equal(h.backend.sessions()[0].sent.length, 1); assert.equal(h.replies(thread)[1].content.text, 'the second result');
+    for (const id of [d.delivery_id, m.delivery_id]) assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))], ['processed']);
+  });
+}
 
 test('ten sessions with long results: two upload at once, and those that wait hold up no short reply, message, approval or cancel', async t => {
   let uploading = 0, most = 0, release!: () => void; const held = new Promise<void>(resolve => { release = resolve; }), send = globalThis.fetch;

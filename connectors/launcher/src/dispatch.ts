@@ -13,7 +13,7 @@ import type { Outbox } from './outbox.ts';
 import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
-import { relayDecision } from './relay.ts';
+import { cancelsJob, relayDecision } from './relay.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
@@ -63,6 +63,16 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
   function laneHolds(row: IngressRow): boolean {
     const job = ledger.jobByThread(row.threadId);
     return !!job && ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId);
+  }
+  /** Whether this delivery has its receipt, sent or waiting. A second one would contradict it. */
+  function receipted(row: IngressRow): boolean {
+    return (['processed', 'failed'] as const).some(state => ledger.enqueued(`vl.rc.${row.deliveryId}.${state}`));
+  }
+  /** The job that its requester cancels with this row. */
+  function cancels(row: IngressRow): JobRow | undefined {
+    const m = row.delivery.message;
+    const job = m.kind === 'job_status' && m.job_status ? ledger.job(m.job_status.job_id) : undefined;
+    return job && cancelsJob(m, job) ? job : undefined;
   }
   /** Names a row in the log, with its job when that can be read. */
   function named(row: IngressRow): Record<string, unknown> {
@@ -196,14 +206,12 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       }
       await jobRequest(row, signal); return;
     }
-    if (m.kind === 'job_status' && m.job_status?.state === 'cancelled') {
-      const job = ledger.job(m.job_status.job_id);
-      if (job && job.threadId === m.thread_id && job.requester === m.sender) {
-        const lane = job.state === 'ended' ? undefined : deps.lane(job.jobId);
-        if (lane) await lane.cancel(m.sender);
-        finish(row, 'processed');
-        return;
-      }
+    const cancelled = cancels(row);
+    if (cancelled) {
+      const lane = cancelled.state === 'ended' ? undefined : deps.lane(cancelled.jobId);
+      if (lane) await lane.cancel(m.sender);
+      finish(row, 'processed');
+      return;
     }
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
     const job = ledger.jobByThread(m.thread_id);
@@ -243,7 +251,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       log.warn('ingress row failed', { ...named(row), code });
       try {
         ledger.tx(() => {
-          if (laneHolds(row)) { done(row); return; }
+          if (laneHolds(row) || receipted(row)) { done(row); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
@@ -279,7 +287,12 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
-          if (blocked.has(row.threadId) || threads.has(row.threadId)) { blocked.add(row.threadId); continue; }
+          if (blocked.has(row.threadId) || threads.has(row.threadId)) {
+            blocked.add(row.threadId);
+            // The row ahead can wait for an upload, which a cancel ends.
+            try { const job = cancels(row); if (job && job.state !== 'ended') deps.lane(job.jobId)?.endUpload(); } catch { /* The row itself is still handled in its turn. */ }
+            continue;
+          }
           blocked.add(row.threadId);
           threads.add(row.threadId);
           const work: Promise<void> = processRow(row, signal).finally(() => { threads.delete(row.threadId); running.delete(work); kick(); });
