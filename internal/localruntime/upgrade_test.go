@@ -3,6 +3,7 @@
 package localruntime_test
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"os/exec"
@@ -79,6 +80,29 @@ func TestManifestWithMalformedUnitHashIsRefused(t *testing.T) {
 		}
 		if _, e := localruntime.Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "manifest") {
 			t.Fatalf("unit hash %q accepted: %v", hash, e)
+		}
+	}
+}
+
+// A refusal says which file to look at and what to run next.
+func TestUnitThatSystemdDoesNotLoadIsNamed(t *testing.T) {
+	const elsewhere = "/run/user/1/systemd/user/vecnet-codex-delivery.service"
+	for _, tc := range []struct{ load, fragment, next string }{
+		{"masked", "", "systemctl --user unmask"},
+		{"masked", elsewhere, "systemctl --user daemon-reload"},
+		{"bad-setting", "", "systemctl --user daemon-reload"},
+	} {
+		o, h := fixture(t)
+		h.load, h.fragment = tc.load, tc.fragment
+		unit := cmp.Or(tc.fragment, filepath.Join(o.Home, ".config/systemd/user/vecnet-codex-delivery.service"))
+		_, e := localruntime.Ensure(context.Background(), o)
+		if e == nil {
+			t.Fatalf("%s unit accepted", tc.load)
+		}
+		for _, want := range []string{unit, tc.next, "`vecnet repair`"} {
+			if !strings.Contains(e.Error(), want) {
+				t.Errorf("%s unit, error without %q: %v", tc.load, want, e)
+			}
 		}
 	}
 }

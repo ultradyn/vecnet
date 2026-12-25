@@ -266,7 +266,7 @@ func windowsReadUnit(home string) ([]byte, error) {
 		return nil, e
 	}
 	if len(b) == 0 {
-		return nil, errors.New("empty managed delivery task definition")
+		return nil, fmt.Errorf("empty managed delivery task definition %s; once that file is deleted, `vecnet repair` writes it again", unitPath(home))
 	}
 	return b, nil
 }

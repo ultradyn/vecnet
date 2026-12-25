@@ -681,8 +681,18 @@ func serviceState(ctx context.Context, o Options) (map[string]string, error) {
 	if m["LoadState"] == "" || m["ActiveState"] == "" {
 		return nil, errors.New("incomplete managed delivery unit state; setup pending")
 	}
-	if m["LoadState"] != "loaded" && m["LoadState"] != "not-found" {
-		return nil, errors.New("incompatible or masked managed delivery unit")
+	if state := m["LoadState"]; state != "loaded" && state != "not-found" {
+		p := m["FragmentPath"]
+		if p == "" {
+			p = unitPath(o.Home)
+		}
+		if state == "masked" && p == unitPath(o.Home) {
+			return nil, fmt.Errorf("managed delivery unit %s is masked; to allow it again, run `systemctl --user unmask %s` and `vecnet repair`", p, unitName)
+		}
+		if state == "masked" { // unmask removes only what is in HOME
+			return nil, fmt.Errorf("managed delivery unit is masked by %s; once that file is removed, run `systemctl --user daemon-reload` and `vecnet repair`", p)
+		}
+		return nil, fmt.Errorf("systemd cannot load managed delivery unit %s (%s); refusing replacement. Once that file is moved away, run `systemctl --user daemon-reload` and `vecnet repair`", p, state)
 	}
 	if m["DropInPaths"] != "" {
 		return nil, fmt.Errorf("custom managed delivery systemd drop-ins %s; refusing replacement. Once they are moved away, run `systemctl --user daemon-reload` and `vecnet repair`", m["DropInPaths"])

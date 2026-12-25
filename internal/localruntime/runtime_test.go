@@ -1,6 +1,7 @@
 package localruntime_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ type host struct {
 	version                   string
 	probeErr, restartErr      bool
 	legacy, dropins, fragment string
+	load                      string // "" is loaded
 	active, enabled           bool
 }
 
@@ -48,7 +50,7 @@ func (h *host) run(ctx context.Context, name string, args ...string) ([]byte, er
 		return []byte(h.legacy), nil
 	}
 	if strings.Contains(c, " show ") {
-		return []byte("LoadState=loaded\nFragmentPath=" + h.fragment + "\nDropInPaths=" + h.dropins + "\nActiveState=" + map[bool]string{true: "active", false: "inactive"}[h.active] + "\nUnitFileState=" + map[bool]string{true: "enabled", false: "disabled"}[h.enabled] + "\n"), nil
+		return []byte("LoadState=" + cmp.Or(h.load, "loaded") + "\nFragmentPath=" + h.fragment + "\nDropInPaths=" + h.dropins + "\nActiveState=" + map[bool]string{true: "active", false: "inactive"}[h.active] + "\nUnitFileState=" + map[bool]string{true: "enabled", false: "disabled"}[h.enabled] + "\n"), nil
 	}
 	if strings.Contains(c, " restart ") {
 		if h.restartErr {

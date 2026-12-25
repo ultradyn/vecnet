@@ -736,9 +736,22 @@ func TestWindowsTaskRecognition(t *testing.T) {
 	if !ensureWindowsTest(t, o).Changed {
 		t.Fatal("missing definition was not restored")
 	}
+	definition, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := atomicWrite(r.Unit, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), r.Unit) || !strings.Contains(e.Error(), "`vecnet repair`") {
+		t.Fatalf("refusal does not name the empty definition: %v", e)
+	}
+	if e := atomicWrite(r.Unit, definition, 0600); e != nil {
+		t.Fatal(e)
+	}
 	h.task.Definition.Arguments += " -Edited"
 	calls := len(h.calls)
-	_, e := Ensure(context.Background(), o)
+	_, e = Ensure(context.Background(), o)
 	if e == nil || !strings.Contains(e.Error(), h.task.Definition.Name) || !strings.Contains(e.Error(), r.Unit) {
 		t.Fatalf("refusal does not name the task and its definition: %v", e)
 	}
