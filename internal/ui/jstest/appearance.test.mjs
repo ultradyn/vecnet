@@ -138,9 +138,13 @@ test('index.html loads the boot script in <head>, before any stylesheet paints',
 // A filter on the shell would hold its position:fixed parts as it scrolls.
 test('the light theme filters the parts of the page, not the root element or the shell', () => {
   const css = readFileSync(new URL('../static/base.css', import.meta.url), 'utf8').replace(/\/\*[^]*?\*\//g, '');
-  const filtered = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-    .filter(([, selector, body]) => selector.includes('[data-theme=light]') && /(?:^|;)\s*filter\s*:\s*invert/.test(body))
-    .map(([, selector]) => selector.trim());
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, selector]) => selector.includes('[data-theme=light]'));
+  const having = filter => rules.filter(([, , body]) => filter.test(body)).map(([, selector]) => selector.trim());
+  const filtered = having(/(?:^|;)\s*filter\s*:\s*invert/), unfiltered = having(/(?:^|;)\s*filter\s*:\s*none/);
   assert.ok(filtered.some(s => /\bmain\b/.test(s) && /\baside\b/.test(s) && /#toast\b/.test(s)), 'the light theme is a filter on the parts: ' + filtered.join(' | '));
   for (const s of filtered) assert.doesNotMatch(s, /^(?::root|html)(?:\[[^\]]*\])*$|\bbody\b|#app\b|\.va\b(?! )/, s);
+  // The top layer is outside those parts: a dialog inverts itself, and the
+  // picture viewer and its picture, also filtered as an img, keep their colours.
+  assert.ok(filtered.some(s => /\]\s+dialog\[open\]$/.test(s)), 'an open dialog is inverted: ' + filtered.join(' | '));
+  assert.ok(unfiltered.some(s => /\bdialog\.viewer(?! img)/.test(s) && /\bdialog\.viewer img\b/.test(s)), 'the viewer and its picture are not: ' + unfiltered.join(' | '));
 });
