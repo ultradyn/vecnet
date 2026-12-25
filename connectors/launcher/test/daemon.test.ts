@@ -231,6 +231,81 @@ for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'h
   });
 }
 
+const MARGIN = 5 * 60_000, DAY = 86_400_000;
+/** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
+async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000) { h.clock.advance(ms); await settle(20); }
+
+test('jobs that cannot be reattached end as outcome_unknown before their deadline and free their slots; a late session is still settled', async t => {
+  const h = await harness(t);
+  const jobs = [await launched(h), await launched(h), await launched(h)];
+  const reattach = h.backend.reattach.bind(h.backend);
+  h.backend.reattach = async () => { throw new Error('fake backend unreachable'); };
+  await h.restart();
+  // Each launch expires a day after T0, and the clock has not moved.
+  await tick(h, DAY - MARGIN - 30_000);
+  for (const { jobId } of jobs) assert.equal(h.inspect(l => l.job(jobId)!.state), 'running');
+  const refused = launch(h.clock.now()), refusedId = refused.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', refused);
+  await until(() => h.statuses(refusedId).length > 0, 'cap_reached while the slots are held');
+  assert.equal((h.statuses(refusedId)[0].output as { error: string }).error, 'cap_reached');
+  await tick(h);
+  for (const { jobId } of jobs) {
+    await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'failed job_status');
+    assert.deepEqual(h.statuses(jobId).at(-1)!.output, { error: 'outcome_unknown', reason: 'deadline' });
+  }
+  assert.equal(h.clock.now(), T0 + DAY - MARGIN, 'posted while the hub still takes a reply to the launch');
+  h.inspect(l => { assert.equal(l.counts().open, 0); for (const { jobId } of jobs) assert.equal(l.job(jobId)!.reattachPending, true); });
+  const next = await launched(h);
+  // The backend returns after the jobs have ended: their sessions are settled, and nothing is reported again.
+  h.backend.reattach = reattach;
+  const settled = () => h.backend.sessions().filter(s => s.settles === 1).map(s => s.spec.jobId).sort();
+  for (let n = 0; n < 25 && settled().length < 3; n++) await tick(h);
+  assert.deepEqual(settled(), jobs.map(j => j.jobId).sort());
+  for (const { jobId } of jobs) {
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', 'failed']);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  assert.equal(h.inspect(l => l.job(next.jobId)!.state), 'running');
+});
+
+test('an unattached job also ends in time when its reattach hangs, and at once when the launcher starts within the margin', async t => {
+  const h = await harness(t);
+  const { jobId } = await launched(h);
+  let hang = false;
+  h.backend.reattach = () => hang ? new Promise(() => {}) : Promise.reject(new Error('fake backend unreachable'));
+  await h.restart();
+  hang = true;
+  await tick(h); // The retry task now waits for ever.
+  await tick(h, DAY - MARGIN); await tick(h);
+  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'the job of the hanging reattach');
+
+  hang = false;
+  const late = await launched(h);
+  await h.daemon.stop();
+  h.clock.advance(DAY - 60_000);
+  await h.restart();
+  await until(() => h.statuses(late.jobId).some(s => s.state === 'failed'), 'the job with a minute left');
+  assert.deepEqual(h.statuses(late.jobId).at(-1)!.output, { error: 'outcome_unknown', reason: 'deadline' });
+});
+
+test('an ended job on a backend that never resumes is not looked up for ever', async t => {
+  const h = await harness(t, { backend: createFakeBackend({ caps: { resume: 'none' } }) });
+  const { jobId } = await launched(h);
+  let calls = 0;
+  h.backend.reattach = async () => { calls++; throw new Error('acp_reconnect_outcome_unknown: stdio owner unavailable'); };
+  await h.restart();
+  await tick(h, DAY - MARGIN); await tick(h);
+  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'failed job_status');
+  await tick(h, DAY - 90_000); await tick(h);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'kept for a day');
+  await tick(h); await tick(h);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'ended session given up').map(e => e.meta), [{ jobId, backend: 'fake' }]);
+  const before = calls;
+  for (let n = 0; n < 3; n++) await tick(h, 600_000);
+  assert.equal(calls, before);
+});
+
 test('daemon idle clock parks at 2 s and settles at 4 s of logical time', async t => {
   const h = await harness(t, { cfg: {
     idle: { park_after: '2s', settle_opaque: '4s', settle_observable: '4s', check_every: '250ms', deadline_margin: '1s' },

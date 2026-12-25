@@ -19,7 +19,7 @@ import { createIdleClock } from './idle.ts';
 import type { IdleInput } from './idle.ts';
 import { createIngress } from './ingress.ts';
 import { createJobReporter } from './jobs.ts';
-import { startLaunch } from './launch.ts';
+import { clearPending, startLaunch } from './launch.ts';
 import type { LaunchDeps } from './launch.ts';
 import { openLedger } from './ledger.ts';
 import type { JobRow } from './ledger.ts';
@@ -378,6 +378,29 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else if (ledger.job(jobId)?.state === 'ended') ended(jobId);
     }
 
+    // The idle clock enforces the deadline of attached sessions only. A job that
+    // is still waiting for its reattach ends here, while the hub still takes a
+    // post into its thread. It stays marked, so that retryPending settles the
+    // session if the backend ever finds it again.
+    function endUnattached(): void {
+      const margin = Math.max(cfg.idle.deadline_margin_ms, 2 * RETRY_EVERY_MS); // This runs only every RETRY_EVERY_MS.
+      for (const job of ledger.openJobs()) {
+        if (!job.reattachPending || clock.now() < job.deadlineAt - margin) continue;
+        log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
+        jobs.report(job.jobId, 'failed', { error: 'outcome_unknown', reason: 'deadline' });
+        outbox.kick();
+        ended(job.jobId);
+      }
+      // A backend that never resumes (ACP) cannot find the session again after a restart.
+      for (const jobId of ledger.kv('reattach').keys()) {
+        const job = ledger.job(jobId), caps = job && info.get(job.backend)?.caps;
+        if (job?.state !== 'ended' || !job.reattachPending || !caps || caps === noCaps || caps.resume !== 'none' ||
+            clock.now() - (job.endedAt ?? 0) < SWEEP_GRACE_MS) continue;
+        clearPending(jobId, launchDeps);
+        log.warn('ended session given up', { jobId, backend: job.backend });
+      }
+    }
+
     // 7. Outbox rejections: an expired job thread ends its session.
     outbox.onRejected((row, err) => {
       if (dead || row.kind !== 'send' || err.status !== 422 || err.code !== 'expired') return;
@@ -428,6 +451,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       laneFor(job.jobId);
     }
     for (const r of await reattachAll(launchDeps)) outcome(r);
+    endUnattached();
     for (const key of daemonKv.keys('retire:')) armRetire(key.slice('retire:'.length), Number(daemonKv.get(key)));
     // A requester retired while the daemon was down never leaves a later
     // snapshot: compare the open jobs with the directory loaded at startup.
@@ -503,6 +527,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const tick = () => { clock.timer(ms, () => { void (async () => { try { await fn(); } catch { if (!dead) log.warn('periodic task failed'); } tick(); })(); }); };
       tick();
     };
+    // Its own task: a reattach that hangs must not hold up a deadline.
+    every(RETRY_EVERY_MS, endUnattached);
     every(RETRY_EVERY_MS, async () => {
       if (retrying || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
       retrying = true;

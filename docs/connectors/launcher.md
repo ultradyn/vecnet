@@ -82,7 +82,7 @@ The integrated tested runtime is `@agentclientprotocol/claude-agent-acp@0.101.0`
 
 Repeat `--acp-arg=VALUE` for exact, ordered argv entries, for example `--acp-arg=--json --acp-arg='two words'`. The separate form also consumes exactly the next shell argument as child data: `--acp-arg -h`, `--acp-arg --help`, `--acp-arg --json`, and `--acp-arg --net=other` preserve those literal values. Vecnet global flags outside these operands retain their usual meaning. A `--` used as an ACP operand is literal child data; a standalone `--` ends vecnet flag parsing, so put setup flags such as `--write` before it. Setup writes only with its own `--write`; `--acp-arg=--write` passes a child argument and does not authorize writing.
 
-ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
+ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. Such a job stays open until you cancel or settle it, and ends as `failed` `outcome_unknown` 5 minutes before its deadline. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
 
 ## Set up Antigravity (`agy`) through ACP
 
@@ -281,7 +281,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
 | `session_exited` | A non-resumable agent process ended |
 | `expired` | A post into the job thread was refused 422 `expired`; the session ended |
-| `outcome_unknown` | A session was lost across a restart; the launcher never relaunches |
+| `outcome_unknown` | A session was lost across a restart; the launcher never relaunches. With `reason: "deadline"` its backend could not be reached again before the job's deadline, so its slot was freed |
 
 ## P2 rollout
 
