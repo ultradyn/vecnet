@@ -3,7 +3,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import plugin from '../../src/backends/codex-app-server/index.ts';
@@ -261,6 +261,22 @@ test('cleanup keeps a worktree with work that "git status" does not show', { ...
   assert.equal(await readFile(join(workspace, 'tracked.txt'), 'utf8'), 'changed\n');
   await f.git('-C', workspace, 'update-index', '--no-assume-unchanged', 'tracked.txt'); await f.git('-C', workspace, 'checkout', '--', 'tracked.txt');
   assert.deepEqual(await clean(), { removed: true });
+});
+
+test('a removal gets ten minutes, and one that fails is reported with its path', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('locked'), f.hooks), path = String(handle.ref.extra!.workspace);
+  await handle.settle('requested'); await f.git('-C', f.repo, 'worktree', 'lock', path);
+  const exec = f.ctx.exec, limits: number[] = []; f.ctx.exec = (argv, opts) => { if (argv.includes('remove')) limits.push(opts.timeoutMs); return exec(argv, opts); };
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path });
+  assert.deepEqual(limits, [600000]);
+  await f.git('-C', f.repo, 'worktree', 'unlock', path); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+});
+
+test('a temporary workspace that cannot be deleted is reported with its path', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' || process.getuid?.() === 0 && 'no directory is closed for this user' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  await handle.settle('requested'); await chmod(root, 0o500);
+  try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path: String(handle.ref.extra!.workspace) }); } finally { await chmod(root, 0o700); }
 });
 
 // The whole repository goes with a temporary workspace, so only one with nothing in it may go.

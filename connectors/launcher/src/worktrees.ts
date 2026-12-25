@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node
 import type { PluginContext } from './backend.ts';
 
 const windows = process.platform === 'win32';
-// Reading every file of a large tree takes minutes on a busy disk.
+// Reading every file of a large tree, or deleting it, takes minutes on a busy disk.
 const LONG_MS = 10 * 60000;
 // The agent could write the repository's configuration: run no hook and no file monitor that it names, believe no cache, and tell
 // names apart by case where the file system does. Git has no such switch for a clean filter.
@@ -32,9 +32,7 @@ type Git = ReturnType<typeof cleanupGit>;
 export async function unsavedWork(ctx: PluginContext, workspace: string): Promise<string | undefined> {
   const git = cleanupGit(ctx, workspace);
   if (!await isTop(git, workspace)) return 'workspace_mismatch';
-  if (await git(status, LONG_MS)) return 'dirty_workspace';
-  // Changes that a merge which has stopped put aside. Only this worktree names them, and status does not.
-  if (await git(['rev-parse', '--revs-only', 'MERGE_AUTOSTASH'])) return 'dirty_workspace';
+  if (await hasChanges(git)) return 'dirty_workspace';
   const common = relative(await realpath(workspace), await realpath(resolve(workspace, await git(['rev-parse', '--git-common-dir']))));
   if (common !== '..' && !common.startsWith('..' + sep) && !isAbsolute(common)) return 'nested_repository';
   if (await hasSubmoduleFiles(git, workspace)) return 'submodule_not_empty';
@@ -48,10 +46,20 @@ export async function isUntouched(ctx: PluginContext, workspace: string): Promis
   const names = await readdir(workspace), dotGit = join(workspace, '.git');
   if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return false;
   const git = cleanupGit(ctx, workspace);
-  if (!await isTop(git, workspace) || await git(status, LONG_MS)) return false;
+  if (!await isTop(git, workspace) || await hasChanges(git)) return false;
   if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return false;
   for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return false;
   return true;
+}
+
+/** Never forces: Git looks for changes once more itself. */
+export async function removeWorktree(ctx: PluginContext, repo: string, workspace: string): Promise<void> {
+  await cleanupGit(ctx, repo)(['worktree', 'remove', '--', workspace], LONG_MS);
+}
+
+/** Changes that a merge which has stopped put aside count too. Only this worktree names them, and status does not. */
+async function hasChanges(git: Git): Promise<boolean> {
+  return !!(await git(status, LONG_MS) || await git(['rev-parse', '--revs-only', 'MERGE_AUTOSTASH']));
 }
 
 /** Whether Git takes the workspace itself for the top of its files, and not a directory above it or one that core.worktree names. */

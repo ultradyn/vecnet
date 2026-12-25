@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, definePlugin, localPlatform, unsavedWork } from '../../backend.ts';
+import { cleanupGit, definePlugin, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -122,7 +122,7 @@ class PaseoBackend implements Backend {
     const preferred = saved ? (JSON.parse(saved) as SessionRef).id : undefined;
     return refs.find(r => r.extra?.tag === tag && r.id === preferred) ?? refs.find(r => owns(String(r.extra?.tag), tag)) ?? null;
   }
-  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string }> {
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }> {
     // A launch that failed before any agent existed leaves only the tag in the
     // ledger job; the worktree's provenance was saved here when it was created.
     // Only that exact tag's record counts (never the id index: a failed launch has no id).
@@ -135,6 +135,9 @@ class PaseoBackend implements Backend {
     try {
       const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
+      // The job can have ended here while its settle kept failing. Without an answer from the bridge the agent may still run.
+      const ids = [ref.id, this.stored(ref).id], tag = String(ref.extra?.tag ?? '');
+      if ((await this.bridge.agents(true)).some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
       const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
@@ -146,8 +149,8 @@ class PaseoBackend implements Backend {
       const unsaved = await unsavedWork(this.ctx, ws);
       if (unsaved) return { removed: false, reason: unsaved };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
-      await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);
-      return { removed: true };
+      try { await removeWorktree(this.ctx, repo, ws); return { removed: true }; }
+      catch { return { removed: false, reason: 'removal_failed', path: ws }; }
     } catch { return { removed: false, reason: 'workspace_unverifiable' }; }
   }
 }

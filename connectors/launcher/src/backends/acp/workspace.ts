@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { cleanupGit, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, removeWorktree, unsavedWork, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -66,8 +66,6 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
   return ws;
 }
-// A large ignored tree on a busy disk takes minutes to delete.
-const REMOVE_MS = 10 * 60000;
 /** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays.
  * begun: Git was asked before to remove it, so changes can be the rest of that. begin() saves this first, for a launcher that ends meanwhile. */
 export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext, begun: boolean, begin: () => void): Promise<{ removed: boolean; reason?: string; path?: string }> {
@@ -90,7 +88,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     const unsaved = await unsavedWork(ctx, ws.path);
     if (unsaved) return kept(unsaved);
     begin(); begun = true;
-    await cleanupGit(ctx, repo)(['worktree', 'remove', '--', ws.path], REMOVE_MS);
+    await removeWorktree(ctx, repo, ws.path);
     return { removed: true };
   } catch { return kept('workspace_unverifiable'); }
 }
