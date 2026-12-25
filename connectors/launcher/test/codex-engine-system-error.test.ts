@@ -355,19 +355,21 @@ function asks(h: RecoveryHarness) {
 async function wokenThenFails(h: RecoveryHarness, info: unknown, limits?: unknown) {
   await queue(h); await eventually(() => starts(h) === 1); await fail(h, info, limits); assert.deepEqual(h.rows(), [], 'the message is settled');
 }
+/** Not in one step: a day at once is past the last try before any of them can run. */
+async function aDay(h: RecoveryHarness) { for (const ms of [2 * minute, 6 * minute, hour, day]) await h.tick(ms); }
 const later = (h: RecoveryHarness, minutes: number) => h.clock.now() + minutes * minute;
 
 test('one wake whose own turn hits a limit gets one more turn, at the reset', { skip }, async t => {
   const h = await harness(t), reset = inHours(h, 3); await wokenThenFails(h, 'usageLimitExceeded', { primary: window(100, reset) });
   assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', reset));
-  await startsAt(h, reset, 'the turn at the reset'); asks(h); await idle(h); await h.tick(day);
+  await startsAt(h, reset, 'the turn at the reset'); asks(h); await idle(h); await aDay(h);
   assert.equal(starts(h), 2); assert.equal(carried(h).length, 1, 'the message goes out once'); assert.equal(new Set(ids(h)).size, 2); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
 test('one wake whose turns keep failing follows the delays, until one ends well', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded');
   for (const minutes of [1, 5, 15, 30, 60, 60]) { await startsAt(h, later(h, minutes), `turn after ${minutes} minutes`); asks(h); await fail(h, 'serverOverloaded'); }
-  await startsAt(h, later(h, 60), 'the last one'); await idle(h); await h.tick(day); assert.equal(starts(h), 8); assert.equal(carried(h).length, 1);
+  await startsAt(h, later(h, 60), 'the last one'); await idle(h); await aDay(h); assert.equal(starts(h), 8); assert.equal(carried(h).length, 1);
 });
 
 test('a restart between the failure and the next turn changes nothing', { skip }, async t => {
@@ -390,7 +392,7 @@ for (const arrived of [true, false]) test(`a turn whose answer is lost uses its 
 test('a turn of a person ends it, and their own failed turn is not repeated', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded');
   h.fake.personTurn(threadId); await h.sync(); await idle(h); await h.tick(2 * hour); assert.equal(starts(h), 1);
-  h.fake.personTurn(threadId); await h.sync(); await fail(h, 'serverOverloaded'); await h.tick(day); assert.equal(starts(h), 1);
+  h.fake.personTurn(threadId); await h.sync(); await fail(h, 'serverOverloaded'); await aDay(h); assert.equal(starts(h), 1);
   await queue(h); await eventually(() => starts(h) === 2, 'a message still brings a turn'); assert.equal(carried(h).length, 2);
 });
 
@@ -400,9 +402,9 @@ test('a message that was steered into the failed turn is asked for as well', { s
 });
 
 for (const [name, info] of [['a refusal', 'cyberPolicy'], ['a limit without a known reset', 'usageLimitExceeded'], ['an unnamed error', undefined]] as const) test(`${name} ends it`, { skip }, async t => {
-  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await startsAt(h, later(h, 1), 'the first'); await fail(h, info); await h.tick(day);
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await startsAt(h, later(h, 1), 'the first'); await fail(h, info); await aDay(h);
   assert.equal(starts(h), 2); assert.deepEqual(h.engine.liveness(), failed(info));
-  const other = await harness(t); await wokenThenFails(other, info); await other.tick(day); assert.equal(starts(other), 1, 'and never begins it');
+  const other = await harness(t); await wokenThenFails(other, info); await aDay(other); assert.equal(starts(other), 1, 'and never begins it');
 });
 
 test('messages that wait at the due time are what this turn brings', { skip }, async t => {
@@ -440,7 +442,7 @@ test('a ledger that fails at the due time does not end the tries', { skip }, asy
 
 test('messages of an earlier binding of the thread are not asked for', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await h.engine.stop();
-  h.binding.generation = 'b'.repeat(32); h.plan.owner = ownerOf(h.binding); await h.restart(); await h.tick(day); assert.equal(starts(h), 1);
+  h.binding.generation = 'b'.repeat(32); h.plan.owner = ownerOf(h.binding); await h.restart(); await aDay(h); assert.equal(starts(h), 1);
 });
 
 test('an error does not say that another client has loaded the thread', { skip }, async t => {
