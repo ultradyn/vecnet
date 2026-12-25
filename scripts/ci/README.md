@@ -217,6 +217,16 @@ testhub closes a finished store without fsync. Timing hints cannot show this
 cost, because the time is charged to the neighbours: a new fixture that writes
 tens of megabytes should not flush them.
 
+The hosted Windows runners have a slow system disk (C:) and a faster work disk
+(D:). `windows-temp.mjs` points TEMP and TMP of the Windows Go, Node and e2e jobs
+to a private directory at the root of the work disk. It is not below the
+workspace, because the launcher tests refuse a parent directory that other users
+can write to. A runner with one disk keeps its system directory. The package
+tests keep it too, because they install as a user would. In run 51737857787
+(`92a7b0ce`) the twelve Windows Go lanes took 60s to 95s; in run 51734304442
+(`06f55e66`) they took 90s to 150s. The timing hints still come from the system
+disk, so they are too high for Windows until the next refresh.
+
 Node file discovery remains exhaustive. R6 measured file costs place whole files
 across four groups with two workers and positive unknown fallback. One measured
 indivisible file, backends/paseo.test.ts (x6446s, ARM incomplete at50s), has four
