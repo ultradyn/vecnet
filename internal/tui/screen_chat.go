@@ -449,7 +449,7 @@ func (s *chatScreen) index(st *ThreadState) int {
 // each message takes a row or more, so h either side of the selection covers it.
 func (s *chatScreen) shownRows(st *ThreadState, h int) (from, to int) {
 	if s.overlay == chatMatrix && len(st.Matrix.Rows) > 0 {
-		top := min(max(s.matrixY, 0), max(len(st.Matrix.Rows)-h, 0))
+		top := min(max(s.matrixY, 0), max(len(st.Matrix.Rows)-max(h, 1), 0))
 		id := st.Matrix.Rows[top].MessageID
 		i := slices.IndexFunc(st.Messages, func(msg envelope.Message) bool { return msg.MessageID == id })
 		return i, i + h

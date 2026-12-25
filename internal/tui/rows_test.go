@@ -204,6 +204,18 @@ func TestExpiredMessagesKeepOneRowEach(t *testing.T) {
 	}
 }
 
+// No terminal reports a height of 0, but the matrix must not end the program
+// if one does.
+func TestMatrixWithoutHeight(t *testing.T) {
+	m, p := newPageModel(t, pageSeed(5, 0), newClock())
+	p.send(tea.WindowSizeMsg{})
+	p.press("m")
+	p.settled()
+	if chatOf(m).overlay != chatMatrix {
+		t.Fatal("the matrix is not open")
+	}
+}
+
 // A message whose row the hub does not send is asked for once, not for ever.
 func TestMissingRowsAskedOnce(t *testing.T) {
 	a := pageSeed(50, 0)
