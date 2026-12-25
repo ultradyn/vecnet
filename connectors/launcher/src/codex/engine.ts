@@ -183,7 +183,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         // Cleanup never loads, resumes or revives a dormant delivery lane.
         if (running && !proofBlocksDelivery()) {
           await verifyAdmission();
-          if (liveness().live) { await verifyWatch(); arm(0); }
+          if (liveness().live) { await verifyWatch(); arm(0); } else pushLater();
         }
       });
     });
@@ -313,6 +313,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       });
     });
   }
+  /** Whoever turns a push away, or gives up work that was to end in one, must
+   * leave something that tries again. Without a subscription that is the next one.
+   * A prompt that is answered changes the status, and an unresolved row has a retry
+   * of its own. Any other reason is newer than the last reconcile() and can end
+   * before the next one sees it, as when an expired binding is renewed. */
+  function pushLater(why = reason()) {
+    if (attached && why !== 'waiting_approval' && why !== 'waiting_input' && why !== 'delivery_unresolved') scheduleDeliveryRetry();
+  }
   async function releaseUnsentClaim(claim: string) {
     try { await release(claim); kv.delete('claiming:' + claim); return true; }
     catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); return false; }
@@ -362,9 +370,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
   }
   async function unsubscribe() {
-    cancelCompletionRecovery();
-    if (!attached && !attaching) return;
-    attached = false; attaching = false;
+    const subscribed = attached || attaching;
+    attached = false; attaching = false; pauseCompletionRecovery();
+    if (!subscribed) return;
     try { await call('thread/unsubscribe', buildThreadUnsubscribe(b.threadId)); }
     catch { const previous = rpc; rpc = undefined; previous?.close(); retry(); }
   }
@@ -384,7 +392,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     debounce = clock.timer(ms, () => {
       debounce = undefined;
       enqueue(async () => {
-        try { await reconcile(); } catch (e) { scheduleDeliveryRetry(); throw e; }
+        await reconcile();
+        if (completionNeeded && !completionPending && !completionRetry && canObserveCompletion(rpc)) recoverCompletion();
         // Only a failing ledger gets here. It can leave a send half recorded, and
         // history then tells whether Codex has it.
         try { await push(); } catch (e) { rescan = true; scheduleDeliveryRetry(); throw e; }
@@ -435,6 +444,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     });
   }
   function updateStatus(value: unknown, schedule = true, recordActivity = true) {
+    const recovering = completionNeeded;
     if (schedule) cancelCompletionRecovery();
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
@@ -468,12 +478,18 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (schedule && s === 'idle' && before !== 'idle' && (!scanRetry || scanRetryAt > clock.now() + 60_000) && unresolved().some(r => !unreadable.has(r.key))) {
       scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; scheduleScanRetry();
     }
-    if (schedule && (s === 'idle' || (before !== s && s === 'turn_running'))) arm(0);
+    if (schedule && (s === 'idle' || ((before !== s || recovering) && s === 'turn_running'))) arm(0);
   }
+  /** For a newer status, which makes the read that ends a recovery needless. */
   function cancelCompletionRecovery() {
-    completionEpoch++;
-    completionRetry?.cancel(); completionRetry = undefined; completionRetryIndex = completionScans = 0;
-    completionNeeded = completionAgain = false;
+    completionNeeded = false; completionScans = 0; pauseCompletionRecovery();
+  }
+  /** Not allowed now. `status` can still name the turn that ended, so the
+   * recovery stays needed, and the next push starts it again. */
+  function pauseCompletionRecovery() {
+    completionEpoch++; completionAgain = false;
+    completionRetry?.cancel(); completionRetry = undefined; completionRetryIndex = 0;
+    if (completionNeeded) pushLater(reason(false));
   }
   function canObserveCompletion(connection: CodexRpc | undefined, reverify = false): boolean {
     // Unresolved delivery rows still need exact-thread history recovery. All
@@ -485,13 +501,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       (!dormant || (reverify && dormant === 'identity_unverified' && authenticatedConfig !== undefined));
   }
   function scheduleCompletionRetry(connection: CodexRpc | undefined) {
-    if (!completionNeeded || !canObserveCompletion(connection, true)) { cancelCompletionRecovery(); return; }
+    if (!canObserveCompletion(connection, true)) { pauseCompletionRecovery(); return; }
     if (completionRetry) return;
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(completionRetryIndex++, 4)];
     completionRetry = clock.timer(ms, () => {
       completionRetry = undefined;
-      if (completionNeeded && canObserveCompletion(connection, true)) recoverCompletion();
-      else cancelCompletionRecovery();
+      if (canObserveCompletion(connection, true)) recoverCompletion(); else pauseCompletionRecovery();
     });
   }
   function recoverCompletion(turnId?: unknown) {
@@ -551,10 +566,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         }
       } finally {
         completionPending = false;
-        if (!completionNeeded || !canObserveCompletion(connection, true)) cancelCompletionRecovery();
-        else if (refreshed && completionAgain) recoverCompletion();
-        else scheduleCompletionRetry(connection);
         if (!completionNeeded) completionRows.clear();
+        else if (refreshed && completionAgain && canObserveCompletion(connection, true)) recoverCompletion();
+        else scheduleCompletionRetry(connection);
       }
     });
   }
@@ -578,7 +592,6 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // erase independent activity consumed during or after its pending resume.
       if (!rejectedResume) scheduleWarmCheck();
     }
-    if (reason(false)) cancelCompletionRecovery();
     if ((method === 'item/started' || method === 'item/completed') && obj(p.item).type === 'userMessage' && typeof p.item.clientId === 'string') {
       const key = p.item.clientId;
       // A receipt may arrive before the RPC's acceptance response.
@@ -604,9 +617,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     enqueue(reconcile);
   }
   async function reconcile(allowLoad = true) {
+    try { await updateSubscription(allowLoad); } catch (e) { scheduleDeliveryRetry(); throw e; }
+  }
+  async function updateSubscription(allowLoad: boolean) {
     if (!running) return;
     await verifyAdmission();
-    if (reason(false)) cancelCompletionRecovery();
     await releaseDormantRetries();
     if (!rpc) return;
     let r = reason(false);
@@ -648,7 +663,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       } catch (e) {
         attaching = false;
         if (e instanceof CodexRpcError && /thread (?:is )?closing|thread not found/.test(e.message)) { cold = true; status = { type: 'notLoaded' }; }
-        else { scheduleDeliveryRetry(); throw e; }
+        else throw e;
       }
     }
     if (cold) await unsubscribe();
@@ -870,12 +885,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   async function push() {
     if (connectionState !== 'ready') return;
     const why = reason();
-    if (why || proofBlocksDelivery()) {
-      // reconcile() unsubscribes for these two, and the next subscription pushes.
-      // While subscribed, the reason is newer than that check.
-      if (attached && (why === 'identity_unverified' || why === 'expired')) scheduleDeliveryRetry();
-      return;
-    }
+    if (why) { pushLater(why); return; }
+    if (proofBlocksDelivery()) return; // Settling the receipt pushes.
     const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
     if (wait > 0) {
       if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
@@ -1093,6 +1104,6 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
     },
     state: () => connectionState, liveness, runtimeStatus, subscribed: () => attached,
-    setOverLimit(value) { overLimit = value; if (value) cancelCompletionRecovery(); enqueue(async () => { await reconcile(); if (!value) arm(0); }); },
+    setOverLimit(value) { overLimit = value; enqueue(async () => { await reconcile(); if (!value) arm(0); }); },
   };
 }
