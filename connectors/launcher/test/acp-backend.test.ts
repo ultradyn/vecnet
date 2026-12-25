@@ -198,7 +198,7 @@ for (const scenario of ['bad-stdout', 'exit', 'mode-change']) test(`transport or
 // One word for each event: the text of a progress event, or the kind of any other one.
 const outline = (events: TurnEvent[]) => events.map(e => e.type === 'progress' ? e.summary.replace(/^ACP text: /, '') : e.type === 'state' ? e.state.kind : e.type);
 
-for (const [advance, after] of [[999, ['three four']], [1000, ['three ', 'four']]] as const) {
+for (const [advance, after] of [[999, ['three four']], [1000, ['three ', 'four']], [-3600000, ['three ', 'four']]] as const) {
   test(`streamed text is one progress event a second, and none is held back when an approval is asked or the turn ends: ${advance} ms`, async t => {
     const f = await fixture(t, 'stream-ask'); let now = Date.parse('2026-11-08T00:00:00Z'), asked: string[] = [];
     f.ctx.now = () => new Date(now);
@@ -210,6 +210,15 @@ for (const [advance, after] of [[999, ['three four']], [1000, ['three ', 'four']
     assert.deepEqual(await eventsUntil(h, finished), events, 'a second reader gets the same events from the start');
   });
 }
+
+test('the backend drops an ended session, and with it the events it holds in memory', async t => {
+  for (const [scenario, preset] of [['normal', true], ['exit', true], ['no-mode', false]] as const) {
+    const f = await fixture(t, scenario), { handles } = f.backend as unknown as { handles: Map<string, SessionHandle> };
+    if (!preset) await assert.rejects(f.launch(), /launch_failed/);
+    else { const h = await f.launch(); if (scenario === 'normal') { await eventsUntil(h, finished); assert.equal(handles.size, 1); await h.settle('requested'); } await eventsUntil(h, e => e.type === 'process_exited'); }
+    assert.equal(handles.size, 0, scenario);
+  }
+});
 
 test('hundreds of streamed chunks and tool updates are neither hundreds of events nor of ledger writes', async t => {
   const f = await fixture(t, 'stream-many'), store = f.ctx.store, set = store.set; let writes = 0;

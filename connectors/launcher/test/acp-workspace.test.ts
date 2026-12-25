@@ -152,12 +152,21 @@ test('cleanupWorkspace removes the clean worktree of a settled job and keeps its
   assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: false, reason: 'missing_workspace_metadata' });
 });
 
+// Its commit exists nowhere else, and Git calls the outer worktree clean.
+async function addSubmodule(f: Awaited<ReturnType<typeof cleanupLab>>, path: string) {
+  const sub = join(path, 'sub'); await mkdir(sub); await f.git(sub, 'init', '-b', 'master');
+  await writeFile(join(sub, 'only.txt'), 'one\n'); await f.git(sub, 'add', '.'); await f.git(sub, 'commit', '-m', 'only here');
+  await f.git(path, 'add', 'sub'); await f.git(path, 'commit', '-m', 'add submodule');
+}
+
 for (const [name, reason, change] of [
   ['an untracked file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); }],
   ['an untracked file that the Git configuration hides', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); await f.git(f.repo, 'config', 'status.showUntrackedFiles', 'no'); }],
   ['a changed file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); }],
   ['a changed file marked assume-unchanged', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--assume-unchanged', 'tracked.txt'); }],
   ['a changed file marked skip-worktree', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--skip-worktree', 'tracked.txt'); }],
+  ['a checked-out submodule', 'removal_failed', async (f, path) => { await addSubmodule(f, path); }],
+  ['a change in a submodule that the Git configuration hides', 'dirty_workspace', async (f, path) => { await addSubmodule(f, path); await writeFile(join(path, 'sub', 'only.txt'), 'two\n'); await f.git(f.repo, 'config', 'diff.ignoreSubmodules', 'all'); }],
   ['another branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '-c', 'elsewhere'); }],
   ['commits on no branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '--detach'); await f.git(path, 'commit', '--allow-empty', '-m', 'loose'); }],
   ['a deleted branch', 'workspace_unverifiable', async f => { await f.git(f.repo, 'update-ref', '-d', 'refs/heads/launch/job_keep'); }],
