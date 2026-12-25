@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -699,6 +700,72 @@ func TestLocalStartupDefersFileIntegrityToPeriodicRepair(t *testing.T) {
 			t.Fatal("periodic integrity work was not scheduled")
 		}
 	})
+}
+
+// A slow disk alone must not start a repair where there is nothing to maintain.
+func TestLocalStartupOverBudgetSchedulesOnlyManagedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, a *app, root, home string)
+		late  int // repairs started if the budget is spent
+		early int // and if it is not
+	}{
+		{"nothing managed", func(*testing.T, *app, string, string) {}, 0, 0},
+		{"hooks of a newer release", func(t *testing.T, a *app, root, _ string) { localPolicyHook(t, a, root, "0.3.0") }, 0, 0},
+		{"finished enrollment", func(t *testing.T, a *app, root, _ string) { localBudgetEnrollment(t, a, root, "ready") }, 0, 0},
+		{"hooks of this version", func(t *testing.T, a *app, root, _ string) { localPolicyHook(t, a, root, "0.2.9") }, 1, 0},
+		{"delivery service", func(t *testing.T, _ *app, _, home string) {
+			unit := filepath.Join(home, ".config/systemd/user/vecnet-codex-delivery.service")
+			if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, 0},
+		{"saved enrollment", func(t *testing.T, a *app, root, _ string) { localBudgetEnrollment(t, a, root, "pending") }, 1, 1},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, late %t", tc.name, late), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a, root, home := localRegistryFixture(t)
+					localPolicyVersion(t, "0.2.9")
+					tc.setup(t, a, root, home)
+					report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
+					if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+						t.Fatal(err)
+					}
+					getenv := a.getenv
+					a.getenv = func(k string) string {
+						if late && k == "CODEX_HOME" { // asked for after the observation
+							time.Sleep(time.Second)
+						}
+						return getenv(k)
+					}
+					starts, want := 0, tc.early
+					if late {
+						want = tc.late
+					}
+					a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+					begin := time.Now()
+					a.localStartup([]string{"peers"})
+					if spent := time.Since(begin) >= time.Second; spent != late {
+						t.Fatalf("budget spent: %t, want %t", spent, late)
+					}
+					if starts != want {
+						t.Fatalf("started %d repairs, want %d", starts, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+func localBudgetEnrollment(t *testing.T, a *app, root, state string) {
+	t.Helper()
+	if err := a.saveLocalEnrollment(localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: state, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Exercise the complete caller, including publication of the helper's new

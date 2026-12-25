@@ -153,15 +153,7 @@ func (a *app) localStartup(args []string) {
 	var outdated time.Time // the last installation by another version
 	files := localHookFiles(projects)
 	for _, p := range projects {
-		if ctx.Err() != nil {
-			pending = true
-			break
-		}
 		for _, art := range p.Artifacts {
-			if ctx.Err() != nil {
-				pending = true
-				break
-			}
 			if !localArtifactReplaceable(files, art) || temporary && art.Kind == "codex-hooks" {
 				continue
 			}
@@ -186,12 +178,13 @@ func (a *app) localStartup(args []string) {
 	// A new executable must refresh the service's private copy as well. It is
 	// safe to start repair without an owner; it cannot create one absent pending
 	// enrollment intent.
-	if ctx.Err() == nil && (localRuntimePresent(platform.Home(a.getenv)) || localLauncherPresent(platform.Home(a.getenv))) {
+	if localRuntimePresent(platform.Home(a.getenv)) || localLauncherPresent(platform.Home(a.getenv)) {
 		managed = true
 	}
 	// The foreground reads bounded local metadata only. Complete file integrity
 	// checks run in repair; a periodic durable checkpoint catches same-version drift.
-	if managed && !checked {
+	// A spent budget makes that check due, but only where there is something to check.
+	if managed && (!checked || ctx.Err() != nil) {
 		pending = true
 	}
 	if !pending && !outdated.IsZero() {
