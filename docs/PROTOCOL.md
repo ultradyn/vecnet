@@ -198,7 +198,7 @@ One URL, two pull styles chosen by `Accept` [T06, SSE]:
 | `text/event-stream` | SSE | Stream of frames: `id: <cursor>`, `event: <Event.type>`, `data: <Event JSON>` [SCH] |
 | `application/json` | Long-poll | `{events: [Event…], next_cursor}` [EX06]; returns at once when events exist, else holds up to `wait` seconds (research uses `wait=25`, kept under 30 s for proxies; `wait=0` is plain poll) [SSE]. A poll held when the hub begins a restart answers `{events: [], next_cursor: <the request's cursor>, hub_restarting: {retry_after_ms}}`; the field is absent otherwise (§21.3) |
 
-Two more query parameters shape a long-poll answer (2026-12-25). A stream ignores both. A value outside these is refused like a bad `wait`: 422 `invalid_value` with `details.field`.
+Two more query parameters shape a long-poll answer (2026-12-25). A value outside these is refused like a bad `wait`: 422 `invalid_value` with `details.field`. A stream takes neither and refuses both the same way (2026-12-26); before that it ignored them.
 
 - `limit=N`, 1 to 500 (default 500): the most Events in one answer. An answer with N Events may not be the last; poll again from `next_cursor`.
 - `detail=refs`: what each Event touched, for a client that only needs to know what to reload. Each Event has its `cursor`, `type` and `at`, and of `data` only `thread_id`, `peer_id`, `reason` and `message.thread_id`, each only if the whole Event has it: a null stays null and an absent member stays absent. The data of a `hub_notice` is sent whole, and no Event carries `blob_states`. The data of a `delivery` reduced this way is not a Delivery.
