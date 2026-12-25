@@ -35,8 +35,8 @@ if (kind === 'prepare-go') {
   process.stdout.write(go(stages[lane],goCompileEnvironment(process.env)));
 } else if (kind === 'consume-go') {
   const platform=`${process.platform}-${process.arch}`,takeOwnership=process.platform==='linux';
-  // Windows launcher tests validate the executable's ancestor ACLs. Use
-  // private system temp, not the artifact workspace's ancestor chain.
+  // Windows launcher tests validate the executable's ancestor ACLs. Use the
+  // private directory of windows-temp.mjs, not the workspace's ancestor chain.
   let temporary=takeOwnership?undefined:await privateTemporary('vecnet-ci-go-native-');
   let bundle;
   try {
