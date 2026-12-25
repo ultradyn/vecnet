@@ -1164,6 +1164,88 @@ for (const file of [null, 'run.log']) {
   });
 }
 
+for (const [what, err] of [['a lost answer', refused(0, 'network')], ['a refusal', refused(422, 'recipient_disabled')]]) {
+  test('a reply that is back in its emptied box after ' + what + ' has its own target and priority', async t => {
+    const { v, sends, first, settle } = await replies(t);
+    const replyTo = n => v.node(n).querySelector('[data-focus="reply"]').click();
+    v.hub.peers[1].kind = 'grokbot';
+    v.store.invalidate('peers');
+    await settle();
+    replyTo(1);
+    first.write('For the first.');
+    first.send();
+    first.write('');
+    replyTo(2);
+    first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'hold').click();
+    sends[0].reject(err);
+    await settle();
+    assert.equal(first.text(), 'For the first.');
+    assert.match(first.target(), /body 1/);
+    assert.equal(first.prio(), 'wake_idle');
+    assert.match(first.root.querySelector('#r-quota').textContent, /Preselected/, 'the priority was not the operator\'s choice');
+    first.send();
+    assert.equal(sends[1].body.in_reply_to, 'msg_1');
+    assert.equal(sends[1].body.priority, 'wake_idle');
+    assert.equal(sends[1].body.idempotency_key === sends[0].body.idempotency_key, err.status === 0);
+  });
+}
+
+test('a target chosen while a reply is in flight does not take over its unchanged text when it fails', async t => {
+  const { v, sends, first, settle } = await replies(t);
+  const replyTo = n => v.node(n).querySelector('[data-focus="reply"]').click();
+  replyTo(1);
+  first.write('For the first.');
+  first.send();
+  replyTo(2);
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.match(first.target(), /body 1/);
+  first.send();
+  assert.deepEqual(sends[1].body, sends[0].body);
+  // With text added it is the operator's new draft, and so is its target.
+  replyTo(2);
+  first.write('For the first. And the second.');
+  sends[1].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.match(first.target(), /body 2/);
+});
+
+test('a reply that is back in its emptied box keeps the priority the operator chose for it', async t => {
+  const { sends, first, settle } = await replies(t);
+  const pick = p => first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === p).click();
+  pick('hold');
+  first.write('One.');
+  first.send();
+  first.write('');
+  pick('wake_idle');
+  sends[0].reject(refused(422, 'recipient_disabled'));
+  await settle();
+  assert.equal(first.prio(), 'hold');
+  first.write('One, edited.');
+  first.send();
+  assert.equal(sends[1].body.priority, 'hold');
+});
+
+test('a priority picked for newer text does not become the choice of the reply that waits', async t => {
+  const { v, sends, first, settle } = await replies(t);
+  v.hub.peers[1].kind = 'grokbot';
+  v.store.invalidate('peers');
+  await settle();
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'hold').click();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  first.send();
+  assert.equal(sends[1].body.priority, 'hold');
+  sends[1].resolve({});
+  await settle();
+  assert.equal(first.text(), 'One.');
+  assert.equal(first.prio(), 'wake_idle');
+  assert.match(first.root.querySelector('#r-quota').textContent, /Preselected/);
+});
+
 test('a reply that fails does not take a file added to its emptied box', async t => {
   const { sends, first, settle } = await replies(t);
   first.write('One.');

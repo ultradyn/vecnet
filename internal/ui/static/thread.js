@@ -307,7 +307,7 @@ export function mount(root, ctx) {
     }
     // Choose again before minting. An unchanged draft keeps the captured
     // priority and key; an edit after a 503 does not.
-    const submitted = ta.value, draft = syncPriority();
+    const submitted = ta.value, draft = { ...syncPriority(), prioManual: S.prioManual };
     S.pending = replyKey(S.pending, draft, randKey);
     const body = { idempotency_key: S.pending.key, thread_id: threadId, priority: draft.prio, content: { text: draft.text } };
     if (draft.replyTo) body.in_reply_to = draft.replyTo;
@@ -340,7 +340,12 @@ export function mount(root, ctx) {
         failedLate(draft, err);
         S.pending = null;
       } else {
-        if (!ta.value.trim()) { ta.value = text; counter(ta); }
+        // Another target or priority may have been chosen for the next reply since.
+        if (!ta.value.trim() || ta.value === submitted) {
+          ta.value = text;
+          counter(ta);
+          Object.assign(S, { replyTo: draft.replyTo, prio: draft.prio, prioManual: draft.prioManual });
+        }
         S.banner = err;
       }
     } finally {
@@ -355,9 +360,9 @@ export function mount(root, ctx) {
   // keeps its key, target and priority, so sending it again unchanged is the
   // same send. Without its files it is another reply, and its banner says so
   // (once: lost) until it is sent.
-  function keptReply({ text, files, replyTo, prio }, pending, banner) {
+  function keptReply({ text, files, replyTo, prio, prioManual }, pending, banner) {
     if (files.length) return { text, banner: banner && !banner.lost ? { ...banner, text: sentence(banner.text) + FILES_GONE, lost: true } : banner };
-    return { text, banner, ...(pending && { pending, replyTo, prio, prioManual: S.prioManual }) };
+    return { text, banner, ...(pending && { pending, replyTo, prio, prioManual }) };
   }
 
   // failedLate: the view closed, or other text took the box, while this reply was

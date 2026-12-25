@@ -72,7 +72,7 @@ import (
 // the same 816 KiB cap.
 // Raised to 832 KiB on 2026-12-25 for kept failed replies and for images that
 // load near the view, are drawn small and are tried again, measured at
-// 846,627 bytes merged with the page's module list; next 16 KiB boundary, all
+// 846,850 bytes merged with the page's module list; next 16 KiB boundary, all
 // files still counted.
 const uiMaxBytes = 832 << 10
 
