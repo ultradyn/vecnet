@@ -259,18 +259,57 @@ func TestChatSaysWhenNoThreadIsOpen(t *testing.T) {
 		refuseFrame(t, frame, "loading")
 		wantFrame(t, plainAt(t, m, 80, 24), none+": :msg <peer> <text> starts", "┃one ") // wrapped
 	})
-	// A stopped client opens nothing by itself, and :msg sends nothing.
-	t.Run("stopped before the tab was opened", func(t *testing.T) {
-		m, p := start(t, chatSeed())
-		m.onTailDone(opclient.ErrUnauthorized)
+	// A stopped client opens nothing by itself, and :msg sends nothing. What it
+	// says depends on what had loaded by then: a list that never came is not an
+	// empty one.
+	for _, tt := range []struct {
+		name  string
+		empty bool
+		fail  []string
+		want  string
+	}{
+		{"with the lists", false, nil, none},
+		{"without the inbox", false, []string{"Inbox"}, none},
+		{"without a thread", true, nil, "┃no threads yet"},
+		{"with nothing", false, []string{"Inbox", "Threads"}, "┃not loaded: " + ConnRejected},
+	} {
+		t.Run("stopped before the tab was opened, "+tt.name, func(t *testing.T) {
+			a := chatSeed()
+			if tt.empty {
+				a.threads = opapi.ThreadPage{}
+			}
+			for _, name := range tt.fail {
+				a.fail(name, &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+			}
+			m, p := start(t, a)
+			m.onTailDone(opclient.ErrUnauthorized)
+			p.press("2")
+			p.settled()
+			if m.CurrentThread != "" {
+				t.Fatalf("opened %q", m.CurrentThread)
+			}
+			frame := chatFrame(t, m)
+			wantFrame(t, frame, tt.want)
+			refuseFrame(t, frame, "┃loading", ":msg <peer>")
+		})
+	}
+	t.Run("the thread page failed", func(t *testing.T) {
+		a := chatSeed()
+		a.fail("Threads", &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+		m, p := start(t, a)
 		p.press("2")
 		p.settled()
-		if m.CurrentThread != "" {
-			t.Fatalf("opened %q", m.CurrentThread)
-		}
 		frame := chatFrame(t, m)
-		wantFrame(t, frame, none)
-		refuseFrame(t, frame, "loading", ":msg <peer>")
+		wantFrame(t, frame, none, "Threads unavailable")
+		refuseFrame(t, frame, "┃no threads yet")
+	})
+	t.Run("a hub without threads", func(t *testing.T) {
+		a := chatSeed()
+		a.threads = opapi.ThreadPage{}
+		m, p := start(t, a)
+		p.press("2")
+		p.settled()
+		wantFrame(t, chatFrame(t, m), "┃no threads yet: :msg <peer> <text> starts one")
 	})
 }
 

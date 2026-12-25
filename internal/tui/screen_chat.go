@@ -2342,15 +2342,17 @@ func (s *chatScreen) window(n, picked, h int, height func(int) int) int {
 func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 	id := m.CurrentThread
 	muted := m.th.Fg(theme.Muted)
+	start := ": :msg <peer> <text> starts one"
+	if m.stopped() { // it would be refused
+		start = ""
+	}
 	switch {
-	case id == "" && len(m.Data.Threads.Threads) == 0:
-		return muted.Render("no threads yet: :msg <peer> <text> starts one")
+	case id == "" && m.Data.ThreadsKnown && len(m.Data.Threads.Threads) == 0:
+		return muted.Render(ansi.Wrap("no threads yet"+start, w, " "))
+	case id == "" && m.stopped() && !m.Data.ThreadsKnown:
+		return m.th.Fg(theme.Error).Render("not loaded: " + m.Conn)
 	case id == "" && !s.listing(m):
-		none := "no thread open"
-		if !m.stopped() {
-			none += ": :msg <peer> <text> starts one"
-		}
-		return muted.Render(ansi.Wrap(none, w, " "))
+		return muted.Render(ansi.Wrap("no thread open"+start, w, " "))
 	case st == nil || st.Loading:
 		return muted.Render("loading")
 	}
