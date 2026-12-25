@@ -118,7 +118,7 @@ func historyPin(ctx context.Context, q historyQuery, id, thread string, limit in
 		reason, sql string
 		args        []any
 	}{
-		{"direct_delivery", `SELECT EXISTS(SELECT 1 FROM deliveries WHERE msg_id=? AND (state IN ('queued','pushed','dead_letter','processed') OR held=1 OR dispatching>0))`, []any{id}},
+		{"direct_delivery", `SELECT EXISTS(SELECT 1 FROM deliveries WHERE msg_id=? AND (state IN ('queued','pushed','dead_letter') OR held=1 OR dispatching>0))`, []any{id}},
 		{"reference_event", `SELECT EXISTS(SELECT 1 FROM events WHERE msg_id=?)`, []any{id}},
 		{"inline_event", `SELECT EXISTS(SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message.message_id')=?)`, []any{id}},
 		{"history_event", `SELECT EXISTS(SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message_id')=?)`, []any{id}},
