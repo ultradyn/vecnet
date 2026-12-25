@@ -2,12 +2,12 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -76,8 +76,17 @@ func TestListRoutesNamesTheRouteInUse(t *testing.T) {
 				t.Errorf("%s: a delivery took %q and the list names %q, want %q", step, took, named, want)
 			}
 		}
-		if i := slices.IndexFunc(routes, func(r hub.RouteInfo) bool { return r.UsedBy != nil && len(r.UsedBy) == 0 }); i >= 0 {
-			t.Errorf("%s: used_by of %s is empty, want it absent", step, routes[i].RouteID)
+		// A route that no peer uses has no used_by at all, not an empty one.
+		var listed struct {
+			Routes []map[string]json.RawMessage `json:"routes"`
+		}
+		if resp, raw := env.Do(env.OperatorSecret, "GET", "/v1/admin/routes", nil); resp.StatusCode != 200 || json.Unmarshal(raw, &listed) != nil || len(listed.Routes) != len(routes) {
+			t.Fatalf("%s: GET /v1/admin/routes %d %s", step, resp.StatusCode, raw)
+		}
+		for i, r := range listed.Routes {
+			if used, ok := r["used_by"]; ok != (len(routes[i].UsedBy) > 0) {
+				t.Errorf("%s: used_by of %s is %s in the answer, want it only for a route in use", step, routes[i].RouteID, used)
+			}
 		}
 	}
 
