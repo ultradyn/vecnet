@@ -1474,9 +1474,7 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	if err != nil {
 		return err
 	}
-	if err := ch.rememberMessages(map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, map[string]string{resp.MessageID: resp.ThreadID})
 	if a.json {
 		return a.emitJSON(raw)
 	}
@@ -1941,6 +1939,14 @@ func (a *app) cmdAck(args []string) error {
 	return nil
 }
 
+// rememberMessages caches message → thread for reply. That a stopped command did not
+// wait for a busy cache is no news for its reader.
+func (a *app) rememberMessages(ch cache, pairs map[string]string) {
+	if err := ch.rememberMessages(a.ctx, pairs); err != nil && !errors.Is(err, a.ctx.Err()) {
+		a.warn("message cache: %v", err)
+	}
+}
+
 // rememberEvents caches message → thread for every delivery in evs.
 func (a *app) rememberEvents(ch cache, evs []envelope.Event) {
 	// Defensive seam for callers outside poll; HTTP policy is checked at admission.
@@ -1955,9 +1961,7 @@ func (a *app) rememberEvents(ch cache, evs []envelope.Event) {
 		f := eventFieldsOf(ev)
 		pairs[f.messageID] = f.thread
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, pairs)
 }
 
 // --- threads / thread / peers / groups ---
@@ -2081,9 +2085,7 @@ func (a *app) cmdThread(args []string) error {
 	for _, m := range body.Messages {
 		pairs[m.MessageID] = m.ThreadID
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, pairs)
 	if a.json {
 		return a.emitJSON(raw)
 	}

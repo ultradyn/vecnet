@@ -176,6 +176,15 @@ func (f stateFile) update(ctx context.Context, fn func(*hookState) error) error 
 }
 
 func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, strict, allowMissing bool) error {
+	write := writeFileAtomic
+	if strict {
+		write = writeCodexDurable
+	}
+	return f.updateBy(ctx, fn, strict, allowMissing, write)
+}
+
+// updateBy is updateMode with another writer for the changed files.
+func (f stateFile) updateBy(ctx context.Context, fn func(*hookState) error, strict, allowMissing bool, write func(string, []byte) error) error {
 	if err := platform.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 		return err
 	}
@@ -243,10 +252,6 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 	if err != nil {
 		return err
 	}
-	write := writeFileAtomic
-	if strict {
-		write = writeCodexDurable
-	}
 	if !bytes.Equal(nb, braw) && (!strict || !bindingExisted || !bytes.Equal(nb, beforeBinding)) {
 		if err := write(bpath, nb); err != nil {
 			return err
@@ -291,7 +296,13 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 			return err
 		}
 	}
-	return write(f.path, raw)
+	if err := write(f.path, raw); err != nil {
+		return err
+	}
+	if strict { // a hook's own write is not slowed down
+		sweepStateTemps(filepath.Dir(f.path), time.Now())
+	}
+	return nil
 }
 
 func stateField(row map[string]json.RawMessage, name string) json.RawMessage {

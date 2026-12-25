@@ -13,6 +13,16 @@ import (
 // lockPath keeps a stable inode for flock; removing a Unix lock file would
 // allow a second process to lock a different inode at the same path.
 func lockPath(ctx context.Context, path string) (func(), error) {
+	return flockPath(ctx, path, syscall.LOCK_EX)
+}
+
+// lockShared is lockPath for holders that do not exclude each other, only those
+// of lockPath.
+func lockShared(ctx context.Context, path string) (func(), error) {
+	return flockPath(ctx, path, syscall.LOCK_SH)
+}
+
+func flockPath(ctx context.Context, path string, how int) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -22,7 +32,7 @@ func lockPath(ctx context.Context, path string) (func(), error) {
 			f.Close()
 			return nil, errStateBusy
 		}
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
 		if err == nil {
 			return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 		}

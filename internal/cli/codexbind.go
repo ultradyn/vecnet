@@ -293,7 +293,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
-		unlock, err := lockPath(bindingLockContext, path+".lock")
+		unlock, err := lockCodexAuthority(bindingLockContext, path, lockPath)
 		if err != nil {
 			return err
 		}
@@ -370,12 +370,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			return slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
 		}
 		home := o.str("codex-home")
-		if !storedHome(home) {
-			home = filepath.Clean(home) // A shell completes it with a slash at its end.
-			if filepath.IsAbs(home) {
-				if named := codexStoredName(home, storedHome); named != "" {
-					home = named
-				}
+		if !storedHome(home) { // A shell completes it with a slash at its end, for example.
+			if named := codexStoredName(home, storedHome); named != "" {
+				home = named
 			}
 		}
 		homeStored := storedHome(home)
@@ -587,6 +584,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if err := writeCodexDurable(path, encoded); err != nil {
 		return err
 	}
+	sweepStateTemps(filepath.Dir(path), time.Now())
 	if args[0] == "unbind" {
 		fmt.Fprintln(a.stdout, "unbound Codex binding")
 		return nil

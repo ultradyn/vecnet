@@ -220,7 +220,8 @@ and pi sessions started from a Codex shell inherit its variables but keep their
 own delivery: their hooks prove their own session. Even without a
 client marker, lifecycle hooks and `hook rebind` cannot use a registered Codex
 recipient (including aliases) or its delivery-state file. They take the same
-ownership lock through output, commit and automatic acknowledgement. Expiry does
+ownership lock through output, commit and automatic acknowledgement; hooks share
+it with each other, and bindings do not change while one runs. Expiry does
 not give a legacy hook ownership. For an unregistered recipient, an unmarked
 custom hook remains indistinguishable from an older Claude hook; review custom
 handlers before migration is complete.

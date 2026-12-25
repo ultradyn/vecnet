@@ -66,7 +66,7 @@ func TestCodexLegacyHookLocksBeforeFirstBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := a.lockLegacyHookRecipient(c)
+	unlock, err := a.lockLegacyHookRecipient(c, lockShared)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestCodexLegacyHookKeepsStateOfMissingConfigReserved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.lockLegacyHookRecipient(c); err == nil || !strings.Contains(err.Error(), "codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(row.CodexHome)) {
+	if _, err = a.lockLegacyHookRecipient(c, lockShared); err == nil || !strings.Contains(err.Error(), "codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(row.CodexHome)) {
 		t.Fatalf("error %v does not name the unbind command", err)
 	}
 }

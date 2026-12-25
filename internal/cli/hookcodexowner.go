@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,8 +39,9 @@ func (a *app) legacyHookCaller(c *client, state string) (string, error) {
 
 // Legacy hooks cannot identify their host reliably. Reserve registered Codex
 // recipients even after expiry, and serialize legacy delivery with first bind.
-// The caller holds this lock through publication, state commit and auto-ack.
-func (a *app) lockLegacyHookRecipient(c *client) (func(), error) {
+// The caller holds this lock through publication, state commit and auto-ack. A
+// hook passes lockShared: the state of its own profile has a lock of its own.
+func (a *app) lockLegacyHookRecipient(c *client, lock func(context.Context, string) (func(), error)) (func(), error) {
 	path, err := codexBindingsPath(a.getenv)
 	if err != nil {
 		return nil, err
@@ -47,7 +49,7 @@ func (a *app) lockLegacyHookRecipient(c *client) (func(), error) {
 	if err := platform.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	unlock, err := lockPath(a.ctx, path+".lock")
+	unlock, err := lockCodexAuthority(a.ctx, path, lock)
 	if err != nil {
 		return nil, err
 	}

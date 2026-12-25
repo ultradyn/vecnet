@@ -113,6 +113,20 @@ func (a *app) codexEndedOwner(o opts) (codexBinding, error) {
 	return codexBinding{ConfigPath: codexResolvedPath(config), Generation: o.str("expect-generation"), Profile: a.namedProfile(), As: a.as, Hub: normalizeHub(o.str("expect-hub")), Caller: o.str("expect-caller"), CodexHome: o.str("codex-home"), ThreadID: o.str("thread")}, nil
 }
 
+// lockCodexAuthority locks the bindings at path. Every user of that lock takes it
+// here: hooks with lockShared, everybody else with lockPath. Who waits for it holds
+// the gate, so hooks that keep overlapping cannot keep a binding change out. An older
+// vecnet knows no gate and takes the lock alone.
+func lockCodexAuthority(ctx context.Context, path string, lock func(context.Context, string) (func(), error)) (func(), error) {
+	open, err := lockPath(ctx, path+".lock.gate")
+	if err == nil {
+		defer open()
+	} else if !unwritable(err) { // without a gate only the order is lost
+		return nil, err
+	}
+	return lock(ctx, path+".lock")
+}
+
 func (a *app) lockCodexOwner() (string, func(), error) {
 	path, err := codexBindingsPath(a.getenv)
 	if err != nil {
@@ -122,7 +136,7 @@ func (a *app) lockCodexOwner() (string, func(), error) {
 	if _, err := readCodexBindings(path); err != nil {
 		return "", nil, err
 	}
-	unlock, err := lockPath(a.ctx, path+".lock")
+	unlock, err := lockCodexAuthority(a.ctx, path, lockPath)
 	return path, unlock, err
 }
 
