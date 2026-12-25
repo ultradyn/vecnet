@@ -371,6 +371,17 @@ for (const [name, refusal, back] of [
   });
 }
 
+test('outbox: a clock set back during the wait of one thread, to a time after its post was made, does not make that wait longer', async t => {
+  const clock = fakeClock(60 * ONE_DAY), l = openLedger(':memory:', clock), now = clock.now; let set = 0; clock.now = () => now() - set; t.after(() => l.close());
+  const hub = limitingHub({ a1: [new HubError(429, 'limited', { thread_id: 'thr_a' }, 30_000)] });
+  l.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); clock.advance(7_200_000);
+  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub}), stop = new AbortController(), running = o.run(stop.signal); await flush();
+  assert.deepEqual(hub.calls, ['a1']);
+  set = 3_600_000; await pass(clock, 31_000);
+  assert.deepEqual(hub.calls, ['a1', 'a1']); assert.deepEqual(l.pendingOutbox(10, Number.MAX_SAFE_INTEGER), []);
+  stop.abort(); await running;
+});
+
 test('outbox: a wait of more than a day that an earlier version stored does not hold its row', async t => {
   const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
   l.deferOutbox(l.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'), 100 + 30 * ONE_DAY);

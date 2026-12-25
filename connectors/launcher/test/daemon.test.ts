@@ -363,6 +363,34 @@ test('a finished result is delivered when its backend is back at the margin, alt
   for (const phase of [0, 10, 20]) await slowReattach(t, { own: 90, back: 300, phase });
 });
 
+test('a pass that began in the last two minutes has 30 s to find the session before the look beside it ends the job', async t => {
+  const j = await unattached(t, { cfg: { idle: { park_after_ms: '30m', settle_opaque_ms: '1h', settle_observable_ms: '2h', check_every_ms: '60s', deadline_margin_ms: '1s' } } });
+  const { h } = j, reattach = h.backend.reattach.bind(h.backend);
+  await tick(h, DAY - 170_000);
+  // A try of 10 s puts the next pass between two looks: they come 110 and 80 s before the deadline, the pass begins at 100 s.
+  h.backend.reattach = async () => { await h.clock.sleep(10_000); throw new Error('fake backend unreachable'); };
+  await tick(h); await tick(h, 10_000);
+  let asked = 0; h.backend.failReattach(0);
+  h.backend.reattach = async (...args) => { asked = j.left(); await h.clock.sleep(25_000); return reattach(...args); };
+  await tick(h, 20_000); await tick(h, 10_000); assert.equal(asked, 100_000);
+  await tick(h, 20_000); assert.deepEqual(j.outcome().statuses, ['accepted', 'running']);
+  await tick(h, 5000); await until(() => j.outcome().replies.length === 1, 'the reply');
+  await tick(h); await tick(h, j.left() - 1000); // Attached now, so it ends at its own margin.
+  await until(() => j.outcome().statuses.length === 3, 'the end'); await settle(); assert.deepEqual(j.outcome(), DELIVERED);
+});
+
+test('a session resumed in the last minute is ended 30 s before its deadline, after its reply', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  await h.daemon.stop();
+  h.backend.finishTurn(jobId, 'the finished result');
+  h.clock.advance(DAY - 45_000);
+  await h.restart(); await until(() => h.replies(thread).length === 1, 'the reply');
+  await tick(h, 14_000); assert.equal(h.statuses(jobId).length, 2);
+  await tick(h, 1000); await until(() => h.statuses(jobId).length === 3, 'the end');
+  assert.equal(h.statuses(jobId)[2].state, 'succeeded');
+});
+
 test('a reattach pass asks for the job with the nearest deadline first, and for ended jobs last', async t => {
   const h = await harness(t), late = await launched(h), ended = await launched(h);
   h.clock.advance(1000);
