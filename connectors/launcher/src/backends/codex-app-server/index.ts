@@ -493,7 +493,7 @@ export default definePlugin<CodexConfig>({
           last = turn.id; this.forgetChanges(id => id === turn.id);
           return { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
             at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
-            outcome: turn.status, get finalText() { return turn.text.toString(); },
+            outcome: turn.status, textBytes: turn.text.length, get finalText() { return turn.text.toString(); },
             consumed: turn.inputs.flatMap(id => JSON.parse(ctx.store.get('consumed:' + id) ?? '[]') as string[]) } };
         };
         const wake = (why: 'news' | 'lost') => { if (why === 'news') news = true; else if (lost) return; else lost = true; wait.abort(); };

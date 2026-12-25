@@ -81,7 +81,9 @@ export type TurnEvent =
   | { type: "progress"; turnId: string; summary: string }                               // tool use, plan step; not posted by default
   | { type: "turn_finished"; turnId: string; at: string;
       outcome: "completed" | "interrupted" | "failed" | "refused" | "max_tokens";
-      finalText: string; consumed: string[]; usage?: Record<string, number> }
+      finalText: string; consumed: string[];
+      textBytes?: number;                                  // UTF-8 size of finalText, when each read of finalText makes the string anew
+      usage?: Record<string, number> }
   | { type: "state"; state: SessionState }
   | { type: "process_exited"; at: string; code: number | null; resumable: boolean };
 

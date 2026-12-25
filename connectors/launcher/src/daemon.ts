@@ -37,6 +37,7 @@ import { localPlatform, readPrivateFile } from './private-files.ts';
 import { createLane } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
+import { createUploadGate } from './uploads.ts';
 
 /** A refusal whose message is a fixed, safe operator instruction (main prints it). */
 export class DaemonError extends Error {
@@ -247,7 +248,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const home = (userHome(o.env ?? process.env) ?? homedir());
     const bridge = createParentBridge({ ledger, outbox, clock, log, cfg, self, home, dir, route: (p, job, requested) => routeApproval(p, job, dir, cfg, home, requested) });
 
-    const lanes = new Map<string, SessionLane>();
+    const lanes = new Map<string, SessionLane>(), uploads = createUploadGate();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
     const background = new Set<Promise<unknown>>();
@@ -337,7 +338,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
-        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver,
+        ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver,
         onActivity: id => idle.touch(id), onEnded: ended,
       });
       lanes.set(jobId, lane);

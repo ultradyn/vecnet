@@ -17,6 +17,8 @@ import type { JobRow } from '../src/ledger.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { createJobReporter } from '../src/jobs.ts';
 import { createLane, turnReply } from '../src/session.ts';
+import { createUploadGate } from '../src/uploads.ts';
+import type { UploadGate } from '../src/uploads.ts';
 import type { LaneDeps } from '../src/session.ts';
 import { redactText } from '../src/redact.ts';
 import { setFlagsFromString } from 'node:v8';
@@ -28,7 +30,7 @@ import { createFakeBackend } from './fake-backend.ts';
 const caps: BackendCapabilities = {steer:true,queue:'launcher',interrupt:true,approvals:'none',questions:'text-only',resume:'transcript',backgroundTasks:'observable',attachments:false,workspace:'backend-worktree',branchName:'settable',permissionModes:['ask'],presets:[]};
 const finished = (id = 'turn-1', text = 'done', consumed: string[] = []): Extract<TurnEvent,{type:'turn_finished'}> => ({type:'turn_finished',turnId:id,at:new Date(0).toISOString(),outcome:'completed',finalText:text,consumed});
 const tick = async () => { for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
-async function setup(t: TestContext, opts: {attach?: boolean; kind?: SessionState['kind']; caps?: Partial<BackendCapabilities>; input?: Partial<JobRow['input']>} = {}) {
+async function setup(t: TestContext, opts: {attach?: boolean; kind?: SessionState['kind']; caps?: Partial<BackendCapabilities>; input?: Partial<JobRow['input']>; uploads?: UploadGate} = {}) {
   const clock = fakeClock(100), log = memoryLog(), ledger = openLedger(':memory:',clock);
   ledger.createJob({jobId:'job_one',threadId:'thr_one',launchMessageId:'msg_launch',requester:'req',policyKey:'req',backend:'fake',preset:'test',permissionMode:'ask',project:'repo',title:'job',input:{backend:'fake',preset:'test',project:'repo',permission_mode:'ask',...opts.input},tag:'vl-job_one',state:opts.attach === false ? 'launching':'running',sessionRef:null,sessionKind:opts.kind ?? 'idle',turnCursor:null,branch:'launch/job_one',workspace:'/repo',lastActivityAt:100,parkedAt:null,deadlineAt:100000,createdAt:100});
   const job = ledger.job('job_one')!;
@@ -46,7 +48,7 @@ async function setup(t: TestContext, opts: {attach?: boolean; kind?: SessionStat
   };
   let delivered=0, activities=0, ended=0;
   const blobs: Array<{bytes:Uint8Array;mediaType:string}> = [], fetched:string[]=[];
-  const deps: LaneDeps = {ledger,outbox,jobs:createJobReporter({ledger,outbox}),dir:{name:id=>id,isOperator:id=>id==='op',operatorPeerId:()=> 'op'},hub:{async fetchBlob(locator,options){fetched.push(typeof locator==='string'?locator:locator.blob_id);assert.equal(options.maxBytes,256*1024);return Buffer.from('full spilled text');},async putBlob(bytes,mediaType){blobs.push({bytes,mediaType});return {sha256:'a'.repeat(64),size:bytes.length};}},clock,log,self:'self',caps:{...caps,...opts.caps},async deliver(){delivered++;return {pushed:true};},onActivity(){activities++;},onEnded(){ended++;}};
+  const deps: LaneDeps = {ledger,outbox,jobs:createJobReporter({ledger,outbox}),dir:{name:id=>id,isOperator:id=>id==='op',operatorPeerId:()=> 'op'},hub:{async fetchBlob(locator,options){fetched.push(typeof locator==='string'?locator:locator.blob_id);assert.equal(options.maxBytes,256*1024);return Buffer.from('full spilled text');},async putBlob(bytes,mediaType){blobs.push({bytes,mediaType});return {sha256:'a'.repeat(64),size:bytes.length};}},uploads:opts.uploads??createUploadGate(),clock,log,self:'self',caps:{...caps,...opts.caps},async deliver(){delivered++;return {pushed:true};},onActivity(){activities++;},onEnded(){ended++;}};
   const lane=createLane(job,deps);
   if(opts.attach!==false)lane.attach(handle);
   t.after(async()=>{await lane.stop();ledger.close();});
@@ -146,6 +148,84 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
   });
 }
+test('an upload gate opens two places at once and the rest in order; leaving gives a place back once', async () => {
+  const gate = createUploadGate(), places = Array.from({ length: 5 }, () => gate.enter()), open = () => places.map(p => p.open);
+  assert.deepEqual(open(), [true, true, false, false, false]);
+  places[3].leave(); await places[3].ready; assert.deepEqual(open(), [true, true, false, false, false]);
+  places[0].leave(); places[0].leave(); await places[2].ready; assert.deepEqual(open(), [false, true, true, false, false]);
+  places[1].leave(); await places[4].ready; assert.deepEqual(open(), [false, false, true, false, true]);
+});
+/** Two other sessions upload, so a long text of this one waits. */
+async function waitingUpload(t: TestContext, opts: Parameters<typeof setup>[1] = {}) {
+  const uploads = createUploadGate(), others = [uploads.enter(), uploads.enter()], s = await setup(t, { ...opts, uploads });
+  const long = 'x'.repeat(1024 * 1024 + 1); let reads = 0;
+  const event = (id: string): TurnEvent => ({ ...finished(id), textBytes: long.length, get finalText() { reads++; return long; } });
+  return { ...s, others, long, event, reads: () => reads, turns: () => s.replies().filter(r => r.metadata?.['launch.turn_id']) };
+}
+const notAttached = /\n\[truncated: 1048577 bytes; the full text could not be attached\]$/;
+test('a long text waits for its place without being read, for as long as it takes, and the 60 s of its upload begin with the place', async t => {
+  const s = await waitingUpload(t); s.publish(s.event('long')); await tick();
+  s.clock.advance(3600_000); await tick(); assert.equal(s.reads(), 0); assert.deepEqual(s.turns(), []); assert.equal(s.blobs.length, 0);
+  s.deps.hub.putBlob = async (_bytes, _type, signal) => { await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
+  s.others[0].leave(); await tick(); assert.equal(s.reads(), 1);
+  s.clock.advance(59_999); await tick(); assert.deepEqual(s.turns(), []);
+  s.clock.advance(1); await tick(); assert.equal(s.turns().length, 1); assert.match(s.turns()[0].content.text, notAttached);
+});
+test('a text gives its place to the next one when it is uploaded, and one of 1 MiB needs none', async t => {
+  const s = await waitingUpload(t), next = s.deps.uploads.enter();
+  await s.emit(finished('short', 'x'.repeat(1024 * 1024))); assert.equal(s.turns()[0].attachments![0].size, 1024 * 1024);
+  s.others[0].leave(); assert.equal(next.open, true); const behind = s.deps.uploads.enter();
+  await s.emit(s.event('long')); assert.equal(s.turns().length, 1);
+  s.others[1].leave(); assert.equal(behind.open, true); next.leave(); await tick();
+  assert.equal(s.turns().length, 2); assert.equal(s.turns()[1].attachments![0].size, s.long.length);
+  assert.equal(s.deps.uploads.enter().open, true);
+});
+test('input that comes while a long text waits is taken at once, kept until the turn is recorded, and never credited to that turn', async t => {
+  const s = await waitingUpload(t, { kind: 'turn_running' }); await s.emit(s.event('long'));
+  const d = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 0);
+  // The idle clock must see a busy session: its turn is not reported yet.
+  const { launcherBuffered, turnRunning } = await s.lane.activity(); assert.deepEqual([launcherBuffered, turnRunning], [1, true]);
+  s.others[0].leave(); await tick();
+  assert.deepEqual(s.turns().map(r => r.metadata!['launch.consumed']), [[]]); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+  await s.emit(finished('next')); assert.deepEqual(s.turns()[1].metadata!['launch.consumed'], [d.message.message_id]);
+});
+for (const how of ['stop', 'cancel', 'settle', 'deadline'] as const) {
+  test(`a ${how} ends the wait of a long text at once: its reply goes out with the marker, and its place in the line is free`, async t => {
+    const s = await waitingUpload(t), next = () => s.deps.uploads.enter(); await s.emit(s.event('long'));
+    const d = s.message('go on'); await s.lane.handleMessage(d);
+    if (how === 'stop') await s.lane.stop(); else if (how === 'cancel') await s.lane.cancel('req');
+    else if (how === 'settle') await s.lane.control('settle', 'req'); else await s.lane.settle('wrapup', 'deadline');
+    assert.equal(s.turns().length, 1); assert.match(s.turns()[0].content.text, notAttached); assert.equal(s.turns()[0].attachments, undefined);
+    assert.equal(s.ledger.job('job_one')!.turns, 1); assert.equal(s.blobs.length, 0);
+    assert.equal(s.sends.length, 0); // Nothing starts on the way out.
+    assert.deepEqual(s.statuses().map(x => x.state), how === 'stop' ? [] : [how === 'cancel' ? 'cancelled' : 'succeeded']);
+    s.others[0].leave(); assert.equal(next().open, true); await tick(); assert.equal(s.turns().length, 1);
+  });
+}
+test('a settle that fails behind the end of a wait does not repeat the turn, and the session goes on', async t => {
+  const s = await waitingUpload(t), settle = s.handle.settle.bind(s.handle); await s.emit(s.event('long'));
+  s.handle.settle = async () => { throw new Error('backend unreachable'); };
+  await assert.rejects(s.lane.settle('requested', 'settled')); await tick(); assert.equal(s.turns().length, 1);
+  await s.emit(finished('next')); assert.equal(s.turns().length, 2); assert.equal(s.ledger.job('job_one')!.turns, 2);
+  s.handle.settle = settle; await s.lane.settle('requested', 'settled'); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+});
+test('a turn that cannot be recorded when its long text gets its place gives the place back, and is tried again', async t => {
+  const s = await waitingUpload(t), record = s.ledger.recordTurn, inputs = s.ledger.inputs; let fail = true;
+  s.ledger.recordTurn = (...args) => { if (fail) throw new Error('disk full'); return record(...args); };
+  await s.emit(s.event('long')); s.others[0].leave(); await tick(); assert.deepEqual(s.turns(), []);
+  const next = s.deps.uploads.enter(); assert.equal(next.open, true); s.clock.advance(1000); await tick(); assert.deepEqual(s.turns(), []);
+  // The ledger can also fail before the turn is looked at.
+  s.ledger.inputs = (...args) => { if (fail) throw new Error('disk full'); return inputs(...args); };
+  next.leave(); await tick(); assert.equal(s.deps.uploads.enter().open, true);
+  fail = false; s.others[1].leave(); s.clock.advance(60_000); await tick(); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments!.length, 1);
+});
+test('a wrap-up turn whose long text waits gives its summary to the settle that ends the wait', async t => {
+  const s = await waitingUpload(t, { input: { idle: { wrapup_turn: true } } });
+  await s.lane.settle('wrapup', 'idle_wrapup'); assert.equal(s.sends.length, 1);
+  await s.emit(s.event('wrap-up')); assert.deepEqual(s.statuses(), []);
+  await s.lane.settle('wrapup', 'deadline');
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended, (x.output as Record<string, unknown>).summary]), [['succeeded', 'deadline', 'x'.repeat(4096)]]);
+});
 test('launch.consumed over 100 ids is capped with launch.consumed_truncated',async t=>{
   const s=await setup(t);const ids=Array.from({length:103},(_,i)=>`msg_${i}`);const r=turnReply(s.job,1,finished(),ids,redactText).req;assert.deepEqual(r.metadata!['launch.consumed'],ids.slice(0,100));assert.equal(r.metadata!['launch.consumed_truncated'],3);
 });

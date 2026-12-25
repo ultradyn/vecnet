@@ -22,6 +22,7 @@ import { reattachAll, retryPending } from '../../src/reattach.ts';
 import { sweep } from '../../src/sweep.ts';
 import { createParentBridge } from '../../src/parent-bridge.ts';
 import { createLane } from '../../src/session.ts';
+import { createUploadGate } from '../../src/uploads.ts';
 import { parseQuestion } from '../../src/contract/metadata.ts';
 import { routeApproval } from '../../src/policy.ts';
 import type { Directory } from '../../src/directory.ts';
@@ -329,8 +330,8 @@ test('history hydrates final answers and consumed deliveries in chronological or
   f.daemon.setPageSize(1);
   const rows = await take(handle, 2);
   assert.deepEqual(rows.map(row => row.event), [
-    { type: 'turn_finished', turnId: first.id, at: new Date(1794096000000).toISOString(), outcome: 'completed', finalText: 'initial answer', consumed: [] },
-    { type: 'turn_finished', turnId: sent.turnId, at: new Date(1794096000000).toISOString(), outcome: 'completed', finalText: 'final one\nfinal two', consumed: ['delivery-1', 'delivery-2'] },
+    { type: 'turn_finished', turnId: first.id, at: new Date(1794096000000).toISOString(), outcome: 'completed', textBytes: 14, finalText: 'initial answer', consumed: [] },
+    { type: 'turn_finished', turnId: sent.turnId, at: new Date(1794096000000).toISOString(), outcome: 'completed', textBytes: 19, finalText: 'final one\nfinal two', consumed: ['delivery-1', 'delivery-2'] },
   ]);
   assert.ok(f.methods('thread/turns/list').some(r => r.params.cursor === 'native-page:1'));
   assert.ok(f.methods('thread/turns/list').every(r => r.params.itemsView === 'full' || r.params.limit <= 5));
@@ -894,7 +895,7 @@ test('an input lost with the connection is delivered by the real lane, and the n
     ledger: h.deps.ledger, outbox: createOutbox({ ledger: h.deps.ledger, clock: f.clock, log: f.log, hub: { async send() { throw new Error('no real hub'); }, async receipt() {} } }),
     jobs: h.deps.jobs, clock: f.clock, log: f.log, self: 'peer_launcher', caps: await h.backend().capabilities(),
     dir: { name: id => id, isOperator: () => false, operatorPeerId: () => undefined },
-    hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } },
+    hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } }, uploads: createUploadGate(),
     async deliver() { return { pushed: false }; }, onActivity() {}, onEnded() {},
   });
   try {
@@ -1203,7 +1204,7 @@ for (const timing of ['history-during-send', 'history-after-send'] as const) {
         hub: { async send() { throw new Error('no real hub'); }, async receipt() {} } }),
       jobs: h.deps.jobs, clock: f.clock, log: f.log, self: 'peer_launcher', caps: await h.backend().capabilities(),
       dir: { name: id => id, isOperator: () => false, operatorPeerId: () => undefined },
-      hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } },
+      hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } }, uploads: createUploadGate(),
       async deliver() { return { pushed: false }; }, onActivity() {}, onEnded() {},
     });
     h.deps.beforeRecordRef = () => { throw new Error('pre-record process death'); };
