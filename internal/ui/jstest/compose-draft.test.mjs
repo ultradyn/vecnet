@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { El } from './activity-dom-fixture.mjs';
-import { forgetDrafts, mount } from '../static/compose.js';
+import { forgetDrafts, mount, unsent } from '../static/compose.js';
 
 // The real New message form over a small DOM: what survives a send that fails
 // after the operator has left the page.
@@ -24,7 +24,8 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
 function setup(t) {
   const previous = globalThis.document;
   globalThis.document = doc;
-  t.after(() => { forgetDrafts(); globalThis.document = previous; });
+  const mounted = new Set();
+  t.after(() => { mounted.forEach(leave => leave()); forgetDrafts(); globalThis.document = previous; });
   const sends = [], toasts = [], ctx = {
     api: { send: body => new Promise((resolve, reject) => sends.push({ body, resolve, reject })), upload: () => new Promise(() => {}) },
     store: { hubNow: () => 0, invalidate() {} },
@@ -34,7 +35,8 @@ function setup(t) {
   };
   // open mounts the form as the router does; the returned object drives it.
   const open = () => {
-    const root = new FormEl('main'), leave = mount(root, ctx);
+    const root = new FormEl('main'), off = mount(root, ctx), leave = () => { mounted.delete(leave); off(); };
+    mounted.add(leave);
     const title = root.querySelector('#c-title'), text = root.querySelector('#c-text');
     return {
       leave, title, text, search: root.querySelector('#c-search'),
@@ -186,4 +188,36 @@ test('a form that only has a file attached is not filled', async t => {
   assert.deepEqual(next.shown(), ['', '', 0]);
   next.leave();
   assert.deepEqual(open().shown(), ['Plan', 'Body', 1]);
+});
+
+test('unsent tells of text, a file, a send in flight and a kept draft, not of a sent message', async t => {
+  const { sends, open, compose } = setup(t);
+  assert.equal(unsent(), false);
+  const empty = open();
+  empty.pick();
+  assert.equal(unsent(), false, 'recipient picks alone are not a draft');
+  empty.attach('a.txt');
+  assert.equal(unsent(), true);
+  empty.leave();
+  assert.equal(unsent(), false, 'a file is not kept');
+  const first = compose('Plan', 'Body');
+  assert.equal(unsent(), true);
+  first.leave();
+  assert.equal(unsent(), true, 'the kept draft');
+  const back = open();
+  back.send();
+  assert.equal(unsent(), true, 'in flight');
+  sends[0].resolve({ thread_id: 'thr_1' });
+  await settle();
+  assert.equal(unsent(), false);
+  back.leave();
+  const late = compose('Plan', 'Body');
+  late.send();
+  late.leave();
+  assert.equal(unsent(), true, 'in flight after the form was left');
+  sends[1].reject(refusal(503, 'unavailable'));
+  await settle();
+  assert.equal(unsent(), true, 'the refused send waits for the next form');
+  forgetDrafts();
+  assert.equal(unsent(), false);
 });

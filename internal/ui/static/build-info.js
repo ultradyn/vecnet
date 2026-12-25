@@ -40,7 +40,7 @@ const buildOf = info => info.version + ' ' + info.commit;
 // knows it; otherwise it is the first one read, which onLoaded is told.
 export function createBuildInfo(root, { reload, loaded = '', onLoaded = () => {}, fetch = globalThis.fetch.bind(globalThis), now = Date.now }) {
   const line = h('div');
-  const button = h('button', { type: 'button', class: 'btn', text: 'Reload to use the new version', title: 'A reply or message you have not sent is lost', onclick: () => reload() });
+  const button = h('button', { type: 'button', class: 'btn', text: 'Reload to use the new version', onclick: () => reload() });
   let info = null, reading = false, again = false;
   const draw = () => setText(line, buildInfoLine(info, now()));
   async function read() {

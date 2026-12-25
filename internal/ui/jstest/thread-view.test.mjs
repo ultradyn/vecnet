@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createStore, DELIVERY_STATE } from '../static/store.js';
 import { createAvatarCache } from '../static/avatar-model.js';
 import { mountAside } from '../static/thread-aside.js';
-import { forgetDrafts, mount } from '../static/thread.js';
+import { forgetDrafts, mount, unsent } from '../static/thread.js';
 import { El, installDom } from './thread-dom-fixture.mjs';
 
 const ME = 'usr_op', A = 'peer_a', B = 'peer_b', THREAD = 'thr_1', TAG = 'thread:' + THREAD;
@@ -1432,4 +1432,37 @@ test('a thread that grows past 10,000 messages while open is cut there, as a rel
   await v.say(arrival(line(10002)));
   assert.equal(v.list.children.length, 10001);
   assert.match(cutNote(v), /10,000 of 10,002 messages/);
+});
+
+test('unsent tells of text, a file, a reply in flight and a kept one, not of a sent reply', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  assert.equal(unsent(), false);
+  first.write('  ');
+  assert.equal(unsent(), false, 'blank text is not a reply');
+  first.write('a reply');
+  assert.equal(unsent(), true);
+  first.leave();
+  assert.equal(unsent(), true, 'the kept draft');
+  const back = await open();
+  assert.equal(back.text(), 'a reply');
+  back.send();
+  back.leave();
+  assert.equal(unsent(), true, 'in flight after the view closed');
+  sends[0].resolve({ message_id: 'msg_9' });
+  await settle();
+  assert.equal(unsent(), false);
+  const late = await open();
+  late.write('another');
+  late.send();
+  late.leave();
+  sends[1].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(unsent(), true, 'the refused reply waits for its thread');
+  forgetDrafts();
+  assert.equal(unsent(), false);
+  const file = await open();
+  file.attach('a.txt');
+  assert.equal(unsent(), true, 'a file');
+  file.leave();
+  assert.equal(unsent(), false, 'a file is not kept');
 });

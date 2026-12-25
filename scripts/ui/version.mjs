@@ -1,6 +1,6 @@
 // A hub that comes back as another version: the sidebar foot names it and
 // offers a reload, which the page never does by itself and which asks about
-// unsaved settings. Also after Back, which runs the scripts the browser kept.
+// an unsent message and unsaved settings. Also after Back, which runs the scripts the browser kept.
 import { assert, cleanBuild, withDemo } from './lib.mjs';
 
 try {
@@ -36,14 +36,29 @@ try {
     await offer.waitFor();
     assert(await same(), 'the page reloaded by itself');
 
+    const asked = [];
+    let answer = false;
+    page.on('dialog', d => { asked.push(d.type()); return answer ? d.accept() : d.dismiss(); });
+
+    // A message that is not sent, also once its page was left: staying keeps it.
+    await page.evaluate(() => { location.hash = '#new'; });
+    await page.locator('#c-text').fill('not sent yet');
+    await offer.click();
+    await page.evaluate(() => { location.hash = '#threads'; });
+    await page.locator('#c-text').waitFor({ state: 'detached' });
+    await offer.click();
+    assert(asked.join() === 'confirm,confirm' && await same(), `reload over an unsent message asked: ${asked}`);
+    await page.evaluate(() => { location.hash = '#new'; });
+    await page.locator('#c-text').waitFor();
+    assert(await page.locator('#c-text').inputValue() === 'not sent yet', 'the unsent message is gone');
+    await page.locator('#c-text').fill('');
+    asked.length = 0;
+
     // Unsaved settings: staying keeps them, leaving asks once.
     await page.evaluate(() => { location.hash = '#settings'; });
     const toggle = page.locator('#view button[role="switch"]:not(:disabled)').first();
     await toggle.waitFor();
     await quiet();
-    const asked = [];
-    let answer = false;
-    page.on('dialog', d => { asked.push(d.type()); return answer ? d.accept() : d.dismiss(); });
     await toggle.click();
     await offer.click();
     assert(asked.join() === 'confirm' && await same(), `reload over unsaved settings asked: ${asked}`);
@@ -66,5 +81,5 @@ try {
     await foot.filter({ hasText: 'vecnet 1.2.0' }).waitFor();
     assert(await offer.count() === 0, 'a reload after Back still offers one');
   });
-  console.log('Version passed: an announced restart into another version is named and offers a reload, never by itself; unsaved settings are asked about once; Back after an update offers it too');
+  console.log('Version passed: an announced restart into another version is named and offers a reload, never by itself; an unsent message and unsaved settings are asked about once; Back after an update offers it too');
 } finally { await cleanBuild(); }

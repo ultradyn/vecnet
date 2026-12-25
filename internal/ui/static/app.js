@@ -469,9 +469,9 @@ $('login-form').addEventListener('submit', e => {
   if (secret) signIn(secret);
 });
 // leaving reports whether unsaved work may be dropped: true when there is
-// none, or the operator agrees to lose it.
-function leaving(s) {
-  const msg = s && s.leaveGuard ? s.leaveGuard() : '';
+// none, or the operator agrees to lose it. more names what else is lost.
+function leaving(s, more = '') {
+  const msg = [s && s.leaveGuard ? s.leaveGuard() : '', more].filter(Boolean).join('\n\n');
   return !msg || window.confirm(msg);
 }
 $('signout').addEventListener('click', () => { if (leaving(session)) signOut(''); });
@@ -525,7 +525,7 @@ const buildInfo = createBuildInfo($('build-info'), {
   loaded: (wentBack && readLocal(BUILD_KEY)) || '',
   onLoaded: build => writeLocal(BUILD_KEY, build),
   // close() lets go of unsaved settings, or the browser would ask once more.
-  reload: () => { if (leaving(session)) { if (session) session.close(); location.reload(); } },
+  reload: () => { if (leaving(session, compose.unsent() || thread.unsent() ? 'Reload? A message or reply that you have not sent will be lost.' : '')) { if (session) session.close(); location.reload(); } },
 });
 
 const stored = readLocal(SECRET_KEY);

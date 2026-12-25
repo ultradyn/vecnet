@@ -2,9 +2,10 @@
 import { deadline, retryDelay, SHOWN, waitFor } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
-// Seconds: a poll's wait, and how long past it the answer may take. The hub gives
-// itself 30 to write one (PROTOCOL §20.3), and only after that is it lost.
-const WAIT = 25, LATE = 35;
+// Seconds: a poll's wait, and how long it may take in all, as other calls may
+// (api.js). That holds the queue for a connection and a slow line as well: a poll
+// given up while its answer is on the way starts over, on a slow line for ever.
+const WAIT = 25, LIMIT = 75;
 const HIDDEN_MS = 45000; // between the polls of a hidden tab
 const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
 const BACKLOG_PAGES = 20; // read before what they touched is shown and acked
@@ -331,7 +332,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         // status 0, which the catch below takes for an outage. One that ends
         // because the tab was hidden is not.
         const query = first ? { wait: 0 } : { after, wait: batch.size || tab.hidden() ? 0 : WAIT };
-        const limit = deadline((query.wait + LATE) * 1000, signal);
+        const limit = deadline(LIMIT * 1000, signal);
         let page, hid = false;
         const off = tab.onChange(() => { if (query.wait && tab.hidden()) { hid = true; limit.stop(); } });
         try {
