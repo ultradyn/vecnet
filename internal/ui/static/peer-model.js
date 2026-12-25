@@ -253,6 +253,11 @@ export function routeSetup(facts, routes) {
 // show which one is in use. instead is whose verified route takes over if this
 // one is removed: 'older' or 'newer' of the peer's own, 'principal' or ''.
 //
+// The hub then takes the oldest verified one of its own if it had recorded this
+// one for the peer, and else the oldest of its own, verified or not. The list
+// does not say whether it had, so a newer one counts only when it is next in line,
+// where both rules lead to it.
+//
 // A hub before used_by does not name the one in use. There, a new route of the
 // peer's own takes over at once, and removing one puts back the oldest verified
 // one of its own, else the oldest of its own, else its principal's; one that the
@@ -268,7 +273,8 @@ export function unverifiedRoute(facts, routes) {
   if (used?.verified) return null;
   if (!route || route.verified) return own.some(r => !r.verified) ? { route: null, sure: false, instead: '' } : null;
   const next = own.find(r => r !== route && r.verified), inherited = routes.filter(r => r.via !== 'peer');
-  const instead = route.via !== 'peer' ? '' : next ? (own.indexOf(next) < own.indexOf(route) ? 'older' : 'newer')
+  const ahead = own.indexOf(next) - own.indexOf(route);
+  const instead = route.via !== 'peer' ? '' : next ? (ahead < 0 ? 'older' : ahead === 1 ? 'newer' : '')
     : own.length === 1 && inherited[0]?.verified ? 'principal' : '';
   return { route, sure: !!used || routes.length === 1, instead };
 }

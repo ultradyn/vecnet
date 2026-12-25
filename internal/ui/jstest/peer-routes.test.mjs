@@ -88,6 +88,13 @@ test('unverifiedRoute: the route that the hub names is the one in use', () => {
   // b was in use, then c added and removed: back on a, which is verified.
   assert.equal(of([row('a', true, me), row('b', false)]), null);
   assert.deepEqual(of([row('a', true), row('b', false, me)]), ['b', true, 'older']);
+  // a, b, c and d added, d removed while none was verified, then c verified: the hub
+  // is on a without having recorded it, so without a it takes b. Had it recorded a,
+  // it would take c, and the list does not tell the two apart.
+  assert.deepEqual(of([row('a', false, me), row('b', false), row('c', true)]), ['a', true, '']);
+  // Any but the oldest is in use only as recorded, so the oldest verified one takes over.
+  assert.deepEqual(of([row('a', false), row('b', false, me), row('c', true)]), ['b', true, 'newer']);
+  assert.deepEqual(of([row('a', false), row('b', true), row('c', false, me), row('d', true)]), ['c', true, 'older']);
   // Of its principal's, too; that one is not for this peer's page to remove.
   assert.deepEqual(of([row('p', false, me, 'prn_A'), row('q', true, null, 'prn_A')]), ['p', true, '']);
   assert.deepEqual(of([row('p', false, me, 'prn_A'), row('a', true)]), ['p', true, '']);
