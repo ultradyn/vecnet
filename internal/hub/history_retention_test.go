@@ -260,7 +260,7 @@ func TestHistoryRetentionStatusNeedsNoWriteLock(t *testing.T) {
 }
 
 func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
-	for _, kind := range []string{"reference_event", "inline_event", "queued", "held", "dispatching", "outbox", "parked", "exhausted", "job", "approval", "reaction_wake", "legacy_snapshot", "durable_blob"} {
+	for _, kind := range []string{"reference_event", "inline_event", "queued", "pushed", "dead_letter", "held", "dispatching", "outbox", "parked", "exhausted", "job", "approval", "reaction_wake", "legacy_snapshot", "durable_blob"} {
 		t.Run(kind, func(t *testing.T) {
 			e := historyEnv(t, func(c *hub.Config) { c.DeliveryReferences = kind != "inline_event" })
 			_, as := historyPeer(t, e, "a")
@@ -276,8 +276,8 @@ func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
 				historyExec(t, e, `UPDATE deliveries SET state='accepted' WHERE msg_id=?`, m.MessageID)
 			}
 			switch kind {
-			case "queued":
-				historyExec(t, e, `UPDATE deliveries SET state='queued' WHERE msg_id=?`, m.MessageID)
+			case "queued", "pushed", "dead_letter":
+				historyExec(t, e, `UPDATE deliveries SET state=? WHERE msg_id=?`, kind, m.MessageID)
 			case "held":
 				historyExec(t, e, `UPDATE deliveries SET state='queued',held=1 WHERE msg_id=?`, m.MessageID)
 			case "dispatching":
