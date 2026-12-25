@@ -7,6 +7,7 @@ import type { RecoveryHarness } from './codex-engine-harness.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
 import { CodexRpcError } from '../src/codex/rpc.ts';
 import type { CodexRpc } from '../src/codex/rpc.ts';
+import { ownerOf } from '../src/codex/ownership.ts';
 
 const skip = process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts';
 const day = 24 * hour, second = 1000;
@@ -234,7 +235,7 @@ test('a damaged record or an impossible time does not stop the reports', { skip 
   const h = await harness(t, { status: active });
   await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded'); await h.engine.stop();
   const key = h.kv.keys('failed_turn:')[0], saved = JSON.parse(h.kv.get(key)!);
-  assert.deepEqual(Object.keys(saved).sort(), ['retryAt', 'step', 'turnId'], 'no error text and no kind is kept');
+  assert.deepEqual(Object.keys(saved).sort(), ['retryAt', 'since', 'step', 'turnId'], 'no error text and no kind is kept');
   for (const bad of ['{', 'null', '[]', JSON.stringify({ ...saved, step: -1 }), JSON.stringify({ ...saved, retryAt: 1e300 }), JSON.stringify({ ...saved, key: 7 })]) {
     h.kv.set(key, bad); await h.restart();
     const live = h.engine.liveness() as any;
@@ -341,4 +342,103 @@ for (const last of ['interrupted', 'completed'] as const) test(`an error that hi
   assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
   await h.restart(); await h.tick(minute); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
   h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a newer turn ends it');
+});
+
+// A message that Codex has recorded in a turn is settled, also when that turn fails.
+// So these turns bring no message again. They only ask for an answer.
+const newest = (h: RecoveryHarness) => h.sends().at(-1)!.params as any;
+const carried = (h: RecoveryHarness) => h.sends().flatMap(r => Object.keys((r.params as any).additionalContext ?? {}));
+function asks(h: RecoveryHarness) {
+  assert.deepEqual(Object.keys(newest(h)).sort(), ['clientUserMessageId', 'input', 'threadId'], 'no context, and no override');
+  assert.match(newest(h).input[0].text, /^vecnet: the last turn ended with an error .* above in this thread\. .* run vecnet --net test --as peer inbox\.$/);
+}
+async function wokenThenFails(h: RecoveryHarness, info: unknown, limits?: unknown) {
+  await queue(h); await eventually(() => starts(h) === 1); await fail(h, info, limits); assert.deepEqual(h.rows(), [], 'the message is settled');
+}
+const later = (h: RecoveryHarness, minutes: number) => h.clock.now() + minutes * minute;
+
+test('one wake whose own turn hits a limit gets one more turn, at the reset', { skip }, async t => {
+  const h = await harness(t), reset = inHours(h, 3); await wokenThenFails(h, 'usageLimitExceeded', { primary: window(100, reset) });
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', reset));
+  await startsAt(h, reset, 'the turn at the reset'); asks(h); await idle(h); await h.tick(day);
+  assert.equal(starts(h), 2); assert.equal(carried(h).length, 1, 'the message goes out once'); assert.equal(new Set(ids(h)).size, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('one wake whose turns keep failing follows the delays, until one ends well', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded');
+  for (const minutes of [1, 5, 15, 30, 60, 60]) { await startsAt(h, later(h, minutes), `turn after ${minutes} minutes`); asks(h); await fail(h, 'serverOverloaded'); }
+  await startsAt(h, later(h, 60), 'the last one'); await idle(h); await h.tick(day); assert.equal(starts(h), 8); assert.equal(carried(h).length, 1);
+});
+
+test('a restart between the failure and the next turn changes nothing', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); const first = Date.parse((h.engine.liveness() as any).retry_at); await h.restart();
+  await startsAt(h, first, 'after one restart'); asks(h); await fail(h, 'serverOverloaded'); const at = Date.parse((h.engine.liveness() as any).retry_at);
+  assert.ok(at - h.clock.now() > 4 * minute); await h.restart(); await startsAt(h, at, 'after the second delay'); asks(h);
+});
+
+for (const arrived of [true, false]) test(`a turn whose answer is lost uses its delay (${arrived ? 'it ran' : 'it never ran'})`, { skip }, async t => {
+  let n = 0;
+  const lose = (rpc: CodexRpc) => { rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); };
+  const h = await harness(t, { wrap: wrapped({ before: (m, _p, rpc) => { if (m === 'turn/start' && ++n === 2 && !arrived) lose(rpc); }, after: (m, _r, rpc) => { if (m === 'turn/start' && n === 2 && arrived) lose(rpc); } }) });
+  await wokenThenFails(h, 'serverOverloaded'); const failedAt = h.clock.now();
+  await h.tick(minute); await eventually(() => n === 2); await h.tick(2 * second); await eventually(() => h.engine.state() === 'ready'); await h.sync();
+  if (arrived) await fail(h, 'serverOverloaded');
+  const at = Date.parse((h.engine.liveness() as any).retry_at); assert.ok(at - failedAt > 5 * minute && at - failedAt < 7 * minute);
+  await startsAt(h, at, 'the turn after the second delay'); asks(h); assert.equal(n, 3); assert.deepEqual(h.rows(), []);
+});
+
+test('a turn of a person ends it, and their own failed turn is not repeated', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded');
+  h.fake.personTurn(threadId); await h.sync(); await idle(h); await h.tick(2 * hour); assert.equal(starts(h), 1);
+  h.fake.personTurn(threadId); await h.sync(); await fail(h, 'serverOverloaded'); await h.tick(day); assert.equal(starts(h), 1);
+  await queue(h); await eventually(() => starts(h) === 2, 'a message still brings a turn'); assert.equal(carried(h).length, 2);
+});
+
+test('a message that was steered into the failed turn is asked for as well', { skip }, async t => {
+  const h = await harness(t, { status: active }); await queue(h); await eventually(() => h.sends().length === 1); await fail(h, 'serverOverloaded');
+  await startsAt(h, later(h, 1), 'the turn after the first delay'); asks(h);
+});
+
+for (const [name, info] of [['a refusal', 'cyberPolicy'], ['a limit without a known reset', 'usageLimitExceeded'], ['an unnamed error', undefined]] as const) test(`${name} ends it`, { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await startsAt(h, later(h, 1), 'the first'); await fail(h, info); await h.tick(day);
+  assert.equal(starts(h), 2); assert.deepEqual(h.engine.liveness(), failed(info));
+  const other = await harness(t); await wokenThenFails(other, info); await other.tick(day); assert.equal(starts(other), 1, 'and never begins it');
+});
+
+test('messages that wait at the due time are what this turn brings', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); const at = later(h, 1); await queue(h, 'wake_idle'); await startsAt(h, at, 'the turn after the first delay');
+  assert.equal(Object.keys(newest(h).additionalContext).length, 1); await fail(h, 'serverOverloaded'); await startsAt(h, later(h, 5), 'the next'); asks(h); assert.equal(carried(h).length, 2);
+});
+
+test('it ends 24 hours after the first failure, and a new message still goes out', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); const from = h.clock.now(); let at = from;
+  while (h.clock.now() < from + 2 * day) { const n = starts(h); await h.tick(5 * minute); if (starts(h) > n) { at = h.clock.now(); await fail(h, 'serverOverloaded'); } }
+  assert.ok(at - from > 22 * hour && at - from <= day + 5 * minute, `the last after ${(at - from) / hour} hours`); assert.deepEqual(h.engine.liveness(), { live: true });
+  const n = starts(h); await queue(h); await eventually(() => starts(h) === n + 1); assert.equal(carried(h).length, 2);
+  await fail(h, 'serverOverloaded'); await startsAt(h, later(h, 60), 'its own failed turn is followed up too'); asks(h);
+});
+
+for (const [name, meanwhile] of [['an owner that is no longer verified', h => writeFileSync(h.plan.trace + '.beside', JSON.stringify({ verifyFailure: true }))],
+  ['a refusal that comes and goes', h => { h.fake.personTurn(threadId); h.fake.interruptTurn(threadId, 'tooManyDenials'); }]] as [string, (h: RecoveryHarness) => void][]) test(`${name} during the claim stops this turn too`, { skip }, async t => {
+  let ended = 0;
+  const h = await harness(t, { wrap: wrapped({ notice: m => { if (m === 'turn/completed') ended++; } }) }); await wokenThenFails(h, 'serverOverloaded');
+  const gate = join(dirname(h.binding.configPath!), 'gate'), claims = () => h.records().filter(r => r.hookClaimed).length; h.plan.hookGate = gate; h.save();
+  await h.tick(30 * second); const before = claims(), done = ended; h.clock.advance(31 * second); await eventually(() => claims() > before, 'the claim runs');
+  meanwhile(h); const refused = name.startsWith('a refusal'); if (refused) await eventually(() => ended > done); writeFileSync(gate, 'open');
+  for (const ms of [second, minute, hour]) await h.tick(ms);
+  assert.equal(starts(h), 1); assert.deepEqual(h.engine.liveness(), refused ? failed('tooManyDenials') : { live: false, reason: 'identity_unverified' });
+  if (refused) return;
+  writeFileSync(h.plan.trace + '.beside', '{}'); await h.tick(minute); await h.tick(16 * second); await eventually(() => starts(h) === 2, 'the delay was not used'); asks(h);
+});
+
+test('a ledger that fails at the due time does not end the tries', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); const { set } = h.kv; let failures = 0;
+  h.kv.set = (key, value) => { if (key.startsWith('failed_turn:') && failures < 2) { failures++; throw new Error('disk full'); } set(key, value); };
+  await h.tick(minute); for (let i = 0; i < 4; i++) await h.tick(5 * second);
+  assert.equal(failures, 2); await eventually(() => starts(h) === 2, 'the turn follows once the delay is recorded'); asks(h); await h.tick(4 * minute); assert.equal(starts(h), 2);
+});
+
+test('messages of an earlier binding of the thread are not asked for', { skip }, async t => {
+  const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); await h.engine.stop();
+  h.binding.generation = 'b'.repeat(32); h.plan.owner = ownerOf(h.binding); await h.restart(); await h.tick(day); assert.equal(starts(h), 1);
 });

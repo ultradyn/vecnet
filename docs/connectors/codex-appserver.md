@@ -64,25 +64,31 @@ another turn starts. The status is then `system_error`, and `codex status` shows
 error kind and the next try. A hub that does not know `system_error` is told
 `not_loaded` instead.
 
-If messages wait, the connector starts a turn itself only after an error that is
-known to be temporary. It reads the kind from the failed turn's `codexErrorInfo`,
-never from the error text:
+If messages wait, or if the failed turn had messages from vecnet, the connector starts
+a turn itself, but only after an error that is known to be temporary. It reads the kind
+from the failed turn's `codexErrorInfo`, never from the error text:
 
 | Error kind | Next try |
 |---|---|
 | `serverOverloaded` | After 1, 5, 15, 30 and then every 60 minutes |
 | `responseStreamDisconnected`, `responseStreamConnectionFailed` without an HTTP status or with 5xx | The same |
-| `httpConnectionFailed` with 5xx | The same |
-| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named that time, but not before the delay above |
-| Everything else, such as a policy refusal, `other` or no kind | Never: a person must start a turn in the thread |
+| `httpConnectionFailed` with 5xx (without a status it can also be a refused access) | The same |
+| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named a time within 35 days, but not before the delay above |
+| Everything else, such as a policy refusal, `other`, no kind, or `httpConnectionFailed` without a status | Never: a person must start a turn in the thread |
 
-Each delay allows one wake. The delays start again after a turn that a person starts
+Each delay allows one turn. The delays start again after a turn that a person starts
 or that ends well. The connector remembers them across a restart, and a failed turn
 still counts after Codex has loaded the thread again. Codex reports some lost
 connections as `other`, which it also uses for refusals, so those wait for a person.
 With `--idle-dormant` the wait does not count as activity: a try that would come after
 the dormant time is not made, and the status names no next try.
-Messages that Codex had already recorded in the failed turn are not sent again.
+
+Messages that Codex had already recorded in the failed turn are not sent again. If no
+other message waits when the next try is due, the turn carries none: its text says that
+the last turn ended with an error, that the messages are above in the thread, and how to
+list the inbox. The failed turn of a person that had no message from vecnet is not
+followed up. These turns end with the first turn that ends well, and at most 24 hours
+after the first failure. Then the thread waits for a new message or a person.
 
 ### Hub errors and identity changes
 

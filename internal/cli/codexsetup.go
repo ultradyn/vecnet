@@ -331,7 +331,7 @@ func codexFailedTurn(kind, retryAt string) string {
 		text = " (" + kind + ")"
 	}
 	if at, err := time.Parse(time.RFC3339, retryAt); err == nil {
-		return text + "; vecnet tries again at " + at.UTC().Format(time.RFC3339) + " if messages wait"
+		return text + "; vecnet tries again at " + at.UTC().Format(time.RFC3339) + " if messages wait or got no answer"
 	}
 	return text + "; waiting messages stay queued until someone starts a turn in the thread"
 }
