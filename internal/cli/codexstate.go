@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -51,7 +53,7 @@ func validateCodexStateJSON(raw []byte) error {
 
 // Sync the private temporary inode before replacing the previous snapshot,
 // then sync the rename before acknowledging a claim, ownership transfer, or send.
-// Sync ancestors too because the state directory may have just been created.
+// The first write syncs the ancestors too: the state directory may be new.
 func writeCodexDurable(path string, raw []byte) error {
 	dir := filepath.Dir(path)
 	if err := platform.MkdirAll(dir, 0700); err != nil {
@@ -82,26 +84,58 @@ func writeCodexDurable(path string, raw []byte) error {
 	return syncCodexDirectories(dir)
 }
 
+// Tests replace it.
+var syncStateDir = platform.SyncDir
+
+// syncedChains holds the directories whose parents this process has synced. It
+// goes by identity, not by path: the parent of a directory that was made anew at
+// the same path may not hold its name yet.
+var syncedChains struct {
+	sync.Mutex
+	dirs []os.FileInfo
+}
+
+// syncCodexDirectories syncs dir, and on the first success for dir in this
+// process also every directory above it.
 func syncCodexDirectories(dir string) error {
-	for {
-		f, err := os.Open(dir)
-		if err != nil {
+	self, err := syncDirectoryAt(dir)
+	if err != nil {
+		return err
+	}
+	same := func(done os.FileInfo) bool { return os.SameFile(done, self) }
+	syncedChains.Lock()
+	done := slices.ContainsFunc(syncedChains.dirs, same)
+	syncedChains.Unlock()
+	if done {
+		return nil
+	}
+	for parent := filepath.Dir(dir); parent != dir; parent = filepath.Dir(dir) {
+		if _, err := syncDirectoryAt(parent); err != nil {
 			return err
-		}
-		err = platform.SyncDir(f)
-		closeErr := f.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return nil
 		}
 		dir = parent
 	}
+	syncedChains.Lock()
+	defer syncedChains.Unlock()
+	if !slices.ContainsFunc(syncedChains.dirs, same) {
+		syncedChains.dirs = append(syncedChains.dirs, self)
+	}
+	return nil
+}
+
+func syncDirectoryAt(dir string) (os.FileInfo, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil {
+		err = syncStateDir(f)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return info, err
 }
 
 func removeCodexPending(path string) error {

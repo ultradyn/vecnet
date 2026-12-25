@@ -2,9 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 func TestCodexStrictStateRefusesAmbiguousClaims(t *testing.T) {
@@ -121,4 +125,62 @@ func TestCodexDurableWriteCleansUpFailedRename(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != "state.json" || !entries[0].IsDir() {
 		t.Fatalf("failed replacement changed destination or left temporary file: %v %v", entries, err)
 	}
+}
+
+// The directories above a state file are synced once, because they may be new;
+// after that each write syncs only the directory that holds the file.
+func TestCodexDurableWriteSyncsAncestorsOnce(t *testing.T) {
+	var synced []string
+	var fail string
+	t.Cleanup(func() { syncStateDir = platform.SyncDir })
+	syncStateDir = func(f *os.File) error {
+		synced = append(synced, f.Name())
+		if f.Name() == fail {
+			return errors.New("sync failed")
+		}
+		return nil
+	}
+	chain := func(dir string) (all []string) {
+		for {
+			all = append(all, dir)
+			if parent := filepath.Dir(dir); parent != dir {
+				dir = parent
+				continue
+			}
+			return all
+		}
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "config", "state")
+	other := filepath.Join(root, "other")
+	write := func(when, dir, name string, want []string) {
+		t.Helper()
+		synced = nil
+		err := writeCodexDurable(filepath.Join(dir, name), []byte("new"))
+		if (err != nil) != (fail != "") {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if !slices.Equal(synced, want) {
+			t.Fatalf("%s: synced %q, want %q", when, synced, want)
+		}
+	}
+	fail = root
+	write("a parent fails", dir, "p.json", []string{dir, filepath.Dir(dir), root})
+	fail = ""
+	write("after the failure", dir, "p.json", chain(dir))
+	write("again", dir, "p.json", []string{dir})
+	write("another file", dir, "q.json", []string{dir})
+	write("another directory", other, "p.json", chain(other))
+	fail = dir
+	write("the directory fails", dir, "p.json", []string{dir})
+	fail = ""
+	synced = nil
+	if err := removeCodexPending(filepath.Join(dir, "q.json")); err != nil || !slices.Equal(synced, []string{dir}) {
+		t.Fatalf("removal: synced %q, %v", synced, err)
+	}
+	// The same path, but a new directory that its parent may not name yet.
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	write("a new directory at the path", dir, "p.json", chain(dir))
 }
