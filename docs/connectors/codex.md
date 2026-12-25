@@ -88,9 +88,11 @@ Such a copy schedules no maintenance for them. `vecnet repair` installs the vers
 run it with, whatever is installed. Run it after a deliberate rollback, for example
 `npm install -g vecnet@OLDER_VERSION`, and when you change between development
 builds and releases. `vecnet repair --status` says when the CLI in use may not replace
-the installed runtime, and names hooks and launchers that automatic maintenance left to
-another build. CLI versions from before this rule do not follow it: one ordinary command
-with such a copy can still replace a newer runtime and hooks, so remove old copies.
+the installed runtime. It names the hooks and launchers that the last automatic
+maintenance left to another build, unless that maintenance failed. If everything
+registered belongs to another build, no maintenance runs and it names none. CLI versions
+from before this rule do not follow it: one ordinary command with such a copy can still
+replace a newer runtime and hooks, so remove old copies.
 
 A hook file that several projects registered, such as the user-level one, stays if any
 of them records an installation that the CLI in use may not replace. Records of hooks
@@ -98,7 +100,9 @@ that were replaced since do not count, as long as another record matches the fil
 is now. When all projects that registered the file are deleted, a newer release still
 updates it if every record names an older release. Hooks with no recorded version are
 taken over by releases only. That can be an older release, because nothing says which
-version wrote them.
+version wrote them. Hooks that no project records, for example after `vecnet projects
+forget`, stay with the copy they call while it exists. `vecnet repair` moves them to the
+CLI you run it with, for the current project and for the user-level file.
 
 Enrollment through an older CLI uses the newer installed runtime if that is running. If
 the enrollment stays pending, the older CLI does not retry it. Use the newer CLI, which

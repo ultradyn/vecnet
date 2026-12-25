@@ -1349,6 +1349,84 @@ func TestLocalStartupDoesNotAdoptHooksOfAnotherCopy(t *testing.T) {
 	})
 }
 
+// Hooks without a record, for example after `vecnet projects forget`, stay with
+// the working copy that they call until somebody runs repair.
+func TestExplicitRepairTakesOverUnrecordedHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir                     string
+		explicit, temporary, replaced bool
+	}{
+		{name: "user level", dir: "home", explicit: true, replaced: true},
+		{name: "project", dir: "project", explicit: true, replaced: true},
+		{name: "user level, automatic", dir: "home"},
+		{name: "project, automatic", dir: "project"},
+		{name: "user level, build in a worktree", dir: "home", explicit: true, temporary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			localPolicyVersion(t, "0.3.0")
+			if tc.temporary {
+				localPolicyWorktree(t)
+			}
+			path := filepath.Join(filepath.Dir(root), tc.dir, ".codex", "hooks.json")
+			if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			hooks := localPolicyCopyHooks(t)
+			if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+				t.Fatal(err)
+			}
+			repair := func() error { return localPolicyBackground(t, a) }
+			if tc.explicit {
+				repair = func() error { return a.cmdLocalRepair(nil) }
+			}
+			if err := repair(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replaced := string(raw) != hooks; replaced != tc.replaced {
+				t.Fatalf("replaced the hooks: %t, want %t", replaced, tc.replaced)
+			}
+			projects, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.replaced {
+				if len(projects) != 0 {
+					t.Fatalf("registered %#v", projects)
+				}
+				return
+			}
+			if len(projects) != 1 || projects[0].Root != root || projects[0].Status != "ready" || len(projects[0].Artifacts) != 1 || projects[0].Artifacts[0].Path != path || projects[0].Artifacts[0].Version != "0.3.0" {
+				t.Fatalf("%#v", projects)
+			}
+		})
+	}
+}
+
+// Without a directory to register hooks for, repair must not say that it is done.
+func TestExplicitRepairNamesUnrecordedHooksItCannotRegister(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	localPolicyVersion(t, "0.3.0")
+	a.localProjectRoot = filepath.Join(root, "gone")
+	if err := a.cmdLocalRepair(nil); err != nil {
+		t.Fatalf("nothing to register: %v", err)
+	}
+	path := filepath.Join(filepath.Dir(root), "home", ".codex", "hooks.json")
+	if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(path, []byte(localPolicyCopyHooks(t)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cmdLocalRepair(nil); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("repair error=%v, want one that names %s", err, path)
+	}
+}
+
 func TestLocalStartupReadsInstalledRuntimeVersion(t *testing.T) {
 	a, _, home := localRegistryFixture(t)
 	localPolicyRuntime(t, home, "0.2.9")

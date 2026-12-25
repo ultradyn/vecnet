@@ -735,6 +735,42 @@ func TestLocalRepairPublishesLauncherReplacement(t *testing.T) {
 	t.Fatal("launcher registration disappeared")
 }
 
+// The next release must find a record of the launcher that is there, also when
+// something else in the project could not be repaired.
+func TestUnfinishedProjectRecordsItsUpgradedLauncher(t *testing.T) {
+	_, a, root, before, _ := launcherRepairFixture(t, false)
+	hooks := filepath.Join(t.TempDir(), "hooks.json")
+	if err := os.WriteFile(hooks, []byte(localPolicyHooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifactForProject(root, hooks, "codex-hooks", before.Version, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hooks); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.repairLocalProjectsAfterRuntime(nil); err == nil {
+		t.Fatal("repair finished without the hook file")
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range projects {
+		for _, artifact := range project.Artifacts {
+			switch {
+			case project.Root != root:
+			case project.Status == "ready" || project.AppliedVersion != "":
+				t.Fatalf("unfinished project looks applied: %#v", project)
+			case artifact.Path == hooks && artifact.Version != before.Version:
+				t.Fatalf("hooks that were not repaired have a new record: %#v", artifact)
+			case artifact.Path == before.Path && (artifact.Hash != launcherHash(launcherTestRead(t, artifact.Path)) || artifact.Version != localSoftwareVersion()):
+				t.Fatalf("record %#v does not match the launcher", artifact)
+			}
+		}
+	}
+}
+
 func TestLocalRepairCompletionRequiresInspectedGeneration(t *testing.T) {
 	for _, field := range []string{"hash", "version", "kind", "installed-at", "removed", "error"} {
 		t.Run(field, func(t *testing.T) {

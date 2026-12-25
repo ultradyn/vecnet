@@ -101,13 +101,7 @@ func (a *app) localStartup(args []string) {
 	}
 	// Inventory is not an instruction to install. Adopt only recognized existing
 	// vecnet handlers in the current project and the active user layer.
-	paths := []string{filepath.Join(p.Root, ".codex/hooks.json")}
-	codexHome := a.getenv("CODEX_HOME")
-	if codexHome == "" {
-		codexHome = filepath.Join(platform.Home(a.getenv), ".codex")
-	}
-	paths = append(paths, filepath.Join(codexHome, "hooks.json"))
-	for _, path := range paths {
+	for _, path := range []string{filepath.Join(p.Root, ".codex/hooks.json"), a.userCodexHooks()} {
 		known := false
 		for _, artifact := range p.Artifacts {
 			if artifact.Path == path {
@@ -201,6 +195,57 @@ func (a *app) localStartup(args []string) {
 	if pending {
 		a.scheduleLocalRepair()
 	}
+}
+
+func (a *app) userCodexHooks() string {
+	dir := a.getenv("CODEX_HOME")
+	if dir == "" {
+		dir = filepath.Join(platform.Home(a.getenv), ".codex")
+	}
+	return filepath.Join(dir, "hooks.json")
+}
+
+// registerUnrecordedHooks registers vecnet hooks of the current project and the
+// user level that no project records, for an explicit repair to move. Ordinary use
+// leaves them to the copy that they call, as long as that exists.
+func (a *app) registerUnrecordedHooks() error {
+	projects, err := a.localProjects()
+	if err != nil {
+		return err
+	}
+	unrecorded := func(path string) bool {
+		canonical, err := platform.Canonical(path)
+		return err == nil && hasLocalHooks(path) && !slices.ContainsFunc(projects, func(p localProject) bool {
+			return slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return art.Path == canonical })
+		})
+	}
+	var paths []string
+	if user := a.userCodexHooks(); unrecorded(user) {
+		paths = append(paths, user)
+	}
+	project, projectErr := a.localProjectIdentity()
+	if projectErr == nil {
+		if path := filepath.Join(project.Root, ".codex/hooks.json"); unrecorded(path) {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	if projectErr == nil {
+		project, projectErr = a.observeLocalProject(localSoftwareVersion(), time.Now())
+	}
+	var failures []error
+	for _, path := range paths {
+		err := projectErr
+		if err == nil {
+			err = a.registerLocalArtifactForProject(project.Root, path, "codex-hooks", "legacy", time.Now())
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: hooks could not be registered: %w", path, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // warnUnsafeLocalState says at most once a day per path that maintenance is
@@ -711,7 +756,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		if missing {
 			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
 		} else if why != "" {
-			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
+			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why), a.claimLocalLaunchers(p.Root, completed))
 		}
 	}
 	// Hook files outside the projects that registered them, such as the user-level
@@ -889,6 +934,32 @@ func (a *app) claimLocalHooks(path, hash string, known []localProject) error {
 		return nil
 	})
 }
+
+// claimLocalLaunchers records the launchers that were upgraded in a project that
+// cannot finish. With the old record no later release would accept them.
+func (a *app) claimLocalLaunchers(root string, completed map[string]localArtifactRepair) error {
+	upgraded := func(path string) (localArtifactRepair, bool) {
+		done, ok := completed[path]
+		return done, ok && done.Before.Kind == "launcher-profile" && !sameLocalArtifact(done.Before, done.After)
+	}
+	found := false
+	for path := range completed {
+		_, ok := upgraded(path)
+		found = found || ok
+	}
+	if !found {
+		return nil
+	}
+	return a.updateLocalProject(root, func(p *localProject) error {
+		for i, art := range p.Artifacts {
+			if done, ok := upgraded(art.Path); ok && sameLocalArtifact(done.Before, art) {
+				p.Artifacts[i] = done.After
+			}
+		}
+		return nil
+	})
+}
+
 func (a *app) cmdLocalRepair(args []string) error {
 	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag})
 	if err != nil {
@@ -1001,6 +1072,11 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if err := a.unregisteredLocalLaunchers(); err != nil {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
+	}
+	if !automatic && localTemporary() == "" {
+		if err := a.registerUnrecordedHooks(); err != nil {
+			failures = append(failures, err)
+		}
 	}
 	deferred, others, err := a.repairRegisteredProjects(runtimeErr, automatic)
 	if err != nil {
