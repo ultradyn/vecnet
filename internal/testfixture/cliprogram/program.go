@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -32,8 +34,23 @@ func ReadSpec(exe string) (Spec, error) {
 	return spec, err
 }
 
+// launchedGit tells the fixture that "git-launcher" started it as the real git,
+// and names the file it writes its process id to.
+const launchedGit = "VECNET_FIXTURE_LAUNCHED_GIT"
+
 // Run preserves the fixture's process arguments, streams, working directory and exit status.
 func Run(spec Spec) int {
+	if marker := os.Getenv(launchedGit); marker != "" {
+		// A reader may not see the file before it names this process.
+		if err := os.WriteFile(marker+".new", []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			panic(err)
+		}
+		if err := os.Rename(marker+".new", marker); err != nil {
+			panic(err)
+		}
+		time.Sleep(time.Minute)
+		return 0
+	}
 	switch spec.Kind {
 	case "clipboard":
 		raw, err := io.ReadAll(os.Stdin)
@@ -88,6 +105,19 @@ func Run(spec Spec) int {
 		}
 		if len(os.Args) <= 3 || os.Args[3] != "ls-files" {
 			panic("unexpected git fixture arguments")
+		}
+	case "git-launcher":
+		// Git for Windows: git.exe starts the real git, waits for it and passes
+		// its answer on. This real git stays in the project until it is ended.
+		exe, err := os.Executable()
+		if err != nil {
+			panic(err)
+		}
+		child := exec.Command(exe)
+		child.Dir = os.Args[2] // after -C
+		child.Env = append(os.Environ(), launchedGit+"="+spec.Marker)
+		if err := child.Run(); err != nil {
+			return 1
 		}
 	case "git-timeout":
 		time.Sleep(5 * time.Second)
