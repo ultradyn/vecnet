@@ -310,7 +310,7 @@ test('a snapshot that never answers holds the ack only until its own limit', { t
 });
 
 // A store in a tab that can be hidden. Polls with a wait park; others answer
-// from script, or with nothing new. Time is the mocked setTimeout's.
+// from script, or with nothing new, or never for 'silence'. Time is the mocked setTimeout's.
 function tabbed(t, { script = [], hidden = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const observed = observedController(), tab = fakeTab(hidden);
@@ -323,6 +323,7 @@ function tabbed(t, { script = [], hidden = false } = {}) {
       try {
         if (query.wait) return await parked(signal);
         const step = script.length ? script.shift() : null;
+        if (step === 'silence') return await parked(signal);
         if (step instanceof Error) throw step;
         return step || { events: [], next_cursor: query.after || 'e1.0' };
       } finally { h.open--; }
@@ -411,6 +412,24 @@ test('a hidden tab keeps its 45 s through an outage, and one shown again asks th
   assert.deepEqual(h.polls.slice(3), [{ after: 'e1.0', wait: 25 }]);
   h.controller.abort();
   await running;
+});
+
+test('the poll of a hidden tab and one inside a backlog have the 75 s too', { timeout: 5000 }, async t => {
+  const full = { events: Array(500).fill(batch('').events[0]), next_cursor: 'e1.500' };
+  for (const [what, hidden, script] of [['hidden', true, [null, 'silence']], ['backlog', false, [full, 'silence']]]) {
+    const h = tabbed(t, { hidden, script });
+    const running = h.store.pump(h.signal);
+    await h.pass(0);
+    if (hidden) await h.pass(45000);
+    assert.deepEqual([h.polls.length, h.open, h.polls[1].wait], [2, 1, 0], what);
+    await h.pass(74999);
+    assert.deepEqual([h.open, h.store.conn()], [1, 'live'], what);
+    await h.pass(1);
+    assert.deepEqual([h.open, h.store.conn()], [0, 'reconnecting'], what);
+    h.controller.abort();
+    await running;
+    t.mock.timers.reset();
+  }
 });
 
 // The parked pump must not keep what the last batch touched: a closed thread's

@@ -36,9 +36,9 @@ try {
     await offer.waitFor();
     assert(await same(), 'the page reloaded by itself');
 
-    const asked = [];
+    const asked = [], texts = [];
     let answer = false;
-    page.on('dialog', d => { asked.push(d.type()); return answer ? d.accept() : d.dismiss(); });
+    page.on('dialog', d => { asked.push(d.type()); texts.push(d.message()); return answer ? d.accept() : d.dismiss(); });
 
     // A message that is not sent, also once its page was left: staying keeps it.
     await page.evaluate(() => { location.hash = '#new'; });
@@ -54,6 +54,14 @@ try {
     await page.locator('#c-text').fill('');
     asked.length = 0;
 
+    // The same for a reply.
+    await page.evaluate(id => { location.hash = `#thread/${id}`; }, demo.threads.hark);
+    const reply = page.getByRole('textbox', { name: 'Reply' });
+    await reply.fill('nor is this');
+    await offer.click();
+    assert(asked.join() === 'confirm' && await same() && await reply.inputValue() === 'nor is this', `reload over an unsent reply asked: ${asked}`);
+    asked.length = texts.length = 0;
+
     // Unsaved settings: staying keeps them, leaving asks once.
     await page.evaluate(() => { location.hash = '#settings'; });
     const toggle = page.locator('#view button[role="switch"]:not(:disabled)').first();
@@ -62,6 +70,7 @@ try {
     await toggle.click();
     await offer.click();
     assert(asked.join() === 'confirm' && await same(), `reload over unsaved settings asked: ${asked}`);
+    assert(/settings/i.test(texts[0]) && /reply that you have not sent/.test(texts[0]), `the question names only: ${texts[0]}`);
     answer = true;
     await Promise.all([page.waitForEvent('load'), offer.click()]);
     assert(asked.join() === 'confirm,confirm' && !await same(), `leaving unsaved settings asked: ${asked}`);
@@ -81,5 +90,5 @@ try {
     await foot.filter({ hasText: 'vecnet 1.2.0' }).waitFor();
     assert(await offer.count() === 0, 'a reload after Back still offers one');
   });
-  console.log('Version passed: an announced restart into another version is named and offers a reload, never by itself; an unsent message and unsaved settings are asked about once; Back after an update offers it too');
+  console.log('Version passed: an announced restart into another version is named and offers a reload, never by itself; an unsent message or reply and unsaved settings are asked about once; Back after an update offers it too');
 } finally { await cleanBuild(); }

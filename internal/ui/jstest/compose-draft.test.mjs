@@ -221,3 +221,32 @@ test('unsent tells of text, a file, a send in flight and a kept draft, not of a 
   forgetDrafts();
   assert.equal(unsent(), false);
 });
+
+test('unsent tells of a title alone, not of a refused and cleared message, and of each of two sends', async t => {
+  const { sends, open, compose } = setup(t);
+  let f = open();
+  f.write('Title', '');
+  assert.equal(unsent(), true, 'a title');
+  f.write('', 'Body');
+  assert.equal(unsent(), true, 'a text');
+  f.write('', '');
+  assert.equal(unsent(), false);
+  f.leave();
+
+  f = compose('', 'Body');
+  f.send();
+  sends[0].reject(refusal(503, 'unavailable'));
+  await settle();
+  f.write('', '');
+  assert.equal(unsent(), false, 'refused, then cleared');
+  f.leave();
+
+  for (const text of ['one', 'two']) {
+    f = compose('', text);
+    f.send();
+    f.leave();
+  }
+  sends[2].resolve({ thread_id: 'thr_1' });
+  await settle();
+  assert.equal(unsent(), true, 'the first is still in flight');
+});

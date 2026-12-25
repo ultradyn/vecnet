@@ -1466,3 +1466,34 @@ test('unsent tells of text, a file, a reply in flight and a kept one, not of a s
   file.leave();
   assert.equal(unsent(), false, 'a file is not kept');
 });
+
+test('unsent tells of a restored reply, of one in a second thread, and of each of two sends', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('one');
+  first.leave();
+  let v = await open();
+  assert.equal(unsent(), true, 'restored, untouched');
+  v.write('');
+  v.attach('a.txt');
+  await settle();
+  v.send();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  v.leave();
+  assert.equal(unsent(), false, 'only the error of a file is kept');
+
+  v = await open('thr_2');
+  v.write('two');
+  v.leave();
+  assert.equal(unsent(), true, 'the reply in the second thread');
+  v = await open('thr_2');
+  v.send();
+  v.leave();
+  v = await open();
+  v.write('three');
+  v.send();
+  v.leave();
+  sends[2].resolve({});
+  await settle();
+  assert.equal(unsent(), true, 'the other is still in flight');
+});
