@@ -394,6 +394,135 @@ func TestFollowLostRaceRerunsCommand(t *testing.T) {
 	})
 }
 
+// editWhileFollowing changes the config after every follow that started has read
+// it: the first one has the pins lock and waits for the config.
+func (h *movingHubs) editWhileFollowing(t *testing.T, start func(), edit func(Config)) {
+	t.Helper()
+	unlock, err := lockPath(t.Context(), h.path+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	start()
+	pins := h.pins(t)
+	awaitNotice(t, func() bool { _, err := os.Stat(pins); return err == nil }, 20*time.Second)
+	cfg, err := loadConfig(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit(cfg)
+	if err := saveConfig(h.path, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An enrolment holds the config lock while the hub answers it. What it saves then
+// is no reason to give up the move of another profile.
+func TestFollowGoesOnAfterEnrolmentOfAnotherProfile(t *testing.T) {
+	const commands = 4
+	h := newMovingHubs(t)
+	h.moved.Store(true)
+	var arrived sync.WaitGroup
+	arrived.Add(commands)
+	h.gone = func() { arrived.Done(); arrived.Wait() }
+	results := make(chan string, commands)
+	h.editWhileFollowing(t, func() {
+		for range commands {
+			go func() {
+				code, _, errs := pinRun(h.env, "peers")
+				results <- fmt.Sprintf("exit %d: %s", code, errs)
+			}()
+		}
+	}, func(cfg Config) { cfg.Profiles["other"] = Profile{Hub: h.to, Secret: "enrolled"} })
+	for range commands {
+		if r := <-results; !strings.HasPrefix(r, "exit 0") || strings.Contains(r, "relocation_unverified") {
+			t.Error(r)
+		}
+	}
+	h.followed(t)
+	if cfg, err := loadConfig(h.path); err != nil || cfg.Profiles["other"].Secret != "enrolled" {
+		t.Fatalf("the enrolment is gone: %v", err)
+	}
+}
+
+// A credential that is saved into the profile itself in that moment is not moved.
+func TestFollowRefusesProfileReplacedWhileSaving(t *testing.T) {
+	h := newMovingHubs(t)
+	h.moved.Store(true)
+	type result struct {
+		code int
+		errs string
+	}
+	done := make(chan result, 1)
+	replaced := Profile{Hub: h.from, HubPubkey: testIdentityKey(t, "1").Pubkey(), Secret: "another"}
+	h.editWhileFollowing(t, func() {
+		go func() { code, _, errs := pinRun(h.env, "peers"); done <- result{code, errs} }()
+	}, func(cfg Config) { cfg.Profiles["p"] = replaced })
+	if r := <-done; r.code != 1 || !strings.Contains(r.errs, "profile changed while verifying; retry the command") || h.served.Load() != 0 {
+		t.Fatalf("exit %d, %d requests at the new hub: %s", r.code, h.served.Load(), r.errs)
+	}
+	if cfg, err := loadConfig(h.path); err != nil || cfg.Profiles["p"] != replaced {
+		t.Fatalf("the replaced profile was changed: %v", err)
+	}
+}
+
+// A follow moves every profile of the hub, but only as it verified them.
+func TestFollowLeavesProfilesThatChanged(t *testing.T) {
+	key, other := testIdentityKey(t, "1").Pubkey(), testIdentityKey(t, "2").Pubkey()
+	for name, change := range map[string]func(*testing.T, *movingHubs) (follow func()){
+		"config": func(t *testing.T, h *movingHubs) func() {
+			return func() {
+				done := make(chan struct{})
+				h.editWhileFollowing(t, func() { go func() { defer close(done); h.follow(t) }() }, func(cfg Config) {
+					cfg.Profiles["changed"] = Profile{Hub: h.from, HubPubkey: key, Secret: "another"}
+				})
+				<-done
+			}
+		},
+		"pins": func(t *testing.T, h *movingHubs) func() {
+			h.verify = func(first bool) {
+				a := &app{ctx: context.Background(), getenv: h.env}
+				if err := a.updatePins(func(records map[string]pinRecord) error {
+					records["changed"] = pinRecord{Hub: h.from, Pubkey: other, How: "accept"}
+					return nil
+				}); err != nil {
+					t.Error(err)
+				}
+			}
+			return func() { h.follow(t) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMovingHubs(t)
+			cfg, err := loadConfig(h.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"same", "changed"} {
+				cfg.Profiles[name] = Profile{Hub: h.from, HubPubkey: key, Secret: name}
+			}
+			if err := saveConfig(h.path, cfg); err != nil {
+				t.Fatal(err)
+			}
+			change(t, h)()
+			h.followed(t)
+			if cfg, err = loadConfig(h.path); err != nil {
+				t.Fatal(err)
+			}
+			records, err := readPins(h.pins(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Profiles["same"].Hub != h.to || records["same"].LastMove == nil {
+				t.Errorf("an unchanged profile stays on %s", cfg.Profiles["same"].Hub)
+			}
+			if cfg.Profiles["changed"].Hub != h.from || records["changed"].LastMove != nil {
+				t.Errorf("a changed profile was moved to %s", cfg.Profiles["changed"].Hub)
+			}
+		})
+	}
+}
+
 // A profile that names the new hub for any other reason than this very move, or
 // that has another credential, does not run the command again.
 func TestFollowRefusalStandsWithoutTheSameMove(t *testing.T) {

@@ -44,8 +44,8 @@ func moveUnsaved(reason string, cause error) error {
 var errMoveOvertaken = errors.New("hub move already made")
 
 var (
-	errPinsChanged     = errors.New("pins changed while verifying")
-	errProfilesChanged = errors.New("profiles changed while verifying")
+	errPinsChanged    = errors.New("pins changed while verifying")
+	errProfileChanged = errors.New("profile changed while verifying")
 )
 
 // localFileError tells a file that could not be locked, read or written from a
@@ -64,7 +64,7 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 	}
 	failed := func(err error, reason string) (string, error) {
 		switch {
-		case errors.Is(err, errPinsChanged), errors.Is(err, errProfilesChanged):
+		case errors.Is(err, errPinsChanged), errors.Is(err, errProfileChanged):
 		case errors.Is(err, errConfigEdited):
 			reason = errConfigEdited.Error()
 		case localFileError(err):
@@ -173,8 +173,16 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		if replay(current[name]) {
 			return overtaken("moving notice was already followed")
 		}
-		if !reflect.DeepEqual(records, current) {
-			return errPinsChanged
+		// Only this profile must be as it was verified. Another one that was enrolled,
+		// edited or pinned meanwhile is left alone: it follows when it is used.
+		for profile := range edits {
+			if reflect.DeepEqual(records[profile], current[profile]) {
+				continue
+			}
+			if profile == name {
+				return errPinsChanged
+			}
+			delete(edits, profile)
 		}
 		// Find out that the pins can be written before the config names the new
 		// hub: other watches need the record to accept the change.
@@ -182,8 +190,14 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 			return err
 		}
 		if err := editProfilesIf(path, edits, func(latest Config) error {
-			if !reflect.DeepEqual(cfg, latest) {
-				return errProfilesChanged
+			for profile := range edits {
+				if latest.Profiles[profile] == cfg.Profiles[profile] {
+					continue
+				}
+				if profile == name {
+					return errProfileChanged
+				}
+				delete(edits, profile)
 			}
 			return nil
 		}); err != nil {
