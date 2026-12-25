@@ -377,7 +377,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				break
 			}
 			// A claim that ends here has got something done, or the engine would
-			// repeat it without a pause.
+			// repeat it without a pause. A page that was cut used up the time.
 			if (len(claimed) > 0 || dropped) && !readTime.more() {
 				waiting = true
 				break
@@ -432,10 +432,6 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				}
 				after = ev.Cursor
 			}
-			// The first reference is the first event. If another came there, no claim
-			// will find it, and it must not hold back the others for good.
-			lost := len(page.Events) > 0 && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.After == first && open(r) })
-			waiting = waiting || page.cut && !lost && slices.ContainsFunc(s.Replay, open)
 		}
 		// Saving the claims comes before a look at the newer messages.
 		if waiting || len(claimed) > 0 && !readTime.more() {
