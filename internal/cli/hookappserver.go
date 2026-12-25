@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -224,7 +225,8 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			a.appServerBound(s)
 			return a.ctx.Err()
 		})
-		if err == nil {
+		// Without a state file, as after a damaged one was moved away, nothing is claimed.
+		if _, e := os.Stat(path); err == nil || errors.Is(err, os.ErrNotExist) && errors.Is(e, os.ErrNotExist) {
 			_ = publish(appServerJSON(struct {
 				Released  int `json:"released"`
 				Remaining int `json:"remaining"`

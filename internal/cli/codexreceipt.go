@@ -85,7 +85,7 @@ func (a *app) codexRecordReceipt(b codexBinding, nonce, key, deliveries string, 
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return codexUnprovenReceipt{err}
+		return nil // Moved away, as for a damaged file. The next one starts afresh and has no claim to retire.
 	}
 	return codexUpdateState(a.ctx, path, false, func(s *hookState) error {
 		if s.Hub != b.Hub || s.Caller != b.Caller || s.As != b.As {
@@ -104,6 +104,13 @@ func (a *app) codexRecordReceipt(b codexBinding, nonce, key, deliveries string, 
 			} else if set[r.ID] {
 				return codexUnprovenReceipt{usageErr("receipt delivery belongs to another claim")}
 			}
+		}
+		// A claim leaves its ids in this file, also when it is released. Without any of
+		// them this file is newer than the send, and the claim went with the one before.
+		if !slices.ContainsFunc(ids, func(id string) bool {
+			return s.has(id) || slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id })
+		}) {
+			return nil
 		}
 		if matched == 0 {
 			for _, id := range ids {

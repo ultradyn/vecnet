@@ -433,6 +433,32 @@ func TestHookAppServerDamagedStateHasItsOwnRefusal(t *testing.T) {
 	})
 }
 
+// `codex status` says to move the damaged file away. A rejected send whose release met
+// that file has nothing left to release, and must not wait for it for good.
+func TestHookAppServerReleaseAfterTheStateFileWasMoved(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	got, _, _ := f.run(t, "c1", "wake")
+	appHookIDs(t, got, "dly_1")
+	f.seed(t, "{")
+	if out, _ := f.releaseOutput(t, "c1"); !strings.Contains(out, "state_damaged") {
+		t.Fatalf("damaged: %s", out)
+	}
+	if err := os.Rename(f.path, f.path+".damaged"); err != nil {
+		t.Fatal(err)
+	}
+	if out, errs := f.releaseOutput(t, "c1"); out != "{\"released\":0,\"remaining\":0}\n" {
+		t.Fatalf("moved away: %q, stderr %q", out, errs)
+	}
+	if _, err := os.Stat(f.path); !os.IsNotExist(err) {
+		t.Fatal("a release made a state file", err)
+	}
+	f.run(t, "c2", "wake") // Takes its place in the event log.
+	f.add(t, "wake", "two", "")
+	got, _, _ = f.run(t, "c3", "wake")
+	appHookIDs(t, got, "dly_2")
+}
+
 func TestCodexStatusNamesDamagedState(t *testing.T) {
 	f := newBindFixture(t)
 	f.env["CODEX_THREAD_ID"] = bindT1

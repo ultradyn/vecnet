@@ -225,6 +225,80 @@ func TestCodexReceiptOfAnEndedBindingNeedsItsClaim(t *testing.T) {
 	}
 }
 
+// `codex status` says to move a damaged state file away. An accepted send that still
+// waits for its receipt has its claim in that file, so the receipt must count
+// without it, or the binding stays unresolved.
+func TestCodexReceiptAfterTheStateFileWasMoved(t *testing.T) {
+	for _, next := range []string{"no state file", "a fresh one"} {
+		for _, evidence := range []string{"accepted", "unresolved", "ended"} {
+			t.Run(next+"/"+evidence, func(t *testing.T) {
+				f := newBindFixture(t)
+				f.bind("p", bindT1)
+				path := f.seedGuardClaim("send1")
+				b := receiptOwner(t, f)
+				receipt := append([]string{"settle", "--outcome", "accepted", "--receipt-key", codexReceiptKey(b, []string{"dly_claim"}), "--delivery-ids", "dly_claim"}, f.guardFlags("send1")...)
+				f.ok(append([]string{"guard"}, f.guardFlags("send1")...)...)
+				if evidence != "unresolved" {
+					f.ok(append([]string{"settle", "--outcome", "accepted"}, f.guardFlags("send1")...)...)
+				}
+				if evidence == "ended" {
+					f.ok("unbind")
+					receipt = append(receipt, "--ended")
+				}
+				if err := cliFixtureWriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				f.rejected(path, receipt...)
+				if err := os.Rename(path, path+".damaged"); err != nil {
+					t.Fatal(err)
+				}
+				fresh := []byte(`{"hub":"` + f.hub + `","caller":"peer_A","app_cursor":"e1.5","shown":["dly_later"]}`)
+				if next != "no state file" {
+					if err := cliFixtureWriteFile(path, fresh, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 2 { // The answer can be lost.
+					if out := f.ok(receipt...); out != "" {
+						t.Fatalf("not settled: %s", out)
+					}
+				}
+				if codexHasPending(f.path, b) {
+					t.Fatal("the send still counts as unresolved")
+				}
+				if _, err := os.Stat(path); (err == nil) != (next != "no state file") {
+					t.Fatal("a receipt made or removed a state file", err)
+				}
+			})
+		}
+	}
+}
+
+// In the file that held the claim something is wrong if it is gone.
+func TestCodexReceiptWithoutItsClaimInTheSameFile(t *testing.T) {
+	for name, change := range map[string]func(*hookState){
+		"claim lost":  func(s *hookState) { s.Claims = nil },
+		"handed back": func(s *hookState) { s.Claims, s.Shown, s.Replay = nil, nil, []replayRef{{ID: "dly_claim", After: "e1.0"}} },
+		"other peer":  func(s *hookState) { s.Claims, s.Shown, s.Caller = nil, nil, "peer_B" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBindFixture(t)
+			f.bind("p", bindT1)
+			path := f.seedGuardClaim("send1")
+			receipt := append([]string{"settle", "--outcome", "accepted", "--receipt-key", codexReceiptKey(receiptOwner(t, f), []string{"dly_claim"}), "--delivery-ids", "dly_claim"}, f.guardFlags("send1")...)
+			f.ok(append([]string{"guard"}, f.guardFlags("send1")...)...)
+			if err := codexUpdateState(t.Context(), path, false, func(s *hookState) error { change(s); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := os.ReadFile(path)
+			f.rejected("receipt", receipt...)
+			if after, _ := os.ReadFile(path); !bytes.Equal(before, after) || !codexHasPending(f.path, receiptOwner(t, f)) {
+				t.Fatal("a refused receipt changed the evidence")
+			}
+		})
+	}
+}
+
 // An unsent claim can outlive its binding too, if unbind could not reach the state
 // file. It proves no send, so recording it as displayed would lose the message.
 func TestCodexReceiptOfAnEndedBindingNeedsAnAcceptedClaim(t *testing.T) {
