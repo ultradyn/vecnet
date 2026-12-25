@@ -1630,7 +1630,15 @@ const watchStarted = (h: RecoveryHarness, count: number) => eventually(() => run
 /** A wake that leaves the config file alone, because a change of that would bring a check. */
 async function quietWake(h: RecoveryHarness) {
   beside(h, { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] });
-  await eventually(() => h.records().some(r => r.watchSeen === 1), 'the watch announces the wake'); await delay(50); await h.tick(2000);
+  await eventually(() => h.records().some(r => r.watchSeen === 1), 'the watch announces the wake');
+  for (let i = 0; i < 100 && !h.sends().length; i++) { await h.tick(100); await delay(10); }
+}
+/** Ends the watch, and waits until the engine has seen that: it then sets the timer for the next one. */
+async function endWatch(h: RecoveryHarness) {
+  const crash = h.plan.trace + '.crash', { timer } = h.clock; let seen = false;
+  h.clock.timer = (ms, fn) => { seen ||= ms === 1000; return timer(ms, fn); };
+  beside(h, { watchCrash: crash }); writeFileSync(crash, ''); await eventually(() => seen, 'the engine has seen the end of its watch');
+  h.clock.timer = timer;
 }
 
 // Nothing waits when the check fails, so no event brings the next one.
@@ -1655,8 +1663,7 @@ for (const cause of ['a failed check', 'a start while expired', 'its watch ended
     const lost = h.plan.trace + '.identity-lost'; writeFileSync(lost, ''); rewriteConfig(h);
     h.engine.setOverLimit(false); await h.tick(100); assert.equal(h.engine.liveness().live, false); unlinkSync(lost);
   } else if (!started) {
-    const crash = h.plan.trace + '.crash'; beside(h, { watchCrash: crash }); expireAt(h, h.clock.now());
-    writeFileSync(crash, ''); await eventually(() => !existsSync(crash)); await delay(100); await connected(h, 3);
+    expireAt(h, h.clock.now()); await endWatch(h); await connected(h, 3);
   }
   assert.equal(runsOf(h, 'watch'), before);
   if (cause !== 'a failed check') expireAt(h, h.clock.now() + 100 * hour);
@@ -1666,8 +1673,7 @@ for (const cause of ['a failed check', 'a start while expired', 'its watch ended
 });
 
 test('a watch that ended starts again after a second, not with the next event', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
-  const h = await harness(t), crash = h.plan.trace + '.crash', before = runsOf(h, 'watch'); beside(h, { watchCrash: crash });
-  writeFileSync(crash, ''); await eventually(() => !existsSync(crash)); await delay(100);
+  const h = await harness(t), before = runsOf(h, 'watch'); await endWatch(h);
   for (let i = 0; i < 3; i++) { h.engine.setOverLimit(false); await h.tick(100); }
   await delay(200); assert.equal(runsOf(h, 'watch'), before); await h.tick(1000); await watchStarted(h, before + 1);
 });
