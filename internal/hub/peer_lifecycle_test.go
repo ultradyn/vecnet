@@ -186,20 +186,37 @@ func TestOperatorStopIsFinalForPrincipal(t *testing.T) {
 		t.Helper()
 		archiveExec(t, env, `UPDATE peers SET disabled=1, disabled_by=NULL WHERE peer_id=?`, peer)
 	}
+	// What a hub from before disabled_by writes, whoever asks it: after a rollback
+	// it runs on this database.
+	older := func(sql string) act {
+		return func(t *testing.T, env *testhub.Env, _ auth.Caller, peer string) {
+			t.Helper()
+			archiveExec(t, env, sql, peer)
+		}
+	}
+	olderDisable, olderEnable := older(`UPDATE peers SET disabled = 1 WHERE peer_id = ?`), older(`UPDATE peers SET disabled = 0 WHERE peer_id = ?`)
+	olderArchive := older(`UPDATE peers SET archived_at='2026-11-01T00:00:00.000Z', disabled=1 WHERE peer_id=?`)
+	olderUnarchive := older(`UPDATE peers SET archived_at=NULL, disabled=1, enrolled_at='',unarchived_at='2026-11-01T00:00:00.000Z' WHERE peer_id=?`)
 	for name, tc := range map[string]struct {
 		acts    []act
 		refused bool
 	}{
-		"its own stop":                    {acts: []act{own(true)}},
-		"its own stop, twice":             {acts: []act{own(true), own(true)}},
-		"its own after the operator's":    {acts: []act{operator(true), operator(false), own(true)}},
-		"operator":                        {acts: []act{operator(true)}, refused: true},
-		"operator, then its own":          {acts: []act{operator(true), own(true)}, refused: true},
-		"its own, then the operator":      {acts: []act{own(true), operator(true)}, refused: true},
-		"archived and unarchived":         {acts: []act{archive(true), archive(false)}, refused: true},
-		"its own, archived, unarchived":   {acts: []act{own(true), archive(true), archive(false)}, refused: true},
-		"archived by the sweep":           {acts: []act{sweep, archive(false)}, refused: true},
-		"disabled before it was recorded": {acts: []act{unknown}, refused: true},
+		"its own, again after its enable":         {acts: []act{own(true), own(false), own(true)}},
+		"its own, after an older hub's enable":    {acts: []act{own(true), olderEnable, own(true)}},
+		"its own, older hub enables, disables":    {acts: []act{own(true), olderEnable, olderDisable}, refused: true},
+		"its own, older hub archives":             {acts: []act{own(true), olderArchive, archive(false)}, refused: true},
+		"its own, older hub archives, unarchives": {acts: []act{own(true), olderArchive, olderUnarchive}, refused: true},
+		"operator, older hub enables, disables":   {acts: []act{operator(true), olderEnable, olderDisable}, refused: true},
+		"its own stop":                            {acts: []act{own(true)}},
+		"its own stop, twice":                     {acts: []act{own(true), own(true)}},
+		"its own after the operator's":            {acts: []act{operator(true), operator(false), own(true)}},
+		"operator":                                {acts: []act{operator(true)}, refused: true},
+		"operator, then its own":                  {acts: []act{operator(true), own(true)}, refused: true},
+		"its own, then the operator":              {acts: []act{own(true), operator(true)}, refused: true},
+		"archived and unarchived":                 {acts: []act{archive(true), archive(false)}, refused: true},
+		"its own, archived, unarchived":           {acts: []act{own(true), archive(true), archive(false)}, refused: true},
+		"archived by the sweep":                   {acts: []act{sweep, archive(false)}, refused: true},
+		"disabled before it was recorded":         {acts: []act{unknown}, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, c, _ := provisionSetup(t, 2, 60)

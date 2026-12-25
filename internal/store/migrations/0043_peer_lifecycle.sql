@@ -95,3 +95,12 @@ DROP TABLE ended_logins_0043;
 DROP TABLE stopped_0043;
 DROP TABLE last_archive_0043;
 DROP TABLE peer_changes_0043;
+
+-- An older hub, after a rollback, stops and starts peers without disabled_by. A
+-- principal's name left there would be believed later and let it undo the operator's
+-- stop, so it goes. This hub never keeps that name while it changes the state.
+CREATE TRIGGER peers_disabled_by_outdated AFTER UPDATE OF disabled, archived_at ON peers
+WHEN NEW.disabled_by IS OLD.disabled_by AND NEW.disabled_by != 'operator'
+ AND (NEW.disabled != OLD.disabled OR NEW.archived_at IS NOT OLD.archived_at) BEGIN
+    UPDATE peers SET disabled_by = NULL WHERE peer_id = NEW.peer_id;
+END;
