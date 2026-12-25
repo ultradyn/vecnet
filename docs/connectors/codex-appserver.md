@@ -31,6 +31,11 @@ legacy/mismatched rows are quarantined instead of released through a replacement
 profile. An uncertain send is reconciled against exact-thread receipts before
 retry. Accepted, presented, processed and acknowledged are distinct states.
 
+A binding starts where the hub's event log ends when you bind. Every wake after that is
+delivered, also one that comes before the connector is ready. Messages that waited before
+stay in the inbox. `codex bind` fails if the hub cannot read the event log. A profile
+that Codex delivery served before continues where that delivery stopped.
+
 A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
 and then every 15 seconds, but not within 5 seconds of the last send. This covers
 a hub that cannot answer, a guard that fails while ownership is unchanged, a
@@ -97,6 +102,13 @@ rebind in that moment can leave one turn, without any message, in the old thread
 ### Hub errors and identity changes
 
 A hub error during a claim, an identity check or a send never disables the binding.
+Neither does a damaged delivery-state file: `codex status` names it, waiting wakes are
+tried again every 15 seconds, and delivery starts afresh once you have moved the file to
+another directory. Messages from before that stay in the inbox. If no wake was waiting
+when you moved it, wakes that arrive before the connector's next claim may not be sent
+either: that claim only shows it where to start. Look for them in the inbox, or run
+`codex unbind --thread UUID` and bind again right after moving the file. Later wakes are
+delivered.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status
 `watch_stopped`. It resumes within a minute after the config file changes or the
@@ -167,8 +179,7 @@ to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
   forks do not inherit it. A loaded thread and supported endpoint remain required.
 - Default TTL is 24 hours; `--ttl` and renewal accept 1–168 hours. Renewal keeps
   the generation. Expiry stops new delivery; exact original-owner recovery may
-  still settle earlier sends. One case waits for the renewal: a message that Codex
-  has although it answered with an error.
+  still settle earlier sends.
 - An archive, unloaded thread, missing socket, wrong identity, corrupt authority,
   or unsupported version prevents delivery. Resume loads a thread; the connector
   does not infer or select another thread for it.
@@ -179,7 +190,11 @@ to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
   (`VECNET_CODEX_MAX_BINDINGS`, 1–32). Memory-only launcher registration cannot
   bypass the private authority or bind a second owner to the same recipient.
 - Restart reloads the authority and recovers durable original-owner records.
-  Unknown records remain quarantined. A config credential rotation retaining the
+  Unknown records remain quarantined. A send that Codex accepted from an earlier
+  binding of the thread does not stop the new binding: it is not sent again, its
+  receipt is recorded for the binding that sent it, and until then `codex status`
+  lists it. This needs a connector that already ran under the earlier binding with this
+  version. A config credential rotation retaining the
   authenticated identity does not transfer ownership; identity replacement stops
   delivery and requires deliberate repair.
 - Each context entry is capped at 1000 bytes, eight per batch. `hold` never rides
@@ -231,9 +246,11 @@ signal-only; none of these guarantees reintroduces lifecycle peer content.
 ## Operations and validation
 
 The launcher environment locates the per-user authority and `VECNET_BIN` selects
-its CLI. Keep CLI and connector versions together. Status is bounded and contains
-owner/mode/health information, never credentials or peer bodies. A stopped or
-stale connector cannot establish readiness.
+its CLI. Keep CLI and connector versions together. With an older CLI, a wake that comes
+while the config or Codex home of another binding is away leaves a healthy binding at
+`identity_changed`, until you unbind it and bind it again (`--renew` does not end that).
+Status is bounded and contains owner/mode/health information, never credentials or peer
+bodies. A stopped or stale connector cannot establish readiness.
 
 For an existing configured launcher, start it in the foreground with
 `just ln-run run --config ~/.config/vecnet-launcher/config.json`, or upgrade its

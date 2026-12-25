@@ -188,7 +188,7 @@ test('delivery host fences a replaced state directory instead of reading replace
   const moved = join(dirname(state), 'codex.moved');
   renameSync(state, moved);
   mkdirSync(state, { recursive: true, mode: 0o700 });
-  // A plausible-looking replacement row; parsing it would log a refusal.
+  // A plausible-looking replacement row; parsing it would log that it is unusable.
   writeFileSync(s.authority, JSON.stringify({ version: 1, bindings: [{
     profile: 'replacement', hub: 'https://hub.example', caller: 'attacker', as: '',
     config_path: '/nonexistent/config.toml', codex_home: '/nonexistent/home',
@@ -198,7 +198,7 @@ test('delivery host fences a replaced state directory instead of reading replace
 
   s.clock.advance(10_000);
   await until(() => s.log.entries.some(e => e.msg === 'codex_state_directory_replaced'), 'the replaced directory is fenced');
-  assert.ok(!s.log.entries.some(e => e.msg === 'codex_bindings_invalid' || e.msg === 'codex_bindings_refused'), 'replacement bindings must never be parsed');
+  assert.ok(!s.log.entries.some(e => ['codex_bindings_invalid', 'codex_bindings_refused', 'codex_binding_unusable'].includes(e.msg)), 'replacement bindings must never be parsed');
   assert.deepEqual(await host.stopped, { reason: 'status_lock_lost' });
   assert.equal(existsSync(join(state, 'delivery.sqlite')), false, 'no recovery is opened at the replacement directory');
 });

@@ -78,7 +78,7 @@ func (a *app) cmdHookRebind(args []string) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := a.lockLegacyHookRecipient(c)
+	unlock, err := a.lockLegacyHookRecipient(c, lockPath)
 	if err != nil {
 		return err
 	}

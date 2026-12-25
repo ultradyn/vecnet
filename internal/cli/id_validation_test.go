@@ -411,7 +411,7 @@ func TestCLIReplyCacheShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := (cache{dir: dir}).rememberMessages(map[string]string{idMessage: "SECRET\n\x1b[31m"}); err != nil {
+	if err := (cache{dir: dir}).rememberMessages(t.Context(), map[string]string{idMessage: "SECRET\n\x1b[31m"}); err != nil {
 		t.Fatal(err)
 	}
 	input := &idCountingReader{}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -148,16 +149,39 @@ func (a *app) codexSetupTarget(o opts) (profile, thread, home, config string, er
 		err = usageErr("codex-home must be absolute; set CODEX_HOME or pass --codex-home")
 		return
 	}
+	given := home
 	home, err = canonicalCodexPath(home)
-	if err != nil {
-		return
-	}
 	var info os.FileInfo
-	info, err = os.Stat(home)
+	if err == nil {
+		info, err = os.Stat(home)
+	}
 	if err == nil && !info.IsDir() {
 		err = usageErr("codex-home must be a directory")
 	}
+	if err != nil {
+		err = a.codexHomeError(codexBinding{ConfigPath: config, Profile: profile, As: a.as, ThreadID: thread, CodexHome: given}, err)
+	}
 	return
+}
+
+// codexHomeError is err, or what clears the binding when its own home is gone.
+func (a *app) codexHomeError(target codexBinding, err error) error {
+	path, e := codexBindingsPath(a.getenv)
+	if e != nil {
+		return err
+	}
+	file, e := readCodexAuthority(path)
+	if e != nil {
+		return err
+	}
+	for _, b := range file.Bindings {
+		if b.ConfigPath == target.ConfigPath && b.Profile == target.Profile && b.As == target.As && b.ThreadID == target.ThreadID && codexSamePath(b.CodexHome, target.CodexHome) {
+			if row := codexRowUsable(b, target.ConfigPath, path); row != nil {
+				return row
+			}
+		}
+	}
+	return err
 }
 
 type codexSetupReport struct {
@@ -191,6 +215,7 @@ type codexConnectorStatus struct {
 			Error   string `json:"error"`
 			RetryAt string `json:"retry_at"`
 		} `json:"liveness"`
+		SetAside []string `json:"set_aside"`
 	} `json:"bindings"`
 }
 
@@ -229,12 +254,17 @@ func (a *app) reportCodexSetup(profile, thread, home, config string, now time.Ti
 					"expect-hub": {found.Hub}, "expect-caller": {found.Caller},
 				}}
 				if _, err := a.codexOwner(ownerOpts, now); err != nil {
-					r.Reason = "binding authority is invalid, conflicting or changed"
+					r.Reason = "binding authority is invalid, conflicting or changed: " + err.Error()
 				} else if !a.codexSetupIdentityMatches(*found) {
 					r.Reason = "profile identity changed or cannot be verified"
 				} else {
 					r.Enrolled = true
 					r.Delivery, r.Reason = codexSetupReadiness(path+".status.json", *found, now)
+					if state, err := a.codexOwnerStatePath(*found); err != nil {
+						r.Delivery, r.Reason = "unavailable", "delivery state cannot be located: "+err.Error()
+					} else if err := codexStateDamage(state); err != nil { // The connector only retries.
+						r.Delivery, r.Reason = "unavailable", err.Error()
+					}
 					current, err := readPrivateCodexStatus(path)
 					if err != nil || !bytes.Equal(raw, current) {
 						r.Enrolled = false
@@ -294,12 +324,16 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		return "unavailable", "connector status is stale"
 	}
 	matches := 0
+	var aside []string
 	delivery, reason := "unavailable", "connector has not reported this exact owner generation"
 	for _, row := range status.Bindings {
 		if row.ConfigPath != b.ConfigPath || row.Profile != b.Profile || row.As != b.As || row.CodexHome != b.CodexHome || row.ThreadID != b.ThreadID || row.Generation != b.Generation {
 			continue
 		}
 		matches++
+		for _, id := range row.SetAside {
+			aside = append(aside, hookSafeID(id))
+		}
 		switch {
 		case row.State == "unsupported" || row.State == "refused_version":
 			delivery, reason = "unsupported", "connector reports an unsupported host/version"
@@ -320,6 +354,13 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 	}
 	if matches > 1 {
 		return "unavailable", "conflicting connector status rows"
+	}
+	if len(aside) > 0 {
+		inbox := "vecnet --net " + hookShellWord(b.Profile)
+		if b.As != "" {
+			inbox += " --as " + b.As
+		}
+		reason += "; Codex has not confirmed these messages of an earlier binding of this thread, so they are not sent again (read them in the inbox of the profile that was bound then; if it was this one, with `" + inbox + " inbox`): " + strings.Join(aside, ", ")
 	}
 	return delivery, reason
 }

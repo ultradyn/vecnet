@@ -44,3 +44,6 @@ func lockPath(ctx context.Context, path string) (func(), error) {
 		}
 	}
 }
+
+// lockShared excludes everybody here: a lock file has one owner.
+func lockShared(ctx context.Context, path string) (func(), error) { return lockPath(ctx, path) }
