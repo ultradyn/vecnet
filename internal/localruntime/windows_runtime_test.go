@@ -1157,10 +1157,11 @@ func tellCommandLines(t *testing.T) bool {
 	t.Cleanup(func() { commandLine = before })
 	return false
 }
-func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
-	o, _ := windowsUpgradeFixture(t)
-	lines := tellCommandLines(t)
-	install := func(version string) string {
+
+// windowsReleases returns a function that installs a version and makes it look old,
+// and one that expects the named releases and no others.
+func windowsReleases(t *testing.T, o Options) (install func(version string) string, expect func(when string, releases ...string)) {
+	install = func(version string) string {
 		t.Helper()
 		o.Version = version
 		release := ensureWindowsTest(t, o).Release
@@ -1170,7 +1171,7 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 		Age(t, root(o.Home))
 		return release
 	}
-	expect := func(when string, releases ...string) {
+	expect = func(when string, releases ...string) {
 		t.Helper()
 		got := ReleaseNames(t, o.Home)
 		for i := range releases {
@@ -1182,20 +1183,14 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 			t.Fatalf("%s: %v, want %v", when, got, releases)
 		}
 	}
+	return install, expect
+}
+func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	tellCommandLines(t)
+	install, expect := windowsReleases(t, o)
 	v1, v2 := install("v1"), install("v2")
 	expect("after one upgrade", v1, v2)
-	// The CLI of the third release is this test, so that it can be started.
-	small, e := os.ReadFile(o.Binary)
-	if e != nil {
-		t.Fatal(e)
-	}
-	self, e := os.ReadFile(os.Args[0])
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
-		t.Fatal(e)
-	}
 	v3 := install("v3")
 	expect("after two upgrades", v2, v3)
 	if e := os.Remove(filepath.Join(v3, "windows-host.ps1")); e != nil {
@@ -1203,13 +1198,32 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 	}
 	install("v3")
 	expect("after a repair of the same release", v2, v3)
+}
+func TestWindowsReleasesOfRunningProcessesAreKept(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	lines := tellCommandLines(t)
+	install, expect := windowsReleases(t, o)
+	small, e := os.ReadFile(o.Binary)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// The CLI of the first release is this test, so that it can be started.
+	self, e := os.ReadFile(os.Args[0])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
+		t.Fatal(e)
+	}
+	v1 := install("v1")
 	if e = os.WriteFile(o.Binary, small, 0700); e != nil {
 		t.Fatal(e)
 	}
+	v2 := install("v2")
 
 	// Like Node, the first process names the release on its command line only.
 	named := exec.Command(os.Args[0], "-test.run=^TestSleepHelper$", "sleep", v2)
-	started := exec.Command(filepath.Join(v3, "vecnet.exe"), "-test.run=^TestSleepHelper$", "sleep")
+	started := exec.Command(filepath.Join(v1, "vecnet.exe"), "-test.run=^TestSleepHelper$", "sleep")
 	for _, c := range []*exec.Cmd{named, started} {
 		if e := c.Start(); e != nil {
 			t.Fatal(e)
@@ -1222,17 +1236,17 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 		}
 	})
 	defer stop()
+	v3 := install("v3")
 	v4 := install("v4")
-	v5 := install("v5")
 	if lines {
-		expect("while two old releases are in use", v2, v3, v4, v5)
+		expect("while two old releases are in use", v1, v2, v3, v4)
 	} else {
-		expect("while an old release is in use", v3, v4, v5)
+		expect("while an old release is in use", v1, v3, v4)
 	}
 	stop()
 	// The system can hold the program for a moment after its process ended.
-	previous, latest := v4, v5
-	for i := 6; i < 10 && len(ReleaseNames(t, o.Home)) != 2; i++ {
+	previous, latest := v3, v4
+	for i := 5; i < 9 && len(ReleaseNames(t, o.Home)) != 2; i++ {
 		time.Sleep(200 * time.Millisecond)
 		previous, latest = latest, install(fmt.Sprintf("v%d", i))
 	}
