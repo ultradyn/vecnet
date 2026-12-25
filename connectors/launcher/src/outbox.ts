@@ -54,6 +54,7 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
   let openers: Wait = { from: 0, until: 0 }; // The hourly limit on new threads.
   const deferredAt = new Map<number, number>();
   const over = (w: Wait) => clock.now() >= w.until || clock.now() < w.from;
+  let current: OutboxRow | undefined, broken = false; // The row in work, and whether the ledger failed last time.
   const limited = new Set<number>(); // Rows whose 429 is already logged.
   const failing = new Map<number, number>(); // Rows that used up a retry cycle, with how many of them ended in a 500.
   const ownFault = (row: OutboxRow) => (failing.get(row.id) ?? 0) >= OWN_FAULT_CYCLES;
@@ -125,15 +126,29 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
   }
   /** Names a row in the log. A receipt from the ingress has no job in its tag, so its thread gives it. */
   function named(row: OutboxRow): Record<string, unknown> {
-    const thread = threadOf(row);
-    const job = row.tag.startsWith('job_') ? undefined : ledger.jobByThread(thread) ?? ledger.jobByEscalationThread(thread);
-    return { key: row.key, tag: row.tag, ...(job ? { jobId: job.jobId } : {}) };
+    let jobId: string | undefined;
+    try {
+      const thread = threadOf(row);
+      if (!row.tag.startsWith('job_')) jobId = (ledger.jobByThread(thread) ?? ledger.jobByEscalationThread(thread))?.jobId;
+    } catch { /* The line goes out without the job. */ }
+    return { key: row.key, tag: row.tag, ...(jobId ? { jobId } : {}) };
+  }
+  /** The ledger failed, which ends this run. The daemon starts the next one. */
+  function failed(signal: AbortSignal): void {
+    if (!broken && !signal.aborted) log.error('outbox failed; trying again', current && named(current));
+    broken = true;
+  }
+  /** The ledger took what the outbox had for it. */
+  function worked(): void {
+    if (broken) log.info('outbox goes on');
+    broken = false;
   }
   function defer(row: OutboxRow, ms: number, holds: Holds): void {
     const from = clock.now(), until = from + Math.min(ms, LONGEST_WAIT_MS);
     ledger.deferOutbox(row.id, until); deferredAt.set(row.id, from);
     if (holds === 'everything') hold = { from, until };
     if (holds === 'new threads') openers = { from, until };
+    worked();
   }
   function block(err: HubError): void {
     if (!blocked) log.error('outbox blocked', { status: err.status, code: err.code });
@@ -159,8 +174,10 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
   async function drain(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       if (!over(hold)) { await wait(hold.until - clock.now(), signal); continue; }
+      current = undefined;
       const { row, dueAt } = next();
-      if (!row) { await wait(dueAt === undefined ? undefined : dueAt - clock.now(), signal); continue; }
+      current = row;
+      if (!row) { worked(); await wait(dueAt === undefined ? undefined : dueAt - clock.now(), signal); continue; }
       let result: unknown, limit: HubError | undefined;
       try {
         // A 429 leaves the retry loop at once: other threads may still go. So
@@ -185,6 +202,7 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
               else log.warn('outbox rejected', { status: err.status, code: err.code, ...named(row) });
               for (const fn of rejected) fn({ ...row, state: 'failed', attempts: row.attempts + 1 }, err);
             });
+            worked();
             continue;
           }
         }
@@ -199,13 +217,14 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
         ledger.markOutbox(row.id, 'sent', result);
         for (const fn of sent) fn({ ...row, state: 'sent', result, attempts: row.attempts + 1 }, result);
       });
+      worked();
     }
   }
   return {
     enqueue(kind, key, payload, tag) { ledger.enqueue(kind, key, payload, tag); kick(); },
     kick,
     run(signal) {
-      if (!running) running = drain(signal).finally(() => { running = undefined; });
+      if (!running) running = drain(signal).catch((err: unknown) => { failed(signal); throw err; }).finally(() => { running = undefined; });
       return running;
     },
     onSent(fn) { sent.push(fn); },

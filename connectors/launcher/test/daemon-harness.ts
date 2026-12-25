@@ -165,6 +165,16 @@ export function failWrites(h: Harness, on: string, when = '1'): () => void {
   return () => change(`DROP TRIGGER ${name}`);
 }
 
+/** Makes every read whose SQL matches fail in this process, or the first `times` of them; returns what makes them work again. */
+export function failReads(sql: RegExp, times = Infinity): () => void {
+  const prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function (text, ...rest) {
+    if (times > 0 && sql.test(text)) { times--; throw new Error('injected'); }
+    return prepare.call(this, text, ...rest);
+  };
+  return () => { DatabaseSync.prototype.prepare = prepare; };
+}
+
 /** Push a launch and wait for its accepted and running reports. */
 export async function launched(h: Harness, extra: Record<string, unknown> = {}): Promise<{ d: Delivery; jobId: string; thread: string }> {
   const d = launch(h.clock.now(), extra);

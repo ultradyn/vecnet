@@ -477,9 +477,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const controller = new AbortController();
     const signal = controller.signal;
     const loops = new Set<Promise<unknown>>();
-    // It ends by itself only on a failed ledger write. The row it was at stays
-    // pending and may be at the hub already, which knows its key for a day: so
-    // nothing is sent again before the ledger takes a write.
+    // It ends by itself only when the ledger fails, and logs that. The row it was
+    // at stays pending and may be at the hub already, which knows its key for a
+    // day: so nothing is sent again before the ledger takes a write.
     async function sendOutbox(): Promise<void> {
       for (let failed = false; !signal.aborted;) {
         try {
@@ -488,7 +488,6 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         } catch {
           if (dead || signal.aborted) return;
           failed = true;
-          log.error('outbox failed; trying again', { wait_ms: RETRY_EVERY_MS });
           await clock.sleep(RETRY_EVERY_MS, signal).catch(() => {});
         }
       }
