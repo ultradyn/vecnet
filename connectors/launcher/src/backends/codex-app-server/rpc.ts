@@ -31,8 +31,9 @@ const allowed: ReadonlySet<string> = new Set<AllowedMethod>([
 export const messageLimit = 64 * 1024 * 1024;
 let wholeRead: Promise<unknown> = Promise.resolve();
 /** Reads that can reach the limit share this process's memory, so they run one
- * at a time. Return only what must outlive the read. An abort ends the wait at
- * once, but a read that has begun keeps the others out until it has ended. */
+ * at a time, also those of codex/engine.ts. Return only what must outlive the
+ * read. An abort ends the wait at once, but a read that has begun keeps the
+ * others out until it has ended. */
 export function readInTurn<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const leave = () => reject(signal.reason);

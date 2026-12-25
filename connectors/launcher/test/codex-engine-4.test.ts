@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { InflightRow } from '../src/codex/engine.ts';
 import { CodexRpcError } from '../src/codex/rpc.ts';
+import { readInTurn } from '../src/backends/codex-app-server/rpc.ts';
 import type { CodexRpc } from '../src/codex/rpc.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
 import { threadId, minute, hour, stub, eventually, harness, active, row, receiptSettles, claimReservations, deliveryGuards, ambiguousAfterAccept } from './codex-engine-harness.ts';
@@ -596,6 +597,17 @@ test('engines in one process read full history pages one at a time', { skip: pro
   } });
   const engines = await Promise.all([1, 2, 3].map(() => harness(t, { status: active, wrap, seed: row({ state: 'unresolved' }) })));
   assert.ok(reads >= engines.length); assert.equal(most, 1);
+});
+
+test('an engine reads a full history page only when no session of the native backend reads one, and a stop does not wait for that', { timeout: 20_000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const whole = (h: RecoveryHarness) => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as any).itemsView === 'full').length;
+  const h = await harness(t, { status: active }), other = await harness(t, { status: active });
+  let release!: () => void; const reading = readInTurn(() => new Promise<void>(resolve => { release = resolve; }), new AbortController().signal);
+  for (const x of [h, other]) { x.kv.set('inflight:vn.seed', JSON.stringify({ ...row({ state: 'unresolved' }), owner: ownerOf(x.binding) })); x.engine.start(); }
+  await delay(200); assert.deepEqual([whole(h), whole(other)], [0, 0]);
+  await other.engine.stop(); assert.equal(whole(other), 0);
+  release(); await reading; while (!whole(h)) await delay(5);
+  await h.engine.stop();
 });
 
 // 'claiming:' is written before the claim runs and 'inflight:' before the guard.
