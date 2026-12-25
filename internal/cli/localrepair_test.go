@@ -664,8 +664,7 @@ func TestManagedHookRepairRejectsConcurrentUserEdit(t *testing.T) {
 	if got, _ := os.ReadFile(path); !bytes.Equal(got, changed) {
 		t.Fatalf("overwrote user edit: %s", got)
 	}
-	backups, _ := filepath.Glob(path + ".vecnet-backup-*")
-	if len(backups) != 0 {
+	if backups := hookBackups(t, a.getenv("HOME")); len(backups) != 0 {
 		t.Fatal("created backup/migration for unapproved preimage")
 	}
 }

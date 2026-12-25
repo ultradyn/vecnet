@@ -1526,17 +1526,19 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 	if w.stateDenied != nil && w.clock().Sub(w.stateProbed) >= stateReprobe && (w.identityOff || w.sameProfile()) {
 		w.probeState()
 	}
-	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error, display func() error) error {
+	try := func(show func(context.Context) error) error {
 		ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
 		defer cancel()
-		return show(ctx, w.identity, deliveryID, replay, display)
+		return show(ctx)
 	}
 	denied := w.stateDenied
 	if denied == nil {
 		if w.shown == nil {
 			return errDisplayDeferred
 		}
-		err := try(w.shown.displayFor, display)
+		err := try(func(ctx context.Context) error {
+			return w.shown.displayFor(ctx, w.identity, deliveryID, replay, display, w.replaceRecord)
+		})
 		if !errors.Is(err, errDisplayDeferred) || !unwritable(err) {
 			return err
 		}
@@ -1555,7 +1557,33 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 	if w.shown == nil {
 		return unrecorded()
 	}
-	return try(w.shown.displayUnrecorded, unrecorded)
+	return try(func(ctx context.Context) error {
+		return w.shown.displayUnrecorded(ctx, w.identity, deliveryID, replay, unrecorded)
+	})
+}
+
+// recordWait is how long a watch tries to record a line that it has printed while
+// another program has the state file open. The state lock is held meanwhile: no
+// other vecnet process could save that file either, only print the line again.
+const recordWait = 30 * time.Second
+
+// replaceState is platform.ReplaceIf; tests replace it.
+var replaceState = platform.ReplaceIf
+
+// replaceRecord puts the record of a printed line in place. Only the end of the
+// watch calls the longer wait off, and then the file may just have become free.
+func (w *watcher) replaceRecord(old, new string) error {
+	err := replaceState(old, new, platform.BusyLimit, nil)
+	if !heldByOther(err) {
+		return err
+	}
+	err = replaceState(old, new, recordWait-platform.BusyLimit, w.a.ctx.Err)
+	if stopped := w.a.ctx.Err(); stopped != nil && errors.Is(err, stopped) {
+		if err = replaceState(old, new, 0, nil); heldByOther(err) {
+			return stopped
+		}
+	}
+	return err
 }
 
 // sameProfile reports whether the config still names the hub and credential
@@ -1742,6 +1770,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 	}
 	printed := false
 	printEvent := func() error {
+		if w.deferred != nil {
+			// Not at each retry, but once more here: the first attempt may have
+			// met a busy cache.
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
 		var line []byte
 		switch {
 		case w.a.json:
@@ -1771,6 +1804,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			queueAck() // this watch already successfully handled the delivery
 			return nil
 		}
+		// Before the line, as for a page: a reader can answer it at once, while the
+		// record of the line can take long to save.
+		if !cached && w.deferred == nil {
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
 		if w.sharedDisplay() && f.deliveryID != "" {
 			if err := w.displayShared(f.deliveryID, replay, printEvent); err != nil {
 				if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
@@ -1784,9 +1822,6 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 		}
 		if f.deliveryID != "" {
 			w.seen.add(f.deliveryID)
-		}
-		if !cached {
-			w.a.rememberEvents(w.ch, []envelope.Event{ev})
 		}
 		if w.once && printed && wakePriority(ev.Data) {
 			// The first printed wake delivery ends a one-shot waiter. One that

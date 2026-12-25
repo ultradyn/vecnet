@@ -35,6 +35,10 @@ const matchesOwner = () => {
 if (argv.includes('codex') && argv.includes('verify')) {
   if (!matchesOwner() || plan.verifyFailure || existsSync(identityLost)) process.exitCode = 1;
   else console.log(JSON.stringify({ verified: true }));
+} else if (argv.includes('codex') && argv.includes('settle') && argv.includes('--ended')) {
+  // Like Go: the binding is gone from the file, and only its accepted claim proves it.
+  if (read().settleFailure || read().owner.generation === flag('--expect-generation')) process.exitCode = 1;
+  else if (!accepted()[flag('--claim')]) console.log(JSON.stringify({ unproven: true }));
 } else if (argv.includes('codex') && (argv.includes('guard') || argv.includes('settle'))) {
   // Serialize independently spawned CLI processes, as the Go binding lock does.
   while (true) {
@@ -43,15 +47,19 @@ if (argv.includes('codex') && argv.includes('verify')) {
   try {
     if (!matchesOwner() || !/^[a-f0-9]{32}$/.test(flag('--attempt'))) process.exitCode = 1;
     else if (argv.includes('settle')) {
-      if (!['accepted', 'rejected'].includes(flag('--outcome'))) process.exitCode = 1;
+      if (!['accepted', 'rejected'].includes(flag('--outcome')) || (read().olderCli && argv.includes('--unmarked'))) process.exitCode = 1;
       else if (read().settleFailure || existsSync(identityLost)) process.exitCode = 1;
       else if (existsSync(marker)) {
         const pending = JSON.parse(readFileSync(marker, 'utf8'));
         if (pending.claim !== flag('--claim') || pending.owner.generation !== read().owner.generation || pending.attempt !== flag('--attempt')) process.exitCode = 1;
         else { if (flag('--outcome') === 'accepted') accept(flag('--claim')); unlinkSync(marker); }
-      } else if (argv.includes('--receipt-key') && !accepted()[flag('--claim')]) process.exitCode = 1; // Like Go: a receipt needs a marker or an accepted claim.
+      } else if (argv.includes('--receipt-key') && !accepted()[flag('--claim')]) {
+        // Like Go: a receipt needs a marker, an accepted claim, or --unmarked and the claim itself.
+        if (argv.includes('--unmarked') && JSON.parse(readFileSync(plan.claims, 'utf8'))[flag('--claim')]?.length) accept(flag('--claim'));
+        else process.exitCode = 1;
+      }
     } else if (accepted()[flag('--claim')] || existsSync(marker) || !(JSON.parse(readFileSync(plan.claims, 'utf8'))[flag('--claim')]?.length)) process.exitCode = 1;
-    else if (plan.guardFailure === 'refuse') process.exitCode = 1;
+    else if (read().expired || plan.guardFailure === 'refuse') process.exitCode = 1; // Like Go: no guard for an expired binding.
     else if (plan.guardFailure === 'identity') { writeFileSync(identityLost, ''); process.exitCode = 1; }
     else {
       const claim = flag('--claim');
@@ -110,8 +118,8 @@ if (argv.includes('codex') && argv.includes('verify')) {
   } else if (flag('--event') === 'user-prompt') {
     const claimed = new Set(Object.values(claims).flat());
     console.log(JSON.stringify({ deliveries: (plan.items ?? []).filter((i: { id: string }) => !claimed.has(i.id)).map((i: { id: string }) => i.id) }));
-  } else if (plan.retry) {
-    console.log(JSON.stringify({ version: 1, deliveries: [], retry: true }));
+  } else if (plan.retry || read().expired) {
+    console.log(JSON.stringify({ version: 1, deliveries: [], retry: true, ...(plan.refused ? { refused: plan.refused } : {}) }));
   } else if (plan.refused) {
     console.log(JSON.stringify({ version: 1, refused: plan.refused, deliveries: [] }));
   } else {

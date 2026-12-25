@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -57,6 +58,38 @@ class Installation(unittest.TestCase):
             self.assertEqual(unit.stat().st_mode & 0o777, 0o600)
             self.assertFalse((unit.parent / 'default.target.wants').exists())
             self.assertEqual(len(list((home / '.local/share/vecnet-codex').glob('*/connectors/launcher/src/codex/delivery-main.ts'))), 1)
+
+    def test_same_build_can_be_staged_again_while_it_runs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            binary = home / 'new-vecnet'
+            # A script would not do: only a running executable refuses to be opened.
+            shutil.copy2(sys.executable, binary)
+            command = ['python3', str(SCRIPT), '--binary', str(binary), '--node', shutil.which('node')]
+            environment = {**os.environ, 'HOME': str(home)}
+            subprocess.run(command, env=environment, capture_output=True, check=True)
+            staged, = (home / '.local/share/vecnet-codex').glob('*/vecnet')
+            entry = staged.parent / 'connectors/launcher/src/codex/delivery-main.ts'
+            damaged = staged.parent / 'connectors/launcher/package.json'
+            source = damaged.read_bytes()
+            damaged.write_bytes(source[:10])
+            staged.chmod(0o755)
+            before = entry.stat()
+            child = subprocess.Popen([str(staged), '-c', 'import sys; print("up", flush=True); sys.stdin.read()'],
+                                     env={**environment, 'PYTHONHOME': sys.base_prefix},
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(child.stdout.readline(), 'up\n')
+                result = subprocess.run(command, env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(child.poll())
+            finally:
+                child.communicate('')
+            self.assertEqual((entry.stat().st_ino, entry.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            self.assertEqual(damaged.read_bytes(), source)
+            self.assertEqual(staged.stat().st_mode & 0o777, 0o700)
+            self.assertEqual([p for p in staged.parent.rglob('*') if '.before-codex-' in p.name or p.name.startswith('tmp')], [])
+
 
 
 if __name__ == '__main__':
