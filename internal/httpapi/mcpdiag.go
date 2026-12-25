@@ -34,7 +34,9 @@ func (s *server) getMCPDiag(w http.ResponseWriter, r *http.Request) {
 		}
 		after = n
 	}
+	// Read first, so that no record below next is missing from the page.
+	ring, next := mcpdiag.Position()
 	records := mcpdiag.Snapshot(mcpdiag.Filter{Peer: q.Get("peer"), Method: q.Get("method"), Limit: limit, After: after, AfterSet: q.Has("after")})
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"records": records})
+	writeJSON(w, http.StatusOK, map[string]any{"records": records, "ring": ring, "next": next})
 }
