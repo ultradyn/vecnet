@@ -58,6 +58,12 @@ func validateCodexStateJSON(raw []byte) error {
 // then sync the rename before acknowledging a claim, ownership transfer, or send.
 // The first write syncs the ancestors too: the state directory may be new.
 func writeCodexDurable(path string, raw []byte) error {
+	return writeCodexDurableBy(path, raw, platform.Replace)
+}
+
+// writeCodexDurableBy is writeCodexDurable with another way to put the synced
+// temporary file in place.
+func writeCodexDurableBy(path string, raw []byte, replace func(old, new string) error) error {
 	dir := filepath.Dir(path)
 	if err := platform.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -81,7 +87,7 @@ func writeCodexDurable(path string, raw []byte) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := platform.Replace(tmp, path); err != nil {
+	if err := replace(tmp, path); err != nil {
 		return err
 	}
 	return syncCodexDirectories(dir)

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -534,10 +535,49 @@ func TestBusyDisplayStateNamesNoAccessRights(t *testing.T) {
 	err := f.displayFor(t.Context(), &id, "dly_1", false, func() (err error) {
 		reader, err = os.Open(path)
 		return err
-	})
+	}, platform.Replace)
 	reader.Close()
 	if !errors.Is(err, errWatchOutput) || strings.Contains(err.Error(), "fix the access") || !strings.Contains(err.Error(), "start the watch again") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// A watch has printed the line already, so it waits longer for the record.
+func TestWatchRecordOutlastsReader(t *testing.T) {
+	for name, tc := range map[string]struct{ held, least, most time.Duration }{
+		"closed after 10 s": {10 * time.Second, 10 * time.Second, 11 * time.Second},
+		"never closed":      {time.Hour, 30 * time.Second, 30 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state", "p.json")
+			id := hookIdentity{Hub: "http://hub.example", Caller: "peer_test", Cred: hookCredential("test")}
+			w := &watcher{a: &app{ctx: t.Context()}, shown: &stateFile{path}, identity: &id}
+			if err := w.shown.prepareDisplay(t.Context(), &id, true); err != nil {
+				t.Fatal(err)
+			}
+			var reader *os.File
+			var waited time.Duration
+			var waits *[]time.Duration
+			waits = onBusy(t, func(attempt int) {
+				if waited += (*waits)[attempt-1]; waited > tc.held {
+					reader.Close()
+				}
+			})
+			printed := 0
+			err := w.displayShared("dly_1", false, func() (err error) {
+				printed++
+				reader, err = os.Open(path)
+				return err
+			})
+			reader.Close()
+			recorded := slices.Contains(readHookState(t, path).Displayed, "dly_1")
+			if want := tc.held < recordWait; recorded != want || (err == nil) != want || printed != 1 || waited < tc.least || waited > tc.most {
+				t.Fatalf("recorded = %t, printed %d times, waited %v: %v", recorded, printed, waited, err)
+			}
+			if err != nil && !errors.Is(err, errWatchOutput) {
+				t.Fatalf("error = %v", err)
+			}
+		})
 	}
 }
 
