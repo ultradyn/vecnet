@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -272,6 +273,95 @@ func TestCodexUnbindTakesTheProfileOfItsOwnConfig(t *testing.T) {
 	f.ok("--net", "q", "unbind")
 	if got := f.threads(); len(got) != 1 || got[0] != bindT2 {
 		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// The config directory of a binding became a symlink to the one of another config, which
+// has a profile of that name with a peer of its own. The state there is not the binding's,
+// so the printed command must work without it, and leave it as it is.
+func TestCodexUnbindOfARowThatLeadsToAnotherConfig(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		expired, otherBound bool
+	}{{"live", false, false}, {"expired", true, false}, {"both bound", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			config, home := f.secondBinding() // q, bindT2
+			if c.expired {
+				f.now = f.now.Add(48 * time.Hour)
+			}
+			other := filepath.Join(f.env["HOME"], "other", "config.toml")
+			f.env["VECNET_CONFIG"] = other
+			f.config(f.hub)
+			f.peer.Store("peer_B")
+			generation := strings.Repeat("c", 32)
+			if c.otherBound {
+				f.bind("q", bindT1)
+				generation = bindValue[string](t, f.entries()[1], "generation")
+			}
+			state, err := statePathForConfig(other, "q", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := []byte(`{"hub":"` + f.hub + `","caller":"peer_B_q","app_cursor":"e1.0","shown":["dly_1"],"claims":[{"ID":"dly_1","After":"e1.0","Priority":"wake","Claim":"c1","Generation":"` + generation + `"}]}`)
+			if err := cliFixtureMkdirAll(filepath.Dir(state), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(state, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(config)
+			if err := os.Rename(dir, dir+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, filepath.Dir(other), dir); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			if c.otherBound {
+				if code, _, _ := f.run(f.verifyFlags(1)...); code == 0 {
+					t.Fatal("control: two bindings share one state, and one of them was verified")
+				}
+			}
+			args := printedUnbind(t, f.env)
+			if want := []string{"codex", "unbind", "--thread", bindT2, "--codex-home", home}; !slices.Equal(args, want) {
+				t.Fatalf("printed command %q, want %q", args, want)
+			}
+			if code, _, errs := runCodexCLI(t, f.env, args...); code != 0 {
+				t.Fatalf("exit %d, %s", code, errs)
+			}
+			if after, err := os.ReadFile(state); err != nil || !bytes.Equal(raw, after) {
+				t.Fatalf("the state of the other profile changed: %s, %v", after, err)
+			}
+			if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "q", "") || file.disabled(other, "q", "") {
+				t.Fatalf("opt-outs: %+v, %v", file, err)
+			}
+			if !c.otherBound {
+				if got := f.threads(); len(got) != 0 {
+					t.Fatalf("bindings left: %v", got)
+				}
+				return
+			}
+			if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+				t.Fatalf("bindings left: %v", got)
+			}
+			f.ok(f.verifyFlags(0)...)
+		})
+	}
+}
+
+// While the config is in place, the state beside it is the binding's own. Another
+// identity there is not explained by a path, so unbind still refuses.
+func TestCodexUnbindRefusesAnotherIdentityBesideItsConfig(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	state := f.seedGuardClaim("send1")
+	if err := (stateFile{state}).update(t.Context(), func(s *hookState) error { s.Caller = "peer_other"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(state)
+	f.rejected("delivery state identity changed", "unbind", "--thread", bindT1, "--codex-home", f.home)
+	if after, _ := os.ReadFile(state); !bytes.Equal(before, after) || len(f.threads()) != 1 {
+		t.Fatalf("state %s, bindings %v", after, f.threads())
 	}
 }
 

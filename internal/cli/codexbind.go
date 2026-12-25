@@ -396,11 +396,12 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				return usageErr(msg)
 			}
 			if remove {
-				if err := a.codexTransferClaims(b); err != nil {
+				err := a.codexTransferClaims(b)
+				if err != nil && !errors.Is(err, errCodexOtherState) {
 					return err
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
-				if filepath.IsAbs(b.ConfigPath) {
+				if filepath.IsAbs(b.ConfigPath) && err == nil { // Else that is the other profile's.
 					optouts.disable(codexResolvedPath(b.ConfigPath), b.Profile, b.As)
 				}
 			}
