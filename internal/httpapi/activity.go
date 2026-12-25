@@ -10,12 +10,12 @@ import (
 )
 
 // opActivity is GET /v1/admin/activity (PROTOCOL §2.13 "Activity feed"): an
-// operator-only SSE stream of committed thread activity, metadata only. It is
-// ephemeral and lossy: nothing is replayed, Last-Event-ID is ignored, and a
-// subscriber that falls behind gets "event: resync" in place of what it
-// missed. The first frame is "event: ready"; clients refetch their thread
-// lists then and on every resync. The credential is checked again on each
-// heartbeat, so rotation ends the stream.
+// operator-only SSE stream of committed thread activity and changed hosts,
+// metadata only. It is ephemeral and lossy: nothing is replayed, Last-Event-ID
+// is ignored, and a subscriber that falls behind gets "event: resync" in place
+// of what it missed. The first frame is "event: ready"; clients refetch the
+// threads and hosts they show then and on every resync. The credential is
+// checked again on each heartbeat, so rotation ends the stream.
 func (s *server) opActivity(w http.ResponseWriter, r *http.Request) {
 	drain, done := s.Drain.join()
 	defer done()

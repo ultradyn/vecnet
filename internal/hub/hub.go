@@ -168,8 +168,11 @@ type Hub struct {
 	NotifyRetry []time.Duration
 
 	// Activity is the operator's live, lossy feed of committed thread
-	// activity (GET /v1/admin/activity). The zero value is ready.
+	// activity and changed hosts (GET /v1/admin/activity). The zero value is
+	// ready.
 	Activity ActivityFeed
+
+	hosts hostTable // the machines' latest reports (ReportHost)
 
 	retentionMu          sync.Mutex
 	retentionLast        EventRetentionStatus

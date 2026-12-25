@@ -180,6 +180,9 @@ admin (operator credential):
   peer limits <peer> --sends-per-min N --threads-per-hour N
   peer rename <id> <name>
   peer disable <id> | peer enable <id> | peer archive <id> | peer unarchive <id>
+  host invite [--ttl 24h] [--copy]    prints the command to run on the machine, once
+  host list                           machines that may report, and when each last did
+  host revoke <host_id>
   route add --owner ID --url URL | route verify <route_id>
   route add --owner ID --kind grokbot --url URL --key-file PATH [--grokbot-transport delivery_v1|recipient_drain_v1]
   route list [--json] | route rotate <route_id> --key-file PATH | route remove <route_id>
@@ -694,6 +697,8 @@ func (a *app) dispatchOnce(cmd string, args []string) error {
 		return a.cmdAgent(args)
 	case "invite":
 		return a.cmdInvite(args)
+	case "host":
+		return a.cmdHost(args)
 	case "route":
 		return a.cmdRoute(args)
 	case "source":
@@ -1217,7 +1222,7 @@ func checkArgumentID(field, value string, kinds ...ids.Prefix) error {
 	// Classify only fixed known prefixes; no malformed or received bytes are
 	// ever interpolated into a local error, even when they look like an ID.
 	head, _, _ := strings.Cut(value, "_")
-	kindName := map[string]string{"thr": "thread", "msg": "message", "dly": "delivery", "job": "job", "apr": "approval", "src": "source", "prn": "principal", "ntc": "notice", "blo": "blob"}[head]
+	kindName := map[string]string{"thr": "thread", "msg": "message", "dly": "delivery", "job": "job", "apr": "approval", "src": "source", "prn": "principal", "ntc": "notice", "host": "host", "blo": "blob"}[head]
 	if kindName != "" {
 		label += " looks like a " + kindName + " ID"
 	} else if canonicalCursor(value) {
