@@ -18,7 +18,7 @@ const (
 	guidePeerGroups     = "Peer management: vecnet_peer_create requires a principal credential and an allowed kind, name (1-128 characters) and idempotency_key. Same key/body returns the original {peer, idempotency_key}; it issues no peer credential. A principal may disable/re-enable only peers it created and still owns; re-enabling counts toward its active-peer limit. Groups: create/add accepts 1-64 member peer IDs you may message. Creation includes you and is not idempotent. Adding requires existing membership; existing members are ignored."
 )
 
-var guideAvatars = "Avatars: give exactly one of standard data_base64 (at most 160 KiB decoded) or a public HTTPS url (at most 2048 characters, image at most 2 MiB, 10-second fetch, no redirects). PNG, JPEG, GIF and WebP are accepted; SVG is refused. The hub center-crops to a square, resizes to 128x128 and stores a PNG, without retaining the URL. Limit: " + strconv.Itoa(hub.DefaultAvatarChangesPerHour) + " changes/hour. Clear restores the initial."
+var guideAvatars = "Avatars: give exactly one of standard data_base64 (at most 160 KiB decoded) or a public HTTPS url (at most 2048 characters, image at most 2 MiB, 10-second fetch, port 443 only, no redirects). PNG, JPEG, GIF and WebP are accepted; SVG is refused. The hub center-crops to a square, resizes to 128x128 and stores a PNG, without retaining the URL. Limit: " + strconv.Itoa(hub.DefaultAvatarChangesPerHour) + " changes/hour and " + strconv.Itoa(hub.AvatarFetchesPerHour) + " url fetches/hour, failed ones included. Clear restores the initial."
 
 var guideReactions = func() string {
 	defaults := make([]string, len(envelope.ReactionEmoji))
