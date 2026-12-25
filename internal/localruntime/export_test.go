@@ -28,11 +28,12 @@ func ChangeUnitTemplate(t *testing.T, change func(string) string) {
 	t.Cleanup(func() { makeUnit = before })
 }
 
-// StageFewAssets makes releases small until the test ends.
+// StageFewAssets makes releases small until the test ends. They hold the name of a directory of this test, so that
+// no other test, in this process or another, stages the same release.
 func StageFewAssets(t *testing.T) {
 	t.Helper()
 	before := connectorAssets
-	connectorAssets = []assetTree{{fstest.MapFS{"src/codex/delivery-main.ts": {Data: []byte("entry")}, "package.json": {Data: []byte("{}")}}, "connectors/launcher/"}}
+	connectorAssets = []assetTree{{fstest.MapFS{"src/codex/delivery-main.ts": {Data: []byte("entry")}, "package.json": {Data: []byte(t.TempDir())}}, "connectors/launcher/"}}
 	t.Cleanup(func() { connectorAssets = before })
 }
 
