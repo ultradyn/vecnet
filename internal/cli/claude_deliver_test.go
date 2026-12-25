@@ -599,7 +599,15 @@ func TestClaudeDeliverPeerClosedMidWriteIsExit4(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{}, 64)
+	accepting := make(chan struct{})
+	// The number of a closed fd is reused: an accept loop that outlived this
+	// test would take the connections of a later test's server.
+	defer func() {
+		unix.Shutdown(fd, unix.SHUT_RDWR)
+		<-accepting
+	}()
 	go func() {
+		defer close(accepting)
 		for {
 			cfd, _, err := unix.Accept4(fd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 			if err != nil {

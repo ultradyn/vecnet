@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -65,17 +66,96 @@ func TestHookInstallRefusesTempBinary(t *testing.T) {
 	root := filepath.VolumeName(os.TempDir()) + string(filepath.Separator)
 	opt := filepath.Join(root, "opt")
 	bin := platform.Exe("vecnet")
-	for _, tc := range []struct{ exe, want, warning string }{
-		{filepath.Join(os.TempDir(), "go-build123", "exe", bin), "vecnet", "temporary"},
+	temporary := filepath.Join(opt, "tmp")
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, temporary)
+	}
+	type binCase struct{ exe, want, warning string }
+	cases := []binCase{
+		{filepath.Join(temporary, "go-build123", "exe", bin), "vecnet", "temporary"},
+		{filepath.Join(opt, "cache", "_npx", "0123456789abcdef", "node_modules", "vecnet", "native", bin), "vecnet", "temporary"},
+		{filepath.Join(opt, "my_npx", bin), filepath.Join(opt, "my_npx", bin), ""},
 		{filepath.Join(opt, "project", ".worktrees", "x", "bin", bin), filepath.Join(opt, "project", ".worktrees", "x", "bin", bin), "worktree"},
+		{filepath.Join(opt, "project", ".claude", "worktrees", "x", bin), filepath.Join(opt, "project", ".claude", "worktrees", "x", bin), "worktree"},
 		{filepath.Join(opt, "bin", bin), filepath.Join(opt, "bin", bin), ""},
 		{filepath.Join(opt, "bin", "other"), "vecnet", ""},
-		{filepath.Join(filepath.Clean(os.TempDir())+"-other", bin), filepath.Join(filepath.Clean(os.TempDir())+"-other", bin), ""},
-	} {
+		{filepath.Join(temporary+"-other", bin), filepath.Join(temporary+"-other", bin), ""},
+	}
+	if runtime.GOOS != "windows" {
+		// The shared directory stays temporary for a process with its own TMPDIR.
+		cases = append(cases, binCase{"/tmp/x1/vecnet", "vecnet", "temporary"}, binCase{"/private/tmp/x1/vecnet", "vecnet", "temporary"}, binCase{"/tmpfoo/vecnet", "/tmpfoo/vecnet", ""})
+	}
+	for _, tc := range cases {
 		got, warning := defaultBin(tc.exe)
 		if got != tc.want || (tc.warning == "" && warning != "") || (tc.warning != "" && !strings.Contains(warning, tc.warning)) {
 			t.Errorf("defaultBin(%q)=(%q,%q), want (%q, %q)", tc.exe, got, warning, tc.want, tc.warning)
 		}
+	}
+}
+
+func TestInWorktreeRecognizesLinkedWorktree(t *testing.T) {
+	root := t.TempDir()
+	linked, checkout := filepath.Join(root, "linked"), filepath.Join(root, "checkout")
+	for _, dir := range []string{filepath.Join(linked, "bin"), filepath.Join(checkout, ".git"), filepath.Join(checkout, "bin")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(linked, ".git"), []byte("gitdir: "+filepath.ToSlash(checkout)+"/.git/worktrees/linked\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]bool{linked: true, checkout: false} {
+		exe := filepath.Join(dir, "bin", platform.Exe("vecnet"))
+		if got := inWorktree(exe); got != want {
+			t.Errorf("inWorktree(%q)=%t, want %t", exe, got, want)
+		}
+	}
+}
+
+func TestHookPathBelowResolvesSymlinks(t *testing.T) {
+	root := t.TempDir()
+	real, alias := filepath.Join(root, "real"), filepath.Join(root, "alias")
+	if err := os.Mkdir(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, tc := range []struct {
+		path, dir string
+		want      bool
+	}{
+		{filepath.Join(real, "x", "vecnet"), real, true},
+		{filepath.Join(real, "x", "vecnet"), alias, true},
+		{filepath.Join(alias, "x", "vecnet"), real, true},
+		{real + "foo", real, false},
+		{filepath.Join(root, "vecnet"), real, false},
+	} {
+		if got := hookPathBelow(tc.path, tc.dir); got != tc.want {
+			t.Errorf("hookPathBelow(%q, %q)=%t, want %t", tc.path, tc.dir, got, tc.want)
+		}
+	}
+}
+
+// The shared temporary directory stays temporary for a process with another TMPDIR.
+func TestHookInstallFromSharedTemporaryDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no shared temporary directory")
+	}
+	a, root, _ := localRegistryFixture(t)
+	localPolicyTemporary(t)
+	var errs bytes.Buffer
+	a.stderr = &errs
+	path := filepath.Join(root, "hooks.json")
+	if err := a.cmdHookInstall([]string{"--client", "codex", "--settings", path, "--write"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "/tmp/") || !strings.Contains(string(raw), `"vecnet hook --client codex`) || !strings.Contains(errs.String(), "executable is temporary") {
+		t.Fatalf("hooks call a temporary copy: %s\n%s", raw, errs.String())
 	}
 }
 

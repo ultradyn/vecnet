@@ -726,6 +726,41 @@ func TestMonitorLineMarksSpilledPreview(t *testing.T) {
 	}
 }
 
+// The inbox and plain watch line marks the same cut, before the labels and
+// the attachment count.
+func TestInboxLineMarksSpilledPreview(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	line := func(truncated bool, atts ...map[string]any) string {
+		raw, _ := json.Marshal(map[string]any{"delivery_id": "dly_1", "message": map[string]any{
+			"message_id": "msg_1", "thread_id": "thr_X", "sender": "peer_h",
+			"content": map[string]any{"text": "preview", "truncated": truncated}, "attachments": atts}})
+		return strings.TrimPrefix(inboxLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil), "e1.1 delivery thr_X peer_h msg_1 dly_1 ")
+	}
+	att := func(name, sha string, size int) map[string]any {
+		return map[string]any{"sha256": sha, "size": size, "media_type": "text/markdown", "name": name}
+	}
+	hosted := att("notes.txt", strings.Repeat("c", 64), 3)
+	hosted["blob_id"] = "blo_00000000000000000000000001"
+	own := att("message.md", strings.Repeat("b", 64), 3)
+	spill := att("message.md", sha, 5000)
+	marker := " …[+4993 bytes; full text: blob get " + sha + "]"
+	const cut = " …[truncated by the hub]"
+	for _, tc := range []struct{ name, got, want string }{
+		{"spilled", line(true, spill), "preview" + marker + " [+1 attachment(s)]"},
+		{"own message.md before the spill", line(true, own, spill), "preview" + marker + " [+2 attachment(s)]"},
+		{"own message.md, not spilled", line(false, own), "preview [+1 attachment(s)]"},
+		{"own message.md after another file, no spill", line(true, own, att("report.txt", sha, 5000)), "preview" + cut + " [+2 attachment(s)]"},
+		{"no reference", line(true), "preview" + cut},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	if got := line(true, hosted, spill); got != "preview"+marker+" [attachment: notes.txt] [+2 attachment(s)]" {
+		t.Errorf("the marker does not come before the labels: %q", got)
+	}
+}
+
 // No line type is cut. A hub notice's full text is unrecoverable once it is
 // cleared, replaced or expired (`notice list` is active-only) and a
 // presence note rides only the transient event, so the whole line is the

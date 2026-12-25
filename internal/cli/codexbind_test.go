@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -279,6 +280,24 @@ func TestCodexBindTTL(t *testing.T) {
 	for _, duration := range []string{"30m", "169h", "nonsense"} {
 		f.rejected("ttl", "--net", "r", "bind", "--thread", bindID(3), "--ttl", duration)
 		f.rejected("idle-dormant", "--net", "r", "bind", "--thread", bindID(3), "--idle-dormant", duration)
+	}
+}
+
+// The connector keys a disabled binding on both values, so this is the bind
+// that enables it again.
+func TestCodexBindNewGenerationForSameThread(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	first := f.entries()[0]
+	f.now = f.now.Add(time.Hour)
+	f.bind("p", bindT1)
+	f.bind("p", bindT1, "--renew")
+	if same := f.entries()[0]; !bytes.Equal(first["generation"], same["generation"]) || !bytes.Equal(first["created_at"], same["created_at"]) {
+		t.Fatal("a plain bind or a renewal started a new generation")
+	}
+	f.bind("p", bindT1, "--expect-generation", bindValue[string](t, first, "generation"))
+	if next := f.entries()[0]; bytes.Equal(first["generation"], next["generation"]) || bytes.Equal(first["created_at"], next["created_at"]) {
+		t.Fatal("--expect-generation kept the old generation")
 	}
 }
 func TestCodexBindRenew(t *testing.T) {
@@ -652,6 +671,34 @@ func TestCodexBindCallerKinds(t *testing.T) {
 				}
 			} else if code != 0 || bindValue[string](t, f.entries()[0], "caller") != tc.caller {
 				t.Fatalf("principal identity: exit %d: %s", code, errs)
+			}
+		})
+	}
+}
+
+// The app-server hook disables a binding on a mismatch, so only an answer that
+// names someone else may be one.
+func TestCodexBindCallerMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, as, answer string
+		mismatch         bool
+	}{
+		{"peer other than --as", "peer_a", `{"kind":"peer","peer_id":"peer_b"}`, true},
+		{"recipient other than --as", "peer_a", `{"kind":"principal","principal_id":"prn_a","recipient_id":"peer_b"}`, true},
+		{"principal without --as", "", `{"kind":"principal","principal_id":"prn_a"}`, true},
+		{"operator", "", `{"kind":"operator"}`, true},
+		{"peer without an id", "peer_a", `{"kind":"peer"}`, false},
+		{"recipient not reported", "peer_a", `{"kind":"principal","principal_id":"prn_a"}`, false},
+		{"unknown kind", "", `{"kind":"other"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, tc.answer) }))
+			defer srv.Close()
+			a := &app{ctx: t.Context(), as: tc.as, getenv: func(string) string { return "" }}
+			_, err := a.codexBindCaller(newClient(srv.URL, "secret"))
+			var usage *usageError
+			if got := errors.As(err, new(codexCallerMismatch)); got != tc.mismatch || !errors.As(err, &usage) {
+				t.Fatalf("mismatch=%v, want %v; error %v must stay a usage error", got, tc.mismatch, err)
 			}
 		})
 	}

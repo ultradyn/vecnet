@@ -32,13 +32,20 @@ const (
 	ClientTimeout   = 30 * time.Second
 	tailBatch       = 50 // log events read per subscription per Step
 	drainBatch      = 50 // outbox rows considered per subscription per Step
-	stepParallel    = 8  // subscriptions served at once; a Step waits for all of them
+	stepParallel    = 8  // subscriptions served at once; see slotHold
 	previewBytes    = 1 << 10
 	doneRetention   = 24 * time.Hour // how long settled outbox rows are kept
-	// drainBudget stops a subscription starting a POST once it has held a Step
-	// this long. A dead callback's 30 s timeout still slows the Step it is in,
-	// but a slow one cannot hold it for a whole batch.
+	// drainBudget stops a subscription starting a POST once it has been served
+	// this long, so a slow callback yields before the end of its batch.
 	drainBudget = ClientTimeout
+	// slotHold is how long a subscription that Run serves counts against
+	// stepParallel while it waits for its callback. After that its slot goes to
+	// the next one, up to maxInFlight in all, until the answer comes: the work
+	// between two POSTs writes to the store, and many doing it at once would hold
+	// up the hub's own writes. It is under DefaultInterval, so the next pass finds
+	// the slot free.
+	slotHold    = 500 * time.Millisecond
+	maxInFlight = 64
 
 	terminalGated = "gated" // the delivery may no longer be pushed
 )
@@ -69,6 +76,13 @@ type Worker struct {
 
 	once sync.Once
 	mu   sync.Mutex // one Step at a time
+
+	// flight holds the subscriptions being served, by Run or by Step, and when
+	// its POST began: zero while it waits for none. The outbox has no claim of
+	// its own: two drains of one subscription would POST the same row twice.
+	flightMu sync.Mutex
+	flight   map[string]time.Time
+	freed    chan struct{} // signalled when one leaves flight
 }
 
 func (w *Worker) init() {
@@ -82,6 +96,8 @@ func (w *Worker) init() {
 		if w.Client == nil {
 			w.Client = w.Hub.EgressPolicy().Client(ClientTimeout)
 		}
+		w.flight = map[string]time.Time{}
+		w.freed = make(chan struct{}, 1)
 	})
 }
 
@@ -92,13 +108,66 @@ func (w *Worker) now() time.Time {
 	return w.Hub.Now()
 }
 
-// Run calls Step every Interval until ctx ends. Errors are logged and the
-// next interval runs.
+// begin claims subscription id; false means it is being served already. The
+// claim lasts until end, after every write of the drain.
+func (w *Worker) begin(id string) bool {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	if _, busy := w.flight[id]; busy {
+		return false
+	}
+	w.flight[id] = time.Time{}
+	return true
+}
+
+// sending notes that id waits for its callback from now on.
+func (w *Worker) sending(id string) {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	w.flight[id] = time.Now()
+}
+
+// answered notes that id works on its own again.
+func (w *Worker) answered(id string) {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	w.flight[id] = time.Time{}
+}
+
+func (w *Worker) end(id string) {
+	w.flightMu.Lock()
+	delete(w.flight, id)
+	w.flightMu.Unlock()
+	select {
+	case w.freed <- struct{}{}:
+	default:
+	}
+}
+
+// room reports whether Run may serve one subscription more.
+func (w *Worker) room() bool {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	held := 0
+	for _, since := range w.flight {
+		if since.IsZero() || time.Since(since) < slotHold {
+			held++
+		}
+	}
+	return held < stepParallel && len(w.flight) < maxInFlight
+}
+
+// Run does Step's work every Interval until ctx ends, but waits for no
+// callback: a subscription still being served is passed over, and the others
+// get their turn. Errors are logged and the next interval runs. When ctx ends,
+// which cuts POSTs short, Run returns once their outcome is stored.
 func (w *Worker) Run(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return nil
 	}
 	w.init()
+	var serving sync.WaitGroup
+	defer serving.Wait() // after cancel
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	wake := w.Hub.Preferences.Subscribe(ctx)
@@ -112,6 +181,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var queue []Subscription // still to be served in this round
+	last := ""               // the last subscription that had its turn
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -127,32 +198,76 @@ func (w *Worker) Run(ctx context.Context) error {
 				slog.Error("events: refresh preference schedules", "err", err)
 			}
 			continue
+		case <-w.freed:
 		case <-t.C:
+			now := w.now()
+			subs, err := w.live(ctx, now)
+			if err == nil {
+				queue = roundAfter(subs, last)
+				err = w.Store.pruneDone(ctx, now.Add(-doneRetention))
+			}
+			if err != nil && ctx.Err() == nil {
+				slog.Error("events: step", "err", err)
+			}
 		}
-		if _, err := w.Step(ctx); err != nil && ctx.Err() == nil {
-			slog.Error("events: step", "err", err)
+		for len(queue) > 0 && w.room() {
+			s := queue[0]
+			queue, last = queue[1:], s.ID
+			if !w.begin(s.ID) {
+				continue
+			}
+			serving.Go(func() {
+				defer w.end(s.ID)
+				if _, err := w.serve(ctx, s); err != nil && ctx.Err() == nil {
+					slog.Error("events: serve", "subscription_id", s.ID, "err", err)
+				}
+			})
 		}
 	}
 }
 
+// roundAfter returns subs, which are ordered by id, starting with the one that
+// follows last. A round cut short by the next tick so loses nobody its turn.
+func roundAfter(subs []Subscription, last string) []Subscription {
+	i := max(0, slices.IndexFunc(subs, func(s Subscription) bool { return s.ID > last }))
+	return slices.Concat(subs[i:], subs[:i])
+}
+
+// live applies what has fallen due by now (refresh schedules, expiry, tokens)
+// and returns the subscriptions that may be served, by id.
+func (w *Worker) live(ctx context.Context, now time.Time) ([]Subscription, error) {
+	if err := w.Store.refreshSchedules(ctx); err != nil {
+		return nil, err
+	}
+	if err := w.Store.expire(ctx, now); err != nil {
+		return nil, err
+	}
+	if err := w.Store.pauseExpiredTokens(ctx, now); err != nil {
+		return nil, err
+	}
+	subs, err := w.Store.Active(ctx, now)
+	return slices.DeleteFunc(subs, func(s Subscription) bool { return !s.Verified || s.PausedReason != "" }), err
+}
+
+// serve reads s's new log events into the outbox and drains what is due. The
+// caller has claimed s with begin.
+func (w *Worker) serve(ctx context.Context, s Subscription) (int, error) {
+	if err := w.tail(ctx, s); err != nil {
+		return 0, err
+	}
+	return w.drain(ctx, s)
+}
+
 // Step pauses subscriptions whose token has expired, then, for each live,
 // verified, unpaused subscription, reads new log events into the outbox and
-// drains what is due. It returns how many events were delivered (2xx).
+// drains what is due. It waits for all of them, leaves out any that Run is
+// serving, and returns how many events were delivered (2xx).
 func (w *Worker) Step(ctx context.Context) (int, error) {
 	w.init()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.Store.refreshSchedules(ctx); err != nil {
-		return 0, err
-	}
 	now := w.now()
-	if err := w.Store.expire(ctx, now); err != nil {
-		return 0, err
-	}
-	if err := w.Store.pauseExpiredTokens(ctx, now); err != nil {
-		return 0, err
-	}
-	subs, err := w.Store.Active(ctx, now)
+	subs, err := w.live(ctx, now)
 	if err != nil {
 		return 0, err
 	}
@@ -163,17 +278,14 @@ func (w *Worker) Step(ctx context.Context) (int, error) {
 		errs = make([]error, len(subs))
 	)
 	for i, s := range subs {
-		if !s.Verified || s.PausedReason != "" {
+		sem <- struct{}{}
+		if !w.begin(s.ID) {
+			<-sem
 			continue
 		}
-		sem <- struct{}{}
 		wg.Go(func() {
-			defer func() { <-sem }()
-			if err := w.tail(ctx, s); err != nil {
-				errs[i] = err
-				return
-			}
-			n, err := w.drain(ctx, s)
+			defer func() { w.end(s.ID); <-sem }()
+			n, err := w.serve(ctx, s)
 			sent.Add(int64(n))
 			errs[i] = err
 		})
@@ -368,6 +480,12 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		if now.Sub(started) >= drainBudget {
 			break
 		}
+		open := false
+		if r.body, open, err = w.Store.body(ctx, s.ID, r.eventID); err != nil {
+			return sent, err
+		} else if !open {
+			continue // a refresh or an unsubscribe has dropped it since
+		}
 		claimed := false
 		if strings.HasPrefix(r.eventID, deliveryPrefix) {
 			gate := w.Hub.DeliveryGate
@@ -394,7 +512,9 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		}
 		attemptStarted := time.Now()
 		observation := hub.RouteAttemptObservation{RouteID: s.ID, DeliveryID: r.eventID, Kind: "events", BodyBytes: len(r.body)}
+		w.sending(s.ID)
 		status, retryAfter, netErr := w.post(ctx, s, r, &observation)
+		w.answered(s.ID)
 		observation.HTTPStatus, observation.NetError = status, netErr
 		result, reason := "delivered", ""
 		retry, dead := false, false
@@ -414,14 +534,16 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		}
 		LogLifecycle("events.delivery", s, map[string]any{"event_id": r.eventID, "http_status": status, "duration_ms": time.Since(attemptStarted).Milliseconds(), "result": result, "reason": reason, "retry": retry, "dead": dead})
 		var delivered, stop bool
+		settle, done := w.Hub.SettleContext(ctx)
 		if netErr == nil || ctx.Err() == nil {
-			delivered, stop, err = w.record(context.WithoutCancel(ctx), s, r, status, retryAfter, netErr)
+			delivered, stop, err = w.record(settle, s, r, status, retryAfter, netErr)
 		}
 		if claimed {
-			if endErr := w.Hub.EndDispatch(ctx, r.eventID, false); err == nil {
+			if endErr := w.Hub.EndDispatch(settle, r.eventID, false); err == nil {
 				err = endErr
 			}
 		}
+		done()
 		// record and EndDispatch have returned, including their error paths.
 		// No settlement transaction or reachability lock is held here.
 		w.Hub.NoteRouteAttempt(ctx, observation)
@@ -542,7 +664,13 @@ func (w *Worker) post(ctx context.Context, s Subscription, r outboxRow, observat
 // transaction; pause counts only a transition from an unpaused subscription.
 func (w *Worker) record(ctx context.Context, s Subscription, r outboxRow, status int, retryAfter time.Duration, netErr error) (delivered, stop bool, err error) {
 	now := w.now()
-	w.Hub.ObservePush(ctx, s.PeerID, netErr == nil && status >= 200 && status < 300)
+	defer func() {
+		// Last, and only once the outcome is stored, as for a route's push: a
+		// stop may have time for one of the two writes only.
+		if err == nil {
+			w.Hub.ObservePush(ctx, s.PeerID, netErr == nil && status >= 200 && status < 300)
+		}
+	}()
 	switch {
 	case netErr == nil && status >= 200 && status < 300:
 		if err := w.Store.settle(ctx, s.ID, r.eventID, "", status, now); err != nil {

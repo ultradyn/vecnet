@@ -192,6 +192,12 @@ type Hub struct {
 	draining       bool                 // DrainStreams ran
 	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
+	own ownWrites // of outcomes, and of what a stop writes beside them
+
+	outcomeMu   sync.Mutex // guards outcomes
+	outcomes    []*outcome // waiting for storeOutcome
+	outcomeTurn sync.Mutex // held by the one caller storing outcomes; taken before outcomeMu
+
 	notifyMu     sync.Mutex         // guards notifyBusy and the closing of notifyStop
 	notifyBusy   map[string]int     // notify route → its notifications in flight; absent when none
 	notifyWG     sync.WaitGroup     // notification goroutines in flight
@@ -273,6 +279,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
 		streams: map[string]int{}, notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
 	h.notifyCtx, h.notifyCancel = context.WithCancel(context.Background())
+	h.linkGuard.writeCtx, h.linkGuard.writeStop = context.WithCancel(context.Background())
 	if err := h.loadIdentity(context.Background()); err != nil {
 		return nil, err
 	}

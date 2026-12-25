@@ -78,12 +78,15 @@ func (r *launcherRoot) MkdirAll(name string, mode fs.FileMode) error {
 	}
 	return r.Root.MkdirAll(name, mode)
 }
-func (r *launcherRoot) Rename(old, new string) error {
+func (r *launcherRoot) Rename(old, new string) error { return r.RenameIf(old, new, nil) }
+
+// RenameIf is Rename with a check, as platform.ReplaceIf has it.
+func (r *launcherRoot) RenameIf(old, new string, check func() error) error {
 	if runtime.GOOS == "windows" {
 		if !filepath.IsLocal(old) || !filepath.IsLocal(new) {
 			return usageErr("invalid launcher publication path")
 		}
-		return platform.Replace(filepath.Join(r.Name(), old), filepath.Join(r.Name(), new))
+		return platform.ReplaceIf(filepath.Join(r.Name(), old), filepath.Join(r.Name(), new), platform.BusyLimit, check)
 	}
 	return r.Root.Rename(old, new)
 }

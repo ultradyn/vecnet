@@ -521,7 +521,7 @@ func (a *app) reconcileClaudeEnrollment(ctx context.Context, r claudeEnrollment)
 		}
 		phase, reason = claudeEnrollmentRegistered, "exact Claude root registered passively (native delivery is not enabled; the legacy hook path is unchanged)"
 	}
-	if err := a.ensureLocalRuntime(ctx); err != nil {
+	if _, err := a.ensureEnrollmentRuntime(ctx); err != nil {
 		return fail(fmt.Errorf("claude setup recorded; local delivery runtime is not available: %w", err))
 	}
 	result.State, result.Reason = phase, reason

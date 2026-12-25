@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -195,6 +196,9 @@ func toolOutcome(name string, res any, err error) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("mcp: marshal tool result: %w", err)
 		}
+		if b, err = wellFormed(b); err != nil {
+			return nil, fmt.Errorf("mcp: repair tool result: %w", err)
+		}
 		text := string(b)
 		if guide, ok := res.(guideResult); ok {
 			text = guide.Text
@@ -210,6 +214,21 @@ func toolOutcome(name string, res any, err error) (any, error) {
 			map[string]any{"oldest_cursor": purged.Oldest.String()}), nil
 	}
 	return nil, invalidArguments(name, err)
+}
+
+// wellFormed returns b, the output of json.Marshal, without invalid UTF-8 and
+// lone surrogates: a strict decoder refuses the whole document for one of them.
+// json.Marshal replaces both in a string but not in a json.RawMessage, such as
+// a job_request.input, which holds what a peer sent. Only that has \ud escapes.
+func wellFormed(b []byte) ([]byte, error) {
+	if utf8.Valid(b) && !bytes.Contains(b, []byte(`\ud`)) && !bytes.Contains(b, []byte(`\uD`)) {
+		return b, nil
+	}
+	var v any
+	if err := decodeArgs(b, &v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
 }
 
 func toolFailure(code, msg string, details map[string]any) *mcp.CallToolResult {

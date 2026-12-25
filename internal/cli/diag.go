@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -38,8 +40,26 @@ func (a *app) cmdDiag(args []string) error {
 	if err != nil {
 		return err
 	}
+	return (&diagReader{a: a, c: c, query: q, limit: pageLimit, follow: o.has("follow"), now: time.Now, sleep: sleepCtx}).run()
+}
+
+// diagReader is one run of `diag mcp`. Tests replace now and sleep.
+type diagReader struct {
+	a      *app
+	c      *client
+	query  url.Values
+	limit  int // records in a full page
+	follow bool
+	now    func() time.Time
+	sleep  func(context.Context, time.Duration) bool
+}
+
+func (d *diagReader) run() error {
+	outage := reconnectStatus{out: d.a.stderr, name: "diag mcp", now: d.now}
 	var after uint64
+	var ring string
 	continuing := false
+	failures := 0
 	for {
 		var page struct {
 			Records []struct {
@@ -48,45 +68,73 @@ func (a *app) cmdDiag(args []string) error {
 				Kind     string         `json:"kind"`
 				Fields   map[string]any `json:"fields"`
 			} `json:"records"`
+			Ring string `json:"ring"` // empty from an older hub
 		}
 		if continuing {
-			q.Set("after", strconv.FormatUint(after, 10))
+			d.query.Set("after", strconv.FormatUint(after, 10))
 		}
-		if err := c.do(a.ctx, http.MethodGet, "/v1/diag/mcp", q, nil, &page); err != nil {
-			if a.ctx.Err() != nil && o.has("follow") {
+		if err := d.c.do(d.a.ctx, http.MethodGet, "/v1/diag/mcp", d.query, nil, &page); err != nil {
+			if d.a.ctx.Err() != nil && d.follow {
 				return nil
 			}
-			return err
+			if !d.follow || !hubAway(err) {
+				return err
+			}
+			failures++
+			outage.failed(errDetail(err))
+			if !d.sleep(d.a.ctx, reconnectDelay(failures)) {
+				return nil
+			}
+			continue
+		}
+		outage.live()
+		failures = 0
+		if page.Ring != ring {
+			// The hub restarted and counts from 1 again: its records up to
+			// after are not on this page. Without one the page is complete.
+			ring = page.Ring
+			if after > 0 {
+				after = 0
+				continue
+			}
 		}
 		continuing = true
 		for _, rec := range page.Records {
 			if rec.Sequence > after {
 				after = rec.Sequence
 			}
-			if a.json {
-				if err := json.NewEncoder(a.stdout).Encode(rec); err != nil {
+			if d.a.json {
+				if err := json.NewEncoder(d.a.stdout).Encode(rec); err != nil {
 					return err
 				}
 			} else {
 				fields, _ := json.Marshal(rec.Fields)
-				if _, err := fmt.Fprintf(a.stdout, "%s %s %s\n", rec.Time, rec.Kind, fields); err != nil {
+				// A field can hold a name that an OAuth client chose.
+				if _, err := fmt.Fprintln(d.a.stdout, displayText(fmt.Sprintf("%s %s %s", rec.Time, rec.Kind, fields))); err != nil {
 					return err
 				}
 			}
 		}
-		if !o.has("follow") {
+		if !d.follow {
 			return nil
 		}
 		// Drain full pages immediately before returning to the polling interval.
-		if len(page.Records) == pageLimit {
+		if len(page.Records) == d.limit {
 			continue
 		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-a.ctx.Done():
-			timer.Stop()
+		if !d.sleep(d.a.ctx, time.Second) {
 			return nil
-		case <-timer.C:
 		}
 	}
+}
+
+// hubAway reports an error that a restarting hub, or the proxy before it,
+// gives for a while.
+func hubAway(err error) bool {
+	var hub *hubError
+	if errors.As(err, &hub) {
+		return hub.Status == http.StatusBadGateway || hub.Status == http.StatusServiceUnavailable || hub.Status == http.StatusGatewayTimeout
+	}
+	var network *netError
+	return errors.As(err, &network)
 }

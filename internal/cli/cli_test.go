@@ -1290,6 +1290,64 @@ func TestPrincipalListFlattensNames(t *testing.T) {
 	t.Fatalf("missing safe principal line starting %q in %q", wantPrefix, human)
 }
 
+// The hub keeps only a preview of a long text in the message. Every view says
+// so and names the attachment that holds the rest, never a peer's own file of
+// that name.
+func TestSpilledTextIsMarkedInEveryView(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	bID, bSec := env.NewPeer("session", "B")
+	a, b := profileUser(t, env.URL, aSec), profileUser(t, env.URL, bSec)
+	own := filepath.Join(t.TempDir(), "message.md")
+	if err := os.WriteFile(own, []byte("not the full text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	full := strings.Repeat("word ", 1200) + "DO NOT DEPLOY"
+	sent := a.send(bID, full, "--hold", "--attach", own)
+	a.send("--thread", sent.ThreadID, "short", "--hold", "--attach", own)
+
+	marker := regexp.MustCompile(` …\[\+(\d+) bytes; full text: blob get ([0-9a-f]{64})\]`)
+	watched, stop := startWatch(t, b, "watch")
+	waitLine(t, watched, regexp.MustCompile(` short`), watchLineDeadline)
+	stop()
+	for view, out := range map[string]string{
+		"thread": b.mustRun("thread", sent.ThreadID),
+		"inbox":  b.mustRun("inbox"),
+		"watch":  watched.String(),
+	} {
+		m := marker.FindAllStringSubmatch(out, -1)
+		if len(m) != 1 || strings.Contains(out, "DO NOT DEPLOY") {
+			t.Errorf("%s: %d markers, want 1 for the spilled message alone: %.200q", view, len(m), out)
+			continue
+		}
+		file := filepath.Join(t.TempDir(), "full.txt")
+		b.mustRun("blob", "get", m[0][2], "--out", file)
+		if got, err := os.ReadFile(file); err != nil || string(got) != full {
+			t.Errorf("%s: the marker names %.40q (%v), not the full text", view, got, err)
+		}
+	}
+}
+
+// The hint for the next page of a thread runs as the same profile.
+func TestThreadMoreHintNamesTheProfile(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	bID, _ := env.NewPeer("session", "B")
+	a := profileUser(t, env.URL, aSec)
+	first := a.send(bID, "first", "--hold")
+	a.send("--thread", first.ThreadID, "second", "--hold")
+	code, out, errs := a.run("thread", first.ThreadID, "--limit", "1")
+	if want := "more: vecnet --net 'p' thread " + first.ThreadID + " --after '" + first.MessageID + "'\n"; code != 0 || errs != want {
+		t.Fatalf("exit %d, stderr %q, want %q", code, errs, want)
+	}
+	if !strings.Contains(out, "first") || strings.Contains(out, "second") {
+		t.Fatalf("thread --limit 1 = %q", out)
+	}
+	if out := a.mustRun(shellSplit(t, strings.TrimSpace(strings.TrimPrefix(errs, "more: vecnet ")))...); !strings.Contains(out, "second") {
+		t.Fatalf("the hinted command printed %q", out)
+	}
+}
+
 // TestThreadShowsSendTimeName: `vecnet thread` renders the sender as
 // name(peer_id) from each Message's sender_info, so a rename after the send
 // does not relabel old messages and no directory lookup is made.
