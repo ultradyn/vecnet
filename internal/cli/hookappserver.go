@@ -240,11 +240,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	out := appServerOut{Version: 1, Deliveries: []string{}, Entries: []appServerEntry{}, Priorities: map[string]string{}}
 	hubFailed := false
 	polled := func(page hookEvents, e error) (hookEvents, error) {
-		if e == nil && page.NextCursor == "" {
-			// Saving it would restart at the head of the log, past waiting wakes.
-			e = errors.New("hub answered without a cursor")
-		}
-		hubFailed = e != nil && !hookPurged(e)
+		hubFailed = false // claims survive a hub failure, but neither of these
 		afterPoll()
 		if _, err := a.codexOwner(o, hookNow()); err != nil {
 			return hookEvents{}, err
@@ -252,11 +248,15 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if a.ctx.Err() != nil {
 			return hookEvents{}, a.ctx.Err()
 		}
+		if e == nil && page.NextCursor == "" && !page.cut {
+			// Saving it would restart at the head of the log, past waiting wakes.
+			e = errors.New("hub answered without a cursor")
+		}
+		hubFailed = e != nil && !hookPurged(e)
 		return page, e
 	}
-	poll := func(after string, limit int) (hookEvents, error) {
-		body, e := a.pollLimit(a.ctx, c, after, 0, limit)
-		return polled(newHookEvents(body, limit), e)
+	read := func(after string, limit int, patient bool) (hookEvents, error) {
+		return polled(a.hookPoll(c, after, limit, patient))
 	}
 	claimed := []envelope.Event{}
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
@@ -264,16 +264,17 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
 		if s.AppCursor == "" {
-			head, e := poll("head", 0)
+			body, e := a.poll(c, "head", 0)
+			head, e := polled(newHookEvents(body, 0), e)
 			if e != nil {
 				return e
 			}
-			page, e := poll("", 0)
+			page, e := read("", 0, false)
 			if e != nil && !hookPurged(e) {
 				return e
 			}
 			s.AppCursor = head.NextCursor
-			if count, _ := page.unread(s); count > 0 {
+			if count, _ := page.unread(s); count > 0 || page.more {
 				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, page.more)})
 			}
 			return a.ctx.Err()
@@ -356,7 +357,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			r := s.Replay[i]
 			replayed[r.After] = true
-			page, e := poll(r.After, hookPollLimit)
+			page, e := read(r.After, hookPollLimit, len(out.Deliveries) == 0)
 			if hookPurged(e) {
 				replayPurged = true
 				s.Replay = slices.DeleteFunc(s.Replay, func(ref replayRef) bool {
@@ -367,6 +368,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 					return true
 				})
 				break
+			}
+			if hubFailed && len(claimed) > 0 {
+				break // what was read is kept; the rest is counted in more
 			}
 			if e != nil {
 				return e
@@ -392,7 +396,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		after := s.AppCursor
-		page, e := poll(after, hookPollLimit)
+		page, e := read(after, hookPollLimit, len(out.Deliveries) == 0)
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
@@ -402,18 +406,20 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return a.ctx.Err()
 			}
 			after = oldest
-			page, e = poll(after, hookPollLimit)
+			page, e = read(after, hookPollLimit, len(out.Deliveries) == 0)
 			if e != nil {
 				hubFailed, out.Again = true, true
 				a.appServerBound(s)
 				return a.ctx.Err()
 			}
 		}
-		if e != nil {
+		if e != nil && !(hubFailed && len(claimed) > 0) {
 			return e
 		}
+		// A failed read leaves an empty page, and the engine asks again.
+		out.Again = hubFailed
 		cut := false
-		for {
+		for e == nil {
 			start := after
 			for i, ev := range page.Events {
 				if a.ctx.Err() != nil {
@@ -453,7 +459,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				break
 			}
 			after = page.NextCursor
-			next, e := polled(a.hookPollOn(c, after))
+			next, e := read(after, hookPollLimit, false)
 			if hubFailed || hookPurged(e) {
 				break // the place is saved; the engine asks again
 			}
@@ -468,25 +474,25 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		out.More = len(more)
-		out.Again = !cut && page.more || replayPurged && len(more) > 0
+		out.Again = out.Again || !cut && page.more || replayPurged && len(more) > 0
 		a.appServerBound(s)
 		if len(claimed) > 0 {
 			a.rememberEvents(ch, claimed)
 		}
 		return a.ctx.Err()
 	})
-	// The event log failed and nothing was claimed. An empty answer would tell
-	// the engine that no wake is waiting.
-	if hubFailed && (err != nil || len(out.Deliveries) == 0 && len(out.Entries) == 0) {
-		retry()
-		return hookResult{}
-	}
 	if err != nil {
 		// A save that failed may still have replaced the state file. Without
 		// output the engine releases this nonce before it claims again.
 		if len(claimed) == 0 {
 			retry()
 		}
+		return hookResult{}
+	}
+	// The event log failed and nothing was claimed. An empty answer would tell
+	// the engine that no wake is waiting.
+	if hubFailed && len(out.Deliveries) == 0 && len(out.Entries) == 0 {
+		retry()
 		return hookResult{}
 	}
 	switch {

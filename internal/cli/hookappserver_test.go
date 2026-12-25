@@ -32,12 +32,12 @@ type appHookFixture struct {
 	purged    map[string]bool
 	polls     []string
 	asked     []string // polls with their limit
-	failAfter int      // answer this many polls, then 503
-	delay     time.Duration
-	failure   string
-	acked     string
-	acks      int
-	identity  string
+	// answer, when set, may take over a poll; n counts them from 1.
+	answer   func(n int, w http.ResponseWriter, r *http.Request) bool
+	failure  string
+	acked    string
+	acks     int
+	identity string
 }
 type appHookOutput struct {
 	Version int    `json:"version"`
@@ -108,9 +108,7 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		limit := r.URL.Query().Get("limit")
 		f.polls = append(f.polls, after)
 		f.asked = append(f.asked, strings.TrimSpace(after+" "+limit))
-		time.Sleep(f.delay)
-		if f.failAfter > 0 && len(f.polls) > f.failAfter {
-			http.Error(w, "unavailable", 503)
+		if f.answer != nil && f.answer(len(f.polls), w, r) {
 			return
 		}
 		if after == "" {
@@ -258,12 +256,21 @@ func (f *appHookFixture) run(t *testing.T, nonce, priorities string, extra ...st
 	}
 	return got, out, errs
 }
+func (f *appHookFixture) answerWith(answer func(n int, w http.ResponseWriter, r *http.Request) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answer, f.polls, f.asked = answer, nil, nil
+}
 
-// runFor is run with a deadline, for what a claim does as its time runs short.
-func (f *appHookFixture) runFor(t *testing.T, budget time.Duration, nonce, priorities string) (appHookOutput, string) {
+func (f *appHookFixture) claimArgs(nonce, priorities string) []string {
+	return []string{"--event", "app-server", "--claim", nonce, "--priorities", priorities, "--profile", "p", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration}
+}
+
+// runCut is run where a read of the log stops soon.
+func (f *appHookFixture) runCut(t *testing.T, nonce, priorities string) (appHookOutput, string) {
 	t.Helper()
-	setHookBudget(t, budget)
-	out, errs := runHook(t, f.env, "--event", "app-server", "--claim", nonce, "--priorities", priorities, "--profile", "p", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration)
+	endHookPollsAfter(t, 500*time.Millisecond)
+	out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
 	var got appHookOutput
 	if e := json.Unmarshal([]byte(out), &got); e != nil {
 		t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)

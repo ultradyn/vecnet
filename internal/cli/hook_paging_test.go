@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -88,6 +89,33 @@ func (h *pagingHub) asked() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.polls)
+}
+
+// endHookPollsAfter makes a read of the log stop after d, where the product
+// stops at two thirds of the time left. The rest of the run keeps the time that
+// a slow runner needs. Call it after the fixture, which sets the budget.
+func endHookPollsAfter(t *testing.T, d time.Duration) {
+	t.Helper()
+	previous := hookPollShare
+	hookPollShare = float64(d) / float64(hookBudget)
+	t.Cleanup(func() { hookPollShare = previous })
+	awaitHookWorkers(t) // one left behind still reads the share
+}
+
+func TestHookPollTime(t *testing.T) {
+	if got := hookPollTime(1500 * time.Millisecond); got != time.Second {
+		t.Fatalf("a read may take %s of 1.5 s, want 1 s", got)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	if !hookHasTime(ctx)() || !hookHasTime(t.Context())() {
+		t.Fatal("no time at the start of a run")
+	}
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Hour))
+	defer cancel()
+	if hookHasTime(expired)() {
+		t.Fatal("time left in an expired run")
+	}
 }
 
 func TestHookAsksForASmallPage(t *testing.T) {
@@ -213,18 +241,18 @@ func TestHookKeepsItsPlaceWhenALaterPageFails(t *testing.T) {
 	}
 }
 
-// With a third of its time left or less, a run saves its place and ends.
+// A run whose time for reading has passed saves its place and ends.
 func TestHookLeavesTimeToSaveItsPlace(t *testing.T) {
 	h := (&pagingHub{}).receipts(40).deliveries(1, "next run")
 	h.answer = func(n int, _ http.ResponseWriter, _ *http.Request) bool {
 		if n == 1 {
-			time.Sleep(2750 * time.Millisecond)
+			time.Sleep(700 * time.Millisecond)
 		}
 		return false
 	}
 	env, path := hookFixture(t, h.serve)
 	seedHook(t, path, "e1.0")
-	setHookBudget(t, 4*time.Second)
+	endHookPollsAfter(t, 500*time.Millisecond)
 	runHook(t, env, "--event", "user-prompt")
 	if got := h.asked(); len(got) != 1 || readHookState(t, path).PollCursor != "e1.32" {
 		t.Fatalf("polls=%q state=%+v, want one poll and its place", got, readHookState(t, path))
@@ -266,4 +294,160 @@ func TestHookAutoAckWithMoreWaitingThanAPage(t *testing.T) {
 	if s := readHookState(t, path); len(h.acks) != 0 || s.BacklogClear || s.PollCursor != "e1.9" {
 		t.Fatalf("acks=%q state=%+v, want no ack past a message nobody saw", h.acks, s)
 	}
+}
+
+// hookPartOf answers with the first whole events and half of the next, then
+// sends nothing more until the client gives up. With whole -1 it sends nothing.
+func hookPartOf(w http.ResponseWriter, r *http.Request, evs []envelope.Event, whole int) {
+	if whole < 0 {
+		<-r.Context().Done()
+		return
+	}
+	raw, _ := json.Marshal(pollBody{Events: evs[:whole+1], NextCursor: evs[whole].Cursor})
+	last, _ := json.Marshal(evs[whole])
+	end := strings.LastIndex(string(raw), string(last)) + len(last)/2
+	_, _ = w.Write(raw[:end])
+	w.(http.Flusher).Flush()
+	<-r.Context().Done()
+}
+
+func TestHookFirstRunKeepsAPartialCount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hub   *pagingHub
+		whole int
+		want  string
+	}{
+		{"deliveries", (&pagingHub{}).deliveries(20, "text"), 5, "\nat least 5 unacked deliveries waiting; run"},
+		{"receipts only", (&pagingHub{}).receipts(10).deliveries(10, "text"), 5, "\nunacked deliveries may be waiting; to check, run"},
+		{"nothing", (&pagingHub{}).deliveries(20, "text"), 0, "\nunacked deliveries may be waiting; to check, run"},
+		{"no answer", (&pagingHub{}).deliveries(20, "text"), -1, "\nunacked deliveries may be waiting; to check, run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.hub.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+				if n == 2 {
+					hookPartOf(w, r, tc.hub.events, tc.whole)
+				}
+				return n == 2
+			}
+			env, path := hookFixture(t, tc.hub.serve)
+			endHookPollsAfter(t, 500*time.Millisecond)
+			out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+			ctx := contextOf(t, out)
+			if !strings.Contains(ctx, tc.want) {
+				t.Fatalf("context=%q, want %q", ctx, tc.want)
+			}
+			if claims := strings.Contains(ctx, "are waiting"); claims != (tc.name == "deliveries") {
+				t.Fatalf("context=%q says that messages wait: %t", ctx, claims)
+			}
+			if s := readHookState(t, path); s.PollCursor != "e1.20" || s.BacklogClear || len(s.Shown) != 0 || len(tc.hub.acks) != 0 {
+				t.Fatalf("state=%+v acks=%q", s, tc.hub.acks)
+			}
+		})
+	}
+}
+
+// Only a count that ran out of time may be given up. After any other failure
+// the next run counts again.
+func TestHookFirstRunFailureKeepsNoCursor(t *testing.T) {
+	evs := (&pagingHub{}).deliveries(5, "text").events
+	whole, _ := json.Marshal(pollBody{Events: evs, NextCursor: "e1.5"})
+	for name, answer := range map[string]func(w http.ResponseWriter){
+		"401":     func(w http.ResponseWriter) { http.Error(w, "unauthorized", http.StatusUnauthorized) },
+		"503":     func(w http.ResponseWriter) { http.Error(w, "unavailable", http.StatusServiceUnavailable) },
+		"garbage": func(w http.ResponseWriter) { fmt.Fprint(w, "garbage") },
+		"broken off": func(w http.ResponseWriter) {
+			_, _ = w.Write(whole[:len(whole)*3/4])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		},
+		"ends early":    func(w http.ResponseWriter) { _, _ = w.Write(whole[:len(whole)*3/4]) },
+		"trailing text": func(w http.ResponseWriter) { _, _ = w.Write(append(slices.Clone(whole), "more"...)) },
+		"bad event":     func(w http.ResponseWriter) { fmt.Fprint(w, `{"events":[{"cursor":7}],"next_cursor":"e1.5"}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &pagingHub{events: evs}
+			h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+				if n == 2 {
+					answer(w)
+				}
+				return n == 2
+			}
+			env, path := hookFixture(t, h.serve)
+			if out, _ := runHook(t, env, "--event", "user-prompt"); out != "" {
+				t.Fatalf("out=%q", out)
+			}
+			if s := readHookState(t, path); s.PollCursor != "" {
+				t.Fatalf("state=%+v, want no cursor", s)
+			}
+			out, _ := runHook(t, env, "--event", "user-prompt")
+			if !strings.Contains(contextOf(t, out), "\n5 unacked deliveries waiting") {
+				t.Fatalf("out=%q", out)
+			}
+		})
+	}
+}
+
+func TestHookShowsWhatArrived(t *testing.T) {
+	stall := func(h *pagingHub, whole int) {
+		h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, h.events, whole)
+			}
+			return n == 1
+		}
+	}
+	t.Run("messages", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(20, "text")
+		stall(h, 3)
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		endHookPollsAfter(t, 500*time.Millisecond)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 3 {
+			t.Fatalf("context=%q, want the three whole messages", ctx)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.3" || !slices.Equal(s.Shown, []string{"dly_1", "dly_2", "dly_3"}) {
+			t.Fatalf("state=%+v", s)
+		}
+		out, _ = runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); strings.Contains(ctx, "delivery=dly_3 ") || !strings.Contains(ctx, "delivery=dly_4 ") {
+			t.Fatalf("next run: %q", ctx)
+		}
+	})
+	t.Run("receipts", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(20)
+		stall(h, 3)
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		endHookPollsAfter(t, 500*time.Millisecond)
+		if out, _ := runHook(t, env, "--event", "user-prompt"); out != "" || readHookState(t, path).PollCursor != "e1.3" {
+			t.Fatalf("out=%q state=%+v", out, readHookState(t, path))
+		}
+	})
+	t.Run("nothing", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(20, "text")
+		stall(h, 0)
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		setHookBudget(t, time.Second)
+		if out, _ := runHook(t, env, "--event", "user-prompt"); out != "" || readHookState(t, path).PollCursor != "e1.0" {
+			t.Fatalf("out=%q state=%+v", out, readHookState(t, path))
+		}
+	})
+	// A slow hub that answers within the limit was heard before, and still is.
+	t.Run("late first message", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(20, "text")
+		h.answer = func(int, http.ResponseWriter, *http.Request) bool {
+			time.Sleep(700 * time.Millisecond)
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		endHookPollsAfter(t, 500*time.Millisecond)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if !strings.Contains(contextOf(t, out), "delivery=dly_1 ") {
+			t.Fatalf("out=%q", out)
+		}
+	})
 }
