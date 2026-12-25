@@ -328,7 +328,40 @@ test('a text gives its place to the next one when it is uploaded, and one of 1 M
   assert.equal(s.turns().length, 2); assert.equal(s.turns()[1].attachments![0].size, s.long.length);
   assert.equal(s.deps.uploads.enter().open, true);
 });
-test('input that comes while a long text waits is taken at once, kept until the turn is recorded, and never credited to that turn', async t => {
+/** A long text waits, and the backend runs the turn `next` already. */
+async function nextTurnRuns(t: TestContext, turnId: string | undefined = 'next') {
+  const s = await waitingUpload(t, { kind: 'turn_running' }); await s.emit(s.event('long'));
+  s.handle.state = () => ({ kind: 'turn_running', turnId, since: '' }) as SessionState;
+  return { ...s, sent: () => s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), consumed: () => s.turns().map(r => r.metadata!['launch.consumed']) };
+}
+test('a wake message that comes while a long text waits steers the turn that already runs, and is credited to that turn', async t => {
+  const s = await nextTurnRuns(t), d = s.message('wrong directory'), later = s.message('later', 'wake_idle');
+  assert.equal(await s.lane.handleMessage(later), 'buffered'); assert.equal(await s.lane.handleMessage(d), 'relayed');
+  assert.deepEqual(s.sent(), [['steer', [d.delivery_id]]]); assert.deepEqual(s.turns(), []);
+  s.others[0].leave(); await tick(); assert.deepEqual(s.consumed(), [[]]); assert.deepEqual(s.receipts(), []);
+  await s.emit(finished('next')); assert.deepEqual(s.consumed(), [[], [d.message.message_id]]);
+  assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'processed' }]); assert.deepEqual(s.sent().slice(1), [['start', [later.delivery_id]]]);
+});
+test('a long text gets its place although nobody knows yet whether the turn after it took a message', async t => {
+  const s = await nextTurnRuns(t), d = s.message('wrong directory'), send = s.handle.send.bind(s.handle);
+  s.handle.send = async (...args) => { await send(...args); throw new Error('answer lost'); };
+  await assert.rejects(s.lane.handleMessage(d)); s.others[0].leave(); await tick();
+  assert.deepEqual(s.consumed(), [[]]); assert.equal(s.turns()[0].attachments!.length, 1); assert.equal(s.deps.uploads.enter().open, true);
+  s.handle.send = send; s.clock.advance(1000); await tick(); assert.deepEqual(s.sent(), [['steer', [d.delivery_id]], ['steer', [d.delivery_id]]]);
+  await s.emit(finished('next')); assert.deepEqual(s.consumed(), [[], [d.message.message_id]]); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+});
+for (const [name, turnId] of [['does not name', undefined], ['names as the finished one', 'long']] as const) {
+  test(`a wake message for a running turn that the backend ${name} steers it once the long text is out`, async t => {
+    const s = await waitingUpload(t, { kind: 'turn_running' }), first = s.message('first'), d = s.message('wrong directory'), send = s.handle.send.bind(s.handle);
+    s.handle.send = async (...args) => ({ ...await send(...args), turnId: 'next' }); await s.lane.handleMessage(first);
+    await s.emit(s.event('long')); s.handle.state = () => ({ kind: 'turn_running', turnId, since: '' }) as SessionState;
+    assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 1);
+    s.others[0].leave(); await tick(); assert.deepEqual(s.sends.map(x => x.mode), ['steer', 'steer']);
+    await s.emit(finished('next')); assert.deepEqual(s.turns().map(r => r.metadata!['launch.consumed']), [[], [first.message.message_id, d.message.message_id]]);
+    assert.deepEqual(s.receipts().map(r => r.delivery_id), [first.delivery_id, d.delivery_id]);
+  });
+}
+test('input that comes while a long text waits and no turn runs is taken at once, kept until the turn is recorded, and never credited to that turn', async t => {
   const s = await waitingUpload(t, { kind: 'turn_running' }); await s.emit(s.event('long'));
   const d = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 0);
   // The idle clock must see a busy session: its turn is not reported yet.

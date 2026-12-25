@@ -103,8 +103,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // The text of a finished turn on its way to the hub. One signal ends its wait
   // for a place and the upload itself: a stop, a cancel, the deadline. The wait is
   // not part of the serial chain, so messages and controls go on; whatever runs in
-  // the chain sees only a text that waits. No input is sent meanwhile: it would be
-  // credited to this turn.
+  // the chain sees only a text that waits. No input starts a turn meanwhile: it
+  // would be credited to this one.
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, cancelling = 0; // And the cancels in the chain.
   let fence: { promise: Promise<void>; release(): void } | undefined;
@@ -134,7 +134,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   function pending() { return ledger.inputs(jobId, ['buffered', 'sending', 'sent']); }
   const uncertain = () => ledger.inputs(jobId, ['sending']).length > 0;
-  const blocked = () => held || promptOpen || upload !== undefined || uncertain();
+  /** Whether the turn that runs behind a waiting text can be steered: only when the backend
+   * names it, because its input must not be credited to the turn of the text. */
+  const steersBehind = () => { const s = handle?.state(); return s?.kind === 'turn_running' && !!s.turnId && s.turnId !== upload?.ev.turnId; };
+  const blocked = (mode?: SendMode) => held || promptOpen || uncertain() || upload !== undefined && !(mode === 'steer' && steersBehind());
   function cancelRetries() {
     recovery?.cancel(); recovery = undefined;
     cancelRetry?.cancel(); cancelRetry = undefined;
@@ -279,13 +282,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   // Dispatch from a completion or exit. A failure is already queued for
   // recovery, so it must not also tear down the turn stream.
-  async function drive() {
-    try { await flush('start'); }
+  async function drive(mode: SendMode = 'start') {
+    try { await flush(mode); }
     catch { log.warn('session lane dispatch failed; retrying', { jobId }); scheduleRecovery(); }
   }
   async function flush(mode: SendMode) {
     // While the launcher stops nothing new goes to the backend: the input stays for the next start.
-    if (recovering || blocked() || deps.stopping?.aborted) return;
+    if (recovering || blocked(mode) || deps.stopping?.aborted) return;
     const buffered = ledger.inputs(jobId, ['buffered']).filter(row => {
       if (mode === 'start') return true;
       // Holds join the next non-hold turn batch, including a native queue,
@@ -431,7 +434,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         ledger.markInputs(ids, { state: 'consumed' });
         ledger.markInputs(continuing.map(r => r.deliveryId), { state: 'buffered', mode: null, batchId: null, turnSeq: null });
         store.set(`turn:${hash(ev.turnId)}`, String(n));
-        const outstandingTurn = ledger.inputs(jobId, ['sent']).some(r => r.mode === 'queue' || !!storedBatch(r)?.targetTurnId);
+        const outstandingTurn = ledger.inputs(jobId, ['sending', 'sent']).some(r => r.mode === 'queue' || !!storedBatch(r)?.targetTurnId);
         ledger.updateJob(jobId, { turns: n, lastActivityAt: clock.now(), sessionKind: outstandingTurn ? 'turn_running' : 'idle' });
         store.set('awaitingTurn', outstandingTurn ? '1' : '0');
       }
@@ -457,7 +460,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   async function event(ev: TurnEvent, cursor: string): Promise<{ released: Promise<void> } | undefined> {
     if (stopped || job().state === 'ended') return;
     if (ev.type === 'turn_finished') {
-      if (uncertain()) {
+      if (!upload && uncertain()) { // What was sent while the text waited is for a later turn.
         // The completion may have consumed the uncertain batch. Hold it,
         // unprocessed, until reconcile restores that batch to `sent`.
         held = true;
@@ -477,7 +480,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (!upload.signal.aborted) { upload.place = deps.uploads.enter(); upload.endsIn(Math.max(0, spare())); }
       }
       if (upload?.place && !upload.place.open && !upload.signal.aborted) return { released: untilReleased(upload.place.ready, upload.signal) };
-      let fresh: boolean;
+      const waited = upload !== undefined; let fresh: boolean;
       try { fresh = await finish(ev, cursor); } finally { upload?.close(); }
       if (fresh && wrapping) {
         // The wrap-up turn finished: settle now, unless new input arrived meanwhile.
@@ -489,7 +492,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (job().sessionKind === 'idle') {
           recovering = false;
           await drive();
-        }
+        } else if (waited) await drive('steer');
       }
       return;
     }
@@ -739,7 +742,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const planned = planInput(m.priority, handle && !recovering && !blocked() ? job().sessionKind ?? 'starting' : 'launching', deps.caps);
+        const ready = handle && !recovering && !held && !promptOpen && !uncertain(), behind = upload && handle?.state().kind;
+        // Behind a waiting text the stored kind is still that of its turn.
+        const kind = !ready || behind && !['turn_running', 'waiting_approval'].includes(behind) ? 'launching' : behind ?? job().sessionKind ?? 'starting';
+        const planned = planInput(m.priority, kind, deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn
         // input here until the running turn ends, so later holds can still be
         // prepended. Persisted native batches from older lanes remain replayable.
@@ -756,7 +762,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           // The input is stored, so the lane sends it, also when a ledger write failed and not the send.
           try { await flush(plan); } catch (error) { scheduleRecovery(); throw error; }
         }
-        return plan === 'buffer' || plan === 'queue-launcher' ? 'buffered' : 'relayed';
+        return plan === 'buffer' || plan === 'queue-launcher' || upload && !steersBehind() ? 'buffered' : 'relayed';
       });
     },
     control: (c, from) => serial(() => control(c, from)),
