@@ -794,7 +794,7 @@ Rotating a route key issues a new `whsec_`; the old key stays valid for 24 h, an
 
 ### 3.6 Disabled and archived recipients
 
-The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1).
+The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1). The exception is a peer whose principal reads its merged stream (section 2.3): that stream still carries the peer's Deliveries, and the principal's ack accepts them.
 
 Enabling the peer releases its unexpired Deliveries, in thread order. One that was already waiting for a retry keeps that wait. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
 
@@ -923,7 +923,7 @@ For OAuth-linked `dot` and `grokbot` peers the hub is both an OAuth **resource s
 - RFC 8414 authorization-server metadata [R15].
 - RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource`; ChatGPT sends `resource=`; validate `aud`, issuer, expiry and scope on every call, and on each wake and heartbeat of a stream, which has no calls of its own (section 4.2) [DOTS §4, R15].
 - Metadata advertises `vecnet`, `events:read` and `events:write`. Fresh dot consent issues all three (the consent page names them). Old grants remain valid for tools but `events/subscribe` and `events/unsubscribe` require `events:write`: absent scope yields HTTP 403 / JSON-RPC `-32003` and `WWW-Authenticate: Bearer error="insufficient_scope", scope="events:write", resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`. Native bearer authorization is unchanged. Refresh preserves or narrows its original grant and cannot add event rights; old clients must authorize again.
-- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code or archiving the peer ended. A code whose peer is disabled, or has been moved to another principal, is `invalid_grant` too, but stays unspent until it expires.
+- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code or archiving the peer ended. A code whose peer is disabled, or has been moved to another principal, is `invalid_grant` too, but stays unspent until it expires. A refresh token of a disabled peer still rotates, but the new access token is refused until the peer is enabled.
 - Default redirect URIs: `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/{callback_id}` [DOTS §4], plus `https://www.cursor.com/agents/mcp/oauth/callback` for [Cursor Web and Agents](https://cursor.com/docs/mcp#static-redirect-url).
 - RFC 9207: every authorization response redirected to the client, the `code` and each `error` alike, carries `iss` equal to the issuer, and the authorization-server metadata advertises `authorization_response_iss_parameter_supported: true`, so a client can reject a response that another server forged. A redirect URI that is not registered is never redirected to [DOTS §4].
 - No machine-to-machine grants exist for ChatGPT [DOTS §4].
@@ -2107,8 +2107,14 @@ is 422 `invalid_value`: unarchive it first. The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
 
-Disabling or archiving a peer also holds its pushes until it is enabled again
-(section 3.6).
+Disabling or archiving a peer ends sending as it, by anyone, and the use of its
+own credentials, and holds its pushes until it is enabled again (section 3.6).
+Its principal still reads and acknowledges the peer's mail in its merged stream
+(section 2.3). That stream has one position for all peers of the principal: if a
+stopped peer were left out, the position would pass its waiting messages and they
+would not arrive after the enable. To end this for one peer, move it to another
+principal (`peer move`); to end it for the whole principal, replace its credential
+with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
 
 #### Automatic peer and thread archival (2026-11-15)
 
