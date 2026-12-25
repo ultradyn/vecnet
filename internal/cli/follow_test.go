@@ -491,7 +491,7 @@ func TestWatchStartupMovingNotice(t *testing.T) {
 }
 
 func TestWatchLongPollRestartHint(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/events" || r.URL.Query().Get("wait") != "25" || r.URL.Query().Get("after") != "previous" {
 			t.Errorf("unexpected request: %s", r.URL)
 		}
@@ -499,7 +499,7 @@ func TestWatchLongPollRestartHint(t *testing.T) {
 	}))
 	defer srv.Close()
 	out, errs := new(noticeOutput), new(noticeOutput)
-	w := &watcher{a: &app{ctx: context.Background(), stdout: out, stderr: errs}, c: newClient(srv.URL, ""), cursor: "previous", forMonitor: true}
+	w := &watcher{a: &app{ctx: context.Background(), stdout: out, stderr: errs}, c: newClient(srv.URL, "vn_peer_synthetic"), cursor: "previous", forMonitor: true}
 	before := time.Now()
 	if err := w.longPoll(); err != errRestarting {
 		t.Fatalf("restart outcome: %v", err)

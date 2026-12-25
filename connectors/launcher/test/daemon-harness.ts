@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { mkdtempSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
@@ -156,11 +157,31 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
   return h;
 }
 
-/** Push a launch and wait for its accepted and running reports. */
+/** Makes the launcher's own writes fail, from a second connection; returns what makes them work again. */
+export function failWrites(h: Harness, on: string, when = '1'): () => void {
+  const name = `injected_${on.replace(/\W+/g, '_')}`;
+  const change = (sql: string) => { const db = new DatabaseSync(join(h.dir, 'ledger.sqlite')); try { db.exec(`PRAGMA busy_timeout = 5000; ${sql}`); } finally { db.close(); } };
+  change(`CREATE TRIGGER ${name} BEFORE ${on} WHEN ${when} BEGIN SELECT RAISE(ABORT, 'injected'); END`);
+  return () => change(`DROP TRIGGER ${name}`);
+}
+
+/** Makes every read, or other statement, whose SQL matches fail in this process, or the first `times` of them; returns what makes them work again. */
+export function failReads(sql: RegExp, times = Infinity): () => void {
+  const prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function (text, ...rest) {
+    if (times > 0 && sql.test(text)) { times--; throw new Error('injected'); }
+    return prepare.call(this, text, ...rest);
+  };
+  return () => { DatabaseSync.prototype.prepare = prepare; };
+}
+
+/** Push a launch and wait for its accepted and running reports, and until the launcher has noted them as sent. */
 export async function launched(h: Harness, extra: Record<string, unknown> = {}): Promise<{ d: Delivery; jobId: string; thread: string }> {
   const d = launch(h.clock.now(), extra);
   const jobId = d.message.metadata['vecnet.job_id'] as string;
   await h.push('delivery', d);
   await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'running job_status');
+  // Its answer too: a launcher that is stopped before that posts it again, with the same key.
+  await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the post noted as sent');
   return { d, jobId, thread: d.message.thread_id };
 }

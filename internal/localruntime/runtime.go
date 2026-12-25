@@ -773,11 +773,14 @@ func acceptUnit(home string, b []byte, old, pending *manifest) error {
 	}
 	return fmt.Errorf("custom or modified managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", unitPath(home))
 }
-func quote(s string, exec bool) string {
+
+// quote writes a value for a unit file. In the arguments of a command, but not in
+// its program path or in Environment=, systemd expands $ and reads $$ as one $.
+func quote(s string, argument bool) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "\"", "\\\"")
 	s = strings.ReplaceAll(s, "%", "%%")
-	if exec {
+	if argument {
 		s = strings.ReplaceAll(s, "$", "$$")
 	}
 	return "\"" + s + "\""
@@ -790,7 +793,7 @@ var makeUnit = func(home, node, release string) []byte {
 	for _, env := range []string{"HOME=" + home, "VECNET_BIN=" + filepath.Join(release, "vecnet"), "PATH=" + filepath.Dir(node) + ":/usr/local/bin:/usr/bin:/bin", "VECNET_LOCAL_MAINTENANCE=0"} {
 		lines = append(lines, "Environment="+quote(env, false))
 	}
-	lines = append(lines, "ExecStart="+quote(node, true)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), true), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
+	lines = append(lines, "ExecStart="+quote(node, false)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), true), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
 	return []byte(strings.Join(lines, "\n"))
 }
 

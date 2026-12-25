@@ -14,8 +14,18 @@ export interface LaunchDeps {
   kick?: () => void;
 }
 
+/** How often the daemon looks at the jobs that wait for their reattach. */
+export const RETRY_EVERY_MS = 30_000;
+// So long before its end a job is asked for at every look, however long its
+// backend has been away. An outage younger than this does not end a job yet.
+const LAST_TRIES_MS = 90_000;
+// A job that cannot be reattached ends this long before its deadline at the
+// latest: the hub takes no post into its thread after that.
+const LEAST_MARGIN_MS = 120_000;
+const unattachedEnd = (job: JobRow, deps: LaunchDeps) => job.deadlineAt - Math.max(deps.cfg.idle.deadline_margin_ms, LEAST_MARGIN_MS);
+
 interface Pending { since: number; nextAt: number; noted: boolean }
-export function markPending(jobId: string, deps: LaunchDeps): void {
+export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): void {
   deps.ledger.tx(() => {
     const store = deps.ledger.kv('reattach');
     const old = store.get(jobId);
@@ -25,7 +35,7 @@ export function markPending(jobId: string, deps: LaunchDeps): void {
     deps.ledger.updateJob(jobId,{reattachPending:true});
   });
 }
-export function clearPending(jobId: string, deps: LaunchDeps): void {
+export function clearPending(jobId: string, deps: Pick<LaunchDeps, 'ledger'>): void {
   deps.ledger.kv('reattach').delete(jobId);
   deps.ledger.updateJob(jobId,{reattachPending:false});
 }
@@ -47,7 +57,24 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
     // An idle outbox waits for a kick; nothing else may arrive to wake it.
     deps.kick?.();
   }
+  // Also after its end: the look that ends the job asks once more.
+  const now = deps.clock.now();
+  if (job.state !== 'ended' && now >= unattachedEnd(job,deps) - LAST_TRIES_MS && now < job.deadlineAt) return true;
   return deps.clock.now() >= pending.nextAt;
+}
+/** A round of reattaches, one job after the other. A single one can take minutes. */
+export interface ReattachPass { began: number; running: boolean }
+/** Whether an unattached job is to end now, given the last pass. */
+export function unattachedOver(job: JobRow, deps: LaunchDeps, pass: ReattachPass): boolean {
+  const now = deps.clock.now(), end = unattachedEnd(job,deps), left = job.deadlineAt - now;
+  if (!job.reattachPending || now < end) return false;
+  if (left < 2 * RETRY_EVERY_MS) return true;
+  // The pass may still find the session. One that began before the end may have
+  // asked for it before its backend was back, so the next pass asks again.
+  if (left > LEAST_MARGIN_MS && (pass.running || pass.began < end)) return false;
+  if (pass.running && now - pass.began < RETRY_EVERY_MS) return false;
+  const raw = deps.ledger.kv('reattach').get(job.jobId);
+  return !raw || now - (JSON.parse(raw) as Pending).since >= LAST_TRIES_MS;
 }
 
 export async function findByTagWithRetry(backend: Backend, tag: string, deps: Pick<LaunchDeps, 'clock' | 'log'>, attempts = 5): Promise<SessionRef | null | 'unreachable'> {
@@ -87,7 +114,7 @@ export function recordRunning(job: JobRow, handle: SessionHandle, deps: LaunchDe
   });
 }
 
-export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: LaunchDeps): Promise<void> {
+export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'log'>): Promise<void> {
   try {
     await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost');
     clearPending(job.jobId,deps);
@@ -96,6 +123,11 @@ export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps:
     // stays out of capacity while retryPending finishes its backend cleanup.
     deps.log.warn('late session cleanup unavailable',{backend:job.backend,jobId:job.jobId});
   }
+}
+/** Settles a session that was recorded for its job, but whose job ended before the lane took it. */
+export async function settleUnattached(jobId: string, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'clock' | 'log'>): Promise<void> {
+  markPending(jobId,deps); // First, so that retryPending repeats a settle that fails.
+  await settleLateHandle(deps.ledger.job(jobId)!,handle,deps);
 }
 
 // A failure fence is durable and distinct from a crash before recording the ref.
@@ -163,6 +195,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
     handle = await backend.launch(spec,deps.hooks(job),signal);
   } catch (err) {
     const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
+    deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
     deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));
     await recoverFailedLaunch(deps.ledger.job(job.jobId)!,backend,deps,true);
     return {ok:false,error:'backend_error'};

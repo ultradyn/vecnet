@@ -149,11 +149,15 @@ func (a *app) saveClaudeEnrollment(r claudeEnrollment) error {
 	return err
 }
 
+// claudeEnrollmentBudget bounds one save of an enrollment record. A variable for
+// the same reason as localGitProbeBudget.
+var claudeEnrollmentBudget = 2 * time.Second
+
 func (a *app) storeClaudeEnrollment(r claudeEnrollment) error {
 	if err := claudeEnrollmentValid(r); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(a.localRegistryContext(), claudeEnrollmentBudget)
 	defer cancel()
 	unlock, err := a.lockLocalState(ctx, claudeEnrollmentsLock)
 	if err != nil {

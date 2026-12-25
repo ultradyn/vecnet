@@ -220,6 +220,24 @@ try {
     await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.getElementById('toast')).transform).m42 === 0);
     await shot('rx08-thread-error');
     await page.unroute('**/v1/reactions');
+
+    // On a narrow screen the open picker shows over the fixed Details button,
+    // also in the light theme, whose filters make layers of their own.
+    await page.setViewportSize({ width: 390, height: 800 });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(name => { document.documentElement.dataset.theme = name; }, theme);
+      const top = await page.evaluate(id => {
+        const btn = document.getElementById('rx-btn-' + id), tog = document.querySelector('.aside-toggle').getBoundingClientRect();
+        if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
+        const pick = document.querySelector('.rx-pick');
+        document.getElementById('app').style.minHeight = '300vh';
+        scrollBy(0, pick.getBoundingClientRect().top - tog.top - tog.height / 2);
+        const r = pick.getBoundingClientRect();
+        return { over: pick.contains(document.elementFromPoint(tog.left + tog.width / 2, tog.bottom - 4)), meet: r.top < tog.bottom - 4 && r.bottom > tog.bottom && r.right > tog.left + tog.width / 2, pick: [r.top, r.right, r.bottom], tog: [tog.top, tog.right, tog.bottom] };
+      }, target);
+      assert(top.meet && top.over, `${theme}: the picker is not over the Details button: ` + JSON.stringify(top));
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   });
   console.log('ok - rx-thread: chips, react button, picker under churn, override, remove, focus, rate-limit toast');
 } finally {
