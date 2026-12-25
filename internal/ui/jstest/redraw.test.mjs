@@ -190,9 +190,11 @@ test('a peer page reload or age tick leaves its nodes alone; a change keeps focu
   });
 });
 
-test('a signing secret shown once stays through every redraw, until Done or the page is left', async () => {
+test('a signing secret shown once stays through every redraw, until Done or the page is left', async t => {
   const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
-  globalThis.CSS ??= { escape: String };
+  const css = Object.getOwnPropertyDescriptor(globalThis, 'CSS');
+  globalThis.CSS = { escape: String };
+  t.after(() => { if (css) Object.defineProperty(globalThis, 'CSS', css); else delete globalThis.CSS; });
   const listed = id => ({ route_id: id, owner_kind: 'peer', owner_id: 'peer_a', kind: 'http', host: id + '.example', verified_at: AT, created_at: AT });
   let left;
   await page(mountPeer, extra, async ({ root, store, api, reload, every }) => {

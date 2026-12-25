@@ -1206,7 +1206,7 @@ test('over plain http, Copy prompt needs its own focus: with none it copies, and
   } finally { restore(); }
 });
 
-test('a toast after a dialog took the last one away with it is still shown', async t => {
+test('a toast after a dialog took the last one away with it is still shown', async () => {
   const { dialog, restore } = await openDialog({ agentKinds: () => Promise.resolve({ kinds: catalogue }) });
   try {
     const el = domDoc.createElement('div');

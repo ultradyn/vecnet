@@ -388,7 +388,6 @@ try {
       const waits = routes.locator('.pv-rt-wait');
       assert(/is not verified, so new messages are not pushed: they wait until the peer pulls them\. Press Verify to start pushes\.$/.test(await waits.innerText()), 'the section does not say that messages wait');
       await shot('pv-route-unverified');
-      await routes.locator('tbody tr', { hasText: 'unverified' }).waitFor();
       await setClip('');
       await routes.locator('.pv-rt-fresh button', { hasText: 'Copy secret' }).click();
       assert(await clip() === whsec, 'Copy secret');
