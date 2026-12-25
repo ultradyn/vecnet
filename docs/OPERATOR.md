@@ -413,7 +413,7 @@ The card reports progress (checking, installing, verifying, restarting). It then
 When npm is killed while it replaces the package, by the hub, by a second Ctrl-C or by a power loss, it can leave the previous version as `.vecnet-` with a few more characters beside a partial `vecnet`. Every later `npm install -g` and `npm uninstall -g` of the package then fails with `ENOTEMPTY`. `npm root -g` prints the folder that holds both.
 
 - To reinstall, delete `.vecnet-*` from that folder and run `npm install -g vecnet@<version>` again.
-- If the registry cannot be reached, do not delete it: it is the previous version, complete. Delete the partial `vecnet` folder and rename `.vecnet-*` to `vecnet`. On Linux, also rename `.vecnet-*` and `.vecnet-hub-*` in `<prefix>/bin` to `vecnet` and `vecnet-hub`.
+- If the registry cannot be reached, do not delete it: it is the previous version, complete. Delete the partial `vecnet` folder and rename `.vecnet-*` to `vecnet`. On Linux, do the same in `<prefix>/bin`: rename `.vecnet-hub-*` to `vecnet-hub` first, then the `.vecnet-*` that is left to `vecnet`.
 
 vecnet never deletes these folders itself, because one of them can be the only complete copy.
 
