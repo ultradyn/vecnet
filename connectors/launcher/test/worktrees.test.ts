@@ -42,7 +42,7 @@ test('a nested worktree that Git knows by a path through a link counts, and one 
   assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
   // The same for one that Git knows by its path in the workspace.
   await f.add(join(f.job, 'gone'), 'gone'); await rm(join(f.job, 'gone'), { recursive: true });
-  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes(join('job_one', 'gone')));
+  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes('job_one/gone')); // Git writes / on Windows too.
   assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
 });
 
