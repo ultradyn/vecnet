@@ -237,7 +237,7 @@ git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
 git -C /absolute/repository branch -d launch/JOB_ID
 ```
 
-`worktree remove` refuses when it sees uncommitted files or a submodule; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. A temporary workspace is on no other repository: check `ls -A /path/to/workspaces/JOB_ID`, for Codex also `git log --all`, `git stash list` and `git worktree list` in it, then run `rm -r /path/to/workspaces/JOB_ID`.
+`worktree remove` refuses when it sees uncommitted files or a submodule; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. A temporary workspace belongs to no other repository: check `ls -A /path/to/workspaces/JOB_ID`, for Codex also `git log --all`, `git stash list` and `git worktree list` in it, then run `rm -r /path/to/workspaces/JOB_ID`.
 
 ## Requester guide
 
