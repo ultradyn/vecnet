@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -404,6 +405,8 @@ func TestHookRollbackRecordThatCannotBeRead(t *testing.T) {
 	}
 }
 
+// A write that fails leaves the records as they were: no backup of an installation
+// that did not happen, no mark of such a rollback, and the mark of an earlier one.
 func TestHookRollbackThatFailsIsNotRecorded(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("needs a directory that refuses new files")
@@ -415,17 +418,37 @@ func TestHookRollbackThatFailsIsNotRecorded(t *testing.T) {
 	}
 	path := filepath.Join(dir, "hooks.json")
 	hookRollbackRun(t, a, "--bin", "vecnet", "--settings", path, "--write")
+	hookRollbackRun(t, a, "--bin", "/opt/2/vecnet", "--settings", path, "--write")
 	backups := hookBackups(t, home)
-	if err := os.Chmod(dir, 0500); err != nil {
-		t.Fatal(err)
+	if len(backups) != 2 {
+		t.Fatalf("backups: %v", backups)
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0700) })
-	worker := *a
-	worker.stdout, worker.stderr = &bytes.Buffer{}, &bytes.Buffer{}
-	if err := worker.cmdHookInstall([]string{"--client", "codex", "--settings", path, "--rollback", backups[0], "--write"}); err == nil {
-		t.Fatal("rollback in a read-only directory")
+	fails := func(args ...string) {
+		t.Helper()
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		worker := *a
+		worker.stdout, worker.stderr = &bytes.Buffer{}, &bytes.Buffer{}
+		if err := worker.cmdHookInstall(append([]string{"--client", "codex", "--settings", path, "--write"}, args...)); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("hook install %v in a read-only directory: %v", args, err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
+	fails("--bin", "/opt/3/vecnet")
+	if got := hookBackups(t, home); !slices.Equal(got, backups) {
+		t.Errorf("an installation that did not happen changed the backups: %v, before it %v", got, backups)
+	}
+	fails("--rollback", backups[1])
 	if records, _ := filepath.Glob(filepath.Join(home, ".local", "state", "vecnet", "projects", "hook-rollback-*.json")); len(records) != 0 {
 		t.Fatalf("a rollback that did not happen is recorded: %v", records)
+	}
+	hookRollbackRun(t, a, "--settings", path, "--rollback", backups[1], "--write")
+	fails("--rollback", backups[0])
+	if !a.codexHooksRolledBack(path) {
+		t.Error("the second rollback failed and took the mark of the first one with it")
 	}
 }
