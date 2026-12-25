@@ -415,7 +415,8 @@ const ShutdownGrace = 10 * time.Second
 // endStreamsGrace is what the last reachability write, the last operator
 // notifications and the audit rows of refused link codes have left, side by
 // side, when the server used all of ShutdownGrace. All must end by the sum of
-// the two (12 s), which also stays below kill_timeout.
+// the two (12 s), which also stays below kill_timeout. Only a disk that is slow
+// to commit one of the hub's own last writes takes longer: that is waited for.
 const endStreamsGrace = 2 * time.Second
 
 // endNotifiesGrace is the most a stop waits for operator notifications, also
