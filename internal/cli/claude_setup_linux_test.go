@@ -41,7 +41,7 @@ func sessionStartPayload(session string) string {
 // storedBindingCount returns the number of stored binding rows.
 func (f *claudeRegFixture) storedBindingCount(t *testing.T) int {
 	t.Helper()
-	rows, err := f.app().readClaudeBindings()
+	rows, err := storedClaudeBindings(t, f.app())
 	if err != nil {
 		t.Fatal(err)
 	}

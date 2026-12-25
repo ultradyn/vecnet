@@ -480,7 +480,7 @@ func (f *claudeRegFixture) assertPassive() {
 // storedGeneration returns the stored generation for the one binding row.
 func (f *claudeRegFixture) storedRows(t *testing.T) []claudeBinding {
 	t.Helper()
-	rows, err := f.app().readClaudeBindings()
+	rows, err := storedClaudeBindings(t, f.app())
 	if err != nil {
 		t.Fatal(err)
 	}

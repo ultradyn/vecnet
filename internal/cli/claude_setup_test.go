@@ -120,6 +120,19 @@ func (f *claudeSetupFixture) app() *app {
 }
 
 // enrollments reads the durable Claude intent records.
+// storedClaudeBindings reads the registry under its lock, however long a busy
+// machine takes to get there: no command of vecnet reads it this way.
+func storedClaudeBindings(t *testing.T, a *app) ([]claudeBinding, error) {
+	t.Helper()
+	unlock, err := a.lockLocalState(t.Context(), claudeLockName)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	doc, err := a.readClaudeBindingsDocument()
+	return doc.Bindings, err
+}
+
 func (f *claudeSetupFixture) enrollments() []claudeEnrollment {
 	f.t.Helper()
 	records, err := f.app().claudeEnrollments()
@@ -212,7 +225,7 @@ func TestClaudeSetupIntentSurvivesPostRedemptionFailure(t *testing.T) {
 	if r.IntentID == "" || r.State != claudeEnrollmentPending || r.Caller != claudeTestPeerID || r.ConfigRoot != f.root || r.Hub == "" {
 		t.Fatalf("saved intent is wrong: %+v", r)
 	}
-	if rows, err := f.app().readClaudeBindings(); err != nil || len(rows) != 0 {
+	if rows, err := storedClaudeBindings(t, f.app()); err != nil || len(rows) != 0 {
 		t.Fatalf("refused registration left bindings: %v %+v", err, rows)
 	}
 
@@ -286,7 +299,7 @@ func TestClaudeSetupReplacementProfileStaysUntouched(t *testing.T) {
 	if after := f.settingsBytes(); !bytes.Equal(settingsBefore, after) {
 		t.Fatal("repair rewrote unmanaged settings")
 	}
-	if rows, err := f.app().readClaudeBindings(); err != nil || len(rows) != 0 {
+	if rows, err := storedClaudeBindings(t, f.app()); err != nil || len(rows) != 0 {
 		t.Fatalf("superseded repair registered something: %v %+v", err, rows)
 	}
 }
