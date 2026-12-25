@@ -790,6 +790,15 @@ test('an input that stays unconfirmed for 10 minutes fails with one note, and la
   assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[s.later.delivery_id]]);
   const asked=s.state.asked;await s.pass(120_000);assert.equal(s.state.asked,asked);assert.equal(s.notes().length,1);
 });
+test('after a restart nothing waits for the turn of an input that was given up',async t=>{
+  const s=await setup(t),lost=s.message('LOST'),next=s.message('next'),send=s.handle.send.bind(s.handle);
+  s.handle.send=async()=>{throw new Error('input_unresolved');};await assert.rejects(s.lane.handleMessage(lost));
+  for(let n=0;n<130;n++){s.clock.advance(5000);await tick();}
+  assert.deepEqual(s.receipts(),[{delivery_id:lost.delivery_id,state:'failed',note:'unconfirmed'}]);
+  s.handle.send=send;await s.lane.stop();
+  const again=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>again.stop());again.attach(s.handle);await tick();
+  assert.equal(await again.handleMessage(next),'relayed');assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[next.delivery_id]]);
+});
 test('a turn that ended behind an unconfirmed input is reported once the lane gives that input up',async t=>{
   const s=await lostSend(t);await s.emit(finished('running-turn'));await s.pass(9.5*60_000);
   assert.equal(s.replies().filter(r=>r.metadata?.['launch.turn_id']).length,0);await s.pass(90_000);

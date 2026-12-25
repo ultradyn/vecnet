@@ -768,6 +768,12 @@ test('an approval that was abandoned before its card went out gets the note once
   const sent=s.deliverSend(old);assert.equal(replacedNotes(s).length,1);assert.equal(replacedNotes(s)[0].in_reply_to,sent.message_id);
   s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
 });
+test('a question that was abandoned before its card went out gets the note once the card is out',async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onQuestion(question(),controller.signal),old=cards(s)[0];controller.abort();await first;
+  const again=s.hooks.onQuestion(question(),signal());assert.equal(replacedNotes(s).length,0);
+  const sent=s.deliverSend(old);assert.deepEqual(replacedNotes(s).map(r=>r.in_reply_to),[sent.message_id]);
+  s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
+});
 test('an escalated approval is replayed from the start, and both old cards say so',async t=>{
   const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),parent=s.prompts()[0];s.deliverSend(parent);
   await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0];s.deliverSend(operator);controller.abort();await first;

@@ -25,6 +25,7 @@ import { createLane } from '../../src/session.ts';
 import { parseQuestion } from '../../src/contract/metadata.ts';
 import { routeApproval } from '../../src/policy.ts';
 import type { Directory } from '../../src/directory.ts';
+import { OWNED_LAUNCH_REFUSAL } from '../../src/backend.ts';
 import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
@@ -372,12 +373,14 @@ test('a history over 4 MiB stays readable, and its session can be cancelled and 
 
 test('status questions read a few turns in the summary view', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
+  // Long answers can make even this page too large.
+  f.daemon.nextResponse('thread/turns/list', result => ({ ...result, more: 'x'.repeat(64 * 1024 * 1024) }));
   assert.equal((await handle.activity()).turnRunning, true);
   assert.equal((await handle.send(input(['steered']), 'steer')).mode, 'steer');
   await handle.interrupt('requested');
   await backend.settleOwned!(handle.ref, 'lost');
   const reads = f.methods('thread/turns/list').map(r => r.params);
-  assert.equal(reads.length, 4);
+  assert.equal(reads.length, 5); assert.equal(f.daemon.connections(), 1);
   for (const params of reads) { assert.equal(params.itemsView, undefined); assert.ok(params.limit <= 5); }
 });
 
@@ -952,6 +955,30 @@ for (const later of ['waits when the launcher dies', 'arrives before the proof',
     assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
   });
 }
+
+test('a message that arrives while the resent launch prompt runs joins its turn', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string;
+  f.daemon.failNext('turn/start', 'ignore'); await h.push('delivery', first); await until(() => f.methods('turn/start').length === 1, 'the lost prompt');
+  await s.restart(); await s.pass(() => h.inspect(l => l.job(jobId)!.sessionKind === 'turn_running') && s.thread().turns.length === 1, 'the prompt');
+  const d = message(first.message.thread_id, REQUESTER, 'later'); await h.push('delivery', d);
+  await until(() => f.methods('turn/steer').length === 1, 'the steer'); assert.equal(f.methods('turn/start').length, 2); assert.equal(s.thread().turns.length, 1);
+});
+
+test('launch instructions are not called lost while the present connection may still carry them', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), key = 'session:' + f.spec().tag;
+  t.mock.timers.enable({ apis: ['setTimeout'] }); f.daemon.failNext('turn/start', 'ignore');
+  const launching = assert.rejects(backend.launch(f.spec(), f.hooks), /response_timeout/);
+  while (!f.methods('turn/start').length) await new Promise(setImmediate);
+  t.mock.timers.tick(15_000); await launching; t.mock.timers.reset();
+  const ref = await backend.findByTag(f.spec().tag); assert.ok(ref);
+  const sent = f.store.get(key)!, attached = await backend.reattach(ref, f.hooks); if (attached.found === 'none') throw new Error('missing thread');
+  // Today a session resumes only on a new connection. Settling and then restoring
+  // its record makes this one resume on the connection that carried the prompt.
+  await attached.handle.settle('cancel'); f.store.set(key, sent); f.daemon.rejectZeroInputResume(true);
+  const refusal = () => backend.reattach(ref, f.hooks).then(() => assert.fail('resumed'), error => { assert.match(error.message, /^no rollout found/); return error[OWNED_LAUNCH_REFUSAL]?.reason; });
+  assert.equal(await refusal(), undefined); assert.equal(f.daemon.connections(), 1);
+  f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection'); assert.equal(await refusal(), 'no_rollout');
+});
 
 test('definite initial rejection permits exactly one accepted retry after restart', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
@@ -1840,10 +1867,11 @@ test('a connection lost while the files of a change are looked up asks nobody an
   assert.equal((await handle.activity()).openApprovals, 0); assert.deepEqual(f.permissions, []); assert.deepEqual(f.daemon.replies, []);
 });
 
-test('the files of a change are forgotten when its turn ends', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+for (const end of ['is announced', 'is read from the history'] as const) test(`the files of a change are forgotten when the end of its turn ${end}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await replayHarness(t, 'files');
   try {
-    s.f.daemon.complete(s.turnId, []); await s.drain();
+    if (end === 'is announced') { s.f.daemon.complete(s.turnId, []); await s.drain(); }
+    else { s.thread.turns[0].status = 'completed'; await take(s.handle, 1); }
     const id = s.f.daemon.serverRequest('item/fileChange/requestApproval', { threadId: s.handle.ref.id, turnId: s.turnId, itemId: s.item.id, reason: 'late' });
     await until(() => s.f.daemon.replies.some(reply => reply.id === id), 'the reply');
     assert.deepEqual(s.f.daemon.replies.find(reply => reply.id === id)?.result, { decision: 'decline' }); assert.equal(s.cards().length, 1);
