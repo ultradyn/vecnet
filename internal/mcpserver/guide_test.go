@@ -167,7 +167,12 @@ func TestGrokGuideNamesUnlistedTools(t *testing.T) {
 				names := toolName.FindAllString(step, -1)
 				if strings.Contains(step, marker) {
 					told = map[string]bool{}
-					for _, name := range names {
+					list, advice, _ := strings.Cut(step, ". ")
+					// The steps on uploads are also the ones on downloads.
+					if strings.Contains(advice, "skip those steps") || !strings.Contains(advice, "vecnet_blob_get") || !listed["vecnet_blob_get"] {
+						t.Errorf("%s %s: the advice drops downloads: %s", tc.mode, topic, advice)
+					}
+					for _, name := range toolName.FindAllString(list, -1) {
 						if listed[name] {
 							t.Errorf("%s %s: %s is listed", tc.mode, topic, name)
 						}
