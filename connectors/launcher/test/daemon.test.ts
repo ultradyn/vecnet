@@ -578,7 +578,7 @@ test('a long turn that cannot be recorded for 5 minutes is not uploaded every se
   await until(() => uploads() === 1, 'the first upload');
   for (let s = 0; s < 300; s++) await tick(h, 1000, 5);
   assert.ok(uploads() >= 5 && uploads() <= 20, `${uploads()} uploads`); assert.deepEqual(h.replies(thread), []);
-  heal(); await tick(h);
+  await settle(); heal(); await tick(h); // No upload is under way: the clock would jump over its limit.
   await until(() => h.replies(thread).length > 0, 'the reply'); await tick(h); await settle();
   assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']);
 });
