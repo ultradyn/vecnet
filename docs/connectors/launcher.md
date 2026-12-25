@@ -216,31 +216,49 @@ These limits are accepted:
 - On a system without `/proc/self/mountinfo` a mount in a workspace that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or the launcher restarts.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
-For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first. `git status` shows neither an inner repository in an ignored directory, nor files in the directory of a submodule, nor a changed file that Git was told not to check, and `worktree remove` can delete them without a question:
+For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first: `git status` alone does not show all that `worktree remove` can delete without a question. In a worktree:
 
 ```sh
+# Mounts. Unmount each one first: a removal deletes the files in it.
+mount | grep JOB_ID
 cd /path/to/workspaces/JOB_ID
 # Also says when a merge, a rebase or "git am" has stopped. Finish or abort it first: changes that it put aside go with the worktree.
-git status --ignored --untracked-files=all
-# Inner repositories. Look in each one with git status, git stash list and git log.
+# On Windows leave core.ignoreCase out.
+git -c core.ignoreCase=false -c core.fsmonitor=false -c core.untrackedCache=false status --ignored --untracked-files=all
+# Inner repositories. Look in each one with git status, git stash list and git log --all.
 find . -mindepth 2 -iname .git
 # Submodules. ls -A shows whether the directory of one has files.
 git ls-tree -r -d HEAD | grep '^160000'
+# Repositories of submodules, also of those that were taken out. Look in each DIR with git --git-dir=DIR --work-tree=. log --all --reflog.
+ls -A "$(git rev-parse --git-path modules)"
+# Notes of a stopped "git notes merge". Finish it with git notes merge --commit.
+ls -A "$(git rev-parse --git-path NOTES_MERGE_WORKTREE)"
 # Changes that git status does not show. " D" is a file that a sparse checkout leaves out.
 export GIT_INDEX_FILE=$(mktemp -d)/index
 git -c core.sparseCheckout=false read-tree HEAD
-git -c core.sparseCheckout=false -c core.fsmonitor=false status --short
+git -c core.sparseCheckout=false -c core.fsmonitor=false status --short --untracked-files=no
 unset GIT_INDEX_FILE
 ```
 
-Save what you need, make sure that no agent still works there, and remove it:
+`No such file or directory` from `ls` means that there is nothing of that kind. Save what you need, make sure that no agent still works there, and run `git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID`. It refuses when it sees uncommitted files or a submodule; `--force` deletes them, with every commit that only a submodule has. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git -C /absolute/repository branch -d launch/JOB_ID` deletes the branch too and refuses when its commits are not merged; leave it out to keep them.
+
+A temporary workspace belongs to no other repository, so all that is in it goes. Only Codex makes a Git repository there:
 
 ```sh
-git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
-git -C /absolute/repository branch -d launch/JOB_ID
+# Mounts. Unmount each one first: a removal deletes the files in it.
+mount | grep JOB_ID
+cd /path/to/workspaces/JOB_ID
+ls -A
+# The rest is for Codex. Staged files, also those that are gone from the directory, and a merge or rebase that has stopped.
+git status
+# Commits, also those that no branch has any more, then branches, tags and a stash.
+git log --all --reflog --oneline
+git for-each-ref
+# Submodules, also those that were taken out, other worktrees, and notes of a stopped "git notes merge".
+ls -A .git/modules .git/worktrees .git/NOTES_MERGE_WORKTREE
 ```
 
-`worktree remove` refuses when it sees uncommitted files or a submodule; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. A temporary workspace belongs to no other repository: check `ls -A /path/to/workspaces/JOB_ID`, for Codex also `git log --all`, `git stash list` and `git worktree list` in it, then run `rm -r /path/to/workspaces/JOB_ID`.
+Then run `rm -r /path/to/workspaces/JOB_ID`.
 
 ## Requester guide
 

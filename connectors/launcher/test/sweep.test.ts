@@ -106,6 +106,8 @@ test('the log says why a workspace stays once for each reason that a person can 
     assert.equal(said().length,i+1,reason);
   }
   assert.equal(new Set(said()).size,reasons.length);
+  // A list in the line would pass for all there is to look for.
+  assert.match(said()[reasons.indexOf('temp_workspace_not_empty')],/as the launcher guide says/);
   // Work that "git status" shows and a bridge that does not answer need no line, and do not make the sweep forget what it said.
   for (const reason of ['dirty_workspace','unreachable','removal_failed']) { backend.cleanupWorkspace = async () => ({removed:false,reason}); await sweep(sweepDeps); }
   assert.equal(said().length,reasons.length);
