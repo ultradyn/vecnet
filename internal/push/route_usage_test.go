@@ -663,13 +663,13 @@ func (tx *t1SQLTx) Rollback() error {
 
 func t1InterposePushSQL(t *testing.T, f *fixture, stage string) *t1SQLFault {
 	t.Helper()
-	original := f.env.Hub.DB.DB
+	original := *f.env.Hub.DB
 	fault := &t1SQLFault{stage: stage}
 	dsn := "file:" + filepath.Join(f.env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(t1SQLConnector{driver: original.Driver(), dsn: dsn, fault: fault})
 	wrapped.SetMaxOpenConns(4)
-	f.env.Hub.DB.DB = wrapped
-	t.Cleanup(func() { wrapped.Close(); f.env.Hub.DB.DB = original })
+	f.env.Hub.DB.DB, f.env.Hub.DB.Writer = wrapped, nil // writes go through it too
+	t.Cleanup(func() { wrapped.Close(); *f.env.Hub.DB = original })
 	return fault
 }
 

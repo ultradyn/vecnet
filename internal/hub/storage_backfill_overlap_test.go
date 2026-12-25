@@ -34,8 +34,8 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 		workers.Wait() // Also join on assertion failures, before testhub closes DB.
 	}()
 
-	// Observe real SQLite transaction boundaries on every physical connection,
-	// without global driver hooks or production instrumentation. Hold COMMIT
+	// Observe real SQLite transaction boundaries on every connection that the slice
+	// can get, without global driver hooks or production instrumentation. Hold COMMIT
 	// compilation after the event conversion and checkpoint writes have run.
 	// Authorizers only signal/wait; they never issue SQL on their connection.
 	const poolSize = 4

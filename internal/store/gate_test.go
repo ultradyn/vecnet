@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 func gateDB(t *testing.T) (db *DB, path string) {
@@ -116,11 +118,18 @@ func TestQueuedWritesLeaveReadsTheirConnections(t *testing.T) {
 		}()
 	}
 	waitWaiting(t, db, queued)
-	if n := db.Stats().InUse; n != 1 {
-		t.Errorf("%d connections in use, want the one of the held write", n)
+	if n := db.Stats().InUse; n != 0 {
+		t.Errorf("writes use %d of the connections for reads, want none", n)
 	}
 	read, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	for range maxOpenConns - 1 {
+		conn, err := db.Conn(read)
+		if err != nil {
+			t.Fatalf("a connection for a read: %v", err)
+		}
+		defer conn.Close()
+	}
 	var n int
 	if err := db.QueryRowContext(read, `SELECT count(*) FROM counters`).Scan(&n); err != nil {
 		t.Errorf("read beside %d queued writes: %v", queued, err)
@@ -136,6 +145,34 @@ func TestQueuedWritesLeaveReadsTheirConnections(t *testing.T) {
 	}
 	if got := gateCounters(t, db); len(got) != queued {
 		t.Errorf("stored %v, want %d writes", got, queued)
+	}
+}
+
+// The pool gives a free connection to a random waiter. A write that drew lots with
+// the reads for one could lose for longer than it may wait.
+func TestReadsDoNotHoldUpWrites(t *testing.T) {
+	db, _ := gateDB(t)
+	db.gate.wait = 5 * time.Second
+	for range maxOpenConns {
+		conn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var n int
+		if _, err := conn.ExecContext(t.Context(), `BEGIN DEFERRED`); err != nil {
+			t.Fatal(err)
+		}
+		defer conn.ExecContext(context.Background(), `ROLLBACK`)
+		if err := conn.QueryRowContext(t.Context(), `SELECT count(*) FROM counters`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error { return addCounter(t.Context(), tx, "tx") }); err != nil {
+		t.Errorf("Tx while reads have every connection: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO counters(name, value) VALUES ('exec', 1)`); err != nil {
+		t.Errorf("ExecContext while reads have every connection: %v", err)
 	}
 }
 
@@ -190,8 +227,7 @@ func TestAWriteThatCannotStart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db, path := gateDB(t)
 			if tc.busy > 0 {
-				db.SetMaxOpenConns(1)
-				if _, err := db.Exec(fmt.Sprintf(`PRAGMA busy_timeout=%d`, tc.busy.Milliseconds())); err != nil {
+				if _, err := db.Writer.Exec(fmt.Sprintf(`PRAGMA busy_timeout=%d`, tc.busy.Milliseconds())); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -431,7 +467,7 @@ func TestSinceWriteKnowsWhoseWriteItIs(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- db.Tx(ctx, func(*sql.Tx) error { return nil }) }()
-	for db.Stats().InUse == 0 {
+	for db.Writer.Stats().InUse == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	time.Sleep(pause)
@@ -441,6 +477,53 @@ func TestSinceWriteKnowsWhoseWriteItIs(t *testing.T) {
 	cancel()
 	<-done
 	unlock()
+}
+
+// database/sql rolls back by itself when the context of a write ends. Until that
+// is over the write has its turn: nobody else could write yet.
+func TestAWriteKeepsItsTurnUntilItIsRolledBack(t *testing.T) {
+	db, _ := gateDB(t)
+	conn, err := db.Writer.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rolling, let := make(chan struct{}), make(chan struct{})
+	if err := conn.Raw(func(c any) error {
+		c.(sqlite.HookRegisterer).RegisterRollbackHook(func() { close(rolling); <-let })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	first, next := make(chan error, 1), make(chan error, 1)
+	go func() {
+		first <- db.Tx(ctx, func(tx *sql.Tx) error {
+			if err := addCounter(ctx, tx, "cancelled"); err != nil {
+				return err
+			}
+			cancel()
+			<-rolling // database/sql has begun to roll back
+			return ctx.Err()
+		})
+	}()
+	<-rolling
+	go func() { next <- db.SetMeta(context.Background(), "k", "v") }()
+	waitWaiting(t, db, 1)
+	time.Sleep(50 * time.Millisecond)
+	if d, n := db.SinceWrite(), db.WritesWaiting(); d != 0 || n != 1 {
+		t.Errorf("during the rollback: %v since a write, %d waiting; want 0 and 1", d, n)
+	}
+	close(let)
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Errorf("the cancelled write: %v", err)
+	}
+	if err := <-next; err != nil {
+		t.Errorf("the next write: %v", err)
+	}
+	if got := gateCounters(t, db); len(got) != 0 {
+		t.Errorf("stored %v", got)
+	}
 }
 
 func TestCheckNestingNamesAWriteInsideATransaction(t *testing.T) {

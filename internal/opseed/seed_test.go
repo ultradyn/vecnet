@@ -31,7 +31,10 @@ func seedOptions(t *testing.T, options opseed.Options) (*testhub.Env, opseed.Sce
 		const fixtureIdleConnections = 2 // Explicitly own database/sql's default fixture policy.
 		e.Hub.DB.SetMaxIdleConns(fixtureIdleConnections)
 		e.Hub.DB.SetMaxOpenConns(1)
+		writer := e.Hub.DB.Writer
+		e.Hub.DB.Writer = nil // writes use that connection too
 		defer func() {
+			e.Hub.DB.Writer = writer
 			e.Hub.DB.SetMaxOpenConns(poolSize)
 			e.Hub.DB.SetMaxIdleConns(fixtureIdleConnections)
 		}()

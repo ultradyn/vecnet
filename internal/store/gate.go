@@ -21,10 +21,10 @@ const maxWriteWait = 10 * time.Second
 // start, so it stored nothing.
 var ErrBusy = errors.New("the database is busy")
 
-// gate gives this process's writes their turns, first come, first served. A
-// write that waits here has no connection, so reads keep the rest of the pool;
-// SQLite's own wait takes one, and serves whoever polls at the right moment. A
-// nil gate lets everyone through.
+// gate gives this process's writes their turns, first come, first served, and
+// with the turn the one connection for writes. SQLite's own wait takes a
+// connection for each write, and serves whoever polls at the right moment. A nil
+// gate lets everyone through.
 type gate struct {
 	turn chan struct{} // full while a write has the turn; blocked senders are served in order
 	wait time.Duration
@@ -120,16 +120,20 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 		return nil, nil, err
 	}
 	end = func() { cancel(nil); db.gate.leave() }
-	tx, err = db.BeginTx(starting, nil)
+	pool := db.Writer
+	if pool == nil {
+		pool = db.DB
+	}
+	tx, err = pool.BeginTx(starting, nil)
 	if !limit.Stop() {
 		cancel(ErrBusy) // the timer's own call may still be on its way
 	}
 	switch {
 	case context.Cause(starting) == ErrBusy:
 		if err == nil { // too late by a moment
-			_ = tx.Rollback()
+			db.rollback(tx)
 		}
-		err = fmt.Errorf("%w: waited %v, at last for the lock or a connection", ErrBusy, wait)
+		err = fmt.Errorf("%w: waited %v, at last for a lock that another process holds", ErrBusy, wait)
 	case sqliteBusy(err):
 		err = fmt.Errorf("%w: %w", ErrBusy, err)
 	}
@@ -139,6 +143,18 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 	}
 	db.gate.gotLock()
 	return tx, end, nil
+}
+
+// rollback returns once tx is over and its connection is free, so that whoever has
+// the next turn finds both the lock and the connection. When its context ends,
+// database/sql rolls tx back by itself and does not say when that is done.
+func (db *DB) rollback(tx *sql.Tx) {
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) || db.Writer == nil {
+		return
+	}
+	if conn, err := db.Writer.Conn(context.Background()); err == nil {
+		conn.Close()
+	}
 }
 
 func sqliteBusy(err error) bool {
