@@ -49,7 +49,7 @@ if (argv.includes('codex') && argv.includes('verify')) {
         const pending = JSON.parse(readFileSync(marker, 'utf8'));
         if (pending.claim !== flag('--claim') || pending.owner.generation !== read().owner.generation || pending.attempt !== flag('--attempt')) process.exitCode = 1;
         else { if (flag('--outcome') === 'accepted') accept(flag('--claim')); unlinkSync(marker); }
-      } else { /* Missing marker cannot accept another attempt's claim. */ }
+      } else if (argv.includes('--receipt-key') && !accepted()[flag('--claim')]) process.exitCode = 1; // Like Go: a receipt needs a marker or an accepted claim.
     } else if (accepted()[flag('--claim')] || existsSync(marker) || !(JSON.parse(readFileSync(plan.claims, 'utf8'))[flag('--claim')]?.length)) process.exitCode = 1;
     else if (plan.guardFailure === 'refuse') process.exitCode = 1;
     else if (plan.guardFailure === 'identity') { writeFileSync(identityLost, ''); process.exitCode = 1; }

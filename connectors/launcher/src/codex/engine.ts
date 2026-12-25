@@ -29,6 +29,8 @@ export type InflightRow = {
   owner?: Owner; attempt?: string;
   threadId: string; key: string; claim: string; deliveries: string[]; method: 'turn/start' | 'turn/steer';
   attemptTurnId: string | null; priorTurnId: string | null; acceptedAt: number | null; state: 'sending' | 'pending' | 'unresolved';
+  /** Codex has the message, but the guard of its send ended as rejected. */
+  unmarked?: boolean;
 };
 export type Liveness = { live: true } | { live: false; reason: DormantReason };
 export interface EngineDeps {
@@ -204,6 +206,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (!settlementProofs.has(r.key)) settlementProofs.set(r.key, { ...r, owner: { ...owner }, deliveries: [...r.deliveries] });
       const proof = settlementProofs.get(r.key)!;
       try {
+        if (proof.unmarked) {
+          // Go takes a receipt only for a claim that a guard has marked. This one
+          // fails if an earlier try left its mark, and then the receipt is enough.
+          const guard = await acquireGuard(d.vecnetBin, env, proof.owner!, proof.claim, proof.attempt!, clock).catch(() => undefined);
+          await guard?.finish('accepted').catch(() => {});
+        }
         await runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
           '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
       } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
@@ -328,6 +336,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     catch { log.warn('codex_claim_release_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); return false; }
   }
   async function releaseInflight(r: InflightRow) {
+    if (receipts.has(r.key) && !kv.get('releasing:' + r.claim)) {
+      // Codex has the message after all. Released, it would be claimed and sent
+      // again, so the attempt counts as accepted, and its receipt is settled.
+      r.state = 'pending'; r.unmarked = true; write(r);
+      waitingRetry.delete(r.key); waitForIdle.delete(r.key); deliveryRetryIndex = rejections = 0;
+      await settle(r); arm(0); return;
+    }
     // A definite rejection (or proven absence) needs cleanup, not another
     // history scan. Persist that fact before invoking the fallible child.
     // Accepted claims can survive a rejected settle; a zero release is not
@@ -822,10 +837,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       }
       try {
         write(r); lastPush = clock.now();
-        const result = receipts.has(r.key) ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
+        const found = receipts.has(r.key), result = found ? {} : r.method === 'turn/steer' ? await call('turn/steer', buildTurnSteer({ ...input, expectedTurnId: r.attemptTurnId! })) :
           await call('turn/start', buildTurnStart(input));
         await guard.finish('accepted');
-        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0; pushRest(batch);
+        r.acceptedAt = clock.now(); r.state = 'pending'; deliveryRetryIndex = rejections = 0;
+        if (found) arm(0); else pushRest(batch); // Nothing was sent, so no new turn brings a push.
         if (r.method === 'turn/start') {
           const id = obj(result.turn).id;
           if (typeof id === 'string') {

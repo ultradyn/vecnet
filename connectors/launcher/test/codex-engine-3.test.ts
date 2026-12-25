@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
@@ -519,6 +519,7 @@ test('a receipt arriving during recovery cannot be released by a stale scan', { 
       return result;
     },
   }) });
+  writeFileSync(h.plan.claims + '.accepted', JSON.stringify({ [row().claim]: true })); // As the guard of that send left it.
   h.fake.setThread({ id: threadId, status: { type: 'idle' } }); inject = true; await h.restart();
   assert.equal(h.rows().length, 0); assert.equal(h.releases().length, 0); assert.equal(h.sends().length, 0);
 });

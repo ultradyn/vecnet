@@ -899,6 +899,91 @@ test('the next turn does not hold back a wake that the end of the last one freed
   assert.deepEqual(h.sends().map(r => (r.params as any).expectedTurnId), ['next'], 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+// Codex records the message and answers with an error. The look before the next send finds it, and then sending is not allowed or the guard fails.
+for (const fault of ['a config rewrite during the look', 'a config rewrite as the guard starts', 'a guard that fails', 'a guard that dies after its marker'] as const) test(`a message found in the history is not sent again after ${fault}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0; const accepted: string[] = [];
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer') { accepted.push(...Object.keys(params.additionalContext)); if (!recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); } }
+      if (params.itemsView === 'full' && ++looks === 1) {
+        if (fault === 'a config rewrite during the look') rewriteConfig(h);
+        // Another wake, which a new claim would put into the same batch.
+        beside(h, { ...both, ...(fault === 'a guard that fails' ? { guardFailure: 'refuse' } : fault.endsWith('marker') ? { guardFailure: 'after-marker' } : {}) });
+      }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  const both = { items: ['w1', 'w2'].map(id => ({ id, priority: 'wake' })) };
+  let armed = fault === 'a config rewrite as the guard starts';
+  const { timer } = h.clock; h.clock.timer = (ms, fn) => { if (armed && looks && ms === 32000) { armed = false; rewriteConfig(h); } return timer(ms, fn); };
+  await h.wake(); await connected(h, 5); beside(h, both); assert.equal(looks > 0, true); assert.equal(armed, false);
+  h.plan.items.push({ id: 'w2', priority: 'wake' }); h.plan.events.push({ type: 'delivery', data: { delivery_id: 'w2', message: { priority: 'wake' } } }); h.save();
+  await connected(h, 60);
+  assert.deepEqual(accepted.sort(), ['vecnet_w1', 'vecnet_w2'], 'each wake is accepted once'); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(Object.keys(JSON.parse(readFileSync(h.plan.claims + '.accepted', 'utf8'))).length, 2); assert.equal(existsSync(h.plan.trace + '.pending'), false);
+});
+
+// Without its claim, Go accepts neither a guard nor a receipt for the found message.
+test('a message found in the history is reported while Go cannot settle it, and never sent again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0, claims = ''; const accepted: string[] = [];
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer') { accepted.push(...Object.keys(params.additionalContext)); if (!recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); } }
+      if (params.itemsView === 'full' && ++looks === 1) { claims = readFileSync(h.plan.claims, 'utf8'); writeFileSync(h.plan.claims, '{}'); }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 2); assert.equal(looks, 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed settlement is not worth reporting');
+  await connected(h, 20); await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 20);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' }); assert.equal(h.engine.runtimeStatus().state, 'blocked');
+  assert.deepEqual(accepted, ['vecnet_w1']); assert.equal(h.releases().length, 1, 'only the rejected send was released'); assert.equal(h.rows().length, 1);
+  writeFileSync(h.plan.claims, claims); await connected(h, 30);
+  assert.deepEqual(accepted, ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// The found batch starts no turn, so no status change follows it.
+test('a wake_idle that came while a found message was held is sent once the thread is idle', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) {
+        h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' });
+        await rpc.call('thread/read', { threadId }, ms); // The status notice has arrived.
+      }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); assert.equal(h.rows().length, 1); assert.equal(h.sends().length, 1);
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); assert.equal(h.sends().length, 1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await connected(h, 60);
+  assert.deepEqual(h.sends().map(r => [r.method, ...Object.keys((r.params as any).additionalContext)]), [['turn/steer', 'vecnet_w1'], ['turn/start', 'vecnet_i1']], 'the wake_idle is sent without another event');
+});
+
+// No send marker is left, and Go takes no receipt without one.
+test('a found message is settled by the next connector if this one crashes first', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) beside(h, { guardFailure: 'refuse' });
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); assert.deepEqual(h.rows().map(r => r.state), ['pending']);
+  const left = h.kv.keys().map(key => [key, h.kv.get(key)!]), claims = readFileSync(h.plan.claims, 'utf8');
+  await h.engine.stop(); // A crash releases nothing.
+  for (const key of h.kv.keys()) h.kv.delete(key);
+  for (const [key, value] of left) h.kv.set(key, value);
+  writeFileSync(h.plan.claims, claims); beside(h, {}); await h.relaunch(); await connected(h, 20);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 5); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+});
+
 test('a push that the expiry of the binding turns away is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), { keys } = h.kv; let armed = true;
   h.kv.keys = prefix => { if (armed && prefix === 'inflight:') { armed = false; expireAt(h, h.clock.now()); } return keys(prefix); }; // As in the test for a config change.
