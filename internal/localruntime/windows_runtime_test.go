@@ -189,6 +189,33 @@ func TestWindowsEnsureUpgradeNoopAndIntentPreserved(t *testing.T) {
 		t.Fatalf("task registrations %d", n)
 	}
 }
+func TestWindowsAutomaticEnsureOnlyMovesToNewerRelease(t *testing.T) {
+	o, h := windowsFixture(t)
+	o.Version = "0.2.9"
+	installed := ensureWindowsTest(t, o)
+	o.Automatic = true
+	for _, version := range []string{"0.2.3", "dev+0123456789abcdef"} {
+		o.Version = version
+		calls := len(h.calls)
+		_, e := Ensure(context.Background(), o)
+		var kept *KeptError
+		if !errors.As(e, &kept) || kept.Installed.Release != installed.Release || !kept.Active {
+			t.Fatalf("automatic call replaced 0.2.9 with %s: %v", version, e)
+		}
+		for _, op := range h.calls[calls:] {
+			if op != "inspect" {
+				t.Fatalf("refused call changed the scheduler: %s", op)
+			}
+		}
+		if _, e := os.Lstat(filepath.Join(root(o.Home), pendingName)); !errors.Is(e, os.ErrNotExist) {
+			t.Fatalf("refused call left an activation pending: %v", e)
+		}
+	}
+	o.Version = "0.3.0"
+	if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "0.3.0" {
+		t.Fatalf("newer release was not installed: %+v", r)
+	}
+}
 func TestWindowsFailedActivationPendingAndRetry(t *testing.T) {
 	o, h := windowsFixture(t)
 	r := ensureWindowsTest(t, o)

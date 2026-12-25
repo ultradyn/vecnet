@@ -85,6 +85,18 @@ func localRegistryCanonical(path string) (string, error) {
 		probe = filepath.Dir(probe)
 	}
 }
+
+// localUnsafeStateError is a refusal of private state for its owner or
+// permissions. fix is the command that corrects it, or empty.
+type localUnsafeStateError struct{ path, problem, fix string }
+
+func (e *localUnsafeStateError) Error() string {
+	text := "unsafe local inventory: " + e.path + " " + e.problem
+	if e.fix != "" {
+		text += "; run `" + e.fix + "`"
+	}
+	return text
+}
 func (a *app) localRegistryDirectory(create bool) (*os.File, error) {
 	if a.getenv == nil {
 		return nil, usageErr("local inventory requires an absolute HOME")

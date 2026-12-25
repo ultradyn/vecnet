@@ -70,21 +70,82 @@ work. Path aliases deduplicate; separate worktrees and non-Git directories remai
 supported. It contains no credentials or message bodies and grants no delivery
 ownership. Merely observing a directory does not install hooks there.
 
-First ordinary use after a CLI update, including npm updates and direct binary
+First ordinary use after an update to a newer release, by npm or direct binary
 replacement, schedules background maintenance with bounded startup work. This
 also adopts recognized legacy vecnet hooks on first use of an unrecorded project.
 Help, inventory inspection and delivery internals do not recursively run setup.
-`vecnet repair --status --json` reads the last maintenance attempt without running
-repair or changing files; `not_run` means no saved attempt exists.
+`vecnet repair --status --json` reads the last maintenance attempt and checks that
+registered hooks call executables that exist, without running repair or changing files;
+`not_run` means no saved attempt exists.
 `repair` explicitly reconciles registered managed artifacts across projects and
 user-level targets, updates the managed runtime/private CLI and retries pending
-enrollments. Seeing a newer executable is distinct from successfully applying
+enrollments.
+
+Automatic maintenance only moves to a newer release. The managed runtime, hooks and
+launchers stay as they are when the CLI in use is an older release, a development
+build, another build of the installed version, or a release after a development build.
+Such a copy schedules no maintenance for them. `vecnet repair` installs the version you
+run it with, whatever is installed. Run it after a deliberate rollback, for example
+`npm install -g vecnet@OLDER_VERSION`, and when you change between development
+builds and releases. `vecnet repair --status` says when the CLI in use may not replace
+the installed runtime. It names the hooks and launchers that the last automatic
+maintenance left to another build, unless that maintenance failed. If everything
+registered belongs to another build, no maintenance runs and it names none. CLI versions
+from before this rule do not follow it: one ordinary command with such a copy can still
+replace a newer runtime and hooks, so remove old copies.
+
+A hook file that several projects registered, such as the user-level one, stays if any
+of them records an installation that the CLI in use may not replace. Records of hooks
+that were replaced since do not count, as long as another record matches the file as it
+is now. When all projects that registered the file are deleted, a newer release still
+updates it if every record names an older release. Hooks with no recorded version are
+taken over by releases only. That can be an older release, because nothing says which
+version wrote them. Hooks that no project records, for example after `vecnet projects
+forget`, stay with the copy they call while it exists. `vecnet repair` moves them to the
+CLI you run it with, for the current project and for the user-level file.
+
+Enrollment through an older CLI uses the newer installed runtime if that is running. If
+the enrollment stays pending, the older CLI does not retry it. Use the newer CLI, which
+retries it on ordinary use or with `vecnet repair`. Running `vecnet repair` with the older
+CLI finishes the enrollment too, but replaces the newer runtime with the older one.
+
+Repair never points registered hooks at a build that will disappear: one under the
+temporary directory or `/tmp`, in npm's cache for `npx`, under `.worktrees/` or
+`.claude/worktrees/`, or below a directory with a `.git` file, as in any linked git
+worktree (and in a submodule). Ordinary use of such a build leaves hooks and saved
+enrollments alone, and a `pending` report stays until a complete repair. An explicit
+repair with it still updates the managed runtime, which keeps a private copy, and reports
+hooks and saved enrollments that need the installed CLI. Enrollment through a temporary or
+`npx` copy writes hooks that call `vecnet` from `PATH`, and warns if there is none: install
+it with `npm install -g vecnet`. Enrollment through a build in a worktree writes hooks that
+call that build, and warns: run `vecnet repair` with the installed CLI before you delete it.
+
+While registered hooks call a missing executable, for example a development build that
+you have since deleted, `vecnet repair --status` says `pending` and names the project. Run
+`vecnet repair` with the installed CLI. If that CLI is itself below a `.git` file, its
+repairs leave hooks alone too, so run the command that the report names with it:
+`vecnet hook install --client codex --settings PATH/hooks.json --write`.
+
+Seeing a newer executable is distinct from successfully applying
 configuration or connector updates. Keep checking deferred/pending work; an update
 command finishing does not prove all installations or sessions are ready.
 
-Missing/inaccessible directories and changed managed paths are deferred for
-review; maintenance does not recreate deleted projects. Restore access or resolve
-the reported conflict, then retry repair. Forgetting removes only the inventory
+The inventory is private. On Linux and macOS, repair, enrollment and automatic
+maintenance refuse it when your home directory, `~/.local`, `~/.local/state` or
+`~/.local/state/vecnet` is writable by its group or others, or when
+`~/.local/state/vecnet/projects` is not mode 0700. A umask of 002 can create `~/.local`
+that way. The error names the directory and the `chmod` to run; ordinary commands print
+it as a warning, at most once a day.
+
+Maintenance does not recreate deleted projects. One with nothing installed is
+dropped from the inventory. One with managed files stays, and the repair report lists
+it under `deferred` without failing: restore the directory or forget it. A saved
+enrollment whose directory is gone becomes `unavailable` and is listed the same way;
+restore the directory and run `vecnet repair` to finish it. Inaccessible directories
+and changed managed paths in projects that exist still make repair fail. Restore
+access or resolve the reported conflict, then retry repair. Automatic maintenance
+retries such failures after ten minutes of use, or at once after an update to a
+newer release. Forgetting removes only the inventory
 entry: it does not uninstall files, revoke credentials, unbind sessions, erase
 recovery state or cancel separately saved enrollment intent. Ordinary use may
 register that directory again. Repair and upgrades never hand off ownership or
