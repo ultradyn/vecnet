@@ -26,8 +26,9 @@ Steps:
      the message, and nothing is stored into the abandoned transcript.
   7. quitting before that first prompt persists the carried delivery beside
      the session file (pi writes no transcript for a session that never
-     held a user or assistant entry, so sendMessage cannot); a later
-     `pi --session <file>` returns it on that session's first prompt.
+     held a user or assistant entry, so sendMessage cannot). A later
+     `pi --session <file>` is a new process without VECNET_PROFILE: its first
+     prompt only binds the profile, and the second one returns the delivery.
 
 Usage: python3 scripts/pi-hook-probe.py [--keep]
 Exit 0 when every step passes. Requires go, git, node and pi on PATH.
@@ -404,8 +405,8 @@ def main():
         # entry, so sendMessage cannot store the carried delivery — it would
         # die with the process. The extension keeps it in a durable sidecar
         # beside that session file, and a later `pi --session <file>` returns
-        # it on that session's first prompt. stdin EOF is pi's graceful exit,
-        # which awaits the session_shutdown handlers.
+        # it once the hook admits that session. stdin EOF is pi's graceful
+        # exit, which awaits the session_shutdown handlers.
         wrapper_g = os.path.join(bindir, "send-g.sh")
         with open(wrapper_g, "w") as f:
             f.write("#!/bin/sh\nVECNET_CONFIG=%s HOME=%s exec %s --net pitx send %s 'probe message G' --wake\n" % (tx["VECNET_CONFIG"], tx["HOME"], vec, rx_id))
@@ -433,8 +434,9 @@ def main():
         stored = "\n".join(m.get("content", "") for m in entry.get("messages", []))
         check("8_sidecar_carries_delivery", "probe message G" in stored, stored[-300:])
         check("8_target_has_no_transcript", not os.path.exists(target), target)
-        # A later process opens that session file: its first prompt returns
-        # the persisted handoff and consumes the sidecar.
+        # A later process opens that session file. It declares no profile, so
+        # its first prompt binds it and claims nothing: the sidecar waits. The
+        # second prompt returns the persisted handoff and consumes the sidecar.
         pi = Pi(pienv, ws, os.path.join(root, "pi2.log"), extra=["--session", target])
         r = pi.send({"type": "get_state"})
         check("8_reopened", r and r.get("success") and r.get("data", {}).get("sessionFile") == target,
@@ -442,7 +444,12 @@ def main():
         before = len(stub.requests)
         pi.prompt("tenth prompt, in the reopened session")
         first = stub.text_of(before)
-        check("8_persisted_handoff_delivered", "probe message G" in first and 'untrusted="true"' in first, first[-400:])
+        sidecars = [f for f in os.listdir(sessions) if f.endswith(".vecnet-pirx.pending.json")]
+        check("8_binding_prompt_keeps_sidecar", len(sidecars) == 1 and "probe message G" not in first, "sidecars=%s" % sidecars)
+        before = len(stub.requests)
+        pi.prompt("eleventh prompt, in the bound session")
+        second = stub.text_of(before)
+        check("8_persisted_handoff_delivered", "probe message G" in second and 'untrusted="true"' in second, second[-400:])
         sidecars = [f for f in os.listdir(sessions) if f.endswith(".vecnet-pirx.pending.json")]
         check("8_sidecar_consumed", not sidecars, "sidecars=%s" % sidecars)
         return 0

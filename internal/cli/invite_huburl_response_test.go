@@ -86,7 +86,7 @@ func newInviteURLResponseFixture(t *testing.T, verb, received, profileHub string
 	if verb == "reissue" {
 		issuancePath += "/" + inviteURLPeer + "/enrol-token"
 	}
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	source := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		f.responseMu.Lock()
 		defer f.responseMu.Unlock()
 		t, received := f.responseT, f.received

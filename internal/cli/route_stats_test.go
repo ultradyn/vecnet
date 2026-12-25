@@ -159,7 +159,7 @@ func t3StatsJSON(t *testing.T, raw string) any {
 func t3StatsServe(t *testing.T, id, report string, jsonMode bool) (string, string) {
 	t.Helper()
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		t3StatsRequest(t, r, id)
 		w.Header().Set("Content-Type", "application/json")
@@ -203,7 +203,7 @@ func TestRouteStatsHelperRequestAndErrors(t *testing.T) {
 				report = string(raw)
 			}
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				t3StatsRequest(t, r, id)
 				w.Header().Set("Content-Type", "application/json")
@@ -254,7 +254,7 @@ func TestRouteStatsHelperRequestAndErrors(t *testing.T) {
 			// and service error propagation, not local alias/syntax resolution.
 			id := "selector-canary +&id=second?#/"
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				t3StatsRequest(t, r, id)
 				w.Header().Set("Content-Type", "application/json")

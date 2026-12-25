@@ -517,7 +517,7 @@ func TestEnrolRefusesReadOnlyConfig(t *testing.T) {
 			path, env := pinTestEnv(t, "")
 			tc.deny(t, path)
 			var redeemed atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { redeemed.Add(1) }))
+			srv := httptest.NewServer(OwnRequests(t, func(http.ResponseWriter, *http.Request) { redeemed.Add(1) }))
 			t.Cleanup(srv.Close)
 			waits := onBusy(t, func(int) {})
 			code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
