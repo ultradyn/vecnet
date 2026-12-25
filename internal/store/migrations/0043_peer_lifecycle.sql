@@ -41,12 +41,13 @@ FROM (SELECT peer_id, min(first_at) AS at FROM peer_changes_0043
 WHERE peers.enrolled_at = '' AND added.peer_id = peers.peer_id;
 
 -- Archive used to leave a peer's OAuth binding and unused codes. They end here
--- for a peer that is archived, and for a disabled one whose login is older than
--- its latest archive. A peer in use keeps its login.
+-- where the login is older than the archive and the peer is still archived or
+-- disabled. A peer in use keeps its login, and so does one that was enabled while
+-- archived and linked since.
 CREATE TABLE ended_logins_0043 (prn_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL) STRICT;
 INSERT INTO ended_logins_0043(prn_id, peer_id)
 SELECT o.prn_id, o.peer_id FROM oauth_principals o JOIN peers p ON p.peer_id = o.peer_id
-WHERE p.archived_at IS NOT NULL OR (p.disabled = 1 AND o.created_at <= (
+WHERE (p.archived_at IS NOT NULL OR p.disabled = 1) AND o.created_at <= coalesce(p.archived_at, (
     SELECT max(c.last_at) FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id AND c.action = 'peer_archive'));
 
 UPDATE oauth_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

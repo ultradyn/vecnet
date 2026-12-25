@@ -149,18 +149,22 @@ func TestPeerLifecycleMigrationEndsArchivedLogins(t *testing.T) {
 	db := peerLifecycleOld(t)
 	for _, q := range []string{
 		`INSERT INTO principals(prn_id,name,created_at) VALUES ('prn_live','l','2026-11-01T00:00:00.000Z'),('prn_gone','g','2026-11-01T00:00:00.000Z'),
-			('prn_back','b','2026-11-01T00:00:00.000Z'),('prn_used','u','2026-11-01T00:00:00.000Z'),('prn_again','n','2026-11-01T00:00:00.000Z')`,
+			('prn_back','b','2026-11-01T00:00:00.000Z'),('prn_used','u','2026-11-01T00:00:00.000Z'),('prn_again','n','2026-11-01T00:00:00.000Z'),
+			('prn_both','o','2026-11-01T00:00:00.000Z'),('prn_stale','t','2026-11-01T00:00:00.000Z')`,
 		`INSERT INTO peers(peer_id,prn_id,name,kind,enrolled_at,disabled,archived_at) VALUES
 			('peer_live','prn_live','live','dot','2026-11-02T00:00:00.000Z',0,NULL),
 			('peer_gone','prn_gone','gone','dot','2026-11-02T00:00:00.000Z',1,'2026-11-05T00:00:00.000Z'),
 			('peer_back','prn_back','unarchived','dot','2026-11-02T00:00:00.000Z',1,NULL),
 			('peer_used','prn_used','unarchived and enabled','dot','2026-11-02T00:00:00.000Z',0,NULL),
-			('peer_again','prn_again','linked again, then disabled','dot','2026-11-02T00:00:00.000Z',1,NULL)`,
+			('peer_again','prn_again','linked again, then disabled','dot','2026-11-02T00:00:00.000Z',1,NULL),
+			('peer_both','prn_both','archived, enabled, linked','dot','2026-11-02T00:00:00.000Z',0,'2026-11-05T00:00:00.000Z'),
+			('peer_stale','prn_stale','archived, enabled','dot','2026-11-02T00:00:00.000Z',0,'2026-11-05T00:00:00.000Z')`,
 		`INSERT INTO audit(at,actor,action,target_ids) VALUES
 			('2026-11-05T00:00:00.000Z','operator','peer_archive','["peer_gone"]'),('2026-11-05T00:00:00.000Z','operator','peer_archive','["peer_back"]'),
 			('2026-11-05T00:00:00.000Z','operator','peer_archive','["peer_used"]'),('2026-11-05T00:00:00.000Z','operator','peer_archive','["peer_again"]')`,
 		`INSERT INTO oauth_principals(prn_id,subject,peer_id,created_at) VALUES ('prn_live','s1','peer_live','2026-11-02T00:00:00.000Z'),('prn_gone','s2','peer_gone','2026-11-02T00:00:00.000Z'),
-			('prn_back','s3','peer_back','2026-11-02T00:00:00.000Z'),('prn_used','s4','peer_used','2026-11-02T00:00:00.000Z'),('prn_again','s5','peer_again','2026-11-07T00:00:00.000Z')`,
+			('prn_back','s3','peer_back','2026-11-02T00:00:00.000Z'),('prn_used','s4','peer_used','2026-11-02T00:00:00.000Z'),('prn_again','s5','peer_again','2026-11-07T00:00:00.000Z'),
+			('prn_both','s6','peer_both','2026-11-07T00:00:00.000Z'),('prn_stale','s7','peer_stale','2026-11-02T00:00:00.000Z')`,
 		`INSERT INTO oauth_tokens(token_hash,kind,client_id,principal_id,scope,resource,expires_at,revoked_at,created_at) VALUES
 			('t_live','refresh','c','prn_live','s','r','2099-01-01T00:00:00.000Z',NULL,'2026-11-02T00:00:00.000Z'),
 			('t_gone','refresh','c','prn_gone','s','r','2099-01-01T00:00:00.000Z',NULL,'2026-11-02T00:00:00.000Z'),
@@ -173,7 +177,8 @@ func TestPeerLifecycleMigrationEndsArchivedLogins(t *testing.T) {
 	peerLifecycleMigrate(t, db)
 	for q, want := range map[string]int{
 		`SELECT count(*) FROM oauth_principals WHERE prn_id='prn_back' AND peer_id IS NULL`:                                                                  1,
-		`SELECT count(*) FROM oauth_principals WHERE peer_id IN ('peer_used','peer_again')`:                                                                  2,
+		`SELECT count(*) FROM oauth_principals WHERE peer_id IN ('peer_used','peer_again','peer_both')`:                                                      3,
+		`SELECT count(*) FROM oauth_principals WHERE prn_id='prn_stale' AND peer_id IS NULL`:                                                                 1,
 		`SELECT count(*) FROM audit WHERE target_ids='["peer_back","prn_back"]' AND actor='hub'`:                                                             1,
 		`SELECT count(*) FROM sqlite_schema WHERE name LIKE '%0043%'`:                                                                                        0,
 		`SELECT count(*) FROM oauth_principals WHERE peer_id='peer_live'`:                                                                                    1,

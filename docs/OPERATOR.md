@@ -194,7 +194,7 @@ The web dashboard and TUI subscriptions tab show the callback host (not its path
 | `paused_token` | `token_expired` | ChatGPT must re-subscribe with a fresh token. Resume would immediately pause again. |
 | `paused_failed` | `delivery_failed` | Fix the callback, then Resume in the inbox for queued work. To retry the exhausted callback, the holder must re-subscribe using the returned replay cursor (normally before that event). Parked or floor-protected copies can rearm at the reported cursor; their delivery gate still applies. Legacy erased bytes require the recovery below. |
 | `paused_auth` | `unauthorized` | Enable the peer or link the correct account, then check the ChatGPT task trigger (Trigger vecnet, Event `vecnet.message`, no Settings; [dot setup](connectors/dots.md#set-up)). A Resume button cannot repair this. |
-| `paused_auth` | `credential_rotated` | The new bearer holder must subscribe again to establish a new callback association. Do not resume the old callback. |
+| `paused_auth` | `credential_rotated` | The bearer that subscribed was rotated, or ended by a link code or by archiving the peer. The holder of the new credential must subscribe again to establish a new callback association. Do not resume the old callback. |
 | `paused_operator` | `operator` | Your intentional pause survives re-subscription. Resume in the inbox when ready. |
 | `unverified` | — | Wait for a successful subscribe verification challenge; no events are sent yet. |
 | Unknown health or pause reason | Other raw value | Read the hub's health note and inspect the subscription. Do not assume healthy or force a resume. |
