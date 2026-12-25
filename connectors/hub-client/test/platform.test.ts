@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { cliEnvironment, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
@@ -62,4 +63,14 @@ test('process termination kills an owned subprocess tree', { timeout: 10000 }, a
   terminateProcess(child, 'SIGKILL', true); await closed;
   const before = readFileSync(heartbeat, 'utf8'); await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(readFileSync(heartbeat, 'utf8'), before);
+});
+test('an exited process is not ended by its id on Windows, where a new process may have it', async t => {
+  const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });
+  await once(child, 'exit');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const mocked = t.mock.method(childProcess, 'spawn', () => { throw new Error('started a program'); });
+  t.after(() => { Object.defineProperty(process, 'platform', platform); mocked.mock.restore(); syncBuiltinESMExports(); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
+  for (const group of [false, true]) terminateProcess(child, 'SIGKILL', group);
+  assert.equal(mocked.mock.callCount(), 0);
 });

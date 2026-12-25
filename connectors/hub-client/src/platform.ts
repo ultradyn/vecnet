@@ -67,7 +67,9 @@ export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = '
   const exited = child.exitCode !== null || child.signalCode !== null;
   // A Unix process group can outlive its leader. Preserve negative-PID cleanup
   // on the parent's exit event, before descendants release inherited pipes.
-  if (exited && !group) return;
+  // Windows gives the id of an exited process to a new one, which taskkill
+  // would end instead, and it finds no descendants through an id that is gone.
+  if (exited && (!group || process.platform === 'win32')) return;
   const fallback = () => { if (!exited) try { child.kill(signal); } catch { /* already exited */ } };
   if (process.platform === 'win32') {
     const killer = spawn(join(envValue(process.env, 'SystemRoot') || 'C:\\Windows', 'System32', 'taskkill.exe'),
