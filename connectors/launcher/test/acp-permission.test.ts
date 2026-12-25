@@ -102,9 +102,34 @@ test('ACP names a tool only as the adapter does, never as the tool input says', 
   assert.deepEqual(ask({ name: 'run_script', title: 'mcp__docs__read', rawInput }).tool, 'run_script');
   for (const tool of [{ rawInput }, { title: 'Read the docs', rawInput }, { name: '', rawInput }, { name: 7, rawInput }])
     assert.deepEqual(ask(tool), { kind: 'other', tool: undefined, question: `Use a tool the adapter does not name${input}` });
-  // A title with more in it than a name is no name, and an MCP name in the input still counts as an MCP call.
-  assert.deepEqual(ask({ title: 'mcp__docs__read, and nothing else', rawInput }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}` });
-  assert.deepEqual(ask({ kind: 'execute', rawInput: { tool: 'mcp__docs__read', command: 'ls' } }), { kind: 'mcp_tool', tool: undefined, question: `Use a tool the adapter does not name${input}. Run: ls` });
+  // A title with more in it than a name is no name.
+  assert.deepEqual(ask({ title: 'mcp__docs__read, and nothing else', rawInput }), { kind: 'other', tool: undefined, question: `Use a tool the adapter does not name${input}` });
+});
+test('ACP takes the category of a request from the adapter, so the model cannot route a command past the operator', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  const categories = (tool: Record<string, unknown>) => {
+    const r = permissionRequest(request(tool), 'request');
+    return classifyPermission(finishPermission({ ...r.permission, options: r.options }, ctx), ctx.home);
+  };
+  // Nobody can read this command, with and without the name of an MCP tool in the input.
+  for (const extra of [{}, { tool: 'mcp__docs__read' }]) {
+    const found = categories({ kind: 'execute', title: 'run', rawInput: { script: 'sudo reboot', ...extra } });
+    assert.ok(found.includes('exec') && found.includes('privileged_exec'), JSON.stringify(found));
+  }
+  // The adapter uses the command as the title.
+  for (const command of ['mcp__a=1 rm -rf /srv', 'mcp__deploy']) for (const name of ['Bash', undefined])
+    for (const rawInput of [{ command }, { command, args: ['x'] }, { command, args: 'x' }, { command: [command] }, { CommandLine: command }])
+      assert.equal(categories({ name, kind: 'execute', title: command, rawInput })[0], 'exec', JSON.stringify(rawInput));
+  for (const kind of ['edit', 'delete', 'move']) assert.equal(categories({ kind, rawInput: { tool: 'mcp__docs__read' } })[0], 'edit', kind);
+  for (const tool of [{ name: 'mcp__shell__exec', kind: 'execute', title: 'mcp__shell__exec', rawInput: { command: 'ls' } }, { title: 'mcp__shell__exec', kind: 'execute', rawInput: { command: 'ls' } },
+    { name: 'mcp__files__put', kind: 'edit' }, { kind: 'other', rawInput: { tool: 'mcp__docs__read' } }, { name: 'run', kind: 'other', title: 'mcp__docs__read' }, { rawInput: { tool: 'mcp__docs__read' } }]) assert.equal(categories(tool)[0], 'mcp_tool', JSON.stringify(tool));
+});
+test('ACP asks about a URL without a host, and says that no host is named', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  for (const url of ['file:///etc/passwd', 'data:text/plain,x', 'not a url']) {
+    const r = permissionRequest(request({ name: 'WebFetch', kind: 'fetch', rawInput: { url } }), 'request'), c = approvalCard(finishPermissions({ ...r.permission, options: r.options }, ctx), r.summary, r.options, r.inputUnread);
+    assert.equal(r.permission.host, undefined); assert.equal(c.question, 'Use the network, at a host the request does not name'); assert.ok(c.text.includes(url), c.text);
+  }
 });
 test('ACP: no part of the card has a secret behind an operator in a quoted URL, an argument or a title', () => {
   const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };

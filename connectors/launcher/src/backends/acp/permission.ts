@@ -46,9 +46,11 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
   });
   options.push({ id: CANCEL_OPTION, label: 'Cancel request', grants: 'cancel' });
   // Only the adapter names the tool: the model writes the raw input, and could give a harmless name there.
-  const title = typeof tool.title === 'string' && /^mcp__[\w-]+$/.test(tool.title) ? tool.title : undefined;
+  // An adapter can use the command as the title, and that is no name either.
+  const title = typeof tool.title === 'string' && /^mcp__[\w-]+$/.test(tool.title) && ![raw.command, raw.CommandLine, raw.argv].flat().includes(tool.title) ? tool.title : undefined;
   const name = typeof tool.name === 'string' && tool.name ? tool.name : title;
-  const mcp = [name ?? raw.tool, tool.title].some(v => typeof v === 'string' && v.startsWith('mcp__'));
+  // The category decides the route, so the input cannot turn a command or an edit into an MCP call.
+  const mcp = (['execute', 'edit', 'delete', 'move'].includes(String(tool.kind)) ? [name] : [name ?? raw.tool, title]).some(v => typeof v === 'string' && v.startsWith('mcp__'));
   const kind: PermissionDraft['kind'] = mcp ? 'mcp_tool' : tool.kind === 'execute' ? 'exec' :
     ['edit', 'delete', 'move'].includes(String(tool.kind)) ? 'edit' : tool.kind === 'fetch' ? 'network' : 'other';
   // The other kinds do not say what happens to a path, so it counts as a write.
@@ -62,7 +64,8 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
   }
   let host: PermissionDraft['host'];
   if (tool.kind === 'fetch' && typeof raw.url === 'string') {
-    try { const url = new URL(raw.url); host = { name: url.hostname, protocol: url.protocol.slice(0, -1), ...(url.port ? { port: Number(url.port) } : {}) }; }
+    // file: and data: URLs have no host.
+    try { const url = new URL(raw.url); if (url.hostname) host = { name: url.hostname, protocol: url.protocol.slice(0, -1), ...(url.port ? { port: Number(url.port) } : {}) }; }
     catch { /* Unknown destination remains unknown. */ }
   }
   const permission: PermissionDraft = {
