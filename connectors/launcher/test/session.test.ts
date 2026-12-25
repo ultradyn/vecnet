@@ -804,6 +804,12 @@ test('time in which the backend could not be reached, and time before a restart,
   await s.pass(9*60_000);assert.equal(s.notes().length,0);assert.equal(s.receipts().length,0);
   await s.pass(2*60_000);assert.equal(s.notes().length,1);assert.equal(s.sends.length,1);
 });
+test('hours in which the machine slept count as one minute of waiting',async t=>{
+  const s=await lostSend(t);await s.pass(60_000);
+  for(let n=0;n<3;n++){s.clock.advance(5*3600_000);await tick();await tick();}
+  assert.equal(s.notes().length,0);assert.equal(s.receipts().length,0);
+  await s.pass(10*60_000);assert.equal(s.notes().length,1);
+});
 test('launch instructions that stay unconfirmed for 10 minutes fail with one note, and the session goes on without them',async t=>{
   const s=await setup(t,{attach:false}),turns=s.handle.turns.bind(s.handle),from:Array<string|undefined>=[];
   s.ledger.addInput({deliveryId:'dly_launch',jobId:s.job.jobId,messageId:'msg_launch',sender:'req',text:'',priority:'wake',createdAt:100});

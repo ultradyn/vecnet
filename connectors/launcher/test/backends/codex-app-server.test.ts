@@ -819,6 +819,17 @@ for (const doubt of ['a turn in progress', 'a thread that is not idle', 'a turn 
   });
 }
 
+test('a lost input that Codex takes behind the history read is not sent again', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+  f.daemon.complete(thread.turns[0].id, [final('initial')]);
+  f.daemon.failNext('turn/start', 'drop'); await assert.rejects(handle.send(input(['lost']), 'start'));
+  const clientId = f.methods('turn/start')[1].params.clientUserMessageId;
+  // It starts and ends between the history read and the idle read, so the thread looks idle.
+  f.daemon.nextResponse('thread/read', result => { thread.turns.push({ id: 'late', status: 'completed', items: [{ type: 'userMessage', clientId }] }); return result; });
+  await assert.rejects(handle.send(input(['lost']), 'start'), /^Error: input_unresolved$/);
+  assert.equal((await handle.send(input(['lost']), 'start')).turnId, 'late'); assert.equal(f.methods('turn/start').length, 2);
+});
+
 test('an input lost with the connection is delivered by the real lane, and the next input follows it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), h = await launchHarness(t, f), handle = await h.backend().launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
   h.deps.ledger.updateJob(h.job().jobId, { state: 'running', sessionRef: handle.ref });
@@ -1787,6 +1798,14 @@ test('a replayed file change that the thread does not record is denied, and the 
     assert.deepEqual(s.replies(), [{ decision: 'decline' }]); assert.equal(s.cards().length, 1);
     assert.equal(s.sends().filter(row => /which files/.test(row.content.text)).length, 1);
   } finally { s.finish(); }
+});
+
+test('a connection lost while the files of a change are looked up asks nobody and posts no note', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id;
+  const read = f.daemon.holdNextResponse('thread/turns/list');
+  f.daemon.serverRequest('item/fileChange/requestApproval', { threadId, turnId: f.daemon.threads.get(threadId)!.turns[0].id, itemId: 'unseen' });
+  await read.received; f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection');
+  assert.equal((await handle.activity()).openApprovals, 0); assert.deepEqual(f.permissions, []); assert.deepEqual(f.daemon.replies, []);
 });
 
 test('the files of a change are forgotten when its turn ends', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
