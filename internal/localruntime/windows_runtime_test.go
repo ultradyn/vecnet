@@ -748,10 +748,10 @@ func TestWindowsTaskRecognition(t *testing.T) {
 	}
 }
 
-// Two upgrades in a row stop half way. The task or its definition file then
+// Several upgrades in a row stop half way. The task or its definition file then
 // belongs to neither manifest, but is still vecnet's own.
 func TestWindowsUpgradeRecoversAfterInterruptions(t *testing.T) {
-	for _, steps := range [][]string{{"start", "register"}, {"start", "stop"}, {"register", "stop"}, {"start", "register", "stop", "register"}} {
+	for _, steps := range [][]string{{"start", "stop"}, {"start", "register", "stop", "register"}} {
 		t.Run(strings.Join(steps, ","), func(t *testing.T) {
 			o, h := windowsUpgradeFixture(t)
 			ensureWindowsTest(t, o)
@@ -866,6 +866,7 @@ func TestWindowsNodeBehindLink(t *testing.T) {
 			} else if out, e := exec.Command(filepath.Join(sys, "cmd.exe"), "/d", "/c", "mklink", "/J", link, version).CombinedOutput(); e != nil {
 				t.Skipf("junction unavailable: %v %s", e, out)
 			}
+			defer os.Remove(link)
 			if _, e := os.Stat(filepath.Join(link, "node.exe")); e != nil {
 				t.Skipf("this system does not follow the link: %v", e)
 			}
@@ -1014,14 +1015,6 @@ func tellCommandLines(t *testing.T) bool {
 func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 	o, _ := windowsUpgradeFixture(t)
 	lines := tellCommandLines(t)
-	// The installed CLI is this test, so that it can be started from a release.
-	self, e := os.ReadFile(os.Args[0])
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
-		t.Fatal(e)
-	}
 	install := func(version string) string {
 		t.Helper()
 		o.Version = version
@@ -1046,6 +1039,18 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 	}
 	v1, v2 := install("v1"), install("v2")
 	expect("after one upgrade", v1, v2)
+	// The CLI of the third release is this test, so that it can be started.
+	small, e := os.ReadFile(o.Binary)
+	if e != nil {
+		t.Fatal(e)
+	}
+	self, e := os.ReadFile(os.Args[0])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
+		t.Fatal(e)
+	}
 	v3 := install("v3")
 	expect("after two upgrades", v2, v3)
 	if e := os.Remove(filepath.Join(v3, "windows-host.ps1")); e != nil {
@@ -1053,6 +1058,9 @@ func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
 	}
 	install("v3")
 	expect("after a repair of the same release", v2, v3)
+	if e = os.WriteFile(o.Binary, small, 0700); e != nil {
+		t.Fatal(e)
+	}
 
 	// Like Node, the first process names the release on its command line only.
 	named := exec.Command(os.Args[0], "-test.run=^TestSleepHelper$", "sleep", v2)

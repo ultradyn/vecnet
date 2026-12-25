@@ -215,9 +215,11 @@ func TestUpgradesKeepTwoReleases(t *testing.T) {
 
 func TestReleasesOfRunningProcessesAreKept(t *testing.T) {
 	o, _ := upgradeFixture(t)
-	// The installed CLI is this test, so that it can be started from a release.
-	if e := os.WriteFile(o.Binary, read(t, os.Args[0]), 0700); e != nil {
-		t.Fatal(e)
+	small := read(t, o.Binary)
+	binary := func(content []byte) {
+		if e := os.WriteFile(o.Binary, content, 0700); e != nil {
+			t.Fatal(e)
+		}
 	}
 	install := func(version string) string {
 		o := o
@@ -226,7 +228,11 @@ func TestReleasesOfRunningProcessesAreKept(t *testing.T) {
 		localruntime.Age(t, filepath.Dir(release))
 		return release
 	}
-	v1, v2 := install("v1"), install("v2")
+	// The CLI of the first release is this test, so that it can be started.
+	binary(read(t, os.Args[0]))
+	v1 := install("v1")
+	binary(small)
+	v2 := install("v2")
 	started := exec.Command(filepath.Join(v1, "vecnet"), "-test.run=^TestSleepHelper$", "sleep")
 	started.Args[0] = "vecnet"
 	// Like Node, this one names the release on its command line only.
