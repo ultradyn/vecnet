@@ -141,9 +141,9 @@ function readCommand(s: string): Uint8Array | undefined {
 /**
  * Hides the login, path and query of a URL, and bearer values. read holds the
  * kind of each character when that is certain; without it everything up to the
- * next white space is hidden. Quotes, operators and variables stay visible. Only
- * an operator that a shell acts on ends the hidden part: what follows it is
- * shown, except the value of a name=value pair.
+ * next white space is hidden. Quotes, operators and variables stay visible. In a
+ * word only an operator that a shell acts on ends the hidden part: what follows
+ * it is shown, except the value of a name=value pair behind an &.
  * loose: a hidden part is not one whole value behind text that is shown.
  */
 function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boolean } {
@@ -154,6 +154,8 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   }
   if (!find(0)) return { text: src, loose: false };
   const kinds = read ?? new Uint8Array(src.length).fill(QUOTED), brace = src.indexOf('{');
+  // The number that approvalOptions puts behind a label that is already redacted is no part of the value.
+  if (!read) for (const m of src.matchAll(/(?:\[redacted\]|…)\(\d\)(?!\S)/g)) kinds[m.index + m[0].length - 3] = STOP;
   // Where no shell acts on the &, &name= starts the next part of a query.
   const query = read !== undefined || /^https?:\/\/\S+$/i.test(src);
   let text = '', done = 0, loose = false, space = -1, stop = -1;
@@ -165,9 +167,7 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
   /** Where the URL or value that starts at start is over at the latest. A quote in front of it, as in JSON, ends it too. */
   function endOf(start: number, at: number): number {
     if (stop < at) for (stop = at; stop < spaceFrom(at) && kinds[stop] !== STOP;) stop++;
-    // The number that approvalOptions puts behind a label that is already redacted.
-    if (!read) return stop - (/(?:\[redacted\]|…)(\(\d\))$/.exec(src.slice(Math.max(at, stop - 32), stop))?.[1].length ?? 0);
-    const close = kinds[start - 1] === QUOTED && QUOTE.test(src[start - 1]) ? src.indexOf(src[start - 1], at) : -1;
+    const close = read && kinds[start - 1] === QUOTED && QUOTE.test(src[start - 1]) ? src.indexOf(src[start - 1], at) : -1;
     if (close < 0 || close >= stop || !AFTER_STRING.test(src[close + 1] ?? ' ')) return stop;
     return kinds[close - 1] === MARK && close > at ? close - 1 : close;
   }
@@ -194,17 +194,21 @@ function hideSecrets(src: string, read?: Uint8Array): { text: string; loose: boo
     }
     loose ||= hidden && variable;
   }
-  /** Shows the rest of the word without its values, up to the next secret. Returns where to look for that. */
+  /**
+   * Shows the rest of the word without its values, up to the next secret, and returns where to look for that. Behind
+   * anything but an operator that a shell acts on, such as the closing quote of a URL in JSON, it hides all but punctuation.
+   */
   function showRest(at: number): number {
     const end = spaceFrom(at);
     while (at < end) {
-      const values = kinds[at] !== STOP || src[at] === '&', part = ++at, next = find(part)?.index ?? Infinity;
+      const acts = kinds[at] === STOP, values = src[at] === '&', part = ++at, next = find(part)?.index ?? Infinity;
       let equals = -1;
       for (; at < end && at < next && kinds[at] !== STOP; at++)
         if (values && equals < 0 && src[at] === '=') equals = at;
       // With nothing after the = it is the padding of a token.
       const padding = equals >= 0 && at < next && /^=+["']*$/.test(src.slice(equals, at));
-      if (equals >= 0) hide(padding ? part : equals + 1, at, padding);
+      if (!acts) { if (/[^\]})"',.;:!?\\]/.test(src.slice(part, at))) hide(part, at, true); }
+      else if (equals >= 0) hide(padding ? part : equals + 1, at, padding);
       if (at >= next) return next;
     }
     return end;

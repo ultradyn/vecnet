@@ -605,6 +605,13 @@ test('published option labels match the buttons when redaction and shortening me
     s.bridge.abandonAll(s.job.jobId,'restart');await pending;
   }
 });
+test('two answers that hide the same way keep their numbers, on the buttons and in the published request',async t=>{
+  const s=setup(t),p=permission();p.options=[{id:'a',label:'Allow https://e.com/a',grants:'once'},{id:'b',label:'Allow https://e.com/b',grants:'once'},{id:'c',label:'Bearer a',grants:'once'},{id:'d',label:'Bearer b',grants:'once'},...p.options];
+  const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0],published=req.metadata!['launch.permission'] as {options:Array<{label:string}>};
+  assert.deepEqual(req.approval_request!.options.slice(0,4),['Allow https://e.com/[redacted]','Allow https://e.com/[redacted](2)','Bearer [redacted]','Bearer [redacted](2)']);
+  assert.deepEqual([...published.options.map(o=>o.label),'escalate'],req.approval_request!.options);
+  s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+});
 test('the question says when a backend offers more answers than fit',async t=>{
   const s=setup(t),p=permission();p.options=[...Array.from({length:8},(_,i)=>({id:`o${i}`,label:`Option ${i}`,grants:'once' as const})),p.options[1]];
   const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0];

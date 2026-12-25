@@ -131,11 +131,12 @@ test('ACP asks about a URL without a host, and says that no host is named', () =
     assert.equal(r.permission.host, undefined); assert.equal(c.question, 'Use the network, at a host the request does not name'); assert.ok(c.text.includes(url), c.text);
   }
 });
-test('ACP: no part of the card has a secret behind an operator in a quoted URL, an argument or a title', () => {
+test('ACP: no part of the card has a secret behind an operator or a quote in a quoted URL, an argument or a title', () => {
   const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
-  const url = 'https://api.example/v1/me?token=4242|S3CRET', line = `curl -s '${url}'`;
+  const url = 'https://api.example/v1/me?token=4242|S3CRET', line = `curl -s '${url}'`, body = '{"url":"https://h.example/hook","secret":"S3CRET"}', hook = `curl -d '${body}' https://api.example/hooks`;
   for (const tool of [{ rawInput: { command: line } }, { rawInput: { command: `curl -s "${url}"` } }, { rawInput: { command: ['curl', '-s', url] } }, { rawInput: { command: 'curl', args: ['-s', url] } }, { title: line, rawInput: { command: line } },
-    { kind: 'fetch', name: 'WebFetch', title: `Fetch ${url}`, rawInput: { url } }, { title: `see ${line}`, rawInput: { command: 'ls' } }, { rawInput: { command: 'curl https://hooks.example/$TEAM/S3CRET' } }, { rawInput: { command: 'curl https://api.example/$VERSION/me?S3CRET' } }]) {
+    { kind: 'fetch', name: 'WebFetch', title: `Fetch ${url}`, rawInput: { url } }, { title: `see ${line}`, rawInput: { command: 'ls' } }, { rawInput: { command: 'curl https://hooks.example/$TEAM/S3CRET' } }, { rawInput: { command: 'curl https://api.example/$VERSION/me?S3CRET' } },
+    { title: hook, rawInput: { command: hook } }, { rawInput: { command: ['curl', '-d', body] } }]) {
     const r = permissionRequest(request({ name: 'Bash', kind: 'execute', ...tool }), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
     const c = approvalCard(finished, r.summary, r.options, r.inputUnread);
     assert.ok(!JSON.stringify([c, finished.published]).includes('S3CRET'), c.text);
