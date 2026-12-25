@@ -82,7 +82,7 @@ The integrated tested runtime is `@agentclientprotocol/claude-agent-acp@0.101.0`
 
 Repeat `--acp-arg=VALUE` for exact, ordered argv entries, for example `--acp-arg=--json --acp-arg='two words'`. The separate form also consumes exactly the next shell argument as child data: `--acp-arg -h`, `--acp-arg --help`, `--acp-arg --json`, and `--acp-arg --net=other` preserve those literal values. Vecnet global flags outside these operands retain their usual meaning. A `--` used as an ACP operand is literal child data; a standalone `--` ends vecnet flag parsing, so put setup flags such as `--write` before it. Setup writes only with its own `--write`; `--acp-arg=--write` passes a child argument and does not authorize writing.
 
-ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
+ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. Such a job stays open until you cancel or settle it, and ends as `failed` `outcome_unknown` 5 minutes before its deadline. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
 
 ## Set up Antigravity (`agy`) through ACP
 
@@ -190,7 +190,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `questions.blocking_timeout_ms` | 30m | When a blocking question is answered "use your best judgement" |
 | `idle.park_after_ms` | 30m | Park an idle session, where the backend can resume it |
 | `idle.settle_opaque_ms` / `settle_observable_ms` | 2h / 24h | Settle an idle session (opaque background tasks / observable and parked) |
-| `idle.deadline_margin_ms` | 5m | Settle this long before the session deadline, busy or not |
+| `idle.deadline_margin_ms` | 5m | Settle this long before the session deadline, busy or not. A launcher that starts shortly before the deadline of several jobs whose backends answer slowly can end them after it |
 | `presence.heartbeat_ms` | 5m | Presence report interval (it also reports on change) |
 | `wake_interrupts` | `false` | Reserved; no effect yet |
 
@@ -238,7 +238,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
 | `wake_idle` | Starts a turn | Queues; sent as one turn when the current one ends |
 | `hold` | Buffered; prepended to the next turn's input | Buffered |
 
-**Turn replies.** One reply per finished turn, at `input.reply_priority` (default `wake_idle`), with `metadata` `launch.turn` (`completed`, `interrupted`, `failed`, `refused`, `max_tokens`), `launch.turn_id`, `launch.job_id` and `launch.consumed` (the message ids that turn used; turn one lists your launch message, whose `processed` receipt arrives with that reply). Text over 60 KiB is cut with `[truncated: N bytes; full text attached]` and the full text rides as `turn-<n>.md`. **Paseo** sees only an agent's final output, so its turn text is best effort and is marked `launch.final_text: "best_effort"`.
+**Turn replies.** One reply per finished turn, at `input.reply_priority` (default `wake_idle`), with `metadata` `launch.turn` (`completed`, `interrupted`, `failed`, `refused`, `max_tokens`), `launch.turn_id`, `launch.job_id` and `launch.consumed` (the message ids that turn used; turn one lists your launch message, whose `processed` receipt arrives with that reply). Text over 60 KiB is cut with `[truncated: N bytes; full text attached]` and the full text rides as `turn-<n>.md`. When the text cannot be uploaded within a minute, or before a cancel, a stop of the launcher or the session's deadline, the reply goes out without it and the marker says `the full text could not be attached` instead. The same holds when the hub no longer has the file by the time the reply is posted. **Paseo** sees only an agent's final output, so its turn text is best effort and is marked `launch.final_text: "best_effort"`.
 
 **Questions.** A turn that ends in a question needs nothing special: your reply is the next turn. A structured question arrives as a `message` with `metadata["launch.question"]` (`{v: 1, question_id, blocking, questions: [{id, text, options, allow_other}]}`); answer it with a reply to that message whose text matches an option label, or with `metadata["launch.answers"] {question_id, answers: {<id>: value}}`. A blocking question unanswered for 30 minutes is answered "use your best judgement". A question asking for a secret is refused at once: never send credentials through vecnet.
 
@@ -250,7 +250,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
 - A backend that asks for approval only in its own UI (T3's ask mode, Paseo permission waits) cannot be answered through vecnet: you get one note per turn saying the agent is waiting there.
 - If you do not answer in time (default 15 minutes) the prompt resolves to the backend's deny option, or escalates if the launcher is configured to. An operator prompt's expiry always denies.
 
-**Controls.** Send a message with `metadata["launch.control"]` set to `"interrupt"` (stop the running turn, keep the session), `"settle"` (end now; `succeeded {ended: "settled"}`) or `"extend"` (reset the idle clock once). Only you and the operator can; anyone else's control is ignored with `not_relayed`.
+**Controls.** Send a message with `metadata["launch.control"]` set to `"interrupt"` (stop the running turn, keep the session), `"settle"` (end now; `succeeded {ended: "settled"}`) or `"extend"` (reset the idle clock once). Only you and the operator can; anyone else's control is ignored with `not_relayed`. A `settle` or a cancel that arrives while the full text of a long reply is uploaded can end the session before the launcher has read a second turn that was started in the backend itself; that turn is then not reported.
 
 **Cancel.** Post `kind: "job_status"` with `job_status {job_id, sequence: 1, state: "cancelled"}`, in reply to the launch message. The launcher interrupts, settles and reports `cancelled {branch, head_sha, workspace_kept}`. Your `sequence` is not the job's and is never refused as stale (§5.6).
 
@@ -276,11 +276,12 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `cap_reached` | `details {limit, running, open}`; `limit` names the cap (`limits.max_sessions`, `max_open_sessions`, `launches_per_hour`, …) |
 | `backend_unhealthy` | The backend is down; retry later or pick another launcher |
 | `backend_error` | The launch call failed; `settled_orphan: true` when a half-started session was found and settled |
+| `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
 | `session_exited` | A non-resumable agent process ended |
 | `expired` | A post into the job thread was refused 422 `expired`; the session ended |
-| `outcome_unknown` | A session was lost across a restart; the launcher never relaunches |
+| `outcome_unknown` | A session was lost across a restart; the launcher never relaunches. With `reason: "deadline"` its backend could not be reached again before the job's deadline, so its slot was freed |
 
 ## P2 rollout
 
@@ -327,6 +328,14 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 |---|---|
 | Unit exits at once, `credential must be a readable regular file with mode 0600` | `chmod 600` the credential file |
 | Unit exits 1 after running, and systemd restarts it every 10 s | The event stream ended for good (401/403, or the peer was disabled; the journal shows the stream ending with `auth` or `disabled`). Fix the credential or re-enable the peer |
+| Unit exits 1 every 10 s, the journal shows `event stream stopped` with `moved`, then `hub error 410` | The hub has moved to another address. The launcher does not follow the address in the hub's answer. Get the new address from the operator, set `hub.url` in the config to it and restart the unit. Results that were waiting are sent then |
+| `outbox blocked` with status 401, 410 or 429 `client_rate_limited` | The hub refuses the launcher's credential, or has moved. Nothing is lost: replies, statuses and receipts stay in the ledger and are sent once the credential or `hub.url` is right |
+| `outbox rejected` | The hub refused this one post for good. `tag` or `jobId` is the job, `code` the reason. The post is not sent again |
+| `outbox rate limited` | The hub answered 429. With `holds` `thread` or `new threads` only those posts wait for `wait_ms`; with `everything` the launcher peer is over its sends per minute, which the operator can raise with `vecnet peer limits` |
+| `outbox post goes out without its file` | The hub refused a long reply that names an uploaded file, for example because the file was purged in the meantime. The launcher posts the reply again without the file. `outbox rejected` follows when the reply itself was the reason |
+| `outbox post not taken yet` | The hub answered this post with a server error, or not at all, also after the first retries. `tag` or `jobId` is the job. Nothing is lost: the launcher keeps trying. After five rounds of 500 only its thread waits, or the other new threads of its job when it opens one; look for the error in the hub's log |
+| `outbox failed; trying again`, `delivery queue not read; trying again` or `ingress row failure not recorded` | The launcher could not read or write its ledger. It tries again every 30 s, and nothing is lost. Check that the disk of `state_dir` has space and is writable. `outbox goes on` or `delivery queue read again` says that it is over |
+| `Event stream refused`, then nothing arrives | The hub or a proxy in front of it answered `GET /v1/events` with that status. The launcher keeps trying, and logs this once for each outage |
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |

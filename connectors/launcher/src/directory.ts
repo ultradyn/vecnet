@@ -1,3 +1,4 @@
+import { HubError } from '../../hub-client/src/errors.ts';
 import type { HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { DirectoryEntry } from '../../hub-client/src/wire.ts';
 
@@ -26,9 +27,10 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
     const update = pending.then(async () => {
       let peers: DirectoryEntry[];
       try { peers = await deps.hub.peers(signal); }
-      catch {
+      catch (err) {
         deps.log.warn('directory refresh failed');
-        throw new Error('directory refresh failed');
+        // A HubError carries no server text and says whether a retry can help.
+        throw err instanceof HubError ? err : new Error('directory refresh failed');
       }
       const next = new Map(peers
         .filter(p => (p as DirectoryEntry & { disabled?: boolean }).disabled !== true)

@@ -1500,7 +1500,7 @@ Normative for peers of kind `launcher` (§18.1) and for requesters that talk to 
 | `failed` | Refused, or the session failed | `{error, reason?, details?}` (codes below) |
 | `cancelled` | The requester cancelled (§5.6), or the requester was retired | `{branch, head_sha, workspace_kept}`, or `{reason: "requester_retired"}` |
 
-`failed` `error` codes: `policy_denied` (with `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon`), `cap_reached` (`details {limit, running, open}`, `limit` naming the cap), `backend_unhealthy`, `backend_error` (with `settled_orphan: true` when a half-started session was found and settled), `invalid_input`, `unsupported`, `session_exited` (a non-resumable process ended), `expired`, and `outcome_unknown` (a session lost across a restart; the launcher never relaunches). The job stays `running` for the session's whole life; per-turn state travels in reply metadata.
+`failed` `error` codes: `policy_denied` (with `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon`), `cap_reached` (`details {limit, running, open}`, `limit` naming the cap), `backend_unhealthy`, `backend_error` (with `settled_orphan: true` when a half-started session was found and settled), `directory_unavailable` (the launcher does not know the requester yet and could not read `GET /v1/peers`; nothing was started, send a new launch later), `invalid_input`, `unsupported`, `session_exited` (a non-resumable process ended), `expired`, and `outcome_unknown` (a session lost across a restart; the launcher never relaunches). The job stays `running` for the session's whole life; per-turn state travels in reply metadata.
 - [ ] Cancel is §5.6's path: the requester posts `job_status {state: "cancelled"}`; the launcher interrupts, settles and reports `cancelled`. The requester's `sequence` is not the job's (§5.6).
 
 **Who is relayed.**
@@ -1519,7 +1519,7 @@ Question answers, approval responses and controls are never relayed as turn inpu
 
 **Turn replies.**
 - [ ] One reply per finished turn, `in_reply_to` the launch message, to the thread's default recipients, with priority `input.reply_priority`.
-- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`. Progress is not posted.
+- [ ] Text: the agent's final message, passed through redaction, capped at 60 KiB with the marker `[truncated: N bytes; full text attached]`; the full text then rides as a `text/markdown` attachment named `turn-<n>.md`, or, when the upload failed, `[truncated: N bytes; the full text could not be attached]` and no attachment. Progress is not posted.
 - [ ] `metadata`: `launch.turn` (`completed`, `interrupted`, `failed`, `refused` or `max_tokens`), `launch.turn_id`, `launch.job_id`, and `launch.consumed`, the `msg_` ids the turn consumed, at most 100, with `launch.consumed_truncated: N` when more. A backend that sees only the final text marks it `launch.final_text: "best_effort"`.
 
 **Receipts.** `processed` for every Delivery a finished turn consumed, for a question answer or decision the launcher consumed, and (with a note) for messages it does not relay; `failed` with note `session_ended` for a message to an ended session and for inputs still pending when a session ends. The launcher drops `receipt`, `presence` and other non-`delivery` Events before waking anything (§13.1).

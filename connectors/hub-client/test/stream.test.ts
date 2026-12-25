@@ -16,7 +16,7 @@ async function eventually(fn: () => boolean, ms = 10_000) {
   const end = Date.now() + ms;
   while (!fn()) { if (Date.now() > end) assert.fail('condition did not become true'); await new Promise(resolve => setTimeout(resolve, 5)); }
 }
-function harness(steps: Array<string | Response | Error>, initial: string | null = null, recovery: Pick<Parameters<typeof createEventStream>[0], 'onCursorPurged'> = {}) {
+function harness(steps: Array<string | Response | Error>, initial: string | null = null, recovery: Pick<Parameters<typeof createEventStream>[0], 'onCursorPurged' | 'onState'> = {}) {
   const clock = fakeClock(), log = memoryLog(), abort = new AbortController();
   const requests: Array<{url: URL; headers: Headers; signal: AbortSignal}> = [], saved: string[] = [], waits: number[] = [];
   let stored = initial, open = 0;
@@ -127,6 +127,34 @@ test('401 stops without retrying', async () => {
   for(const status of [401,403] as const){const h=harness([new Response(null,{status})]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'auth',status});assert.equal(h.requests.length,1);assert.deepEqual(h.waits,[]);}
 });
 test('204 stops', async () => {const h=harness([new Response(null,{status:204})]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'disabled'});assert.equal(h.requests.length,1);});
+const refusal = (status: number, code: string, headers: Record<string,string> = {}) => new Response(JSON.stringify({error:{code,message:'server text',details:{new_url:'https://elsewhere.invalid'}}}),{status,headers:{'Content-Type':'application/json',...headers}});
+test('410 stops with reason moved, without following the address in the answer', async () => {
+  for(const body of [refusal(410,'hub_moved'),new Response(null,{status:410})]){
+    const h=harness([body]);assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal),{reason:'moved',status:410});
+    assert.equal(h.requests.length,1);assert.deepEqual(h.waits,[]);assert.ok(!h.log.text().includes('elsewhere'));
+  }
+});
+test('other refusals are logged once for each outage, with status and code and no server text', async () => {
+  const h=harness([refusal(404,'not_found'),refusal(503,'unavailable'),frame('e1.1'),refusal(400,'invalid_cursor'),refusal(400,'invalid_cursor')]);
+  const run=h.stream.run(async()=>{},h.abort.signal);
+  for(let n=1;n<=5;n++)await h.retry(n);
+  assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:404,code:'not_found'}},{level:'warn',msg:'Event stream refused',meta:{status:400,code:'invalid_cursor'}}]);
+  h.abort.abort();await run;
+});
+test('a 409 that names no cursor is logged once, whatever its body', async () => {
+  const h=harness([refusal(409,'conflict'),new Response('<html>',{status:409}),refusal(409,'conflict')]);const run=h.stream.run(async()=>{},h.abort.signal);
+  for(let n=1;n<=3;n++)await h.retry(n);
+  assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:409,code:'conflict'}}]);
+  h.abort.abort();await run;
+});
+test('a refusal whose code is missing or is not a code is logged by its status only', async () => {
+  for(const [body,type] of [['<html>secret page</html>','text/html'],[JSON.stringify({error:{code:'Secret text https://elsewhere.invalid'}}),'application/json'],[JSON.stringify({error:{code:7}}),'application/json'],['null','application/json']] as const){
+    const h=harness([new Response(body,{status:502,headers:{'Content-Type':type}})]);const run=h.stream.run(async()=>{},h.abort.signal);
+    await until(()=>h.waits.length===1);
+    assert.deepEqual(h.log.entries,[{level:'warn',msg:'Event stream refused',meta:{status:502,code:'unknown'}}]);
+    h.abort.abort();await run;
+  }
+});
 const purged = () => new Response(JSON.stringify({error:{code:'cursor_purged',details:{oldest_cursor:'e2.0'}}}),{status:409});
 test('409 waits for explicit thread-history reconciliation before oldest_cursor resume', async () => {
   let release!:()=>void, reconciling=false;
@@ -163,6 +191,46 @@ test('three frameless connects fall back to long-poll and return to SSE', async 
   await h.retry(1);await h.retry(2);await h.retry(3);await h.next(5);
   assert.equal(h.requests[3]?.headers.get('accept'),'application/json');assert.equal(h.requests[3]?.headers.get('last-event-id'),null);assert.equal(h.requests[3]?.url.searchParams.get('after'),'e1.1');assert.equal(h.requests[3]?.url.searchParams.get('wait'),'25');
   assert.equal(h.requests[4]?.headers.get('accept'),'text/event-stream');assert.equal(h.requests[4]?.headers.get('last-event-id'),'e1.2');assert.deepEqual(seen,['e1.2']);h.abort.abort();await run;
+});
+const hinted = (ms: unknown, cursor = 'e1.1') => new Response(JSON.stringify({events:[],next_cursor:cursor,hub_restarting:{retry_after_ms:ms}}),{headers:{'Content-Type':'application/json'}});
+const between = (value: number | undefined, low: number, high: number) => assert.ok(value !== undefined && value >= low && value <= high,`${value} is not within ${low} to ${high}`);
+test('a poll answer with hub_restarting waits about its hint, and the refused reconnect is not a failure', async () => {
+  const states: string[]=[];
+  const h=harness(['','','',hinted(5000,'e1.2'),new Error('refused'),new Error('refused'),new Error('refused')],'e1.1',{onState:s=>{states.push(s);}});
+  const run=h.stream.run(async()=>{},h.abort.signal);
+  await h.retry(1);await h.retry(2);await h.retry(3);await until(()=>h.waits.length===4);
+  between(h.waits[3],4000,6000);assert.equal(h.requests.length,4,'no poll before the wait');assert.deepEqual(h.saved,['e1.2']);
+  const warned=h.log.entries.length,before=states.length;
+  h.clock.advance(6000);await until(()=>h.waits.length===5);h.clock.advance(6000);await until(()=>h.waits.length===6);
+  between(h.waits[4],1500,3000);between(h.waits[5],1500,3000);
+  assert.equal(h.log.entries.length,warned,'quiet while the hub restarts');assert.deepEqual(states.slice(before),[]);
+  // Past the hint and its minute of grace, an unreachable hub is an outage again.
+  h.clock.advance(66_000);await until(()=>h.waits.length===7);
+  assert.equal(h.log.entries.length,warned+1);assert.deepEqual(states.slice(before),['recovering']);between(h.waits[6],1500,3000);
+  h.abort.abort();await run;
+});
+test('a restart hint is clamped, has a floor, and is ignored when it is no number', async () => {
+  for(const [ms,low,high] of [[0,200,300],[-5,200,300],[10_000_000,48_000,72_000]] as const){
+    const h=harness(['','','',hinted(ms)],'e1.1');const run=h.stream.run(async()=>{},h.abort.signal);
+    await h.retry(1);await h.retry(2);await h.retry(3);await until(()=>h.waits.length===4);between(h.waits[3],low,high);
+    h.abort.abort();assert.deepEqual(await run,{reason:'aborted'});
+  }
+  for(const ms of ['5000',null,undefined]){
+    const h=harness(['','','',hinted(ms)],'e1.1');const run=h.stream.run(async()=>{},h.abort.signal);
+    await h.retry(1);await h.retry(2);await h.retry(3);await h.next(5);assert.equal(h.waits.length,3);
+    h.abort.abort();await run;
+  }
+});
+test('an SSE hub_restarting frame is a transport control: no invalid event, no cursor, its hint sets the wait', async () => {
+  const h=harness([frame('e1.1')+'event: hub_restarting\nretry: 5000\ndata: {"retry_after_ms":5000}\n\n',new Response('<html>',{status:502}),new Error('refused'),new Error('refused'),frame('e1.2')]);const seen:string[]=[];
+  const run=h.stream.run(async e=>{seen.push(e.cursor);},h.abort.signal);
+  await until(()=>h.waits.length===1);between(h.waits[0],4000,6000);assert.deepEqual(h.log.entries,[]);assert.deepEqual(h.saved,['e1.1']);
+  for(let n=2;n<=4;n++){h.clock.advance(6000);await until(()=>h.waits.length===n);between(h.waits[n-1],1500,3000);}
+  assert.deepEqual(h.log.entries,[]);
+  h.clock.advance(6000);await until(()=>seen.length===2);
+  // Three refusals would switch to polling at any other time.
+  assert.equal(h.requests[4]?.headers.get('accept'),'text/event-stream');assert.equal(h.requests[4]?.headers.get('last-event-id'),'e1.1');
+  h.abort.abort();await run;
 });
 test("abort resolves { reason: 'aborted' } and leaves no open socket", async t => {
   const h=harness([]),run=h.stream.run(async()=>{},h.abort.signal);await h.next(1);assert.equal(h.open(),1);h.abort.abort();assert.deepEqual(await run,{reason:'aborted'});assert.equal(h.open(),0);assert.equal(h.requests[0]?.signal.aborted,true);
