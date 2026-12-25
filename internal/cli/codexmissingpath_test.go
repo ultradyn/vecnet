@@ -494,6 +494,31 @@ func TestHookAppServerRetriesWhileItsHomeIsMissing(t *testing.T) {
 	appHookIDs(t, got, "dly_1")
 }
 
+// So must a config that leads elsewhere for a moment. It is looked up by its path, so no
+// row matches while it does.
+func TestHookAppServerRetriesWhileItsConfigLeadsElsewhere(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	config := f.env["VECNET_CONFIG"]
+	if err := os.Rename(config, config+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, config+".away", config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	if got, out, _ := f.run(t, "c1", "wake"); !got.Retry || got.Refused != "" {
+		t.Fatalf("config leads elsewhere: %s", out)
+	}
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(config+".away", config); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
 // Rows are compared by where their paths lead now. A home that was moved, with a
 // symlink left behind, is still the same home.
 func TestCodexConflictsFollowMovedPaths(t *testing.T) {
