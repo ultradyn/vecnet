@@ -1081,3 +1081,27 @@ func TestFirstLiveRetriesFailedLoads(t *testing.T) {
 		t.Errorf("requests on going live: %v", f.counts())
 	}
 }
+
+// A first load still out when the tail goes live can fail after that. It is run
+// again once: a hub that keeps failing gets no more until the slow refresh.
+func TestFirstLoadFailsAfterLive(t *testing.T) {
+	for _, recovers := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recovers %v", recovers), func(t *testing.T) {
+			f := inboxSeed()
+			f.fail("Inbox", &opclient.Error{Status: 503, Code: "starting", Message: "later"})
+			release := f.hold("Inbox")
+			m := newTestModel(t, f, newClock())
+			p := newPump(t, m)
+			p.run(m.Init())
+			p.until("live", func() bool { return m.Conn == ConnLive && len(m.first) == 1 && f.count("Inbox") == 1 })
+			if recovers {
+				f.fail("Inbox", nil) // the request that is out fails all the same
+			}
+			release()
+			p.settled()
+			if n := f.count("Inbox"); n != 2 || m.inboxKnown() != recovers || (m.toast.text == "") != recovers {
+				t.Fatalf("%d inbox requests, known %v, toast %q", n, m.inboxKnown(), m.toast.text)
+			}
+		})
+	}
+}

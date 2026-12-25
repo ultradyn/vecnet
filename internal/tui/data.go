@@ -323,6 +323,9 @@ func (m *Model) onLoad(msg loadMsg) tea.Cmd {
 		m.reject(msg.err)
 	case first && isStatus(msg.err, 403):
 		return m.notOperator()
+	case first && m.Conn == ConnLive && replayable(msg.err):
+		// Too late for the retry that going live starts (onTailStatus).
+		m.dirty[msg.key] = true
 	case msg.err != nil && msg.key != "prefs" && m.Conn == ConnLive && !errors.Is(msg.err, context.Canceled):
 		m.Toast("reload "+msg.key+": "+msg.err.Error(), true)
 	}
