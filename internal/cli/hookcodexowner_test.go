@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,5 +298,117 @@ func TestCodexLegacyHookWithAFileInPlaceOfTheConfigDirectory(t *testing.T) {
 	code := RunContext(t.Context(), []string{"codex", "unbind", "--thread", bindT1, "--codex-home", row.CodexHome}, strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] })
 	if code != 0 || !strings.Contains(stdout.String(), "unbound") {
 		t.Fatalf("unbind: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+func runPostTool(t *testing.T, env map[string]string, session string, args ...string) (string, string) {
+	t.Helper()
+	var out, errs bytes.Buffer
+	stdin := strings.NewReader(`{"hook_event_name":"PostToolUse","session_id":"` + session + `"}`)
+	if code := RunContext(t.Context(), append([]string{"hook", "--profile", "p", "--event", "post-tool"}, args...), stdin, &out, &errs, func(k string) string { return env[k] }); code != 0 {
+		t.Fatalf("hook exit %d, stderr=%q", code, errs.String())
+	}
+	return out.String(), errs.String()
+}
+
+// verifiedState is a state file whose caller an earlier run has verified, bound
+// to session S1.
+func verifiedState(hub, caller string) hookState {
+	s := hookState{Hub: hub, Caller: caller, Cred: hookCredential("vn_peer_test"), PollCursor: "e1.0"}
+	boundTo("S1")(&s)
+	return s
+}
+
+// A binding of any peer on this hub, also an expired one, must not cost every
+// tool call of every other profile a request to the hub.
+func TestCodexLegacyHookAsksForNoKnownIdentity(t *testing.T) {
+	h := newIdentityHub("peer_A")
+	h.pages["e1.0"], h.next["e1.0"] = []envelope.Event{hookEvent(1, "secret text")}, "e1.1"
+	env, path, hub := identityFixture(t, h)
+	noVecnetProfile(env)
+	writeCodexAuthority(t, env, codexRow(t, env, "peer_other", time.Now().Add(-time.Hour)))
+	limited := verifiedState(hub, "peer_A")
+	limited.LastPostToolPoll = time.Now().Add(time.Hour) // The clock is not under test.
+	seedState(t, path, limited)
+	for _, session := range []string{"S1", "S2"} { // Rate limited, and a session that does not own the profile.
+		if out, errs := runPostTool(t, env, session); out != "" || errs != "" || h.whoami.Load() != 0 {
+			t.Fatalf("%s: out=%q stderr=%q identity requests=%d", session, out, errs, h.whoami.Load())
+		}
+	}
+	seedState(t, path, verifiedState(hub, "peer_A"))
+	if out, errs := runPostTool(t, env, "S1"); !strings.Contains(out, "secret text") || h.whoami.Load() != 0 {
+		t.Fatalf("out=%q stderr=%q identity requests=%d", out, errs, h.whoami.Load())
+	}
+	// The stored caller still finds the recipient reserved.
+	seedState(t, path, verifiedState(hub, "peer_A"))
+	writeCodexAuthority(t, env, codexRow(t, env, "peer_A", time.Now().Add(-time.Hour)))
+	if out, errs := runPostTool(t, env, "S1"); out != "" || !strings.Contains(errs, "vecnet codex bindings") || h.whoami.Load() != 0 {
+		t.Fatalf("reserved: out=%q stderr=%q identity requests=%d", out, errs, h.whoami.Load())
+	}
+}
+
+// Anything but the peer that was verified for exactly this hub, --as and
+// credential is asked again: here the state names peer_old, and the hub answers
+// peer_A, which is reserved.
+func TestCodexLegacyHookVerifiesAnyOtherCaller(t *testing.T) {
+	for name, change := range map[string]func(*hookState){
+		"no caller":        func(s *hookState) { s.Caller = "" },
+		"other credential": func(s *hookState) { s.Cred = hookCredential("vn_peer_before") },
+		"other hub":        func(s *hookState) { s.Hub = "https://old-hub.example" },
+		"other --as":       func(s *hookState) { s.As = "peer_old" },
+		"not a peer":       func(s *hookState) { s.Caller = "prn_old" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newIdentityHub("peer_A")
+			h.pages["e1.0"], h.next["e1.0"] = []envelope.Event{hookEvent(1, "secret text")}, "e1.1"
+			env, path, hub := identityFixture(t, h)
+			noVecnetProfile(env)
+			writeCodexAuthority(t, env, codexRow(t, env, "peer_A", time.Now().Add(time.Hour)))
+			s := verifiedState(hub, "peer_old")
+			change(&s)
+			seedState(t, path, s)
+			if out, errs := runPostTool(t, env, "S1"); out != "" || !strings.Contains(errs, "refused") || h.whoami.Load() != 1 {
+				t.Fatalf("out=%q stderr=%q identity requests=%d", out, errs, h.whoami.Load())
+			}
+		})
+	}
+	t.Run("--as is not the caller", func(t *testing.T) {
+		h := newIdentityHub("peer_A")
+		h.pages["e1.0"], h.next["e1.0"] = []envelope.Event{hookEvent(1, "secret text")}, "e1.1"
+		env, _, hub := identityFixture(t, h)
+		noVecnetProfile(env)
+		writeCodexAuthority(t, env, codexRow(t, env, "peer_other", time.Now().Add(time.Hour)))
+		path, err := statePath(func(k string) string { return env[k] }, "p", "peer_B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := verifiedState(hub, "peer_A")
+		s.As = "peer_B"
+		seedState(t, path, s)
+		if out, errs := runPostTool(t, env, "S1", "--as", "peer_B"); out != "" || !strings.Contains(errs, "refused") || h.whoami.Load() != 1 {
+			t.Fatalf("out=%q stderr=%q identity requests=%d", out, errs, h.whoami.Load())
+		}
+	})
+}
+
+// A principal without --as reads the inboxes of all its peers. Its stored id says
+// nothing about that, so it must never stand in for a recipient.
+func TestCodexLegacyHookRefusesUnscopedPrincipal(t *testing.T) {
+	var polls atomic.Int32
+	env, path := hookFixtureRaw(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/peers/me" {
+			_, _ = w.Write([]byte(`{"kind":"principal","principal_id":"prn_A"}`))
+			return
+		}
+		polls.Add(1)
+		hookPage(w, []envelope.Event{hookEvent(1, "secret text")}, "e1.1")
+	})
+	noVecnetProfile(env)
+	row := codexRow(t, env, "prn_A", time.Now().Add(time.Hour))
+	row.As = "peer_A"
+	writeCodexAuthority(t, env, row)
+	seedState(t, path, verifiedState(normalizeHub(row.Hub), "prn_A"))
+	if out, errs := runPostTool(t, env, "S1"); out != "" || polls.Load() != 0 || !strings.Contains(errs, "refused") {
+		t.Fatalf("a peer reserved for Codex was read: out=%q stderr=%q polls=%d", out, errs, polls.Load())
 	}
 }

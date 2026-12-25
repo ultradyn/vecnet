@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -17,6 +19,21 @@ func (a *app) codexReservedBy(b codexBinding) string {
 		return by + ": " + hint
 	}
 	return by + "; see `vecnet codex bindings`"
+}
+
+// legacyHookCaller is who c reads as. An earlier run's verified answer stands while
+// the hub, --as and credential are the same, so a run that is rate limited or does
+// not own the profile makes no request. Only a peer id will do: a principal without
+// --as reads the inboxes of all its peers, and codexBindCaller refuses that.
+func (a *app) legacyHookCaller(c *client, state string) (string, error) {
+	var s hookState
+	raw, err := platform.ReadFile(state) // Replaced atomically, so this needs no lock.
+	if err == nil && json.Unmarshal(raw, &s) == nil &&
+		s.Hub == normalizeHub(c.base) && s.As == a.as && s.Cred == hookCredential(c.secret) &&
+		strings.HasPrefix(s.Caller, "peer_") && (a.as == "" || a.as == s.Caller) {
+		return s.Caller, nil
+	}
+	return a.codexBindCaller(c)
 }
 
 // Legacy hooks cannot identify their host reliably. Reserve registered Codex
@@ -69,7 +86,7 @@ func (a *app) lockLegacyHookRecipient(c *client) (func(), error) {
 		}
 	}
 	if checkIdentity {
-		caller, err := a.codexBindCaller(c)
+		caller, err := a.legacyHookCaller(c, state)
 		if err != nil {
 			return nil, err
 		}
