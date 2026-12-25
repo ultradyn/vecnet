@@ -764,44 +764,117 @@ func TestWindowsTaskRecognition(t *testing.T) {
 
 // Several upgrades in a row stop half way. The task or its definition file then
 // belongs to neither manifest, but is still vecnet's own.
-func TestWindowsUpgradeRecoversAfterInterruptions(t *testing.T) {
-	for _, steps := range [][]string{{"start", "stop"}, {"start", "register", "stop", "register"}} {
-		t.Run(strings.Join(steps, ","), func(t *testing.T) {
-			o, h := windowsUpgradeFixture(t)
-			ensureWindowsTest(t, o)
-			// The template changes as well, so no definition can be generated again.
-			changeWindowsTemplate(t)
-			for i, step := range steps {
-				o.Version = fmt.Sprintf("v%d", i+2)
-				h.fail = step
-				if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), step) {
-					t.Fatalf("%s was not interrupted at %s: %v", o.Version, step, e)
-				}
-				h.fail = ""
-				h.task.State = 4 // the next logon starts the task
-			}
-			for _, version := range []string{"v1", "v2", o.Version, "v9"} {
-				next := o
-				next.Version = version
-				if _, e := Preview(context.Background(), next); e != nil {
-					t.Errorf("%s: %v", version, e)
-				}
-			}
-			definition := h.task.Definition
-			h.task.Definition.Arguments += " -Edited"
-			if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
-				t.Errorf("edited task: %v", e)
-			}
-			h.task.Definition = definition
-			o.Version = "v9"
-			if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "v9" {
-				t.Fatalf("not recovered: %+v", r)
-			}
-			h.task.Definition = definition
-			if _, e := Ensure(context.Background(), o); e == nil {
-				t.Error("a task put back by hand was replaced")
-			}
-		})
+func TestWindowsUpgradeRecoversAfterTwoInterruptions(t *testing.T) {
+	interruptWindowsUpgrades(t, func(o Options, h *windowsTestHost) { refuseWindowsBackups(t, o, h) }, "start", "stop")
+}
+func TestWindowsUpgradeRecoversAfterFourInterruptions(t *testing.T) {
+	interruptWindowsUpgrades(t, func(Options, *windowsTestHost) {}, "start", "register", "stop", "register")
+}
+
+// interruptWindowsUpgrades stops one upgrade at each of the steps, calls unfinished,
+// and then expects the next upgrade to recover.
+func interruptWindowsUpgrades(t *testing.T, unfinished func(Options, *windowsTestHost), steps ...string) {
+	o, h := windowsUpgradeFixture(t)
+	ensureWindowsTest(t, o)
+	// The template changes as well, so no definition can be generated again.
+	changeWindowsTemplate(t)
+	for i, step := range steps {
+		o.Version = fmt.Sprintf("v%d", i+2)
+		h.fail = step
+		if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), step) {
+			t.Fatalf("%s was not interrupted at %s: %v", o.Version, step, e)
+		}
+		h.fail = ""
+		h.task.State = 4 // the next logon starts the task
+	}
+	for _, version := range []string{"v1", "v2", o.Version, "v9"} {
+		next := o
+		next.Version = version
+		if _, e := Preview(context.Background(), next); e != nil {
+			t.Errorf("%s: %v", version, e)
+		}
+	}
+	definition := h.task.Definition
+	h.task.Definition.Arguments += " -Edited"
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
+		t.Errorf("edited task: %v", e)
+	}
+	h.task.Definition = definition
+	unfinished(o, h)
+	earlier, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	o.Version = "v9"
+	if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "v9" {
+		t.Fatalf("not recovered: %+v", r)
+	}
+	current := h.task.Definition
+	h.task.Definition = definition
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Error("a task put back by hand was replaced")
+	}
+	h.task.Definition = current
+	if e := atomicWrite(unitPath(o.Home), earlier, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Error("a definition file put back by hand was replaced")
+	}
+}
+
+// refuseWindowsBackups expects that a backup does not vouch for a task or a
+// definition file if its name is not its hash, or if the task is not of this home.
+func refuseWindowsBackups(t *testing.T, o Options, h *windowsTestHost) {
+	t.Helper()
+	expect := func(what string, task windowsTask, name string, content []byte) {
+		t.Helper()
+		backup := filepath.Join(root(o.Home), unitBackups, name+unitBackupSuffix)
+		if e := atomicWrite(backup, content, 0600); e != nil {
+			t.Fatal(e)
+		}
+		before := h.task.Definition
+		h.task.Definition = task
+		if _, e := Preview(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
+			t.Errorf("%s: %v", what, e)
+		}
+		h.task.Definition = before
+		if e := os.Remove(backup); e != nil {
+			t.Fatal(e)
+		}
+	}
+	encode := func(task windowsTask) []byte {
+		b, e := json.Marshal(task)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	accepted := h.task.Definition
+	task := accepted
+	task.Arguments += " -Edited"
+	expect("backup under another hash", task, sum([]byte("other")), encode(task))
+	for what, change := range map[string]func(*windowsTask){
+		"SID":       func(d *windowsTask) { d.SID = "S-1-5-18" },
+		"name":      func(d *windowsTask) { d.Name = "vecnet-codex-delivery-other" },
+		"directory": func(d *windowsTask) { d.Directory = filepath.Join(o.Home, filepath.Base(d.Directory)) },
+		"release":   func(d *windowsTask) { d.Directory = filepath.Join(root(o.Home), "other") },
+	} {
+		other := task
+		change(&other)
+		expect("backup of a task with another "+what, other, sum(encode(other)), encode(other))
+	}
+	unit, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	edited := append(slices.Clone(unit), '\n')
+	if e := atomicWrite(unitPath(o.Home), edited, 0600); e != nil {
+		t.Fatal(e)
+	}
+	expect("other content under the hash of an edited definition file", accepted, sum(edited), unit)
+	if e := atomicWrite(unitPath(o.Home), unit, 0600); e != nil {
+		t.Fatal(e)
 	}
 }
 

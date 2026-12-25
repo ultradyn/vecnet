@@ -5,6 +5,8 @@ package localruntime_test
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,9 +166,17 @@ func TestUpgradeRecoversAfterTwoInterruptions(t *testing.T) {
 					t.Errorf("%s: %v", version, e)
 				}
 			}
-			write(t, unit, string(left)+"Environment=EDITED=1\n")
-			if _, e := localruntime.Ensure(context.Background(), next("v3")); e == nil || !strings.Contains(e.Error(), unit) {
-				t.Errorf("edited unit: %v", e)
+			edited := string(left) + "Environment=EDITED=1\n"
+			write(t, unit, edited)
+			// A backup counts by what is in it, not by its name.
+			planted := filepath.Join(root, "unit-backups", fmt.Sprintf("%x.service", sha256.Sum256([]byte(edited))))
+			for _, content := range []string{"", string(left)} {
+				if content != "" {
+					write(t, planted, content)
+				}
+				if _, e := localruntime.Ensure(context.Background(), next("v3")); e == nil || !strings.Contains(e.Error(), unit) {
+					t.Errorf("edited unit, backup %q: %v", content, e)
+				}
 			}
 			write(t, unit, string(left))
 			if r := ensure(t, next("v4")); !r.Changed || r.Version != "v4" {
