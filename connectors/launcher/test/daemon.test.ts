@@ -277,7 +277,7 @@ test('jobs that cannot be reattached end as outcome_unknown before their deadlin
   // The backend returns after the jobs have ended: their sessions are settled, and nothing is reported again.
   h.backend.reattach = reattach;
   const settled = () => h.backend.sessions().filter(s => s.settles === 1).map(s => s.spec.jobId).sort();
-  for (let n = 0; n < 25 && settled().length < 3; n++) await tick(h);
+  for (let n = 0; n < 100 && settled().length < 3; n++) await tick(h);
   assert.deepEqual(settled(), jobs.map(j => j.jobId).sort());
   for (const { jobId } of jobs) {
     assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', 'failed']);

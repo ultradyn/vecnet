@@ -149,7 +149,8 @@ function blockedHub(answer: HubError) {
   return hub;
 }
 
-for (const [status, code] of [[401, 'unauthenticated'], [410, 'hub_moved']] as const) {
+// The hub gives client_rate_limited only to a credential it does not know (PROTOCOL 20.2).
+for (const [status, code] of [[401, 'unauthenticated'], [410, 'hub_moved'], [429, 'client_rate_limited']] as const) {
   test(`outbox: ${status} ${code} keeps every row, retries the head each minute, and sends all in order once it ends`, async t => {
     const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
     const hub = blockedHub(new HubError(status, code, { new_url: 'https://elsewhere.invalid' }));
@@ -238,7 +239,16 @@ test('outbox: a refused receipt from the ingress names the job of its thread', a
   assert.deepEqual(log.entries, [{ level: 'warn', msg: 'outbox rejected', meta: { status: 403, code: 'not_recipient', key: 'vl.rc.dly_one.processed', tag: 'ingress', jobId: 'job_one' } }]);
 });
 
-test('outbox: a 429 between two 401 answers does not end the outage in the log', async t => {
+test('outbox: a refused post in the operator\'s escalation thread names its job', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  l.createJob(jobRow()); l.setEscalationThread('job_one', 'thr_escalation'); admitted(l, 'dly_op', 'thr_escalation');
+  const o = createOutbox({ledger: l, clock, log, hub: {async send() { return response(); }, async receipt() { throw new HubError(403, 'not_recipient'); }}});
+  o.enqueue('receipt', 'vl.rc.dly_op.processed', {delivery_id: 'dly_op', state: 'processed'}, 'parent-bridge');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+  assert.equal(log.entries[0].meta!.jobId, 'job_one');
+});
+
+test('outbox: a 401 that turns into client_rate_limited and back is one outage in the log', async t => {
   const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
   const answers = [new HubError(401, 'unauthenticated'), new HubError(429, 'client_rate_limited', { retry_after_seconds: 5 }, 5000), new HubError(401, 'unauthenticated')];
   let calls = 0;
@@ -247,7 +257,7 @@ test('outbox: a 429 between two 401 answers does not end the outage in the log',
   const stop = new AbortController(), running = o.run(stop.signal); await flush();
   for (let n = 0; n < 3; n++) { clock.advance(60_000); await flush(); }
   assert.equal(calls, 4); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
-  assert.deepEqual(log.entries.map(e => e.msg), ['outbox blocked', 'outbox rate limited']);
+  assert.deepEqual(log.entries.map(e => e.msg), ['outbox blocked']);
   stop.abort(); await running;
 });
 

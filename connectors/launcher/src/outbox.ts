@@ -13,9 +13,13 @@ export interface Outbox {
 
 /** How long the outbox waits before it asks again whether the hub takes its credential. */
 const BLOCKED_RETRY_MS = 60_000;
-/** Refusals of the connection itself, the same for every request: a credential the hub does not accept, or a hub that has moved. */
+/**
+ * Refusals of the connection itself, the same for every request: a credential
+ * the hub does not accept, or a hub that has moved. client_rate_limited stands
+ * in for the 401 of an address with many of them (PROTOCOL 20.2).
+ */
 export function connectionRefused(err: HubError): boolean {
-  return err.status === 401 || (err.status === 410 && err.code === 'hub_moved');
+  return err.status === 401 || (err.status === 429 && err.code === 'client_rate_limited') || (err.status === 410 && err.code === 'hub_moved');
 }
 
 /**
@@ -106,13 +110,18 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
   }
   /** Names a row in the log. A receipt from the ingress has no job in its tag, so its thread gives it. */
   function named(row: OutboxRow): Record<string, unknown> {
-    const job = row.tag.startsWith('job_') ? undefined : ledger.jobByThread(threadOf(row));
+    const thread = threadOf(row);
+    const job = row.tag.startsWith('job_') ? undefined : ledger.jobByThread(thread) ?? ledger.jobByEscalationThread(thread);
     return { key: row.key, tag: row.tag, ...(job ? { jobId: job.jobId } : {}) };
   }
   function defer(row: OutboxRow, ms: number, everything: boolean): void {
     const until = clock.now() + ms;
     ledger.deferOutbox(row.id, until);
     if (everything) blockedUntil = until;
+  }
+  function block(err: HubError): void {
+    if (!blocked) log.error('outbox blocked', { status: err.status, code: err.code });
+    blocked = true; blockedUntil = clock.now() + BLOCKED_RETRY_MS;
   }
   function rateLimited(row: OutboxRow, err: HubError): void {
     const everything = !limitsOnlyThisPost(row, err);
@@ -140,11 +149,7 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
       } catch (err) {
         if (signal.aborted) return;
         if (err instanceof HubError) {
-          if (connectionRefused(err)) {
-            if (!blocked) log.error('outbox blocked', { status: err.status, code: err.code });
-            blocked = true; blockedUntil = clock.now() + BLOCKED_RETRY_MS;
-            continue;
-          }
+          if (connectionRefused(err)) { block(err); continue; }
           if (err.code === 'stale_sequence' && err.status === 409 && resequence(row, err)) continue;
           if (err.retryable) {
             defer(row, Math.max(1000, err.retryAfterMs ?? 1000), true);
@@ -166,7 +171,7 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
         defer(row, 60_000, true);
         continue;
       }
-      if (limit) { rateLimited(row, limit); continue; }
+      if (limit) { if (connectionRefused(limit)) block(limit); else rateLimited(row, limit); continue; }
       blocked = false; limited.delete(row.id);
       ledger.tx(() => {
         ledger.markOutbox(row.id, 'sent', result);
