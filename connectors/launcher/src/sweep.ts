@@ -10,10 +10,13 @@ const orphanHooks: SessionHooks = {
   async onPermissionRequest(req) { return {optionId:req.defaultOnExpiry,decidedBy:'expired'}; },
   async onQuestion() { return {answers:{},answeredBy:'timeout'}; },
 };
-// What stays until a person removes it. The log names each such workspace once.
+// What stays until a person acts. The log names each such workspace once for each reason.
 const byHand: Record<string, string> = {
   temp_workspace_not_empty: 'temporary workspace is not empty and stays; remove it by hand when you no longer need it',
   removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
+  nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
+  submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
+  files_hidden_from_status: 'workspace has changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',
 };
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {
   const report: SweepReport = {settled:[],workspacesRemoved:[],skipped:[]};
@@ -68,9 +71,9 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
         else report.skipped.push({ref,path,reason:result.reason ?? 'kept'});
         if (!result.removed && result.reason !== undefined && Object.hasOwn(byHand,result.reason)) {
           const named = deps.ledger.kv('sweep:workspace-named'), kept = result.path ?? job.workspace; // A failed launch left no path in the ledger.
-          if (!named.get(job.jobId)) {
+          if (named.get(job.jobId) !== result.reason) {
             deps.log.info(byHand[result.reason],{jobId:job.jobId,...(kept ? {path:kept} : {})});
-            named.set(job.jobId,'1');
+            named.set(job.jobId,result.reason);
           }
         }
         // Without a ref there is nothing else to retry once the plugin has no worktree for the tag.
