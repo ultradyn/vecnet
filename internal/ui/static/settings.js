@@ -569,7 +569,9 @@ function paintDialog(store, dialog, ui) {
     })));
   // No method=dialog: Enter in the typed field must not close the dialog
   // behind the store's back. Only Cancel/Escape/confirm change state.
-  dialog.replaceChildren(h('form', { class: 'st-cf-in', onsubmit: e => e.preventDefault() },
+  // Only the form goes: a toast may be showing in the dialog.
+  dialog.querySelector('.st-cf-in')?.remove();
+  dialog.append(h('form', { class: 'st-cf-in', onsubmit: e => e.preventDefault() },
     h('div', { class: 'st-cf-ic', 'aria-hidden': 'true', text: '!' }),
     h('h2', { id: 'st-cf-title', text: title }),
     changes,
@@ -695,6 +697,7 @@ export function mount(root, ctx) {
     if (!dialog.open) {
       const a = document.activeElement;
       ui.backFk = (a && page.contains(a) ? a.getAttribute('data-fk') : '') || ui.parked || '';
+      document.body.append(dialog); // behind any dialog that is open: a toast goes into the last one
       dialog.showModal();
       if (ui.cancel) ui.cancel.focus();
     }

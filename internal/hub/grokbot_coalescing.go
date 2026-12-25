@@ -90,7 +90,7 @@ func (h *Hub) DeferGrokbotPOST(ctx context.Context, d DueDelivery, failed bool, 
 	if d.GrokWake == nil {
 		return errors.New("hub: missing Grok wake claim")
 	}
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return h.storeOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return deferGrokbotClaim(ctx, tx, d, now.Add(grokbotBudgetErrWait), failed, false, now)
 	})
 }
@@ -102,7 +102,7 @@ func (h *Hub) CancelUninvokedGrokbotPOST(ctx context.Context, d DueDelivery, now
 	if d.GrokWake == nil {
 		return errors.New("hub: missing Grok wake claim")
 	}
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return h.storeOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Reservation ownership does not expire when coordinator ownership does.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM route_runs WHERE route_id=? AND grok_wake_token=? AND grok_wake_settled_200=0`, d.RouteID, d.GrokWake.Token); err != nil {
 			return err

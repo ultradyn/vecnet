@@ -7,17 +7,18 @@
 // the URL; a Grok Bot's key), POST …/verify, POST …/rotate (a new signing
 // secret) and DELETE …/{id}. A route's URL is never read back (the hub
 // lists its host only) and a key is never shown: form fields are cleared
-// once sent. A new whsec_ is shown once, in the section, until Done, its
-// route goes away or the page is left; it lives only in that text and its
-// copy closure. Error copy is fixed sentences (routeError), never the hub's.
+// once sent. A new whsec_ is shown once, in the section, until Done, Remove on
+// its route or the page is left; it lives only in that text and its copy
+// closure. Error copy is fixed sentences (routeError), never the hub's.
 //
 // Focus: while a write is in flight its controls are aria-disabled, not
 // disabled, so the focused one keeps focus; after any redraw focus returns
 // to the same control in the same row, else the row's Edit, Add route or
 // the heading. The table is rebuilt only when what it shows changes, so a
 // reload or an unrelated notify never disarms a Confirm button.
-import { confirmButton, copyText, h, idCopy, toast } from './dom.js';
-import { ROUTE_KINDS, routeError, routeForm, routeSetup } from './peer-model.js';
+import { confirmButton, copyText, h, idCopy, idText, setText, toast } from './dom.js';
+import { ROUTE_KINDS, routeError, routeForm, routeSetup, unverifiedRoute } from './peer-model.js';
+import { mayPush, subscriptionItems } from './subs-model.js';
 
 const KIND_LABEL = { http: 'Webhook (signed)', grokbot: 'Grok Bot routine' };
 const URL_HINT = {
@@ -28,25 +29,27 @@ const BUSY = 'aria-disabled';
 
 let seq = 0;
 
-// routesSection returns { el, draw(facts, routes, error), openAdd(),
+// routesSection returns { el, draw(facts, routes, error, subs), openAdd(),
 // unmount }. o: { api, id, time(iso), reload() }.
 export function routesSection(o) {
   const uid = 'pvr' + (++seq);
   const count = h('span', { class: 'n' });
   const heading = h('h2', { tabindex: '-1' }, 'Routes ', count);
   const callout = h('div', { class: 'pv-rt-missing', role: 'note', hidden: true });
+  const waits = h('div', { class: 'pv-rt-wait', role: 'note', hidden: true });
   const body = h('div', { class: 'body' });
   const msg = h('p', { class: 'pv-rt-msg', role: 'status' });
   const err = h('p', { class: 'err', role: 'alert' });
-  const fresh = h('div', { class: 'pv-rt-fresh', hidden: true });
+  const fresh = h('div');
   const addBtn = h('button', { type: 'button', class: 'btn pv-rt-add', text: 'Add route', onclick: () => { if (!busy) openForm(null); } });
   const addRow = h('div', { class: 'pv-rt-acts' }, addBtn);
   const formBox = h('div', { class: 'pv-rt-form', hidden: true });
-  const el = h('section', { class: 'dash-sec pv-routes', id: 'pv-routes' }, heading, callout, body, addRow, formBox, msg, err, fresh);
+  const el = h('section', { class: 'dash-sec pv-routes', id: 'pv-routes' }, heading, callout, waits, body, addRow, formBox, msg, err, fresh);
 
-  let facts = null, routes = null, loadErr = null, setup = { editable: false, missing: false, suggest: 'http', canAdd: false };
+  let facts = null, routes = null, loadErr = null, subscribed = true, setup = { editable: false, missing: false, suggest: 'http', canAdd: false };
   let editing = undefined; // undefined: no form; null: Add; else the route being edited
-  let busy = '', gone = false, tableKey = null, secretRoute = '';
+  let busy = '', gone = false, tableKey = null;
+  const secrets = new Map(); // route id → the box that shows its secret
   let want = null;         // focus owed to a row not drawn yet (a new route)
   let formErr = null;      // the open form's error line, while it is open
 
@@ -76,29 +79,29 @@ export function routesSection(o) {
     return { route: tr ? tr.dataset.route : '', cls: [...(a.classList || [])].find(c => c.startsWith('pv-rt-')) || '' };
   }
 
-  // A secret shown once: the warning, the value, Copy and Done.
+  // A secret shown once: the warning, the value, Copy and Done. Another
+  // route's goes beside it. The routes list never closes one: a read that began
+  // before the route was added lands without it.
   function showSecret(whsec, lede, routeId) {
-    secretRoute = routeId || '';
+    closeSecret(routeId);
     const val = h('code', { class: 'pv-rt-secret mono', tabindex: '0', 'aria-label': 'Signing secret' });
     val.textContent = whsec;
     const copy = h('button', { type: 'button', class: 'btn pri', text: 'Copy secret', onclick: async () => {
       if (await copyText(whsec)) { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy secret'; }, 1500); }
       else toast('Could not copy. Select the secret and copy it instead.', true);
     } });
-    fresh.replaceChildren(
+    const box = h('div', { class: 'pv-rt-fresh' },
       h('p', { class: 'pv-rt-warn', text: lede }),
       val,
-      h('p', { class: 'note', text: 'Shown once. The receiver checks each push\'s signature with it. Then press Verify so pushes start.' }),
-      h('div', { class: 'pv-rt-acts' }, h('button', { type: 'button', class: 'btn', text: 'Done', onclick: () => closeSecret(true) }), copy));
-    fresh.hidden = false;
+      h('p', { class: 'note' }, 'Shown once, for route ', idText(routeId), '. The receiver checks each push\'s signature with it. Then press Verify so pushes start.'),
+      h('div', { class: 'pv-rt-acts' }, h('button', { type: 'button', class: 'btn', text: 'Done', onclick: () => { closeSecret(routeId); refocus({ route: routeId, cls: '' }); } }), copy));
+    secrets.set(routeId, box);
+    fresh.append(box);
     copy.focus();
   }
-  function closeSecret(back) {
-    const had = !fresh.hidden;
-    fresh.replaceChildren();
-    fresh.hidden = true;
-    secretRoute = '';
-    if (had && back) refocus({ route: '', cls: '' });
+  function closeSecret(routeId) {
+    secrets.get(routeId)?.remove();
+    secrets.delete(routeId);
   }
 
   // run performs one write; errors become fixed sentences. It answers the
@@ -232,7 +235,7 @@ export function routesSection(o) {
     }
     const rm = confirmButton('Remove', 'Confirm remove', async () => {
       if (await run('remove', 'Could not remove the route.', () => o.api.removeRoute(r.id)) === true) {
-        if (secretRoute === r.id) closeSecret(false);
+        closeSecret(r.id);
         say('Route removed. Its pending deliveries go to the peer’s remaining route, or wait to be pulled if it has none.');
         refocus(null);
       }
@@ -265,6 +268,16 @@ export function routesSection(o) {
     body.replaceChildren(...kids);
   }
 
+  // A subscription pushes whatever the state of the peer's route.
+  function waitText({ route, sure, instead }) {
+    if (!route) return 'A route of this peer is not verified. If the hub uses it, nothing is pushed through it: verify it or remove it.';
+    const name = route.host || route.id, start = 'to start pushes' + (subscribed ? ' through it' : '');
+    return (sure ? `The route in use, ${name}, is not verified, so ` : `The peer's newest own route, ${name}, is not verified. Unless a newer one was removed since, it is the route in use, and `)
+      + (subscribed ? 'nothing is pushed through this route. ' : `new messages are not pushed: they wait ${facts.kind === 'grokbot' ? 'undelivered' : 'until the peer pulls them'}. `)
+      + (route.via === 'peer' ? `Press Verify ${start}` : `It is the principal's: run vecnet route verify ${route.id} ${start}`)
+      + (instead ? `, or remove it to use the ${instead === 'peer' ? 'older' : 'principal\'s'} route.` : '.');
+  }
+
   // paint brings the section up to date. The table is rebuilt only when
   // what it shows changed; busy only flips aria-disabled on what is there.
   function paint() {
@@ -276,6 +289,9 @@ export function routesSection(o) {
         h('b', { text: 'No Grok Bot routine is set up.' }),
         ' Messages to this bot wait undelivered: a routine cannot pull them. Add its routine webhook URL and key (from the routine\'s webhook trigger) so the hub can push.');
     }
+    const idle = unverifiedRoute(facts, routes);
+    waits.hidden = !idle;
+    setText(waits, idle ? waitText(idle) : '');
     const key = JSON.stringify([routes, loadErr ? String(loadErr.message || loadErr) : '', setup.editable, setup.missing]);
     if (key !== tableKey) {
       const at = place();
@@ -308,12 +324,14 @@ export function routesSection(o) {
 
   return {
     el,
-    // draw(facts, routes, error): routes is peerRoutes' list, or null before
-    // it loads; error is the routes read's error, if any.
-    draw(f, list, error) {
+    // draw(facts, routes, error, subs): routes is peerRoutes' list, or null
+    // before it loads; error is the routes read's error, if any; subs is every
+    // subscription, or nothing before they load.
+    draw(f, list, error, subs) {
       facts = f;
       routes = list;
       loadErr = error || null;
+      subscribed = !subs || subscriptionItems(subs, o.id).some(mayPush);
       setup = routeSetup(facts, routes);
       // An edited route that went away closes its form; an Add form closes
       // once Add is no longer offered (a route appeared elsewhere), so it
@@ -325,8 +343,6 @@ export function routesSection(o) {
         closeForm(false);
         say('A route was added elsewhere. Edit it instead.');
       }
-      // A shown secret whose route is gone goes too.
-      if (secretRoute && routes && !routes.some(r => r.id === secretRoute)) closeSecret(false);
       paint();
     },
     // openAdd opens Add route (the header's "set up" link) and brings it
@@ -338,6 +354,6 @@ export function routesSection(o) {
       const u = formBox.querySelector('input[type=url]');
       if (u) u.focus({ preventScroll: true });
     },
-    unmount() { gone = true; closeSecret(false); },
+    unmount() { gone = true; for (const routeId of [...secrets.keys()]) closeSecret(routeId); },
   };
 }

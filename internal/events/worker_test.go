@@ -1098,7 +1098,13 @@ func TestEventPushAcceptsDelivery(t *testing.T) {
 	subscribe(t, env, a, dot, nil, time.Time{})
 	subscribe(t, env, b, dot, nil, time.Time{})
 	dly := send(t, env, senderSecret, dot, "ok", "wake", "x")
+	parked := env.Hub.Log.Wait(t.Context(), []string{sender})
 	step(t, env)
+	select {
+	case <-parked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sender's long poll was not woken for the receipt")
+	}
 
 	var state string
 	if err := env.Hub.DB.QueryRow(`SELECT state FROM deliveries WHERE dly_id = ?`, dly).Scan(&state); err != nil {

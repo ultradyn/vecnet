@@ -14,15 +14,18 @@ function fakeApi() {
   const calls = [], waiting = new Map();
   return {
     calls,
-    blob(s, id, { signal }) {
+    blob(s, id, { signal, heard, max }) {
       calls.push(s);
       return new Promise((resolve, reject) => {
-        waiting.set(s, { resolve, reject });
+        waiting.set(s, { resolve, reject, heard, max });
         signal.addEventListener('abort', () => reject(lost(0)));
       });
     },
     settle(s, blob) { waiting.get(s).resolve(blob); },
     fail(s, err) { waiting.get(s).reject(err); },
+    // bytes is a piece of s that came.
+    bytes(s) { waiting.get(s).heard(); },
+    max: s => waiting.get(s).max,
   };
 }
 
@@ -433,12 +436,18 @@ async function partialBodies(run) {
   const api = createApi({ secret: 'synthetic-test', fetch: async (path, init) => {
     const response = await fetch(base + path, init);
     const stream = streams.find(s => s.path === path && !s.readStarted);
-    const blob = response.blob.bind(response);
-    response.blob = () => {
-      // Start the native body consumer before releasing the owning cache.
-      const pending = blob();
+    // Either way of reading starts the native body consumer before the owning
+    // cache is released.
+    const watch = (pending, ended) => {
       stream.readStarted = true;
-      return pending.then(value => { stream.settled = 'ok'; return value; }, error => { stream.settled = error.name; throw error; });
+      return pending.then(value => { if (ended(value)) stream.settled = 'ok'; return value; }, error => { stream.settled = error.name; throw error; });
+    };
+    const blob = response.blob.bind(response), getReader = response.body.getReader.bind(response.body);
+    response.blob = () => watch(blob(), () => true);
+    response.body.getReader = () => {
+      const reader = getReader(), read = reader.read.bind(reader);
+      reader.read = () => watch(read(), ({ done }) => done);
+      return reader;
     };
     return response;
   } });
@@ -579,21 +588,57 @@ test('a fetch that never ends gives its slot back, and is made again like one th
   assert.equal(cache.state(att('e')).state, 'ok');
   t.mock.timers.tick(10000);
   assert.deepEqual(api.calls.slice(5), ['a', 'b', 'c', 'd'].map(sha));
-  // Each further try has more time, or a slow line would never get an image.
-  t.mock.timers.tick(59000);
-  await arrive(api, 'a');
-  assert.equal(cache.state(att('a')).state, 'ok');
 });
 
-test('a large image has the time a slow line needs, and drawing it does not count', async t => {
+test('a fetch has 30 s from its last byte, whatever its size', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache, ask } = setup();
+  const big = att('a', { size: THUMB_MAX });
+  ask(big);
+  assert.equal(api.max(sha('a')), THUMB_MAX);
+  for (let s = 0; s < 1200; s += 29) {
+    t.mock.timers.tick(29000);
+    await settle();
+    assert.equal(cache.state(big).state, 'loading', 'given up while it was coming, after ' + s + ' s');
+    api.bytes(sha('a'));
+  }
+  // Then it stops halfway.
+  t.mock.timers.tick(29000);
+  await settle();
+  assert.equal(cache.state(big).state, 'loading');
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(cache.state(big).state, 'retry');
+  // Our own stop is no sign of the hub's 10 minutes: the images still come together.
+  t.mock.timers.tick(10000);
+  cache.request([[big], [att('b')], [att('c')]]);
+  assert.deepEqual(api.calls, ['a', 'a', 'b', 'c'].map(sha));
+  ask(att('d', { media_type: 'image/svg+xml' }));
+  assert.equal(api.max(sha('d')), 2 * MiB);
+});
+
+test('a byte that comes as the page is left starts no timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache, ask, ready } = setup();
+  ask(att('a'));
+  api.bytes(sha('a'));
+  const { setTimeout: real } = globalThis;
+  let timers = 0;
+  cache.release();
+  globalThis.setTimeout = (...args) => { timers++; return real(...args); };
+  try { api.bytes(sha('a')); } finally { globalThis.setTimeout = real; }
+  await settle();
+  assert.equal(timers, 0);
+  assert.equal(ready(), 0);
+  assert.equal(api.calls.length, 1);
+});
+
+test('the time that drawing an image takes does not count', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   let drawn;
   const { api, cache, ask } = setup(undefined, () => new Promise(resolve => { drawn = () => resolve(small()); }));
   const big = att('a', { size: THUMB_MAX });
   ask(big);
-  t.mock.timers.tick(5 * 60000);
-  await settle();
-  assert.equal(cache.state(big).state, 'loading', '10 MiB was given up within 5 minutes');
   await arrive(api, 'a');
   t.mock.timers.tick(600000);
   drawn();
@@ -607,22 +652,22 @@ test('a large image has the time a slow line needs, and drawing it does not coun
 // download that is not done after cutAfter seconds.
 function slowLine(size, rate, cutAfter = Infinity) {
   const live = new Set(), api = { calls: 0 };
-  api.blob = (s, id, { signal }) => new Promise((resolve, reject) => {
-    const f = { left: size, resolve, reject, age: 0 };
+  api.blob = (s, id, { signal, heard }) => new Promise((resolve, reject) => {
+    const f = { left: size, resolve, reject, heard, age: 0 };
     api.calls++;
     live.add(f);
     signal.addEventListener('abort', () => { live.delete(f); reject(lost(0)); });
   });
   api.second = () => {
     const share = rate * 1024 / live.size;
-    for (const f of [...live]) if ((f.left -= share) <= 0) { live.delete(f); f.resolve(new Blob(['png'], { type: 'image/png' })); }
+    for (const f of [...live]) if (f.heard(), (f.left -= share) <= 0) { live.delete(f); f.resolve(new Blob(['png'], { type: 'image/png' })); }
     for (const f of [...live]) if (++f.age >= cutAfter) { live.delete(f); f.reject(lost(0)); }
   };
   return api;
 }
 
-for (const [rate, fetches] of [[32, 4], [16, 8], [8, 12]]) {
-  test('four images of 1 MiB that share a line of ' + rate + ' KiB/s arrive, in ' + fetches + ' fetches', async t => {
+for (const rate of [32, 16, 4]) {
+  test('four images of 1 MiB that share a line of ' + rate + ' KiB/s arrive on the first try', async t => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const api = slowLine(MiB, rate), near = ['a', 'b', 'c', 'd'].map(c => [att(c, { size: MiB })]);
     const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small() });
@@ -636,7 +681,7 @@ for (const [rate, fetches] of [[32, 4], [16, 8], [8, 12]]) {
       await settle();
     }
     assert.equal(missing(), 0, 'images still missing after 30 minutes');
-    assert.equal(api.calls, fetches);
+    assert.equal(api.calls, 4);
   });
 }
 
@@ -675,14 +720,16 @@ test('failures while the hub was away do not lengthen the time a stuck fetch has
   assert.equal(api.calls.length, 14);
 });
 
-test('a fetch that never ends holds its slot for an hour at most, however often it is made', async t => {
+test('a fetch that never answers holds its slot for 30 s, however often it is made', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const { api, ask } = setup();
-  ask(att('a', { size: THUMB_MAX }));
+  const { api, cache, ask } = setup();
+  const big = att('a', { size: THUMB_MAX });
+  ask(big);
   for (let i = 1; i < 6; i++) {
     assert.equal(api.calls.length, i);
-    t.mock.timers.tick(3600000);
+    t.mock.timers.tick(30000);
     await settle();
+    assert.equal(cache.state(big).state, 'retry');
     t.mock.timers.tick(60000);
   }
   assert.equal(api.calls.length, 6);

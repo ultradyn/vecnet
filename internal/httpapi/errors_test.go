@@ -11,6 +11,7 @@ import (
 	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 func TestWriteErrorMapping(t *testing.T) {
@@ -26,6 +27,7 @@ func TestWriteErrorMapping(t *testing.T) {
 		{"schema", &envelope.SchemaError{Path: "/priority", Message: "missing"}, 400, "invalid_body", "/priority"},
 		{"unauth", fmt.Errorf("x: %w", auth.ErrUnauthenticated), 401, "unauthenticated", nil},
 		{"maxbytes", &http.MaxBytesError{Limit: 1}, 413, "payload_too_large", nil},
+		{"busy", fmt.Errorf("hub: send: %w", fmt.Errorf("%w: database is locked (5) (SQLITE_BUSY)", store.ErrBusy)), 503, "storage_busy", nil},
 		{"other", errors.New("db exploded: secret-ish detail"), 500, "internal", nil},
 	}
 	for _, tc := range cases {

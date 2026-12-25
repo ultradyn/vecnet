@@ -52,7 +52,7 @@ func peerRow(ctx context.Context, tx *sql.Tx, peerID string) (prn, kind string, 
 // when there is no such peer.
 func (h *Hub) PeerPrincipal(ctx context.Context, peerID string) (string, error) {
 	var prn string
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		prn, _, _, err = peerRow(ctx, tx, peerID)
 		return err

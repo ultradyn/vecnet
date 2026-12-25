@@ -73,8 +73,9 @@ func TestReadTxKeepsOneSnapshot(t *testing.T) {
 	}
 }
 
-// One pooled connection, so each write after a ReadTx runs on the connection
-// that ReadTx used.
+// One connection for reads, and the writes go through that pool instead of the
+// writer, so each one runs on the connection that ReadTx used. Maintenance and
+// backfill write there too.
 func TestReadTxRefusesWritesAndLeavesTheConnectionWritable(t *testing.T) {
 	ctx := context.Background()
 	db := openMigratedFixture(t)
@@ -82,7 +83,7 @@ func TestReadTxRefusesWritesAndLeavesTheConnectionWritable(t *testing.T) {
 	want := 0
 	stillWritable := func(name string) {
 		t.Helper()
-		if err := insertCounter(ctx, db, name); err != nil {
+		if err := insertCounter(ctx, &store.DB{DB: db.DB}, name); err != nil {
 			t.Fatalf("write after %s: %v", name, err)
 		}
 		want++
