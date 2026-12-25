@@ -1474,7 +1474,7 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	if err != nil {
 		return err
 	}
-	if err := ch.rememberMessages(map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
+	if err := ch.rememberMessages(a.ctx, map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
 		a.warn("message cache: %v", err)
 	}
 	if a.json {
@@ -1955,7 +1955,7 @@ func (a *app) rememberEvents(ch cache, evs []envelope.Event) {
 		f := eventFieldsOf(ev)
 		pairs[f.messageID] = f.thread
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
+	if err := ch.rememberMessages(a.ctx, pairs); err != nil {
 		a.warn("message cache: %v", err)
 	}
 }
@@ -2081,7 +2081,7 @@ func (a *app) cmdThread(args []string) error {
 	for _, m := range body.Messages {
 		pairs[m.MessageID] = m.ThreadID
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
+	if err := ch.rememberMessages(a.ctx, pairs); err != nil {
 		a.warn("message cache: %v", err)
 	}
 	if a.json {

@@ -181,7 +181,7 @@ func TestEnrolOutlastsReaderOfConfig(t *testing.T) {
 // file with only the new message.
 func TestRememberMessagesKeepsBusyCache(t *testing.T) {
 	ch := cache{dir: filepath.Join(t.TempDir(), "private")}
-	if err := ch.rememberMessages(map[string]string{"a": "thr_a"}); err != nil {
+	if err := ch.rememberMessages(t.Context(), map[string]string{"a": "thr_a"}); err != nil {
 		t.Fatal(err)
 	}
 	h := openExclusive(t, filepath.Join(ch.dir, "messages.json"))
@@ -200,7 +200,7 @@ func TestRememberMessagesKeepsBusyCache(t *testing.T) {
 			release()
 		}
 	})
-	err := ch.rememberMessages(map[string]string{"b": "thr_b"})
+	err := ch.rememberMessages(t.Context(), map[string]string{"b": "thr_b"})
 	release()
 	if err == nil {
 		t.Error("an unread cache was reported as updated")

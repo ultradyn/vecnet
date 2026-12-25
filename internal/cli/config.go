@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -296,24 +297,50 @@ func (c cache) threadOf(messageID string) (string, bool) {
 	return t, ok && t != ""
 }
 
-// rememberMessages records message_id → thread_id pairs.
-func (c cache) rememberMessages(pairs map[string]string) error {
+// messageCacheWait is how long an update of messages.json waits for its lock. A
+// hook waits here inside its state transaction. Tests change it.
+var messageCacheWait = 250 * time.Millisecond
+
+var errCacheBusy = errors.New("another vecnet process is updating it; to reply to these messages, pass --thread")
+
+// rememberMessages records message_id → thread_id pairs. Every process of the
+// user shares the file, so it is read again under the lock and written back whole.
+func (c cache) rememberMessages(ctx context.Context, pairs map[string]string) error {
 	if len(pairs) == 0 || c.dir == "" {
 		return nil
 	}
-	m, err := c.readJSON("messages.json")
-	if err != nil {
-		return err // writing back would drop every pair that was not read
-	}
-	changed := false
-	for id, thr := range pairs {
-		if id != "" && thr != "" && m[id] != thr {
-			m[id] = thr
-			changed = true
+	merge := func() (m map[string]string, changed bool, err error) {
+		m, err = c.readJSON("messages.json")
+		if err != nil {
+			return nil, false, err // writing back would drop every pair that was not read
 		}
+		for id, thr := range pairs {
+			if id != "" && thr != "" && m[id] != thr {
+				m[id] = thr
+				changed = true
+			}
+		}
+		return m, changed, nil
 	}
-	if !changed {
-		return nil
+	if _, changed, err := merge(); err != nil || !changed {
+		return err
+	}
+	if err := platform.MkdirAll(c.dir, 0o700); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, messageCacheWait)
+	defer cancel()
+	unlock, err := lockPath(wait, filepath.Join(c.dir, "messages.json.lock"))
+	if errors.Is(err, errStateBusy) {
+		return cmp.Or(ctx.Err(), errCacheBusy)
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, changed, err := merge()
+	if err != nil || !changed {
+		return err
 	}
 	if len(m) > maxCachedMessages {
 		keys := make([]string, 0, len(m))
