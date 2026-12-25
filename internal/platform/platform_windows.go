@@ -353,20 +353,35 @@ func isBusy(e error) bool {
 	return errors.Is(e, windows.ERROR_ACCESS_DENIED) || errors.Is(e, windows.ERROR_SHARING_VIOLATION) || errors.Is(e, ErrChanging)
 }
 
+// ntPath returns the name that the NT calls use for path.
+func ntPath(path string) (string, error) {
+	path, e := filepath.Abs(path)
+	if e != nil {
+		return "", e
+	}
+	switch {
+	case strings.HasPrefix(path, `\\?\`), strings.HasPrefix(path, `\\.\`):
+		path = path[4:]
+	case strings.HasPrefix(path, `\\`):
+		path = `UNC\` + path[2:]
+	}
+	return `\??\` + path, nil
+}
+
 // openStatus opens path for access, sharing everything, closes it and returns
 // the NT status. A Win32 error is the same for missing rights and for a file
-// that is just being replaced; the status is not.
+// that is just being replaced; the status is not. The directory stays closed,
+// because the user can lack the rights to that too.
 func openStatus(path string, access uint32) error {
-	dir, e := os.Open(filepath.Dir(path))
+	path, e := ntPath(path)
 	if e != nil {
 		return e
 	}
-	defer dir.Close()
-	name, e := windows.NewNTUnicodeString(filepath.Base(path))
+	name, e := windows.NewNTUnicodeString(path)
 	if e != nil {
 		return e
 	}
-	oa := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})), RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	oa := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
 	options := uint32(windows.FILE_SYNCHRONOUS_IO_NONALERT)
 	if access&windows.DELETE != 0 {
 		options |= windows.FILE_OPEN_REPARSE_POINT // a link is replaced itself

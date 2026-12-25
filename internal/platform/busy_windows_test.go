@@ -392,17 +392,41 @@ func TestMissingRightsReturnAtOnce(t *testing.T) {
 	}
 	reader.Close()
 	denyFile("FR")
-	for name, read := range map[string]func() error{
-		"ReadFile": func() error { _, e := ReadFile(target); return e },
-		"Open":     func() error { _, e := Open(target); return e },
-		"OpenFile": func() error { _, e := OpenFile(target, os.O_RDONLY, 0); return e },
-	} {
-		if e := read(); !errors.Is(e, os.ErrPermission) || Busy(e) {
-			t.Errorf("%s: %v", name, e)
+	for _, dir := range []string{"0x00000040", "FA"} { // the file only, then its directory too
+		denyDir(dir)
+		for name, read := range map[string]func() error{
+			"ReadFile": func() error { _, e := ReadFile(target); return e },
+			"Open":     func() error { _, e := Open(target); return e },
+			"OpenFile": func() error { _, e := OpenFile(target, os.O_RDONLY, 0); return e },
+		} {
+			if e := read(); !errors.Is(e, os.ErrPermission) || Busy(e) {
+				t.Errorf("%s, directory without %s: %v", name, dir, e)
+			}
 		}
 	}
 	if len(*waits) != 0 {
 		t.Errorf("waited %v for missing rights", sum(*waits))
+	}
+}
+
+func TestNTPath(t *testing.T) {
+	for path, want := range map[string]string{
+		`C:\a\b`:             `\??\C:\a\b`,
+		`C:/a/../b`:          `\??\C:\b`,
+		`\\server\share\a`:   `\??\UNC\server\share\a`,
+		`\\?\C:\a`:           `\??\C:\a`,
+		`\\?\UNC\server\s\a`: `\??\UNC\server\s\a`,
+	} {
+		if got, e := ntPath(path); e != nil || got != want {
+			t.Errorf("%s: %s, want %s (%v)", path, got, want, e)
+		}
+	}
+	_, target := busyFiles(t)
+	t.Chdir(filepath.Dir(target))
+	for _, path := range []string{target, filepath.Base(target)} {
+		if e := openStatus(path, windows.GENERIC_READ); e != nil {
+			t.Errorf("open %s: %v", path, e)
+		}
 	}
 }
 
