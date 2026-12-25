@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -253,5 +254,210 @@ func TestCodexHookInstallWaitsForBothLocks(t *testing.T) {
 				t.Fatalf("install did not wait: %s %v", raw, err)
 			}
 		})
+	}
+}
+
+// hookBackupChain writes before to a new hooks file, unless it is empty, and
+// installs from each of the numbered paths in turn.
+func hookBackupChain(t *testing.T, before string, binaries ...int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	if before != "" {
+		if err := cliFixtureWriteFile(path, []byte(before), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookBackupInstalls(t, path, binaries...)
+	return path
+}
+
+func hookBackupInstalls(t *testing.T, path string, binaries ...int) {
+	t.Helper()
+	for _, binary := range binaries {
+		if _, _, err := migrationRun(t, "--settings", path, "--write", "--bin", fmt.Sprintf("/opt/%d/vecnet", binary)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// hookBackupRollBack tries the backups in turn and returns those that were refused.
+func hookBackupRollBack(t *testing.T, path string, backups ...string) (refused []string) {
+	t.Helper()
+	for _, backup := range backups {
+		_, _, err := migrationRun(t, "--settings", path, "--rollback", backup, "--write")
+		if err != nil && !strings.Contains(err.Error(), "settings drift") {
+			t.Fatal(err)
+		}
+		if err != nil {
+			refused = append(refused, filepath.Base(backup))
+		}
+	}
+	return refused
+}
+
+func hookBackupsNewestFirst(t *testing.T, path string) []string {
+	t.Helper()
+	backups := hookBackups(t, migrationHome(path))
+	slices.Reverse(backups)
+	return backups
+}
+
+func hookBackupRequire(t *testing.T, path, want string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if want == "" && !errors.Is(err, os.ErrNotExist) || want != "" && string(raw) != want {
+		t.Errorf("the hooks file holds %q (%v), want %q", raw, err, want)
+	}
+}
+
+// The first backup is kept to be restored, also when the backups between it and
+// the newest four are gone.
+func TestCodexHookRollbackReachesTheFirstBackup(t *testing.T) {
+	flips := []int{1, 2, 1, 2, 1, 2, 1, 2, 1, 2}
+	paths := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	for _, tc := range []struct {
+		name, before string
+		installs     []int
+		direct       bool
+	}{
+		{"ten flips, directly", hookBackupUserFile, flips, true},
+		{"ten flips, step by step", hookBackupUserFile, flips, false},
+		{"six paths, step by step", hookBackupUserFile, paths[:6], false},
+		{"ten paths, step by step", hookBackupUserFile, paths, false},
+		{"ten paths, no file before", "", paths, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := hookBackupChain(t, tc.before, tc.installs...)
+			backups := hookBackupsNewestFirst(t, path)
+			if len(backups) != 5 {
+				t.Fatalf("backups: %v", backups)
+			}
+			if tc.direct {
+				backups = backups[4:]
+			}
+			if refused := hookBackupRollBack(t, path, backups...); len(refused) != 0 {
+				t.Errorf("refused: %v", refused)
+			}
+			hookBackupRequire(t, path, tc.before)
+		})
+	}
+}
+
+// After a step back the newest four can lead to the first backup without those
+// that were deleted.
+func TestCodexHookRollbackReachesTheFirstBackupAfterAStepBack(t *testing.T) {
+	path := hookBackupChain(t, hookBackupUserFile, 1, 2)
+	if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)[0]); len(refused) != 0 {
+		t.Fatalf("refused: %v", refused)
+	}
+	hookBackupInstalls(t, path, 3, 4, 5, 6)
+	if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...); len(refused) != 0 {
+		t.Errorf("refused: %v", refused)
+	}
+	hookBackupRequire(t, path, hookBackupUserFile)
+}
+
+// Rolling back must not lose what somebody wrote into the file.
+func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
+	edit := func(path string) string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := strings.Replace(string(raw), "{", `{"mine":1,`, 1)
+		if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return edited
+	}
+	const installs = 7 // two of the backups between the first and the newest four go
+	for _, at := range []int{1, 2, 3, installs} {
+		t.Run(fmt.Sprintf("after %d of %d", at, installs), func(t *testing.T) {
+			path := hookBackupChain(t, hookBackupUserFile)
+			edited := ""
+			for i := 1; i <= installs; i++ {
+				hookBackupInstalls(t, path, i)
+				if i == at {
+					edited = edit(path)
+				}
+			}
+			if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...); len(refused) == 0 {
+				t.Error("the first backup was accepted over an edit")
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(raw), `"mine"`) {
+				t.Errorf("rollback lost the edit: %s %v", raw, err)
+			}
+			if at == installs {
+				hookBackupRequire(t, path, edited)
+			}
+		})
+	}
+}
+
+// Deleting a backup takes two steps: the first backup is changed, then the other
+// one goes. A process can end between them.
+func TestCodexHookRollbackReachesTheFirstBackupAfterAnInterruption(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(fmt.Sprintf("installed again %v", again), func(t *testing.T) {
+			path := hookBackupChain(t, hookBackupUserFile, 1, 2, 3, 4, 5)
+			second := hookBackups(t, migrationHome(path))[1]
+			raw, err := os.ReadFile(second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hookBackupInstalls(t, path, 6)
+			if err := cliFixtureWriteFile(second, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := 6
+			if again {
+				hookBackupInstalls(t, path, 7)
+				want = 5
+			}
+			backups := hookBackupsNewestFirst(t, path)
+			if len(backups) != want {
+				t.Fatalf("backups: %v", backups)
+			}
+			if refused := hookBackupRollBack(t, path, append(backups[:4:4], backups[want-1])...); len(refused) != 0 {
+				t.Errorf("refused: %v", refused)
+			}
+			hookBackupRequire(t, path, hookBackupUserFile)
+		})
+	}
+}
+
+// A process that ends while it writes a backup leaves a copy of the hooks file.
+func TestCodexHookBackupLeftoverIsRemoved(t *testing.T) {
+	path := hookBackupChain(t, hookBackupUserFile, 1)
+	target, err := hookTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects := filepath.Join(migrationHome(path), ".local", "state", "vecnet", "projects")
+	leftover := filepath.Join(projects, hookStateName("backup", target)+".tmp")
+	others := []string{filepath.Join(projects, hookStateName("backup", target+"2")+".tmp"), filepath.Join(projects, ".tmp-0123456789abcdef")}
+	for _, binary := range []int{2, 2} { // the second time the hooks are current
+		for _, p := range append([]string{leftover}, others...) {
+			if err := cliFixtureWriteFile(p, []byte("half a backup"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hookBackupInstalls(t, path, binary)
+		if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the leftover is still there: %v", err)
+		}
+		for _, p := range others {
+			if _, err := os.Stat(p); err != nil {
+				t.Errorf("a file of another writer is gone: %v", err)
+			}
+		}
+	}
+	// Backups are written under that name: while it cannot be used, none is made.
+	if err := cliFixtureMkdirAll(filepath.Join(leftover, "taken"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := migrationRun(t, "--settings", path, "--write", "--bin", "/opt/3/vecnet"); err == nil || !strings.Contains(err.Error(), "no backup") {
+		t.Errorf("backup written under another name: %v", err)
 	}
 }

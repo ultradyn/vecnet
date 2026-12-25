@@ -152,37 +152,98 @@ func (a *app) saveCodexHookBackup(backup codexHookBackup) (string, error) {
 		number = backups[len(backups)-1].number + 1
 	}
 	name := fmt.Sprintf("%s-%06d.json", hookStateName("backup", backup.Target), number)
-	if err := localRegistryAtomic(dir, name, raw); err != nil {
+	if err := writeCodexHookBackup(dir, name, backup.Target, raw); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir.Name(), name), nil
 }
 
+// codexHookBackupTemporary is where a backup of target is written before it gets
+// its name. An interrupted process leaves it, with a copy of the hooks file in it;
+// who holds the target's lock may delete it.
+func codexHookBackupTemporary(dir *os.File, target string) string {
+	return filepath.Join(dir.Name(), hookStateName("backup", target)+".tmp")
+}
+
+// writeCodexHookBackup replaces the backup called name. The caller holds the
+// target's lock.
+func writeCodexHookBackup(dir *os.File, name, target string, raw []byte) error {
+	temporary := codexHookBackupTemporary(dir, target)
+	if err := removeHookState(temporary); err != nil {
+		return err
+	}
+	f, err := localRegistryFile(dir, filepath.Base(temporary), os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temporary)
+	_, err = f.Write(raw)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := platform.Replace(temporary, filepath.Join(dir.Name(), name)); err != nil {
+		return err
+	}
+	return platform.SyncDir(dir)
+}
+
 // pruneCodexHookBackups keeps the newest backups of target and the first that has
 // more in it than vecnet's own handlers: when hooks change often, only that one
-// still holds the user's file as it was. A backup that cannot be read stays.
+// still holds the user's file as it was. A backup that cannot be read stays. The
+// caller holds the target's lock.
 func (a *app) pruneCodexHookBackups(target string) {
 	dir, err := a.hookStateDirectory(false)
 	if err != nil {
 		return
 	}
 	defer dir.Close()
+	_ = removeHookState(codexHookBackupTemporary(dir, target))
 	backups, err := hookBackupFiles(dir.Name(), target)
-	if err != nil {
+	if err != nil || len(backups) <= hookNewestBackups {
 		return
 	}
-	first := false
-	for _, file := range backups[:max(0, len(backups)-hookNewestBackups)] {
+	newest := backups[len(backups)-hookNewestBackups:]
+	reached := codexHookRollbackEnd(dir, newest)
+	firstName, first := "", codexHookBackup{}
+	for _, file := range backups[:len(backups)-hookNewestBackups] {
 		backup, err := readCodexHookBackup(dir, file.name)
 		if err != nil {
 			continue
 		}
-		if !first && (!backup.Existed || !onlyOwnedCodexHooks(backup.Before)) {
-			first = true
+		if firstName == "" && (!backup.Existed || !onlyOwnedCodexHooks(backup.Before)) {
+			firstName, first = file.name, backup
 			continue
+		}
+		// A rollback accepts only the result of its own installation. If backup is
+		// what led back to the first, the first must accept backup's result instead,
+		// before backup is gone. The newest can also lead there without it.
+		if firstName != "" && hookDigest(backup.Before) == first.AfterSHA256 && reached != first.AfterSHA256 && reached != hookDigest(first.Before) {
+			first.AfterSHA256 = backup.AfterSHA256
+			raw, err := json.MarshalIndent(first, "", "  ")
+			if err != nil || writeCodexHookBackup(dir, firstName, target, raw) != nil {
+				return
+			}
 		}
 		_ = os.Remove(filepath.Join(dir.Name(), file.name))
 	}
+}
+
+// codexHookRollbackEnd returns the digest of the file after a rollback of each of
+// backups that fits, the newest first.
+func codexHookRollbackEnd(dir *os.File, backups []hookBackupFile) string {
+	digest := ""
+	for _, file := range slices.Backward(backups) {
+		if backup, err := readCodexHookBackup(dir, file.name); err == nil && (digest == "" || backup.AfterSHA256 == digest) {
+			digest = hookDigest(backup.Before)
+		}
+	}
+	return digest
 }
 
 func readCodexHookBackup(dir *os.File, name string) (codexHookBackup, error) {

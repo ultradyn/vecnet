@@ -1431,6 +1431,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		if !changed {
 			fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 			if o.has("write") {
+				a.pruneCodexHookBackups(target) // an interrupted installation did not get there
 				installed()
 			}
 			return nil

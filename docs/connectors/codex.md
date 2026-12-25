@@ -175,6 +175,10 @@ handlers, and deletes the others. A backup is a base64 copy of the file as it wa
 so it holds any token in it. Without a home directory, or when that directory is not
 private, the installer does not write and says why.
 
+To go back further than one installation, roll back the kept backups one after
+another, newest first. If the first one is refused, for example because the file was
+edited in between, its `before` field still holds the file as it was, in base64.
+
 A rollback lasts. It takes the file out of every project in the inventory, and
 automatic maintenance, `vecnet repair` and enrollment leave the file alone from then
 on, also after you edit it. `vecnet repair` names such files. To install the hooks
