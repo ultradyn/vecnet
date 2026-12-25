@@ -120,32 +120,51 @@ func TestWatchEndsWithoutRecordOfPrintedLine(t *testing.T) {
 // Stopping the watch does not wait for the record, but an attempt that needs no
 // wait is still made.
 func TestStoppedWatchLeavesBusyRecord(t *testing.T) {
-	waiting := make(chan struct{})
-	onReplaceState(t, func(attempt int, _ time.Duration, check func() error) error {
-		if attempt == 1 {
-			if check != nil {
-				t.Error("the first attempt can be called off")
+	for name, tc := range map[string]struct {
+		last      error
+		displayed int
+	}{
+		"still busy": {errStateBusy, 0},
+		"just freed": {nil, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			waiting := make(chan struct{})
+			limits := onReplaceState(t, func(attempt int, _ time.Duration, check func() error) error {
+				if attempt != 2 {
+					if check != nil {
+						t.Errorf("attempt %d can be called off", attempt)
+					}
+					if attempt == 1 {
+						return errStateBusy
+					}
+					return tc.last
+				}
+				close(waiting)
+				for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+					if err := check(); err != nil {
+						return err
+					}
+				}
+				return errStateBusy
+			})
+			f := newDisplayFixture(t)
+			out, errs := new(hookWatchOutput), new(hookWatchOutput)
+			stream, stop := f.watchErr(t, out, errs, true)
+			stream.frames <- []envelope.Event{f.delivery()}
+			select {
+			case <-waiting:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("the watch did not go on trying: stdout %q, stderr %q", out.String(), errs.String())
 			}
-			return errStateBusy
-		}
-		close(waiting)
-		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
-			if err := check(); err != nil {
-				return err
+			if code := stop(); code != 0 || errs.String() != "" || len(f.acks) != 0 {
+				t.Fatalf("exit %d, %d acks, stderr %q", code, len(f.acks), errs.String())
 			}
-		}
-		return errStateBusy
-	})
-	f := newDisplayFixture(t)
-	out, errs := new(hookWatchOutput), new(hookWatchOutput)
-	stream, stop := f.watchErr(t, out, errs, true)
-	stream.frames <- []envelope.Event{f.delivery()}
-	select {
-	case <-waiting:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the watch did not go on trying: stdout %q, stderr %q", out.String(), errs.String())
-	}
-	if code := stop(); code != 0 || errs.String() != "" || len(f.acks) != 0 {
-		t.Fatalf("exit %d, %d acks, stderr %q", code, len(f.acks), errs.String())
+			if s := readHookState(t, f.path); len(s.Displayed) != tc.displayed {
+				t.Fatalf("displayed = %q", s.Displayed)
+			}
+			if l := limits(); len(l) != 3 || l[2] != 0 {
+				t.Fatalf("waits up to %v, want a third attempt without a wait", l)
+			}
+		})
 	}
 }

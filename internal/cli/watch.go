@@ -1571,13 +1571,19 @@ const recordWait = 30 * time.Second
 var replaceState = platform.ReplaceIf
 
 // replaceRecord puts the record of a printed line in place. Only the end of the
-// watch calls the longer wait off.
+// watch calls the longer wait off, and then the file may just have become free.
 func (w *watcher) replaceRecord(old, new string) error {
 	err := replaceState(old, new, platform.BusyLimit, nil)
 	if !heldByOther(err) {
 		return err
 	}
-	return replaceState(old, new, recordWait-platform.BusyLimit, w.a.ctx.Err)
+	err = replaceState(old, new, recordWait-platform.BusyLimit, w.a.ctx.Err)
+	if stopped := w.a.ctx.Err(); stopped != nil && errors.Is(err, stopped) {
+		if err = replaceState(old, new, 0, nil); heldByOther(err) {
+			return stopped
+		}
+	}
+	return err
 }
 
 // sameProfile reports whether the config still names the hub and credential
