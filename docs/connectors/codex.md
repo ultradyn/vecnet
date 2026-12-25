@@ -175,6 +175,14 @@ handlers, and deletes the others. A backup is a base64 copy of the file as it wa
 so it holds any token in it. Without a home directory, or when that directory is not
 private, the installer does not write and says why.
 
+A rollback lasts. It takes the file out of every project in the inventory, and
+automatic maintenance, `vecnet repair` and enrollment leave the file alone from then
+on, also after you edit it. `vecnet repair` names such files. To install the hooks
+again, run `vecnet hook install --client codex --settings PATH --write` for that file;
+`vecnet codex setup` that you run yourself does it too.
+Processes of versions up to 0.2.8 do not know about it and can still install hooks
+again, so replace them before you roll back.
+
 Versions up to 0.2.8 wrote each backup beside the hooks file, as
 `hooks.json.vecnet-backup-*`. The installer leaves those alone and prints how many
 there are. Delete them once you no longer need them. A lock file,

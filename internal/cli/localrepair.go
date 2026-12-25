@@ -121,7 +121,7 @@ func (a *app) localStartup(args []string) {
 			continue
 		}
 		// Hooks that another copy keeps up to date are that copy's to register.
-		if raw, err := readLocalHooks(path); err == nil && hasOwnedCodexHooks(raw, localBinary()) && !codexHooksOfOtherCopy(raw, localBinary()) {
+		if raw, err := readLocalHooks(path); err == nil && hasOwnedCodexHooks(raw, localBinary()) && !codexHooksOfOtherCopy(raw, localBinary()) && !a.codexHooksRolledBack(path) {
 			// Adoption belongs to the identity just observed. Rediscovering it
 			// runs Git twice inside the bounded foreground startup budget.
 			_ = worker.registerLocalArtifactForProject(p.Root, path, "codex-hooks", "legacy", time.Now())
@@ -221,7 +221,7 @@ func (a *app) registerUnrecordedHooks() error {
 	}
 	unrecorded := func(path string) bool {
 		canonical, err := platform.Canonical(path)
-		return err == nil && hasLocalHooks(path) && !slices.ContainsFunc(projects, func(p localProject) bool {
+		return err == nil && hasLocalHooks(path) && !a.codexHooksRolledBack(canonical) && !slices.ContainsFunc(projects, func(p localProject) bool {
 			return slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return art.Path == canonical })
 		})
 	}
@@ -752,6 +752,12 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					continue
 				}
 				done, e := a.repairLocalHooks(p.Root, art, files[art.Path], automatic)
+				if e == errHooksRolledBack {
+					// During this pass. The rollback takes the file out of the project
+					// too, but perhaps only after this pass has checked what is left there.
+					failures = append(failures, a.dropLocalHooks([]string{art.Path}))
+					continue
+				}
 				if e == errHooksKept {
 					if temporary == "" && !localBuildReplaceable(done.Version) {
 						keep(done, done.Version)
@@ -796,7 +802,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		done, e := a.repairLocalHooks(orphan.Root, art, files[art.Path], automatic)
 		if e == nil {
 			installed[art.Path] = done.Hash
-		} else if e != errHooksKept {
+		} else if e != errHooksKept && e != errHooksRolledBack {
 			failures = append(failures, fmt.Errorf("%s: %w", art.Path, e))
 			reported[art.Path] = strings.Contains(e.Error(), codexHookInstallCommand(art.Path))
 		}
@@ -831,6 +837,9 @@ func hasLocalHooks(path string) bool {
 // repairLocalHooks moves one registered hook file to this CLI and returns its new
 // row. With errHooksKept it left the hooks alone and returns the present row.
 func (a *app) repairLocalHooks(root string, art localArtifact, file localHookFile, automatic bool) (localArtifact, error) {
+	if a.codexHooksRolledBack(art.Path) {
+		return art, errHooksRolledBack
+	}
 	raw, err := readLocalHooks(art.Path)
 	if err != nil {
 		return art, errors.New("managed hook file is missing or inaccessible")
@@ -1099,6 +1108,14 @@ func (a *app) cmdLocalRepair(args []string) error {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
 	}
+	rolledBack, damaged, err := a.codexHookRollbacks()
+	if err == nil {
+		// vecnet up to 0.2.8 does not know of rollbacks and registers such files.
+		err = a.dropLocalHooks(rolledBack)
+	}
+	if err != nil {
+		failures = append(failures, err)
+	}
 	if !automatic && localTemporary() == "" {
 		if err := a.registerUnrecordedHooks(); err != nil {
 			failures = append(failures, err)
@@ -1138,6 +1155,14 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if len(failures) > 0 {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
+	}
+	for _, target := range rolledBack {
+		if _, err := os.Stat(filepath.Dir(target)); err == nil {
+			result.Reason = joinLocalReasons(result.Reason, rolledBackHooks(target))
+		}
+	}
+	if len(damaged) > 0 {
+		result.Reason = joinLocalReasons(result.Reason, strings.Join(damaged, "\n"))
 	}
 	if automatic && temporary != "" && a.workForInstalledCopy() {
 		result.keepEarlier(last)

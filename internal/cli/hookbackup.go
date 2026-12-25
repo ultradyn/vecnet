@@ -242,3 +242,147 @@ func oldCodexHookBackups(target string) int {
 	}
 	return count
 }
+
+// codexHookRollback marks a hooks file that the user restored from a backup. Only
+// an explicit installation writes to it again. The inventory cannot hold the mark:
+// earlier versions refuse fields that they do not know.
+type codexHookRollback struct {
+	Version      int       `json:"version"`
+	Target       string    `json:"target"`
+	RolledBackAt time.Time `json:"rolled_back_at"`
+}
+
+var errHooksRolledBack = errors.New("hooks were rolled back, so only an explicit installation writes them again")
+
+func readCodexHookRollback(dir *os.File, name string) (codexHookRollback, error) {
+	var mark codexHookRollback
+	f, err := localRegistryFile(dir, name, os.O_RDONLY)
+	if err != nil {
+		return mark, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return mark, err
+	}
+	if json.Unmarshal(raw, &mark) != nil || mark.Version != 1 || hookStateName("rollback", mark.Target)+".json" != name {
+		return mark, errors.New("invalid content")
+	}
+	return mark, nil
+}
+
+// codexHooksRolledBack reports that path is marked. A mark that cannot be read
+// protects nothing; repair names it.
+func (a *app) codexHooksRolledBack(path string) bool {
+	target, err := hookTarget(path)
+	if err != nil {
+		return false
+	}
+	dir, err := a.localRegistryDirectory(false)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	_, err = readCodexHookRollback(dir, hookStateName("rollback", target)+".json")
+	return err == nil
+}
+
+// markCodexHookRollback marks target. The caller holds its lock and calls undo when
+// the rollback fails.
+func (a *app) markCodexHookRollback(target string) (undo func(), err error) {
+	marked := a.codexHooksRolledBack(target)
+	dir, err := a.hookStateDirectory(true)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	name := hookStateName("rollback", target) + ".json"
+	if err := localRegistryAtomic(dir, name, mustLocalJSON(codexHookRollback{Version: 1, Target: target, RolledBackAt: time.Now().UTC()})); err != nil {
+		return nil, err
+	}
+	return func() {
+		if !marked {
+			_ = removeHookState(filepath.Join(dir.Name(), name))
+		}
+	}, nil
+}
+
+// removeHookState deletes a state file. Windows refuses that while another
+// process reads the file.
+func removeHookState(path string) error {
+	err := os.Remove(path)
+	for wait := time.Millisecond; platform.Busy(err) && wait <= platform.BusyLimit/2; wait *= 2 {
+		time.Sleep(wait)
+		err = os.Remove(path)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// clearCodexHookRollback ends the effect of a rollback after an explicit installation.
+func (a *app) clearCodexHookRollback(target string) {
+	dir, err := a.hookStateDirectory(false)
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	mark := filepath.Join(dir.Name(), hookStateName("rollback", target)+".json")
+	if err := removeHookState(mark); err != nil {
+		a.warn("hooks are installed, but %s still counts as rolled back, so vecnet will not keep it up to date; delete %s (%v)", target, mark, err)
+	}
+}
+
+// codexHookRollbacks lists the marked files, and says which marks cannot be read.
+func (a *app) codexHookRollbacks() (targets, damaged []string, err error) {
+	dir, err := a.localRegistryDirectory(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer dir.Close()
+	entries, err := os.ReadDir(dir.Name())
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "hook-rollback-") {
+			continue
+		}
+		mark, err := readCodexHookRollback(dir, entry.Name())
+		if err == nil {
+			targets = append(targets, mark.Target)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			damaged = append(damaged, "the record of a hook rollback, "+filepath.Join(dir.Name(), entry.Name())+", cannot be read ("+err.Error()+") and has no effect; delete it, and repeat the rollback if repair installed hooks again")
+		}
+	}
+	return targets, damaged, nil
+}
+
+// rolledBackHooks says what keeps vecnet from target and how to end that.
+func rolledBackHooks(target string) string {
+	return target + " was rolled back, so its hooks are left alone; to install them again, run `" + codexHookInstallCommand(target) + "`"
+}
+
+// dropLocalHooks takes hooks files out of every project that lists them.
+func (a *app) dropLocalHooks(targets []string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	return a.mutateLocalRegistry(false, func(doc *localRegistryDocument) error {
+		for i := range doc.Projects {
+			p := &doc.Projects[i]
+			listed := len(p.Artifacts)
+			p.Artifacts = slices.DeleteFunc(p.Artifacts, func(art localArtifact) bool {
+				return art.Kind == "codex-hooks" && slices.Contains(targets, art.Path)
+			})
+			if listed > 0 && len(p.Artifacts) == 0 {
+				p.Status, p.Error = "", "" // they were about these files
+			}
+		}
+		return nil
+	})
+}

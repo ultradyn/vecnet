@@ -1279,6 +1279,9 @@ func hookDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)
 // rollback never overwrites changes made since installation, including modes.
 func (a *app) installCodexHooks(path, bin string, o opts) error {
 	err := a.installCodexHooksExpected(path, bin, o, "", func() error {
+		if a.localEnrollmentRetry && a.codexHooksRolledBack(path) {
+			return errHooksRolledBack
+		}
 		if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
 			return errHooksKept
 		}
@@ -1286,6 +1289,10 @@ func (a *app) installCodexHooks(path, bin string, o opts) error {
 	})
 	if err == errHooksKept {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+		return nil
+	}
+	if err == errHooksRolledBack {
+		fmt.Fprintln(a.stderr, rolledBackHooks(path))
 		return nil
 	}
 	if err == nil && o.has("write") && !o.has("rollback") {
@@ -1314,6 +1321,20 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 			return err
 		}
 		defer unlock()
+		if expected != "" && a.codexHooksRolledBack(target) {
+			return errHooksRolledBack
+		}
+	}
+	// An unattended repair owns registry publication through its inspected
+	// preimage CAS; explicit installation/adoption registers immediately.
+	installed := func() {
+		if expected != "" {
+			return
+		}
+		if !a.localEnrollmentRetry {
+			a.clearCodexHookRollback(target)
+		}
+		a.recordLocalCodexHooks(target)
 	}
 	if check != nil {
 		if err := check(); err != nil {
@@ -1369,8 +1390,8 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		}
 		if !changed {
 			fmt.Fprintf(a.stderr, "unchanged %s\n", path)
-			if o.has("write") && expected == "" {
-				a.recordLocalCodexHooks(target)
+			if o.has("write") {
+				installed()
 			}
 			return nil
 		}
@@ -1389,12 +1410,17 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	if (e == nil) != existed || (e != nil && !errors.Is(e, os.ErrNotExist)) || !bytes.Equal(current, before) {
 		return drift
 	}
-	saved := ""
-	if !o.has("rollback") {
+	saved, undo := "", func() {}
+	if o.has("rollback") {
+		if undo, e = a.markCodexHookRollback(target); e != nil {
+			return fmt.Errorf("hook install: %s was not restored, because the rollback could not be recorded and repair would undo it: %w", path, e)
+		}
+	} else {
 		saved, e = a.saveCodexHookBackup(codexHookBackup{Version: 1, Target: target, Existed: existed, Mode: uint32(mode), Before: before, AfterSHA256: hookDigest(after)})
 		if e != nil {
 			return fmt.Errorf("hook install: %s was not changed, because no backup of it could be saved: %w", path, e)
 		}
+		undo = func() { _ = os.Remove(saved) }
 	}
 	if remove {
 		err = os.Remove(target)
@@ -1402,22 +1428,19 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		err = writeHookSettings(target, after, mode, platform.Unchanged(target, before, existed, drift))
 	}
 	if err != nil {
-		if saved != "" {
-			_ = os.Remove(saved) // of an installation that did not happen
-		}
+		undo()
 		return err
 	}
 	if o.has("rollback") {
-		fmt.Fprintf(a.stderr, "restored %s\n", path)
+		fmt.Fprintf(a.stderr, "restored %s\n%s\n", path, rolledBackHooks(target))
+		if err := a.dropLocalHooks([]string{target}); err != nil {
+			a.warn("the local inventory still lists %s until the next `vecnet repair`: %v", target, err)
+		}
 	} else {
 		a.pruneCodexHookBackups(target)
 		fmt.Fprintf(a.stderr, "backup %s; rollback: vecnet hook install --client codex --settings %s --rollback %s --write\n", saved, hookShellWord(path), hookShellWord(saved))
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
-		// An unattended repair owns registry publication through its inspected
-		// preimage CAS; explicit installation/adoption registers immediately.
-		if expected == "" {
-			a.recordLocalCodexHooks(target)
-		}
+		installed()
 	}
 	return nil
 }
