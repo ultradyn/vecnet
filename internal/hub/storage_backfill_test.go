@@ -593,10 +593,16 @@ func TestBackfillCapacityWALLocksAndFull(t *testing.T) {
 		if p.PausedReason != "lock_pressure" || p.Processed != 0 {
 			t.Errorf("beside a write that goes on: %+v", p)
 		}
-		ctx, stop := context.WithCancel(context.Background())
-		time.AfterFunc(50*time.Millisecond, stop)
-		if p, err := env.Hub.BackfillDeliverySlice(ctx, hub.BackfillLimits{}); !errors.Is(err, context.Canceled) || p.Processed != 0 {
-			t.Errorf("a stop while it waits: %+v, %v", p, err)
+		start := time.Now()
+		for range 10 { // each would wait for 1 s
+			ctx, stop := context.WithCancel(context.Background())
+			time.AfterFunc(20*time.Millisecond, stop)
+			if p, err := env.Hub.BackfillDeliverySlice(ctx, hub.BackfillLimits{}); !errors.Is(err, context.Canceled) || p.Processed != 0 {
+				t.Errorf("a stop while it waits: %+v, %v", p, err)
+			}
+		}
+		if took := time.Since(start); took > 6*time.Second {
+			t.Errorf("held up 10 stops for %v", took)
 		}
 		time.AfterFunc(50*time.Millisecond, end)
 		if p := slice(t, env.Hub, hub.BackfillLimits{}); p.PausedReason != "" || p.Processed == 0 {

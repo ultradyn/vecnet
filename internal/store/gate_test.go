@@ -389,11 +389,15 @@ func TestTryWriteWaitsForItsTurnForAWhile(t *testing.T) {
 	if _, ok := db.TryWrite(t.Context()); ok {
 		t.Error("took the turn beside a write")
 	}
-	db.gate.tryWait = time.Hour
+	db.gate.tryWait = 20 * time.Second
 	ctx, stop := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, stop)
+	start := time.Now()
 	if _, ok := db.TryWrite(ctx); ok {
 		t.Error("took the turn beside a write once the hub stops")
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("held up a stop for %v", took)
 	}
 	if n := db.WritesWaiting(); n != 0 {
 		t.Errorf("%d still wait", n)
@@ -437,11 +441,15 @@ func TestMaintainTakesTurnsWithWrites(t *testing.T) {
 	if err != nil || r.PausedReason != "lock_pressure" || r.ReclaimedPages != 0 {
 		t.Errorf("beside a write: %+v, %v", r, err)
 	}
-	db.gate.tryWait = time.Hour
+	db.gate.tryWait = 20 * time.Second
 	ctx, stop := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, stop)
+	start := time.Now()
 	if r, err = db.Maintain(ctx, opts); err == nil || r.ReclaimedPages != 0 {
 		t.Errorf("a stop while it waits: %+v, %v", r, err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("held up a stop for %v", took)
 	}
 	const slice = 3 * time.Second
 	opts.Target = slice
