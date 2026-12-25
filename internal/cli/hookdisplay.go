@@ -101,14 +101,15 @@ func (f stateFile) prepareDisplay(ctx context.Context, id *hookIdentity, fresh b
 
 // displayFor serializes the proof/ownership check, complete stdout write and
 // publication with all hook/receipt/release writers. Reservations never prove
-// display and an unresolved claim cannot authorize a competing print.
-func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID string, replay bool, display func() error) error {
+// display and an unresolved claim cannot authorize a competing print. replace
+// puts the new state in place once the line is out.
+func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID string, replay bool, display func() error, replace func(old, new string) error) error {
 	if !id.confirmed() { // the reason to give also when there is no state yet
 		return fmt.Errorf("%w: %w", errDisplayDeferred, errStateUnverified)
 	}
 	attempted := false
 	var outputErr error
-	err := f.updateMode(ctx, func(s *hookState) error {
+	err := f.updateBy(ctx, func(s *hookState) error {
 		if err := f.displayState(s, id, false); err != nil {
 			return err
 		}
@@ -126,12 +127,15 @@ func (f stateFile) displayFor(ctx context.Context, id *hookIdentity, deliveryID 
 		s.recordDisplay(deliveryID)
 		s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool { return r.ID == deliveryID })
 		return nil
-	}, true, false)
+	}, true, false, func(path string, raw []byte) error { return writeCodexDurableBy(path, raw, replace) })
 	if outputErr != nil {
 		return outputErr
 	}
 	if err != nil {
 		if attempted {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err // the watch was stopped while it waited to record the line
+			}
 			// Stdout cannot be rolled back. Stop before ack or a retry that
 			// could print again after an unsuccessful proof publication.
 			next := "start the watch again"

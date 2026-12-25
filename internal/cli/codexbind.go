@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -184,12 +185,15 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if err != nil {
 		return err
 	}
-	namespace, err := canonicalCodexPath(configFile)
-	if err != nil {
-		return err
+	namespace := codexResolvedPath(configFile)
+	if args[0] == "bind" { // The others must work with the config gone.
+		if namespace, err = canonicalCodexPath(configFile); err != nil {
+			return err
+		}
 	}
 	now := nowTime().UTC()
 	var binding codexBinding
+	var c *client
 	if args[0] == "bind" {
 		ttl, err := codexBindDuration(o, "ttl", 24*time.Hour)
 		if err != nil {
@@ -248,7 +252,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		if err := a.sendAs(name, p); err != nil {
 			return err
 		}
-		c := newClient(p.Hub, p.Secret)
+		c = newClient(p.Hub, p.Secret)
 		c.allowHTTP = p.AllowInsecureHTTP || a.getenv(insecureEnv) == "1"
 		if label := a.operatorLabel(p); label != nil {
 			c.clientHeader = label.Header()
@@ -271,6 +275,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		}
 		binding = codexBinding{ConfigPath: config, Generation: hex.EncodeToString(generation[:]), Profile: name, As: a.as, Hub: normalizeHub(p.Hub), Caller: caller, CodexHome: home, ThreadID: thread, CreatedAt: now, ExpiresAt: now.Add(ttl), IdleDormantHours: idle.Hours(), Attended: o.has("attended")}
 	}
+	if args[0] == "unbind" && thread == "" && o.has("codex-home") {
+		return usageErr("codex unbind: --codex-home needs --thread <uuid>")
+	}
 	if args[0] == "unbind" && thread == "" && a.namedProfile() == "" {
 		return usageErr("codex unbind: pass --net <profile> or --thread <uuid>")
 	}
@@ -286,7 +293,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
-		unlock, err := lockPath(bindingLockContext, path+".lock")
+		unlock, err := lockCodexAuthority(bindingLockContext, path, lockPath)
 		if err != nil {
 			return err
 		}
@@ -318,11 +325,13 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			file.Bindings = []codexBinding{}
 		}
 	}
+	stored := slices.Clone(file.Bindings)
 	switch args[0] {
 	case "bindings":
 		type listedBinding struct {
 			codexBinding
-			State string `json:"state"`
+			State   string `json:"state"`
+			Problem string `json:"problem,omitempty"`
 		}
 		list := make([]listedBinding, 0, len(file.Bindings))
 		for _, b := range file.Bindings {
@@ -330,11 +339,12 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if !now.Before(b.ExpiresAt) {
 				state = "expired"
 			}
+			problem := codexRowHint(b, namespace, path)
 			// b is a presentation copy; inspection never rewrites stored rows.
 			if checkHubURL(b.Hub, a.getenv(insecureEnv) == "1") != nil {
 				b.Hub = "(unusable)"
 			}
-			list = append(list, listedBinding{b, state})
+			list = append(list, listedBinding{b, state, problem})
 		}
 		if a.json {
 			return a.emitValue(list)
@@ -344,49 +354,111 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if b.As != "" {
 				profile += "@" + b.As
 			}
-			fmt.Fprintf(a.stdout, "%s %s %s %s (expires %s)\n", profile, b.ThreadID, b.CodexHome, b.State, b.ExpiresAt.Format(time.RFC3339))
+			problem := ""
+			if b.Problem != "" {
+				problem = " cannot be used: " + b.Problem
+			}
+			fmt.Fprintf(a.stdout, "%s %s %s %s (expires %s)%s\n", profile, b.ThreadID, b.CodexHome, b.State, b.ExpiresAt.Format(time.RFC3339), problem)
 		}
 		return nil
 	case "unbind":
 		kept := make([]codexBinding, 0, len(file.Bindings))
+		noMatch := fmt.Sprintf("no Codex binding for thread %s in %s; see `vecnet codex bindings`", thread, namespace)
+		// Two rows can lead to one place by now. The one that has the path as it was
+		// given is meant then, and where a row leads counts only if there is none.
+		storedHome := func(home string) bool {
+			return slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
+		}
+		home := o.str("codex-home")
+		if !storedHome(home) { // A shell completes it with a slash at its end, for example.
+			if named := codexStoredName(home, storedHome); named != "" {
+				home = named
+			}
+		}
+		homeStored := storedHome(home)
+		storedConfig := func(config string, rows []codexBinding, profile, as string) bool {
+			return slices.ContainsFunc(rows, func(b codexBinding) bool { return b.ConfigPath == config && b.Profile == profile && b.As == as })
+		}
+		config := namespace
+		if given := codexStoredName(configFile, func(p string) bool { return storedConfig(p, file.Bindings, a.namedProfile(), a.as) }); given != "" {
+			config = given
+		}
+		configStored := storedConfig(config, file.Bindings, a.namedProfile(), a.as)
+		var leads []codexBinding // Removed, and their config can lead to another place.
 		for _, b := range file.Bindings {
-			remove := b.ConfigPath == namespace && b.Profile == a.namedProfile() && b.As == a.as
+			// The config that was bound can be a symlink by now, as dotfile managers make it.
+			mine := codexSamePath(b.ConfigPath, namespace)
+			remove := mine && b.Profile == a.namedProfile() && b.As == a.as && (b.ConfigPath == config || !configStored)
 			if thread != "" {
-				remove = b.ConfigPath == namespace && b.ThreadID == thread
-				if o.has("codex-home") {
-					home, e := canonicalCodexPath(o.str("codex-home"))
-					if e != nil {
-						return e
+				remove = b.ThreadID == thread && (!o.has("codex-home") || b.CodexHome == home || !homeStored && codexSamePath(b.CodexHome, home))
+				if remove && !mine {
+					// Another config's row, unless that config is gone and the row is named in full.
+					remove = o.has("codex-home") && codexConfigProblem(b) != ""
+					next := codexRowHint(b, namespace, path)
+					if next == "" {
+						next = "run this again with VECNET_CONFIG set to it"
 					}
-					remove = remove && home == b.CodexHome
+					noMatch = fmt.Sprintf("Codex thread %s is bound through another config, %s; %s", thread, b.ConfigPath, next)
 				}
 			}
 			if remove && codexHasPending(path, b) {
-				return usageErr("unresolved Codex send blocks unbind; recover its receipt first")
+				msg := "unresolved Codex send blocks unbind; recover its receipt first"
+				if problem := codexRowProblem(b); problem != "" {
+					inbox := "vecnet --net " + hookShellWord(b.Profile)
+					if b.As != "" {
+						inbox += " --as " + b.As
+					}
+					msg += ": " + problem + "; restore it, so that the delivery connector can do that. If it is gone for good, the binding stays, because nothing else shows whether Codex has the message: check it yourself with `" + inbox + " inbox`"
+				}
+				return usageErr(msg)
 			}
 			if remove {
-				if err := a.codexTransferClaims(b); err != nil {
+				err := a.codexTransferClaims(b)
+				if err != nil && !errors.Is(err, errCodexOtherState) {
 					return err
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
+				if filepath.IsAbs(b.ConfigPath) && err == nil { // Else that is the other profile's.
+					leads = append(leads, b)
+				}
 			}
 			if !remove {
 				kept = append(kept, b)
 			}
 		}
+		if thread != "" && len(kept) == len(file.Bindings) {
+			return usageErr(noMatch)
+		}
 		file.Bindings = kept
+		for _, b := range leads {
+			// A binding that stays there keeps its enrollment.
+			if config := codexResolvedPath(b.ConfigPath); !storedConfig(config, kept, b.Profile, b.As) {
+				optouts.disable(config, b.Profile, b.As)
+			}
+		}
 		if thread == "" && a.namedProfile() != "" {
-			optouts.disable(namespace, a.namedProfile(), a.as)
+			optouts.disable(config, a.namedProfile(), a.as)
+			// Automatic enrollment looks where the config leads.
+			if !storedConfig(namespace, kept, a.namedProfile(), a.as) {
+				optouts.disable(namespace, a.namedProfile(), a.as)
+			}
 		}
 	case "bind":
 		existing := -1
 		for i, b := range file.Bindings {
-			sameProfile := b.ConfigPath == binding.ConfigPath && b.Profile == binding.Profile && b.As == binding.As
-			if b.ConfigPath == "" && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("legacy binding has no config namespace; migrate it explicitly")
+			hint := codexRowHint(b, namespace, path)
+			if hint != "" {
+				hint = "; " + hint
 			}
-			if b.ConfigPath != binding.ConfigPath && filepath.Dir(b.ConfigPath) == filepath.Dir(binding.ConfigPath) && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("config files share delivery state; use distinct config directories")
+			sameProfile := b.ConfigPath == binding.ConfigPath && b.Profile == binding.Profile && b.As == binding.As
+			if !sameProfile && b.Profile == binding.Profile && b.As == binding.As {
+				// Its config is damaged, or became a symlink to the one in use.
+				if !filepath.IsAbs(b.ConfigPath) || codexSamePath(b.ConfigPath, binding.ConfigPath) {
+					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
+				}
+				if codexSamePath(filepath.Dir(b.ConfigPath), filepath.Dir(binding.ConfigPath)) {
+					return usageErr("config files share delivery state; use distinct config directories" + hint)
+				}
 			}
 			sameRecipient := normalizeHub(b.Hub) == binding.Hub && codexRecipient(b) == codexRecipient(binding)
 			if sameProfile {
@@ -410,10 +482,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 					continue
 				}
 				if b.ThreadID != thread {
-					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID)
+					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
 				}
 				if b.CodexHome != binding.CodexHome {
-					return usageErr("Codex home differs from binding; use an addressed handoff")
+					return usageErr("Codex home differs from binding; use an addressed handoff" + hint)
 				}
 				if !sameRecipient {
 					return usageErr("identity changed since bind; unbind and bind again")
@@ -422,10 +494,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				continue
 			}
 			if sameRecipient {
-				return usageErr("recipient already bound through profile " + b.Profile)
+				return usageErr("recipient already bound through profile " + b.Profile + hint)
 			}
-			if b.ThreadID == thread && b.CodexHome == binding.CodexHome {
-				return usageErr("already bound: Codex thread " + thread + " to " + b.Profile)
+			if b.ThreadID == thread && codexSamePath(b.CodexHome, binding.CodexHome) {
+				return usageErr("already bound: Codex thread " + thread + " to " + b.Profile + hint)
 			}
 		}
 		if o.has("expect-generation") && existing < 0 {
@@ -493,6 +565,11 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			file.Bindings = append(file.Bindings, binding)
 		}
 	}
+	if args[0] == "bind" && binding.Generation != "" && !slices.ContainsFunc(stored, func(b codexBinding) bool { return b.Generation == binding.Generation }) {
+		if err := a.codexStartCursor(c, binding, path, file.Bindings); err != nil {
+			return err
+		}
+	}
 	encoded, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
@@ -507,6 +584,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if err := writeCodexDurable(path, encoded); err != nil {
 		return err
 	}
+	sweepStateTemps(filepath.Dir(path), time.Now())
 	if args[0] == "unbind" {
 		fmt.Fprintln(a.stdout, "unbound Codex binding")
 		return nil
@@ -525,6 +603,47 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	return nil
 }
 
+// codexStartCursor marks where a new binding begins, so that a wake that comes
+// before the connector's first claim is delivered. What waited before that stays with
+// the hooks and the inbox. A cursor that an earlier binding left is kept. So are its
+// claims, if unbind could not reach this file: they go back to the replay queue.
+// The caller holds the lock of authority, which will hold rows.
+func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows []codexBinding) error {
+	path, err := a.codexOwnerStatePath(b)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	worker := *a
+	worker.ctx = ctx
+	return codexUpdateState(ctx, path, true, func(s *hookState) error {
+		s.bind(hookIdentity{Hub: b.Hub, As: b.As, Cred: hookCredential(c.secret), Caller: b.Caller})
+		codexHandBack(s, func(r claimRef) bool {
+			ended := codexBinding{Generation: r.Generation}
+			// Before v0.2.2 a claim had no generation, and nothing says whether it was sent.
+			return r.Generation != "" && !codexHasPending(authority, ended) &&
+				!slices.ContainsFunc(rows, func(row codexBinding) bool { return row.Generation == r.Generation })
+		})
+		if s.AppCursor != "" {
+			return nil
+		}
+		head, err := worker.poll(c, "head", 0)
+		if err != nil {
+			var he *hubError
+			if errors.As(err, &he) {
+				return err
+			}
+			return usageErr("cannot read the hub's event log, so nothing was bound; run the command again")
+		}
+		if head.NextCursor == "" {
+			return usageErr("the hub answered without a cursor, so nothing was bound; run the command again")
+		}
+		s.AppCursor = head.NextCursor
+		return nil
+	})
+}
+
 // Acting as a peer addresses that peer's inbox; the credential's principal is
 // retained separately for authentication and rotation checks.
 func codexRecipient(b codexBinding) string {
@@ -541,4 +660,27 @@ func isCodexEnvironment(getenv func(string) string) bool {
 		}
 	}
 	return false
+}
+
+// codexStoredName is how a given path is stored: as it was given, or with only its upper
+// directories resolved, as when HOME is a symlink. It is "" when no stored path is meant.
+func codexStoredName(path string, stored func(string) bool) string {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	if stored(path) {
+		return path
+	}
+	found := ""
+	for dir, tail := path, ""; ; dir, tail = filepath.Dir(dir), filepath.Join(filepath.Base(dir), tail) {
+		if resolved, err := platform.Canonical(dir); err == nil {
+			if p := filepath.Join(resolved, tail); stored(p) {
+				found = p // The last one resolved the least.
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return found
+		}
+	}
 }
