@@ -38,7 +38,7 @@ export interface SessionLane {
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
 /** An upload of a long turn text that fails after this time is not tried again. */
 const UPLOAD_RETRY_MS = 30_000;
-/** The reply waits this long for the upload at most, tries included. */
+/** The reply waits this long for the upload at most, tries included, once the text has its place. */
 const UPLOAD_LIMIT_MS = 60_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
@@ -322,7 +322,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     ledger.updateJob(jobId, { state: 'settling' });
     let result: SettleResult;
     try { result = handle ? await handle.settle(mode) : { workspaceKept: true }; }
-    catch (error) { if (cut) scheduleRecovery(); throw error; } // Input that waited behind the text is sent after all.
+    catch (error) {
+      if (cut && !store.get('cancel')) scheduleRecovery(); // Input that waited behind the text is sent after all.
+      throw error;
+    }
     let pushed = false;
     if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(ended)) pushed = (await deps.deliver(job(), result)).pushed;
     ledger.tx(() => {

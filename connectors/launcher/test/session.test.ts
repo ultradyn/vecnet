@@ -211,6 +211,14 @@ test('a settle that fails behind the end of a wait does not repeat the turn, and
   await s.emit(finished('next')); assert.equal(s.turns().length, 2); assert.equal(s.ledger.job('job_one')!.turns, 2);
   s.handle.settle = settle; await s.lane.settle('requested', 'settled'); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
 });
+test('a cancel whose settle fails behind the end of a wait sends none of the input that waited, and is tried again', async t => {
+  const s = await waitingUpload(t), settle = s.handle.settle.bind(s.handle); await s.emit(s.event('long'));
+  await s.lane.handleMessage(s.message('go on')); s.handle.settle = async () => { throw new Error('backend unreachable'); };
+  await s.lane.cancel('req'); assert.equal(s.turns().length, 1);
+  for (let n = 0; n < 3; n++) { s.clock.advance(4000); await tick(); }
+  assert.equal(s.sends.length, 0); s.handle.settle = settle; s.clock.advance(30_000); await tick();
+  assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0);
+});
 test('a turn that cannot be recorded when its long text gets its place gives the place back, and is tried again', async t => {
   const s = await waitingUpload(t), record = s.ledger.recordTurn, inputs = s.ledger.inputs; let fail = true;
   s.ledger.recordTurn = (...args) => { if (fail) throw new Error('disk full'); return record(...args); };
