@@ -144,7 +144,8 @@ test('wrapper script exports the stub env and disposable HOME, then execs agy ac
 test('findProcessesUnder finds a live child by environ marker and clears after exit', async () => {
   const marker = '/nonexistent-agy-smoke-proc-marker-' + randomUUID();
   assert.deepEqual(await findProcessesUnder(marker), []);
-  const child = spawn('/bin/sleep', ['8'], { env: { PATH: '/usr/bin:/bin', SMOKE_ROOT_MARKER: marker } });
+  // Killed below. It must outlive the scan, which takes many seconds on a busy host with thousands of processes.
+  const child = spawn('/bin/sleep', ['600'], { env: { PATH: '/usr/bin:/bin', SMOKE_ROOT_MARKER: marker } });
   const closed = new Promise(resolve => child.once('close', resolve));
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   try {
