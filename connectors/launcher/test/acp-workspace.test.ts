@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { chmod, mkdir, writeFile, readFile, rename, readdir, unlink } from 'node:fs/promises';
+import { chmod, mkdir, writeFile, readFile, rename, readdir, realpath, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -333,6 +333,7 @@ for (const mode of ['worktree', 'temp'] as const) for (const below of [[], ['ign
     // By hand, "removal_failed" would tell a person to delete what is left.
     f.ctx.store.set('session:vl-job_mount', JSON.stringify({ ...JSON.parse(f.ctx.store.get('session:vl-job_mount')!), removing: true }));
     assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), kept, 'also after a removal that failed');
+    if (mode === 'worktree') { mounts[0] = join(await realpath(join(f.repo, '.git', 'worktrees', 'job_mount')), 'data'); assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), kept, 'its own Git directory'); }
     mounts.pop(); assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
   });
 }

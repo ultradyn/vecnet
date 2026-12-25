@@ -304,6 +304,7 @@ test('cleanup keeps a workspace with a mount at or below it, and looks for one b
   for (const at of [ws,join(ws,'ignored','data')]) {
     mounts[0]=at; assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'}); assert.deepEqual([h.calls,touched(ws)],[[],[]]);
   }
+  mounts[0]=join(await realpath(join(h.repo,'.git','worktrees',h.spec.jobId)),'data'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'},'its own Git directory');
   mounts.pop(); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
 });
 

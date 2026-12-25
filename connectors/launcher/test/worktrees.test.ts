@@ -247,6 +247,15 @@ test('a mount is found through a link above the workspace, and a workspace that 
   assert.equal(await hasMount(join(f.dir, 'alias', 'job_one')), true); assert.equal(await hasMount(join(f.dir, 'jobs', 'job_two')), false);
 });
 
+test('a mount in the worktree\'s own Git directory, which the removal deletes too, keeps the workspace, and nothing looks into it before', async t => {
+  const f = await lab(t), own = join(f.repo, '.git', 'worktrees', 'job_one'), mounts = [own], touched = standInMounts(t, mounts);
+  for (const at of [own, join(own, 'data'), join(own, 'rebase-merge')]) {
+    mounts[0] = at; f.calls.length = 0; assert.equal(await f.check(), 'mounted_directory', at);
+    assert.deepEqual(touched(own), []); assert.ok(f.calls.every(call => call.argv.includes('rev-parse')), at); // The other commands look for a stopped rebase there.
+  }
+  for (const at of [join(f.repo, '.git', 'lfs'), join(f.repo, '.git', 'worktrees', 'job_one-side')]) { mounts[0] = at; assert.equal(await f.check(), undefined, at); }
+});
+
 test('without a list of mounts, a directory on another device keeps the workspace, and nothing is read in it', async t => {
   const f = await lab(t), data = join(f.job, 'ignored', 'data'); await mkdir(join(data, '.git'), { recursive: true }); await silent(f);
   const elsewhere = [data], touched = standInMounts(t, undefined, elsewhere);

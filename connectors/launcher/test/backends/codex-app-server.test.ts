@@ -3,7 +3,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import fsPromises, { chmod, mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import fsPromises, { chmod, mkdtemp, mkdir, readFile, realpath, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -283,6 +283,7 @@ for (const mode of ['worktree', 'temp'] as const) {
     for (const at of [path, join(path, '.git', 'data')]) {
       mounts[0] = at; assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'mounted_directory' }); assert.deepEqual([f.calls, touched(path)], [[], []]);
     }
+    if (mode === 'worktree') { mounts[0] = join(await realpath(join(f.repo, '.git', 'worktrees', 'job_mount')), 'data'); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'mounted_directory' }, 'its own Git directory'); }
     mounts.pop(); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
   });
 }

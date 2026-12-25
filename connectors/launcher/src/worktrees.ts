@@ -48,6 +48,9 @@ export function mountedIn(mountinfo: Buffer, path: string): boolean {
 export async function unsavedWork(ctx: PluginContext, workspace: string): Promise<string | undefined> {
   const git = cleanupGit(ctx, workspace);
   if (!await isTop(git, workspace)) return 'workspace_mismatch';
+  // The removal deletes the worktree's own Git directory too. Asked before hasChanges, because Git looks for a stopped rebase there,
+  // and not even SIGKILL ends it while a mount hangs.
+  if (await hasMount(resolve(workspace, await git(['rev-parse', '--git-dir'])))) return 'mounted_directory';
   if (await hasChanges(git, workspace)) return 'dirty_workspace';
   const common = relative(await realpath(workspace), await realpath(resolve(workspace, await git(['rev-parse', '--git-common-dir']))));
   if (common !== '..' && !common.startsWith('..' + sep) && !isAbsolute(common)) return 'nested_repository';
