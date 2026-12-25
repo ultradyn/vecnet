@@ -224,7 +224,8 @@ export default definePlugin<CodexConfig>({
       private pending = new Map<number | string, AbortController>();
       private subscribedTo?: CodexRpc;
       private verified = false;
-      private checking?: { on: CodexRpc; done: Promise<Obj> };
+      /** The last resume with its policy check, also when it has ended. */
+      private check?: { on: CodexRpc; done: Promise<Obj>; ended?: true };
       /** The files of each change that Codex announced, until its turn ends. Its
        * approval request does not name them, also not when it is replayed. */
       private changes = new Map<string, Obj[]>();
@@ -234,8 +235,8 @@ export default definePlugin<CodexConfig>({
       /** Subscribes on r, unless Codex already did at the start of the thread, and
        * checks the policy it reports. Meanwhile arriving requests wait for this. */
       subscribe(r: CodexRpc, started?: Obj): Promise<Obj> {
-        if (this.checking?.on === r) return this.checking.done;
-        const check = async () => {
+        if (this.check?.on === r && !this.check.ended) return this.check.done;
+        const run = async () => {
           this.verified = false;
           const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
           await validateEffective(this.o, result);
@@ -244,10 +245,10 @@ export default definePlugin<CodexConfig>({
           else if (!started) throw new CodexRpcError(-1, 'connection_closed', true);
           return obj(result.thread);
         };
-        const checking = this.checking = { on: r, done: check() };
-        const end = () => { if (this.checking === checking) this.checking = undefined; };
-        void checking.done.then(end, end);
-        return checking.done;
+        const check: NonNullable<NativeSession['check']> = this.check = { on: r, done: run() };
+        const end = () => { check.ended = true; };
+        void check.done.then(end, end);
+        return check.done;
       }
       async checkAttached() { if (!this.o.parked) await this.ensure(); }
       state(): SessionState { return this.current; }
@@ -318,9 +319,9 @@ export default definePlugin<CodexConfig>({
         const key = String(id); if (this.pending.has(id)) return;
         const controller = new AbortController(); this.pending.set(id, controller);
         try {
-          // Codex replays open requests right behind its resume reply. One that
-          // gets no answer, because that reply was lost, is replayed again.
-          if (!this.verified && await this.checking?.done.then(() => false, e => e instanceof CodexRpcError && e.ambiguous) || controller.signal.aborted) return;
+          // Codex replays open requests right behind its resume reply. When that
+          // reply was lost or late, give no answer: the next resume replays them.
+          if (!this.verified && await this.check?.done.then(() => false, e => e instanceof CodexRpcError && e.ambiguous) || controller.signal.aborted) return;
           if (!this.verified) { r.respond(id, method === 'item/tool/requestUserInput' ? { answers: {} } : { decision: 'decline' }); return; }
           if (method === 'item/tool/requestUserInput') {
             const questions = (Array.isArray(p.questions) ? p.questions : []).map((q: Obj) => ({ id: String(q.id), header: q.header, text: String(q.question ?? ''),

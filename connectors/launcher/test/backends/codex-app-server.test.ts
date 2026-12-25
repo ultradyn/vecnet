@@ -1615,6 +1615,20 @@ test('the files of a change are forgotten when its turn ends', { ...timeout, ski
   } finally { s.finish(); }
 });
 
+test('a request replayed behind a resume reply that came too late is not declined, and the next resume asks it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks), threadId = handle.ref.id;
+  const other = await backend.launch(f.spec('other'), f.hooks);
+  f.daemon.setReplayPending(true); f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection');
+  const resume = f.daemon.holdNextResponse('thread/resume'); t.mock.timers.enable({ apis: ['setTimeout'] });
+  const attached = assert.rejects(handle.activity(), /response_timeout/); await resume.received;
+  t.mock.timers.tick(15_000); await attached; t.mock.timers.reset();
+  const id = f.daemon.serverRequest('item/commandExecution/requestApproval', { threadId, command: 'git push' }); resume.release();
+  // The other session's answers come over the same connection, behind the request.
+  await other.activity(); assert.deepEqual(f.daemon.replies, []);
+  await handle.activity(); await until(() => f.daemon.replies.length > 0, 'the reply');
+  assert.deepEqual(f.daemon.replies, [{ id, result: { decision: 'accept' } }]); assert.equal(f.permissions.length, 1);
+});
+
 for (const outcome of ['policy refused', 'resume refused', 'connection closed'] as const) {
   test(`a request that waits for the policy check ends with it: ${outcome}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id;
