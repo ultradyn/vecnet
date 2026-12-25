@@ -65,8 +65,10 @@ A hub error during a claim, an identity check or a send never disables the bindi
 Neither does a damaged delivery-state file: `codex status` names it, waiting wakes are
 tried again every 15 seconds, and delivery starts afresh once you have moved the file to
 another directory. Messages from before that stay in the inbox. If no wake was waiting
-when you moved it, the first wake after that is not sent either: it only shows the
-connector where to start. Look for it in the inbox. Later wakes are delivered.
+when you moved it, wakes that arrive before the connector's next claim may not be sent
+either: that claim only shows it where to start. Look for them in the inbox, or run
+`codex unbind --thread UUID` and bind again right after moving the file. Later wakes are
+delivered.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status
 `watch_stopped`. It resumes within a minute after the config file changes or the

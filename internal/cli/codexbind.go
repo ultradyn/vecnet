@@ -361,17 +361,29 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	case "unbind":
 		kept := make([]codexBinding, 0, len(file.Bindings))
 		noMatch := fmt.Sprintf("no Codex binding for thread %s in %s; see `vecnet codex bindings`", thread, namespace)
-		home := o.str("codex-home")
 		// Two rows can lead to one place by now. The one that has the path as it was
 		// given is meant then, and where a row leads counts only if there is none.
-		homeStored := slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
-		configStored := slices.ContainsFunc(file.Bindings, func(b codexBinding) bool {
-			return b.ConfigPath == namespace && b.Profile == a.namedProfile() && b.As == a.as
-		})
+		storedHome := func(home string) bool {
+			return slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
+		}
+		home := o.str("codex-home")
+		if !storedHome(home) { // A shell completes it with a slash at its end.
+			home = filepath.Clean(home)
+		}
+		homeStored := storedHome(home)
+		storedConfig := func(config string, rows []codexBinding, profile, as string) bool {
+			return slices.ContainsFunc(rows, func(b codexBinding) bool { return b.ConfigPath == config && b.Profile == profile && b.As == as })
+		}
+		config := namespace
+		if given, err := filepath.Abs(configFile); err == nil && storedConfig(given, file.Bindings, a.namedProfile(), a.as) {
+			config = given
+		}
+		configStored := storedConfig(config, file.Bindings, a.namedProfile(), a.as)
+		var leads []codexBinding // Removed, and their config can lead to another place.
 		for _, b := range file.Bindings {
 			// The config that was bound can be a symlink by now, as dotfile managers make it.
 			mine := codexSamePath(b.ConfigPath, namespace)
-			remove := mine && b.Profile == a.namedProfile() && b.As == a.as && (b.ConfigPath == namespace || !configStored)
+			remove := mine && b.Profile == a.namedProfile() && b.As == a.as && (b.ConfigPath == config || !configStored)
 			if thread != "" {
 				remove = b.ThreadID == thread && (!o.has("codex-home") || b.CodexHome == home || !homeStored && codexSamePath(b.CodexHome, home))
 				if remove && !mine {
@@ -402,7 +414,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
 				if filepath.IsAbs(b.ConfigPath) && err == nil { // Else that is the other profile's.
-					optouts.disable(codexResolvedPath(b.ConfigPath), b.Profile, b.As)
+					leads = append(leads, b)
 				}
 			}
 			if !remove {
@@ -413,8 +425,14 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			return usageErr(noMatch)
 		}
 		file.Bindings = kept
+		for _, b := range leads {
+			// A binding that stays there keeps its enrollment.
+			if config := codexResolvedPath(b.ConfigPath); !storedConfig(config, kept, b.Profile, b.As) {
+				optouts.disable(config, b.Profile, b.As)
+			}
+		}
 		if thread == "" && a.namedProfile() != "" {
-			optouts.disable(namespace, a.namedProfile(), a.as)
+			optouts.disable(config, a.namedProfile(), a.as)
 		}
 	case "bind":
 		existing := -1
