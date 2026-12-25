@@ -112,7 +112,7 @@ messaging:
   codex bind [--thread UUID] [--codex-home DIR] [--ttl DUR] [--idle-dormant DUR] [--attended] [--renew]
        [--expect-generation GENERATION]; thread defaults to CODEX_THREAD_ID; handoff requires expected generation
        opt in to app-server delivery; ttl defaults to 24h (1h–168h); unattended needs -a never or auto reviewer
-  codex unbind [--thread UUID] | codex bindings [--json]
+  codex unbind [--thread UUID [--codex-home DIR]] | codex bindings [--json]
   launcher setup --project ALIAS --repo PATH --base-ref REF [--backend codex-app-server|acp] [--write] [--force]
        native: [--codex-home DIR] [--model M] [--effort E]; ACP: --acp-command PATH [--acp-arg ARG]… [--acp-provider claude] [--acp-mode default]
   launcher install [--source CHECKOUT] [--node PATH] [--vecnet-bin PATH] [--write] [--enable] [--start]

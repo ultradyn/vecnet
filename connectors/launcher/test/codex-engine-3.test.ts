@@ -294,6 +294,17 @@ test('hand2 identity refusal survives recreation and renewal until an explicit r
   assert.equal(h.plan.events.length, 1, 'fresh bind delivers the original queued wake');
 });
 
+test('a damaged state file delays a wake and never disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  h.plan.refused = 'state_damaged'; h.plan.retry = true; h.save(); await h.wake();
+  for (let i = 0; i < 4; i++) await h.tick(15_000);
+  assert.equal(h.sends().length, 0);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  h.plan.refused = ''; h.plan.retry = false; h.save();
+  for (let i = 0; i < 3 && !h.sends().length; i++) await h.tick(15_000);
+  assert.equal(h.sends().length, 1, 'the wake goes out once the file is out of the way');
+});
+
 test('a hub that cannot answer a claim is retried with backoff and never disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), claims = () => h.hooks().filter(r => r.argv.includes('--priorities')).length;
   h.plan.retry = true; h.save();

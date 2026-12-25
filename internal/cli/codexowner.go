@@ -44,14 +44,7 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	if err != nil {
 		return none, err
 	}
-	config, err = canonicalCodexPath(config)
-	if err != nil {
-		return none, err
-	}
-	home, err := canonicalCodexPath(o.str("codex-home"))
-	if err != nil {
-		return none, err
-	}
+	config = codexResolvedPath(config)
 	recipients, threads := map[string]bool{}, map[string]bool{}
 	var found *codexBinding
 	for _, b := range file.Bindings {
@@ -73,13 +66,51 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 		}
 	}
 	if found == nil {
+		for _, b := range file.Bindings {
+			if b.Generation == o.str("expect-generation") { // Its config now leads elsewhere.
+				if err := codexRowUsable(b, config, path); err != nil {
+					return none, err
+				}
+			}
+		}
 		return none, usageErr("Codex owner not registered")
 	}
 	b := *found
-	if b.ConfigPath != config || b.CodexHome != home || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
+	if b.ConfigPath != config || !codexSamePath(b.CodexHome, o.str("codex-home")) || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
 		return none, usageErr("Codex ownership changed or expired")
 	}
+	if err := codexRowUsable(b, config, path); err != nil {
+		return none, err
+	}
 	return b, nil
+}
+
+// codexEndedOwner is a binding that was removed or replaced, as its connector
+// recorded it. It owns nothing any more: the caller may only record a receipt
+// for the accepted claim that it left behind.
+func (a *app) codexEndedOwner(o opts) (codexBinding, error) {
+	var none codexBinding
+	if a.namedProfile() == "" || !codexThreadID.MatchString(o.str("thread")) || !codexGeneration.MatchString(o.str("expect-generation")) || !filepath.IsAbs(o.str("codex-home")) || !hookID.MatchString(o.str("expect-caller")) {
+		return none, usageErr("incomplete owner of an ended Codex binding")
+	}
+	path, err := codexBindingsPath(a.getenv)
+	if err != nil {
+		return none, err
+	}
+	file, err := readCodexAuthority(path)
+	if err != nil {
+		return none, err
+	}
+	for _, b := range file.Bindings {
+		if b.Generation == o.str("expect-generation") {
+			return none, usageErr("this Codex binding has not ended; settle without --ended")
+		}
+	}
+	config, err := configPath(a.getenv)
+	if err != nil {
+		return none, err
+	}
+	return codexBinding{ConfigPath: codexResolvedPath(config), Generation: o.str("expect-generation"), Profile: a.namedProfile(), As: a.as, Hub: normalizeHub(o.str("expect-hub")), Caller: o.str("expect-caller"), CodexHome: o.str("codex-home"), ThreadID: o.str("thread")}, nil
 }
 
 func (a *app) lockCodexOwner() (string, func(), error) {
@@ -102,7 +133,30 @@ type codexPendingSend struct {
 }
 
 func codexUpdateState(ctx context.Context, path string, allowMissing bool, fn func(*hookState) error) error {
-	return (stateFile{path}).updateMode(ctx, fn, true, allowMissing)
+	err := (stateFile{path}).updateMode(ctx, fn, true, allowMissing)
+	if err != nil {
+		if damage := codexStateDamage(path); damage != nil {
+			return damage
+		}
+	}
+	return err
+}
+
+// codexStateDamage names a delivery state file, or the session file beside it,
+// whose content a strict update refuses.
+func codexStateDamage(path string) error {
+	damaged := func(file string, into any) bool {
+		raw, err := platform.ReadFile(file)
+		// Missing is a fresh start, and other errors say nothing about the content.
+		return err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, into) != nil)
+	}
+	file := path
+	if !damaged(path, new(hookState)) {
+		if file = bindingPath(path); !damaged(file, new(hookBinding)) {
+			return nil
+		}
+	}
+	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost, but the first ones after that may wake nobody: look for them in the inbox)")
 }
 
 func sameCodexOwner(a, b codexBinding) bool {
@@ -120,11 +174,21 @@ func codexHasPending(path string, b codexBinding) bool {
 	return !errors.Is(err, os.ErrNotExist)
 }
 
+// errCodexOtherState says that the config of a binding is not where it was, and that the
+// state found there is another profile's. It can hold no claim of the binding.
+var errCodexOtherState = usageErr("the delivery state there belongs to another profile")
+
 // Under the authority lock, return definitely unsent work to the shared replay
 // queue before transferring ownership. Accepted and ambiguous sends stay shown.
 func (a *app) codexTransferClaims(b codexBinding) error {
+	if !filepath.IsAbs(b.ConfigPath) {
+		return nil // Nothing says where its state is, and the default config's is not its own.
+	}
 	path, err := a.codexOwnerStatePath(b)
 	if err != nil {
+		if codexConfigProblem(b) != "" {
+			return nil // Its state is out of reach too. codexStartCursor hands the claims back if it returns.
+		}
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -134,20 +198,29 @@ func (a *app) codexTransferClaims(b codexBinding) error {
 		// The hub may differ: a monitor moves the state with the hub, and the
 		// generation below still names exactly this binding's claims.
 		if s.Hub != "" && (s.Caller != b.Caller || s.As != b.As) {
+			if codexConfigProblem(b) != "" {
+				return errCodexOtherState
+			}
 			return usageErr("delivery state identity changed; explicit recovery required")
 		}
-		kept := make([]claimRef, 0, len(s.Claims))
-		for _, r := range s.Claims {
-			if r.Generation != b.Generation || r.Accepted {
-				kept = append(kept, r)
-				continue
-			}
-			s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool { return id == r.ID })
-			s.Replay = append(s.Replay, replayRef{ID: r.ID, After: r.After, Priority: r.Priority, Order: r.Order})
-		}
-		s.Claims = kept
+		codexHandBack(s, func(r claimRef) bool { return r.Generation == b.Generation })
 		return nil
 	})
+}
+
+// codexHandBack returns the ended claims that Codex did not accept to the replay
+// queue. The caller knows that none of them has an unresolved send.
+func codexHandBack(s *hookState, ended func(claimRef) bool) {
+	kept := make([]claimRef, 0, len(s.Claims))
+	for _, r := range s.Claims {
+		if r.Accepted || !ended(r) {
+			kept = append(kept, r)
+			continue
+		}
+		s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool { return id == r.ID })
+		s.Replay = append(s.Replay, replayRef{ID: r.ID, After: r.After, Priority: r.Priority, Order: r.Order})
+	}
+	s.Claims = kept
 }
 
 func (a *app) codexAcceptClaim(b codexBinding, nonce string) error {
@@ -192,16 +265,16 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 		return err
 	}
 	defer unlock()
+	if err := codexStateDamage(path); err != nil {
+		return err
+	}
 	raw, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	var s hookState
-	if validateCodexStateJSON(raw) != nil {
-		return usageErr("corrupt delivery state; explicit recovery required")
-	}
-	if json.Unmarshal(raw, &s) != nil {
-		return usageErr("corrupt delivery state; explicit recovery required")
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
 	}
 	if s.Hub != b.Hub || s.Caller != b.Caller || s.As != b.As {
 		return usageErr("delivery state belongs to another identity")
@@ -225,7 +298,7 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 // survives a lost response or connector crash; an ambiguous send blocks handoff
 // until exact-thread receipt recovery settles it. EOF is deliberately ambiguous.
 func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool) error {
-	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag})
+	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag, "unmarked": boolFlag, "ended": boolFlag})
 	if err != nil {
 		return err
 	}
@@ -239,6 +312,13 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 	if receipt && (!settle || o.str("outcome") != "accepted" || !o.has("receipt-key") || !o.has("delivery-ids")) {
 		return usageErr("receipt settlement requires accepted outcome, exact key and delivery set")
 	}
+	if o.has("unmarked") && !receipt {
+		return usageErr("--unmarked settles a claim that has no send mark by its receipt; pass --receipt-key and --delivery-ids")
+	}
+	ended := o.has("ended")
+	if ended && (!receipt || o.has("unmarked")) {
+		return usageErr("--ended settles an accepted send of a removed binding by its receipt; pass --receipt-key and --delivery-ids")
+	}
 	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 	defer cancel()
 	worker := *a
@@ -249,7 +329,11 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 		return err
 	}
 	defer unlock()
-	b, err := worker.codexOwner(o, nowTime(), settle)
+	owner := func() (codexBinding, error) { return worker.codexOwner(o, nowTime(), settle) }
+	if ended {
+		owner = func() (codexBinding, error) { return worker.codexEndedOwner(o) }
+	}
+	b, err := owner()
 	if err != nil {
 		return err
 	}
@@ -264,7 +348,7 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 	if normalizeHub(c.base) != b.Hub || caller != b.Caller {
 		return usageErr("Codex identity changed")
 	}
-	if _, err := worker.codexOwner(o, nowTime(), settle); err != nil {
+	if _, err := owner(); err != nil {
 		return err
 	}
 	pendingPath := codexPendingPath(path, b)
@@ -287,7 +371,10 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 			}
 		}
 		if receipt {
-			if err := worker.codexRecordReceipt(b, o.str("claim"), o.str("receipt-key"), o.str("delivery-ids"), missing); err != nil {
+			if err := worker.codexRecordReceipt(b, o.str("claim"), o.str("receipt-key"), o.str("delivery-ids"), missing && !o.has("unmarked")); err != nil {
+				if ended && errors.As(err, new(codexUnprovenReceipt)) {
+					return hookWrite(ctx, a.stdout, []byte("{\"unproven\":true}\n"))
+				}
 				return err
 			}
 		} else if o.str("outcome") == "accepted" {
