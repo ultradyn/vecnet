@@ -432,7 +432,8 @@ func (a *app) cmdHookInstall(args []string) error {
 		return err
 	}
 	if client == "agy" {
-		mcpPath := filepath.Join(filepath.Dir(path), "mcp_config.json")
+		dir, _ := filepath.Split(path) // filepath.Dir would take link/.. as text
+		mcpPath := dir + "mcp_config.json"
 		if err := a.installAgyHooks(path, mcpPath, agyRoot, agyUnknown, bin, profile, mcp, o); err != nil {
 			return err
 		}

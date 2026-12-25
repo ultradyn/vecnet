@@ -32,6 +32,10 @@ func hookStateName(kind, target string) string {
 // hookTarget resolves the links in path, also while the file or its directory is
 // missing: every spelling of one file must lead to one lock and one set of backups.
 func hookTarget(path string) (string, error) {
+	path, err := hookPathWithoutParents(path)
+	if err != nil {
+		return "", fmt.Errorf("hook install: cannot resolve %s: %w", path, err)
+	}
 	target, err := canonicalLocalSetupPath(path)
 	// Windows denies access to a file at the moment another process replaces it.
 	for wait := time.Millisecond; runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) && wait <= platform.BusyLimit/2; wait *= 2 {
@@ -47,6 +51,34 @@ func hookTarget(path string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("hook install: cannot resolve %s: %w", path, err)
+}
+
+// hookPathWithoutParents returns path without its .. elements. After a link, ..
+// leads out of the directory that the link names, which filepath.Clean and the
+// spelling of the working directory in $PWD do not know.
+func hookPathWithoutParents(path string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return path, nil // Windows itself takes .. as text
+	}
+	given := path
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return given, err
+		}
+		path = cwd + "/" + path
+	}
+	for {
+		i := strings.Index(path+"/", "/../")
+		if i < 0 {
+			return path, nil
+		}
+		before, err := canonicalLocalSetupPath(path[:i] + "/")
+		if err != nil {
+			return given, err
+		}
+		path = filepath.Dir(before) + path[i+len("/.."):]
+	}
 }
 
 func (a *app) hookStateHome() (string, error) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -183,5 +184,63 @@ func TestHookInstallWaitsForItsLock(t *testing.T) {
 				t.Fatalf("install did not wait: %v", err)
 			}
 		})
+	}
+}
+
+// The system follows a link before it goes up from it. Taken as text, link/..
+// is another directory.
+func TestHookInstallWritesTheFileThatThePathNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows itself takes .. as text")
+	}
+	for _, client := range []string{"claude", "agy", "codex"} {
+		for _, tc := range []struct{ name, start, settings, want string }{
+			{"up from a linked directory", "link", "../shared/hooks.json", "disk/shared/hooks.json"},
+			{"up from a link in the path", ".", "link/../shared/hooks.json", "disk/shared/hooks.json"},
+			{"absolute", ".", "/link/../shared/hooks.json", "disk/shared/hooks.json"},
+			{"twice", "link", "../../disk/project/../shared/hooks.json", "disk/shared/hooks.json"},
+			{"no link", "disk/project", "../shared/hooks.json", "disk/shared/hooks.json"},
+		} {
+			for _, existed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %s, existed %v", client, tc.name, existed), func(t *testing.T) {
+					home, dir := hookLockFixture(t)
+					for _, d := range []string{"disk/project", "disk/shared", "shared"} {
+						if err := cliFixtureMkdirAll(filepath.Join(dir, d), 0700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.Symlink("disk/project", filepath.Join(dir, "link")); err != nil {
+						t.Fatal(err)
+					}
+					want := filepath.Join(dir, tc.want)
+					if existed {
+						if err := cliFixtureWriteFile(want, []byte(`{"mine":{"enabled":true}}`), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					settings := tc.settings
+					if strings.HasPrefix(settings, "/") {
+						settings = dir + settings
+					}
+					t.Chdir(filepath.Join(dir, tc.start))
+					var more []string
+					if client == "agy" {
+						more = []string{"--mcp"}
+					}
+					if said, err := hookLockInstall(t.Context(), home, client, "p", settings, more...); err != nil {
+						t.Fatalf("%v\n%s", err, said)
+					}
+					if raw, err := os.ReadFile(want); err != nil || !strings.Contains(string(raw), "vecnet hook") || existed && !strings.Contains(string(raw), "mine") {
+						t.Errorf("no hooks in the named file: %s %v", raw, err)
+					}
+					if _, err := os.Stat(filepath.Join(filepath.Dir(want), "mcp_config.json")); client == "agy" && err != nil {
+						t.Errorf("no MCP server beside the named file: %v", err)
+					}
+					if entries, err := os.ReadDir(filepath.Join(dir, "shared")); err != nil || len(entries) != 0 {
+						t.Errorf("hooks went to another directory: %v %v", entries, err)
+					}
+				})
+			}
+		}
 	}
 }
