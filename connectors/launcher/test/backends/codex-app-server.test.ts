@@ -27,7 +27,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { until } from '../daemon-harness.ts';
+import { harness, launched, message, settle, until, REQUESTER } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -735,6 +735,41 @@ test('an input lost with the connection is delivered by the real lane, and the n
     assert.equal(f.methods('turn/start').length, 4);
   } finally { await lane.stop(); }
 });
+
+/** The whole daemon on the native backend: dispatcher, lane, outbox and hub. */
+async function daemonHarness(t: TestContext) {
+  const f = await fixture(t), h = await harness(t, { cfg: { backends: [{ id: 'codex-app-server', module: 'unused', config: {} }], projects: { repo: { repo_root: f.repo, base_ref: 'base' } },
+    policies: { default: { backends: ['codex-app-server'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+  f.ctx.now = () => new Date(h.clock.now()); f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  await h.restart({ backends: new Map([['codex-app-server', await f.create()]]) });
+  const job = await launched(h, { backend: 'codex-app-server', preset: 'inherited' });
+  const thread = [...f.daemon.threads.values()][0];
+  return { f, h, ...job, turns: thread.turns, idle: () => { thread.status = { type: 'idle' }; },
+    receipts: (id: string) => h.receipts().filter(r => r.delivery_id === id),
+    pass: (cond: () => boolean, what: string) => until(() => { h.clock.advance(5000); return cond(); }, what) };
+}
+for (const lost of ['before Codex took it', 'after Codex took it', 'without an answer on a live connection'] as const) {
+  test(`a message lost ${lost} gets one final receipt, and it is true`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h, turns } = s;
+    f.daemon.complete(turns[0].id, [final('initial')]); await until(() => h.replies(s.thread).length === 1, 'the first reply');
+    if (lost === 'without an answer on a live connection') f.daemon.nextResponse('turn/start', () => { turns.pop(); s.idle(); return {}; });
+    else f.daemon.failNext('turn/start', lost === 'before Codex took it' ? 'drop' : 'accept-drop');
+    const d = message(s.thread, REQUESTER, 'please continue'); await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'session lane operation failed'), 'the failed send'); await settle();
+    assert.deepEqual(s.receipts(d.delivery_id), []);
+    if (lost === 'without an answer on a live connection') {
+      await s.pass(() => s.receipts(d.delivery_id).length > 0, 'the receipt');
+      assert.equal(h.replies(s.thread).filter(r => /may not have reached the agent/.test(r.content.text)).length, 1); assert.equal(turns.length, 1);
+    } else {
+      await s.pass(() => turns.length === 2, 'the message'); f.daemon.complete(turns[1].id, [final('continued')]);
+      await s.pass(() => s.receipts(d.delivery_id).length > 0, 'the receipt');
+      assert.deepEqual(h.replies(s.thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
+    }
+    for (let i = 0; i < 20; i++) { h.clock.advance(5000); await settle(5); }
+    assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, ...(turns.length === 2 ? { state: 'processed' } : { state: 'failed', note: 'unconfirmed' }) }]);
+    assert.equal(turns.length, lost === 'without an answer on a live connection' ? 1 : 2);
+  });
+}
 
 test('definite initial rejection permits exactly one accepted retry after restart', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
