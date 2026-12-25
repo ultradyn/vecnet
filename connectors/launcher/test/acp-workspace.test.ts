@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { mkdir, writeFile, readFile, rename, readdir, unlink } from 'node:fs/promises';
+import { chmod, mkdir, writeFile, readFile, rename, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -181,6 +181,13 @@ for (const [name, reason, change] of [
     assert.equal(await f.there('job_keep'), true);
   });
 }
+
+test('cleanupWorkspace does not take a workspace that it cannot reach for a missing one', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false }, async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_closed', 'worktree'); await h.settle('requested');
+  await chmod(f.root, 0o600);
+  try { assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'workspace_unverifiable' }); } finally { await chmod(f.root, 0o700); }
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
+});
 
 // Without that proof the agent may still run in the workspace.
 for (const [name, state, removed] of [

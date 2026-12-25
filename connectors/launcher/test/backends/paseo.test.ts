@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -322,6 +322,13 @@ test('cleanup tells a workspace that could not be checked from one that is gone 
   const root=h.config.workspace_root; h.config.workspace_root=join(h.root,'gone'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); h.config.workspace_root=root; h.ctx.exec=exec;
   await h.git('-C',ws,'switch','--detach'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
   await h.git('worktree','remove','--force',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'missing_workspace_metadata'});
+});
+
+test('cleanup keeps a workspace while the list of worktrees cannot be read', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks); await h.ended();
+  const list=await h.git('-C',join(h.ws,h.spec.jobId),'rev-parse','--path-format=absolute','--git-path','..'); await chmod(list,0o300);
+  try { assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); } finally { await chmod(list,0o700); }
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
 });
 
 test('cleanup keeps, and the settle names, work that "git status" does not show', async t => {
