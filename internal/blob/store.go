@@ -63,6 +63,11 @@ type Store struct {
 	// mu serialises the filesystem halves of Put, GC and Purge so a dedupe
 	// can never keep a file that a concurrent GC or Purge is removing.
 	mu sync.Mutex
+
+	// orphanNext is the <aa>/<bb> directory where the next sweepOrphans goes
+	// on, "" for the first one.
+	orphanMu   sync.Mutex
+	orphanNext string
 }
 
 // ValidSHA reports whether sha is 64 lowercase hex characters. Every method
@@ -302,8 +307,8 @@ func (s *Store) Put(ctx context.Context, uploader string, r io.Reader, mediaType
 			return fmt.Errorf("blob: charge quota: %w", err)
 		}
 		// Place the bytes before commit: a crash after the rename leaves an
-		// orphan file a later Put of the same bytes reuses, never a row
-		// without bytes.
+		// orphan file, which a later Put of the same bytes reuses and GC
+		// removes in time, never a row without bytes.
 		return s.place(tmp, m.SHA256, &kept)
 	})
 	if err != nil {
@@ -402,7 +407,13 @@ func (s *Store) Pin(ctx context.Context, tx *sql.Tx, sha, msgID string) error {
 // UnreferencedGrace ago or whose TTL has passed: its row, then its file.
 // Purge tombstones are kept and also durably schedule disk removal. Retry
 // their filesystem deletion on every GC, independently of retained references.
+// It then removes some files that have no row; those are not in removed.
 func (s *Store) GC(ctx context.Context) (removed int, err error) {
+	removed, err = s.collect(ctx)
+	return removed, errors.Join(err, s.sweepOrphans(ctx))
+}
+
+func (s *Store) collect(ctx context.Context) (removed int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.Now()
@@ -468,6 +479,96 @@ func (s *Store) GC(ctx context.Context) (removed int, err error) {
 		}
 	}
 	return len(shas), cleanupErr
+}
+
+// orphanEntries is how many directories and files one sweepOrphans looks at.
+var orphanEntries = 5000
+
+// removeFile is os.Remove; a test watches the calls of removeOrphan.
+var removeFile = os.Remove
+
+// sweepOrphans removes files that have no row, which a stop between the commit
+// and the file removal of a GC, or between the rename and the commit of a Put,
+// leaves behind. It takes only files older than UnreferencedGrace and goes on
+// where the last call stopped.
+func (s *Store) sweepOrphans(ctx context.Context) error {
+	s.orphanMu.Lock()
+	defer s.orphanMu.Unlock()
+	root := filepath.Join(s.Root, "sha256")
+	outer, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Errorf("blob: gc files: %w", err)
+	}
+	var failed error
+	seen := 0
+	for _, aa := range outer {
+		if !aa.IsDir() || aa.Name() < filepath.Dir(s.orphanNext) {
+			continue
+		}
+		inner, err := os.ReadDir(filepath.Join(root, aa.Name()))
+		if err != nil {
+			failed = errors.Join(failed, fmt.Errorf("blob: gc files: %w", err))
+			continue
+		}
+		for _, bb := range inner {
+			dir := filepath.Join(aa.Name(), bb.Name())
+			if !bb.IsDir() || dir < s.orphanNext {
+				continue
+			}
+			if seen >= orphanEntries {
+				s.orphanNext = dir
+				return failed
+			}
+			files, err := os.ReadDir(filepath.Join(root, dir))
+			if err != nil {
+				failed = errors.Join(failed, fmt.Errorf("blob: gc files: %w", err))
+				continue
+			}
+			seen += 1 + len(files)
+			for _, f := range files {
+				if err := ctx.Err(); err != nil {
+					return errors.Join(failed, err)
+				}
+				sha := f.Name()
+				if !f.Type().IsRegular() || !ValidSHA(sha) || s.path(sha) != filepath.Join(root, dir, sha) {
+					continue
+				}
+				// The file system's time, not s.Now, which a test may set.
+				if info, err := f.Info(); err != nil || time.Since(info.ModTime()) < UnreferencedGrace {
+					continue
+				}
+				if has, err := s.hasRow(ctx, sha); err != nil {
+					return errors.Join(failed, err)
+				} else if !has {
+					failed = errors.Join(failed, s.removeOrphan(ctx, sha))
+				}
+			}
+		}
+	}
+	s.orphanNext = ""
+	return failed
+}
+
+// removeOrphan removes sha's file if it still has no row. An upload of the same
+// bytes keeps an old file and commits its row afterwards, all under mu.
+func (s *Store) removeOrphan(ctx context.Context, sha string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if has, err := s.hasRow(ctx, sha); err != nil || has {
+		return err
+	}
+	if err := removeFile(s.path(sha)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("blob: gc remove: %w", err)
+	}
+	return nil
+}
+
+// hasRow reports whether sha has a row, purged or not.
+func (s *Store) hasRow(ctx context.Context, sha string) (has bool, err error) {
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?)`, sha).Scan(&has); err != nil {
+		return false, fmt.Errorf("blob: gc lookup: %w", err)
+	}
+	return has, nil
 }
 
 // Purge removes sha's bytes and leaves a tombstone (purged_at), so later
