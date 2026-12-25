@@ -86,9 +86,9 @@ func TestEndLinkWritesWaitsForAuditRows(t *testing.T) {
 	}
 }
 
-// Rows that wait for the write lock use one connection at most. With one each,
-// three guesses during a long write used up the pool, and every read of the hub
-// waited with them.
+// Rows that wait for the write lock use no connection. With one each, three
+// guesses during a long write used up the pool, and every read of the hub waited
+// with them.
 func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 	env := testhub.Start(t)
 	defer holdWriter(t, env)()
@@ -98,8 +98,8 @@ func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 		}
 	}
 	for range 50 { // the writers start in their own time
-		if n := env.Hub.DB.Stats().InUse; n > 2 {
-			t.Fatalf("%d connections in use, want the held one and one writer", n)
+		if n := env.Hub.DB.Stats().InUse; n > 1 {
+			t.Fatalf("%d connections in use, want the held one", n)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -224,7 +224,7 @@ func TestRefusedLinkCodesLeaveTheLastConnection(t *testing.T) {
 	}
 }
 
-// A held write lock cannot keep a stopping hub: a row waits for it for 5 s.
+// A held write lock cannot keep a stopping hub: a row waits for it for 10 s.
 func TestEndLinkWritesEndsAtItsDeadline(t *testing.T) {
 	env := testhub.Start(t)
 	defer holdWriter(t, env)()

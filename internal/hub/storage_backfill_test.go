@@ -572,6 +572,26 @@ func TestBackfillCapacityWALLocksAndFull(t *testing.T) {
 			t.Fatalf("lock pressure: %+v", p)
 		}
 	})
+	t.Run("a_write_has_the_turn", func(t *testing.T) {
+		env, _ := backfillEnv(t)
+		end, ok := env.Hub.DB.TryWrite() // it does not have SQLite's lock yet
+		if !ok {
+			t.Fatal("the turn is taken")
+		}
+		p := slice(t, env.Hub, hub.BackfillLimits{})
+		if p.PausedReason != "lock_pressure" || p.Processed != 0 {
+			t.Errorf("beside a write: %+v", p)
+		}
+		end()
+		if p := slice(t, env.Hub, hub.BackfillLimits{}); p.PausedReason != "" || p.Processed == 0 {
+			t.Errorf("alone: %+v", p)
+		}
+		if end, ok := env.Hub.DB.TryWrite(); !ok {
+			t.Error("the slice kept the turn")
+		} else {
+			end()
+		}
+	})
 	t.Run("sqlite_full", func(t *testing.T) {
 		env, _ := backfillEnv(t)
 		h := env.Hub

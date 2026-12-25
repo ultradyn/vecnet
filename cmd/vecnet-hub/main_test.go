@@ -508,8 +508,8 @@ func TestShutdownWritesRefusedLinkCodes(t *testing.T) {
 			t.Fatal("a wrong link code was accepted")
 		}
 	}
-	// By now a row that waits looks at the lock only every 100 ms. The lock is
-	// free when the stop begins, and everything else in it takes a few ms, so
+	// By now a row that waits looks at the lock only every 100 ms, as SQLite's
+	// busy handler does. The lock is free when the stop begins, and everything else in it takes a few ms, so
 	// a stop that forgets the rows closes the store before they are written.
 	time.Sleep(500 * time.Millisecond)
 	// The client can have dialled a connection it never used. Shutdown would

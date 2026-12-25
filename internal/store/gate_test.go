@@ -324,6 +324,67 @@ func TestTryWriteYieldsToEveryWrite(t *testing.T) {
 	}
 }
 
+// Reclaiming pages yields to a write that has the turn or waits for it, also
+// before that write has SQLite's lock. Writes that come meanwhile wait for their
+// turn like for any other write.
+func TestMaintainTakesTurnsWithWrites(t *testing.T) {
+	db, _ := gateDB(t)
+	freed := func() {
+		t.Helper()
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS big(body BLOB); INSERT INTO big VALUES (zeroblob(1000000)); DELETE FROM big`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freed()
+	opts := MaintenanceOptions{ReclaimPages: 8, Target: time.Minute, AvailableBytes: func(context.Context) (int64, error) { return 1 << 40, nil }}
+	end, ok := db.TryWrite()
+	if !ok {
+		t.Fatal("the turn is taken")
+	}
+	r, err := db.Maintain(t.Context(), opts)
+	if err != nil || r.PausedReason != "lock_pressure" || r.ReclaimedPages != 0 {
+		t.Errorf("beside a write: %+v, %v", r, err)
+	}
+	end()
+
+	probes := 0
+	written := make(chan error, 1)
+	opts.AvailableBytes = func(context.Context) (int64, error) {
+		if probes++; probes == 2 { // the first inside the transaction
+			go func() { written <- db.SetMeta(context.Background(), "k", "v") }()
+			waitWaiting(t, db, 1)
+			if n := db.Stats().InUse; n != 1 {
+				t.Errorf("%d connections in use, want maintenance's own", n)
+			}
+		}
+		return 1 << 40, nil
+	}
+	if r, err = db.Maintain(t.Context(), opts); err != nil || r.PausedReason != "" || r.ReclaimedPages == 0 {
+		t.Errorf("alone: %+v, %v", r, err)
+	}
+	if err := <-written; err != nil {
+		t.Error(err)
+	}
+
+	// A failed slice gives the turn back too.
+	freed()
+	probes = 0
+	opts.AvailableBytes = func(context.Context) (int64, error) {
+		if probes++; probes == 2 {
+			return 0, errors.New("no answer")
+		}
+		return 1 << 40, nil
+	}
+	if r, err := db.Maintain(t.Context(), opts); err == nil {
+		t.Errorf("with a failing probe: %+v", r)
+	}
+	if end, ok := db.TryWrite(); !ok {
+		t.Error("a failed slice kept the turn")
+	} else {
+		end()
+	}
+}
+
 // The end of a stop tells by this whether a write waits for another process.
 func TestSinceWriteKnowsWhoseWriteItIs(t *testing.T) {
 	db, path := gateDB(t)

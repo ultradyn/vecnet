@@ -285,6 +285,12 @@ func (h *Hub) BackfillDeliverySlice(ctx context.Context, limits BackfillLimits) 
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
+	end, ok := h.DB.TryWrite()
+	if !ok {
+		out.PausedReason = "lock_pressure"
+		return out, nil
+	}
+	defer end() // after the rollback below
 	start := h.Now()
 	// Run after commit/rollback, including the checkpoint write and commit work.
 	defer func() { out.LastSliceNanos = h.Now().Sub(start).Nanoseconds() }()

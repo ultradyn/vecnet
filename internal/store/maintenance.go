@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -178,6 +179,14 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 		// Transactional probes are only for budgeting. Publish After once
 		// reclaim commits and a complete post-transaction sample is available.
 		r.After = StorageStats{}
+		// Every write of the hub goes before a slice of maintenance.
+		end, ok := db.TryWrite()
+		if !ok {
+			r.PausedReason = "lock_pressure"
+			return r, nil
+		}
+		end = sync.OnceFunc(end)
+		defer end() // after the rollback below
 		// Pin the writer lock across page accounting and reclaim. Concurrent
 		// sends cannot grow the file between the budget check and vacuum.
 		if _, err = c.ExecContext(slice, "BEGIN IMMEDIATE"); err != nil {
@@ -262,6 +271,7 @@ func (db *DB) Maintain(ctx context.Context, o MaintenanceOptions) (r Maintenance
 			return r, err
 		}
 		active = false
+		end()
 		r.ReclaimedPages = max(int64(0), vacuumStart-vacuumEnd)
 	}
 	if err = checkpoint(); err != nil {
