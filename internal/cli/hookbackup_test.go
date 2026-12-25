@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -459,5 +460,28 @@ func TestCodexHookBackupLeftoverIsRemoved(t *testing.T) {
 	}
 	if _, _, err := migrationRun(t, "--settings", path, "--write", "--bin", "/opt/3/vecnet"); err == nil || !strings.Contains(err.Error(), "no backup") {
 		t.Errorf("backup written under another name: %v", err)
+	}
+}
+
+func TestHookInstallNeedsAWritableHome(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that refuses new files")
+	}
+	for _, client := range []string{"claude", "agy", "codex"} {
+		t.Run(client, func(t *testing.T) {
+			home, dir := hookLockFixture(t)
+			path := filepath.Join(dir, "hooks.json")
+			if err := os.Chmod(home, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(home, 0700) })
+			_, err := hookLockInstall(t.Context(), home, client, "p", path)
+			if err == nil || !strings.Contains(err.Error(), "set HOME") || !strings.Contains(err.Error(), "write") {
+				t.Errorf("the refusal does not say what to do: %v", err)
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+				t.Errorf("refused write created %v", entries)
+			}
+		})
 	}
 }

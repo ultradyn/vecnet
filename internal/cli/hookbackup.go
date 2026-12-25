@@ -113,14 +113,19 @@ func (a *app) lockHookTarget(target string) (func(), error) {
 	}
 	dir := filepath.Join(home, ".local", "state", "vecnet", "projects")
 	if err := platform.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("hook install: cannot create the lock for %s: %w", target, err)
+		return nil, fmt.Errorf("hook install: cannot create the lock for %s: %w; %s", target, err, hookHomeAdvice)
 	}
 	unlock, err := lockPath(a.localRegistryContext(), filepath.Join(dir, hookStateName("target", target)+".lock"))
-	if err != nil {
+	if errors.Is(err, errStateBusy) {
 		return nil, fmt.Errorf("hook install: cannot lock %s: %w", target, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hook install: cannot lock %s: %w; %s", target, err, hookHomeAdvice)
 	}
 	return unlock, nil
 }
+
+const hookHomeAdvice = "vecnet keeps this lock in ~/.local/state/vecnet and must be able to write there; correct that, or set HOME to a directory that you can write to for this command"
 
 // lockCodexTarget also takes the lock beside the target, the only one that vecnet
 // up to 0.2.8 knows. Taking it second leaves at most one process of this version
