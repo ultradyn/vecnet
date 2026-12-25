@@ -23,6 +23,10 @@ export function chip(health) {
   return { label: health ? String(health) : 'unknown', tone: 'neutral' };
 }
 
+// mayPush: events may still go out through s. A state this client does not know
+// counts, so that no page says that they wait when they do not.
+export const mayPush = s => !/^(unverified|expired|paused_\w+)$/.test(s.health);
+
 // Keep known problems first without mutating the shared subscription snapshot.
 // Future health states stay neutral, as they do in chip().
 export function subscriptionItems(list, peerId) {
