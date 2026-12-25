@@ -602,6 +602,71 @@ test('a large image has the time a slow line needs, and drawing it does not coun
   assert.equal(api.calls.length, 1);
 });
 
+// slowLine is a hub whose images are all of one size, on a line that the fetches
+// under way share. second() is what it carries in one, at rate KiB.
+function slowLine(size, rate) {
+  const live = new Set(), api = { calls: 0 };
+  api.blob = (s, id, { signal }) => new Promise((resolve, reject) => {
+    const f = { left: size, resolve };
+    api.calls++;
+    live.add(f);
+    signal.addEventListener('abort', () => { live.delete(f); reject(lost(0)); });
+  });
+  api.second = () => {
+    const share = rate * 1024 / live.size;
+    for (const f of [...live]) if ((f.left -= share) <= 0) { live.delete(f); f.resolve(new Blob(['png'], { type: 'image/png' })); }
+  };
+  return api;
+}
+
+for (const [rate, fetches] of [[32, 4], [16, 8], [8, 12]]) {
+  test('four images of 1 MiB that share a line of ' + rate + ' KiB/s arrive, in ' + fetches + ' fetches', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const api = slowLine(MiB, rate), near = ['a', 'b', 'c', 'd'].map(c => [att(c, { size: MiB })]);
+    const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small() });
+    made.push(cache);
+    cache.request(near);
+    const missing = () => near.filter(([a]) => cache.state(a).state !== 'ok').length;
+    for (let s = 0; s < 1800 && missing(); s++) {
+      api.second();
+      await settle();
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.equal(missing(), 0, 'images still missing after 30 minutes');
+    assert.equal(api.calls, fetches);
+  });
+}
+
+test('failures while the hub was away do not lengthen the time a stuck fetch has', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, ask } = setup();
+  ask(att('a'));
+  for (let i = 0; i < 12; i++) {
+    api.fail(sha('a'), lost(503));
+    await settle();
+    t.mock.timers.tick(60000);
+  }
+  assert.equal(api.calls.length, 13);
+  t.mock.timers.tick(31000);
+  await settle();
+  t.mock.timers.tick(60000);
+  assert.equal(api.calls.length, 14);
+});
+
+test('a fetch that never ends holds its slot for an hour at most, however often it is made', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, ask } = setup();
+  ask(att('a', { size: THUMB_MAX }));
+  for (let i = 1; i < 6; i++) {
+    assert.equal(api.calls.length, i);
+    t.mock.timers.tick(3600000);
+    await settle();
+    t.mock.timers.tick(60000);
+  }
+  assert.equal(api.calls.length, 6);
+});
+
 test('onReady names the image that changed', async () => {
   const api = fakeApi(), seen = [];
   const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small(), onReady: sha => seen.push(sha) });

@@ -13,9 +13,10 @@ export const THUMB_MAX = 10 << 20;
 export const SVG_MAX = 2 << 20;
 const SVG_TYPE = 'image/svg+xml';
 const PARALLEL = 4;
-// A fetch that never ends would hold one of those for good. A large image gets the
-// time it needs at 32 KiB a second, and the next tries up to four times that.
-const limit = (size, tries) => (30000 + size / 32.768) * Math.min(4, tries + 1);
+// A fetch that never ends would hold one of those for good. Each gets the time it
+// needs when all of them share a line of 32 KiB a second, and twice as long after
+// each try that ran out of it (late), up to an hour.
+const limit = (size, late) => Math.min(3600000, (30000 + PARALLEL * size / 32.768) * 2 ** late);
 
 const SHA = /^[0-9a-f]{64}$/;
 const essence = t => String(t || '').split(';')[0].trim().toLowerCase();
@@ -48,7 +49,7 @@ export function eligible(att, hosted) {
 // rasterize turns an SVG and shrink any raster image into PNG bytes. full() is
 // a URL of the image as it came (an SVG's raster), until drop() revokes it.
 export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => {} }) {
-  const entries = new Map(); // sha256 -> { state, url, blob, busy, tries, timer, abort }
+  const entries = new Map(); // sha256 -> { state, url, blob, busy, tries, late, timer, abort }
   const fulls = new Set();
   const stats = { fetches: 0, created: 0, revoked: 0 };
   let dead = false, near = [], running = 0;
@@ -64,7 +65,7 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
   function fetchOne(sha, svg, size, e) {
     const was = e.state, ctl = new AbortController(), ended = () => { clearTimeout(e.timer); e.timer = 0; };
     e.abort = () => ctl.abort();
-    e.timer = setTimeout(e.abort, limit(size, e.tries));
+    e.timer = setTimeout(() => { e.late++; ctl.abort(); }, limit(size, e.late));
     e.busy = true;
     running++;
     stats.fetches++;
@@ -119,7 +120,7 @@ export function createThumbCache({ api, URL, rasterize, shrink, onReady = () => 
       if (dead || running >= PARALLEL) return;
       if (!eligible(att, hosted)) continue;
       let e = entries.get(att.sha256);
-      if (!e) entries.set(att.sha256, e = { state: 'loading', url: null, blob: null, busy: false, tries: 0, timer: 0, abort: null });
+      if (!e) entries.set(att.sha256, e = { state: 'loading', url: null, blob: null, busy: false, tries: 0, late: 0, timer: 0, abort: null });
       if (!e.busy && !e.timer && (e.state === 'loading' || e.state === 'retry')) fetchOne(att.sha256, essence(att.media_type) === SVG_TYPE, att.size, e);
     }
   }
