@@ -387,7 +387,13 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 		s.initialize(w, r, req, p)
 		return
 	case "server/discover":
-		if hv == "" || hv != metaVersion(req) {
+		mv := metaVersion(req)
+		if hv != "" && mv == "" {
+			writeRPCStatus(w, http.StatusBadRequest, req.ID, &RPCError{Code: ErrInvalidParams,
+				Message: "server/discover needs the protocol version in params._meta[\"" + metaVersionKeys[0] + "\"]"})
+			return
+		}
+		if hv == "" || hv != mv {
 			refuseHeaderMismatch(w, req)
 			return
 		}

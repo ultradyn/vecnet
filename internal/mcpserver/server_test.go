@@ -707,6 +707,19 @@ func TestHeaderVersionMismatch400(t *testing.T) {
 	resp, out := do(t, env, call{secret: secret, headers: h, body: discover(7, "protocolVersion", mcpserver.ProtoCurrent)})
 	wantRefused(t, resp, out, -32020)
 
+	// Without a revision in the body it is the body that is wrong, not the header.
+	for _, params := range []any{nil, map[string]any{}, map[string]any{"_meta": map[string]any{}},
+		map[string]any{"_meta": map[string]any{"protocolVersion": 20260728}}} {
+		req := map[string]any{"jsonrpc": "2.0", "id": 7, "method": "server/discover"}
+		if params != nil {
+			req["params"] = params
+		}
+		resp, out := do(t, env, call{secret: secret, headers: modern(), body: req})
+		if r := wantRefused(t, resp, out, mcpserver.ErrInvalidParams); !strings.Contains(r.Error.Message, "io.modelcontextprotocol/protocolVersion") {
+			t.Errorf("message %q does not name the missing field", r.Error.Message)
+		}
+	}
+
 	// On a session only the header counts, against the session's revision.
 	ping := discover(7, "protocolVersion", unknown)
 	ping["method"] = "ping"
