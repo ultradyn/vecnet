@@ -1196,16 +1196,18 @@ func TestStopStoresEveryOutcome(t *testing.T) {
 // stored is reported and left as it was, and the rest are kept.
 func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 	f := setup(t, always(http.StatusOK))
-	for range 8 {
+	for range 9 {
 		f.wake()
 	}
 	due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
-	if err != nil || len(due) != 8 {
-		t.Fatalf("claimed %d, %v; want 8", len(due), err)
+	if err != nil || len(due) != 9 {
+		t.Fatalf("claimed %d, %v; want 9", len(due), err)
 	}
-	bad := due[3].DeliveryID
+	f.exec(`UPDATE deliveries SET dispatching = 1`)
+	bad := due[4].DeliveryID
 	before := f.row(bad)
-	f.exec(`CREATE TRIGGER refuse BEFORE UPDATE ON deliveries WHEN NEW.dly_id = '` + bad + `' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	// The receipt is written last, so the delivery has to be put back too.
+	f.exec(`CREATE TRIGGER refuse BEFORE INSERT ON events WHEN NEW.type = 'receipt' AND json_extract(NEW.data, '$.delivery_id') = '` + bad + `' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
 	if err != nil {
 		t.Fatal(err)
@@ -1217,10 +1219,13 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, d := range due {
 		wg.Go(func() {
-			if i%2 == 0 {
+			switch i % 3 {
+			case 0:
 				errs[i] = f.env.Hub.RequeueCutShort(ctx, d, f.env.Now.Now())
-			} else {
+			case 1:
 				errs[i] = f.env.Hub.PushResult(ctx, d, http.StatusOK, 0, nil, f.env.Now.Now())
+			case 2:
+				errs[i] = f.env.Hub.EndDispatch(ctx, d.DeliveryID, false)
 			}
 		})
 	}
@@ -1231,6 +1236,10 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 	wg.Wait()
 	for i, d := range due {
 		got := f.row(d.DeliveryID)
+		var claims int
+		if err := f.env.Hub.DB.QueryRow(`SELECT dispatching FROM deliveries WHERE dly_id = ?`, d.DeliveryID).Scan(&claims); err != nil {
+			t.Fatal(err)
+		}
 		switch {
 		case d.DeliveryID == bad:
 			if errs[i] == nil || !reflect.DeepEqual(got, before) {
@@ -1241,8 +1250,8 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 			}
 		case errs[i] != nil:
 			t.Errorf("outcome %d: %v", i, errs[i])
-		case i%2 == 0 && got.State != "queued", i%2 == 1 && got.State != "accepted":
-			t.Errorf("outcome %d left %+v", i, got)
+		case i%3 == 0 && got.State != "queued", i%3 == 1 && got.State != "accepted", i%3 == 2 && claims != 0:
+			t.Errorf("outcome %d left %+v with %d dispatch claims", i, got, claims)
 		}
 	}
 }

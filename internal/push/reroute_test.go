@@ -214,6 +214,11 @@ func TestMovedPeerTakesItsDeliveriesAlong(t *testing.T) {
 // A delivery stamped with the principal's route before the peer had its own
 // moves to the peer's.
 func TestMovedPeerKeepsItsOwnRoute(t *testing.T) {
+	t.Run("verified", func(t *testing.T) { testMovedPeerKeepsItsOwnRoute(t, true) })
+	t.Run("not verified", func(t *testing.T) { testMovedPeerKeepsItsOwnRoute(t, false) })
+}
+
+func testMovedPeerKeepsItsOwnRoute(t *testing.T, verified bool) {
 	f := setup(t, nil)
 	oldPrn, _ := f.env.NewPrincipal("old")
 	newPrn, _ := f.env.NewPrincipal("new")
@@ -225,6 +230,9 @@ func TestMovedPeerKeepsItsOwnRoute(t *testing.T) {
 	late := f.wake()
 	const backoff = "2099-01-01T00:00:00.000Z"
 	f.exec(`UPDATE deliveries SET next_attempt_at = ? WHERE dly_id = ?`, backoff, late)
+	if !verified {
+		f.exec(`UPDATE routes SET verified_at = NULL WHERE route_id = ?`, own)
+	}
 
 	f.move(f.b, newPrn)
 	for _, dly := range []string{early, late} {
@@ -236,8 +244,12 @@ func TestMovedPeerKeepsItsOwnRoute(t *testing.T) {
 		t.Errorf("the move ended a backoff against the peer's own route: %+v", r)
 	}
 	f.step()
-	if n := len(ownRcv.Hits()); n != 1 {
-		t.Errorf("the peer's own receiver got %d pushes, want 1", n)
+	want := 1
+	if !verified {
+		want = 0
+	}
+	if n := len(ownRcv.Hits()); n != want {
+		t.Errorf("the peer's own receiver got %d pushes, want %d", n, want)
 	}
 }
 
