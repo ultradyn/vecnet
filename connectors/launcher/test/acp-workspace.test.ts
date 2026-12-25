@@ -194,6 +194,17 @@ test('cleanupWorkspace removes a clean sparse worktree, whose absent files carry
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
 });
 
+test('cleanupWorkspace runs no program that the repository names for the file monitor, and no hook', async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_monitor', 'worktree'), path = join(f.root, 'job_monitor'), ran = async () => (await readdir(f.dir)).includes('monitor-ran');
+  await h.settle('requested');
+  await f.git(f.repo, 'config', 'core.fsmonitor', 'echo >>../../monitor-ran; :');
+  await f.git(path, 'status'); assert.equal(await ran(), true, 'Git runs it by itself'); await unlink(join(f.dir, 'monitor-ran'));
+  const exec = f.ctx.exec, calls: string[][] = []; f.ctx.exec = (argv, opts) => { calls.push(argv); return exec(argv, opts); };
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
+  assert.equal(await ran(), false);
+  assert.deepEqual(calls.filter(argv => !argv.includes('core.hooksPath=/dev/null')), []);
+});
+
 test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {
   const f = await cleanupLab(t);
   const project = await f.launch('job_root', 'project-root'), tree = await f.launch('job_tree', 'worktree'), full = await f.launch('job_full', 'temp'), empty = await f.launch('job_empty', 'temp');

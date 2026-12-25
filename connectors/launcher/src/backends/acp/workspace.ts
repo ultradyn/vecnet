@@ -83,16 +83,19 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     try { await rmdir(ws.path); return { removed: true }; }
     catch (error) { return kept(['ENOTEMPTY', 'EEXIST'].includes(String((error as NodeJS.ErrnoException).code)) ? 'temp_workspace_not_empty' : 'workspace_unverifiable'); }
   }
-  if (!ws.repo || !ws.branch) return kept('missing_workspace_metadata');
+  const { repo, branch } = ws;
+  if (!repo || !branch) return kept('missing_workspace_metadata');
+  // The agent could write the repository's configuration: run no hook and no file monitor that it names. Git has no such switch for a clean filter.
+  const run = (args: string[]) => git(ctx, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args]);
   try {
-    if (resolve(await git(ctx, ['-C', ws.path, 'rev-parse', '--show-toplevel'])) !== ws.path) return kept('workspace_mismatch');
-    if (await git(ctx, ['-C', ws.path, 'branch', '--show-current']) !== ws.branch) return kept('branch_mismatch');
-    await git(ctx, ['-C', ws.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + ws.branch]);
+    if (resolve(await run(['-C', ws.path, 'rev-parse', '--show-toplevel'])) !== ws.path) return kept('workspace_mismatch');
+    if (await run(['-C', ws.path, 'branch', '--show-current']) !== branch) return kept('branch_mismatch');
+    await run(['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch]);
     // Both options override Git configuration that hides files; "worktree remove" checks again, but follows that configuration.
-    if (await git(ctx, ['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
-    if (await hidesFiles(args => git(ctx, args), ws.path)) return kept('files_hidden_from_status');
-    if (await hasNestedWorktree(args => git(ctx, args), ws.repo, ws.path)) return kept('nested_worktree');
-    await git(ctx, ['-C', ws.repo, 'worktree', 'remove', '--', ws.path]);
+    if (await run(['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
+    if (await hidesFiles(run, ws.path)) return kept('files_hidden_from_status');
+    if (await hasNestedWorktree(run, repo, ws.path)) return kept('nested_worktree');
+    await run(['-C', repo, 'worktree', 'remove', '--', ws.path]);
     return { removed: true };
   } catch { return kept('workspace_unverifiable'); }
 }
