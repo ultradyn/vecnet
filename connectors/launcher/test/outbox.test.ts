@@ -113,8 +113,8 @@ test('stale sequence recovery preserves queued status order without colliding wi
 test('a deferred head survives reopening and prevents ready rows from overtaking it', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vl-deferred-'));
   const path = join(dir, 'ledger.db'), clock = fakeClock(); let l = openLedger(path, clock); t.after(() => { l.close(); rmSync(dir, {recursive: true, force: true}); });
-  const first = l.enqueue('send', 'first', request('first'), 'first'); l.deferOutbox(first, 120000);
-  l.enqueue('send', 'second', request('second'), 'second'); l.close(); l = openLedger(path, clock);
+  const first = l.enqueue('send', 'first', inThread('first', 'thr_a'), 'first'); l.deferOutbox(first, 120000);
+  l.enqueue('send', 'second', inThread('second', 'thr_a'), 'second'); l.close(); l = openLedger(path, clock);
   const calls: string[] = [];
   const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send(req) { calls.push(req.idempotency_key); return response(); }, async receipt() {}}});
   const stop = new AbortController(), running = o.run(stop.signal); await flush(); assert.deepEqual(calls, []);
@@ -409,6 +409,36 @@ test('outbox: a post that always gets a 500 is logged once with its job, and aft
   broken = false; const before = calls.length; await pass(clock, 61_000);
   assert.deepEqual(calls.slice(before).sort(), ['a1', 'a2', 'dly_b']);
   assert.ok(calls.lastIndexOf('a1') < calls.indexOf('a2')); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+  stop.abort(); await running;
+});
+
+for (const [name, refusal] of [['always gets a 500', new HubError(500, 'internal_error')], ['is over the quota for its long text', new HubError(429, 'upload_quota_exceeded', { field: 'content.text' }, 3_600_000)]] as const) {
+  test(`outbox: a post that opens a thread and ${name} holds the openers of its own job only`, async t => {
+    const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    const calls: string[] = [];
+    const o = createOutbox({ledger: l, clock, log, hub: {async send(req) { calls.push(req.idempotency_key); if (req.idempotency_key === 'open a') throw refusal; return response(); }, async receipt() {}}});
+    o.enqueue('send', 'open a', request('open a'), 'job_a'); o.enqueue('send', 'next a', request('next a'), 'job_a');
+    o.enqueue('send', 'open b', request('open b'), 'job_b'); o.enqueue('send', 'reply a', inThread('reply a', 'thr_a'), 'job_a');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush();
+    await pass(clock, 1_200_000);
+    assert.deepEqual(calls.filter(k => k !== 'open a'), ['open b', 'reply a']);
+    assert.equal(log.entries.length, 1); assert.equal(log.entries[0].meta!.tag, 'job_a');
+    stop.abort(); await running;
+  });
+}
+
+test('outbox: openers held by the hourly limit on new threads stay held after a restart until one is asked again', async t => {
+  const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
+  const limit = () => new HubError(429, 'rate_limited', { limit: 'threads_per_hour' }, 1_800_000);
+  const hub = limitingHub({ open1: [limit()], open2: [limit()] });
+  let o = createOutbox({ledger: l, clock, log: memoryLog(), hub}), stop = new AbortController();
+  for (const n of [1, 2, 3]) o.enqueue('send', `open${n}`, request(`open${n}`), `job_${n}`);
+  let running = o.run(stop.signal); await flush(); assert.deepEqual(hub.calls, ['open1']);
+  stop.abort(); await running;
+  o = createOutbox({ledger: l, clock, log: memoryLog(), hub}); stop = new AbortController(); running = o.run(stop.signal); await flush();
+  assert.deepEqual(hub.calls, ['open1', 'open2'], 'the new process asks once and learns of the limit');
+  clock.advance(1_800_000); await flush();
+  assert.deepEqual(hub.calls.slice(2).sort(), ['open1', 'open2', 'open3']); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
   stop.abort(); await running;
 });
 
