@@ -394,6 +394,21 @@ func TestFollowLostRaceRerunsCommand(t *testing.T) {
 	})
 }
 
+// `profile follow` that loses the race has what it was asked for.
+func TestProfileFollowLosesRace(t *testing.T) {
+	h := newMovingHubs(t)
+	var raced atomic.Bool
+	h.verify = func(first bool) {
+		if !first && raced.CompareAndSwap(false, true) {
+			h.follow(t)
+		}
+	}
+	if code, _, errs := pinRun(h.env, "profile", "follow"); code != 0 || errs != "" || !raced.Load() {
+		t.Fatalf("exit %d, raced %v: %s", code, raced.Load(), errs)
+	}
+	h.followed(t)
+}
+
 // editWhileFollowing changes the config after every follow that started has read
 // it: the first one has the pins lock and waits for the config.
 func (h *movingHubs) editWhileFollowing(t *testing.T, start func(), edit func(Config)) {

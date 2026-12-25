@@ -1194,7 +1194,7 @@ func TestPeerScopeKeepsListsWithoutClear(t *testing.T) {
 
 // A flag that a peer subcommand does not use must not look as if it had been
 // applied: the new peer would be able to message everyone.
-func TestPeerRefusesScopeFlagsElsewhere(t *testing.T) {
+func TestPeerRefusesFlagsThatItIgnores(t *testing.T) {
 	env := testhub.Start(t)
 	op := profileUser(t, env.URL, env.OperatorSecret)
 	peer, _ := env.NewPeer("session", "present")
@@ -1213,6 +1213,17 @@ func TestPeerRefusesScopeFlagsElsewhere(t *testing.T) {
 			t.Errorf("%q = %d %q %q, want a usage error that names peer scope", args, code, out, errs)
 		}
 	}
+	for _, args := range [][]string{
+		append(add[:len(add):len(add)], "--sends-per-min", "1"),
+		append(add[:len(add):len(add)], "--threads-per-hour", "1"),
+		{"peer", "scope", peer, "--allow", env.OperatorPeer, "--sends-per-min", "1"},
+	} {
+		code, out, errs := op.run(args...)
+		if code != 1 || out != "" || !strings.Contains(errs, "peer limits") {
+			t.Errorf("%q = %d %q %q, want a usage error that names peer limits", args, code, out, errs)
+		}
+	}
+	op.mustRun("peer", "limits", peer, "--sends-per-min", "5", "--threads-per-hour", "5")
 	if n := rowCountCLI(t, env, `SELECT count(*) FROM peers`); n != before {
 		t.Fatalf("%d peers were added", n-before)
 	}

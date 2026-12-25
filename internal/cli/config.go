@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -523,14 +524,24 @@ func writeNewFile(f *os.File, raw []byte) error {
 // profile goes into that version instead: neither the edit nor the secret can be
 // had again. A version that is no TOML, or that has a new secret in that profile, is
 // kept in the file aside. An empty file is one that a program began to save, and
-// counts like a missing one.
-func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
-	known := c.Profiles[name].Secret
+// counts like a missing one. A program that is still writing can be met later than
+// that: when that version lacks a secret that seen had, seen is kept in the file
+// before, unless backup already has it.
+func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, backup string) (aside, before string, err error) {
+	first, known := seen, c.Profiles[name].Secret
+	var had []string
+	for _, old := range c.Profiles {
+		if old.Secret != "" {
+			had = append(had, old.Secret)
+		}
+	}
 	c.Profiles[name] = p
 	drop := func() {
-		if aside != "" {
-			os.Remove(aside)
-			aside = ""
+		for _, kept := range []*string{&aside, &before} {
+			if *kept != "" {
+				os.Remove(*kept)
+				*kept = ""
+			}
 		}
 	}
 	next, made := c, true // what is to be saved, and that it was made from seen
@@ -548,12 +559,17 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 			next, err = parseConfig(path, now)
 			lost := next.Profiles[name].Secret
 			if err != nil || lost != "" && lost != known {
-				if aside, err = keepAside(path, now); err != nil {
+				if aside, err = keepAside(path, ".edited-*", now); err != nil {
 					return err
 				}
 			}
 			if next.Profiles == nil {
 				next = c
+			}
+			if backup == "" && lacksSecret(next, had) {
+				if before, err = keepAside(path, ".before-*", first); err != nil {
+					return err
+				}
 			}
 			next.Profiles[name] = p
 		}
@@ -568,12 +584,20 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 	if err != nil {
 		drop() // that version is still in its place
 	}
-	return aside, err
+	return aside, before, err
 }
 
-// keepAside writes raw to a new private file beside path.
-func keepAside(path string, raw []byte) (string, error) {
-	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+".edited-*")
+// lacksSecret reports that no profile of c has one of the secrets.
+func lacksSecret(c Config, secrets []string) bool {
+	for _, p := range c.Profiles {
+		secrets = slices.DeleteFunc(slices.Clone(secrets), func(secret string) bool { return secret == p.Secret })
+	}
+	return len(secrets) > 0
+}
+
+// keepAside writes raw to a new private file beside path, named as path with suffix.
+func keepAside(path, suffix string, raw []byte) (string, error) {
+	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+suffix)
 	if err != nil {
 		return "", err
 	}

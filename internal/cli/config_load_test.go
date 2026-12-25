@@ -140,6 +140,57 @@ func enrolBackupsOf(t *testing.T, path string) []string {
 
 const enrolOldProfile = "# mine\n[profiles.p]\nhub = \"http://hub\"\nsecret = \"vn_peer_DO_NOT_PRINT_old\"\npeer_id = \"peer_0000000000000000000000000A\"\n"
 
+// A program that saves the config in place, in more than one write, can be met
+// halfway: what it has written so far reads as an edit without the rest.
+func TestEnrolKeepsCredentialsOfHalfWrittenConfig(t *testing.T) {
+	const first = "[profiles.a]\nhub = \"http://hub\"\nsecret = \"vn_peer_DO_NOT_PRINT_a\"\n"
+	const rest = "[profiles.b]\nhub = \"http://hub\"\nsecret = \"vn_peer_DO_NOT_PRINT_b\"\n"
+	for name, tc := range map[string]struct {
+		profile, found string
+		kept           string // pattern of the one file that has the config from before
+	}{
+		"new profile":      {"p", first, ".before-*"},
+		"replaced profile": {"a", first, ".enrol-*.bak"},
+		"renamed profile":  {"p", first + strings.Replace(rest, "profiles.b", "profiles.c", 1), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, first+rest)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := cliFixtureWriteFile(path, []byte(tc.found), 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"peer_id":"peer_00000000000000000000000001","secret":"vn_peer_DO_NOT_PRINT_1","name":"x"}`)
+			}))
+			t.Cleanup(srv.Close)
+			code, out, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", tc.profile)
+			cfg, err := loadConfig(path)
+			if code != 0 || err != nil || cfg.Profiles[tc.profile].Secret != "vn_peer_DO_NOT_PRINT_1" || strings.Contains(out+errs, "DO_NOT_PRINT") {
+				t.Fatalf("exit %d, output %q %q: %v", code, out, errs, err)
+			}
+			var kept []string
+			for _, pattern := range []string{".before-*", ".edited-*", ".enrol-*.bak"} {
+				found, err := filepath.Glob(path + pattern)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kept = append(kept, found...)
+			}
+			if tc.kept == "" {
+				if len(kept) != 0 {
+					t.Errorf("no credential is missing, but kept: %v", kept)
+				}
+				return
+			}
+			if len(kept) != 1 {
+				t.Fatalf("kept %v, want one file", kept)
+			}
+			if ok, _ := filepath.Match(path+tc.kept, kept[0]); !ok || string(pinRead(t, kept[0])) != first+rest || !strings.Contains(errs, filepath.Base(kept[0])) {
+				t.Errorf("the config from before is not kept and named: %v, stderr %q", kept, errs)
+			}
+		})
+	}
+}
+
 // The hub issued the old secret once, so enrolling over its profile keeps it.
 func TestEnrolKeepsReplacedCredential(t *testing.T) {
 	// Two enrolments in one second must not share a backup.

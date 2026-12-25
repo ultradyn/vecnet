@@ -917,7 +917,7 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentCaller = out.PeerID
 	}
 	release()
-	aside, err := saveEnrolled(path, raw, cfg, name, enrolled)
+	aside, before, err := saveEnrolled(path, raw, cfg, name, enrolled, backup)
 	keep = err == nil
 	if err != nil {
 		// The save can fail after the file was replaced.
@@ -943,6 +943,9 @@ func (a *app) cmdEnrol(args []string) error {
 		} else {
 			a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
 		}
+	}
+	if before != "" {
+		a.warn("another program saved %s while enrol ran, without a credential that it had before; the config from before is kept as %s, which holds live credentials: delete it when you no longer need it", path, before)
 	}
 	// The one-use invitation is safely persisted. Setup may authenticate/read
 	// this config, so release its lock before reconciliation.
@@ -2472,6 +2475,11 @@ func (a *app) cmdPeer(args []string) error {
 	for _, name := range []string{"allow", "deny", "clear"} {
 		if o.has(name) && sub != "scope" && !(name == "clear" && sub == "avatar") {
 			return usageErr("peer: --" + name + " sets no scopes here and nothing was done; use `vecnet peer scope <peer>` for an existing peer")
+		}
+	}
+	for _, name := range []string{"sends-per-min", "threads-per-hour"} {
+		if o.has(name) && sub != "limits" {
+			return usageErr("peer: --" + name + " sets no limits here and nothing was done; use `vecnet peer limits <peer>` for an existing peer")
 		}
 	}
 	switch {
