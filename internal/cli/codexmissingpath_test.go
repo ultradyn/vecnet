@@ -215,6 +215,66 @@ func TestCodexBindHandsBackClaimsThatUnbindCouldNotReach(t *testing.T) {
 	}
 }
 
+// The home of one binding became a symlink to the home of another one with the same
+// thread. The command that is printed for the first must not end the second as well.
+func TestCodexUnbindTakesTheRowThatWasNamed(t *testing.T) {
+	f := newBindFixture(t)
+	other := filepath.Join(f.env["HOME"], "other-home")
+	if err := cliFixtureMkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.bind("p", bindT1)
+	f.bind("q", bindT1, "--codex-home", other)
+	if err := os.Remove(f.home); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, other, f.home); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	args := printedUnbind(t, f.env)
+	if args[len(args)-1] != f.home {
+		t.Fatalf("printed command %q, want the home %s", args, f.home)
+	}
+	if code, _, errs := runCodexCLI(t, f.env, args...); code != 0 {
+		t.Fatalf("exit %d, %s", code, errs)
+	}
+	if rows := f.entries(); len(rows) != 1 || bindValue[string](t, rows[0], "profile") != "q" {
+		t.Fatalf("bindings left: %v", rows)
+	}
+	config := f.env["VECNET_CONFIG"]
+	if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "p", "") || file.disabled(config, "q", "") {
+		t.Fatalf("opt-outs: %+v, %v", file, err)
+	}
+	// No row has this path as it is written any more, so where it leads decides.
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
+	if got := f.threads(); len(got) != 0 {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// The same for the config: the directory of another one became a symlink to it, and both
+// have a binding for a profile of that name.
+func TestCodexUnbindTakesTheProfileOfItsOwnConfig(t *testing.T) {
+	f := newBindFixture(t)
+	config, _ := f.secondBinding()
+	first := filepath.Join(f.env["HOME"], "first", "config.toml")
+	f.env["VECNET_CONFIG"] = first
+	f.config(f.hub)
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	dir := filepath.Dir(config)
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, filepath.Dir(first), dir); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.ok("--net", "q", "unbind")
+	if got := f.threads(); len(got) != 1 || got[0] != bindT2 {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
 // A thread that no row of this config has must not be reported as unbound.
 func TestCodexUnbindThreadReportsNoMatch(t *testing.T) {
 	f := newBindFixture(t)
