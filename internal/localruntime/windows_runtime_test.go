@@ -8,12 +8,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf16"
 
@@ -257,6 +260,28 @@ func TestWindowsConflictsAndCustomTasksWriteNothing(t *testing.T) {
 				t.Fatal("conflict wrote HOME")
 			}
 		})
+	}
+}
+
+// A definition that another user can write is refused, and the refusal says which file it is.
+func TestWindowsSharedTaskDefinitionIsNamed(t *testing.T) {
+	o, _ := windowsFixture(t)
+	ensureWindowsTest(t, o)
+	p := unitPath(o.Home)
+	everyone, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if e != nil {
+		t.Fatal(e)
+	}
+	acl, _, e := everyone.DACL()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+		t.Fatal(e)
+	}
+	_, e = Ensure(context.Background(), o)
+	if e == nil || !strings.Contains(e.Error(), p) || !strings.Contains(e.Error(), "vecnet repair") || !strings.Contains(e.Error(), "another Windows user") {
+		t.Fatalf("the refusal must name %s, the reason and the next step: %v", p, e)
 	}
 }
 func TestWindowsRepairBacksUpAndRestarts(t *testing.T) {
@@ -670,6 +695,616 @@ func TestWindowsPendingReadConflictsWithCommitHandle(t *testing.T) {
 	}
 }
 
+// windowsUpgradeFixture is windowsFixture with a small release, for tests of
+// several upgrades.
+func windowsUpgradeFixture(t *testing.T) (Options, *windowsTestHost) {
+	t.Helper()
+	StageFewAssets(t)
+	return windowsFixture(t)
+}
+
+// changeWindowsTemplate makes the running build generate a different task, as a
+// later release may, until the test ends.
+func changeWindowsTemplate(t *testing.T) {
+	t.Helper()
+	before := windowsDefinition
+	windowsDefinition = func(home, node, release string) ([]byte, error) {
+		b, e := before(home, node, release)
+		changed := strings.Replace(string(b), `\"-NoLogo\" `, "", 1)
+		if e == nil && changed == string(b) {
+			e = errors.New("the test did not change the template")
+		}
+		return []byte(changed), e
+	}
+	t.Cleanup(func() { windowsDefinition = before })
+}
+func TestWindowsUpgradeAcrossTemplateChange(t *testing.T) {
+	o, h := windowsUpgradeFixture(t)
+	old := ensureWindowsTest(t, o)
+	changeWindowsTemplate(t)
+	if r, e := Read(o.Home); e != nil || r.Version != "v1" {
+		t.Fatalf("installation of an earlier template is unreadable: %+v %v", r, e)
+	}
+	o.Version = "v2"
+	h.fail = "start"
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "start") {
+		t.Fatalf("upgrade stopped before activation: %v", e)
+	}
+	h.fail = ""
+	r := ensureWindowsTest(t, o)
+	if !r.Changed || r.Release == old.Release || strings.Contains(h.task.Definition.Arguments, "-NoLogo") {
+		t.Fatalf("upgrade kept the earlier task: %+v %+v", r, h.task.Definition)
+	}
+	if ensureWindowsTest(t, o).Changed {
+		t.Fatal("repeat changed the installation")
+	}
+}
+
+// One failed registration leaves the definition file ahead of the task, and the
+// file can be missing. Both recover, but an edited task is still refused.
+func TestWindowsTaskRecognition(t *testing.T) {
+	o, h := windowsUpgradeFixture(t)
+	ensureWindowsTest(t, o)
+	o.Version = "v2"
+	h.fail = "register"
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Fatal("failed registration accepted")
+	}
+	h.fail = ""
+	r := ensureWindowsTest(t, o)
+	if e := os.Remove(r.Unit); e != nil {
+		t.Fatal(e)
+	}
+	if !ensureWindowsTest(t, o).Changed {
+		t.Fatal("missing definition was not restored")
+	}
+	definition, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := atomicWrite(r.Unit, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), r.Unit) || !strings.Contains(e.Error(), "`vecnet repair`") {
+		t.Fatalf("refusal does not name the empty definition: %v", e)
+	}
+	if e := atomicWrite(r.Unit, definition, 0600); e != nil {
+		t.Fatal(e)
+	}
+	h.task.Definition.Arguments += " -Edited"
+	calls := len(h.calls)
+	_, e = Ensure(context.Background(), o)
+	if e == nil || !strings.Contains(e.Error(), h.task.Definition.Name) || !strings.Contains(e.Error(), r.Unit) {
+		t.Fatalf("refusal does not name the task and its definition: %v", e)
+	}
+	for _, op := range h.calls[calls:] {
+		if op != "inspect" {
+			t.Fatalf("refused call changed the scheduler: %s", op)
+		}
+	}
+}
+
+// Several upgrades in a row stop half way. The task or its definition file then
+// belongs to neither manifest, but is still vecnet's own.
+func TestWindowsUpgradeRecoversAfterTwoInterruptions(t *testing.T) {
+	interruptWindowsUpgrades(t, func(o Options, h *windowsTestHost) { refuseWindowsBackups(t, o, h) }, "start", "stop")
+}
+func TestWindowsUpgradeRecoversAfterFourInterruptions(t *testing.T) {
+	interruptWindowsUpgrades(t, func(Options, *windowsTestHost) {}, "start", "register", "stop", "register")
+}
+
+// interruptWindowsUpgrades stops one upgrade at each of the steps, calls unfinished,
+// and then expects the next upgrade to recover.
+func interruptWindowsUpgrades(t *testing.T, unfinished func(Options, *windowsTestHost), steps ...string) {
+	o, h := windowsUpgradeFixture(t)
+	ensureWindowsTest(t, o)
+	// The template changes as well, so no definition can be generated again.
+	changeWindowsTemplate(t)
+	for i, step := range steps {
+		o.Version = fmt.Sprintf("v%d", i+2)
+		h.fail = step
+		if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), step) {
+			t.Fatalf("%s was not interrupted at %s: %v", o.Version, step, e)
+		}
+		h.fail = ""
+		h.task.State = 4 // the next logon starts the task
+	}
+	for _, version := range []string{"v1", "v2", o.Version, "v9"} {
+		next := o
+		next.Version = version
+		if _, e := Preview(context.Background(), next); e != nil {
+			t.Errorf("%s: %v", version, e)
+		}
+	}
+	definition := h.task.Definition
+	h.task.Definition.Arguments += " -Edited"
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
+		t.Errorf("edited task: %v", e)
+	}
+	h.task.Definition = definition
+	unfinished(o, h)
+	earlier, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	o.Version = "v9"
+	if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "v9" {
+		t.Fatalf("not recovered: %+v", r)
+	}
+	current := h.task.Definition
+	h.task.Definition = definition
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Error("a task put back by hand was replaced")
+	}
+	h.task.Definition = current
+	if e := atomicWrite(unitPath(o.Home), earlier, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Ensure(context.Background(), o); e == nil {
+		t.Error("a definition file put back by hand was replaced")
+	}
+}
+
+// refuseWindowsBackups expects that a backup does not vouch for a task or a
+// definition file if its name is not its hash, or if the task is not of this home.
+func refuseWindowsBackups(t *testing.T, o Options, h *windowsTestHost) {
+	t.Helper()
+	expect := func(what string, task windowsTask, name string, content []byte) {
+		t.Helper()
+		backup := filepath.Join(root(o.Home), unitBackups, name+unitBackupSuffix)
+		if e := atomicWrite(backup, content, 0600); e != nil {
+			t.Fatal(e)
+		}
+		before := h.task.Definition
+		h.task.Definition = task
+		if _, e := Preview(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
+			t.Errorf("%s: %v", what, e)
+		}
+		h.task.Definition = before
+		if e := os.Remove(backup); e != nil {
+			t.Fatal(e)
+		}
+	}
+	encode := func(task windowsTask) []byte {
+		b, e := json.Marshal(task)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	accepted := h.task.Definition
+	task := accepted
+	task.Arguments += " -Edited"
+	expect("backup under another hash", task, sum([]byte("other")), encode(task))
+	for what, change := range map[string]func(*windowsTask){
+		"SID":       func(d *windowsTask) { d.SID = "S-1-5-18" },
+		"name":      func(d *windowsTask) { d.Name = "vecnet-codex-delivery-other" },
+		"directory": func(d *windowsTask) { d.Directory = filepath.Join(o.Home, filepath.Base(d.Directory)) },
+		"release":   func(d *windowsTask) { d.Directory = filepath.Join(root(o.Home), "other") },
+	} {
+		other := task
+		change(&other)
+		expect("backup of a task with another "+what, other, sum(encode(other)), encode(other))
+	}
+	unit, e := windowsReadUnit(o.Home)
+	if e != nil {
+		t.Fatal(e)
+	}
+	edited := append(slices.Clone(unit), '\n')
+	if e := atomicWrite(unitPath(o.Home), edited, 0600); e != nil {
+		t.Fatal(e)
+	}
+	expect("other content under the hash of an edited definition file", accepted, sum(edited), unit)
+	if e := atomicWrite(unitPath(o.Home), unit, 0600); e != nil {
+		t.Fatal(e)
+	}
+}
+
+// windowsTestNode creates a node.exe that is never executed, and returns its
+// real path: a temporary directory can have a short name.
+func windowsTestNode(t *testing.T, dir string) string {
+	t.Helper()
+	if e := platform.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(dir, "node.exe")
+	f, e := platform.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.Close()
+	path, e = platform.Canonical(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return path
+}
+func TestWindowsNodeInUseIsKeptWhateverPathSays(t *testing.T) {
+	o, h := windowsUpgradeFixture(t)
+	first, second := windowsTestNode(t, filepath.Join(t.TempDir(), "first")), windowsTestNode(t, filepath.Join(t.TempDir(), "second"))
+	path := ""
+	o.Node, o.Getenv = "", func(k string) string {
+		if k == "PATH" {
+			return path
+		}
+		return ""
+	}
+	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "VECNET_NODE") {
+		t.Fatalf("missing Node: %v", e)
+	}
+	type installation struct {
+		task           taskState
+		unit, manifest []byte
+	}
+	recorded := filepath.Join(root(o.Home), manifestName)
+	save := func() (i installation) {
+		t.Helper()
+		var e1, e2 error
+		i.unit, e1 = readPrivate(unitPath(o.Home), 64<<10)
+		i.manifest, e2 = readPrivate(recorded, 64<<10)
+		if e := errors.Join(e1, e2); e != nil {
+			t.Fatal(e)
+		}
+		i.task = h.task
+		return i
+	}
+	put := func(i installation) {
+		t.Helper()
+		if e := errors.Join(atomicWrite(unitPath(o.Home), i.unit, 0600), atomicWrite(recorded, i.manifest, 0600)); e != nil {
+			t.Fatal(e)
+		}
+		h.task = i.task
+	}
+	path = filepath.Dir(first)
+	ensureWindowsTest(t, o)
+	installed := save()
+	path = filepath.Dir(second)
+	o.Automatic = true
+	if ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(first)) {
+		t.Fatalf("another PATH changed the task: %s", h.task.Definition.Arguments)
+	}
+	o.Node = second
+	if !ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(second)) {
+		t.Fatalf("the named Node was not used: %s", h.task.Definition.Arguments)
+	}
+	o.Node, path = "", filepath.Dir(first)
+	if ensureWindowsTest(t, o).Changed {
+		t.Fatal("the named Node was not kept")
+	}
+
+	// Another process installs the second Node while this one waits for the lock.
+	latest := save()
+	put(installed)
+	waiting, done := o, false
+	waiting.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name != first && name != second && !done {
+			done = true
+			put(latest)
+		}
+		return h.run(ctx, name, args...)
+	}
+	if ensureWindowsTest(t, waiting).Changed || !done {
+		t.Fatal("the other process's Node was replaced")
+	}
+
+	// A recorded Node that hangs is given up in time to use the one on PATH.
+	hanging, used := o, ""
+	hanging.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == second {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if name == first {
+			used = name
+		}
+		return h.run(ctx, name, args...)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		if _, e := Preview(context.Background(), hanging); e != nil || used != first || (time.Since(start)-recordedNodeLimit).Abs() > 100*time.Millisecond {
+			t.Errorf("used %q after %v: %v", used, time.Since(start), e)
+		}
+	})
+	if e := os.Remove(second); e != nil {
+		t.Fatal(e)
+	}
+	if !ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(first)) {
+		t.Fatalf("a missing Node was kept: %s", h.task.Definition.Arguments)
+	}
+}
+
+// nvm-windows puts a link to the active version on the PATH.
+func TestWindowsNodeBehindLink(t *testing.T) {
+	sys, e := systemDirectory()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, kind := range []string{"symlink", "junction"} {
+		t.Run(kind, func(t *testing.T) {
+			base := t.TempDir()
+			version, link := filepath.Join(base, "v22.18.0"), filepath.Join(base, "nodejs")
+			node := windowsTestNode(t, version)
+			if kind == "symlink" {
+				if e := os.Symlink(version, link); errors.Is(e, windows.ERROR_PRIVILEGE_NOT_HELD) {
+					t.Skipf("symlink privilege unavailable: %v", e)
+				} else if e != nil {
+					t.Fatal(e)
+				}
+			} else if out, e := exec.Command(filepath.Join(sys, "cmd.exe"), "/d", "/c", "mklink", "/J", link, version).CombinedOutput(); e != nil {
+				t.Skipf("junction unavailable: %v %s", e, out)
+			}
+			defer os.Remove(link)
+			if _, e := os.Stat(filepath.Join(link, "node.exe")); e != nil {
+				t.Skipf("this system does not follow the link: %v", e)
+			}
+			if found, e := findWindowsExecutable("node", link); e != nil || found != node {
+				t.Errorf("on the PATH: %q %v, want %q", found, e, node)
+			}
+			o, _ := windowsFixture(t)
+			o.Node = filepath.Join(link, "node.exe")
+			if o, _, e = prepareWindows(o); e != nil || o.Node != node {
+				t.Errorf("named: %q %v, want %q", o.Node, e, node)
+			}
+		})
+	}
+}
+
+// A Node that is installed but refused is not reported as missing.
+func TestWindowsRefusedNodeIsNamed(t *testing.T) {
+	node := windowsTestNode(t, filepath.Join(t.TempDir(), "shared"))
+	sd, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if e != nil {
+		t.Fatal(e)
+	}
+	acl, _, e := sd.DACL()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = windows.SetNamedSecurityInfo(node, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+		t.Fatal(e)
+	}
+	if found, e := findWindowsExecutable("node", filepath.Dir(node)); e == nil || !strings.Contains(e.Error(), node) {
+		t.Fatalf("found %q, error %v", found, e)
+	}
+	usable := windowsTestNode(t, filepath.Join(t.TempDir(), "private"))
+	if found, e := findWindowsExecutable("node", filepath.Dir(node)+";"+filepath.Dir(usable)); e != nil || found != usable {
+		t.Fatalf("found %q, error %v", found, e)
+	}
+}
+
+// The walk reports each kind of damage and leaves no handle open: staging moves
+// the release right after it.
+func TestWindowsReleaseWalk(t *testing.T) {
+	files := map[string][]byte{"vecnet.exe": []byte("cli"), "a/b/c/deep.ts": []byte("deep"), "a/b/side.ts": []byte("side")}
+	share := func(t *testing.T, path string) {
+		t.Helper()
+		sd, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+		if e != nil {
+			t.Fatal(e)
+		}
+		acl, _, e := sd.DACL()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
+	put := func(t *testing.T, path, text string) {
+		t.Helper()
+		if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			t.Fatal(e)
+		}
+		if e := atomicWrite(path, []byte(text), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, tc := range []struct {
+		name, want string
+		movable    bool
+		damage     func(t *testing.T, release string)
+	}{
+		{"intact", "", true, func(*testing.T, string) {}},
+		{"empty directory", "", true, func(t *testing.T, r string) {
+			if e := platform.MkdirAll(filepath.Join(r, "a/empty"), 0700); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"modified", "modified", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/b/c/deep.ts"), "DEEP") }},
+		{"longer", "limit", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/b/c/deep.ts"), "deeper") }},
+		{"missing", "incomplete", true, func(t *testing.T, r string) {
+			if e := os.Remove(filepath.Join(r, "a/b/side.ts")); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"unexpected", "unexpected", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/other.ts"), "") }},
+		{"too many", "too many", true, func(t *testing.T, r string) {
+			for i := range len(files)*4 + 32 {
+				if e := platform.MkdirAll(filepath.Join(r, "a", fmt.Sprint(i)), 0700); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}},
+		{"hard link", "single-link", false, func(t *testing.T, r string) {
+			if e := os.Link(filepath.Join(r, "vecnet.exe"), filepath.Join(filepath.Dir(r), "alias")); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"shared file", "another Windows user", false, func(t *testing.T, r string) { share(t, filepath.Join(r, "a/b/side.ts")) }},
+		{"shared directory", "another Windows user", false, func(t *testing.T, r string) { share(t, filepath.Join(r, "a/b/c")) }},
+		{"shared release", "another Windows user", false, func(t *testing.T, r string) { share(t, r) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := filepath.Join(t.TempDir(), "root", "release")
+			for name, text := range files {
+				put(t, filepath.Join(release, name), string(text))
+			}
+			tc.damage(t, release)
+			e := verifyRelease(context.Background(), release, files)
+			if (e == nil) != (tc.want == "") || e != nil && !strings.Contains(e.Error(), tc.want) {
+				t.Errorf("verification: %v, want %q", e, tc.want)
+			}
+			if _, e = safeBackupTree(context.Background(), release); (e == nil) != tc.movable {
+				t.Errorf("backup check: %v", e)
+			}
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			if e := verifyRelease(canceled, release, files); !errors.Is(e, context.Canceled) {
+				t.Errorf("canceled verification: %v", e)
+			}
+			if _, e := safeBackupTree(canceled, release); !errors.Is(e, context.Canceled) {
+				t.Errorf("canceled backup check: %v", e)
+			}
+			if e = os.Rename(release, release+".moved"); e != nil {
+				t.Errorf("a handle was left open: %v", e)
+			}
+		})
+	}
+}
+
+// tellCommandLines reports whether this system can tell command lines. Wine 10
+// cannot, and then pruning would remove nothing, so they are left empty for t.
+func tellCommandLines(t *testing.T) bool {
+	t.Helper()
+	line, e := commandLine(windows.CurrentProcess())
+	if e == nil {
+		if !strings.Contains(line, filepath.Base(os.Args[0])) {
+			t.Errorf("own command line: %q", line)
+		}
+		return true
+	}
+	t.Logf("no command lines: %v", e)
+	before := commandLine
+	commandLine = func(windows.Handle) (string, error) { return "", nil }
+	t.Cleanup(func() { commandLine = before })
+	return false
+}
+
+// windowsReleases returns a function that installs a version and makes it look old,
+// and one that expects the named releases and no others.
+func windowsReleases(t *testing.T, o Options) (install func(version string) string, expect func(when string, releases ...string)) {
+	install = func(version string) string {
+		t.Helper()
+		o.Version = version
+		release := ensureWindowsTest(t, o).Release
+		if _, e := Read(o.Home); e != nil {
+			t.Fatal(e)
+		}
+		Age(t, root(o.Home))
+		return release
+	}
+	expect = func(when string, releases ...string) {
+		t.Helper()
+		got := ReleaseNames(t, o.Home)
+		for i := range releases {
+			releases[i] = filepath.Base(releases[i])
+		}
+		slices.Sort(got)
+		slices.Sort(releases)
+		if !slices.Equal(got, releases) {
+			t.Fatalf("%s: %v, want %v", when, got, releases)
+		}
+	}
+	return install, expect
+}
+func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	tellCommandLines(t)
+	install, expect := windowsReleases(t, o)
+	v1, v2 := install("v1"), install("v2")
+	expect("after one upgrade", v1, v2)
+	v3 := install("v3")
+	expect("after two upgrades", v2, v3)
+	if e := os.Remove(filepath.Join(v3, "windows-host.ps1")); e != nil {
+		t.Fatal(e)
+	}
+	install("v3")
+	expect("after a repair of the same release", v2, v3)
+}
+func TestWindowsReleasesOfRunningProcessesAreKept(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	lines := tellCommandLines(t)
+	install, expect := windowsReleases(t, o)
+	small, e := os.ReadFile(o.Binary)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// The CLI of the first release is this test, so that it can be started.
+	self, e := os.ReadFile(os.Args[0])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
+		t.Fatal(e)
+	}
+	v1 := install("v1")
+	if e = os.WriteFile(o.Binary, small, 0700); e != nil {
+		t.Fatal(e)
+	}
+	v2 := install("v2")
+
+	// Like Node, the first process names the release on its command line only.
+	named := exec.Command(os.Args[0], "-test.run=^TestSleepHelper$", "sleep", v2)
+	started := exec.Command(filepath.Join(v1, "vecnet.exe"), "-test.run=^TestSleepHelper$", "sleep")
+	for _, c := range []*exec.Cmd{named, started} {
+		if e := c.Start(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	stop := sync.OnceFunc(func() {
+		for _, c := range []*exec.Cmd{named, started} {
+			_ = c.Process.Kill()
+			_ = c.Wait()
+		}
+	})
+	defer stop()
+	v3 := install("v3")
+	v4 := install("v4")
+	if lines {
+		expect("while two old releases are in use", v1, v2, v3, v4)
+	} else {
+		expect("while an old release is in use", v1, v3, v4)
+	}
+	stop()
+	// The system can hold the program for a moment after its process ended.
+	previous, latest := v3, v4
+	for i := 5; i < 9 && len(ReleaseNames(t, o.Home)) != 2; i++ {
+		time.Sleep(200 * time.Millisecond)
+		previous, latest = latest, install(fmt.Sprintf("v%d", i))
+	}
+	expect("after their processes ended", previous, latest)
+}
+
+// A program that has a file of an old release open can stop its removal. Then
+// the release stays whole, or it is gone under its name: a release with files
+// missing would block every return to that version.
+func TestWindowsOpenFileInOldRelease(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	tellCommandLines(t)
+	first := ensureWindowsTest(t, o)
+	Age(t, root(o.Home))
+	f, e := platform.OpenFile(filepath.Join(first.Release, "vecnet.exe"), os.O_RDONLY, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	next := o
+	for _, version := range []string{"v2", "v3"} {
+		next.Version = version
+		ensureWindowsTest(t, next)
+		Age(t, root(o.Home))
+	}
+	_, e = os.Lstat(first.Release)
+	t.Logf("the release with the open file: %v", e)
+	f.Close()
+	if !ensureWindowsTest(t, o).Changed {
+		t.Fatal("going back changed nothing")
+	}
+	if got := ReleaseNames(t, o.Home); len(got) != 2 {
+		t.Fatalf("releases %v", got)
+	}
+}
+
 // The wait for a program that has the task definition open ends in a refusal
 // when that program changed it.
 func TestWindowsDefinitionEditedWhileWaitingIsKept(t *testing.T) {
@@ -691,7 +1326,8 @@ func TestWindowsDefinitionEditedWhileWaitingIsKept(t *testing.T) {
 		_, _ = editor.WriteAt([]byte("mine"), 0)
 		editor.Close()
 	}
-	if e = atomicWriteIf(path, []byte("next"), 0600, platform.Unchanged(path, []byte("ours"), true, errCustomTask)); e != errCustomTask {
+	changed := errors.New("changed")
+	if e = atomicWriteIf(path, []byte("next"), 0600, platform.Unchanged(path, []byte("ours"), true, changed)); e != changed {
 		t.Errorf("error %v", e)
 	}
 	if b, e := os.ReadFile(path); e != nil || string(b) != "mine" {
