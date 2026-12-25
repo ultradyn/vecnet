@@ -34,6 +34,23 @@ func receivedURLCases(destination string) []receivedURLCase {
 		{"null", nil, ""}, {"number", 42, ""}, {"object", map[string]string{"x": "T2_TYPE"}, "T2_TYPE"},
 	}
 }
+
+// receivedDestination counts the requests of a client that follows a received
+// URL. Only such a client knows its path; another program asks for "/".
+func receivedDestination(t *testing.T, requests *atomic.Int32) *httptest.Server {
+	const path = "/received"
+	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, path) {
+			strayRequest(t, w, r)
+			return
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	dst.URL += path
+	return dst
+}
+
 func receivedNoticeMap(t *testing.T) map[string]any {
 	t.Helper()
 	key := testIdentityKey(t, "1")
@@ -75,7 +92,7 @@ func assertReceivedRefusal(t *testing.T, err error, output, canary string) {
 
 func TestReceivedNoticeCLI(t *testing.T) {
 	var destinations atomic.Int32
-	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { destinations.Add(1); w.WriteHeader(500) }))
+	dst := receivedDestination(t, &destinations)
 	defer dst.Close()
 	for _, field := range []string{"hub", "new_url"} {
 		for _, tc := range receivedURLCases(dst.URL) {
@@ -124,7 +141,7 @@ func TestReceivedNoticeCLI(t *testing.T) {
 
 func TestReceivedEventPagesBeforeEffects(t *testing.T) {
 	var destinations atomic.Int32
-	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { destinations.Add(1) }))
+	dst := receivedDestination(t, &destinations)
 	defer dst.Close()
 	for _, field := range []string{"hub", "new_url"} {
 		for _, tc := range receivedURLCases(dst.URL) {
@@ -293,14 +310,14 @@ func TestReceivedWatchSSE(t *testing.T) {
 					ev := receivedEvent(t, n, "posted")
 					raw, _ := json.Marshal(ev)
 					var source, destinations atomic.Int32
-					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 						source.Add(1)
 						w.Header().Set("Content-Type", "text/event-stream")
 						fmt.Fprintf(w, "id: NEW_CURSOR\nevent: hub_notice\ndata: %s\n\n", raw)
 					}))
 					defer srv.Close()
 					a, out, errs, ch := receivedApp(t, srv.URL, strings.Contains(mode, "json"))
-					c := newClient(srv.URL, "")
+					c := newClient(srv.URL, "vn_peer_synthetic")
 					wire := &http.Transport{}
 					defer wire.CloseIdleConnections()
 					c.hc.Transport = receivedRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -427,7 +444,7 @@ func TestReceivedNoticeSelectedProfilePolicy(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		t.Run(fmt.Sprint(allow), func(t *testing.T) {
 			var requests, destinations atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				json.NewEncoder(w).Encode(map[string]any{"notices": []any{n}})
 			}))
@@ -479,7 +496,7 @@ func TestReceivedRelocationDirectClientHTTPPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 				var source, destinations atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 					source.Add(1)
 					w.WriteHeader(410)
 					json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "hub_moved", "message": "https://message.example?token=T2R_MESSAGE", "details": map[string]any{"new_url": target, "notice": n, "unknown": "T2R_UNKNOWN"}}})

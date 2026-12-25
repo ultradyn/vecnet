@@ -148,7 +148,7 @@ func TestClaudeSetupSessionStartEmitsNoContextOrNetwork(t *testing.T) {
 func claudeLegacyHub(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		switch r.URL.Path {
 		case "/v1/peers/me":

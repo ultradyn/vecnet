@@ -54,7 +54,7 @@ func statsMoveProxy(t *testing.T, e *testhub.Env, id string) *statsMoveObserver 
 	}
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	o := new(statsMoveObserver)
-	o.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	o.server = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Error("relocation issued a non-GET request")
 		}

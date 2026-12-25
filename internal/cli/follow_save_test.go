@@ -41,7 +41,7 @@ func newMovingHubs(t *testing.T) *movingHubs {
 	h := &movingHubs{verify: func(bool) {}, gone: func() {}}
 	serve := func(first bool) string {
 		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/v1/hub/identity":
 				h.verify(first)

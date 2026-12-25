@@ -24,7 +24,7 @@ func TestDiagMCPFiltersAndFollow(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				// A pre-identity hub: the CLI's TOFU probe gets 404 (PROTOCOL §21.1).
 				if r.URL.Path == "/v1/hub/identity" {
 					http.NotFound(w, r)
@@ -108,7 +108,7 @@ func diagMCPFollowBurst(t *testing.T, initiallyEmpty bool) {
 	var calls atomic.Int32
 	var drainedAt []time.Time
 	var drainMu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		// A pre-identity hub: the CLI's TOFU probe gets 404 (PROTOCOL §21.1).
 		if r.URL.Path == "/v1/hub/identity" {
 			http.NotFound(w, r)

@@ -457,7 +457,7 @@ func TestCodexReportDispatchDoesNotFollowSignedRelocation(t *testing.T) {
 			key := testIdentityKey(t, "1")
 			var destinationCalls, sourceReports atomic.Int32
 			destination := httptest.NewUnstartedServer(nil)
-			destination.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destination.Config.Handler = OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				destinationCalls.Add(1)
 				if r.URL.Path == "/v1/hub/identity" {
 					sig, err := key.SignChallenge(destination.URL, r.URL.Query().Get("challenge"))

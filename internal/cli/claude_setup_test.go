@@ -296,7 +296,7 @@ func TestClaudeSetupReplacementProfileStaysUntouched(t *testing.T) {
 func TestClaudeSetupEnrolsPastTheRecordLimit(t *testing.T) {
 	f := newClaudeSetupFixture(t)
 	hits := &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if hits.Add(1) <= claudeEnrollmentsMax {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -334,7 +334,7 @@ func TestClaudeSetupEnrolsPastTheRecordLimit(t *testing.T) {
 func TestClaudeSetupKeepsUnfinishedRecords(t *testing.T) {
 	f := newClaudeSetupFixture(t)
 	hits := &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		http.NotFound(w, r)
 	}))

@@ -105,7 +105,7 @@ func newClaudeRegFixture(t *testing.T) *claudeRegFixture {
 	if f.boot == "" {
 		t.Fatal("cannot read this host's boot id")
 	}
-	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.server = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
 		http.NotFound(w, r)
 	}))

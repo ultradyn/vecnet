@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +89,27 @@ type cliFixtureProgramSpec = CLIFixtureProgramSpec
 func cliFixtureProgram(t *testing.T, dir, name, script string, spec cliFixtureProgramSpec) {
 	t.Helper()
 	CLIFixtureProgram(t, dir, name, script, spec)
+}
+
+// OwnRequests is the handler of a test hub that counts its requests or fails on
+// an unexpected one. Any program on the machine may ask a loopback port, so a
+// request that vecnet cannot have sent gets a 404 and a line in the log. Without
+// a credential vecnet only enrols and asks for the hub's identity.
+func OwnRequests(t *testing.T, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" ||
+			r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/enrol") ||
+			r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/hub/identity") {
+			h(w, r)
+			return
+		}
+		strayRequest(t, w, r)
+	}
+}
+
+func strayRequest(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Logf("stray request from %s: %s %s %v", r.RemoteAddr, r.Method, r.URL, r.Header)
+	http.NotFound(w, r)
 }
 
 // ExtendLocalGitProbeBudget raises the per-subprocess Git probe budget for
