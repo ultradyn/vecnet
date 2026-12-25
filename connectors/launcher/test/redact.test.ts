@@ -338,8 +338,9 @@ test('redactCommandText shows every word bash passes on, or says that it may not
   const words:string[][]=[];
   for (let i=0;i<lines.length;i+=250) {
     writeFileSync(log,'');
-    // No command is found, so none runs: the handler writes down its words. A subshell keeps each line apart.
-    spawnSync('bash',['-c',`set -f; PATH=
+    // No command is found, so none runs: the handler writes down its words. bash before 5.3 does not call it when PATH is
+    // empty. A subshell keeps each line apart.
+    spawnSync('bash',['-c',`set -f; PATH=/nonexistent
 command_not_found_handle() { local w o=; for w; do o+="$w"$'\\x1f'; done; printf '%s\\x1e' "$o" >> "$LOG"; }
 sh() { local script=$2; shift 2; shift; eval "$script"; }
 for line; do (eval "$line"; wait) </dev/null; printf '\\x1d' >> "$LOG"; done`,'bash',...lines.slice(i,i+250)],{cwd:dir,env:{PATH:process.env.PATH,HOME:dir,LOG:log,V:'v w'},stdio:'ignore',timeout:120_000});
