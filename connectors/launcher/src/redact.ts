@@ -12,8 +12,8 @@ const TOKENS = [
   // whsec_ keys are standard Base64 (+ / =); the hub's other secrets are base64url.
   /whsec_[A-Za-z0-9+/=_-]+/g,
   /(?:crsr_|vn_[A-Za-z0-9]+_|\bv(?:at|rt|ac)_)[A-Za-z0-9_-]+/g,
-  // Blob read tokens: base64url of a payload far longer than any identifier.
-  /\brt_[A-Za-z0-9_-]{32,}/g,
+  // Blob read tokens: base64url of a payload far longer than any identifier. Not {32,}, which overflows the stack on millions of characters.
+  /\brt_[A-Za-z0-9_-]{32}[A-Za-z0-9_-]*/g,
 ];
 // In whsec_auth=Bearer VALUE the pattern takes the word Bearer too. It is kept, because VALUE is hidden only behind it.
 const glued = (token: string, next = ' ') => /bearer(?=\s$)|https?(?=:$)/i.exec(token.slice(-6) + next)?.[0] ?? '';

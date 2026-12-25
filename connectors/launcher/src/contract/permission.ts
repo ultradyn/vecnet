@@ -197,7 +197,8 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
 const INVISIBLE = /(?![\n\t ])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
 const asEscape = (c: string) => `\\u{${c.codePointAt(0)!.toString(16)}}`;
 const visible = (s: string) => s.replace(INVISIBLE,asEscape);
-const gaps = (s: string) => s.replace(/[ \t]{21,}/g,run=>` [${run.length} spaces] `);
+// Not {21,}: a pattern with a lower limit and no upper one overflows the stack on a run of about 6 MB.
+const gaps = (s: string) => s.replace(/[ \t]+/g,run=>run.length > 20 ? ` [${run.length} spaces] ` : run);
 /** s on one line, with ⏎ for its line breaks. */
 function oneLine(s: string): string {
   return gaps(visible(s).replaceAll('⏎',asEscape)).replace(/\n[ \t\n]*/g,run=>{
@@ -212,7 +213,7 @@ function fence(s: string): string {
 }
 // A repeated group, as in /\n(?:[ \t]*\n){9,}/, overflows the stack on millions of line breaks.
 const block = (s: string) => gaps(visible(s).replace(/\n[ \t\n]*\n/g,run=>{ const n = run.split('\n').length - 2; return n < 9 ? run : `\n[${n} empty lines]\n`; }))
-  .replace(/`{33,}/g,run=>`[${run.length} backticks]`);
+  .replace(/`{33}`*/g,run=>`[${run.length} backticks]`);
 const quoted = (s: string) => `'${s.replaceAll("'","'\\''")}'`;
 const shownWord = (s: string) => { const line = oneLine(s); return /[\s'",]/.test(line) ? quoted(line) : line; };
 
@@ -287,7 +288,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   const unsureParts = unsure.named || (rawNeeded && unsure.raw) || offered.some(o=>redactShownText(o.label).unsure);
   let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),
     ...(line === undefined ? [] : [fence(shownCommand)]),
-    `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
+    `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33}`*/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
   const compact = JSON.stringify(full.backend_raw), rawRoom = INLINE_TEXT - utf8(text) - 128;
   const raw = block(compact.length > INLINE_TEXT ? compact : JSON.stringify(full.backend_raw,null,1));
   const rawShown = rawNeeded || utf8(raw) <= rawRoom;

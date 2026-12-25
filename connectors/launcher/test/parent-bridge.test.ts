@@ -564,6 +564,13 @@ test('a title, reason and command of 1 to 4 MB with long runs of one character s
   }
   assert.ok(performance.now()-started<120_000);
 });
+test('a run of many megabytes still gives a card',async t=>{
+  // The stack also overflows in a pattern with a lower limit, such as {21,}.
+  const n=8*1024*1024,gap=await card(t,{command:{line:`echo a${' '.repeat(n)};reboot`}});
+  assert.match(gap.question,/Run: echo a \[8388608 spaces\] ;reboot$/);
+  const ticks=await card(t,{command:{line:`echo a${'`'.repeat(n)};reboot`}});assert.match(ticks.question,/;reboot$/);
+  const token=await card(t,{command:{line:`echo rt_${'a'.repeat(n)};reboot`}});assert.match(token.question,/Run: echo \[redacted\] ?;reboot$/);
+});
 test('a reason that repeats the command in backticks is left out, and any other reason is shown',async t=>{
   for (const [reason,shown] of [['ls',false],['`ls`',false],['```ls```',false],['`ls` now',true],['l`s',true]] as const)
     assert.equal((await card(t,{command:{line:'ls'},reason})).text.includes("agent's reason"),shown,reason);
