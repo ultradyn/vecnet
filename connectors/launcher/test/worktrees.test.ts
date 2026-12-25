@@ -84,6 +84,13 @@ for (const [name, reason, change, not] of [
     await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); await f.git('-C', f.repo, 'config', 'sparse.expectFilesOutsideOfPatterns', 'true');
     await mkdir(join(f.job, 'inner')); await writeFile(join(f.job, 'inner', 'file.txt'), 'two\n'); await silent(f);
   }],
+  ['a new file in a directory that a sparse checkout leaves out', 'dirty_workspace', async f => {
+    await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); await mkdir(join(f.job, 'inner')); await writeFile(join(f.job, 'inner', 'new.txt'), 'work');
+  }],
+  ['a .gitignore marked skip-worktree that was changed to hide a new file', 'files_hidden_from_status', async f => {
+    const ignore = join(f.job, '.gitignore'); await writeFile(ignore, 'ignored/\n'); await commitAll(f, f.job); await f.git('-C', f.job, 'update-index', '--skip-worktree', '.gitignore');
+    await writeFile(ignore, '*\n'); await writeFile(join(f.job, 'new.txt'), 'work'); await silent(f);
+  }],
   ['a changed file marked assume-unchanged', 'files_hidden_from_status', async f => {
     await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'tracked.txt'); await writeFile(join(f.job, 'tracked.txt'), 'two\n'); await silent(f);
   }],
@@ -139,6 +146,14 @@ for (const [name, change, not] of [
   ['files that Git ignores', async f => { await mkdir(join(f.job, 'ignored', 'deep'), { recursive: true }); await writeFile(join(f.job, 'ignored', 'deep', 'out.log'), 'x'); }],
   ['commits on its branch', async f => { await writeFile(join(f.job, 'new.txt'), 'x'); await commitAll(f, f.job); }],
   ['a sparse checkout', async f => { await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); assert.deepEqual((await readdir(f.job)).sort(), ['.git', 'tracked.txt']); }],
+  ['ignored files whose .gitignore a sparse checkout leaves out', async f => {
+    await writeFile(join(f.job, '.gitignore'), 'node_modules/\n'); await commitAll(f, f.job); await mkdir(join(f.job, 'node_modules')); await writeFile(join(f.job, 'node_modules', 'index.js'), 'x');
+    await f.git('-C', f.job, 'sparse-checkout', 'set', '--no-cone', '/tracked.txt'); assert.deepEqual((await readdir(f.job)).sort(), ['.git', 'node_modules', 'tracked.txt']); await silent(f);
+  }],
+  ['build output in a package that a sparse checkout leaves out with its .gitignore', async f => {
+    await mkdir(join(f.job, 'other')); await writeFile(join(f.job, 'other', 'file.txt'), 'x'); await writeFile(join(f.job, 'inner', '.gitignore'), 'dist/\n'); await commitAll(f, f.job);
+    await f.git('-C', f.job, 'sparse-checkout', 'set', '--cone', 'other'); await mkdir(join(f.job, 'inner', 'dist'), { recursive: true }); await writeFile(join(f.job, 'inner', 'dist', 'out.js'), 'x'); await silent(f);
+  }],
   ['a sparse checkout with a sparse index', async f => { await mkdir(join(f.job, 'other')); await writeFile(join(f.job, 'other', 'file.txt'), 'x'); await commitAll(f, f.job); await f.git('-C', f.job, 'sparse-checkout', 'set', '--cone', '--sparse-index', 'other'); }],
   ['a split index', async f => { await f.git('-C', f.job, 'update-index', '--split-index'); }],
   ['a submodule that is not checked out', async f => { await addSubmodule(f); }],

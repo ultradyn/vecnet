@@ -80,7 +80,8 @@ async function differsFromCommit(git: Git): Promise<boolean> {
     const full = ['-c', 'core.sparseCheckout=false'];
     await git([...full, 'read-tree', 'HEAD'], LONG_MS, env);
     // An absent file is no work. The status before this one shows a deletion; what is left is what a sparse checkout leaves out.
-    return (await git([...full, ...status], LONG_MS, env)).split('\0').some(entry => entry && !entry.startsWith(' D '));
+    // It also shows every new file. This one would take ignored files for new when their .gitignore is among what is left out.
+    return (await git([...full, ...status, '--untracked-files=no'], LONG_MS, env)).split('\0').some(entry => entry && !entry.startsWith(' D '));
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
