@@ -122,8 +122,8 @@ func TestRetentionExhaustedParkedResubscribeAtReportedCursor(t *testing.T) {
 // owners deletes nothing. One slice may reach a single owner: it has 50 ms.
 func pruneEvents(ctx context.Context, t *testing.T, h *hub.Hub) {
 	t.Helper()
-	var owners int
-	if err := h.DB.QueryRowContext(ctx, `SELECT count(DISTINCT owner) FROM events`).Scan(&owners); err != nil {
+	var owners, left int
+	if err := h.DB.QueryRowContext(ctx, `SELECT count(DISTINCT owner),count(*) FROM events`).Scan(&owners, &left); err != nil {
 		t.Fatal(err)
 	}
 	for kept := 0; kept < owners; {
@@ -133,6 +133,10 @@ func pruneEvents(ctx context.Context, t *testing.T, h *hub.Hub) {
 		}
 		if slice.Owners == 0 {
 			return
+		}
+		// A slice that reports a deletion but keeps the row would never end this.
+		if left -= slice.Deleted; left < 0 {
+			t.Fatal("prune slices report more deletions than there were events")
 		}
 		if kept += slice.Owners; slice.Deleted > 0 {
 			kept = 0
