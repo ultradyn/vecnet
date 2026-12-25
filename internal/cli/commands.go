@@ -1773,13 +1773,22 @@ type pollBody struct {
 // (or its oldest retained event when nothing was acked) [PROTOCOL §2.3];
 // the CLI never builds a cursor of its own (§1.3: cursors are opaque).
 func (a *app) poll(c *client, after string, wait int) (pollBody, error) {
+	return a.pollLimit(a.ctx, c, after, wait, 0)
+}
+
+// pollLimit is poll for at most limit events; 0 leaves the limit to the hub,
+// and a hub from before the parameter ignores it.
+func (a *app) pollLimit(ctx context.Context, c *client, after string, wait, limit int) (pollBody, error) {
 	q := a.peerQuery()
 	if after != "" {
 		q.Set("after", after)
 	}
 	q.Set("wait", strconv.Itoa(wait))
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
 	var body pollBody
-	ctx, cancel := context.WithTimeout(a.ctx, requestTimeout+time.Duration(wait)*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout+time.Duration(wait)*time.Second)
 	defer cancel()
 	err := c.doNoTimeout(ctx, http.MethodGet, "/v1/events", q, nil, &body)
 	if err == nil {

@@ -108,6 +108,7 @@ func (a *app) appServerBound(s *hookState) {
 // An app-server claim is durable before it is printed: the caller's nonce
 // lets its crash-recovery ledger release even a claim whose output was lost.
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
+	hasTime := hookHasTime(a.ctx)
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
 	// The engine disables a refused binding until it has a new generation, which
@@ -238,21 +239,24 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	names := ch.peerNames()
 	out := appServerOut{Version: 1, Deliveries: []string{}, Entries: []appServerEntry{}, Priorities: map[string]string{}}
 	hubFailed := false
-	poll := func(after string) (pollBody, error) {
-		body, e := a.poll(c, after, 0)
-		if e == nil && body.NextCursor == "" {
+	polled := func(page hookEvents, e error) (hookEvents, error) {
+		if e == nil && page.NextCursor == "" {
 			// Saving it would restart at the head of the log, past waiting wakes.
 			e = errors.New("hub answered without a cursor")
 		}
 		hubFailed = e != nil && !hookPurged(e)
 		afterPoll()
 		if _, err := a.codexOwner(o, hookNow()); err != nil {
-			return pollBody{}, err
+			return hookEvents{}, err
 		}
 		if a.ctx.Err() != nil {
-			return pollBody{}, a.ctx.Err()
+			return hookEvents{}, a.ctx.Err()
 		}
-		return body, e
+		return page, e
+	}
+	poll := func(after string, limit int) (hookEvents, error) {
+		body, e := a.pollLimit(a.ctx, c, after, 0, limit)
+		return polled(newHookEvents(body, limit), e)
 	}
 	claimed := []envelope.Event{}
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
@@ -260,25 +264,17 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
 		if s.AppCursor == "" {
-			head, e := poll("head")
+			head, e := poll("head", 0)
 			if e != nil {
 				return e
 			}
-			body, e := poll("")
+			page, e := poll("", 0)
 			if e != nil && !hookPurged(e) {
 				return e
 			}
-			count := 0
-			if e == nil {
-				for _, ev := range body.Events {
-					if ev.Type == "delivery" && !s.has(eventFieldsOf(ev).deliveryID) {
-						count++
-					}
-				}
-			}
 			s.AppCursor = head.NextCursor
-			if count > 0 {
-				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, len(body.Events) == hookPageLimit)})
+			if count, _ := page.unread(s); count > 0 {
+				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, page.more)})
 			}
 			return a.ctx.Err()
 		}
@@ -350,13 +346,17 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			e := json.Unmarshal(ev.Data, &d)
 			return string(d.Message.Priority), e
 		}
-		// One replay poll, from the first eligible reference's exact predecessor.
-		replayPurged := false
-		for _, r := range slices.Clone(s.Replay) {
-			if !allowed[r.Priority] {
-				continue
+		// Each replay poll starts at the exact predecessor of the first eligible
+		// reference that is still open, so what lies between two of them is not read.
+		replayPurged, replayCut := false, false
+		for replayed := (map[string]bool{}); !replayCut; {
+			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) && !replayed[r.After] })
+			if i < 0 || len(replayed) > 0 && !hasTime() {
+				break
 			}
-			body, e := poll(r.After)
+			r := s.Replay[i]
+			replayed[r.After] = true
+			page, e := poll(r.After, hookPollLimit)
 			if hookPurged(e) {
 				replayPurged = true
 				s.Replay = slices.DeleteFunc(s.Replay, func(ref replayRef) bool {
@@ -366,33 +366,33 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 					fmt.Fprintf(a.stderr, "vecnet: app-server: replay cursor purged; dropping %s (still in inbox)\n", hookSafeID(ref.ID))
 					return true
 				})
-			} else if e != nil {
-				return e
-			} else {
-				after := r.After
-				for _, ev := range body.Events {
-					if ev.Type == "delivery" {
-						delivery := eventFieldsOf(ev).deliveryID
-						replay := slices.ContainsFunc(s.Replay, func(ref replayRef) bool { return ref.ID == delivery && allowed[ref.Priority] })
-						if replay && !s.has(delivery) {
-							p, e := priorityOf(ev)
-							if e != nil {
-								return e
-							}
-							if allowed[p] {
-								if _, e := claim(ev, after, p); e != nil {
-									return e
-								}
-							}
-						}
-					}
-					after = ev.Cursor
-				}
+				break
 			}
-			break
+			if e != nil {
+				return e
+			}
+			after := r.After
+			for i, ev := range page.Events {
+				delivery := page.ids[i]
+				replay := ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(ref replayRef) bool { return ref.ID == delivery && allowed[ref.Priority] })
+				if replay && !s.has(delivery) {
+					p, e := priorityOf(ev)
+					if e != nil {
+						return e
+					}
+					if allowed[p] {
+						ok, e := claim(ev, after, p)
+						if e != nil {
+							return e
+						}
+						replayCut = replayCut || !ok
+					}
+				}
+				after = ev.Cursor
+			}
 		}
 		after := s.AppCursor
-		body, e := poll(after)
+		page, e := poll(after, hookPollLimit)
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
@@ -402,7 +402,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return a.ctx.Err()
 			}
 			after = oldest
-			body, e = poll(after)
+			page, e = poll(after, hookPollLimit)
 			if e != nil {
 				hubFailed, out.Again = true, true
 				a.appServerBound(s)
@@ -413,39 +413,54 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return e
 		}
 		cut := false
-		for _, ev := range body.Events {
-			if a.ctx.Err() != nil {
-				return a.ctx.Err()
-			}
-			if ev.Type == "delivery" && !s.has(eventFieldsOf(ev).deliveryID) {
-				p, e := priorityOf(ev)
-				if e != nil {
-					return e
+		for {
+			start := after
+			for i, ev := range page.Events {
+				if a.ctx.Err() != nil {
+					return a.ctx.Err()
 				}
-				delivery := eventFieldsOf(ev).deliveryID
-				if allowed[p] {
-					ok := false
-					if !cut {
-						ok, e = claim(ev, after, p)
-						if e != nil {
-							return e
+				if delivery := page.ids[i]; ev.Type == "delivery" && !s.has(delivery) {
+					p, e := priorityOf(ev)
+					if e != nil {
+						return e
+					}
+					if allowed[p] {
+						ok := false
+						if !cut {
+							ok, e = claim(ev, after, p)
+							if e != nil {
+								return e
+							}
 						}
+						if !ok {
+							cut = true
+							more[delivery] = true
+						}
+					} else if p == "wake_idle" && !cut && !slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == delivery }) {
+						s.Replay = append(s.Replay, replayRef{ID: delivery, After: after, Priority: p, Order: nextOrder()})
 					}
-					if !ok {
-						cut = true
-						more[delivery] = true
-					}
-				} else if p == "wake_idle" && !cut && !slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == delivery }) {
-					s.Replay = append(s.Replay, replayRef{ID: delivery, After: after, Priority: p, Order: nextOrder()})
 				}
+				if !cut {
+					s.AppCursor = ev.Cursor
+				}
+				after = ev.Cursor
 			}
-			if !cut {
-				s.AppCursor = ev.Cursor
+			if cut {
+				break
 			}
-			after = ev.Cursor
-		}
-		if !cut {
-			s.AppCursor = body.NextCursor
+			s.AppCursor = page.NextCursor
+			if len(out.Deliveries) > 0 || !page.more || page.NextCursor == start || !hasTime() {
+				break
+			}
+			after = page.NextCursor
+			next, e := polled(a.hookPollOn(c, after))
+			if hubFailed || hookPurged(e) {
+				break // the place is saved; the engine asks again
+			}
+			if e != nil {
+				return e // the binding changed
+			}
+			page = next
 		}
 		for _, r := range s.Replay {
 			if allowed[r.Priority] && !s.has(r.ID) {
@@ -453,7 +468,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		out.More = len(more)
-		out.Again = !cut && len(body.Events) >= hookPageLimit || replayPurged && len(more) > 0
+		out.Again = !cut && page.more || replayPurged && len(more) > 0
 		a.appServerBound(s)
 		if len(claimed) > 0 {
 			a.rememberEvents(ch, claimed)

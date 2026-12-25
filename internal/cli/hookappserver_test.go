@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,9 @@ type appHookFixture struct {
 	events    []envelope.Event
 	purged    map[string]bool
 	polls     []string
+	asked     []string // polls with their limit
+	failAfter int      // answer this many polls, then 503
+	delay     time.Duration
 	failure   string
 	acked     string
 	acks      int
@@ -101,7 +105,14 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			return
 		}
 		after := r.URL.Query().Get("after")
+		limit := r.URL.Query().Get("limit")
 		f.polls = append(f.polls, after)
+		f.asked = append(f.asked, strings.TrimSpace(after+" "+limit))
+		time.Sleep(f.delay)
+		if f.failAfter > 0 && len(f.polls) > f.failAfter {
+			http.Error(w, "unavailable", 503)
+			return
+		}
 		if after == "" {
 			after = f.acked
 		}
@@ -143,8 +154,12 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			next = f.events[len(f.events)-1].Cursor
 		}
 		page := f.events[start:]
-		if len(page) > hookPageLimit {
-			page = page[:hookPageLimit]
+		size := hookPageLimit
+		if limit != "" {
+			size, _ = strconv.Atoi(limit)
+		}
+		if len(page) > size {
+			page = page[:size]
 			next = page[len(page)-1].Cursor
 		}
 		hookPage(w, page, next)
@@ -242,6 +257,18 @@ func (f *appHookFixture) run(t *testing.T, nonce, priorities string, extra ...st
 		t.Fatalf("invalid app-server envelope %q", out)
 	}
 	return got, out, errs
+}
+
+// runFor is run with a deadline, for what a claim does as its time runs short.
+func (f *appHookFixture) runFor(t *testing.T, budget time.Duration, nonce, priorities string) (appHookOutput, string) {
+	t.Helper()
+	setHookBudget(t, budget)
+	out, errs := runHook(t, f.env, "--event", "app-server", "--claim", nonce, "--priorities", priorities, "--profile", "p", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration)
+	var got appHookOutput
+	if e := json.Unmarshal([]byte(out), &got); e != nil {
+		t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)
+	}
+	return got, out
 }
 func appHookIDs(t *testing.T, got appHookOutput, want ...string) {
 	t.Helper()
@@ -701,28 +728,6 @@ func TestHookAppServerUnsavedClaimPrintsNothing(t *testing.T) {
 	}
 	got, _, _ := f.run(t, "c2", "wake")
 	appHookIDs(t, got, "dly_1")
-}
-
-// The hub answers at most hookPageLimit events. The watch announces a wake that
-// lies behind them once, so the engine must be told to read on.
-func TestHookAppServerFullPageAsksForAnother(t *testing.T) {
-	f := newAppHookFixture(t)
-	for range hookPageLimit {
-		f.add(t, "hold", "later", "")
-	}
-	f.add(t, "wake", "one", "")
-	got, out, _ := f.run(t, "c1", "wake")
-	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
-		t.Fatalf("full page: %q", out)
-	}
-	got, out, _ = f.run(t, "c2", "wake")
-	appHookIDs(t, got, fmt.Sprintf("dly_%d", hookPageLimit+1))
-	if got.Again {
-		t.Fatalf("last page: %q", out)
-	}
-	if got, out, _ = f.run(t, "c3", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
-		t.Fatalf("end of the log: %q", out)
-	}
 }
 
 // Retention can overtake the oldest cursor that the hub has just named.
