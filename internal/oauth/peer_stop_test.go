@@ -2,15 +2,22 @@ package oauth_test
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/events"
 	"github.com/XertroV/vecnet/internal/mcpdiag"
+	"github.com/XertroV/vecnet/internal/mcpserver"
 	"github.com/XertroV/vecnet/internal/testhub"
+	"github.com/XertroV/vecnet/internal/webhook"
 )
 
 // wantLinkNeeded requires that this browser's cookie approves nobody.
@@ -217,6 +224,214 @@ func TestLinkLeavesPrincipalSubscription(t *testing.T) {
 	for id, sub := range ids {
 		if s, err := events.NewStore(env.Hub).Get(ctx, sub); err != nil || s.PausedReason != "" {
 			t.Errorf("the link paused the principal's subscription for %s: %q, %v", id, s.PausedReason, err)
+		}
+	}
+}
+
+type subscribeAnswer struct {
+	*http.Response
+	body string
+}
+
+// subscribeParams are the params of an events/subscribe to cb; cursor "" sends none.
+func subscribeParams(cb *testhub.Callback, args map[string]any, secret, cursor string) map[string]any {
+	p := map[string]any{
+		"name":      events.Name,
+		"arguments": args,
+		"delivery":  map[string]any{"mode": "webhook", "url": cb.URL, "secret": secret},
+	}
+	if cursor != "" {
+		p["cursor"] = cursor
+	}
+	return p
+}
+
+// letIn sends an events/subscribe and returns once the hub has authenticated it:
+// the hub asks for the body (100 Continue) only after that. The answer follows.
+func letIn(t *testing.T, env *testhub.Env, access string, params map[string]any) <-chan subscribeAnswer {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan struct{})
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{Got100Continue: func() { close(in) }})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, env.URL+"/mcp", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", mcpserver.ProtoCurrent)
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("Expect", "100-continue")
+	client := &http.Client{Transport: &http.Transport{ExpectContinueTimeout: time.Minute, DisableKeepAlives: true}}
+	answer := make(chan subscribeAnswer, 1)
+	go func() {
+		defer close(answer)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Errorf("subscribe: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("subscribe: %v", err)
+			return
+		}
+		answer <- subscribeAnswer{resp, string(out)}
+	}()
+	select {
+	case <-in:
+	case <-time.After(time.Minute):
+		t.Fatal("the hub did not let the subscribe in")
+	}
+	return answer
+}
+
+// A subscribe waits for its callback, and longer behind another one for the same
+// callback. If the credential that asked ends meanwhile, the subscribe ends with
+// it: 401, as the next request gets, and nothing goes to that callback.
+func TestSubscribeInFlightEndsWithItsCredential(t *testing.T) {
+	ctx := context.Background()
+	admin := func(t *testing.T, env *testhub.Env, path string) {
+		t.Helper()
+		if resp, body := env.Do(env.OperatorSecret, "POST", "/v1/admin/"+path, nil); resp.StatusCode >= 300 {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, body)
+		}
+	}
+	bearer := func(t *testing.T, env *testhub.Env) (string, string) { return env.NewPeer("grokbot", "my-dot") }
+	oauth := func(t *testing.T, env *testhub.Env) (string, string) {
+		_, peer, got := login(t, env)
+		return peer, got.AccessToken
+	}
+	principal := func(t *testing.T, env *testhub.Env) (string, string) {
+		prn, secret := env.NewPrincipal("owner")
+		peer, _, err := env.Hub.AddPeer(ctx, "grokbot", "my-dot", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return peer, secret
+	}
+	link := func(t *testing.T, env *testhub.Env, peer string) {
+		b := newBrowser(t, env)
+		if got := b.exchange(b.code(verifierA, linkCode(t, env, peer)), verifierA); got.status != http.StatusOK {
+			t.Fatalf("exchange: %d %s", got.status, got.Error)
+		}
+	}
+	archive := func(t *testing.T, env *testhub.Env, peer string) {
+		for _, action := range []string{"archive", "unarchive", "enable"} {
+			admin(t, env, "peers/"+peer+"/"+action)
+		}
+	}
+	for name, tc := range map[string]struct {
+		start func(*testing.T, *testhub.Env) (peer, access string)
+		cut   func(*testing.T, *testhub.Env, string)
+	}{
+		"bearer, link":    {bearer, link},
+		"bearer, archive": {bearer, archive},
+		"bearer, rotate": {bearer, func(t *testing.T, env *testhub.Env, peer string) {
+			admin(t, env, "peers/"+peer+"/rotate")
+		}},
+		"principal, rotate": {principal, func(t *testing.T, env *testhub.Env, peer string) {
+			prn, err := env.Hub.PeerPrincipal(ctx, peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admin(t, env, "principals/"+prn+"/rotate")
+		}},
+		"OAuth login, link":    {oauth, link},
+		"OAuth login, archive": {oauth, archive},
+	} {
+		// The credential has subscriptions at the callback already, or these are
+		// its first.
+		for _, refresh := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: ", new", true: ", refresh"}[refresh], func(t *testing.T) {
+				env := testhub.Start(t)
+				store := events.NewStore(env.Hub)
+				peer, access := tc.start(t, env)
+				_, sender := env.NewPeer("session", "sender")
+				cb := testhub.NewCallback(t)
+				one, two := map[string]any{"peer_id": peer}, map[string]any{"peer_id": peer, "types": []string{"delivery"}}
+				secret, cursor := webhook.NewSecret(), ""
+				if refresh {
+					for _, args := range []map[string]any{one, two} {
+						if resp, body := mcp(t, env, access, "events/subscribe", subscribeParams(cb, args, secret, "")); resp.StatusCode != http.StatusOK || strings.Contains(body, `"error"`) {
+							t.Fatalf("subscribe: %d %s", resp.StatusCode, body)
+						}
+					}
+					cursor = "head"
+				}
+				before := map[string]eventlog.Cursor{}
+				had, err := store.Active(ctx, env.Now.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, s := range had {
+					before[s.ID] = s.Cursor
+				}
+				// Not pushed yet: the head is past where the subscriptions stand.
+				if resp, body := env.Do(sender, "POST", "/v1/messages", map[string]any{
+					"idempotency_key": "unread", "priority": "wake", "recipients": []string{peer}, "content": map[string]any{"text": "unread"},
+				}); resp.StatusCode != http.StatusAccepted {
+					t.Fatalf("send: %d %s", resp.StatusCode, body)
+				}
+				held, release := make(chan struct{}), make(chan struct{})
+				var first, last sync.Once
+				answerAll := func() { last.Do(func() { close(release) }) }
+				t.Cleanup(answerAll)
+				cb.OnChallenge(func(challenge string, w http.ResponseWriter, _ *http.Request) {
+					first.Do(func() { close(held) })
+					<-release
+					_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+				})
+				// The new secret asks for a challenge; the old one would need none.
+				challenged := letIn(t, env, access, subscribeParams(cb, one, webhook.NewSecret(), cursor))
+				select {
+				case <-held:
+				case <-time.After(time.Minute):
+					t.Fatal("no challenge")
+				}
+				queued := letIn(t, env, access, subscribeParams(cb, two, secret, ""))
+
+				tc.cut(t, env, peer)
+				answerAll()
+				for which, answer := range map[string]<-chan subscribeAnswer{"challenged": challenged, "queued": queued} {
+					resp, ok := <-answer
+					if !ok {
+						continue // reported
+					}
+					if which == "queued" && strings.Contains(resp.body, `"not_linked"`) {
+						continue // the login ended before the hub looked up its peer
+					}
+					if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), "resource_metadata=") {
+						t.Errorf("%s subscribe: %d %s; want the 401 of the next request", which, resp.StatusCode, resp.body)
+					}
+				}
+				subs, err := store.Active(ctx, env.Now.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(subs) != len(before) {
+					t.Errorf("%d subscriptions, want the %d from before", len(subs), len(before))
+				}
+				for _, s := range subs {
+					if s.Cursor != before[s.ID] {
+						t.Errorf("cursor = %s, want %s: the next holder would miss a message", s.Cursor, before[s.ID])
+					}
+				}
+				wakeDot(t, env, sender, peer, "after")
+				if n := len(cb.Posts()); n != 0 {
+					t.Errorf("the old holder's callback got %d posts, want 0", n)
+				}
+				for id := range before {
+					// An unverified one gets no pushes until a challenge passes.
+					if s, err := store.Get(ctx, id); err != nil || (s.Verified && s.PausedReason == "") {
+						t.Errorf("subscription %s still stands: %v", id, err)
+					}
+				}
+			})
 		}
 	}
 }

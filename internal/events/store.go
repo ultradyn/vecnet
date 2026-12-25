@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/audit"
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
@@ -137,6 +138,26 @@ func (st *Store) now() time.Time {
 	return time.Now()
 }
 
+type subscriberKey struct{}
+
+// WithSubscriber ties the writes of an events/subscribe to the credential that
+// asked for it: with this context Upsert, SetCursor and MarkVerifiedAt write
+// nothing and return auth.ErrUnauthenticated once that credential has ended. The
+// callback decides how long a subscribe waits after its authentication, and what
+// ended the credential has paused its subscriptions by then.
+func WithSubscriber(ctx context.Context, c auth.Caller) context.Context {
+	return context.WithValue(ctx, subscriberKey{}, c)
+}
+
+// subscriberStands is the check of WithSubscriber, in the transaction that writes.
+func (st *Store) subscriberStands(ctx context.Context, tx *sql.Tx) error {
+	c, ok := ctx.Value(subscriberKey{}).(auth.Caller)
+	if !ok {
+		return nil
+	}
+	return st.hub.Auth.Recheck(ctx, tx, c)
+}
+
 // canonicalArgs is the stored and compared form of arguments: encoding/json
 // sorts map keys, so equal arguments are equal strings.
 func canonicalArgs(args map[string]any) (string, error) {
@@ -214,6 +235,9 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 	var created bool
 	err = st.DB.Tx(ctx, func(tx *sql.Tx) error {
 		id, created = "", false
+		if err := st.subscriberStands(ctx, tx); err != nil {
+			return err
+		}
 		interval := RefreshInterval
 		if st.hub != nil {
 			snapshot, err := st.hub.Preferences.LoadSnapshot(ctx, tx)
@@ -460,11 +484,16 @@ func (st *Store) MarkVerified(ctx context.Context, id string) error {
 // MarkVerifiedAt retains the original verification time when reusing a cached pass.
 func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Time) error {
 	now := envelope.FormatTime(st.now())
-	if _, err := st.DB.ExecContext(ctx,
-		`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id); err != nil {
-		return fmt.Errorf("events: mark verified: %w", err)
-	}
-	return nil
+	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStands(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id); err != nil {
+			return fmt.Errorf("events: mark verified: %w", err)
+		}
+		return nil
+	})
 }
 
 // SetCursor moves a subscription to cur, which the caller vouches is retained,
@@ -483,6 +512,9 @@ func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Ti
 // cursor is replaced, undelivered rows stay queued.
 func (st *Store) SetCursor(ctx context.Context, id string, cur eventlog.Cursor, clientHas bool) error {
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStands(ctx, tx); err != nil {
+			return err
+		}
 		if err := checkReplayAvailable(ctx, tx, id); err != nil {
 			return err
 		}
