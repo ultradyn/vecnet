@@ -122,7 +122,9 @@ func historyPin(ctx context.Context, q historyQuery, id, thread string, limit in
 		{"reference_event", `SELECT EXISTS(SELECT 1 FROM events WHERE msg_id=?)`, []any{id}},
 		{"inline_event", `SELECT EXISTS(SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message.message_id')=?)`, []any{id}},
 		{"history_event", `SELECT EXISTS(SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message_id')=?)`, []any{id}},
-		{"receipt_event", `SELECT EXISTS(SELECT 1 FROM deliveries d WHERE d.msg_id=? AND EXISTS(SELECT 1 FROM events e WHERE e.payload_format='inline' AND json_extract(e.data,'$.delivery_id')=d.dly_id))`, []any{id}},
+		// The + drops the column's affinity, which would keep SQLite from seeking
+		// the index on the event's delivery_id.
+		{"receipt_event", `SELECT EXISTS(SELECT 1 FROM deliveries d WHERE d.msg_id=? AND EXISTS(SELECT 1 FROM events e WHERE e.payload_format='inline' AND json_extract(e.data,'$.delivery_id')=+d.dly_id))`, []any{id}},
 		{"events_outbox", `SELECT EXISTS(SELECT 1 FROM deliveries d WHERE d.msg_id=? AND EXISTS(SELECT 1 FROM event_outbox o WHERE o.event_id=d.dly_id))`, []any{id}},
 		{"unsupported_job", `SELECT EXISTS(SELECT 1 FROM jobs WHERE thr_id=?)`, []any{thread}},
 		{"unsupported_approval", `SELECT EXISTS(SELECT 1 FROM approvals WHERE msg_id=?)`, []any{id}},
