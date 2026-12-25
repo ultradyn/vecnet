@@ -56,6 +56,11 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends bubblewrap tmux
+      # Ubuntu 24.04 refuses them by default, and the sandbox tests then skip themselves.
+      - name: Allow user namespaces without root
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-net true
       - name: Install the pinned Playwright and its headless Chromium
         run: |
           mkdir -p "$RUNNER_TEMP/playwright"

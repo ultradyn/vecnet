@@ -435,10 +435,11 @@ secret, no cache, actions pinned to a commit.
 
 A hosted runner has no `just`, `tmux` or `bubblewrap`, so the job installs them, and
 the Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2`
-only runs the command: the runner is the limit there. A test that needs a sandbox
-skips itself when the runner's kernel refuses the namespaces, so read the skipped
-tests in the log before you take them as passed. The job holds one runner beside
-Release; in a simulation that made Release 0 to 4 s longer.
+only runs the command: the runner is the limit there. Ubuntu 24.04 lets no program
+without root make a user namespace, and the sandbox tests skip themselves then, so
+the job lifts that restriction on its runner and fails when `bwrap` still does not
+work. The job holds one runner beside Release; in a simulation that made Release 0
+to 4 s longer.
 
 The `race` job runs the Go race detector once a day and when started by hand, never
 for a pull request or a push, because it would hold runners that Release needs. A
