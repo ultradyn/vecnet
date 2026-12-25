@@ -456,6 +456,9 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e = os.Remove(filepath.Join(root(o.Home), pendingName)); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return Result{}, e
 	}
+	if old != nil && old.Release != release {
+		prune(ctx, o.Home, release, old.Release)
+	}
 	r := desired.result(true)
 	r.BinarySHA256 = sum(binary)
 	return r, nil
@@ -478,7 +481,8 @@ func previewWindowsRelease(ctx context.Context, release string, files map[string
 	if !repairAllowed {
 		return false, errors.New("unrecognized staged release is modified; refusing replacement")
 	}
-	return false, safeBackupTree(ctx, release)
+	_, e := safeBackupTree(ctx, release)
+	return false, e
 }
 func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest, []byte, error) {
 	old, pending, e := optionalManifests(home)

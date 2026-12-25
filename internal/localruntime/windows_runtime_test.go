@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -975,17 +976,142 @@ func TestWindowsReleaseWalk(t *testing.T) {
 			if (e == nil) != (tc.want == "") || e != nil && !strings.Contains(e.Error(), tc.want) {
 				t.Errorf("verification: %v, want %q", e, tc.want)
 			}
-			if e = safeBackupTree(context.Background(), release); (e == nil) != tc.movable {
+			if _, e = safeBackupTree(context.Background(), release); (e == nil) != tc.movable {
 				t.Errorf("backup check: %v", e)
 			}
 			canceled, cancel := context.WithCancel(context.Background())
 			cancel()
-			if e := errors.Join(verifyRelease(canceled, release, files), safeBackupTree(canceled, release)); !errors.Is(e, context.Canceled) {
-				t.Errorf("canceled: %v", e)
+			if e := verifyRelease(canceled, release, files); !errors.Is(e, context.Canceled) {
+				t.Errorf("canceled verification: %v", e)
+			}
+			if _, e := safeBackupTree(canceled, release); !errors.Is(e, context.Canceled) {
+				t.Errorf("canceled backup check: %v", e)
 			}
 			if e = os.Rename(release, release+".moved"); e != nil {
 				t.Errorf("a handle was left open: %v", e)
 			}
 		})
+	}
+}
+
+// tellCommandLines reports whether this system can tell command lines. Wine 10
+// cannot, and then pruning would remove nothing, so they are left empty for t.
+func tellCommandLines(t *testing.T) bool {
+	t.Helper()
+	line, e := commandLine(windows.CurrentProcess())
+	if e == nil {
+		if !strings.Contains(line, filepath.Base(os.Args[0])) {
+			t.Errorf("own command line: %q", line)
+		}
+		return true
+	}
+	t.Logf("no command lines: %v", e)
+	before := commandLine
+	commandLine = func(windows.Handle) (string, error) { return "", nil }
+	t.Cleanup(func() { commandLine = before })
+	return false
+}
+func TestWindowsUpgradesKeepTwoReleases(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	lines := tellCommandLines(t)
+	// The installed CLI is this test, so that it can be started from a release.
+	self, e := os.ReadFile(os.Args[0])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(o.Binary, self, 0700); e != nil {
+		t.Fatal(e)
+	}
+	install := func(version string) string {
+		t.Helper()
+		o.Version = version
+		release := ensureWindowsTest(t, o).Release
+		if _, e := Read(o.Home); e != nil {
+			t.Fatal(e)
+		}
+		Age(t, root(o.Home))
+		return release
+	}
+	expect := func(when string, releases ...string) {
+		t.Helper()
+		got := ReleaseNames(t, o.Home)
+		for i := range releases {
+			releases[i] = filepath.Base(releases[i])
+		}
+		slices.Sort(got)
+		slices.Sort(releases)
+		if !slices.Equal(got, releases) {
+			t.Fatalf("%s: %v, want %v", when, got, releases)
+		}
+	}
+	v1, v2 := install("v1"), install("v2")
+	expect("after one upgrade", v1, v2)
+	v3 := install("v3")
+	expect("after two upgrades", v2, v3)
+	if e := os.Remove(filepath.Join(v3, "windows-host.ps1")); e != nil {
+		t.Fatal(e)
+	}
+	install("v3")
+	expect("after a repair of the same release", v2, v3)
+
+	// Like Node, the first process names the release on its command line only.
+	named := exec.Command(os.Args[0], "-test.run=^TestSleepHelper$", "sleep", v2)
+	started := exec.Command(filepath.Join(v3, "vecnet.exe"), "-test.run=^TestSleepHelper$", "sleep")
+	for _, c := range []*exec.Cmd{named, started} {
+		if e := c.Start(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	stop := sync.OnceFunc(func() {
+		for _, c := range []*exec.Cmd{named, started} {
+			_ = c.Process.Kill()
+			_ = c.Wait()
+		}
+	})
+	defer stop()
+	v4 := install("v4")
+	v5 := install("v5")
+	if lines {
+		expect("while two old releases are in use", v2, v3, v4, v5)
+	} else {
+		expect("while an old release is in use", v3, v4, v5)
+	}
+	stop()
+	// The system can hold the program for a moment after its process ended.
+	previous, latest := v4, v5
+	for i := 6; i < 10 && len(ReleaseNames(t, o.Home)) != 2; i++ {
+		time.Sleep(200 * time.Millisecond)
+		previous, latest = latest, install(fmt.Sprintf("v%d", i))
+	}
+	expect("after their processes ended", previous, latest)
+}
+
+// A program that has a file of an old release open can stop its removal. Then
+// the release stays whole, or it is gone under its name: a release with files
+// missing would block every return to that version.
+func TestWindowsOpenFileInOldRelease(t *testing.T) {
+	o, _ := windowsUpgradeFixture(t)
+	tellCommandLines(t)
+	first := ensureWindowsTest(t, o)
+	Age(t, root(o.Home))
+	f, e := platform.OpenFile(filepath.Join(first.Release, "vecnet.exe"), os.O_RDONLY, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	next := o
+	for _, version := range []string{"v2", "v3"} {
+		next.Version = version
+		ensureWindowsTest(t, next)
+		Age(t, root(o.Home))
+	}
+	_, e = os.Lstat(first.Release)
+	t.Logf("the release with the open file: %v", e)
+	f.Close()
+	if !ensureWindowsTest(t, o).Changed {
+		t.Fatal("going back changed nothing")
+	}
+	if got := ReleaseNames(t, o.Home); len(got) != 2 {
+		t.Fatalf("releases %v", got)
 	}
 }

@@ -271,6 +271,7 @@ func AutomaticRefused(home, version string) bool {
 // precede every installation write.
 // The applied manifest advances only after activation succeeds; pending metadata
 // authorizes retrying a unit written before an interrupted or failed activation.
+// An upgrade keeps the release before it and removes older ones that are not in use.
 func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e := ctx.Err(); e != nil {
 		return Result{}, e
@@ -470,6 +471,9 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	}
 	if e = syncDir(root(home)); e != nil {
 		return Result{}, e
+	}
+	if old != nil && old.Release != release {
+		prune(ctx, home, release, old.Release)
 	}
 	r := desired.result(true)
 	r.BinarySHA256 = sum(binary)

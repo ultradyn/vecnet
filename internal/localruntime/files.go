@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const unitBackupSuffix = ".service"
@@ -202,7 +203,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if !repairAllowed {
 			return false, errors.New("unrecognized staged release is modified; refusing replacement")
 		}
-		if e = safeBackupTree(ctx, release); e != nil {
+		if _, e = safeBackupTree(ctx, release); e != nil {
 			return false, e
 		}
 		damaged = true
@@ -259,7 +260,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 	}
 	if damaged {
-		backupRoot := filepath.Join(root(home), "repair-backups")
+		backupRoot := filepath.Join(root(home), repairBackups)
 		if e = mkdirSafe(home, backupRoot, 0700); e != nil {
 			return false, e
 		}
@@ -274,6 +275,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 			_ = os.Remove(backup)
 			return false, e
 		}
+		stampBackup(backup)
 		if e = syncDir(backupRoot); e != nil {
 			return false, e
 		}
@@ -350,10 +352,11 @@ func verifyRelease(ctx context.Context, release string, files map[string][]byte)
 }
 
 // Backups preserve unknown entries without following symlinks or opening files.
-// Foreign-owned trees and unbounded traversals remain explicit conflicts.
-func safeBackupTree(ctx context.Context, path string) error {
+// Foreign-owned trees and unbounded traversals remain explicit conflicts. The
+// result is the time of the last change to anything in the tree.
+func safeBackupTree(ctx context.Context, path string) (changed time.Time, e error) {
 	entries := 0
-	return filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
+	e = filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -371,6 +374,10 @@ func safeBackupTree(ctx context.Context, path string) error {
 		if e = owned(st); e != nil {
 			return e
 		}
+		if st.ModTime().After(changed) {
+			changed = st.ModTime()
+		}
 		return nil
 	})
+	return changed, e
 }

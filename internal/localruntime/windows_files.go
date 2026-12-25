@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
@@ -292,7 +293,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if !repairAllowed {
 			return false, errors.New("unrecognized staged release is modified; refusing replacement")
 		}
-		if e = safeBackupTree(ctx, release); e != nil {
+		if _, e = safeBackupTree(ctx, release); e != nil {
 			return false, e
 		}
 		damaged = true
@@ -341,7 +342,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 	}
 	if damaged {
-		backups := filepath.Join(root(home), "repair-backups")
+		backups := filepath.Join(root(home), repairBackups)
 		if e = mkdirSafe(home, backups, 0700); e != nil {
 			return false, e
 		}
@@ -355,6 +356,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if e = platform.Replace(release, backup); e != nil {
 			return false, e
 		}
+		stampBackup(backup)
 	}
 	if e = platform.Replace(tmp, release); e != nil {
 		return false, e
@@ -461,7 +463,15 @@ func verifyRelease(ctx context.Context, release string, files map[string][]byte)
 	return nil
 }
 
-// Refuse reparse points and hard links even while preserving an unknown tree.
-func safeBackupTree(ctx context.Context, path string) error {
-	return walkPrivate(ctx, path, 100000, "managed release backup inspection limit exceeded", func(string, *os.File, bool) error { return nil })
+// Refuse reparse points and hard links even while preserving an unknown tree. The
+// result is the time of the last change to anything in the tree.
+func safeBackupTree(ctx context.Context, path string) (changed time.Time, e error) {
+	e = walkPrivate(ctx, path, 100000, "managed release backup inspection limit exceeded", func(_ string, f *os.File, _ bool) error {
+		st, e := f.Stat()
+		if e == nil && st.ModTime().After(changed) {
+			changed = st.ModTime()
+		}
+		return e
+	})
+	return changed, e
 }

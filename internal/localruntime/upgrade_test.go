@@ -5,9 +5,13 @@ package localruntime_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/localruntime"
 )
@@ -150,5 +154,102 @@ func TestUpgradeRecoversAfterTwoInterruptions(t *testing.T) {
 				t.Error("a unit put back by hand was replaced")
 			}
 		})
+	}
+}
+
+func sameNames(got []string, want ...string) bool {
+	for i, path := range want {
+		want[i] = filepath.Base(path)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	return slices.Equal(got, want)
+}
+
+func TestUpgradesKeepTwoReleases(t *testing.T) {
+	o, _ := upgradeFixture(t)
+	root := filepath.Join(o.Home, ".local/share/vecnet-codex")
+	install := func(version string) string {
+		o := o
+		o.Version = version
+		release := ensure(t, o).Release
+		if _, e := localruntime.Read(o.Home); e != nil {
+			t.Fatal(e)
+		}
+		localruntime.Age(t, root)
+		return release
+	}
+	v1, v2 := install("v1"), install("v2")
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v1, v2) {
+		t.Fatalf("after one upgrade: %v", names)
+	}
+	v3 := install("v3")
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v2, v3) {
+		t.Fatalf("after two upgrades: %v", names)
+	}
+	// A repair of the same release does not know what came before it.
+	if e := os.WriteFile(filepath.Join(v3, "vecnet"), []byte("damaged"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	repaired := o
+	repaired.Version = "v3"
+	ensure(t, repaired)
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v2, v3) {
+		t.Fatalf("after a repair: %v", names)
+	}
+	// The backup counts from the repair, not from the time the release was made.
+	backups, e := os.ReadDir(filepath.Join(root, "repair-backups"))
+	if e != nil || len(backups) != 1 {
+		t.Fatalf("backups %v %v", backups, e)
+	}
+	if st, e := backups[0].Info(); e != nil || time.Since(st.ModTime()) > time.Hour {
+		t.Errorf("backup dated %v: %v", st.ModTime(), e)
+	}
+	localruntime.Age(t, root)
+	// Going back to a removed release installs it again.
+	install("v1")
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v1, v3) {
+		t.Fatalf("after going back: %v", names)
+	}
+}
+
+func TestReleasesOfRunningProcessesAreKept(t *testing.T) {
+	o, _ := upgradeFixture(t)
+	// The installed CLI is this test, so that it can be started from a release.
+	if e := os.WriteFile(o.Binary, read(t, os.Args[0]), 0700); e != nil {
+		t.Fatal(e)
+	}
+	install := func(version string) string {
+		o := o
+		o.Version = version
+		release := ensure(t, o).Release
+		localruntime.Age(t, filepath.Dir(release))
+		return release
+	}
+	v1, v2 := install("v1"), install("v2")
+	started := exec.Command(filepath.Join(v1, "vecnet"), "-test.run=^TestSleepHelper$", "sleep")
+	started.Args[0] = "vecnet"
+	// Like Node, this one names the release on its command line only.
+	named := exec.Command(os.Args[0], "-test.run=^TestSleepHelper$", "sleep", v2)
+	for _, c := range []*exec.Cmd{started, named} {
+		if e := c.Start(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	stop := sync.OnceFunc(func() {
+		for _, c := range []*exec.Cmd{started, named} {
+			_ = c.Process.Kill()
+			_ = c.Wait()
+		}
+	})
+	defer stop()
+	v3, v4 := install("v3"), install("v4")
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v1, v2, v3, v4) {
+		t.Fatalf("while two old releases are in use: %v", names)
+	}
+	stop()
+	v5 := install("v5")
+	if names := localruntime.ReleaseNames(t, o.Home); !sameNames(names, v4, v5) {
+		t.Fatalf("after their processes ended: %v", names)
 	}
 }
