@@ -11,13 +11,22 @@ export interface RuntimeSnapshot {
   reason?: string;
   version?: string;
 }
-export type RuntimeStatusPost = (binding: Binding, snapshot: RuntimeSnapshot, signal: AbortSignal) => Promise<boolean>;
+/** `reason_refused`: the hub is older than the reported reason. */
+export type RuntimeStatusPost = (binding: Binding, snapshot: RuntimeSnapshot, signal: AbortSignal) => Promise<boolean | 'reason_refused'>;
 type Entry = { binding: Binding; engine: { runtimeStatus(): RuntimeSnapshot } };
-type Slot = { entry: Entry; pending: boolean; active?: AbortController; sentSignature?: string; signature?: string; reportedAt: number; failed: boolean };
+type Slot = { entry: Entry; pending: boolean; active?: AbortController; sentSignature?: string; signature?: string; reportedAt: number; failed: boolean; olderHub: boolean };
 const offline: RuntimeSnapshot = { state: 'offline', delivery: 'unavailable', reason: 'stopped' };
+/** What a hub that does not know system_error can be told instead. */
+function forHub(snapshot: RuntimeSnapshot, olderHub: boolean): RuntimeSnapshot {
+  return olderHub && snapshot.reason === 'system_error' ? { ...snapshot, state: 'offline', reason: 'not_loaded' } : snapshot;
+}
 
+function refusedReason(output: string): boolean {
+  try { return JSON.parse(output).refused === 'reason'; } catch { return false; }
+}
 /** The credential-holding CLI validates exact ownership under the handoff lock.
- * Stdin is a closed shape; neither subprocess output nor errors are logged. */
+ * Stdin is a closed shape; neither subprocess output nor errors are logged. Of
+ * the output only the refusal of a reason counts. */
 export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>): RuntimeStatusPost {
   const env = cliEnvironment(sourceEnv);
   return (binding, snapshot, signal) => new Promise(resolve => {
@@ -26,16 +35,17 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
     const command = commandInvocation([bin, '--net', binding.profile, ...(binding.as ? ['--as', binding.as] : []),
       'codex', 'report-status', ...ownerArgs(binding)], env);
     const child = spawn(command.file, command.args,
-    { ...command, windowsHide: true, env: { ...env, VECNET_CONFIG: binding.configPath! }, stdio: ['pipe', 'ignore', 'ignore'] });
-    let settled = false;
+    { ...command, windowsHide: true, env: { ...env, VECNET_CONFIG: binding.configPath! }, stdio: ['pipe', 'pipe', 'ignore'] });
+    let settled = false, output = '';
     const kill = () => { terminateProcess(child); };
     const timeout = setTimeout(kill, 4000);
-    const finish = (ok: boolean) => {
+    const finish = (result: boolean | 'reason_refused') => {
       if (settled) return;
-      settled = true; clearTimeout(timeout); signal.removeEventListener('abort', kill); resolve(ok && !signal.aborted);
+      settled = true; clearTimeout(timeout); signal.removeEventListener('abort', kill); resolve(!signal.aborted && result);
     };
     child.once('error', () => finish(false));
-    child.once('close', code => finish(code === 0));
+    child.stdout.setEncoding('utf8').on('data', (part: string) => { if (output.length < 1024) output += part; });
+    child.once('close', code => finish(code === 0 || (refusedReason(output) && 'reason_refused')));
     child.stdin.on('error', () => {});
     signal.addEventListener('abort', kill, { once: true });
     // Close the spawn/listener race if cancellation happened synchronously.
@@ -57,14 +67,17 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
       if (!slot.pending || slot.active) continue;
       if (slot.entry.binding.expiresAt <= o.clock.now()) { slots.delete(key); continue; }
       slot.pending = false;
-      const snapshot = stopping ? { ...offline, version: slot.entry.engine.runtimeStatus().version } : slot.entry.engine.runtimeStatus();
+      const current = slot.entry.engine.runtimeStatus();
+      const snapshot = stopping ? { ...offline, version: current.version } : forHub(current, slot.olderHub);
       const signature = JSON.stringify(snapshot), controller = new AbortController();
       slot.active = controller; slot.sentSignature = signature; active++;
       // Defer invocation so even a throwing adapter cannot break local reloads.
       void Promise.resolve().then(() => controller.signal.aborted ? false : o.post(slot.entry.binding, snapshot, controller.signal))
-        .catch(() => false).then(ok => {
+        .catch(() => false).then(result => {
           if (slots.get(key) !== slot || controller.signal.aborted) return;
-          if (ok) { slot.signature = signature; slot.reportedAt = o.clock.now(); slot.failed = false; }
+          if (result === 'reason_refused' && snapshot.reason === 'system_error') {
+            slot.olderHub = slot.pending = true; o.log.info('codex_runtime_status_reason_refused', { reason: snapshot.reason });
+          } else if (result === true) { slot.signature = signature; slot.reportedAt = o.clock.now(); slot.failed = false; }
           else if (!slot.failed) { slot.failed = true; o.log.warn('codex_runtime_status_failed'); }
         }).finally(() => { slot.active = undefined; active--; pump(); });
     }
@@ -78,9 +91,9 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
         if (entry.binding.expiresAt <= now || !validOwner(ownerOf(entry.binding))) continue;
         const key = JSON.stringify(ownerOf(entry.binding)); wanted.add(key);
         let slot = slots.get(key);
-        if (!slot) { slot = { entry, pending: false, reportedAt: -Infinity, failed: false }; slots.set(key, slot); }
+        if (!slot) { slot = { entry, pending: false, reportedAt: -Infinity, failed: false, olderHub: false }; slots.set(key, slot); }
         slot.entry = entry;
-        const signature = JSON.stringify(entry.engine.runtimeStatus());
+        const signature = JSON.stringify(forHub(entry.engine.runtimeStatus(), slot.olderHub));
         slot.pending = slot.active ? slot.sentSignature !== signature : slot.signature !== signature || now - slot.reportedAt >= 30_000;
       }
       for (const [key, slot] of slots) if (!wanted.has(key)) { slots.delete(key); slot.active?.abort(); }

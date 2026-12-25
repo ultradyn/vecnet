@@ -23,7 +23,7 @@ export interface Binding {
   createdAt: number; expiresAt: number; idleDormantMs?: number;
   attended: boolean; origin: 'explicit' | 'launcher'; ensureLoaded?: () => Promise<boolean>;
 }
-export type DormantReason = 'expired' | 'archived' | 'not_loaded' | 'idle_stale' | 'approval_policy' |
+export type DormantReason = 'expired' | 'archived' | 'not_loaded' | 'system_error' | 'idle_stale' | 'approval_policy' |
   'waiting_approval' | 'waiting_input' | 'over_limit' | 'identity_changed' | 'ownership_changed' | 'unverified_thread' | 'identity_unverified' | 'watch_stopped' | 'delivery_unresolved';
 export type InflightRow = {
   owner?: Owner; attempt?: string;
@@ -53,6 +53,8 @@ const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && 
 const timeout = 5000, blockedMs = 600_000;
 /** Codex's own code for "Server overloaded; retry later." */
 const overloaded = -32001;
+/** Another client has the thread loaded. An error does not say who loaded it. */
+const shownLoaded = (s: ReturnType<typeof mapStatus>) => s !== 'not_loaded' && s !== 'unknown' && s !== 'system_error';
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
 /** Go could not settle a receipt. The proof is kept, with a retry of its own. */
@@ -242,6 +244,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (policyDenied) return 'approval_policy';
     const s = mapStatus(status);
     if (cold || s === 'not_loaded' || s === 'unknown' || !running || !rpc) return 'not_loaded';
+    if (s === 'system_error') return s;
     if (s === 'idle' && b.idleDormantMs !== undefined && clock.now() - lastActivity >= b.idleDormantMs) return 'idle_stale';
     if (s === 'waiting_approval' || s === 'waiting_input') return s;
     if (requireSubscription && !attached) return 'not_loaded';
@@ -452,7 +455,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
           const read = await call('thread/read', { threadId: b.threadId });
           if (closedEpoch !== epoch || rejectedResume) return;
           const next = obj(read.thread).status, s = mapStatus(next);
-          if (s !== 'not_loaded' && s !== 'unknown') cold = false;
+          if (shownLoaded(s)) cold = false;
           updateStatus(next); archived = obj(read.thread).archived === true;
           await reconcile(); arm(0);
         } catch { scheduleWarmCheck(1000); }
@@ -473,7 +476,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // after unsubscribe. A delayed startup must not erase this evidence, and
     // a cold resume's own idle broadcast must never supply it.
     if (s === 'turn_running' || s === 'waiting_approval' || s === 'waiting_input') independentResumeActivity = true;
-    if (!attaching && s !== 'not_loaded' && s !== 'unknown') {
+    if (!attaching && shownLoaded(s)) {
       // A later external unload/load cycle invalidates the old policy verdict.
       // Resume still checks the current policy before allowing any delivery.
       if (before === 'not_loaded') policyDenied = false;
@@ -648,9 +651,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         const read = await call('thread/read', { threadId: b.threadId });
         // The launcher owns loading; this fresh read establishes a new warm
         // status checkpoint even when an earlier subscription was cold.
-        if (mapStatus(obj(read.thread).status) !== 'not_loaded' && mapStatus(obj(read.thread).status) !== 'unknown') {
-          cold = false; rejectedResume = false;
-        }
+        if (shownLoaded(mapStatus(obj(read.thread).status))) { cold = false; rejectedResume = false; }
         updateStatus(obj(read.thread).status); archived = obj(read.thread).archived === true;
       }
       r = reason(false);

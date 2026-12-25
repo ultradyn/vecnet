@@ -449,6 +449,44 @@ func TestCodexReportAcceptsBlockedUnsupportedAndAbsentOptionals(t *testing.T) {
 	}
 }
 
+// The connector must tell a hub that does not know a reason from any other
+// failure, so that it can report the state in a way that hub accepts.
+func TestCodexReportNamesAReasonTheHubRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, out string
+		status            int
+	}{
+		{"older hub", `{"error":{"code":"invalid_body","message":"value does not satisfy the schema or hub constraint","details":{"path":"/reason"}}}`, "{\"reported\":false,\"refused\":\"reason\"}\n", 400},
+		{"another field", `{"error":{"code":"invalid_body","message":"value does not satisfy the schema or hub constraint","details":{"path":"/version"}}}`, "", 400},
+		{"another error", `{"error":{"code":"forbidden","message":"no","details":{"path":"/reason"}}}`, "", 403},
+		{"gateway", `<html>`, "", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			identity := f.server.Config.Handler
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/runtime-status" {
+					identity.ServeHTTP(w, r)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.answer))
+			}))
+			t.Cleanup(server.Close)
+			f.hub = server.URL
+			f.config(f.hub)
+			f.bind("p", bindT1)
+			before := f.raw()
+			out, err := reportRun(f, `{"state":"blocked","delivery":"unavailable","reason":"system_error"}`, reportArgs(f))
+			var he *hubError
+			if !errors.As(err, &he) || out != tc.out {
+				t.Fatalf("out=%q err=%v", out, err)
+			}
+			assertReportLeavesBinding(t, f, before)
+		})
+	}
+}
+
 func TestCodexReportDispatchDoesNotFollowSignedRelocation(t *testing.T) {
 	for _, stage := range []string{"authentication", "post"} {
 		t.Run(stage, func(t *testing.T) {

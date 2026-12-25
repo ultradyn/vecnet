@@ -56,6 +56,15 @@ When the CLI cannot record the receipt of an accepted send, later wakes wait. Th
 tried again after 1, 2, 4, 8 and then every 15 seconds. After a few failures the status
 is `delivery_unresolved` until it works.
 
+### After a failed turn
+
+Codex keeps a thread in `systemError` after a turn that ended with an error, such as
+a usage limit, a lost connection or a policy refusal, until another turn starts. The
+status is then `system_error`, and wakes wait until a person starts a turn. A hub
+that does not know `system_error` is told `not_loaded` instead.
+
+### Hub errors and identity changes
+
 A hub error during a claim, an identity check or a send never disables the binding.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status

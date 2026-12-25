@@ -64,7 +64,7 @@ test('mapStatus covers idle, active, active+waitingOnApproval, active+waitingOnU
     [{ type: 'active', activeFlags: ['waitingOnApproval'] }, 'waiting_approval'],
     [{ type: 'active', activeFlags: ['waitingOnUserInput'] }, 'waiting_input'],
     [{ type: 'active', activeFlags: ['waitingOnUserInput', 'waitingOnApproval'] }, 'waiting_approval'],
-    [{ type: 'notLoaded' }, 'not_loaded'], [{ type: 'systemError' }, 'unknown'],
+    [{ type: 'notLoaded' }, 'not_loaded'], [{ type: 'systemError' }, 'system_error'],
     [null, 'unknown'], [undefined, 'unknown'], [42, 'unknown'], ['idle', 'unknown'], [[], 'unknown'],
     [{}, 'unknown'], [{ type: 'active' }, 'unknown'], [{ type: 'active', activeFlags: 'waitingOnApproval' }, 'unknown'],
     [{ type: 'active', activeFlags: [null] }, 'unknown'],

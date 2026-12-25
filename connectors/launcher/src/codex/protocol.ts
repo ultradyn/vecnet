@@ -46,10 +46,11 @@ export function buildTurnStart(a: TurnInput): Record<string, unknown> {
 export function buildTurnSteer(a: TurnInput & { expectedTurnId: string }): Record<string, unknown> {
   return { ...buildTurnStart(a), expectedTurnId: a.expectedTurnId };
 }
-export function mapStatus(s: unknown): 'idle' | 'turn_running' | 'waiting_approval' | 'waiting_input' | 'not_loaded' | 'unknown' {
+export function mapStatus(s: unknown): 'idle' | 'turn_running' | 'waiting_approval' | 'waiting_input' | 'not_loaded' | 'system_error' | 'unknown' {
   const r = record(s);
   if (r.type === 'idle') return 'idle';
   if (r.type === 'notLoaded') return 'not_loaded';
+  if (r.type === 'systemError') return 'system_error';
   if (r.type !== 'active' || !Array.isArray(r.activeFlags)) return 'unknown';
   if (r.activeFlags.includes('waitingOnApproval')) return 'waiting_approval';
   if (r.activeFlags.includes('waitingOnUserInput')) return 'waiting_input';

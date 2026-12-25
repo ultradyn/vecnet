@@ -8,7 +8,7 @@ import type { Clock } from '../../hub-client/src/ports.ts';
 type Params = Record<string, unknown>;
 type ThreadInput = { id: string; status: unknown; activeTurnId?: string; approvalPolicy?: string; approvalsReviewer?: string; source?: string };
 type Item = { id: string; type: 'userMessage' | 'commandExecution'; clientId?: string; content: unknown };
-type Turn = { id: string; status: string; items: Item[]; error: null };
+type Turn = { id: string; status: string; items: Item[]; error: null | { message: string; codexErrorInfo?: unknown } };
 type Thread = ThreadInput & { turns: Turn[]; members: Set<number>; other: number; unload?: { cancel(): void } };
 type Peer = { id: number; socket: Socket; optOuts: string[]; send(value: unknown): void };
 export interface FakeCodex {
@@ -21,6 +21,11 @@ export interface FakeCodex {
   notifySubscribers(threadId: string, method: string, params: unknown): void;
   /** Update native state and history, emitting only the terminal notice. */
   completeTurnOnly(threadId: string, turnId: string, nextStatus: unknown): void;
+  /** End the running turn as Codex ends a failed one, with these notices in this
+   * order. `limits` is the account/rateLimits/updated that comes before a usage limit. */
+  failTurn(threadId: string, codexErrorInfo: unknown, limits?: unknown): void;
+  /** Start a turn that another client asked for. */
+  personTurn(threadId: string): void;
   /** Capture the next read on the wire until explicitly released. */
   gateNextRead(): { entered: boolean; released: boolean; release(): void };
   serverRequest(threadId: string, method: string, params: unknown): number;
@@ -291,6 +296,22 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
       if (t.activeTurnId === turnId) t.activeTurnId = undefined;
       t.status = nextStatus; schedule(t);
       subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn } });
+    },
+    failTurn(threadId, codexErrorInfo, limits) {
+      const t = get(threadId), turn = t.turns.find(x => x.id === t.activeTurnId);
+      if (!turn) throw new Error('no fake turn to fail');
+      const error = { message: 'fake failure', codexErrorInfo };
+      if (limits !== undefined) subscribers(threadId, 'account/rateLimits/updated', { rateLimits: limits });
+      Object.assign(turn, { status: 'failed', error }); t.activeTurnId = undefined;
+      status(t, { type: 'systemError' });
+      subscribers(threadId, 'error', { threadId, turnId: turn.id, error, willRetry: false });
+      subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });
+    },
+    personTurn(threadId) {
+      const t = get(threadId);
+      const turn: Turn = { id: nextTurnId(), status: 'inProgress', error: null, items: [{ id: `item-${++itemId}`, type: 'userMessage', clientId: 'person', content: [] }] };
+      t.turns.push(turn); t.activeTurnId = turn.id; status(t, { type: 'active', activeFlags: [] });
+      subscribers(threadId, 'turn/started', { threadId, turn: { ...turn, items: [] } });
     },
     gateNextRead() {
       let answer: (() => void) | undefined;

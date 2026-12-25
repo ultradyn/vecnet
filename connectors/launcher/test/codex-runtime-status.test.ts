@@ -131,3 +131,47 @@ for (const duringStop of [false, true]) {
     r.sync([e]); await flush(); assert.equal(calls.length, 1, 'fence cannot be reopened');
   });
 }
+
+// A hub from before system_error answers 400 for it, and never sees the thread's
+// state unless the connector falls back to a reason that hub knows.
+test('runtime reporter falls back to not_loaded for the rest of a binding once the hub refuses system_error', async () => {
+  const clock = fakeClock(), log = memoryLog(), e = entry(1), reports: RuntimeSnapshot[] = [];
+  const post: RuntimeStatusPost = async (_b, s) => { reports.push(s); return s.reason === 'system_error' ? 'reason_refused' : true; };
+  const r = createRuntimeStatusReporter({ clock, log, post });
+  const failed: RuntimeSnapshot = { state: 'blocked', delivery: 'unavailable', reason: 'system_error', version: '0.170.0' };
+  const old = { state: 'offline', delivery: 'unavailable', reason: 'not_loaded', version: '0.170.0' };
+  e.set(failed); r.sync([e]); await flush();
+  assert.deepEqual(reports, [failed, old], 'the fallback follows at once');
+  clock.advance(10000); r.sync([e]); await flush(); assert.equal(reports.length, 2, 'an unchanged state is not sent again');
+  clock.advance(20000); r.sync([e]); await flush(); assert.deepEqual(reports.slice(2), [old], 'a heartbeat does not try the refused value');
+  const ready: RuntimeSnapshot = { state: 'idle', delivery: 'ready', version: '0.170.0' };
+  e.set(ready); r.sync([e]); await flush(); e.set(failed); r.sync([e]); await flush();
+  assert.deepEqual(reports.slice(3), [ready, old], 'the next error does not try it either');
+  assert.equal(log.entries.filter(x => x.msg === 'codex_runtime_status_reason_refused').length, 1);
+  assert.equal(log.entries.filter(x => x.msg === 'codex_runtime_status_failed').length, 0);
+  // Another owner starts without that verdict.
+  const next = entry(2); next.set(failed); r.sync([next]); await flush(); assert.deepEqual(reports.slice(-2), [failed, old]);
+  await r.stop();
+});
+
+test('runtime reporter does not spin when a hub refuses the fallback too', async () => {
+  const clock = fakeClock(), log = memoryLog(), e = entry(1), reports: RuntimeSnapshot[] = [];
+  const r = createRuntimeStatusReporter({ clock, log, post: async (_b, s) => { reports.push(s); return 'reason_refused'; } });
+  e.set({ state: 'blocked', delivery: 'unavailable', reason: 'system_error' }); r.sync([e]); await flush(); await flush();
+  assert.equal(reports.length, 2); assert.equal(log.entries.filter(x => x.msg === 'codex_runtime_status_failed').length, 1);
+  await r.stop();
+});
+
+test('runtime POST helper tells a refused reason from other failures', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-status-refused-'));
+  t.after(() => removeTree(dir));
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter((v): v is [string,string] => v[1] !== undefined)), HOME: dir, PATH: process.env.PATH || '' };
+  for (const [n, output, code, want] of [
+    [0, '{"reported":false,"refused":"reason"}', 2, 'reason_refused'], [1, '', 2, false], [2, '{"reported":false}', 2, false],
+    [3, 'not json', 2, false], [4, 'x'.repeat(100_000), 2, false], [5, '{"reported":true}', 0, true],
+  ] as const) {
+    const bin = nodeCommand(join(dir, 'vecnet' + n), `require('node:fs').readFileSync(0); process.stdout.write(${JSON.stringify(output)}, () => process.exit(${code}));`);
+    const e = entry(1);
+    assert.equal(await runtimeStatusPost(bin, env)(e.binding, e.engine.runtimeStatus(), new AbortController().signal), want, `case ${n}`);
+  }
+});
