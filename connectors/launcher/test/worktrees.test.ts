@@ -105,6 +105,11 @@ for (const [name, reason, change, not] of [
     await writeFile(join(f.job, 'new.txt'), 'work'); await f.git('-C', f.job, 'add', '-N', 'new.txt'); await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'new.txt');
     await writeFile(join(f.job, 'more.txt'), 'x'); await commitAll(f, f.job); await silent(f);
   }],
+  ['files whose own repository "git add -N" named and that lost its .git, in a path that .gitmodules says to ignore', 'files_hidden_from_status', async f => {
+    const inner = join(f.job, 'own'); await writeFile(join(f.job, '.gitmodules'), '[submodule "own"]\n\tpath = own\n\turl = elsewhere\n\tignore = all\n'); await commitAll(f, f.job);
+    await f.git('init', '-b', 'master', inner); await writeFile(join(inner, 'file.txt'), 'work'); await commitAll(f, inner);
+    await f.git('-C', f.job, 'add', '-N', 'own'); await rm(join(inner, '.git'), { recursive: true }); await f.git('-C', f.job, 'update-index', '--assume-unchanged', 'own'); await silent(f);
+  }],
   ['a file in the place of a directory with a file marked skip-worktree', 'dirty_workspace', async f => {
     await f.git('-C', f.job, 'update-index', '--skip-worktree', 'inner/file.txt'); await rm(join(f.job, 'inner'), { recursive: true }); await writeFile(join(f.job, 'inner'), 'work');
   }],
