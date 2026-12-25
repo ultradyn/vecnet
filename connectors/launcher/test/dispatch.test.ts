@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
@@ -43,6 +44,28 @@ test('ingress: duplicate delivery admitted once; cursor saved then acked; receip
   assert.equal(await ingress.cursors.load(), 'e1.8');
   await ingress.cursors.save('e1.9');
   assert.equal(ledger.cursor(), 'e1.9');
+});
+
+test('ingress: a refused ack is tried again after 1, 2, 4 seconds and so on, at most a minute apart, with one line for each outage', async t => {
+  const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
+  t.after(() => ledger.close());
+  let refused = true, took = 0, n = 0;
+  const tries: number[] = [], acked: string[] = [];
+  const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, hub: { async ack(cursor) {
+    tries.push(clock.now()); if (took) await clock.sleep(took);
+    if (refused) throw new HubError(401, 'unauthenticated');
+    acked.push(cursor);
+  } } });
+  /** Lets s seconds pass, with a new event in each of them unless quiet. */
+  const pass = async (s: number, quiet = false) => { for (let i = 0; i < s; i++) { if (!quiet) await ingress.handler(event('presence', {}, `e1.${++n}`)); clock.advance(1000); await settle(0); } };
+  await pass(300);
+  assert.deepEqual(tries.map(at => (at - 1000) / 1000), [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]);
+  assert.deepEqual(log.entries.map(e => [e.level, e.msg]), [['warn', 'cursor ack failed; trying again after a growing wait, at most a minute']]);
+  refused = false; await pass(60, true);
+  assert.deepEqual(acked, [`e1.${n}`]); assert.equal(log.entries.length, 1);
+  // The next outage starts at a second again, counted from the end of a try that took long.
+  await pass(5); refused = true; took = 30_000; tries.length = 0; await pass(35);
+  assert.deepEqual(tries.map(at => at - tries[0]), [0, 31_000]); assert.equal(log.entries.length, 2);
 });
 
 test('launch delivery → accepted → running job_status pair; redelivery after cursor reset launches nothing new', async t => {
