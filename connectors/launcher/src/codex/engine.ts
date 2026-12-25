@@ -322,8 +322,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function liveness(): Liveness {
     const r = reason();
     if (!r) return { live: true };
-    return { live: false, reason: r, ...(r === 'system_error' && failed?.kind ? { error: failed.kind } : {}),
-      ...(r === 'system_error' && failed?.retryAt !== undefined ? { retry_at: new Date(failed.retryAt).toISOString() } : {}) };
+    if (r !== 'system_error' || !failed) return { live: false, reason: r };
+    // Idle dormancy ends this wait too, and then no try comes.
+    const { kind, retryAt } = failed, comes = retryAt !== undefined && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs);
+    return { live: false, reason: r, ...(kind ? { error: kind } : {}), ...(comes ? { retry_at: new Date(retryAt).toISOString() } : {}) };
   }
   function runtimeStatus(): RuntimeSnapshot {
     const version = serverVersion;

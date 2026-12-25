@@ -80,6 +80,8 @@ Each delay allows one wake. The delays start again after a turn that a person st
 or that ends well. The connector remembers them across a restart, and a failed turn
 still counts after Codex has loaded the thread again. Codex reports some lost
 connections as `other`, which it also uses for refusals, so those wait for a person.
+With `--idle-dormant` the wait does not count as activity: a try that would come after
+the dormant time is not made, and the status names no next try.
 Messages that Codex had already recorded in the failed turn are not sent again.
 
 ### Hub errors and identity changes

@@ -311,3 +311,11 @@ test('a reset more than 35 days ahead is no known reset', { skip }, async t => {
   h.fake.personTurn(threadId); await h.sync(); await fail(h, 'usageLimitExceeded', { primary: window(100, far) });
   assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded'));
 });
+
+for (const [dormant, told] of [[2, false], [3, false], [4, true]] as const) test(`with idle dormancy after ${dormant} hours, a reset in three hours is ${told ? 'a' : 'no'} next try`, { skip }, async t => {
+  const h = await harness(t, { status: active, binding: { idleDormantMs: dormant * hour } });
+  await queue(h, 'wake_idle'); const at = inHours(h, 3); h.clock.advance(at - 3 * hour - h.clock.now()); await h.sync(); await fail(h, 'usageLimitExceeded', { primary: window(100, at) });
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? at : undefined));
+  await h.tick(3 * hour); await h.tick(5 * second);
+  if (told) await eventually(() => starts(h) === 1); else { assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'idle_stale' }); }
+});
