@@ -112,6 +112,7 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 			('peer_silent','prn_a','no rows','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_by_hand','prn_a','disabled by hand','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_enrolled','prn_a','enrolled','session','2026-11-02T00:00:00.000Z',NULL,1,NULL),
+			('peer_rotated','prn_a','rotated since','session','2026-11-02T00:00:00.000Z','prn_a',1,NULL),
 			('peer_enabled','prn_a','enabled','session','2026-11-02T00:00:00.000Z','prn_a',0,NULL)`,
 		`INSERT INTO audit(at,actor,action,target_ids) VALUES
 			('2026-11-03T00:00:00.000Z','operator','peer_disable','["peer_own"]'),
@@ -128,6 +129,8 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 			('2026-11-03T00:00:00.000Z','prn_a','peer_disable','["peer_by_hand"]'),
 			('2026-11-04T00:00:00.000Z','prn_a','peer_enable','["peer_by_hand"]'),
 			('2026-11-03T00:00:00.000Z','operator','peer_disable','["peer_enrolled"]'),
+			('2026-11-03T00:00:00.000Z','prn_a','peer_disable','["peer_rotated"]'),
+			('2026-11-04T00:00:00.000Z','operator','rotate','["peer_rotated"]'),
 			('2026-11-03T00:00:00.000Z','prn_a','peer_disable','["peer_enabled"]'),
 			('2026-11-04T00:00:00.000Z','prn_a','peer_enable','["peer_enabled"]')`,
 	} {
@@ -136,7 +139,7 @@ func TestPeerLifecycleMigrationBackfillsDisabledBy(t *testing.T) {
 	peerLifecycleMigrate(t, db)
 	for peer, want := range map[string]string{
 		"peer_own": "prn_a", "peer_operator": "operator", "peer_archived": "operator", "peer_unarchived": "operator",
-		"peer_silent": "operator", "peer_by_hand": "operator", "peer_enrolled": "operator", "peer_enabled": "",
+		"peer_silent": "operator", "peer_by_hand": "operator", "peer_enrolled": "operator", "peer_rotated": "prn_a", "peer_enabled": "",
 	} {
 		var got string
 		if err := db.QueryRow(`SELECT coalesce(disabled_by,'') FROM peers WHERE peer_id=?`, peer).Scan(&got); err != nil || got != want {
@@ -318,21 +321,29 @@ func TestPeerLifecycleMigrationPausesEndedBearers(t *testing.T) {
 		subscribed string
 		refreshed  string
 		was        string
-		resumed    string // the pause that the operator lifted on day 08
+		rows       []lifecycleRow
+		resumed    string // the pause that the operator lifted on day 08, if it was recorded
 		want       string
 	}{
-		"bearer works":                           {bearers: []bearer{{"02", ""}}, subscribed: "03"},
-		"bearer ended":                           {bearers: []bearer{{"02", "05"}}, subscribed: "03", want: "credential_rotated"},
-		"ended, and a new one since":             {bearers: []bearer{{"02", "05"}, {"06", ""}}, subscribed: "03", want: "credential_rotated"},
-		"renewed by the new one":                 {bearers: []bearer{{"02", "05"}, {"06", ""}}, subscribed: "03", refreshed: "07"},
-		"renewed, then that one ended":           {bearers: []bearer{{"02", "05"}, {"06", "08"}}, subscribed: "03", refreshed: "07", want: "credential_rotated"},
-		"two bearers, both work":                 {bearers: []bearer{{"02", ""}, {"04", ""}}, subscribed: "03"},
-		"no bearer known":                        {subscribed: "03", want: "credential_rotated"},
-		"paused as unauthorized":                 {bearers: []bearer{{"02", "05"}}, subscribed: "03", was: "unauthorized", want: "credential_rotated"},
-		"paused by the operator":                 {bearers: []bearer{{"02", "05"}}, subscribed: "03", was: "operator", want: "operator"},
-		"works, paused as failed":                {bearers: []bearer{{"02", ""}}, subscribed: "03", was: "delivery_failed", want: "delivery_failed"},
-		"resumed after the bearer ended":         {bearers: []bearer{{"02", "05"}, {"05", ""}}, subscribed: "03", resumed: "credential_rotated"},
-		"resumed, then ended again":              {bearers: []bearer{{"02", "05"}, {"05", "09"}}, subscribed: "03", resumed: "credential_rotated", want: "credential_rotated"},
+		"bearer works":                 {bearers: []bearer{{"02", ""}}, subscribed: "03"},
+		"bearer ended":                 {bearers: []bearer{{"02", "05"}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "peer_archive"}}, want: "credential_rotated"},
+		"ended, and a new one since":   {bearers: []bearer{{"02", "05"}, {"06", ""}}, subscribed: "03", want: "credential_rotated"},
+		"renewed by the new one":       {bearers: []bearer{{"02", "05"}, {"06", ""}}, subscribed: "03", refreshed: "07"},
+		"renewed, then that one ended": {bearers: []bearer{{"02", "05"}, {"06", "08"}}, subscribed: "03", refreshed: "07", want: "credential_rotated"},
+		"two bearers, both work":       {bearers: []bearer{{"02", ""}, {"04", ""}}, subscribed: "03"},
+		"no bearer known":              {subscribed: "03", want: "credential_rotated"},
+		"paused as unauthorized":       {bearers: []bearer{{"02", "05"}}, subscribed: "03", was: "unauthorized", want: "credential_rotated"},
+		"paused by the operator":       {bearers: []bearer{{"02", "05"}}, subscribed: "03", was: "operator", want: "operator"},
+		"works, paused as failed":      {bearers: []bearer{{"02", ""}}, subscribed: "03", was: "delivery_failed", want: "delivery_failed"},
+		// A rotation paused at once, so what is not paused after one was resumed.
+		"rotated, resumed":                       {bearers: []bearer{{"02", "05"}, {"05", ""}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}}},
+		"rotated, resumed, recorded":             {bearers: []bearer{{"02", "05"}, {"05", ""}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}}, resumed: "credential_rotated"},
+		"rotated, resumed, then failed":          {bearers: []bearer{{"02", "05"}, {"05", ""}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}}, was: "delivery_failed", want: "delivery_failed"},
+		"archived, rotated, resumed":             {bearers: []bearer{{"02", "05"}, {"07", ""}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"07", "operator", "rotate"}}},
+		"rotated, resumed, archived":             {bearers: []bearer{{"02", "05"}, {"05", "09"}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}, {"09", "operator", "peer_archive"}}, want: "credential_rotated"},
+		"rotated, resumed, recorded, archived":   {bearers: []bearer{{"02", "05"}, {"05", "09"}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}, {"09", "operator", "peer_archive"}}, resumed: "credential_rotated", want: "credential_rotated"},
+		"rotated, archived, resumed":             {bearers: []bearer{{"02", "05"}, {"05", "07"}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}, {"07", "operator", "peer_archive"}}, want: "credential_rotated"},
+		"rotated, archived, resumed, recorded":   {bearers: []bearer{{"02", "05"}, {"05", "07"}}, subscribed: "03", rows: []lifecycleRow{{"05", "operator", "rotate"}, {"07", "operator", "peer_archive"}}, resumed: "credential_rotated"},
 		"resumed without word of the credential": {bearers: []bearer{{"02", "05"}}, subscribed: "03", resumed: "unauthorized", want: "credential_rotated"},
 		"a principal's own":                      {owner: "prn_a", bearers: []bearer{{"02", "05"}}, subscribed: "03"},
 		"an OAuth login's":                       {kind: "oauth", owner: "prn_a", bearers: []bearer{{"02", "05"}}, subscribed: "03"},
@@ -364,6 +375,7 @@ func TestPeerLifecycleMigrationPausesEndedBearers(t *testing.T) {
 		exec(`INSERT INTO event_subscriptions(sub_id,principal_kind,principal_id,peer_id,name,arguments,url,secret_enc,cursor_epoch,cursor_seq,types,created_at,updated_at,last_refresh_at,paused_reason)
 			VALUES ('sub '||?1,?2,?3,?1,'vecnet.message','{}','https://cb.example/'||?1,'x',1,0,'["delivery"]',?4,?4,?5,nullif(?6,''))`,
 			name, kind, owner, at(tc.subscribed), at(tc.refreshed), tc.was)
+		lifecycleAudit(t, db, name, tc.rows)
 		if tc.resumed != "" {
 			exec(`INSERT INTO audit(at,actor,action,target_ids,detail) VALUES (?,'operator','subscription_resume',json_array('sub '||?),json_object('reason',?))`, at("08"), name, tc.resumed)
 		}

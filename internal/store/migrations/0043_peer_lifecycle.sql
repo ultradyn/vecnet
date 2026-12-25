@@ -15,7 +15,7 @@ CREATE TABLE peer_changes_0043 (
 ) STRICT;
 INSERT INTO peer_changes_0043
 SELECT json_extract(target_ids, '$[0]') AS peer_id, action, actor, min(at), max(at), max(id) FROM audit
-WHERE action IN ('peer_add', 'peer_create', 'peer_disable', 'peer_enable', 'peer_archive', 'peer_unarchive')
+WHERE action IN ('peer_add', 'peer_create', 'peer_disable', 'peer_enable', 'peer_archive', 'peer_unarchive', 'rotate')
   AND json_type(target_ids, '$[0]') = 'text'
 GROUP BY 1, 2, 3;
 
@@ -43,7 +43,7 @@ FROM stopped_0043 ORDER BY peer_id;
 UPDATE peers SET disabled_by = coalesce((
     SELECT CASE WHEN c.action = 'peer_disable' AND c.actor = peers.created_by THEN c.actor END
     FROM peer_changes_0043 c
-    WHERE c.peer_id = peers.peer_id AND c.action NOT IN ('peer_add', 'peer_create')
+    WHERE c.peer_id = peers.peer_id AND c.action NOT IN ('peer_add', 'peer_create', 'rotate')
     ORDER BY c.last_id DESC LIMIT 1), 'operator')
 WHERE disabled = 1;
 
@@ -85,15 +85,25 @@ FROM ended_logins_0043 ORDER BY prn_id;
 -- An archive and a link code used to leave what the peer's bearer had subscribed.
 -- Both, like a rotation, revoke every bearer of the peer. So the one that subscribed
 -- is gone unless a bearer that is as old as the last subscribe still works. A
--- subscription that the operator has resumed since stays: that was a decision.
+-- subscription that the operator has resumed since stays: that was a decision. A
+-- rotation paused them at once, so after one, what is not paused was resumed. A
+-- resume after an archive or a link code shows only in an audit row, which hubs up
+-- to 0.2.8 did not write: such a subscription is paused once more.
+CREATE TABLE resumed_0043 (sub_id TEXT PRIMARY KEY, at TEXT NOT NULL) STRICT;
+INSERT INTO resumed_0043
+SELECT json_extract(target_ids, '$[0]'), max(at) FROM audit
+WHERE action = 'subscription_resume' AND json_type(target_ids, '$[0]') = 'text' AND json_extract(detail, '$.reason') = 'credential_rotated'
+GROUP BY 1;
 UPDATE event_subscriptions SET paused_reason = 'credential_rotated', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE principal_kind = 'vecnet' AND principal_id = peer_id AND coalesce(paused_reason, '') NOT IN ('operator', 'credential_rotated')
   AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id AND c.revoked_at IS NULL
                   AND c.created_at <= coalesce(last_refresh_at, event_subscriptions.created_at))
-  AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.action = 'subscription_resume'
-                  AND a.at > (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id)
-                  AND json_extract(a.target_ids, '$[0]') = sub_id AND json_extract(a.detail, '$.reason') = 'credential_rotated');
+  AND NOT EXISTS (SELECT 1 FROM peer_changes_0043 r WHERE r.peer_id = event_subscriptions.principal_id AND r.action = 'rotate'
+                  AND r.last_at >= (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = r.peer_id))
+  AND NOT EXISTS (SELECT 1 FROM resumed_0043 r WHERE r.sub_id = event_subscriptions.sub_id
+                  AND r.at > (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id));
 
+DROP TABLE resumed_0043;
 DROP TABLE ended_logins_0043;
 DROP TABLE stopped_0043;
 DROP TABLE last_archive_0043;

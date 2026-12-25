@@ -104,6 +104,8 @@ A hub up to 0.2.8 did not end everything when it archived an agent. The update e
 - An agent that was enabled again after the archive keeps the OAuth login it had before, if that login was used again since the archive. To end it, run `vecnet peer link PEER` and use the new code, or archive the agent again.
 - An agent that you enabled without unarchiving it stays usable although it shows as archived. Archive it again to stop it, or unarchive it and issue a new invite.
 
+The update also pauses the event subscriptions that an agent's old bearer made before an archive or a link code, as `credential_rotated`. A hub up to 0.2.8 kept no record of a resume, so one that you resumed there after the archive or the link code is paused once more. If you know that its callback is the agent's, run `vecnet subscriptions resume SUB`.
+
 ## Hosts
 
 **Hosts** (`#hosts`) shows the AI client sessions that run on your machines: one section per machine, with each session's client, name and title, state, directory, model and last activity. A session that another one started sits indented under it. The page follows changes by itself, and nothing on it acts on a machine or a session.
