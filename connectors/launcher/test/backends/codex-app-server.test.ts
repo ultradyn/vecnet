@@ -287,6 +287,14 @@ for (const mode of ['worktree', 'temp'] as const) {
   });
 }
 
+test('cleanup keeps a clean worktree that is on another branch or on none', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('branch'), f.hooks), path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  for (const change of [['switch', '-c', 'elsewhere'], ['switch', '--detach']]) {
+    await f.git('-C', path, ...change); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'branch_mismatch' }, change.join(' ')); await stat(path);
+  }
+  await f.git('-C', path, 'switch', 'launch/job_branch'); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+});
+
 test('cleanup says when a worktree could not be checked', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('failing'), f.hooks), exec = f.ctx.exec; await handle.settle('requested');
   for (const failing of ['--show-current', 'show-ref', 'status']) {

@@ -131,6 +131,9 @@ for (const [name, reason, change, not] of [
   ['the repository that it belongs to, without a .git to find', 'nested_repository', async f => {
     await mkdir(join(f.job, 'ignored')); await rename(join(f.repo, '.git'), join(f.job, 'ignored', 'store')); await f.git('-C', join(f.job, 'ignored', 'store'), 'worktree', 'repair', f.job);
   }],
+  ['the repository that it belongs to, in a directory whose name starts with two dots', 'nested_repository', async f => {
+    await rename(join(f.repo, '.git'), join(f.job, '..store')); await f.git('-C', join(f.job, '..store'), 'worktree', 'repair', f.job); await writeFile(join(f.job, '..store', 'info', 'exclude'), '..store/\n'); await silent(f);
+  }],
   ['a configuration that names other files as its own', 'workspace_mismatch', async f => {
     const other = join(f.dir, 'other'); await mkdir(other); await f.git('-C', f.repo, 'config', 'extensions.worktreeConfig', 'true'); await f.git('-C', f.job, 'config', '--worktree', 'core.worktree', other);
   }],
@@ -159,6 +162,10 @@ for (const [name, change, not] of [
   ['a split index', async f => { await f.git('-C', f.job, 'update-index', '--split-index'); }],
   ['a submodule that is not checked out', async f => { await addSubmodule(f); }],
   ['a link to a repository elsewhere', async f => { await mkdir(join(f.job, 'ignored')); await symlink(f.repo, join(f.job, 'ignored', 'link')); }],
+  ['the repository that it belongs to around it', async f => {
+    const store = join(f.dir, 'jobs'); await rename(f.job, join(f.dir, 'aside')); await rm(store, { recursive: true }); await rename(join(f.repo, '.git'), store); await rename(join(f.dir, 'aside'), f.job);
+    await f.git('-C', store, 'config', 'core.bare', 'true'); await f.git('-C', store, 'worktree', 'repair', f.job); assert.equal(await realpath(await f.git('-C', f.job, 'rev-parse', '--path-format=absolute', '--git-common-dir')), store);
+  }],
   ['worktrees of the repository beside it, one with a damaged record', async f => {
     for (const side of ['job_one-side', '..job']) await f.git('-C', f.repo, 'worktree', 'add', '-b', side.replaceAll('.', ''), join(f.dir, 'jobs', side));
     await writeFile(join(f.repo, '.git', 'worktrees', 'job_one-side', 'gitdir'), '');
