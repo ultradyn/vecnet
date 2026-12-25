@@ -387,6 +387,8 @@ test('turns() reads back to its cursor and no further, and reads no whole turn w
   const abort = new AbortController(); f.ctx.sleep = async () => { abort.abort(); };
   for await (const row of handle.turns({ value: '{"last":"t39"}' }, abort.signal)) assert.fail(JSON.stringify(row));
   assert.equal(whole().length, 2);
+  f.daemon.threads.get(id)!.turns.at(-1)!.status = 'completed';
+  await take(handle, 1, { value: '{"last":"t39"}' }); assert.deepEqual(whole().slice(2), [1]);
 });
 
 test('a page that is too large is read one turn at a time, and one turn over the limit does not stop the job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
@@ -411,6 +413,47 @@ test('the backend connection fails only the request whose reply is over the limi
   const large = rpc.call('thread/turns/list', { threadId, limit: 1, itemsView: 'full' }, 5000), other = rpc.call('thread/read', { threadId }, 5000);
   await assert.rejects(large, error => error instanceof CodexRpcError && error.message === 'response_too_large' && error.ambiguous);
   assert.ok(await other); assert.ok(await rpc.call('thread/read', { threadId }, 5000));
+});
+
+/** The turn stream with the default interval on a clock that stands still, so only a wake can end a sleep. */
+async function sleepingStream(t: TestContext) {
+  const f = await fixture(t), sleeps: number[] = []; delete f.config.poll_ms;
+  let asleep!: () => void, next = new Promise<void>(resolve => { asleep = resolve; });
+  f.ctx.sleep = (ms, signal) => { sleeps.push(ms); asleep(); next = new Promise(resolve => { asleep = resolve; }); return f.clock.sleep(ms, signal); };
+  const handle = await (await f.create()).launch(f.spec(), f.hooks), abort = new AbortController();
+  const turns = handle.turns(undefined, abort.signal)[Symbol.asyncIterator]();
+  t.after(async () => { abort.abort(); await turns.return?.(); });
+  return { f, handle, sleeps, turns, turn: f.daemon.threads.get(handle.ref.id)!.turns[0], asleep: () => next };
+}
+
+test('a completion ends the wait between history reads, and without one the next read comes after 10 s', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await sleepingStream(t), asleep = s.asleep(), pending = s.turns.next(); await asleep;
+  assert.deepEqual(s.sleeps, [10_000]);
+  let again = s.asleep(); s.f.clock.advance(9_999); await s.handle.activity(); assert.equal(s.sleeps.length, 1);
+  s.f.clock.advance(1); await again; assert.deepEqual(s.sleeps, [10_000, 10_000]);
+  s.f.daemon.complete(s.turn.id, [final('announced')]);
+  const row = await pending; assert.deepEqual(texts([row.value!]), ['announced']);
+  // A completion can be announced before the history shows it: one early look, then the normal wait.
+  again = s.asleep(); const more = s.turns.next(); await again;
+  again = s.asleep(); s.f.clock.advance(1000); await again;
+  again = s.asleep(); s.f.daemon.notify('turn/completed', { threadId: s.handle.ref.id, turn: { id: 'not-stored-yet' } }); await again;
+  assert.deepEqual(s.sleeps.slice(2), [1000, 10_000, 1000]);
+  store(s.f, s.handle.ref.id, ['late']); s.f.clock.advance(1000);
+  assert.deepEqual(texts([(await more).value!]), ['answer late']);
+});
+
+test('a completion during the history read is not lost', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await sleepingStream(t), read = s.f.daemon.holdNextResponse('thread/turns/list'), pending = s.turns.next();
+  await read.received; s.f.daemon.complete(s.turn.id, [final('raced')]); read.release();
+  assert.deepEqual(texts([(await pending).value!]), ['raced']);
+});
+
+test('a lost connection ends the wait, so that the session subscribes again at once', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await sleepingStream(t), asleep = s.asleep(), pending = s.turns.next(); await asleep;
+  s.f.daemon.threads.get(s.handle.ref.id)!.turns[0].status = 'completed'; s.turn.items.push(final('missed notice'));
+  s.f.daemon.disconnect();
+  assert.deepEqual(texts([(await pending).value!]), ['missed notice']);
+  assert.equal(s.f.methods('thread/resume').length, 1);
 });
 
 test('restart and reconnect resume owned threads without overriding model or permissions', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
