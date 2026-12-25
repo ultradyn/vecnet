@@ -164,7 +164,16 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       const lane = job.state === 'ended' ? undefined : deps.lane(job.jobId);
       // The lane runs controls (launch.control) through its durable control path,
       // which also posts the processed/not_relayed receipt and fences a redelivery.
-      if (lane) { await lane.handleMessage(d); done(row); return; }
+      if (lane) {
+        try { await lane.handleMessage(d); }
+        catch (err) {
+          // Once the input is stored the lane owns it: it sends it again and
+          // posts its only receipt. The hub never takes back a failed one.
+          if (!ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId)) throw err;
+          log.warn('input kept after a failed send', { jobId: job.jobId, deliveryId: row.deliveryId });
+        }
+        done(row); return;
+      }
       const relay = relayDecision(m.sender, job, deps.self, id => dir.isOperator(id));
       if (relay.relay) finish(row, 'failed', 'session_ended');
       else finish(row, 'processed', 'not_relayed');
