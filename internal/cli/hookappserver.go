@@ -370,12 +370,15 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return a.ctx.Err()
 		}
 		waiting := false // a reference is left for the next claim
+		dropped := false
 		for tried := (map[string]bool{}); !waiting; {
 			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
 			if i < 0 {
 				break
 			}
-			if len(tried) > 0 && !readTime.more() {
+			// A claim that ends here has got something done, or the engine would
+			// repeat it without a pause.
+			if (len(claimed) > 0 || dropped) && !readTime.more() {
 				waiting = true
 				break
 			}
@@ -392,6 +395,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return len(unseen) == 0
 			}})
 			if hookPurged(e) {
+				dropped = true
 				s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool {
 					if r.After != first {
 						return false

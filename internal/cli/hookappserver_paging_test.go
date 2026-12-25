@@ -303,6 +303,29 @@ func TestHookAppServerKeepsLogOrderWhenAnswersAreSlow(t *testing.T) {
 	}
 }
 
+// Once all that waited has arrived, the rest of a long page is not waited for.
+func TestHookAppServerStopsAfterTheLastMessageThatWaits(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake_idle", "when idle", "")
+	for range 20 {
+		f.add(t, "hold", "later", "")
+	}
+	f.run(t, "c1", "wake")
+	f.add(t, "wake", "new", "")
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			hookPartOf(w, r, f.events, 3)
+		}
+		return n == 1
+	})
+	start := time.Now()
+	out, _ := runHook(t, f.env, f.claimArgs("c2", "wake,wake_idle")...)
+	// A read may take 13 s of the fixture's 20 s.
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(out, `"deliveries":["dly_1","dly_22"]`) {
+		t.Fatalf("output=%q after %s", out, took)
+	}
+}
+
 // The read of the newer messages stops while there is time to save the claims.
 func TestHookAppServerLeavesTimeToSave(t *testing.T) {
 	f := newAppHookFixture(t)
@@ -348,6 +371,25 @@ func TestHookAppServerGoesOnPastAReferenceTheLogDoesNotHold(t *testing.T) {
 	})
 	got, _ = f.runCut(t, 500*time.Millisecond, "c2", "wake,wake_idle")
 	appHookIDs(t, got, "dly_3")
+}
+
+// Nor may it use up every claim's time and leave nothing done.
+func TestHookAppServerGetsOnBehindAReferenceTheLogDoesNotHold(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range 40 {
+		f.add(t, "wake_idle", "text", "")
+	}
+	f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.40","replay":[{"ID":"dly_lost","After":"e1.0","Priority":"wake"},{"ID":"dly_30","After":"e1.29","Priority":"wake_idle"}]}`)
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			hookPartOf(w, r, f.events, 2)
+		}
+		return n == 1
+	})
+	got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake,wake_idle")
+	if !slices.Equal(got.Deliveries, []string{"dly_30"}) {
+		t.Fatalf("polls=%q output=%q", f.asked, out)
+	}
 }
 
 // A claim that got nowhere must not ask for another: the engine would repeat it
