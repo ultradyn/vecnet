@@ -304,9 +304,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
     // thread again. Until there is a newer turn, that is an error without a kind.
     const stopped = mapStatus(status) === 'system_error', newer = errorAt !== undefined && startedAfter(turn, errorAt);
-    const over = stopped && newer && turn?.status === 'completed', ends = over && !errorOver; errorOver = over;
-    if (!shown && (over || (!known && !stopped && (newer || errorAt === undefined)))) {
-      const waited = failed !== undefined || ends; forgetFailure(); if (!over) noteError(); // Codex can name it again.
+    const good = newer && turn?.status === 'completed', ends = stopped && good && !errorOver; errorOver = stopped && good;
+    if (!shown && (good || (!known && !stopped && (newer || errorAt === undefined)))) {
+      const waited = failed !== undefined || ends; forgetFailure(); if (!stopped) noteError(); // Until then the next read needs it.
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (waited) arm(0);
       return;
@@ -353,9 +353,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const r = reason();
     if (!r) return { live: true };
     if (r !== 'system_error' || !failed) return { live: false, reason: r };
-    // Idle dormancy and the end of the binding end this wait too, and then no try comes. Nor does one after a day
-    // for messages that the failed turn has, see push(). A watch that starts announces
-    // those again, so it cannot tell whether a new one waits.
+    // Idle dormancy and the end of the binding end this wait too, and then no try comes.
+    // Nor does one after a day for messages that the failed turn has, see push(). A watch
+    // that starts announces those again, so it cannot tell whether a new one waits.
     const { kind, retryAt, since } = failed, comes = retryAt !== undefined && retryAt < b.expiresAt && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs) &&
       (retryAt - since < day || heldTurn !== held(failed.turnId));
     return { live: false, reason: r, ...(kind ? { error: kind } : {}), ...(comes ? { retry_at: new Date(retryAt).toISOString() } : {}) };

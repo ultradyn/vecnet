@@ -442,12 +442,19 @@ test('a turn that still runs in another Codex ends the refusal once it has ended
   runs = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat sees that it ended');
 });
 
-test('a turn that was seen to run in another Codex stays over when the thread is loaded again', { skip }, async t => {
+for (const seen of [true, false]) test(`a turn that was seen to run in another Codex is over when the thread is loaded again (its end was ${seen ? '' : 'not '}seen before)`, { skip }, async t => {
   let runs = false;
   const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
   await fail(h, 'cyberPolicy'); await h.tick(minute); h.fake.addTurns(threadId, 1); runs = true; await reconnect(h); assert.deepEqual(h.engine.liveness(), failed());
-  runs = false; await h.tick(minute); await h.tick(second); assert.deepEqual(h.engine.liveness(), { live: true });
+  runs = false; if (seen) { await h.tick(minute); await h.tick(second); assert.deepEqual(h.engine.liveness(), { live: true }); }
   await unload(h); await h.tick(minute); await idle(h); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out');
+});
+
+test('a good turn in another Codex brings the waiting wake also when the failure was never read', { skip }, async t => {
+  let broken = false;
+  const h = await harness(t, { status: active, wrap: wrapped({ before: m => { if (m === 'thread/turns/list' && broken) throw new CodexRpcError(-32603, 'internal error'); } }) });
+  broken = true; await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute); assert.deepEqual(h.engine.liveness(), failed());
+  h.fake.addTurns(threadId, 1); broken = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat reads history');
 });
 
 test('a refused turn that is missing from history does not end the refusal', { skip }, async t => {
