@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -34,13 +35,17 @@ func ReadSpec(exe string) (Spec, error) {
 }
 
 // launchedGit tells the fixture that "git-launcher" started it as the real git,
-// and names the file that says it runs.
+// and names the file it writes its process id to.
 const launchedGit = "VECNET_FIXTURE_LAUNCHED_GIT"
 
 // Run preserves the fixture's process arguments, streams, working directory and exit status.
 func Run(spec Spec) int {
 	if marker := os.Getenv(launchedGit); marker != "" {
-		if err := os.WriteFile(marker, nil, 0600); err != nil {
+		// A reader may not see the file before it names this process.
+		if err := os.WriteFile(marker+".new", []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			panic(err)
+		}
+		if err := os.Rename(marker+".new", marker); err != nil {
 			panic(err)
 		}
 		time.Sleep(time.Minute)

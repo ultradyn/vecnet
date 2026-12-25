@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -409,7 +410,7 @@ func CancelTree(cmd *exec.Cmd) {
 		// until its children have been looked up.
 		err := cmd.Process.WithHandle(func(h uintptr) {
 			killed = cmd.Process.Kill()
-			killChildren(windows.Handle(h), uint32(cmd.Process.Pid))
+			killChildren(windows.Handle(h), uint32(cmd.Process.Pid), time.Now().Add(time.Second))
 		})
 		if err != nil {
 			return cmd.Process.Kill()
@@ -419,15 +420,16 @@ func CancelTree(cmd *exec.Cmd) {
 }
 
 // killChildren waits for pid, whose open handle is parent and which has been
-// told to end, and then ends every process below it. What cannot be looked at
-// or ended is left alone.
-func killChildren(parent windows.Handle, pid uint32) {
-	born, ok := processBorn(parent)
+// told to end, and then ends its children and theirs. It waits until the given
+// time at most, for all of them together. Left alone is what cannot be looked
+// at or ended, and a process whose own parent had ended before.
+func killChildren(parent windows.Handle, pid uint32, until time.Time) {
+	// Ending a process takes a moment, and until then it may start another.
+	_, _ = windows.WaitForSingleObject(parent, uint32(max(0, time.Until(until).Milliseconds())))
+	life, ok := processLife(parent)
 	if !ok {
 		return
 	}
-	// Ending a process takes a moment, and until then it may start another.
-	_, _ = windows.WaitForSingleObject(parent, 1000)
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return
@@ -436,16 +438,16 @@ func killChildren(parent windows.Handle, pid uint32) {
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
 		if entry.ParentProcessID == pid {
-			killChild(entry.ProcessID, pid, born)
+			killChild(entry.ProcessID, pid, life, until)
 		}
 	}
 }
 
 // killChild ends pid and what is below it if it is a child of parent, which
-// started at born. Windows reuses process ids, so the snapshot's word is not
-// enough: the open process has to name the parent itself, and a child that is
-// older than its parent belonged to an earlier process with the same id.
-func killChild(pid, parent uint32, born int64) {
+// lived for life. Windows reuses process ids, so the snapshot's word is not
+// enough: the open process has to name the parent itself, and one that started
+// outside the parent's life is the child of another process with the same id.
+func killChild(pid, parent uint32, life lifetime, until time.Time) {
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 	if err != nil {
 		return
@@ -456,18 +458,26 @@ func killChild(pid, parent uint32, born int64) {
 		info.InheritedFromUniqueProcessId != uintptr(parent) {
 		return
 	}
-	if at, ok := processBorn(h); !ok || at < born {
+	if own, ok := processLife(h); !ok || own.born < life.born || own.born > life.ended {
 		return
 	}
 	_ = windows.TerminateProcess(h, 1)
-	killChildren(h, pid)
+	killChildren(h, pid, until)
 }
 
-// processBorn is when the process started, in nanoseconds.
-func processBorn(h windows.Handle) (int64, bool) {
+// lifetime is when a process started and ended, in nanoseconds. One that still
+// runs ends at the largest number.
+type lifetime struct{ born, ended int64 }
+
+func processLife(h windows.Handle) (lifetime, bool) {
 	var created, exited, kernel, user windows.Filetime
 	if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
-		return 0, false
+		return lifetime{}, false
 	}
-	return created.Nanoseconds(), true
+	life := lifetime{born: created.Nanoseconds(), ended: math.MaxInt64}
+	// The exit time means nothing before the process has ended.
+	if state, err := windows.WaitForSingleObject(h, 0); err == nil && state == windows.WAIT_OBJECT_0 {
+		life.ended = exited.Nanoseconds()
+	}
+	return life, true
 }

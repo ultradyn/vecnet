@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +123,16 @@ func TestGitProbeEndsTheLaunchedGit(t *testing.T) {
 	marker := filepath.Join(tools, "real git runs")
 	cliFixtureProgram(t, tools, "git", "", cliFixtureProgramSpec{Kind: "git-launcher", Marker: marker})
 	t.Setenv("PATH", tools)
+	t.Cleanup(func() {
+		// If the probe left it running, it must not outlive the test as well.
+		raw, _ := os.ReadFile(marker)
+		if pid, err := strconv.Atoi(string(raw)); err == nil && t.Failed() {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+				_, _ = p.Wait()
+			}
+		}
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	started := make(chan bool, 1)
