@@ -16,6 +16,6 @@ export function planNode(files, profile = {}) {
  }
  return groups.map(g=>g.tasks);
 }
-// The Codex engine files mostly wait for short processes, so a hosted Linux
-// runner has room for a third file. Windows was not measured with three.
+// Each Codex engine file keeps about one CPU busy. With a third file at once on
+// a hosted Linux runner the files took 5 % longer in all. Not measured on Windows.
 export const nodeWorkers = (platform, env=process.env) => env.GITHUB_ACTIONS==='true'&&platform==='linux'?3:2;

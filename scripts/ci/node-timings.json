@@ -1,10 +1,10 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. Launcher daemon, dispatch and outbox files, 2026-12-26: estimates from local whole-file runs before and after new tests (64 to 85 s, 17 to 22 s for daemon and dispatch), scaled with the hosted values that this table had; daemon split by registration on both systems, dispatch on Windows only. Measured on hosted runners in runs 51860028075, 51860522142 and 51861629949, 2026-12-26, slowest of the runs: Paseo 24 to 29 s a shard, ACP backend 20 s and T3 18 s on Windows ARM; windows-platform 4 to 14 s a shard, so its 19 s are now 13; daemon 23 to 30 s a shard on Windows and 10 to 13 s on Linux, before its slowest tests became shorter and one test for each phase, so 23 and 10 are planned. codex-engine-system-error, 2026-12-26: an estimate, 61 s locally beside 129 s for codex-engine-4 (112 s here), split by registration into two even halves. On Windows its tests are skipped. Run 51864223756, 2026-12-26, Linux: codex-engine-4 30 to 34 s a shard, parent-bridge 11 s, codex-app-server 8 s. With codex-engine-system-error two files at once would take 48 to 54 s a group, so hosted Linux groups run three.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. Launcher daemon, dispatch and outbox files, 2026-12-26: estimates from local whole-file runs before and after new tests (64 to 85 s, 17 to 22 s for daemon and dispatch), scaled with the hosted values that this table had; daemon split by registration on both systems, dispatch on Windows only. Measured on hosted runners in runs 51860028075, 51860522142 and 51861629949, 2026-12-26, slowest of the runs: Paseo 24 to 29 s a shard, ACP backend 20 s and T3 18 s on Windows ARM; windows-platform 4 to 14 s a shard, so its 19 s are now 13; daemon 23 to 30 s a shard on Windows and 10 to 13 s on Linux, before its slowest tests became shorter and one test for each phase, so 23 and 10 are planned. codex-engine-system-error, 2026-12-26: an estimate, 61 s locally beside 129 s for codex-engine-4 (112 s here), split by registration into two even halves. On Windows its tests are skipped. Run 51864223756, 2026-12-26, Linux: codex-engine-4 30 to 34 s a shard, parent-bridge 11 s, codex-app-server 8 s. With codex-engine-system-error two files at once would take 48 to 54 s a group, so hosted Linux groups run three. Run 51866292409, 2026-12-26, Linux with three files at once: codex-engine-system-error took 42 s for one of its two shards and over 53 for the other, not the estimated 27, so it has four; codex-engine-4 24 to 41 s a shard, parent-bridge 14 s, codex-app-server 9 s.",
   "profiles": {
     "linux": {
       "connectors/launcher/test/codex-engine-system-error.test.ts": {
-        "seconds": 54,
-        "shards": 2
+        "seconds": 104,
+        "shards": 4
       },
       "connectors/hub-client/test/client.test.ts": {
         "seconds": 0.599
@@ -13,7 +13,7 @@
         "seconds": 0.503
       },
       "connectors/launcher/test/acp-backend.test.ts": {
-        "seconds": 5
+        "seconds": 6.4
       },
       "connectors/launcher/test/acp-workspace.test.ts": {
         "seconds": 0.572
@@ -25,7 +25,7 @@
         "seconds": 5.847
       },
       "connectors/launcher/test/codex-engine-4.test.ts": {
-        "seconds": 132,
+        "seconds": 152,
         "shards": 4
       },
       "connectors/launcher/test/codex-recovery.test.ts": {
@@ -59,7 +59,7 @@
         "seconds": 0.681
       },
       "connectors/launcher/test/backends/codex-app-server.test.ts": {
-        "seconds": 7.6
+        "seconds": 9.4
       },
       "connectors/launcher/test/codex-compatibility.test.ts": {
         "seconds": 0.629
@@ -84,7 +84,7 @@
         "seconds": 0.534
       },
       "connectors/launcher/test/parent-bridge.test.ts": {
-        "seconds": 10.5
+        "seconds": 14.2
       },
       "connectors/launcher/test/presence.test.ts": {
         "seconds": 0.51
@@ -142,7 +142,7 @@
         "seconds": 0.644
       },
       "connectors/launcher/test/backends/t3.test.ts": {
-        "seconds": 4.718
+        "seconds": 7.3
       },
       "connectors/launcher/test/codex-connector-status.test.ts": {
         "seconds": 0.595
