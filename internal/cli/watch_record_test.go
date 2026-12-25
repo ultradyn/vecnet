@@ -231,6 +231,34 @@ func TestStoppedWatchCountsItsLastRecord(t *testing.T) {
 	}
 }
 
+// One that finds the file still busy does not: the next watch handles the line again.
+func TestStoppedWatchDoesNotCountABusyRecord(t *testing.T) {
+	w, out, errs := recordWatch(t, hookState{})
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	w.a.ctx = ctx
+	limits := onReplaceState(t, func(attempt int, _ time.Duration, check func() error) error {
+		if attempt == 2 {
+			stop()
+			return check()
+		}
+		return errStateBusy
+	})
+	raw, _ := json.Marshal(hookEvent(1, "live delivery"))
+	if err := w.handle("delivery", string(raw), false); !errors.Is(err, context.Canceled) || len(limits()) != 3 {
+		t.Fatalf("after %d attempts: %v", len(limits()), err)
+	}
+	if _, seen := w.seen.set["dly_1"]; seen || w.pendingAck != "" {
+		t.Fatalf("seen = %t, acknowledgement up to %q", seen, w.pendingAck)
+	}
+	if s := readHookState(t, w.shown.path); len(s.Displayed) != 0 {
+		t.Fatalf("displayed = %q", s.Displayed)
+	}
+	if strings.Count(out.String(), "live delivery") != 1 || errs.String() != "" {
+		t.Fatalf("stdout %q, stderr %q", out.String(), errs.String())
+	}
+}
+
 // A reader can answer a line as soon as it is out, so its id is cached by then.
 func TestWatchCachesLiveMessageBeforeItsLine(t *testing.T) {
 	w, _, errs := recordWatch(t, hookState{})

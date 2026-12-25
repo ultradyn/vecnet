@@ -174,6 +174,27 @@ func TestRememberMessagesOfStoppedCommand(t *testing.T) {
 	}
 }
 
+// It does not end at the first look: another process holds the lock for a moment only.
+func TestRememberMessagesOfStoppedCommandAsksAgain(t *testing.T) {
+	calls := 0
+	t.Cleanup(func() { tryCacheLock = platform.TryLock })
+	tryCacheLock = func(f *os.File) (bool, error) {
+		if calls++; calls == 1 {
+			return false, nil
+		}
+		return platform.TryLock(f)
+	}
+	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := ch.rememberMessages(ctx, map[string]string{"msg_a": "thr_a"}); err != nil || calls != 2 {
+		t.Fatalf("after %d looks: %v", calls, err)
+	}
+	if thread, _ := ch.threadOf("msg_a"); thread != "thr_a" {
+		t.Fatalf("thread %q", thread)
+	}
+}
+
 // What another process adds while this one waits for the lock is kept.
 func TestRememberMessagesReadsAgainUnderLock(t *testing.T) {
 	setMessageCacheWait(t, time.Minute)
