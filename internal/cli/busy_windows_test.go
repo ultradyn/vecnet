@@ -408,6 +408,25 @@ func TestEnrolMeetsHalfSavedConfig(t *testing.T) {
 			}
 		})
 	}
+	t.Run("stays open", func(t *testing.T) {
+		limit := enrolSaveLimit
+		enrolSaveLimit = 200 * time.Millisecond
+		t.Cleanup(func() { enrolSaveLimit = limit })
+		path, _ := pinTestEnv(t, other)
+		editor, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer editor.Close()
+		onBusy(t, func(int) {})
+		// The text is the expected one, but the program can still write: the check
+		// has to refuse it, and not leave that to the replacement, which comes later.
+		_, err = enrol(t, path)
+		var refused *os.PathError
+		if !errors.As(err, &refused) || refused.Op != "open" || refused.Path != path {
+			t.Fatalf("error = %#v", err)
+		}
+	})
 	t.Run("never settles", func(t *testing.T) {
 		limit := enrolSaveLimit
 		enrolSaveLimit = 200 * time.Millisecond
