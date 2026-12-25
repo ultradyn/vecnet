@@ -365,9 +365,10 @@ func (a *app) enrollmentKeepsHooks(path, bin string) bool {
 // projects can register the user-level file, and older CLI versions updated only
 // the row of the project they ran in, so no single row says whose the hooks are.
 type localHookFile struct {
-	kept  bool // some project records a build that this CLI may not replace
-	own   bool // some project records this CLI's version
-	older bool // some project records an older release
+	kept     bool // some project records a build that this CLI may not replace
+	own      bool // some project records this CLI's version
+	older    bool // some project records an older release
+	outdated bool // every project records an older release
 }
 
 // keeps reports that an automatic repair must leave the file with content raw.
@@ -386,11 +387,13 @@ func localHookFiles(projects []localProject) map[string]localHookFile {
 	}
 	files := map[string]localHookFile{}
 	for path, arts := range rows {
-		var file localHookFile
+		file := localHookFile{outdated: true}
 		for _, art := range presentHookRows(path, arts) {
+			older := selfupdate.Newer(localSoftwareVersion(), art.Version)
 			file.kept = file.kept || !localBuildReplaceable(art.Version)
 			file.own = file.own || art.Version == localSoftwareVersion()
-			file.older = file.older || selfupdate.Newer(localSoftwareVersion(), art.Version)
+			file.older = file.older || older
+			file.outdated = file.outdated && older
 		}
 		if file.kept && (file.own || file.older) {
 			// Builds that ran from one path wrote the same hooks. Which of them
@@ -589,7 +592,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		return automatic && (!localArtifactReplaceable(files, art) || temporary != "" && art.Kind == "codex-hooks")
 	}
 	installed := map[string]string{}
-	reported := map[string]bool{}
+	reported := map[string]bool{} // hook files whose failure names the command that fixes them
 	var failures []error
 	var gone []string
 	var deferred []localRepairDeferred
@@ -654,67 +657,17 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 					why = "unsupported managed artifact kind: " + art.Kind
 					continue
 				}
-				raw, e := readLocalHooks(art.Path)
-				if e != nil {
-					status = "deferred"
-					why = "managed hook file is missing or inaccessible"
-					continue
-				}
-				if !hasOwnedCodexHooks(raw, localBinary()) {
-					status = "deferred"
-					why = "managed hooks were customized or removed; review file"
-					continue
-				}
-				// Refuse symlink redirection on unattended repair. Explicit installer
-				// remains the deliberate adoption path for a user-selected new target.
-				resolved, e := platform.Canonical(art.Path)
-				if e != nil || filepath.Clean(resolved) != filepath.Clean(art.Path) {
-					status = "deferred"
-					why = "managed hook path changed or is a symlink"
-					continue
-				}
-				if temporary != "" && !codexHooksWork(raw, localBinary()) {
-					status = "deferred"
-					why = "managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI, or `" + codexHookInstallCommand(art.Path) + "` if this is the installed one"
-					reported[art.Path] = true
-					continue
-				}
-				if temporary != "" || automatic && files[art.Path].keeps(raw) {
-					completed[art.Path] = localArtifactRepair{Before: art, After: art}
-					continue
-				}
-				worker := *a
-				worker.localProjectRoot = p.Root
-				worker.stdout = io.Discard
-				worker.stderr = io.Discard
-				row := art
-				e = worker.installCodexHooksExpected(art.Path, localBinary(), opts{vals: map[string][]string{"write": {}}}, hookDigest(raw), func() error {
-					if !automatic {
-						return nil
-					}
-					// A newer CLI may have installed hooks since this pass began.
-					var err error
-					row, err = a.hooksInstalledMeanwhile(p.Root, art)
-					return err
-				})
+				done, e := a.repairLocalHooks(p.Root, art, files[art.Path], automatic)
 				if e == errHooksKept {
-					completed[art.Path] = localArtifactRepair{Before: row, After: row}
+					completed[art.Path] = localArtifactRepair{Before: done, After: done}
 					continue
 				}
 				if e != nil {
 					status = "deferred"
 					why = e.Error()
+					reported[art.Path] = strings.Contains(why, codexHookInstallCommand(art.Path))
 					continue
 				}
-				after, e := os.ReadFile(art.Path)
-				if e != nil {
-					status = "deferred"
-					why = e.Error()
-					continue
-				}
-				done := art
-				done.Version = localSoftwareVersion()
-				done.Hash = hookDigest(after)
 				completed[art.Path] = localArtifactRepair{Before: art, After: done}
 				installed[art.Path] = done.Hash
 			}
@@ -733,11 +686,101 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
 		}
 	}
+	// Hook files outside the projects that registered them, such as the user-level
+	// one, outlive those projects.
+	for _, orphan := range orphanedLocalHooks(projects) {
+		art := orphan.Artifacts[0]
+		if automatic && (temporary != "" || !files[art.Path].outdated) {
+			continue
+		}
+		done, e := a.repairLocalHooks(orphan.Root, art, files[art.Path], automatic)
+		if e == nil {
+			installed[art.Path] = done.Hash
+		} else if e != errHooksKept {
+			failures = append(failures, fmt.Errorf("%s: %w", art.Path, e))
+			reported[art.Path] = strings.Contains(e.Error(), codexHookInstallCommand(art.Path))
+		}
+	}
 	for path, hash := range installed {
 		failures = append(failures, a.claimLocalHooks(path, hash, projects))
 	}
 	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
+}
+
+// repairLocalHooks moves one registered hook file to this CLI and returns its new
+// row. With errHooksKept it left the hooks alone and returns the present row.
+func (a *app) repairLocalHooks(root string, art localArtifact, file localHookFile, automatic bool) (localArtifact, error) {
+	raw, err := readLocalHooks(art.Path)
+	if err != nil {
+		return art, errors.New("managed hook file is missing or inaccessible")
+	}
+	if !hasOwnedCodexHooks(raw, localBinary()) {
+		return art, errors.New("managed hooks were customized or removed; review file")
+	}
+	// Refuse symlink redirection on unattended repair. Explicit installer
+	// remains the deliberate adoption path for a user-selected new target.
+	if resolved, err := platform.Canonical(art.Path); err != nil || filepath.Clean(resolved) != filepath.Clean(art.Path) {
+		return art, errors.New("managed hook path changed or is a symlink")
+	}
+	if temporary := localTemporary(); temporary != "" {
+		if codexHooksWork(raw, localBinary()) {
+			return art, errHooksKept
+		}
+		return art, errors.New("managed hooks are out of date, but the running " + temporary + "; run `vecnet repair` with the installed CLI, or `" + codexHookInstallCommand(art.Path) + "` if this is the installed one")
+	}
+	if automatic && file.keeps(raw) {
+		return art, errHooksKept
+	}
+	worker := *a
+	worker.localProjectRoot = root
+	worker.stdout, worker.stderr = io.Discard, io.Discard
+	if err := worker.installCodexHooksExpected(art.Path, localBinary(), opts{vals: map[string][]string{"write": {}}}, hookDigest(raw), func() error {
+		if !automatic {
+			return nil
+		}
+		// A newer CLI may have installed hooks since this pass began.
+		var err error
+		art, err = a.hooksInstalledMeanwhile(root, art)
+		return err
+	}); err != nil {
+		return art, err
+	}
+	after, err := os.ReadFile(art.Path)
+	if err != nil {
+		return art, err
+	}
+	art.Version, art.Hash = localSoftwareVersion(), hookDigest(after)
+	return art, nil
+}
+
+// orphanedLocalHooks returns the hook files that still have vecnet handlers, or
+// cannot be read, and that only missing projects registered. Each comes with one
+// of those projects.
+func orphanedLocalHooks(projects []localProject) []localProject {
+	var missing, orphans []localProject
+	seen := map[string]bool{}
+	for _, p := range projects {
+		if _, err := os.Stat(p.Root); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, p)
+			continue
+		}
+		for _, art := range p.Artifacts {
+			seen[art.Path] = true
+		}
+	}
+	for _, p := range missing {
+		for _, art := range p.Artifacts {
+			if art.Kind != "codex-hooks" || seen[art.Path] {
+				continue
+			}
+			seen[art.Path] = true
+			if raw, err := readLocalHooks(art.Path); err == nil && hasOwnedCodexHooks(raw, localBinary()) || err != nil && !errors.Is(err, os.ErrNotExist) {
+				orphans = append(orphans, localProject{Root: p.Root, Artifacts: []localArtifact{art}})
+			}
+		}
+	}
+	return orphans
 }
 
 // hooksInstalledMeanwhile reads the inventory again for one hook file. It returns

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -344,6 +345,153 @@ func TestSharedHooksFollowRowsOfPresentContent(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// localPolicyUserHook registers the user-level hook file in one project for each
+// version and deletes those projects. The current one has no record of the file.
+func localPolicyUserHook(t *testing.T, a *app, root, hooks string, versions ...string) string {
+	t.Helper()
+	base := filepath.Dir(root)
+	path := filepath.Join(base, "home", ".codex", "hooks.json")
+	if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(path, []byte(hooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i, version := range versions {
+		worker := *a
+		worker.localProjectRoot = filepath.Join(base, fmt.Sprint("gone-", i))
+		if err := cliFixtureMkdir(worker.localProjectRoot, 0700); err != nil {
+			t.Fatal(err)
+		}
+		localPolicyRegister(t, &worker, path, version)
+		if err := os.Remove(worker.localProjectRoot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// The user-level hooks do not go away with the project that recorded them. They
+// follow the usual rule, although the copy that they call still works.
+func TestUserHooksOfDeletedProjectFollowTheirRecord(t *testing.T) {
+	const dev = "dev+0123456789abcdef"
+	for _, tc := range []struct {
+		name               string
+		installed          []string
+		explicit, replaced bool
+	}{
+		{name: "older release", installed: []string{"0.2.8"}, replaced: true},
+		{name: "older releases", installed: []string{"0.2.8", "0.2.3"}, replaced: true},
+		{name: "newer release", installed: []string{"0.3.1"}},
+		{name: "development build", installed: []string{dev}},
+		{name: "older release and development build", installed: []string{"0.2.8", dev}},
+		{name: "another copy of this version", installed: []string{"0.3.0"}},
+		{name: "older release and another copy of this version", installed: []string{"0.2.8", "0.3.0"}},
+		{name: "adopted", installed: []string{"legacy"}},
+		{name: "older release and adopted", installed: []string{"0.2.8", "legacy"}},
+		{name: "older release, explicit repair", installed: []string{"0.2.8"}, explicit: true, replaced: true},
+		{name: "newer release, explicit repair", installed: []string{"0.3.1"}, explicit: true, replaced: true},
+		{name: "development build, explicit repair", installed: []string{dev}, explicit: true, replaced: true},
+		{name: "adopted, explicit repair", installed: []string{"legacy"}, explicit: true, replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				a.ctx = t.Context()
+				hooks := localPolicyCopyHooks(t)
+				path := localPolicyUserHook(t, a, root, hooks, tc.installed...)
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				// use runs a command and the repair it schedules, if any.
+				use := func(version string) int {
+					t.Helper()
+					localPolicyVersion(t, version)
+					time.Sleep(time.Minute) // past the marker that limits repairs
+					starts = 0
+					a.localStartup([]string{"peers"})
+					if starts > 0 {
+						if err := localPolicyBackground(t, a); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return starts
+				}
+				if tc.explicit {
+					localPolicyVersion(t, "0.3.0")
+					if err := a.cmdLocalRepair(nil); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					// The second command registers hooks that now call this copy with
+					// the current project, which takes one more repair.
+					use("0.3.0")
+					use("0.3.0")
+					if n := use("0.3.0"); n != 0 {
+						t.Fatal("0.3.0 goes on scheduling repairs")
+					}
+				}
+				after, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replaced := string(after) != hooks; replaced != tc.replaced {
+					t.Fatalf("0.3.0 replaced the hooks: %t, want %t", replaced, tc.replaced)
+				}
+				if !tc.replaced {
+					return
+				}
+				if report := localPolicyReport(t, a); report.State != "ready" || len(report.Deferred) != len(tc.installed) {
+					t.Fatalf("%#v", report)
+				}
+				// The older copy still works. Without the report of 0.3.0 only the
+				// record of the hooks can refuse it.
+				before := use("0.2.8") + use("0.2.8")
+				report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: dev, BinarySHA256: strings.Repeat("a", 64), AttemptedAt: time.Now().Add(-time.Hour)}
+				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+					t.Fatal(err)
+				}
+				if n := before + use("0.2.8") + use("0.2.8"); n != 0 {
+					t.Fatalf("0.2.8 started %d repairs", n)
+				}
+				if err := localPolicyBackground(t, a); err != nil {
+					t.Fatal(err)
+				}
+				if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, after) {
+					t.Fatalf("0.2.8 replaced hooks of 0.3.0: %s %v", raw, err)
+				}
+			})
+		})
+	}
+}
+
+// Repair must not say ready when it could not update the hooks, and need not say
+// anything about a file that has no vecnet hooks any more.
+func TestExplicitRepairNamesUserHooksItLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name, hooks string
+		wantErr     bool
+	}{
+		{"too large", localPolicyCopyHooks(t) + strings.Repeat(" ", 1<<20), true},
+		{"removed by the user", `{"hooks":{}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			path := localPolicyUserHook(t, a, root, tc.hooks, "0.2.8")
+			localPolicyVersion(t, "0.3.0")
+			err := a.cmdLocalRepair(nil)
+			if tc.wantErr != (err != nil && strings.Contains(err.Error(), path)) || !tc.wantErr && err != nil {
+				t.Fatalf("repair error=%v, want one that names %s: %t", err, path, tc.wantErr)
+			}
+			if report := localPolicyReport(t, a); (report.State == "pending") != tc.wantErr {
+				t.Fatalf("%#v", report)
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) != tc.hooks {
+				t.Fatalf("hooks changed: %v", err)
+			}
+		})
 	}
 }
 

@@ -95,8 +95,10 @@ copies.
 A hook file that several projects registered, such as the user-level one, stays if any
 of them records an installation that the CLI in use may not replace. Records of hooks
 that were replaced since do not count, as long as another record matches the file as it
-is now. Hooks with no recorded version are taken over by releases only. That can be an
-older release, because nothing says which version wrote them.
+is now. When all projects that registered the file are deleted, a newer release still
+updates it if every record names an older release. Hooks with no recorded version are
+taken over by releases only. That can be an older release, because nothing says which
+version wrote them.
 
 Enrollment through an older CLI uses the newer installed runtime if that is running. If
 the enrollment stays pending, the older CLI does not retry it. Use the newer CLI, which
