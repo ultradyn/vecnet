@@ -1211,7 +1211,7 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Rollback()
-	ctx, done := hub.SettleContext(f.ctx)
+	ctx, done := f.env.Hub.SettleContext(f.ctx)
 	defer done()
 	errs := make([]error, len(due))
 	var wg sync.WaitGroup
@@ -1247,28 +1247,78 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 	}
 }
 
-// The end of a stop limits the wait for the write lock. An outcome that has the
-// lock by then is still stored.
-func TestOutcomeBeingStoredOutlivesTheLimit(t *testing.T) {
-	f := setup(t, always(http.StatusOK))
-	dly := f.wake()
-	d := f.claim(dly)
-	attempt, stop := context.WithCancelCause(f.ctx)
-	defer stop(nil)
-	settle, done := hub.SettleContext(attempt)
-	defer done()
-	t1InterposePushSQL(t, f, "").onSettlement = func() {
-		stop(hub.StopCause{By: time.Now()})
-		<-settle.Done()
-	}
-	if err := f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if settle.Err() == nil {
-		t.Fatal("the outcome was stored without the limit passing")
-	}
-	if r := f.row(dly); r.State != "accepted" {
-		t.Errorf("delivery = %+v, want accepted", r)
+// The end of a stop does not cut off the hub's own writes, nor the outcomes that
+// wait for them, also when a stalling disk takes them past it: no other process
+// has the lock.
+func TestOutcomesOutliveTheLimitBehindOwnWrites(t *testing.T) {
+	for name, first := range map[string]struct {
+		statement string // the write that stalls
+		run       func(f *fixture, settle context.Context, d hub.DueDelivery) error
+	}{
+		"an outcome": {"UPDATE DELIVERIES", func(f *fixture, settle context.Context, d hub.DueDelivery) error {
+			return f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
+		}},
+		"the last reachability write": {"UPDATE PEERS", func(f *fixture, settle context.Context, d hub.DueDelivery) error {
+			if err := f.env.Hub.EndStreams(f.ctx); err != nil {
+				return err
+			}
+			return f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
+		}},
+		"statistics": {"INSERT INTO ROUTE_ATTEMPTS", func(f *fixture, settle context.Context, d hub.DueDelivery) error {
+			f.env.Hub.NoteRouteAttempt(f.ctx, hub.RouteAttemptObservation{RouteID: d.RouteID, DeliveryID: d.DeliveryID,
+				Kind: hub.RouteKindHTTP, Attempted: true, HTTPStatus: http.StatusOK, CompletedAt: f.env.Now.Now()})
+			return f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, always(http.StatusOK))
+			for range 8 {
+				f.wake()
+			}
+			due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+			if err != nil || len(due) != 8 {
+				t.Fatalf("claimed %d, %v; want 8", len(due), err)
+			}
+			attempt, stop := context.WithCancelCause(f.ctx)
+			defer stop(nil)
+			writing := make(chan struct{})
+			var once sync.Once
+			t1InterposePushSQL(t, f, "").onExec = func(q string) {
+				if strings.HasPrefix(q, first.statement) {
+					once.Do(func() {
+						close(writing)
+						time.Sleep(200 * time.Millisecond) // the others queue up
+						stop(hub.StopCause{By: time.Now()})
+						time.Sleep(1200 * time.Millisecond)
+					})
+				}
+			}
+			var wg sync.WaitGroup
+			for i, d := range due {
+				wg.Go(func() {
+					settle, done := f.env.Hub.SettleContext(attempt)
+					defer done()
+					var err error
+					if i == 0 {
+						err = first.run(f, settle, d)
+					} else {
+						err = f.env.Hub.PushResult(settle, d, http.StatusOK, 0, nil, f.env.Now.Now())
+					}
+					if err != nil {
+						t.Errorf("outcome %d: %v", i, err)
+					}
+				})
+				if i == 0 {
+					<-writing
+				}
+			}
+			wg.Wait()
+			for _, d := range due {
+				if r := f.row(d.DeliveryID); r.State != "accepted" {
+					t.Errorf("delivery = %+v, want accepted", r)
+				}
+			}
+		})
 	}
 }
 
@@ -1278,7 +1328,7 @@ func TestOutcomeBeingStoredOutlivesTheLimit(t *testing.T) {
 func TestObservationDoesNotOutlastTheStop(t *testing.T) {
 	f := setup(t, nil)
 	attempt, stop := context.WithCancelCause(f.ctx)
-	settle, done := hub.SettleContext(attempt)
+	settle, done := f.env.Hub.SettleContext(attempt)
 	defer done()
 	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
 	if err != nil {

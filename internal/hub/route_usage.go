@@ -28,11 +28,7 @@ type RouteAttemptObservation struct {
 // ctx is the attempt's: once a stop that is nearly over has ended it, nothing is
 // recorded.
 func (h *Hub) NoteRouteAttempt(ctx context.Context, a RouteAttemptObservation) {
-	if !a.Attempted {
-		return
-	}
-	var stop StopCause
-	if errors.As(context.Cause(ctx), &stop) && time.Until(stop.By) < statisticsReserve {
+	if !a.Attempted || stopNearlyOver(ctx) {
 		return
 	}
 	outcome, class := routeAttemptOutcome(a)
@@ -49,6 +45,10 @@ func (h *Hub) NoteRouteAttempt(ctx context.Context, a RouteAttemptObservation) {
 	}
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
+	// Counted while it still waits for the lock too: a second at most, which ends
+	// before the time a stop has.
+	h.own.begin()
+	defer h.own.end()
 	if err := store.InsertRouteAttempt(bounded, h.DB, row, h.Now()); err != nil {
 		stage := "normalize"
 		var failure *store.RouteAttemptWriteError

@@ -420,7 +420,7 @@ func (h *Hub) BeginDispatch(ctx context.Context, deliveryID string) (bool, error
 // records a callback's 2xx (AcceptEventPush) before it ends the claim. Pass a
 // SettleContext: the claim has to be released after its attempt was cut off too.
 func (h *Hub) EndDispatch(ctx context.Context, deliveryID string, pushed bool) error {
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return SettleTx(ctx, h.DB, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE deliveries SET dispatching=dispatching-1 WHERE dly_id=? AND dispatching>0`, deliveryID)
 		if err != nil {
 			return fmt.Errorf("hub: end dispatch: %w", err)

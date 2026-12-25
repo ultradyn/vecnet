@@ -299,7 +299,7 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, evType, id string, 
 		}
 		lastErr = h.postNotifyOnce(ctx, client, r, id, body)
 		if reactionDeliveryID != "" {
-			settle, done := SettleContext(ctx)
+			settle, done := h.SettleContext(ctx)
 			err := h.EndDispatch(settle, reactionDeliveryID, lastErr == nil)
 			done()
 			if err != nil {

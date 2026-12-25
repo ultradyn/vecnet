@@ -414,7 +414,7 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		}
 		LogLifecycle("events.delivery", s, map[string]any{"event_id": r.eventID, "http_status": status, "duration_ms": time.Since(attemptStarted).Milliseconds(), "result": result, "reason": reason, "retry": retry, "dead": dead})
 		var delivered, stop bool
-		settle, done := hub.SettleContext(ctx)
+		settle, done := w.Hub.SettleContext(ctx)
 		if netErr == nil || ctx.Err() == nil {
 			delivered, stop, err = w.record(settle, s, r, status, retryAfter, netErr)
 		}

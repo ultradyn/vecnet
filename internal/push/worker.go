@@ -162,7 +162,7 @@ func (w *Worker) Push(ctx context.Context, d hub.DueDelivery) {
 	// The immutable invocation value is recorded only after PushResult (also
 	// on stale/error/shutdown returns), with no settlement transaction held.
 	defer func() { w.Hub.NoteRouteAttempt(ctx, observation) }()
-	settle, done := hub.SettleContext(ctx)
+	settle, done := w.Hub.SettleContext(ctx)
 	defer done()
 	if ctx.Err() != nil && netErr != nil {
 		// Shutting down: the restarted hub retries at once, instead of holding

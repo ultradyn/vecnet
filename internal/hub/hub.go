@@ -187,6 +187,8 @@ type Hub struct {
 	draining       bool                 // DrainStreams ran
 	reachTurn      sync.Mutex           // held by the one caller writing reachability; taken before reachMu
 
+	own ownWrites // of outcomes, and of what a stop writes beside them
+
 	outcomeMu   sync.Mutex // guards outcomes
 	outcomes    []*outcome // waiting for storeOutcome
 	outcomeTurn sync.Mutex // held by the one caller storing outcomes; taken before outcomeMu

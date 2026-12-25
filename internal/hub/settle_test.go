@@ -25,7 +25,7 @@ func TestSettleContextEndsWithTheStop(t *testing.T) {
 				worker, stop := context.WithCancelCause(context.Background())
 				attempt, cancel := context.WithCancel(worker)
 				defer cancel()
-				settle, done := hub.SettleContext(attempt)
+				settle, done := new(hub.Hub).SettleContext(attempt)
 				defer done()
 				time.Sleep(time.Hour)
 				if settle.Err() != nil {
