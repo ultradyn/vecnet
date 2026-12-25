@@ -774,6 +774,15 @@ test('a question that was abandoned before its card went out gets the note once 
   const sent=s.deliverSend(old);assert.deepEqual(replacedNotes(s).map(r=>r.in_reply_to),[sent.message_id]);
   s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
 });
+test('a question asked again and again within a minute wakes its reader only for the first new card',async t=>{
+  const s=setup(t),got: string[]=[];
+  // Each connection lasts this long.
+  for (const ms of [10_000,10_000,59_999,60_000,10_000,0]) {
+    const controller=new AbortController(),pending=s.hooks.onQuestion(question(),controller.signal),card=cards(s)[0];
+    s.deliverSend(card);got.push(card.priority);s.clock.advance(ms);controller.abort();await pending;
+  }
+  assert.deepEqual(got,['wake','wake','wake_idle','wake_idle','wake','wake_idle']);
+});
 test('an escalated approval is replayed from the start, and both old cards say so',async t=>{
   const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),parent=s.prompts()[0];s.deliverSend(parent);
   await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0];s.deliverSend(operator);controller.abort();await first;

@@ -135,8 +135,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       return Promise.resolve({answers:Object.fromEntries(request.questions.map(q=>[q.id,SECRET])),answeredBy:'timeout'});
     }
     // An abandoned question was never answered, so its replay is a new one.
-    let name = `${job.jobId}.${hash(request.requestId)}`, abandoned: QuestionRow | undefined;
-    for (let n=2;;n++) {
+    let name = `${job.jobId}.${hash(request.requestId)}`, abandoned: QuestionRow | undefined, n = 2;
+    for (;;n++) {
       const live = questions.get(`q.${name}`); if (live) return live.promise;
       const prior = ledger.question(`q.${name}`);
       if (!prior) break;
@@ -162,7 +162,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     ledger.tx(() => {
       if (abandoned) replace(abandoned,questionId);
       ledger.putQuestion(row);
-      send({...jobMessage(job),kind:'message',idempotency_key:`vl.q.${name}`,...message},job.jobId);
+      // A connection that drops again and again must not wake the requester each time.
+      const repeated = n>3 && abandoned && clock.now()-abandoned.createdAt<60_000;
+      send({...jobMessage(job),...(repeated ? {priority:'wake_idle'} : {}),kind:'message',idempotency_key:`vl.q.${name}`,...message},job.jobId);
     });
     if (request.blocking) alarm = clock.timer(cfg.questions.blocking_timeout_ms,()=>timeoutQuestion(questionId));
     signal.addEventListener('abort',abort,{once:true});

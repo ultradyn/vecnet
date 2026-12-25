@@ -1459,7 +1459,7 @@ Question answers, approval responses and controls are never relayed as turn inpu
 
 **Questions** (the agent asking its requester).
 - [ ] A turn that ends in a question needs no mechanism: the requester's reply is the next turn's input.
-- [ ] A structured question from the backend becomes a `kind: message` to the requester, priority `wake`, whose text lists the questions and options, with `metadata["launch.question"]` per `launch-question.v1.schema.json`: `{v: 1, question_id, blocking, questions: [{id, header?, text, options: [label…], allow_other}]}`.
+- [ ] A structured question from the backend becomes a `kind: message` to the requester, priority `wake` (`wake_idle` when the launcher asks the same question again and again within a minute), whose text lists the questions and options, with `metadata["launch.question"]` per `launch-question.v1.schema.json`: `{v: 1, question_id, blocking, questions: [{id, header?, text, options: [label…], allow_other}]}`.
 - [ ] The requester, the operator or a `relay_from` peer answers with a reply `in_reply_to` that message: its text matched case-insensitively to an option label, or free text where `allow_other`; or, for several questions, `metadata["launch.answers"]` per `launch-answers.v1.schema.json`: `{question_id, answers: {<id>: value}}`. Anyone else's reply does not answer.
 - [ ] Timeout: a blocking question is answered after 30 minutes by default with `"no answer from requester; use your best judgement and say what you assumed"`, and the launcher posts a note.
 - [ ] **Secrets are never relayed.** A question marked secret is answered at once with `"secrets cannot be provided through vecnet"` and a note to the requester; the launcher never puts a credential in a message body (§12 Logging).
