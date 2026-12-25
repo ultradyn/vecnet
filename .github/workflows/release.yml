@@ -371,6 +371,10 @@ jobs:
       - name: Restore producer source and fixtures at the tested revision
         timeout-minutes: 1
         run: node dist/go-tests/restore-source.mjs restore dist/go-tests "${{ github.sha }}"
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows Go command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -457,6 +461,10 @@ jobs:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           path: dist/targets
           merge-multiple: true
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -466,7 +474,7 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs
       - name: Test command ownership and acceptance policies
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/ci/budget.test.mjs scripts/ci/ownership.test.mjs scripts/ci/partition.test.mjs scripts/ci/schedule.test.mjs scripts/ci/go-profile.test.mjs scripts/ci/node-schedule.test.mjs scripts/ci/native-node.test.mjs scripts/ci/windows-owner.test.mjs scripts/ci/audit.test.mjs scripts/ci/status.test.mjs scripts/npm/assemble.test.mjs
+        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/ci/budget.test.mjs scripts/ci/ownership.test.mjs scripts/ci/partition.test.mjs scripts/ci/schedule.test.mjs scripts/ci/go-profile.test.mjs scripts/ci/node-schedule.test.mjs scripts/ci/native-node.test.mjs scripts/ci/windows-owner.test.mjs scripts/ci/windows-temp.test.mjs scripts/ci/audit.test.mjs scripts/ci/status.test.mjs scripts/npm/assemble.test.mjs
       - name: Test release guards and cross-platform wrappers
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/release.test.mjs scripts/npm/npm-command.test.mjs scripts/npm/wrapper.test.mjs scripts/npm/verify-artifact.test.mjs scripts/ci/npm-tool.test.mjs scripts/ci/github-release.test.mjs
@@ -546,6 +554,10 @@ jobs:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           path: dist/targets
           merge-multiple: true
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
