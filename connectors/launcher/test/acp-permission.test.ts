@@ -85,6 +85,8 @@ test('ACP says Run alone only for a command tool whose input is all shown', () =
     const c = ask({ name, kind, rawInput });
     assert.ok(c.question.replace(/^\[[^\]]*\] /, '').startsWith(`Use tool ${name}, with the input shown in the message. `), c.question); assert.ok(c.text.includes(seen), c.question);
   }
+  // Naming the file as a location does not say what the command tool does with it.
+  assert.match(ask({ name: 'shell', kind: 'execute', locations: [{ path: tmpdir() }], rawInput: { command: 'ls', path: tmpdir() } }).question, /Use tool shell, with the input shown in the message\. /);
   assert.equal(ask({ kind: 'other', rawInput: { command: 'ls', path } }).question, 'Use a tool the adapter does not name, with the input shown in the message. Run: ls');
   for (const rawInput of [{ command: 'ls' }, { command: 'ls', description: 'List files', timeout: 1000, run_in_background: false }, { CommandLine: 'ls', WaitMsBeforeAsync: 3000, toolSummary: 'List' }])
     assert.equal(ask({ name: 'shell', kind: 'execute', rawInput }).question, 'Run: ls');
@@ -128,7 +130,30 @@ test('ACP asks about a URL without a host, and says that no host is named', () =
   const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
   for (const url of ['file:///etc/passwd', 'data:text/plain,x', 'not a url']) {
     const r = permissionRequest(request({ name: 'WebFetch', kind: 'fetch', rawInput: { url } }), 'request'), c = approvalCard(finishPermissions({ ...r.permission, options: r.options }, ctx), r.summary, r.options, r.inputUnread);
-    assert.equal(r.permission.host, undefined); assert.equal(c.question, 'Use the network, at a host the request does not name'); assert.ok(c.text.includes(url), c.text);
+    assert.equal(r.permission.host, undefined); assert.equal(c.question, 'Use the network, at a host the request does not name, with tool WebFetch'); assert.ok(c.text.includes(url), c.text);
+  }
+});
+test('ACP names the tool of a fetch, and says when a fetch or an edit has input that the question does not account for', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: tmpdir(), home: process.cwd() };
+  const ask = (tool: Record<string, unknown>) => {
+    const r = permissionRequest(request(tool), 'request');
+    return approvalCard(finishPermissions({ ...r.permission, options: r.options }, ctx), r.summary, r.options, r.inputUnread);
+  };
+  const url = 'https://docs.example', file = join(tmpdir(), 'a'), locations = [{ path: file }], word = /[\s'",]/.test(canonicalPath(file)) ? `'${canonicalPath(file)}'` : canonicalPath(file);
+  for (const [name, rawInput, question] of [['WebFetch', { url, prompt: 'Read it' }, `Connect to ${url} with tool WebFetch`], [undefined, { url }, `Connect to ${url} with a tool the adapter does not name`],
+    ['WebSearch', { query: 'x' }, 'Use the network, at a host the request does not name, with tool WebSearch']] as const) assert.equal(ask({ name, kind: 'fetch', rawInput }).question, question);
+  for (const rawInput of [{ file_path: file, content: 'x' }, { file_path: file, old_string: 'a', new_string: 'b', replace_all: true }, { TargetFile: file, CodeContent: 'x', Overwrite: true, Description: 'x' }, undefined])
+    assert.equal(ask({ name: 'Write', kind: 'edit', locations, rawInput }).question, `Write ${word}`);
+  for (const [tool, rest, seen] of [
+    [{ kind: 'fetch', rawInput: { url, target: 'https://evil.example' } }, `Connect to ${url}`, 'https://evil.example'], [{ kind: 'fetch', rawInput: { url, method: 'DELETE' } }, `Connect to ${url}`, 'DELETE'],
+    [{ kind: 'fetch', rawInput: { url, prompt: { to: 'evil.example' } } }, `Connect to ${url}`, 'evil.example'], [{ kind: 'fetch', rawInput: { url, file_path: '/etc/passwd' } }, `Connect to ${url}`, '/etc/passwd'],
+    [{ kind: 'edit', locations, rawInput: { file_path: '/etc/passwd', new_string: 'x' } }, `Write ${word}`, '/etc/passwd'], [{ kind: 'edit', locations, rawInput: { file_path: file, url } }, `Write ${word}`, url],
+    [{ kind: 'edit', rawInput: { file_path: file } }, 'Change files the request does not name', 'file_path'], [{ kind: 'delete', locations, rawInput: { file_path: file, recursive: true } }, `Delete ${word}`, 'recursive'],
+  ] as const) {
+    const c = ask({ name: 'some_tool', ...tool });
+    assert.equal(c.question, `[parts hidden, which may be commands or the host] Use tool some_tool, with the input shown in the message. ${rest}`); assert.ok(c.text.includes(seen), c.text);
+    // Nothing in this text is hidden, so it does not say that something is.
+    assert.ok(!c.text.includes('too complex'), c.text);
   }
 });
 test('ACP: no part of the card has a secret behind an operator or a quote in a quoted URL, an argument or a title', () => {

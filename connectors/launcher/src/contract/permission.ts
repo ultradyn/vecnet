@@ -278,7 +278,8 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   // Only the raw request holds the arguments of a tool call, and what a
   // reported call without a command does. A field named command does not mean
   // that the tool runs it. Otherwise the raw request is there when it fits.
-  const toolFirst = full.kind === 'mcp_tool' || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
+  const moreInput = inputUnread && (full.kind === 'network' || full.kind === 'edit');
+  const toolFirst = full.kind === 'mcp_tool' || moreInput || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
   const rawNeeded = toolFirst || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
   const unsureParts = unsure.named || (rawNeeded && unsure.raw) || offered.some(o=>redactShownText(o.label).unsure);
   let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),
@@ -303,8 +304,9 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
     const say: string[] = [], toolName = () => tool === undefined ? 'a tool the adapter does not name' : `tool ${brief(shownWord(tool),max)}`;
     const toolSaid = toolFirst || (full.kind === 'other' && !paths.length && !target && line === undefined);
     if (toolSaid) say.push(`Use ${toolName()}${rawNeeded ? ', with the input shown in the message' : ''}`);
-    if (target) say.push(`Connect to ${brief(shownWord(target),max)}`);
-    else if (full.kind === 'network') say.push('Use the network, at a host the request does not name');
+    const by = full.kind === 'network' && full.fidelity.kind === 'reported' && !toolSaid ? ` with ${toolName()}` : '';
+    if (target) say.push(`Connect to ${brief(shownWord(target),max)}${by}`);
+    else if (full.kind === 'network') say.push(`Use the network, at a host the request does not name${by && `,${by}`}`);
     if (paths.length) {
       let list = '', last = '', shown = 0;
       for (const p of paths) {
@@ -322,7 +324,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
     function start(): string {
       const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;
       const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),
-        ...(unsureParts ? ['parts hidden, which may be commands or the host'] : full.redacted ? ['parts hidden'] : []),
+        ...(unsureParts || moreInput ? ['parts hidden, which may be commands or the host'] : full.redacted ? ['parts hidden'] : []),
         ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
         ...(rawShown ? [] : ['raw request not in the message']),...(answerCut ? ['answers shortened'] : []),...(answerLost ? ['answers left out'] : []),
         ...(allowing.length ? [`allows the request: ${named(allowing,tight ? 0 : 140)}`] : []),

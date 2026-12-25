@@ -130,6 +130,9 @@ test('redactShownText reads nothing as a command, and hides everything up to the
     ...['$','&',';','('].map(c=>[`HTTP_PROXY=http://user:pa${c}S3CRETw@proxy.example:8080 a`,`HTTP_PROXY=http://[host-not-readable]${c}[redacted]@proxy.example:8080 a`,true]),
     ['key: vat_S3CRET, "k":"crsr_S3CRET"','key: [redacted], "k":"[redacted]"',false],['/srv/vn_x_data/file','/srv/[redacted]/file',true],
     ['whsec_/home/u/data','[redacted]',true],['key=whsec_S3CRET/x','key=[redacted]',false],
+    // Nor does a quote end the hidden part here, and a number only when it ends the word, as behind a label.
+    ["see 'https://e.com/a', then","see 'https://e.com/[redacted]'[redacted] then",false],['Bearer a https://e.com/[redacted](2)','Bearer [redacted] https://e.com/[redacted](2)',false],
+    ['https://e.com/[redacted](2)S3CRET','https://e.com/[redacted]([redacted])[redacted]',true],
     // With no name in it at all, the host is still what is missing.
     ['http://(. a','http://([host-not-readable] a',true],
     ['curl https://e.com/x;PROG -rf','curl https://e.com/[redacted];[redacted] -rf',true],['Bearer\nPROG now','Bearer\n[redacted] now',true],
@@ -222,6 +225,8 @@ test('a secret behind the quote that closes a URL or a bearer value inside a wor
   for (const command of [`curl https://api.example/hooks -d '${hook}'`,`curl https://api.example/hooks -d "${escaped}"`,`curl https://api.example/hooks -d ${escaped}`,['curl','https://api.example/hooks','-d',hook],`bash -c "curl -d '${escaped}'"`,
     `curl -d '{"auth":"Bearer A","key":"S3CRET"}'`,['curl','-d','{"auth":"Bearer A","key":"S3CRET"}'],`run '["https://h.example/a","S3CRET"]'`,['run','["https://h.example","S3CRET"]'],
     `python3 -c 'get("https://api.example/v1?token="+"S3CRET")'`,`run 'login("https://h.example/a","bot","S3CRET")'`,`curl -d '{"a":"https://e.com/x","k":"S3CRET","b":"https://e.com/y"}'`,
+    // No other quote or operator follows the one that closes the URL.
+    `run '"https://h.example/a":S3CRET'`,['run','"https://h.example/a"+S3CRET'],
     // Here the value of Bearer itself is empty.
     `curl -d '{"type":"Bearer ","token":"S3CRET"}'`,['curl','-d','{"type":"Bearer ","token":"S3CRET"}']]) {
     const r=typeof command==='string' ? redactCommandText(command) : redactArguments(command),shown='text' in r ? r.text : r.argv.join(' ');

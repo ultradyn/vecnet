@@ -23,12 +23,20 @@ function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string
 
 // Fields of the shell tools of Claude Code and agy that do not change what runs.
 const notes: Record<string, string> = { description: 'string', timeout: 'number', run_in_background: 'boolean', toolSummary: 'string', WaitMsBeforeAsync: 'number' };
-/** Whether a tool's raw input has a field that neither commandOf nor cwd shows. */
-function hasOtherFields(rawInput: unknown): boolean {
+// Fields of a fetch or an edit that say no more than its question: a request to a host, or new content for a file.
+const usual: Partial<Record<PermissionDraft['kind'], Record<string, string>>> = {
+  network: { url: 'string', prompt: 'string', query: 'string' },
+  edit: { content: 'string', old_string: 'string', new_string: 'string', replace_all: 'boolean', CodeContent: 'string', TargetContent: 'string', ReplacementContent: 'string', Overwrite: 'boolean',
+    AllowMultiple: 'boolean', StartLine: 'number', EndLine: 'number', Description: 'string', Instruction: 'string' },
+};
+/** Whether a tool's raw input has a field that neither commandOf nor cwd shows, and that is no usual one for its kind. */
+function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'], paths: Array<{ path: string }>): boolean {
   if (rawInput === undefined || rawInput === null) return false;
   if (typeof rawInput !== 'object' || Array.isArray(rawInput)) return true;
+  const known = { ...notes, ...usual[kind] };
   return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', 'args'].includes(key) &&
-    !(key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(notes, key) && typeof value === notes[key]));
+    !(key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(known, key) && typeof value === known[key]) &&
+    !(kind === 'edit' && ['file_path', 'path', 'TargetFile'].includes(key) && paths.some(p => p.path === value)));
 }
 
 /** ACP kind, command and locations are adapter-reported metadata, never a
@@ -76,5 +84,5 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     backend_raw: params, ...(typeof tool.title === 'string' ? { reason: tool.title } : {}),
     fidelity: { kind: 'reported', command: command?.argv ? 'argv' : command?.line !== undefined ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
   };
-  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput) };
+  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput, kind, paths) };
 }
