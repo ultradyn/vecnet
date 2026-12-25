@@ -1537,6 +1537,7 @@ Further reason codes, introduced by the core-hub implementation plan (2026-11-01
 - `no_recipients` (422): the recipients (or a thread's defaulted participants) resolve to no peer besides the sender.
 - `not_found` (404): an unknown route, or an unknown peer, dead letter, group or other object named in a path.
 - `internal` (500): an unexpected hub failure; the message carries no detail.
+- `storage_busy` (503): the hub's database was busy for so long that a write could not start: up to 10 s behind the hub's other writes, or 5 s for a lock that another process holds. `details.retry_after_seconds`, plus `Retry-After`. That write stored nothing, but a request that writes several times can have stored an earlier one, so send the same request again; with the same `idempotency_key` a send is then stored once. An MCP tool answers it as a tool error with the same code and details.
 
 Further reason codes, introduced by the connectors implementation plan (2026-11-01).
 

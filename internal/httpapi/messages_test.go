@@ -388,3 +388,35 @@ func TestSendRefusesRepeatedMemberNames(t *testing.T) {
 	// The same body without the repeat is still accepted.
 	postSend(t, env, aSec, map[string]any{"idempotency_key": "dup-ok", "recipients": []string{b}, "priority": "hold", "content": map[string]any{"text": "x"}, "metadata": map[string]any{}}, http.StatusAccepted)
 }
+
+// A send that cannot start its transaction says so, and when to try again. The
+// same key then sends the message once.
+func TestSendOnABusyDatabase(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "sender")
+	to, _ := env.NewPeer("session", "receiver")
+	postSend(t, env, secret, sendBody("before", to), 202)
+	release := env.LockElsewhere(t)
+	resp, raw := env.Do(secret, "POST", "/v1/messages", sendBody("busy", to))
+	var body struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Message string         `json:"message"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode: %v; %s", err, raw)
+	}
+	if resp.StatusCode != 503 || body.Error.Code != "storage_busy" || resp.Header.Get("Retry-After") != "1" || body.Error.Details["retry_after_seconds"] != 1.0 {
+		t.Errorf("answer = %d, Retry-After %q, %s", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+	if strings.Contains(string(raw), "SQLITE") {
+		t.Errorf("the answer quotes the database: %s", raw)
+	}
+	release()
+	postSend(t, env, secret, sendBody("busy", to), 202)
+	if n := rowCount(t, env, `SELECT count(*) FROM messages`); n != 2 {
+		t.Errorf("%d messages, want 2", n)
+	}
+}

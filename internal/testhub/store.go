@@ -83,6 +83,27 @@ func OpenFixtureStore(t *testing.T, path string) *store.DB {
 	return db
 }
 
+// LockElsewhere takes the hub's write lock as another process would, until
+// release is called, and makes the hub wait for it for 50 ms only.
+func (e *Env) LockElsewhere(t *testing.T) (release func()) {
+	t.Helper()
+	e.Hub.DB.SetMaxOpenConns(1)
+	if _, err := e.Hub.DB.Exec(`PRAGMA busy_timeout=50`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(e.Hub.Cfg.DataDir, "hub.db"))+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { tx.Rollback(); other.Close() })
+	t.Cleanup(release)
+	return release
+}
+
 // closeUnsynced closes a finished fixture. The last connection to close
 // checkpoints, and under NORMAL that flushes the whole file to disk just before
 // the test directory is deleted. A leaked connection costs one second here and

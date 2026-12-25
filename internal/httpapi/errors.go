@@ -11,6 +11,7 @@ import (
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // errorBody is the §2 error envelope [R01].
@@ -47,7 +48,7 @@ func writeErr(w http.ResponseWriter, status int, code, msg string, details map[s
 // eventlog.ErrCursorPurged → 409 cursor_purged with details.oldest_cursor;
 // *envelope.SchemaError → 400 invalid_body with details.path;
 // auth.ErrUnauthenticated → 401 unauthenticated; *http.MaxBytesError → 413
-// payload_too_large; anything else → 500 internal, logged, with a body that
+// payload_too_large; store.ErrBusy → 503 storage_busy; anything else → 500 internal, logged, with a body that
 // says only "internal".
 func writeError(w http.ResponseWriter, err error) {
 	var apiErr *hub.APIError
@@ -72,6 +73,12 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.As(err, &maxErr):
 		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds "+strconv.FormatInt(maxErr.Limit>>10, 10)+" KiB",
 			map[string]any{"limit": maxErr.Limit})
+	case errors.Is(err, store.ErrBusy):
+		// It may be the second transaction of a request whose first one committed.
+		slog.Warn("storage busy", "err", err)
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "storage_busy", "the hub's database is busy, so this write did not start; try again in a second",
+			map[string]any{"retry_after_seconds": 1})
 	default:
 		// Errors from the hub carry ids and SQL, never secrets or bodies (§12).
 		slog.Error("internal error", "err", err)
