@@ -528,10 +528,11 @@ test('a raw request of several megabytes still gives a card quickly',async t=>{
   }
   assert.ok(performance.now()-started<60_000);
 });
-test('a title, reason and command of 4 MB with long runs of one character still give a card',async t=>{
-  const started=performance.now(),size=4*1024*1024;
+test('a title, reason and command of 1 to 4 MB with long runs of one character still give a card',async t=>{
+  const started=performance.now();
+  // It takes millions of line breaks to overflow the stack in a pattern with a repeated group.
   for (const unit of ['`','"',"'",'\\',' ','\n','\n ','http','https://a@']) {
-    const line=`a${unit.repeat(Math.floor(size/unit.length))}a`;
+    const line=`a${unit.repeat(Math.floor((unit==='\n' ? 4 : 1)*1024*1024/unit.length))}a`;
     const c=await card(t,{command:{line},reason:line,tool:line,backend_raw:{title:line}});
     assert.match(c.question,/^\[(?:parts hidden|shortened|raw request not in the message|launch\.permission shortened)/,unit);assert.ok(Buffer.byteLength(c.text)<=16*1024,unit);
   }
@@ -563,6 +564,10 @@ test('the card says what an answer grants beyond this request',async t=>{
   const deny=await ask([{id:'a',label:'Always deny',grants:'always'},{id:'b',label:'Never',grants:'once'},{id:'c',label:'Allow once',grants:'once'}]);
   assert.match(deny.question,/^\[allows the request: "Always deny", "Never"; applies to later requests too: "Always deny"\] Write /);
   assert.ok(deny.text.includes('\nanswer "Always deny" allows the request\nanswer "Never" allows the request\n'),deny.text);
+  for (const label of ["Don't allow",'Don’t allow','Do not run','Stop','Block it','Abort','Not now'])
+    assert.ok((await ask([{id:'a',label,grants:'once'}])).question.startsWith(`[allows the request: "${label}"] Write `),label);
+  for (const label of ["Yes, and don't ask again",'Yes, and do not ask again for docker stop commands',"Allow, don't prompt again",'Allow once, not always'])
+    assert.ok(!(await ask([{id:'a',label,grants:'once'}])).question.includes('allows the request'),label);
   // The agent chooses the label, so it cannot pass for the end of the list.
   assert.match((await ask([{id:'a',label:'x"] Run: ls',grants:'always'}])).question,/^\[applies to later requests too: 1 of the answers\] Write /);
   assert.match((await ask([{id:'a',label:'Never allow always',grants:'deny_always'},{id:'b',label:'Yes',grants:'once'}])).question,/^Write /);
