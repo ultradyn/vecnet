@@ -359,20 +359,150 @@ func TestCodexHookRollbackReachesTheFirstBackupAfterAStepBack(t *testing.T) {
 	hookBackupRequire(t, path, hookBackupUserFile)
 }
 
+// hookBackupRolledBack installs once over before, nil for no file, and rolls that back.
+func hookBackupRolledBack(t *testing.T, before []byte, mode os.FileMode) string {
+	t.Helper()
+	path := hookBackupChain(t, "")
+	if before != nil {
+		if err := cliFixtureWriteFile(path, before, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookBackupInstalls(t, path, 1)
+	if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...); len(refused) != 0 {
+		t.Fatalf("refused: %v", refused)
+	}
+	return path
+}
+
+// After a rollback to the first backup the next installation starts from the same
+// file, so the way back ends there and not at the result of the first installation.
+func TestCodexHookRollbackReachesTheFirstBackupAfterARollback(t *testing.T) {
+	series := [][]int{{1, 2, 1, 2, 1, 2}, {2, 3, 2, 3}, {2, 3, 2, 3, 2}, {2, 3, 2, 3, 2, 3, 2, 3, 2, 3}, {2, 3, 4, 5, 6}, {2, 5, 4, 2, 3}}
+	for _, tc := range []struct {
+		name   string
+		before []byte
+		series [][]int
+	}{
+		{"the user's hooks", []byte(hookBackupUserFile), series},
+		{"no file", nil, series},
+		{"an empty file", []byte{}, series[4:]},
+	} {
+		for _, installs := range tc.series {
+			t.Run(fmt.Sprintf("%s, then %v", tc.name, installs), func(t *testing.T) {
+				t.Parallel()
+				path := hookBackupRolledBack(t, tc.before, 0640)
+				hookBackupInstalls(t, path, installs...)
+				refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...)
+				raw, err := os.ReadFile(path)
+				if tc.before == nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("the hooks file is still there: %s %v; refused: %v", raw, err, refused)
+					}
+					return
+				}
+				if err != nil || !bytes.Equal(raw, tc.before) {
+					t.Fatalf("the hooks file holds %q (%v), want %q; refused: %v", raw, err, tc.before, refused)
+				}
+				cliFixtureRequireMode(t, path, 0640)
+			})
+		}
+	}
+}
+
+// While the newest four lead to the user's file by themselves, the first backup
+// goes on accepting the result of its own installation.
+func TestCodexHookFirstBackupKeepsItsResultWhileItIsNotNeeded(t *testing.T) {
+	path := hookBackupChain(t, hookBackupUserFile, 1)
+	installed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := hookBackups(t, migrationHome(path))[0]
+	if refused := hookBackupRollBack(t, path, first); len(refused) != 0 {
+		t.Fatalf("refused: %v", refused)
+	}
+	hookBackupInstalls(t, path, 2, 3, 2, 3)
+	if err := os.WriteFile(path, installed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if refused := hookBackupRollBack(t, path, first); len(refused) != 0 {
+		t.Errorf("refused: %v", refused)
+	}
+	hookBackupRequire(t, path, hookBackupUserFile)
+}
+
+func hookBackupEdit(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(raw), "{", `{"mine":1,`, 1)
+	if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return edited
+}
+
+// What somebody changes after the rollback is not in the first backup, so that one
+// is refused. No file and an empty file are different files here too.
+func TestCodexHookRollbackKeepsAnEditAfterARollback(t *testing.T) {
+	edit := func(t *testing.T, path string) { hookBackupEdit(t, path) }
+	write := func(content string) func(*testing.T, string) {
+		return func(t *testing.T, path string) {
+			if err := cliFixtureWriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	remove := func(t *testing.T, path string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	user := []byte(hookBackupUserFile)
+	for _, tc := range []struct {
+		name   string
+		before []byte
+		at     int // how many of the later installations come before the change
+		change func(*testing.T, string)
+		keep   string
+	}{
+		{"the user's hooks, edited at once", user, 0, edit, `"mine"`},
+		{"the user's hooks, edited after one", user, 1, edit, `"mine"`},
+		{"the user's hooks, edited after two", user, 2, edit, `"mine"`},
+		{"the user's hooks, edited after four", user, 4, edit, `"mine"`},
+		{"no file, created with hooks", nil, 0, write(hookBackupUserFile), "FAKE-TOKEN"},
+		{"no file, edited after one", nil, 1, edit, `"mine"`},
+		{"no file, edited after four", nil, 4, edit, `"mine"`},
+		{"no file, created empty", nil, 0, write(""), "vecnet"},
+		{"an empty file, removed", []byte{}, 0, remove, "vecnet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The mode of a new file, so that only the content can be the reason to refuse.
+			path := hookBackupRolledBack(t, tc.before, 0644)
+			later := []int{2, 5, 4, 2, 3}
+			hookBackupInstalls(t, path, later[:tc.at]...)
+			tc.change(t, path)
+			hookBackupInstalls(t, path, later[tc.at:]...)
+			backups := hookBackupsNewestFirst(t, path)
+			first := backups[len(backups)-1]
+			for range 2 { // and again from where the first time ended
+				if refused := hookBackupRollBack(t, path, backups...); !slices.Contains(refused, filepath.Base(first)) {
+					t.Error("the first backup was accepted over a change")
+				}
+				if raw, err := os.ReadFile(path); err != nil || !strings.Contains(string(raw), tc.keep) {
+					t.Fatalf("rollback lost the change: %q %v", raw, err)
+				}
+			}
+		})
+	}
+}
+
 // Rolling back must not lose what somebody wrote into the file.
 func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
-	edit := func(t *testing.T, path string) string {
-		t.Helper()
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		edited := strings.Replace(string(raw), "{", `{"mine":1,`, 1)
-		if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return edited
-	}
 	const installs = 7 // two of the backups between the first and the newest four go
 	for _, at := range []int{1, 2, 3, installs} {
 		t.Run(fmt.Sprintf("after %d of %d", at, installs), func(t *testing.T) {
@@ -382,7 +512,7 @@ func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
 			for i := 1; i <= installs; i++ {
 				hookBackupInstalls(t, path, i)
 				if i == at {
-					edited = edit(t, path)
+					edited = hookBackupEdit(t, path)
 				}
 			}
 			if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...); len(refused) == 0 {

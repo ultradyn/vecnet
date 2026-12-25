@@ -261,9 +261,13 @@ func (a *app) pruneCodexHookBackups(target string) {
 	}
 	// A rollback accepts only the result of its own installation. If the way from
 	// the newest back to the first leads through backups that go now, the first must
-	// accept the result at which the newest end, before the others are gone.
-	if end := codexHookRollbackEnd(dir, newest, "", ""); firstName != "" && end != first.AfterSHA256 && end != hookDigest(first.Before) &&
-		codexHookRollbackEnd(dir, unneeded, end, first.AfterSHA256) == first.AfterSHA256 {
+	// accept the result at which the newest end, before the others are gone. That way
+	// has only files that vecnet wrote, and it can end at the first's own result or,
+	// after an earlier rollback to the first, at the very file that the first restores.
+	end := codexHookRollbackEnd(dir, newest, "", "")
+	leadsTo := func(file string) bool { return codexHookRollbackEnd(dir, unneeded, end, file) == file }
+	reachable := end == first.AfterSHA256 || end == first.start() // without those that go
+	if firstName != "" && !reachable && (leadsTo(first.AfterSHA256) || leadsTo(first.start())) {
 		first.AfterSHA256 = end
 		raw, err := json.MarshalIndent(first, "", "  ")
 		if err != nil || writeCodexHookBackup(dir, firstName, target, raw) != nil {
@@ -275,16 +279,25 @@ func (a *app) pruneCodexHookBackups(target string) {
 	}
 }
 
+// start identifies the file before the installation, as AfterSHA256 does the one
+// after it. No file and an empty file have the same digest and are not the same.
+func (b codexHookBackup) start() string {
+	if !b.Existed {
+		return "no file"
+	}
+	return hookDigest(b.Before)
+}
+
 // codexHookRollbackEnd follows a rollback of each of backups that fits, the newest
-// first, and returns the digest of the file after it. It begins with a file of
-// digest from, or with the result of the newest, and ends early at digest to.
+// first, and returns the start of the last one. It begins with a file of digest
+// from, or with the result of the newest, and ends early at the file to.
 func codexHookRollbackEnd(dir *os.File, backups []hookBackupFile, from, to string) string {
 	for _, file := range slices.Backward(backups) {
 		if from != "" && from == to {
 			break
 		}
 		if backup, err := readCodexHookBackup(dir, file.name); err == nil && (from == "" || backup.AfterSHA256 == from) {
-			from = hookDigest(backup.Before)
+			from = backup.start()
 		}
 	}
 	return from
