@@ -81,7 +81,8 @@ test('a crash after HTTP status acceptance but before durable acknowledgement re
     }
     return count;
   };
-  const { jobId } = await launched(h);
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; // Not launched(): that waits for the acknowledgement.
+  await h.push('delivery', d); await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'running job_status');
   assert.equal(crashed, true);
   const snapshot = () => {
     const db = new DatabaseSync(join(h.dir, 'ledger.sqlite'), { readOnly: true });
