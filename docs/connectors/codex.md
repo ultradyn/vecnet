@@ -178,8 +178,9 @@ private, the installer does not write and says why.
 To go back further than one installation, roll back the kept backups one after
 another, newest first. After an interrupted installation the first one can fit
 earlier than its turn, so try it after each step, also after one that is refused. If
-the first one is refused, for example because the file was edited in between, its
-`before` field still holds the file as it was, in base64.
+the first one is refused, for example because the file was edited or version 0.2.8
+installed hooks in between, its `before` field still holds the file as it was, in
+base64.
 
 Backups stay when you delete the project, with any token in them. To remove those you
 no longer need, look at the `hook-backup-*.json` files in

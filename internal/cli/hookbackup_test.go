@@ -562,6 +562,37 @@ func TestCodexHookRollbackReachesTheFirstBackupAfterAnInterruption(t *testing.T)
 	}
 }
 
+// Backups that cannot be read say nothing about the way back, so the first one
+// goes on accepting what it accepted.
+func TestCodexHookFirstBackupKeepsItsResultBesideDamagedBackups(t *testing.T) {
+	path := hookBackupChain(t, hookBackupUserFile, 1, 2, 1, 2, 1)
+	home := migrationHome(path)
+	leftover := hookBackups(t, home)[1] // the second: it leads to the result of the first
+	raw, err := os.ReadFile(leftover)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookBackupInstalls(t, path, 2, 1)
+	// As after a kill during the deletion, so that the next run has one to delete.
+	if err := cliFixtureWriteFile(leftover, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	backups := hookBackups(t, home)
+	for _, newest := range backups[len(backups)-4:] {
+		if err := cliFixtureWriteFile(newest, []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookBackupInstalls(t, path, 1)
+	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the leftover was not deleted: %v", err)
+	}
+	if refused := hookBackupRollBack(t, path, backups[0]); len(refused) != 0 {
+		t.Errorf("refused: %v", refused)
+	}
+	hookBackupRequire(t, path, hookBackupUserFile)
+}
+
 // A process can also end after it saved a backup and before it wrote the hooks.
 // No installation starts from the result in that backup, so nothing leads through it.
 func TestCodexHookRollbackPassesABackupWithoutItsInstallation(t *testing.T) {

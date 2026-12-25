@@ -266,7 +266,8 @@ func (a *app) pruneCodexHookBackups(target string) {
 	// after an earlier rollback to the first, at the very file that the first restores.
 	end := codexHookRollbackEnd(dir, newest, "", "")
 	leadsTo := func(file string) bool { return codexHookRollbackEnd(dir, unneeded, end, file) == file }
-	reachable := end == first.AfterSHA256 || end == first.start() // without those that go
+	// Reachable without those that go. If none of the newest can be read, nothing is known.
+	reachable := end == "" || end == first.AfterSHA256 || end == first.start()
 	if firstName != "" && !reachable && (leadsTo(first.AfterSHA256) || leadsTo(first.start())) {
 		first.AfterSHA256 = end
 		raw, err := json.MarshalIndent(first, "", "  ")
