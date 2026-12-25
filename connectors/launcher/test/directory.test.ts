@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { directoryEntry, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { DirectoryEntry } from '../../hub-client/src/wire.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import { createDirectory } from '../src/directory.ts';
 
 test('directory: created_by and operator lookup; directory_updated that drops a peer emits removed once', async () => {
@@ -71,5 +72,13 @@ test('ensureKnown refreshes once for an unknown peer and finds a just-created bo
   await assert.rejects(dir.onDirectoryUpdated({}));
   assert.equal(dir.kindOf('peer_new'),'session','a failed refresh preserves the last complete snapshot');
   assert.deepEqual(removed,[]);
+  assert.equal(log.text().includes('vn_peer_secret-from-hub'),false);
+});
+
+test('a failed refresh keeps the hub error, so a caller can tell an outage from a refusal; any other error stays hidden', async () => {
+  const failures = [new HubError(503,'unavailable',{},5000),new Error('vn_peer_secret-from-hub')], first = failures[0];
+  const log = memoryLog(), dir = createDirectory({hub:{async peers() { throw failures.shift()!; }},log});
+  await assert.rejects(dir.ensureKnown('peer_new'),err => err === first);
+  await assert.rejects(dir.ensureKnown('peer_new'),err => err instanceof Error && err.message === 'directory refresh failed');
   assert.equal(log.text().includes('vn_peer_secret-from-hub'),false);
 });

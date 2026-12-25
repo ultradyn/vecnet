@@ -4,6 +4,7 @@ import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/te
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
 import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import type { Harness } from './daemon-harness.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
@@ -137,6 +138,90 @@ test('unknown sender: the directory refreshes once, then a just-created bot laun
   // A known sender does not refresh again.
   await launched(h);
   assert.equal(h.peersCalls() - before, 1);
+});
+
+const NEW_BOT = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8F';
+/** A launch from a peer that the launcher's directory does not hold yet, although the hub does. */
+function newBotLaunch(h: Harness) {
+  h.hub.setPeers([
+    directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
+    directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
+    directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
+    directoryEntry({ peer_id: NEW_BOT, name: 'new bot', kind: 'session' }),
+  ]);
+  const d = launch(h.clock.now()); d.message.sender = NEW_BOT;
+  return { d, jobId: d.message.metadata['vecnet.job_id'] as string };
+}
+
+for (const [status, headers, wait] of [[503, {}, 1000], [429, { 'Retry-After': '90' }, 90_000], [401, {}, 1000]] as const) {
+  test(`a launch waits out one ${status} from the directory read, then runs once`, async t => {
+    const h = await harness(t);
+    const { d, jobId } = newBotLaunch(h), before = h.peersCalls();
+    h.hub.failNext('/v1/peers', status, undefined, headers);
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory'), 'the wait');
+    assert.deepEqual(h.log.entries.find(e => e.msg === 'launch waits for the peer directory')!.meta, { jobId });
+    // Only the launch's own thread waits.
+    await launched(h);
+    h.clock.advance(wait - 1); await settle(20);
+    assert.equal(h.peersCalls() - before, 1);
+    h.clock.advance(1);
+    await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch after the wait');
+    assert.equal(h.peersCalls() - before, 2);
+    await h.push('delivery', { ...structuredClone(d), delivery_id: 'dly_01JD3Q5H2A4C6E8G0J2M4N6P9Z', attempt: 2 });
+    await settle();
+    assert.equal(h.launches(), 2); assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+    assert.equal(h.receipts().some(r => r.delivery_id === d.delivery_id), false);
+  });
+}
+
+test('a directory that stays unavailable: eight reads, then one failed job_status directory_unavailable', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h), before = h.peersCalls();
+  for (let n = 0; n < 9; n++) h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  for (let n = 1; n < 8; n++) {
+    await until(() => h.peersCalls() - before === n, `read ${n}`); await settle(20);
+    assert.equal(h.statuses(jobId).length, 0);
+    h.clock.advance(60_000);
+  }
+  await until(() => h.statuses(jobId).length > 0, 'the refusal'); await settle();
+  assert.equal(h.peersCalls() - before, 8);
+  assert.deepEqual(h.statuses(jobId).map(s => ({ seq: s.sequence, state: s.state, output: s.output })),
+    [{ seq: 1, state: 'failed', output: { error: 'directory_unavailable', reason: 'the launcher could not read the peer directory; try again later' } }]);
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch refused: peer directory unavailable').map(e => e.meta), [{ jobId, status: 503, code: 'injected' }]);
+  assert.equal(h.launches(), 0); assert.equal(h.inspect(l => l.queued(10).length), 0);
+});
+
+test('a directory read refused for good, or a wait that would outlast the launch, is reported at once', async t => {
+  const h = await harness(t);
+  for (const [status, headers] of [[403, {}], [503, { 'Retry-After': '86300' }]] as const) {
+    const { d, jobId } = newBotLaunch(h);
+    h.hub.failNext('/v1/peers', status, undefined, headers);
+    await h.push('delivery', d);
+    await until(() => h.statuses(jobId).length > 0, `the refusal after ${status}`);
+    assert.equal(h.statuses(jobId)[0].state, 'failed');
+    assert.equal((h.statuses(jobId)[0].output as { error: string }).error, 'directory_unavailable');
+  }
+  assert.equal(h.launches(), 0);
+});
+
+test('a stop while a launch waits for the directory leaves it queued; the next start launches it once', async t => {
+  const h = await harness(t);
+  const { d, jobId } = newBotLaunch(h);
+  h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory'), 'the wait');
+  await h.daemon.stop();
+  assert.deepEqual(h.inspect(l => l.queued(10).map(r => r.deliveryId)), [d.delivery_id]);
+  assert.equal(h.statuses(jobId).length, 0); assert.equal(h.receipts().length, 0);
+  // Unavailable at the start as well: the launch waits again, for a requester nobody knows yet.
+  h.hub.failNext('/v1/peers', 503); h.hub.failNext('/v1/peers', 503);
+  await h.restart();
+  await until(() => h.log.entries.filter(e => e.msg === 'launch waits for the peer directory').length === 2, 'the wait after the restart');
+  h.clock.advance(1000);
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch');
+  assert.equal(h.launches(), 1);
 });
 
 test('requester job_status cancelled → lane.cancel → cancelled', async t => {

@@ -276,6 +276,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `cap_reached` | `details {limit, running, open}`; `limit` names the cap (`limits.max_sessions`, `max_open_sessions`, `launches_per_hour`, …) |
 | `backend_unhealthy` | The backend is down; retry later or pick another launcher |
 | `backend_error` | The launch call failed; `settled_orphan: true` when a half-started session was found and settled |
+| `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
 | `session_exited` | A non-resumable agent process ended |
