@@ -42,10 +42,17 @@ type linkGuard struct {
 	cancelled   string // codes with an expires_at up to this are dead: a lockout could not write their burn
 
 	ended     bool               // EndLinkWrites ran; guarded by mu
+	waiting   []linkRefusal      // refusals whose audit row is still to be written; guarded by mu
 	writes    sync.WaitGroup     // audit rows being written after the answer
 	writeTurn sync.Mutex         // held by the one writing, so that the rest take no connection from the hub's reads
 	writeCtx  context.Context    // those writes run on it
 	writeStop context.CancelFunc // ends the ones EndLinkWrites has no more time for
+}
+
+// linkRefusal is one refused link code: when, and the refusals then in the window.
+type linkRefusal struct {
+	at time.Time
+	n  int
 }
 
 // unlock ends a lockout and forgets the refusals: the operator has issued a
@@ -105,6 +112,7 @@ func (h *Hub) DotLinkFailed() time.Duration {
 	ended := g.ended
 	if !lock && !ended {
 		g.writes.Add(1)
+		g.waiting = append(g.waiting, linkRefusal{now, n})
 	}
 	g.mu.Unlock()
 
@@ -112,7 +120,7 @@ func (h *Hub) DotLinkFailed() time.Duration {
 		// The lockout's burn is written before the answer, so a code the
 		// operator issues afterwards (which ends the lockout) is never caught
 		// by it. It waits on the write lock once per budget, not per guess.
-		if err := h.recordLinkFailure(context.Background(), now, n, lock, until); err != nil {
+		if err := h.recordLinkLockout(context.Background(), now, n, until); err != nil {
 			slog.Error("hub: link-code lockout", "err", err)
 			g.mu.Lock()
 			g.cancelled = max(g.cancelled, envelope.FormatTime(now.Add(DotLinkTTL)))
@@ -126,13 +134,44 @@ func (h *Hub) DotLinkFailed() time.Duration {
 	}
 	go func() {
 		defer g.writes.Done()
-		g.writeTurn.Lock()
-		defer g.writeTurn.Unlock()
-		if err := h.recordLinkFailure(g.writeCtx, now, n, false, until); err != nil {
-			slog.Error("hub: record refused link code", "err", err)
-		}
+		h.writeLinkRefusals()
 	}()
 	return 0
+}
+
+// writeLinkRefusals writes the audit rows of all refusals that wait, in one
+// transaction: with one each, a slow disk would hold up a stop for too long.
+// There is one call for every refusal, so a call that fails gives up only the
+// oldest, and a call can find nothing left to do.
+func (h *Hub) writeLinkRefusals() {
+	g := &h.linkGuard
+	g.writeTurn.Lock()
+	defer g.writeTurn.Unlock()
+	g.mu.Lock()
+	rows := g.waiting
+	g.mu.Unlock()
+	if len(rows) == 0 {
+		return
+	}
+	done := len(rows)
+	if err := h.linkTx(g.writeCtx, func(tx *sql.Tx) error {
+		for _, r := range rows {
+			if err := recordLinkRefusal(g.writeCtx, tx, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		slog.Error("hub: record refused link code", "err", err)
+		done = 1
+	}
+	g.mu.Lock()
+	g.waiting = g.waiting[done:]
+	g.mu.Unlock()
+}
+
+func recordLinkRefusal(ctx context.Context, tx *sql.Tx, r linkRefusal) error {
+	return audit.RecordAt(ctx, tx, r.at, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": r.n})
 }
 
 // EndLinkWrites waits for the audit rows that DotLinkFailed still writes, so
@@ -148,15 +187,12 @@ func (h *Hub) EndLinkWrites(ctx context.Context) {
 	g.writes.Wait()
 }
 
-// recordLinkFailure writes DotLinkFailed's audit rows, which carry the time of
-// the refusal, and, at a lockout, burns the live codes.
-func (h *Hub) recordLinkFailure(ctx context.Context, now time.Time, n int, lock bool, until time.Time) error {
+// recordLinkLockout writes the audit rows of the refusal that spends the budget
+// and burns the live codes.
+func (h *Hub) recordLinkLockout(ctx context.Context, now time.Time, n int, until time.Time) error {
 	return h.linkTx(ctx, func(tx *sql.Tx) error {
-		if err := audit.RecordAt(ctx, tx, now, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": n}); err != nil {
+		if err := recordLinkRefusal(ctx, tx, linkRefusal{now, n}); err != nil {
 			return err
-		}
-		if !lock {
-			return nil
 		}
 		at := envelope.FormatTime(now)
 		// Only codes issued by now: every code expires DotLinkTTL after issue.

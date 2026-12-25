@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
+	"modernc.org/sqlite"
 )
 
 func refusedLinkRows(t *testing.T, env *testhub.Env) (n int) {
@@ -99,6 +101,63 @@ func TestRefusedLinkRowsLeaveConnectionsForReads(t *testing.T) {
 			t.Fatalf("%d connections in use, want the held one and one writer", n)
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Rows that wait together are written together. One transaction each made a stop
+// on a slow disk miss its deadline, and the hub's last reachability write with it.
+func TestWaitingRefusedLinkRowsShareATransaction(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	var commits atomic.Int32
+	env.Hub.DB.SetMaxIdleConns(4) // keep every connection, and so its hook
+	conns := make([]*sql.Conn, 4)
+	for i := range conns {
+		var err error
+		if conns[i], err = env.Hub.DB.Conn(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := conns[i].Raw(func(c any) error {
+			c.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 { commits.Add(1); return 0 })
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, conn := range conns {
+		conn.Close()
+	}
+	release := holdWriter(t, env)
+	for range hub.DotLinkFailureBudget - 1 {
+		env.Hub.DotLinkFailed()
+	}
+	release()
+	env.Hub.EndLinkWrites(ctx)
+	if n := refusedLinkRows(t, env); n != hub.DotLinkFailureBudget-1 {
+		t.Fatalf("%d rows, want %d", n, hub.DotLinkFailureBudget-1)
+	}
+	// One is holdWriter's own. The first row to wait may have taken its turn
+	// before the others came.
+	if n := commits.Load(); n < 2 || n > 3 {
+		t.Errorf("%d transactions, want 2 or 3", n)
+	}
+}
+
+// A write that fails gives up one row, not all that wait with it.
+func TestFailedRefusedLinkWriteGivesUpOneRow(t *testing.T) {
+	env := testhub.Start(t)
+	if _, err := env.Hub.DB.Exec(`CREATE TRIGGER reject_first BEFORE INSERT ON audit WHEN NEW.action = 'dot_link_refused'
+		AND json_extract(NEW.detail, '$.failures_in_window') = 1 BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	release := holdWriter(t, env)
+	for range 3 {
+		env.Hub.DotLinkFailed()
+	}
+	release()
+	env.Hub.EndLinkWrites(context.Background())
+	if n := refusedLinkRows(t, env); n != 2 {
+		t.Fatalf("%d rows, want 2", n)
 	}
 }
 
