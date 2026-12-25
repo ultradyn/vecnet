@@ -555,6 +555,7 @@ func (a *app) registerMCP(dir, name string, add []string) {
 		}
 		cmd := exec.CommandContext(ctx, executable, arguments...)
 		platform.Background(cmd)
+		platform.CancelTree(cmd)
 		cmd.Dir = dir
 		cmd.WaitDelay = 100 * time.Millisecond
 		out, err := cmd.CombinedOutput()
@@ -604,8 +605,7 @@ func (a *app) warnNestedCheckouts(path string) {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "worktree", "list", "--porcelain")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "worktree", "list", "--porcelain")
 	out, err := cmd.Output()
 	if err != nil {
 		return
@@ -628,16 +628,25 @@ func (a *app) warnNestedCheckouts(path string) {
 	}
 }
 
+// gitProbe is a git command that ends with ctx. On Windows git is a launcher,
+// and the real git it starts would otherwise outlive the time limit and hold
+// the project's directory.
+func gitProbe(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	platform.CancelTree(cmd)
+	// Also bound pipe teardown if a misbehaving git child retains stdout.
+	cmd.WaitDelay = 100 * time.Millisecond
+	return cmd
+}
+
 // hookGit runs one bounded `git -C dir rev-parse <arg>` and returns its
 // trimmed output.
 func (a *app) hookGit(dir, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", arg)
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", arg)
 	// Untranslated messages, so hookNotGitRepo can recognise git's answer.
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	// Also bound pipe teardown if a misbehaving git child retains stdout.
-	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
 	if err != nil && ctx.Err() != nil {
 		err = fmt.Errorf("git timed out: %w", ctx.Err())
@@ -707,8 +716,7 @@ func (a *app) checkCodexUntracked(root, path string) error {
 func (a *app) checkUntracked(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--error-unmatch", "--", rel)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "ls-files", "--error-unmatch", "--", rel)
 	err := cmd.Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil {
@@ -724,8 +732,7 @@ func (a *app) checkUntracked(root, rel, path, advice string) error {
 func (a *app) checkUntrackedCaseFolded(root, rel, path, advice string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--", ":(icase)"+rel)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", root, "ls-files", "--", ":(icase)"+rel)
 	out, err := cmd.Output()
 	if err != nil {
 		// Windows reports a context-killed process as exit status 1.

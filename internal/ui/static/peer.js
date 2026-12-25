@@ -15,7 +15,7 @@ import { readAllButton } from './read-all.js';
 import { subscriptionsSection } from './peer-subscriptions.js';
 import { subscriptionRemoved, subscriptionsResource } from './subs.js';
 import { prefill } from './compose.js';
-import { chip, confirmButton, copyButton, h, idCopy, idText, peerLink, toast } from './dom.js';
+import { chip, confirmButton, copyButton, h, idCopy, idText, peerLink, redraw, toast } from './dom.js';
 import { ago, fullWhen, kindShort, kindTitle, plural, title as threadTitle, when } from './format.js';
 import { invitePanel } from './invite.js';
 import { DEFAULT_TTL, reinvite, TTLS } from './invite-model.js';
@@ -244,7 +244,7 @@ export function mount(root, ctx) {
   const id = ctx.peerId;
   const nowMs = () => store.hubNow();
   const age = iso => ago(iso, nowMs());
-  const time = iso => (iso ? h('time', { text: when(iso, nowMs()) + ' · ' + age(iso), title: fullWhen(iso) + '\n' + iso }) : '—');
+  const time = iso => (iso ? h('time', { 'data-live': true, text: when(iso, nowMs()) + ' · ' + age(iso), title: fullWhen(iso) + '\n' + iso }) : '—');
 
   // A thread list by participant is for peer_ ids only (§2.13); a directory
   // source is never a participant.
@@ -337,6 +337,7 @@ export function mount(root, ctx) {
 
   // fill draws one section: its own error, then whatever it last loaded, or
   // a loading line before the first answer. deps are every resource it reads.
+  // Nodes that show the same stay (dom.js redraw).
   function fill(key, deps, label, draw) {
     const s = sections[key];
     const err = deps.map(r => r.error()).find(Boolean);
@@ -345,7 +346,7 @@ export function mount(root, ctx) {
     if (err) kids.push(failure(label, err));
     if (ready) kids.push(...draw(s));
     else if (!err) { kids.push(loading()); s.count.textContent = ''; }
-    s.body.replaceChildren(...kids);
+    redraw(s.body, kids);
   }
 
   function renderActs(f) {
@@ -408,7 +409,7 @@ export function mount(root, ctx) {
     renderActs(f);
     if (!f) {
       const missing = res.peers.get() && !err;
-      headMain.replaceChildren(...[
+      redraw(headMain, [
         h('h1', { text: missing ? 'Unknown peer' : nameOf(id) }),
         h('div', { class: 'pv-id' }, h('span', { class: 'mono pid', text: id }), copyButton(id, 'peer id')),
         missing ? h('div', { class: 'empty' }, h('b', { text: 'No peer with this id' }), 'The hub lists no peer or source with this id. It may have been removed, or the link is wrong.') : null,
@@ -418,7 +419,7 @@ export function mount(root, ctx) {
     head.className = 'pv-head' + (f.disabled ? ' off' : '');
     const rl = res.routes.get() ? peerRoutes(res.routes.get(), id, f.principalId) : null;
     const missing = rl && routeSetup(f, rl).missing;
-    headMain.replaceChildren(...[
+    redraw(headMain, [
       h('h1', null, h('span', { class: 'nm', text: f.name || '(no name)' }),
         kindPill(f.kind),
         f.archivedAt ? chip('archived', 'bad') : (f.disabled ? chip('disabled', 'bad') : null)),
@@ -473,9 +474,9 @@ export function mount(root, ctx) {
     ] : [];
     return [kv([
       ['Presence', h('span', null, h('span', { class: 'pill' }, h('i', { class: 'pd ' + f.presence.replace('/', '') }), f.presence),
-        f.presence === 'n/a' ? null : h('span', { class: 'sub mono', text: f.presenceAt ? 'since ' + age(f.presenceAt) : 'never reported', title: f.presenceAt || '' }))],
+        f.presence === 'n/a' ? null : h('span', { class: 'sub mono', 'data-live': true, text: f.presenceAt ? 'since ' + age(f.presenceAt) : 'never reported', title: f.presenceAt || '' }))],
       ['Last heartbeat', time(f.presenceAt)],
-      ['Reachability', h('span', null, h('span', { class: 'pill' }, h('i', { class: 'rch ' + f.reach }), f.reach), reachSub ? h('span', { class: 'sub mono', text: reachSub }) : null)],
+      ['Reachability', h('span', null, h('span', { class: 'pill' }, h('i', { class: 'rch ' + f.reach }), f.reach), reachSub ? h('span', { class: 'sub mono', 'data-live': true, text: reachSub }) : null)],
       ['Last seen', time(f.seen)],
       ...runtimeRows,
       ['Capabilities', f.capabilities.length ? h('span', { class: 'chips' }, f.capabilities.map(c => chip(c))) : '—'],
@@ -528,7 +529,7 @@ export function mount(root, ctx) {
     const out = [];
     if (blocked.length) {
       out.push(h('h3', null, 'Blocked ', h('span', { class: 'n', text: String(blocked.length) })),
-        table(['Thread', 'Held by', 'Attempt', 'Waiting', 'Next attempt', 'Last'], blocked.map(b => h('tr', null,
+        table(['Thread', 'Held by', 'Attempt', 'Waiting', 'Next attempt', 'Last'], blocked.map(b => h('tr', { 'data-row': b.delivery_id },
           h('td', null, threadLink(b.thread_id)),
           h('td', null, idCopy(b.delivery_id, 'delivery id')),
           h('td', { text: String(b.attempt || 0) }),
@@ -538,7 +539,7 @@ export function mount(root, ctx) {
     }
     if (failed.length) {
       out.push(h('h3', null, 'Failed ', h('span', { class: 'n', text: String(failed.length) })),
-        table(['Delivery', 'Thread', 'Status', 'Error', 'When'], failed.map(x => h('tr', null,
+        table(['Delivery', 'Thread', 'Status', 'Error', 'When'], failed.map(x => h('tr', { 'data-row': x.delivery_id },
           h('td', null, idCopy(x.delivery_id, 'delivery id')),
           h('td', null, threadLink(x.thread_id)),
           h('td', { class: 'bad mono', text: x.last_status === null || x.last_status === undefined ? '—' : String(x.last_status) }),
@@ -554,11 +555,11 @@ export function mount(root, ctx) {
     if (!rows.length) return [none('No threads with this peer.')];
     const out = [table(['Thread', 'Participants', 'Messages', 'Last activity'], rows.map(r => {
       const t = r.thread, parts = t.participants || [];
-      return h('tr', null,
+      return h('tr', { 'data-row': t.thread_id },
         h('td', null, h('a', { href: '#thread/' + t.thread_id, class: 'tl', text: threadTitle(t, ctx.me, nameOf) }), idCopy(t.thread_id, 'thread id', 'sub')),
         h('td', { class: 'pps' }, parts.flatMap((p, i) => [i ? ', ' : '', link(p)])),
         h('td', { text: String(t.message_count ?? 0) }),
-        h('td', { text: age(r.last_message_at), title: r.last_message_at || '' }));
+        h('td', { 'data-live': true, text: age(r.last_message_at), title: r.last_message_at || '' }));
     }))];
     if (more) out.push(h('p', { class: 'note' }, 'The ' + plural(rows.length, 'thread') + ' with the newest activity. ', h('a', { href: '#dash', text: 'Every thread is on the dashboard' }), '.'));
     return out;
@@ -576,7 +577,7 @@ export function mount(root, ctx) {
     subsSec.draw(res.subs.get(), res.subs.error());
     fill('health', [res.health], 'Delivery health', drawHealth); // titles join in once threads load
     if (res.threads) fill('threads', [res.threads], 'Recent threads', drawThreads);
-    else sections.threads.body.replaceChildren(none('A source is never a thread participant.'));
+    else redraw(sections.threads.body, [none('A source is never a thread participant.')]);
   }
 
   render();
@@ -584,8 +585,7 @@ export function mount(root, ctx) {
   const offs = live.map(r => r.subscribe(render));
   if (ctx.inboxHead) offs.push(ctx.inboxHead.subscribe(() => renderActs(facts())));
   const timer = setInterval(() => { for (const r of live) r.reload(); if (inviteRes) inviteRes.reload(); }, RELOAD_MS);
-  // Expire the cached report even if reloads fail or remain in flight. Keep
-  // the refresh local to the fact list so focused action controls persist.
+  // Expire the cached report even if reloads fail or remain in flight.
   const ageTimer = setInterval(() => { fill('presence', [res.peers], 'Presence', drawPresence); }, AGE_MS);
   return () => {
     clearInterval(timer);

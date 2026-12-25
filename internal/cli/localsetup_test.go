@@ -497,6 +497,7 @@ func localSetupPlainDirectoryGit(t *testing.T) {
 
 func localSetupHome(t *testing.T) string {
 	t.Helper()
+	extendLocalInventoryBudget(t)
 	home := t.TempDir()
 	if err := cliFixtureChmod(home, 0700); err != nil {
 		t.Fatal(err)

@@ -12,6 +12,8 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,15 +51,8 @@ type eventFields struct {
 	// senderName is a delivery's send-time sender_info.name (PROTOCOL §2.2
 	// step 12), preferred over the cached directory; "" when absent.
 	senderName string
-	// truncated marks a delivery whose content.text is the hub's spill
-	// preview (PROTOCOL §2.2 step 6): the whole text is the spill
-	// attachment. spillSHA is that attachment's sha256 and spillCut the
-	// bytes of the whole text beyond the preview; both are zero when the
-	// reference is missing or unusable, while truncated stays set so the
-	// monitor line still marks the cut.
-	truncated bool
-	spillSHA  string
-	spillCut  int64
+	// cut is a delivery's spillMark: "" unless text is only a preview.
+	cut string
 }
 
 // nameOf is the display name for f's sender: the delivery's own
@@ -100,9 +95,11 @@ func eventFieldsOf(ev envelope.Event) eventFields {
 			if d.Message.SenderInfo != nil {
 				f.senderName = d.Message.SenderInfo.Name
 			}
-			if f.truncated = d.Message.Content.Truncated; f.truncated {
-				f.spillSHA, f.spillCut = spillRef(ev.Data, f.text)
+			atts := make([]envelope.Attachment, len(d.Message.Attachments))
+			for i, raw := range d.Message.Attachments {
+				_ = json.Unmarshal(raw, &atts[i]) // a malformed one is no spill
 			}
+			f.cut = spillMark(d.Message.Content, atts)
 		}
 	case "receipt":
 		var r envelope.Receipt
@@ -140,38 +137,25 @@ func eventFieldsOf(ev envelope.Event) eventFields {
 	return f
 }
 
-// spillRef finds a spilled delivery's full-text attachment in a delivery
-// event's data (PROTOCOL §2.2 step 6): the hub appends it last and names it
-// message.md, while a peer's own attachment may share the name, so the
-// search starts from the end. preview is the event's content.text. It
-// returns the attachment's sha256 and how many bytes of the whole text lie
-// beyond the preview, or "" and 0 when no such attachment exists or its
-// hash is not a valid sha256 — only a non-conforming hub sends those, and
-// an unusable reference is never embedded in a line.
-func spillRef(data json.RawMessage, preview string) (sha string, cut int64) {
-	var d struct {
-		Message struct {
-			Attachments []struct {
-				Name   string `json:"name"`
-				SHA256 string `json:"sha256"`
-				Size   int64  `json:"size"`
-			} `json:"attachments"`
-		} `json:"message"`
+// spillMark is the marker for a text the hub spilled (PROTOCOL §2.2 step 6),
+// or "" for a whole one. A spilled content.text is a ~4 KiB preview: the
+// marker says how many bytes of the full text lie beyond it and names the
+// attachment that holds it, which the reader fetches with the same profile
+// via `blob get` (the guide's monitor and file sections). The hub appends
+// that attachment last, without a blob id. A peer's own message.md is never
+// taken for it, and only a valid sha256 is printed; without a usable
+// reference the marker still says that the text was cut.
+func spillMark(c envelope.Content, atts []envelope.Attachment) string {
+	if !c.Truncated {
+		return ""
 	}
-	if json.Unmarshal(data, &d) != nil {
-		return "", 0
-	}
-	for i := len(d.Message.Attachments) - 1; i >= 0; i-- {
-		a := d.Message.Attachments[i]
-		if a.Name != spillName {
-			continue
+	if n := len(atts); n > 0 {
+		a, preview := atts[n-1], int64(len(c.Text))
+		if a.Name == spillName && a.BlobID == "" && a.Size > preview && blob.ValidSHA(a.SHA256) {
+			return fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", a.Size-preview, a.SHA256)
 		}
-		if !blob.ValidSHA(a.SHA256) {
-			return "", 0
-		}
-		return a.SHA256, max(a.Size-int64(len(preview)), 0)
 	}
-	return "", 0
+	return " …[truncated by the hub]"
 }
 
 // flatten puts untrusted text on one safe terminal line: CRLF and every
@@ -199,6 +183,10 @@ func unbidi(s string) string {
 	}, s)
 }
 
+// displayText is untrusted text as terminal output shows it: one line, with
+// nothing invisible left in it.
+func displayText(s string) string { return unbidi(flatten(s)) }
+
 // firstRunes returns the first n characters of s.
 func firstRunes(s string, n int) string {
 	i := 0
@@ -220,7 +208,7 @@ func dash(s string) string {
 
 // peerName makes an untrusted display name safe for one output column.
 func peerName(name string) string {
-	return firstRunes(strings.ReplaceAll(unbidi(flatten(name)), " ", "_"), peerNameRunes)
+	return firstRunes(strings.ReplaceAll(displayText(name), " ", "_"), peerNameRunes)
 }
 
 // monitorLine is the `watch --for-monitor` line (PROTOCOL §13.7):
@@ -240,43 +228,25 @@ func peerName(name string) string {
 // spillMark, which names the spill blob the reader can still fetch whole.
 func monitorLine(ev envelope.Event, names map[string]string) string {
 	f := eventFieldsOf(ev)
-	text := unbidi(flatten(f.text))
+	text := displayText(f.text)
 	if name := peerName(f.nameOf(names)); name != "" {
 		text = name + ": " + text
 	}
-	if f.truncated {
-		text += spillMark(f)
-	}
-	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text), " ")
-}
-
-// spillMark is the monitor line's marker for a hub-spilled delivery
-// (PROTOCOL §2.2 step 6): content.text is the hub's ~4 KiB preview, not the
-// whole message, and the marker says how many bytes of the full text lie
-// beyond it and names the spill blob, which the reader fetches with the
-// same profile via `blob get` (the guide's monitor and file sections). The
-// hash is 64 lowercase hex characters (spillRef validates it), so the
-// marker itself stays one safe terminal line; a truncated delivery without
-// a usable reference still says the text was cut rather than passing the
-// preview off as the whole message.
-func spillMark(f eventFields) string {
-	if f.spillSHA == "" {
-		return " …[truncated by the hub]"
-	}
-	return fmt.Sprintf(" …[+%d bytes; full text: blob get %s]", f.spillCut, f.spillSHA)
+	return strings.TrimRight(fmt.Sprintf("%s %s %s %s %s", dash(ev.Cursor), ev.Type, dash(f.thread), dash(f.sender), text+f.cut), " ")
 }
 
 // inboxLine is the human line of `inbox` and plain `watch`:
 // "<cursor> <type> <thread_id> <from> <message_id> <delivery_id> <text>",
 // with from rendered as name(peer_id) when known (a delivery's
-// sender_info.name, else the cached directory) and text on one line.
+// sender_info.name, else the cached directory) and text on one line, marked
+// by spillMark when it is only the hub's preview.
 func inboxLine(ev envelope.Event, names map[string]string) string {
 	f := eventFieldsOf(ev)
 	from := f.sender
 	if name := peerName(f.nameOf(names)); name != "" && f.sender != "hub" {
 		from = name + "(" + f.sender + ")"
 	}
-	text := unbidi(flatten(f.text))
+	text := displayText(f.text) + f.cut
 	if labels := eventBlobLabels(ev); labels != "" {
 		text += " " + labels
 	}
@@ -312,8 +282,15 @@ func (a *app) cmdWatch(args []string) error {
 		retry: watchStartRetry, seen: newDedupe(dedupeWindow),
 	}
 	if w.forMonitor && !a.json {
-		if path, err := statePath(a.getenv, name, a.as); err == nil {
+		path, err := statePath(a.getenv, name, a.as)
+		switch {
+		case err == nil:
 			w.shown = &stateFile{path: path}
+		case unwritable(err):
+			w.stateDenied = err
+		default:
+			config, _ := configPath(a.getenv) // connect has read it
+			return fmt.Errorf("watch: cannot keep the delivery state in %s: %w; move that away and start the watch again", filepath.Join(filepath.Dir(config), "state"), err)
 		}
 	}
 	// Without --since the first connect leaves out ?after=, so the hub
@@ -337,6 +314,9 @@ type watcher struct {
 	c     *client
 	ch    cache
 	names map[string]string
+
+	namesStale  bool // a directory event may have changed a name since the last fetch
+	namesFailed bool // the last fetch failed: any directory event asks for another
 
 	forMonitor, autoAck, deliveriesOnly bool
 
@@ -372,13 +352,18 @@ type watcher struct {
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission
 	prepareDisplayPending bool
-	displayMovedFrom      *hookIdentity // exact scope before an existing verified follow transition
-	initialized           bool          // names, notices and hook identity fetched from the current hub
-	announceMove          bool          // print the hub_moved line after the next verified connection
-	pin                   string        // the key the current hub last proved ("" while unpinned)
-	unverifiedWarned      bool          // the unpinned-identity warning is printed once per watch
-	followWarned          string        // the notice whose unreachable destination was reported
-	followAttempts        int           // consecutive scheduled follows that found the destination unreachable
+	stateDenied           error     // why display proof cannot be written, as of stateProbed
+	stateProbed           time.Time // when probeState last ran
+	stateDeniedTold       bool
+	heldPin               heldPin
+	heldPinTold           bool
+	pinsUnreadTold        bool   // cleared once the saved keys can be used again
+	initialized           bool   // names, notices and hook identity fetched from the current hub
+	announceMove          bool   // print the hub_moved line after the next verified connection
+	pin                   string // the key the current hub last proved ("" while unpinned)
+	unverifiedWarned      bool   // the unpinned-identity warning is printed once per watch
+	followWarned          string // the notice whose unreachable destination was reported
+	followAttempts        int    // consecutive scheduled follows that found the destination unreachable
 
 	// Reconnect reporting (PROTOCOL §13.1): quiet for brief outages.
 	now       func() time.Time
@@ -386,6 +371,22 @@ type watcher struct {
 	outage    reconnectStatus
 	hadLive   bool
 	ackOutage bool // a retryable acknowledgement failure still owes pendingAck
+}
+
+// heldPin is a hub key this watch proved but could not save. It stands in for
+// the pin until one is stored, so that first use is trusted only once.
+type heldPin struct {
+	hub, key string
+	stored   string // the pin on disk that key was proved against ("" on first use)
+}
+
+// heldKey returns the key held for hub, or "" when none is held or another pin
+// than the one it was proved against is stored by now: a stored pin wins.
+func (w *watcher) heldKey(hub, stored string) string {
+	if w.heldPin.hub != hub || (stored != "" && stored != w.heldPin.stored) {
+		return ""
+	}
+	return w.heldPin.key
 }
 
 func (w *watcher) clock() time.Time {
@@ -418,9 +419,11 @@ func (w *watcher) pause(d time.Duration) bool {
 var moveJitter = func() time.Duration { return rand.N(30*time.Second + 1) }
 
 // watchStartRetry is the retry before the hub names one; watchMinBackoff is
-// where the reconnect backoff starts and the floor of a restart-grace retry.
-// Tests shorten both.
+// where the reconnect backoff and the retries of a held-back delivery start,
+// and the floor of a restart-grace retry; stateReprobe is how long a delivery
+// state that cannot be written is taken to stay so. Tests shorten all three.
 var (
+	stateReprobe    = 5 * time.Second
 	watchStartRetry = watchDefaultRetry
 	watchMinBackoff = time.Second
 )
@@ -487,15 +490,7 @@ func (w *watcher) run() error {
 			}
 			if !w.initialized {
 				if w.shown != nil {
-					id := w.resolveDisplayIdentity()
-					w.identity = &id
-					if !w.displayStarted {
-						_, stateErr := os.Stat(w.shown.path)
-						w.bootstrapDisplay = errors.Is(stateErr, os.ErrNotExist)
-						w.displayStarted = true
-					}
-					w.prepareDisplayPending = true
-					w.prepareDisplayState()
+					w.startDisplay()
 				}
 				w.refreshNames()
 				if !w.identityOff {
@@ -503,6 +498,7 @@ func (w *watcher) run() error {
 				}
 				w.initialized = true
 			}
+			w.probeState()
 			if w.forMonitor && !w.a.json && !w.replayed {
 				err = w.replay()
 				if err == nil {
@@ -588,7 +584,7 @@ func (w *watcher) run() error {
 			// Within the restart grace, failures neither grow the backoff nor
 			// switch to long-poll; they are reported like any outage.
 			failures = 0
-			w.outage.failed(errDetail(err))
+			w.attemptFailed(err)
 			if !w.pause(max(w.restartDelay, watchMinBackoff)) {
 				return nil
 			}
@@ -597,7 +593,7 @@ func (w *watcher) run() error {
 				failures = 0
 			}
 			failures++
-			w.outage.failed(errDetail(err))
+			w.attemptFailed(err)
 			if !w.pause(w.backoff(failures)) {
 				return nil
 			}
@@ -611,6 +607,15 @@ func errDetail(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// attemptFailed reports a failed connection attempt.
+func (w *watcher) attemptFailed(err error) {
+	if errors.Is(err, errPinsUnreadable) {
+		w.reachable() // the hub proved its key, and savePin has named the file
+		return
+	}
+	w.outage.failed(errDetail(err))
 }
 
 // Identity proofs are public and checked before any stream, replay or poll.
@@ -629,14 +634,18 @@ func (w *watcher) verifyConnection() error {
 		return &relocationError{Code: "profile_changed", Reason: "watch profile changed; re-run the command"}
 	}
 	w.name, w.profile = name, p
-	pin, _ := w.a.effectivePin(name, p)
+	stored, _ := w.a.effectivePin(name, p)
+	pin := stored
+	if held := w.heldKey(expected, stored); held != "" {
+		pin = held
+	}
 	// A pinned profile may name an alias of the hub (DEPLOY.md: enrol through
 	// vecnet.fly.dev pins the key from the enrol answer): prove the pinned key
 	// with a fresh challenge for the served public_url, and exit only on a key
 	// mismatch. Unpinned profiles and a just-followed hub keep the strict
 	// public_url check; follow targets and repoint always use it.
 	matchURL := pin == "" || w.announceMove
-	doc, rotated, err := verifyHubAt(w.a.ctx, p.Hub, pin, p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1", matchURL)
+	doc, _, err := verifyHubAt(w.a.ctx, p.Hub, pin, p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1", matchURL)
 	if err != nil {
 		var re *relocationError
 		if !errors.As(err, &re) {
@@ -672,43 +681,83 @@ func (w *watcher) verifyConnection() error {
 		return nil
 	}
 	w.pin = doc.Pubkey
-	if pin == "" {
-		if err := w.a.updatePins(func(records map[string]pinRecord) error {
+	err = w.savePin(name, p, expected, stored, doc.Pubkey)
+	if err == nil {
+		w.pinsUnreadTold = false
+	}
+	return err
+}
+
+// savePin stores the key that hub just proved, on first use or after an
+// endorsed rotation of the stored pin.
+func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error {
+	if stored == key {
+		w.heldPin = heldPin{}
+		return nil
+	}
+	var err error
+	if stored == "" {
+		err = w.a.updatePins(func(records map[string]pinRecord) error {
 			current, _ := w.a.effectivePin(name, p)
-			if current != "" && current != doc.Pubkey {
+			if current != "" && current != key {
 				return fmt.Errorf("pin changed during identity verification")
 			}
 			r := records[name]
-			r.Hub, r.Pubkey, r.How, r.PinnedAt = expected, doc.Pubkey, "tofu", time.Now().UTC().Format(time.RFC3339Nano)
+			r.Hub, r.Pubkey, r.How, r.PinnedAt = hub, key, "tofu", time.Now().UTC().Format(time.RFC3339Nano)
 			r.TofuTriedAt = ""
 			records[name] = r
 			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	if rotated {
+		})
+	} else {
 		path, e := configPath(w.a.getenv)
 		if e != nil {
 			return e
 		}
-		normalized, _ := hubid.NormalizeURL(p.Hub)
-		err = w.a.editProfileSnapshot(path, name, p, pin, map[string]string{"hub_pubkey": doc.Pubkey}, func(records map[string]pinRecord) {
+		err = w.a.editProfileSnapshot(path, name, p, stored, map[string]string{"hub_pubkey": key}, func(records map[string]pinRecord) {
 			r := records[name]
-			r.Hub, r.Pubkey, r.How = normalized, doc.Pubkey, "rotation"
+			r.Hub, r.Pubkey, r.How = hub, key, "rotation"
 			r.PinnedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			r.TofuTriedAt = ""
 			records[name] = r
 		})
-		if err != nil {
-			return err
+		if err == nil {
+			w.profile.HubPubkey = key
 		}
-		w.profile.HubPubkey = doc.Pubkey
 	}
+	if err == nil {
+		w.heldPin = heldPin{}
+		return nil
+	}
+	path, e := pinsPath(w.a.getenv)
+	if e == nil {
+		_, e = readPins(path)
+	}
+	if e != nil && (stored == "" || !unwritable(err)) {
+		// A pin that cannot be read is not a missing one: do not trust anew.
+		var file *os.PathError
+		if errors.As(e, &file) {
+			e = file.Err
+		}
+		w.tellPin(&w.pinsUnreadTold, fmt.Sprintf("cannot read the saved hub keys in %s: %v; repair that file or its permissions, and the watch goes on", path, e))
+		return fmt.Errorf("%w: %v", errPinsUnreadable, e)
+	}
+	if !unwritable(err) {
+		return err
+	}
+	w.heldPin = heldPin{hub: hub, key: key, stored: stored}
+	w.tellPin(&w.heldPinTold, fmt.Sprintf("cannot save the hub's key: %v; this watch goes on with the key it verified. Make the config directory writable to save it", err))
 	return nil
 }
 
+func (w *watcher) tellPin(told *bool, text string) {
+	if !*told {
+		*told = true
+		fmt.Fprintf(w.a.stderr, "vecnet: watch: %s\n", unbidi(flatten(text)))
+	}
+}
+
 var errPinsReadOnly = errors.New("pins read only")
+var errPinsUnreadable = errors.New("saved hub keys cannot be read")
 
 // adoptFollowed accepts a move another vecnet process already made for this
 // profile (Decision 6 rewrites every profile on the hub): the config names
@@ -755,14 +804,11 @@ func (w *watcher) adoptFollowed(n *envelope.HubNotice) bool {
 // identity are refetched, and the move announced, only after the next
 // verified connection.
 func (w *watcher) switchHub(hub string) {
-	if w.deferred == nil && w.identity != nil && w.identity.Caller != "" && w.identity.Hub == normalizeHub(w.c.base) {
-		old := *w.identity
-		w.displayMovedFrom = &old
-	}
 	w.c.base = strings.TrimRight(hub, "/")
 	w.stopMoveTimer()
 	w.move = nil
 	w.initialized = false
+	w.namesStale = false
 	w.announceMove = true
 }
 
@@ -870,6 +916,11 @@ func (w *watcher) refreshMoving() {
 	// runs the full follow checks and a refusal then ends the watch (§13.7).
 	pin, _ := w.a.effectivePin(w.name, w.profile)
 	allow := w.profile.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
+	if w.heldKey(own, pin) != "" {
+		// The key could not be saved, and a follow has to save the new hub.
+		w.systemLine("relocation_unverified", relocationLine(moving.NoticeID, moving.NewURL, "the config directory is not writable", allow))
+		return
+	}
 	if pin == "" {
 		// verifyConnection pins every hub that first use can pin, so an
 		// unpinned profile here names an alias or a pre-§21 hub: follow
@@ -924,7 +975,17 @@ func (w *watcher) refreshMoving() {
 // watch stays on the current hub. Refusals (signature, key, public_url,
 // replay) end the watch.
 func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
-	next, err := w.a.follow(w.a.ctx, w.name, w.profile, n)
+	var next string
+	var err error
+	own, _ := hubid.NormalizeURL(w.profile.Hub)
+	stored, _ := w.a.effectivePin(w.name, w.profile)
+	if held := w.heldKey(own, stored); held != "" && hubid.VerifyNotice(held, n) != nil {
+		// follow knows only the stored pin, and without one would trust the
+		// old hub's key anew.
+		err = &relocationError{Code: "relocation_unverified", Reason: "invalid moving notice signature"}
+	} else {
+		next, err = w.a.follow(w.a.ctx, w.name, w.profile, n)
+	}
 	if err != nil {
 		// Another watch or command on this hub may already have followed it
 		// for every profile there (Decision 6): adopt that move.
@@ -981,6 +1042,7 @@ func (w *watcher) followError(err error) (bool, error) {
 // refreshNames keeps the previous directory if fetching or decoding fails.
 // Display names are optional: a directory outage must never end the watch.
 func (w *watcher) refreshNames() {
+	w.namesStale, w.namesFailed = false, true
 	var body struct {
 		Peers []struct {
 			PeerID string `json:"peer_id"`
@@ -990,6 +1052,7 @@ func (w *watcher) refreshNames() {
 	if err := w.c.do(w.a.ctx, http.MethodGet, "/v1/peers", nil, nil, &body); err != nil {
 		return
 	}
+	w.namesFailed = false
 	names := make(map[string]string, len(body.Peers))
 	for _, p := range body.Peers {
 		if p.PeerID != "" {
@@ -1004,6 +1067,24 @@ func (w *watcher) refreshNames() {
 	}
 }
 
+// flushNames fetches the directory once for a batch of events that may have
+// changed names.
+func (w *watcher) flushNames() {
+	if w.namesStale {
+		w.refreshNames()
+	}
+}
+
+// changesNames reports whether a directory_updated event can change a display
+// name. Most report runtime status, presence fields or avatars.
+func changesNames(data json.RawMessage) bool {
+	var d struct {
+		Change string   `json:"change"`
+		Fields []string `json:"fields"`
+	}
+	return json.Unmarshal(data, &d) != nil || d.Change != "updated" || slices.Contains(d.Fields, "name")
+}
+
 // backoff uses the same short restart policy for EOF and transport failures;
 // the hub's ordinary retry preface must not make the first attempt slow.
 func (w *watcher) backoff(failures int) time.Duration {
@@ -1015,6 +1096,10 @@ func (w *watcher) backoff(failures int) time.Duration {
 func (w *watcher) live() {
 	w.hadLive = true
 	w.restartUntil = time.Time{}
+	w.reachable()
+}
+
+func (w *watcher) reachable() {
 	if !w.ackOutage {
 		w.outage.live()
 	}
@@ -1049,8 +1134,16 @@ func (w *watcher) stream() error {
 	if resume {
 		req.Header.Set("Last-Event-ID", w.cursor)
 	}
+	// The silence limit covers the wait for headers too: a proxy can hold the
+	// request without answering it. The client has no timeout of its own,
+	// because that would also cut a live stream.
+	headers := time.AfterFunc(watchSilence, cancel)
 	resp, err := w.c.send(req)
+	headers.Stop()
 	if err != nil {
+		if ctx.Err() != nil && w.a.ctx.Err() == nil {
+			return fmt.Errorf("the hub did not answer the event stream request within %v", watchSilence)
+		}
 		return err
 	}
 	defer func() { cancel(); resp.Body.Close() }()
@@ -1131,6 +1224,7 @@ func (w *watcher) stream() error {
 				dataBytes = 0
 				if len(lines) == 0 {
 					w.flushAck()
+					w.flushNames()
 				}
 				continue
 			}
@@ -1221,16 +1315,18 @@ func (w *watcher) longPoll() error {
 		return err
 	}
 	w.live()
+	w.a.rememberEvents(w.ch, body.Events)
 	for _, ev := range body.Events {
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			continue
 		}
-		if err := w.handle(ev.Type, string(raw), false); err != nil {
+		if err := w.handleEvent(ev.Type, string(raw), false, true); err != nil {
 			return err
 		}
 		w.cursor = ev.Cursor
 	}
+	w.flushNames()
 	if body.NextCursor != "" {
 		w.cursor = body.NextCursor
 	}
@@ -1252,16 +1348,19 @@ func (w *watcher) replay() error {
 		if err != nil {
 			return err
 		}
+		// Before the loop, which can stop partway: every printed id is cached.
+		w.a.rememberEvents(w.ch, body.Events)
 		for _, ev := range body.Events {
 			raw, err := json.Marshal(ev)
 			if err != nil {
 				return err
 			}
-			if err := w.handle(ev.Type, string(raw), true); err != nil {
+			if err := w.handleEvent(ev.Type, string(raw), true, true); err != nil {
 				return err
 			}
 			w.cursor = ev.Cursor
 		}
+		w.flushNames()
 		w.cursor = body.NextCursor
 		if body.HubRestarting != nil {
 			w.restarting(*body.HubRestarting)
@@ -1276,9 +1375,10 @@ func (w *watcher) replay() error {
 	return nil
 }
 
-// resolveDisplayIdentity recognizes the authenticated operator role for
-// monitor output only. Its reserved subject cannot be supplied as a peer or
-// principal ID. Ordinary hook/binding identity resolution remains separate.
+// resolveDisplayIdentity asks the hub who the monitor reads as, by the same
+// rules as whoami for the hook: the operator, who has no id, gets a reserved
+// caller that no peer or principal id can equal. Unlike resolveIdentity it
+// never takes the caller from the stored state.
 func (w *watcher) resolveDisplayIdentity() hookIdentity {
 	id := hookIdentity{Hub: normalizeHub(w.c.base), As: w.a.as, Cred: hookCredential(w.c.secret)}
 	ctx, cancel := context.WithTimeout(w.a.ctx, 2*time.Second)
@@ -1306,16 +1406,99 @@ func (w *watcher) resolveDisplayIdentity() hookIdentity {
 	return id
 }
 
+// startDisplay takes the identity the current hub confirms; probeState then
+// binds the shared state to it.
+func (w *watcher) startDisplay() {
+	id := w.resolveDisplayIdentity()
+	w.identity = &id
+	if !w.displayStarted {
+		_, stateErr := os.Stat(w.shown.path)
+		w.bootstrapDisplay = errors.Is(stateErr, os.ErrNotExist)
+		w.displayStarted = true
+	}
+	w.prepareDisplayPending = true
+}
+
 func (w *watcher) prepareDisplayState() {
 	if !w.prepareDisplayPending || w.shown == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
 	defer cancel()
-	if w.shown.prepareDisplay(ctx, w.identity, w.bootstrapDisplay, w.displayMovedFrom) == nil {
+	if w.shown.prepareDisplay(ctx, w.identity, w.bootstrapDisplay) == nil {
 		w.prepareDisplayPending, w.bootstrapDisplay = false, false
-		w.displayMovedFrom = nil
 	}
+}
+
+// probeState notes whether display proof can be written, before any output
+// depends on it, and finishes the preparation of a state that can.
+func (w *watcher) probeState() {
+	w.stateProbed = w.clock()
+	if w.shown == nil {
+		if w.stateDenied == nil {
+			return // no shared state in this mode
+		}
+		// Not even the path could be resolved when the watch started.
+		path, err := statePath(w.a.getenv, w.name, w.a.as)
+		if err != nil {
+			return
+		}
+		w.shown = &stateFile{path: path}
+		w.startDisplay()
+	}
+	w.stateDenied = nil
+	if err := w.shown.probe(); unwritable(err) {
+		w.stateDenied = err
+		return
+	}
+	w.prepareDisplayState()
+}
+
+// displayShared prints a delivery under the state shared with the hook, or
+// without a record of it where that state cannot be written.
+func (w *watcher) displayShared(deliveryID string, replay bool, display func() error) error {
+	// After a repoint the state may already belong to the new hub's watch or
+	// hook. The next connection ends this watch; until then it only reads.
+	if w.stateDenied != nil && w.clock().Sub(w.stateProbed) >= stateReprobe && (w.identityOff || w.sameProfile()) {
+		w.probeState()
+	}
+	try := func(show func(context.Context, *hookIdentity, string, bool, func() error) error, display func() error) error {
+		ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
+		defer cancel()
+		return show(ctx, w.identity, deliveryID, replay, display)
+	}
+	denied := w.stateDenied
+	if denied == nil {
+		if w.shown == nil {
+			return errDisplayDeferred
+		}
+		err := try(w.shown.displayFor, display)
+		if !errors.Is(err, errDisplayDeferred) || !unwritable(err) {
+			return err
+		}
+		denied = err
+	}
+	// Told only with a line that is printed: a readable claim or a damaged file
+	// holds the delivery back instead, for a reason of its own.
+	unrecorded := func() error {
+		if !w.stateDeniedTold {
+			w.stateDeniedTold = true
+			fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; fix the access to %s to end that",
+				strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": "), deniedPath(denied, "the config directory")))))
+		}
+		return display()
+	}
+	if w.shown == nil {
+		return unrecorded()
+	}
+	return try(w.shown.displayUnrecorded, unrecorded)
+}
+
+// sameProfile reports whether the config still names the hub and credential
+// that this watch is connected with.
+func (w *watcher) sameProfile() bool {
+	_, _, p, err := w.a.profileSelection()
+	return err == nil && p.Secret == w.c.secret && normalizeHub(p.Hub) == normalizeHub(w.c.base)
 }
 
 func (w *watcher) sharedDisplay() bool {
@@ -1330,7 +1513,8 @@ func (w *watcher) retryDeferred() error {
 	if d == nil {
 		return errDisplayDeferred
 	}
-	for delay := time.Second; ; delay = min(delay*2, 15*time.Second) {
+	var told []error
+	for delay := watchMinBackoff; ; delay = min(delay*2, 15*time.Second) {
 		if !w.pause(delay) {
 			return w.a.ctx.Err()
 		}
@@ -1343,8 +1527,10 @@ func (w *watcher) retryDeferred() error {
 				if errors.As(err, &identityErr) {
 					return err
 				}
+				w.attemptFailed(err)
 				continue // identity/network uncertainty retains the envelope
 			}
+			w.reachable()
 		}
 		if normalizeHub(w.c.base) != d.hub {
 			return &relocationError{Code: "profile_changed", Reason: "monitor delivery belongs to the previous hub; re-run the command"}
@@ -1353,9 +1539,13 @@ func (w *watcher) retryDeferred() error {
 			id := w.resolveDisplayIdentity()
 			w.identity = &id
 		}
-		w.prepareDisplayState()
+		w.probeState()
 		if err := w.handle(d.kind, d.data, false); err != nil {
 			if errors.Is(err, errDisplayDeferred) {
+				if cause := deferralCause(err); w.a.ctx.Err() == nil && !slices.Contains(told, cause) {
+					fmt.Fprintln(w.a.stderr, w.heldBack(d, cause, err))
+					told = append(told, cause)
+				}
 				continue
 			}
 			return err
@@ -1365,6 +1555,70 @@ func (w *watcher) retryDeferred() error {
 		w.flushAck()
 		return nil
 	}
+}
+
+// deferralCause sorts a deferral by what ends it, so that each cause is told
+// once; errDisplayDeferred stands for any other failure.
+func deferralCause(err error) error {
+	for _, cause := range []error{errStateClaimed, errStateBusy, errStateUnverified, errStateOtherPeer,
+		errStateOtherHub, errStateUnnamed, errStateDamaged, os.ErrNotExist} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	var corrupt *usageError // updateMode's refusal of a file it cannot parse
+	if errors.As(err, &corrupt) {
+		return errStateDamaged
+	}
+	return errDisplayDeferred
+}
+
+// heldBack is the stderr line for a delivery that a retry could not print: why
+// it waits, and what ends the wait.
+func (w *watcher) heldBack(d *monitorDeferred, cause, err error) string {
+	const moveAway = "move that file to another directory and start the watch again"
+	path := "the delivery state"
+	if w.shown != nil {
+		path = w.shown.path
+	}
+	var why string
+	switch cause {
+	case errStateClaimed:
+		why = "it is still claimed for Codex and its receipt is not recorded; if it stays claimed, see \"Ownership and recovery\" in docs/connectors/codex.md"
+	case errStateBusy:
+		why = fmt.Sprintf("another vecnet process holds %s.lock; the watch goes on when that process finishes", path)
+	case errStateUnverified:
+		why = "the hub could not confirm which peer this profile is; the watch goes on when it does"
+	case errStateOtherPeer:
+		why = fmt.Sprintf("%s belongs to another peer; if this profile has the right credential, %s", path, moveAway)
+	case errStateOtherHub:
+		why = fmt.Sprintf("%s was saved for another hub or credential; start the watch again", path)
+	case errStateUnnamed:
+		why = fmt.Sprintf("%s does not say which hub and peer it belongs to; %s", path, moveAway)
+	case errStateDamaged:
+		why = fmt.Sprintf("%s cannot be read as vecnet state; %s", damagedStateFile(path), moveAway)
+	case os.ErrNotExist:
+		why = fmt.Sprintf("%s was removed while the watch ran; start the watch again", path)
+	default:
+		why = fmt.Sprintf("%s cannot be updated (%s); the watch goes on when it can", path,
+			strings.TrimPrefix(err.Error(), errDisplayDeferred.Error()+": "))
+	}
+	var ev envelope.Event
+	_ = json.Unmarshal([]byte(d.data), &ev)
+	hint := newHookHint(w.name, w.a.as, w.a.getenv("VECNET_CONFIG"))
+	return unbidi(flatten(fmt.Sprintf("vecnet: watch: delivery %s is held back: %s. Until then, read new messages with `%s inbox`.%s",
+		hookSafeID(eventFieldsOf(ev).deliveryID), why, hint.cmd, hint.config)))
+}
+
+// damagedStateFile is the file to blame when the state at path is refused as
+// damaged: the hook binding beside it when that does not parse, else path.
+func damagedStateFile(path string) string {
+	var b hookBinding
+	raw, err := os.ReadFile(bindingPath(path))
+	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &b) != nil) {
+		return bindingPath(path)
+	}
+	return path
 }
 
 // wakePriority reports whether a delivery's message priority (wake or
@@ -1382,6 +1636,12 @@ func wakePriority(data json.RawMessage) bool {
 // handle prints one event (deduped on delivery_id), caches its message
 // thread and queues its cursor for --auto-ack.
 func (w *watcher) handle(evType, data string, replay bool) error {
+	return w.handleEvent(evType, data, replay, false)
+}
+
+// handleEvent is handle for an event whose page may already be in the message
+// cache: each update rewrites that whole file.
+func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 	if w.sharedDisplay() && len(data) > maxSSELine {
 		return fmt.Errorf("%w: monitor event exceeds size limit", errWatchOutput)
 	}
@@ -1402,14 +1662,21 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			w.refreshMoving()
 		}
 	}
-	if ev.Type == "directory_updated" {
-		w.refreshNames()
+	if ev.Type == "directory_updated" && (w.namesFailed || changesNames(ev.Data)) {
+		w.namesStale = true
+	}
+	if w.namesStale && !w.a.json && (ev.Type == "delivery" || !w.deliveriesOnly) {
+		// This line may name a peer that enrolled earlier in the same batch.
+		if f := eventFieldsOf(ev); f.sender != "" && f.senderName == "" {
+			w.flushNames()
+		}
 	}
 	queueAck := func() {
 		if w.autoAck && ev.Cursor != "" {
 			w.pendingAck = ev.Cursor
 		}
 	}
+	printed := false
 	printEvent := func() error {
 		var line []byte
 		switch {
@@ -1431,6 +1698,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", errWatchOutput, err)
 		}
+		printed = true
 		return nil
 	}
 	if ev.Type == "delivery" {
@@ -1440,13 +1708,7 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 			return nil
 		}
 		if w.sharedDisplay() && f.deliveryID != "" {
-			err := errDisplayDeferred
-			if w.shown != nil {
-				ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
-				err = w.shown.displayFor(ctx, w.identity, f.deliveryID, replay, printEvent)
-				cancel()
-			}
-			if err != nil {
+			if err := w.displayShared(f.deliveryID, replay, printEvent); err != nil {
 				if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
 					w.deferred = &monitorDeferred{kind: evType, data: data,
 						after: w.cursor, resume: ev.Cursor, hub: normalizeHub(w.c.base)}
@@ -1459,11 +1721,12 @@ func (w *watcher) handle(evType, data string, replay bool) error {
 		if f.deliveryID != "" {
 			w.seen.add(f.deliveryID)
 		}
-		w.a.rememberEvents(w.ch, []envelope.Event{ev})
-		if w.once && wakePriority(ev.Data) {
-			// The first printed wake delivery ends a one-shot waiter.
-			// Deduped and display-deferred deliveries returned before this
-			// point without printing, so they never end it.
+		if !cached {
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
+		if w.once && printed && wakePriority(ev.Data) {
+			// The first printed wake delivery ends a one-shot waiter. One that
+			// another consumer displayed was not printed here and does not.
 			return errOnceDone
 		}
 	} else if !w.deliveriesOnly {

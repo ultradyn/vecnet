@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { audit, acceptanceReserve, attemptStart, parseAttempt, runDeadline } from './audit.mjs';
+import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
 const run={head_sha:'abc',run_attempt:1,created_at:at(0),run_started_at:at(0),status:'completed',conclusion:'success'};
@@ -119,6 +122,27 @@ test('fails closed on missing or mixed attempt evidence',()=>{
  assert.ok(audit({...rerun,head_sha:'other'},[carried,retried],{sha:'abc',attempt:2}).violations.includes('source SHA mismatch'));
 });
 
+test('a rerun waits until GitHub lists every carried job',async()=>{
+ // Seen on run 51651233207 attempt 2: accept started 4s after the attempt and got 28 of 33 jobs.
+ const list=n=>Array.from({length:n},(_,i)=>({id:i}));
+ const reading=counts=>{let reads=0,waits=0;return {read:()=>list(counts[Math.min(reads++,counts.length-1)]),pause:async()=>{waits++;},seen:()=>[reads,waits]};};
+ const late=reading([28,30,33]);
+ assert.equal((await completeJobs(late.read,33,late.pause)).length,33);
+ assert.deepEqual(late.seen(),[3,2]);
+ const complete=reading([33]);
+ assert.equal((await completeJobs(complete.read,33,complete.pause)).length,33);
+ assert.deepEqual(complete.seen(),[1,0],'a complete list costs no time');
+ // Too many jobs is a finding, not a list that is still growing.
+ const extra=reading([34]);
+ assert.equal((await completeJobs(extra.read,33,extra.pause)).length,34);
+ assert.deepEqual(extra.seen(),[1,0]);
+ // A list that stays short goes to the audit, which refuses it.
+ const short=reading([28]);
+ const jobs=await completeJobs(short.read,33,short.pause);
+ assert.ok(audit(run,jobs,{sha:'abc',expectedJobs:33}).violations.includes('missing/unexpected jobs: 28, expected 33'));
+ assert.deepEqual(short.seen(),[6,5]);
+});
+
 test('attempt selection accepts only positive integers',()=>{
  assert.equal(parseAttempt('2'),2);
  assert.equal(parseAttempt(3),3);
@@ -133,4 +157,197 @@ test('audit reads only the audited attempt and binds the overall deadline to it'
  assert.match(source,/CI_RUN_DEADLINE=\$\{runDeadline\(run\)\}/);
  const status=readFileSync(new URL('./status.mjs',import.meta.url),'utf8');
  assert.match(status,/'completed',String\(run\.run_attempt\)\]/,'completed-run audit must name its triggering attempt');
+});
+
+// What go-cache.yml saves is read by every pull request and by release builds.
+// These tests live here because CI runs this file with the workflows checked out.
+const workflowText=name=>readFileSync(new URL(`../../.github/workflows/${name}`,import.meta.url),'utf8').replace(/^\s*#.*\n/gm,'');
+const jobsOf=text=>new Map(text.slice(text.indexOf('\njobs:\n')+7).split(/^  (?=[\w-]+:\n)/m).slice(1).map(job=>[job.slice(0,job.indexOf(':')),job]));
+const stepsOf=job=>job.slice(job.indexOf('\n    steps:')).split(/^      - /m).slice(1);
+const field=(text,name)=>text.match(new RegExp(`^ *${name}: (.+)$`,'m'))?.[1];
+const block=(text,name)=>text.match(new RegExp(`^ *${name}: \\|\\n((?: {12}.+\\n)+)`,'m'))?.[1];
+const condition=(text,values)=>new Function(...Object.keys(values),`return ${text.replace(/^\$\{\{(.+)\}\}$/,'$1')}`)(...Object.values(values));
+const saver=()=>{const text=workflowText('go-cache.yml'),jobs=jobsOf(text);return {text,jobs,steps:[...jobs.values()].flatMap(stepsOf)};};
+
+test('the web UI tests run in the Linux Node job and nowhere else',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),shared=jobs.get('test-node-linux');
+ assert.match(shared,/^    steps: &node-steps$/m);
+ const steps=stepsOf(shared).filter(step=>step.includes('internal/ui/jstest'));
+ assert.equal(steps.length,1);
+ assert.equal(field(steps[0],'run'),'node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/');
+ assert.equal(field(steps[0],'timeout-minutes'),'1');
+ // The Windows Node jobs reuse these steps, and the UI is the same on every platform.
+ for(const [os,runs] of [['Linux',true],['Windows',false]])assert.equal(condition(field(steps[0],'if'),{runner:{os}}),runs,os);
+ assert.ok(block(shared,'sparse-checkout').split(/\s+/).includes('internal'),'the job must check out the UI and its tests');
+ assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
+});
+
+test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
+ const {text,jobs}=saver();
+ const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];
+ assert.equal(triggers,"  push:\n    branches: [master]\n    paths: ['**.go', go.mod, go.sum, .github/workflows/go-cache.yml]\n  workflow_dispatch:\n");
+ // The filter must name what the key hashes and the file that holds its text, or a new key gets no entry.
+ assert.deepEqual([...field(text,'key').matchAll(/hashFiles\((.+?)\)/g)].map(m=>m[1]),["'go.mod', 'go.sum'","'**/*.go'"]);
+ // Other events get a read-only cache token from GitHub; this key would lift that.
+ assert.doesNotMatch(text,/cache-mode/);
+ assert.ok(jobs.size);
+ for(const [name,job] of jobs){
+  assert.equal(job.match(/^    if: (.+)$/m)?.[1],"github.ref == 'refs/heads/master'",`the guard of job ${name}`);
+ }
+ assert.equal(field(text,'group'),'go-cache-${{ github.ref }}');
+ assert.equal(field(text,'cancel-in-progress'),'false');
+});
+
+test('the Go cache workflow has only the keys listed here',()=>{
+ // An env variable, a container, a default shell or continue-on-error can change what is saved, so a new key needs a decision.
+ const lines=saver().text.replace(/^( *)([\w-]+: \|)\n(?:\1 +.*\n)+/gm,'$1$2\n').split('\n').filter(line=>line&&!/^ +- \{role: /.test(line));
+ assert.deepEqual(lines.map(line=>line.match(/^ *((?:- )?[\w-]+):(?: |$)/)?.[1]??line).join(' ').split(' - '),[
+  'name on push branches paths workflow_dispatch permissions contents concurrency group cancel-in-progress env CGO_ENABLED GOMAXPROCS jobs save '
+   +'name if runs-on timeout-minutes strategy fail-fast max-parallel matrix include env GOOS GOARCH CI_GO_PLATFORM CI_GO_CACHE_ROLE CI_GO_COMPILE_JOBS steps',
+  'name if uses with ref persist-credentials sparse-checkout',
+  'name if uses with ref persist-credentials sparse-checkout',
+  'name id uses with path key lookup-only',
+  'uses if with node-version',
+  'name if run',
+  'name if run',
+  'name if run',
+  'name if run',
+  'name if uses with path key',
+  'name if uses with path key lookup-only fail-on-cache-miss',
+ ]);
+});
+
+test('the Go cache workflow uses only the default branch source and holds no secret',()=>{
+ const {text,steps}=saver();
+ assert.deepEqual([...text.matchAll(/^ *permissions:.*\n((?: +.+\n)*)/gm)].map(m=>m[0]),['permissions:\n  contents: read\n']);
+ assert.doesNotMatch(text,/secrets|github\.token|_TOKEN|head_sha|head_ref|pull_request/);
+ // Nothing in this workflow may depend on the event or pass on the job's token.
+ assert.deepEqual([...new Set([...text.matchAll(/\$\{\{\s*(.+?)\s*\}\}/g)].map(m=>m[1]))].sort(),[
+  'env.CI_GO_CACHE_ROLE','env.GOARCH','env.GOOS','github.ref','github.sha',"hashFiles('**/*.go')","hashFiles('go.mod', 'go.sum')",
+  'matrix.goarch','matrix.goos','matrix.platform','matrix.role','runner.arch','runner.os','runner.temp','steps.go-cache.outputs.cache-primary-key',
+ ]);
+ // An opening without its end on the same line would escape the list above.
+ assert.equal(text.split('${{').length,text.split(/\$\{\{.+?\}\}/).length);
+ const used=steps.map(step=>step.match(/^(?: {8})?uses: (.+)$/m)?.[1]).filter(Boolean);
+ assert.deepEqual([...new Set(used)].sort(),['actions/cache/restore@v4','actions/cache/save@v4','actions/checkout@v5','actions/setup-node@v6']);
+ const checkouts=steps.filter(step=>step.includes('uses: actions/checkout@'));
+ assert.ok(checkouts.length);
+ for(const step of checkouts){
+  assert.equal(field(step,'ref'),'${{ github.sha }}');
+  assert.equal(field(step,'persist-credentials'),'false');
+  assert.equal(field(step,'repository'),undefined);
+ }
+ // Only this repository's CI scripts run, and no expression reaches a shell.
+ const shell=steps.filter(step=>/^(?: {8})?run: /m.test(step)).flatMap(step=>step.slice(step.indexOf('run: ')+5).split('\n').map(line=>line.trim()).filter(line=>line&&line!=='|'));
+ assert.ok(shell.length);
+ for(const line of shell)assert.match(line,/^(?:printf 'GOCACHE=%s\/ci-go-cache\/build\\nGOMODCACHE=%s\/ci-go-cache\/modules\\n' "\$RUNNER_TEMP" "\$RUNNER_TEMP" >> "\$GITHUB_ENV"|(?:for \w+ in [\d ]+; do )?node scripts\/ci\/[\w-]+\.mjs [\w-]+(?: "\$\w+")*(?:; done)?)$/);
+});
+
+test('the saved Go caches are the ones the Release producers look for',()=>{
+ const {text,jobs,steps}=saver(),release=workflowText('release.yml'),producers=jobsOf(release);
+ const tests=[...producers.values()].filter(job=>field(job,'CI_GO_CACHE_ROLE')==='tests');
+ const expected=[
+  ...tests.map(job=>['tests',field(job,'CI_GO_PLATFORM'),field(job,'GOOS'),field(job,'GOARCH')]),
+  ...[...producers.get('target').matchAll(/- platform: (.+)\n +goos: (.+)\n +goarch: (.+)\n/g)].map(m=>['target',...m.slice(1)]),
+ ].map(row=>row.join(' '));
+ assert.equal(expected.length,7);
+ const rows=[...text.matchAll(/- \{role: ([\w-]+), platform: ([\w-]+), goos: (\w+), goarch: (\w+)\}/g)].map(m=>m.slice(1).join(' '));
+ assert.deepEqual(rows.toSorted(),expected.toSorted());
+ assert.deepEqual(rows.map(row=>row.startsWith('tests ')),expected.map(row=>row.startsWith('tests ')),'the tests role goes first');
+ assert.equal(jobs.size,1);
+ assert.equal(field(text,'max-parallel'),'1');
+ assert.equal(field(text,'fail-fast'),'false');
+ for(const job of [...jobs.values(),producers.get('target'),...tests])assert.equal(field(job,'runs-on'),'ubuntu-24.04');
+ for(const [name,value] of [['GOOS','goos'],['GOARCH','goarch'],['CI_GO_PLATFORM','platform'],['CI_GO_CACHE_ROLE','role']])assert.equal(field(text,name),`\${{ matrix.${value} }}`);
+ assert.equal(field(text,'CGO_ENABLED'),field(release,'CGO_ENABLED'));
+ assert.doesNotMatch(release,/actions\/cache(?!\/restore@)/i,'a save in the Release run can stall it');
+ const testSteps=stepsOf(tests.find(job=>job.includes('steps: &compile-go-steps')));
+ const restoring={tests:testSteps,target:stepsOf(producers.get('target'))};
+ const lookup=steps.find(step=>/^ *id: go-cache$/m.test(step)),stored=steps.filter(step=>step.includes('uses: actions/cache/'));
+ for(const [role,wanted] of Object.entries(restoring)){
+  const restore=wanted.find(step=>step.includes('uses: actions/cache/restore@'));
+  const key=field(restore,'key'),beforeLastHash=text=>text.slice(0,text.lastIndexOf('${{ hashFiles(')),prefix=beforeLastHash(key),shorter=beforeLastHash(prefix);
+  assert.equal(field(lookup,'key'),key,`${role} key`);
+  // A pull request finds the entry of master by the first prefix.
+  assert.deepEqual(block(restore,'restore-keys')?.trim().split(/\n */),[prefix,shorter],`${role} restore-keys`);
+  for(const name of ['GOOS','GOARCH','CI_GO_CACHE_ROLE'])assert.ok(shorter.includes(`\${{ env.${name} }}`),`no prefix may match an entry of another ${name}`);
+  for(const step of stored)assert.equal(block(step,'path'),block(restore,'path'),`${role} paths`);
+  // The key hashes the checked-out Go files, so the lists must be the same.
+  const checkout=steps.filter(step=>step.includes('uses: actions/checkout@')&&condition(field(step,'if'),{matrix:{role}}));
+  assert.equal(checkout.length,1);
+  assert.equal(block(checkout[0],'sparse-checkout'),block(wanted.find(step=>step.includes('uses: actions/checkout@')),'sparse-checkout'),`${role} checkout`);
+  const paths=wanted.find(step=>step.includes('GOCACHE=')).match(/printf .+/)[0];
+  assert.ok(steps.some(step=>step.includes(paths)),`${role} cache directories`);
+ }
+});
+
+test('each Go cache is built from nothing, saved once, and holds no vecnet package for a release build',()=>{
+ const {text,steps}=saver();
+ const lookup=steps.findIndex(step=>/^ *id: go-cache$/m.test(step));
+ for(const step of steps.filter(step=>step.includes('uses: actions/cache/restore@'))){
+  assert.equal(field(step,'lookup-only'),'true','a restored cache would grow from one save to the next');
+  assert.equal(block(step,'restore-keys'),undefined);
+ }
+ const when=(step,role,hit)=>condition(field(step,'if').replaceAll('steps.go-cache.outputs.cache-hit','hit'),{matrix:{role},hit});
+ for(const step of steps.slice(lookup+1))for(const role of ['tests','target'])assert.equal(when(step,role,'true'),false,'an existing entry needs no work');
+ const commands=role=>steps.slice(lookup+1).filter(step=>when(step,role,'')).flatMap(step=>[...step.matchAll(/for \w+ in ([\d ]+); do node scripts\/ci\/([\w-]+\.mjs [\w-]+)/g)].map(m=>`${m[2]} ${m[1]}`));
+ assert.deepEqual(commands('tests'),['suite.mjs prepare-go 0 1 2 3','go-bundle.mjs compile 0 1 2 3 4 5']);
+ assert.deepEqual(commands('target'),['suite.mjs prepare-go 0 1 2 3']);
+ assert.deepEqual([...text.matchAll(/scripts\/ci\/([\w-]+\.mjs [\w-]+)/g)].map(m=>m[1]),['toolchain.mjs download','toolchain.mjs extract','suite.mjs prepare-go','go-bundle.mjs compile']);
+ const save=steps.findIndex(step=>step.includes('uses: actions/cache/save@'));
+ assert.equal(field(steps[save],'key'),'${{ steps.go-cache.outputs.cache-primary-key }}');
+ // The save action only warns when it fails, so a lookup has to prove it.
+ const proof=steps[save+1];
+ assert.equal(field(proof,'key'),field(steps[save],'key'));
+ assert.equal(field(proof,'fail-on-cache-miss'),'true');
+});
+
+test('a stalled Go cache download is given up in time to compile without it',()=>{
+ const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('uses: actions/cache/restore@'));
+ assert.equal(steps.length,2);
+ for(const step of steps){
+  const seconds=60*Number(field(step,'SEGMENT_DOWNLOAD_TIMEOUT_MINS')?.replaceAll("'",''));
+  // The limit is per 128 MiB, and the largest entry so far, 308 MB, has three parts.
+  assert.ok(seconds>=10&&3*seconds<=50,`${seconds}s per part must leave time to unpack within the 60s step`);
+  assert.equal(field(step,'timeout-minutes'),'1');
+ }
+});
+
+test('every artifact download retries a silent transfer and refuses a wrong digest',()=>{
+ const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('actions/download-artifact@'));
+ assert.equal(steps.length,7);
+ for(const step of steps){
+  // v5 reported a transfer that fell silent as a success, with part of the files, and only warned about a wrong digest.
+  assert.match(step,/uses: actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2$/m);
+  assert.equal(field(step,'timeout-minutes'),'1');
+  for(const name of ['digest-mismatch','skip-decompress','continue-on-error'])assert.equal(field(step,name),undefined,`${name} would weaken the check`);
+ }
+});
+
+test('a Go cache that was unpacked only in part is removed before the first compile',t=>{
+ const producers=[...jobsOf(workflowText('release.yml')).values()].map(stepsOf).filter(steps=>steps.some(step=>step.includes('uses: actions/cache/restore@')));
+ assert.equal(producers.length,2);
+ for(const steps of producers){
+  const index=steps.findIndex(step=>step.includes('uses: actions/cache/restore@')),cleanup=steps[index+1];
+  // The action exits 0 after a failed unpack; it names a matched key only after a complete one.
+  assert.equal(field(steps[index],'id'),'go-cache');
+  assert.equal(field(cleanup,'if'),"steps.go-cache.outputs.cache-matched-key == ''");
+  assert.equal(field(cleanup,'timeout-minutes'),'1');
+  const script=cleanup.match(/^ *run: \|\n((?: {10}.+\n)+)/m)?.[1];
+  assert.ok(script);
+  if(process.platform!=='linux')continue; // The producers run on Linux.
+  const temporary=mkdtempSync(path.join(os.tmpdir(),'vecnet-partial-cache-')),cache=path.join(temporary,'ci-go-cache'),module=path.join(cache,'modules','example@v1.0.0');
+  t.after(()=>{if(existsSync(module))chmodSync(module,0o755);rmSync(temporary,{recursive:true,force:true});});
+  const remove=()=>spawnSync('bash',['-e','-c',script],{env:{...process.env,RUNNER_TEMP:temporary},encoding:'utf8',timeout:10000});
+  const missed=remove();
+  assert.equal(missed.status,0,`an ordinary miss leaves no directory: ${missed.stderr}`);
+  mkdirSync(module,{recursive:true});
+  writeFileSync(path.join(module,'go.mod'),'');
+  chmodSync(module,0o555); // As Go leaves its module directories.
+  const partial=remove();
+  assert.equal(partial.status,0,partial.stderr);
+  assert.equal(existsSync(cache),false);
+ }
+ // After a complete restore the step is skipped, which the audit must accept.
+ assert.deepEqual(audit(run,[{...job,steps:[...job.steps,{name:'cleanup',conclusion:'skipped'}]}],{sha:'abc',now:at(101)}).violations,[]);
 });

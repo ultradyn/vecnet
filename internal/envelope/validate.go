@@ -3,10 +3,14 @@ package envelope
 import (
 	"bytes"
 	_ "embed"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
@@ -26,27 +30,40 @@ var schemaJSON []byte
 // defs are the $defs names Validate accepts.
 var defs = []string{"sendRequest", "delivery", "event", "receipt", "presence", "threadSummary", "message", "reaction", "reactionEvent", "reactionRequest", "hubNotice", "hubNoticeEvent", "hubIdentity", "attachmentReference"}
 
+type schemaSet map[string]*jsonschema.Schema
+
 var (
-	compiled = map[string]*jsonschema.Schema{}
+	// compiled runs on first use: compiling takes several milliseconds, and
+	// every CLI start and hook run links this package without validating.
+	compiled = sync.OnceValues(func() (schemaSet, error) { return compileSchemas(schemaJSON) })
 	printer  = message.NewPrinter(language.English)
 )
 
-func init() {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaJSON))
+// Compile compiles the embedded schema now, so that a process which depends on
+// it can refuse to start with a broken one.
+func Compile() error {
+	_, err := compiled()
+	return err
+}
+
+func compileSchemas(raw []byte) (schemaSet, error) {
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
-		panic("envelope: embedded schema is not JSON: " + err.Error())
+		return nil, fmt.Errorf("envelope: embedded schema is not JSON: %w", err)
 	}
 	c := jsonschema.NewCompiler()
 	if err := c.AddResource(schemaID, doc); err != nil {
-		panic("envelope: add schema: " + err.Error())
+		return nil, fmt.Errorf("envelope: add schema: %w", err)
 	}
+	set := schemaSet{}
 	for _, d := range defs {
 		sch, err := c.Compile(schemaID + "#/$defs/" + d)
 		if err != nil {
-			panic("envelope: compile " + d + ": " + err.Error())
+			return nil, fmt.Errorf("envelope: compile %s: %w", d, err)
 		}
-		compiled[d] = sch
+		set[d] = sch
 	}
+	return set, nil
 }
 
 // SchemaError is a schema violation (or unparseable JSON) in a wire body.
@@ -70,6 +87,19 @@ func (e *SchemaError) Error() string {
 	return "schema violation at " + p + ": " + e.Message
 }
 
+// Limits on every validated document (PROTOCOL §2.2). The schema library
+// expands a number's exponent into digits and visits every item of an array
+// before it refuses either, so these are checked before it runs.
+const (
+	// MaxNesting is how many objects and arrays deep a document may go,
+	// counting the document itself.
+	MaxNesting = 256
+	// maxNumberText and maxNumberExponent leave room for every spelling of a
+	// float64 a client is likely to write.
+	maxNumberText     = 400
+	maxNumberExponent = 400
+)
+
 // Validate checks raw JSON against $defs/<def> of the embedded schema.
 // def is one of "sendRequest", "delivery", "event", "receipt", "presence",
 // "threadSummary", "message", "reaction", "reactionEvent", "reactionRequest",
@@ -78,7 +108,11 @@ func (e *SchemaError) Error() string {
 // A violation, including malformed JSON or
 // trailing data, is returned as *SchemaError; an unknown def is a plain error.
 func Validate(def string, raw []byte) error {
-	sch, ok := compiled[def]
+	set, err := compiled()
+	if err != nil {
+		return err
+	}
+	sch, ok := set[def]
 	if !ok {
 		return fmt.Errorf("envelope: unknown schema def %q", def)
 	}
@@ -95,8 +129,13 @@ func SchemaJSON() []byte { return bytes.Clone(schemaJSON) }
 
 // ValidateValue checks v, a document decoded with jsonschema.UnmarshalJSON,
 // against sch. A violation is a *SchemaError naming the same deterministic
-// first violation Validate reports.
+// first violation Validate reports. A document over the nesting, number or
+// array length limits is refused before the schema library sees it.
 func ValidateValue(sch *jsonschema.Schema, v any) error {
+	if loc, msg := overLimit([]*jsonschema.Schema{sch}, v, 1); msg != "" {
+		slices.Reverse(loc)
+		return &SchemaError{Path: trustedPointer(sch, v, loc), Message: msg}
+	}
 	err := sch.Validate(v)
 	if err == nil {
 		return nil
@@ -106,6 +145,107 @@ func ValidateValue(sch *jsonschema.Schema, v any) error {
 		return &SchemaError{Path: "", Message: err.Error()}
 	}
 	return firstViolation(verr, sch, v)
+}
+
+// WithinLimits reports whether v, decoded with UseNumber, keeps to the nesting
+// and number limits when it sits inside that many objects and arrays. Values
+// stored by an older hub may not.
+func WithinLimits(v any, inside int) bool {
+	_, msg := overLimit(nil, v, inside+1)
+	return msg == ""
+}
+
+// overLimit finds the first limit v breaks, taking object members in key order;
+// msg is "" when there is none. depth counts v itself. loc leads to the
+// violation, innermost token first: it is only built on the way out, so a deep
+// document costs no paths.
+func overLimit(schemas []*jsonschema.Schema, v any, depth int) (loc []string, msg string) {
+	switch v := v.(type) {
+	case json.Number:
+		return nil, numberOverLimit(string(v))
+	case []any:
+		if depth > MaxNesting {
+			return nil, nestingMessage
+		}
+		schemas = enforcedSchemas(schemas)
+		for _, s := range schemas {
+			if s.MaxItems != nil && len(v) > *s.MaxItems {
+				return nil, (&kind.MaxItems{Got: len(v), Want: *s.MaxItems}).LocalizedString(printer)
+			}
+		}
+		for i, item := range v {
+			var next []*jsonschema.Schema
+			for _, s := range schemas {
+				if i < len(s.PrefixItems) {
+					next = append(next, s.PrefixItems[i])
+				} else if s.Items2020 != nil {
+					next = append(next, s.Items2020)
+				}
+			}
+			if loc, msg := overLimit(next, item, depth+1); msg != "" {
+				return append(loc, strconv.Itoa(i)), msg
+			}
+		}
+	case map[string]any:
+		if depth > MaxNesting {
+			return nil, nestingMessage
+		}
+		schemas = enforcedSchemas(schemas)
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			var next []*jsonschema.Schema
+			for _, s := range schemas {
+				if child := s.Properties[name]; child != nil {
+					next = append(next, child)
+				}
+			}
+			if loc, msg := overLimit(next, v[name], depth+1); msg != "" {
+				return append(loc, name), msg
+			}
+		}
+	}
+	return nil, ""
+}
+
+var nestingMessage = fmt.Sprintf("nested more than %d levels deep", MaxNesting)
+
+// numberOverLimit says which limit the JSON number n breaks, or "". ParseFloat
+// alone is not enough: it reads 1e-999999 as 0, which the library expands.
+func numberOverLimit(n string) string {
+	if len(n) > maxNumberText {
+		return fmt.Sprintf("number is longer than %d characters", maxNumberText)
+	}
+	if i := strings.IndexAny(n, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(n[i+1:])
+		if err != nil || exp > maxNumberExponent || exp < -maxNumberExponent {
+			return fmt.Sprintf("number exponent is outside -%d to %d", maxNumberExponent, maxNumberExponent)
+		}
+	}
+	if _, err := strconv.ParseFloat(n, 64); err != nil {
+		return "number does not fit a 64-bit float"
+	}
+	return ""
+}
+
+// enforcedSchemas adds the schemas that roots always apply to the same
+// instance, through $ref and allOf. A limit under anyOf, oneOf or if may
+// belong to a branch the value does not take, so those are left to the library.
+func enforcedSchemas(roots []*jsonschema.Schema) []*jsonschema.Schema {
+	var out []*jsonschema.Schema
+	var visit func(*jsonschema.Schema)
+	visit = func(s *jsonschema.Schema) {
+		if s == nil || slices.Contains(out, s) {
+			return
+		}
+		out = append(out, s)
+		visit(s.Ref)
+		for _, child := range s.AllOf {
+			visit(child)
+		}
+	}
+	for _, s := range roots {
+		visit(s)
+	}
+	return out
 }
 
 // candidate is one reportable violation.

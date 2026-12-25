@@ -16,6 +16,10 @@ try {
         if (ms === 60000) window.__directoryRefresh.push(() => fn(...args));
         return set(fn, ms, ...args);
       };
+      // An armed button disarms after 3 s; a loaded box can take longer than
+      // that to answer. __holdArmed leaves the redraw as the only thing that can.
+      const later = window.setTimeout;
+      window.setTimeout = (fn, ms, ...args) => later(fn, ms === 3000 && window.__holdArmed ? 600000 : ms, ...args);
     });
     await page.reload();
     const keepsFocus = async control => {
@@ -27,7 +31,7 @@ try {
         window.__directoryRefresh.forEach(fn => fn());
       });
       await quiet();
-      assert(await page.evaluate(() => !window.__beforeRefresh.isConnected), 'directory refresh did not rebuild messages');
+      assert(await page.evaluate(() => window.__beforeRefresh.isConnected), 'directory refresh replaced a message it did not change');
       assert(await control.evaluate(el => document.activeElement === el), 'directory refresh lost focus on ' + await control.textContent());
     };
     // Chromium logs every non-2xx fetch and every aborted request as a console
@@ -95,9 +99,9 @@ try {
       if (hint) assert(m.hint, `${what}: the keyboard hint is hidden while the note shows`);
       return m;
     };
-    // Every resource notify replaces the .msg nodes, so measure the live node
-    // by id, and only once two frames apart agree: a detached node measures as
-    // all zeros and would read as on screen.
+    // A message whose content changes gets a new .msg node, so measure the live
+    // node by id, and only once two frames apart agree: a detached node measures
+    // as all zeros and would read as on screen.
     const inView = async id => {
       const seen = await page.evaluate(async id => {
         const at = () => {
@@ -230,6 +234,39 @@ try {
     assert(await pre.evaluate(el => el.querySelectorAll(':not(p):not(br)').length) === 0, 'the full text became elements other than paragraphs and breaks');
     assert(await page.locator('img').count() === 0, 'a spilled body became an image');
     assert(await spillMsg.locator('.txt').count() === 0, 'the preview still shows beside the full text');
+    // Reading, selecting and confirming survive what the operator did not
+    // cause: a directory refresh, a message elsewhere, and one in this thread.
+    await quiet();
+    const held = () => page.evaluate(id => {
+      const btn = [...document.querySelectorAll('.thead button')].find(b => /rchive/.test(b.textContent));
+      return { top: document.querySelector(`[id="m-${id}"] .full`).scrollTop, selected: String(getSelection()), archive: btn.textContent, focused: document.activeElement === btn };
+    }, spilled.message_id);
+    await page.evaluate(({ id, other }) => {
+      window.__holdArmed = true;
+      [...document.querySelectorAll('.thead button')].find(b => b.textContent === 'Archive').focus();
+      document.activeElement.click();
+      document.querySelector(`[id="m-${id}"] .full`).scrollTop = 700;
+      getSelection().selectAllChildren(document.querySelector(`[id="m-${other}"] .txt`));
+    }, { id: spilled.message_id, other: first.message_id });
+    const holding = JSON.stringify(await held());
+    assert(/"top":700,"selected":".+","archive":"Confirm archive","focused":true/.test(holding), 'could not set up the held state: ' + holding);
+    const survives = async (what, cause) => {
+      await cause();
+      await quiet();
+      assert(JSON.stringify(await held()) === holding, `${what} changed ${holding} to ${JSON.stringify(await held())}`);
+    };
+    await survives('a directory refresh', () => page.evaluate(() => window.__directoryRefresh.forEach(fn => fn())));
+    await survives('a message in another thread', async () => {
+      const text = 'Unrelated note for the other thread.';
+      await api('POST', '/v1/messages', { idempotency_key: 'thread-elsewhere', recipients: [demo.operator_peer], thread_title: 'Elsewhere', priority: 'hold', content: { text } }, 'codex');
+      await page.locator('#threads a', { hasText: 'Elsewhere' }).waitFor();
+    });
+    await survives('a message in this thread', async () => {
+      const text = 'Another line while you read.';
+      await api('POST', '/v1/messages', { idempotency_key: 'thread-while-reading', thread_id: hark, priority: 'hold', content: { text } }, 'codex');
+      await page.locator('.msg .txt', { hasText: text }).waitFor();
+    });
+    await page.evaluate(() => { window.__holdArmed = false; getSelection().removeAllRanges(); });
     await spillMsg.getByRole('button', { name: 'Hide full text' }).click();
     await pre.waitFor({ state: 'detached' });
 
@@ -399,6 +436,11 @@ try {
     await page.evaluate(id => { location.hash = `#thread/${id}`; }, side.thread_id);
     await page.locator('.msg .txt', { hasText: 'a quick side question' }).waitFor();
     await page.locator('.composer .join', { hasText: 'Sending adds you' }).waitFor();
+    // The tab title, the thread and the side panel share one detail request.
+    await quiet();
+    const gets = path => countRequests(req => req.method() === 'GET' && new URL(req.url()).pathname === path);
+    const opened = [`/v1/admin/threads/${side.thread_id}`, `/v1/threads/${side.thread_id}/messages`, `/v1/admin/threads/${side.thread_id}/deliveries`].map(gets);
+    assert(opened.join() === '1,1,1', `opening a thread asked for its detail, history and matrix ${opened} times`);
     assert(await selected() === 'wake', 'the side channel, with no grokbot, preselected wake_idle');
     await page.locator('#toast.on').waitFor({ state: 'hidden' });
 
@@ -623,5 +665,5 @@ try {
     assert(await comp.isVisible(), 'returning to a real thread hid its composer');
     assert(countRequests(isRead) === 0, 'the thread view posted mark-all');
   });
-  console.log('Thread passed: opens at New and reads by receipt, receipts, live delivery, reply jump, literal full text, held retry key, budget banner, inline approvals, join notice, grokbot wake_idle preselect stays sticky');
+  console.log('Thread passed: opens at New and reads by receipt, receipts, live delivery, reply jump, literal full text, reading and selecting through redraws, held retry key, budget banner, inline approvals, join notice, grokbot wake_idle preselect stays sticky');
 } finally { await cleanBuild(); }

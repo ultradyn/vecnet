@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hubid"
 )
 
 func TestWatchPendingClaimResumesLocally(t *testing.T) {
@@ -131,6 +132,7 @@ type displayFixture struct {
 	unverified     atomic.Bool
 	identityJSON   atomic.Pointer[string] // nil keeps the fixture's verified peer
 	expectedBearer atomic.Pointer[string]
+	key            atomic.Pointer[hubid.Key] // nil: a hub without an identity
 }
 
 func newDisplayFixture(t *testing.T) *displayFixture {
@@ -152,6 +154,17 @@ func newDisplayFixture(t *testing.T) *displayFixture {
 				return
 			}
 			fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_test"}`)
+		case "/v1/hub/identity":
+			key := f.key.Load()
+			if key == nil {
+				http.NotFound(w, r)
+				return
+			}
+			sig, err := key.SignChallenge(f.hub, r.URL.Query().Get("challenge"))
+			if err != nil {
+				t.Error(err)
+			}
+			_ = json.NewEncoder(w).Encode(envelope.HubIdentity{Pubkey: key.Pubkey(), PublicURL: f.hub, ChallengeSig: sig})
 		case "/v1/peers":
 			fmt.Fprint(w, `{"peers":[]}`)
 		case "/v1/ack":
@@ -235,6 +248,18 @@ func newDisplayFixture(t *testing.T) *displayFixture {
 	return f
 }
 
+// pin gives the hub an identity and pins it in the profile, so that no command
+// writes pins.json, which would also make the state directory writable again.
+func (f *displayFixture) pin(t *testing.T) {
+	t.Helper()
+	key := testIdentityKey(t, "1")
+	f.key.Store(&key)
+	conf := fmt.Sprintf("[profiles.p]\nhub = %q\nhub_pubkey = %q\nsecret = \"vn_peer_test\"\n", f.hub, key.Pubkey())
+	if err := cliFixtureWriteFile(f.env["VECNET_CONFIG"], []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f *displayFixture) delivery() envelope.Event {
 	ev := hookEvent(1, "live delivery")
 	var body map[string]any
@@ -249,8 +274,13 @@ func (f *displayFixture) delivery() envelope.Event {
 
 func (f *displayFixture) watch(t *testing.T, output io.Writer, autoAck bool, selectedAs ...string) (displayStream, func() int) {
 	t.Helper()
+	return f.watchErr(t, output, new(hookWatchOutput), autoAck, selectedAs...)
+}
+
+// watchErr is watch with its stderr kept in errs.
+func (f *displayFixture) watchErr(t *testing.T, output io.Writer, errs *hookWatchOutput, autoAck bool, selectedAs ...string) (displayStream, func() int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	errs := new(hookWatchOutput)
 	done := make(chan int, 1)
 	args := []string{"watch", "--for-monitor", "--since", "e1.0"}
 	if len(selectedAs) != 0 && selectedAs[0] != "" {
@@ -693,6 +723,41 @@ func TestMonitorLineMarksSpilledPreview(t *testing.T) {
 		if got := monitorLine(spilled(atts...), nil); !strings.HasSuffix(got, preview+" …[truncated by the hub]") {
 			t.Fatalf("unusable spill reference was embedded or the cut went unmarked: %.120q…", got)
 		}
+	}
+}
+
+// The inbox and plain watch line marks the same cut, before the labels and
+// the attachment count.
+func TestInboxLineMarksSpilledPreview(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	line := func(truncated bool, atts ...map[string]any) string {
+		raw, _ := json.Marshal(map[string]any{"delivery_id": "dly_1", "message": map[string]any{
+			"message_id": "msg_1", "thread_id": "thr_X", "sender": "peer_h",
+			"content": map[string]any{"text": "preview", "truncated": truncated}, "attachments": atts}})
+		return strings.TrimPrefix(inboxLine(envelope.Event{Cursor: "e1.1", Type: "delivery", Data: raw}, nil), "e1.1 delivery thr_X peer_h msg_1 dly_1 ")
+	}
+	att := func(name, sha string, size int) map[string]any {
+		return map[string]any{"sha256": sha, "size": size, "media_type": "text/markdown", "name": name}
+	}
+	hosted := att("notes.txt", strings.Repeat("c", 64), 3)
+	hosted["blob_id"] = "blo_00000000000000000000000001"
+	own := att("message.md", strings.Repeat("b", 64), 3)
+	spill := att("message.md", sha, 5000)
+	marker := " …[+4993 bytes; full text: blob get " + sha + "]"
+	const cut = " …[truncated by the hub]"
+	for _, tc := range []struct{ name, got, want string }{
+		{"spilled", line(true, spill), "preview" + marker + " [+1 attachment(s)]"},
+		{"own message.md before the spill", line(true, own, spill), "preview" + marker + " [+2 attachment(s)]"},
+		{"own message.md, not spilled", line(false, own), "preview [+1 attachment(s)]"},
+		{"own message.md after another file, no spill", line(true, own, att("report.txt", sha, 5000)), "preview" + cut + " [+2 attachment(s)]"},
+		{"no reference", line(true), "preview" + cut},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	if got := line(true, hosted, spill); got != "preview"+marker+" [attachment: notes.txt] [+2 attachment(s)]" {
+		t.Errorf("the marker does not come before the labels: %q", got)
 	}
 }
 

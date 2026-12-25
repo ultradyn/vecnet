@@ -58,20 +58,30 @@ costs lowers the modeled worst Windows group from 36.2s to 26.1s on x64 and from
 40.7s to 27.9s on ARM64. Slow hosted runners can still exceed the 53s owner.
 Three Claude CLI hints predate fixtures that no longer wait on the disk or on
 PowerShell; reset them only from a native run of the new fixtures.
-The latest refresh is for Windows only, from run 51540743027, attempt 1, source
+The refresh after that is for Windows only, from run 51540743027, attempt 1, source
 `cf80a40b`: it adds 52 roots, raises 729 and drops one removed test. Replaying
 that run's costs lowers the modeled latest ARM64 lane end from 281s to 259s and
 its worst group from 47.8s to 34.7s (measured: 287s and 50s); x64 stays near
 230s. The six roots that shared the slowest group now have six groups, but their
 hints include the disk stall described below: reset them from a run of the
 cheaper fixtures.
+The newest refresh is also for Windows only, from three runs, attempt 1 of each:
+51600770011 (`05ec5eef`), 51601782536 (`97019e64`) and 51611271430 (`efa4ec0d`).
+It adds 62 roots and raises 874. It also lowers 55 hints, the first refresh to do
+so: a hint is replaced by the slowest of the six passes (three runs, two
+platforms) when all six were below half of it less one second. Those tests had
+become cheaper, or had stalled once, and their old hints kept space free that the
+slower tests needed. Attempt 2 of the last run was not used for the refresh.
+Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
+from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
 Lane 0 group 1 of each platform prints how many discovered roots have no hint,
 and raises a workflow warning, not a failure, from 5%. To refresh, import a
 complete recent run into a separate file as below, then keep the larger of the
-old and new value for each root. Never replace `go-timings.json` with the raw
+old and new value for each root. Lower a hint only when several runs on both
+platforms stay far below it, as above. Never replace `go-timings.json` with the raw
 output: that drops the retained maxima and `rootHintAdjustments`.
 
 Replay with `node scripts/ci/go-profile.mjs DIRECTORY OUTPUT SOURCE_SHA RUN_ID
@@ -218,6 +228,11 @@ registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
 other worker and propagate. E2E files retain original whole-file grouping.
 
+The web UI tests (`internal/ui/jstest/`) run as one step of the Linux Node job.
+The Windows Node jobs share its step list but skip that step: the UI is plain
+JavaScript and the same on every platform. It needs no job of its own, so the
+job count is unchanged.
+
 Four independent target builds produce exact-source/version/toolchain/hash
 receipts and all eight CLI/hub binaries. Node/E2E reuse those fresh matching
 artifacts instead of repeating Go setup/builds. `build.mjs --assemble DIR`
@@ -235,6 +250,12 @@ tested tarball in `npm-release`, outside the published payload and checksums.
 Acceptance restores the same verified archive; the GitHub Release CLI uses
 explicit `GH_REPO` without requiring a checkout. Source producers retain all
 build and test inputs and the tag/master ancestry check.
+
+The installed package is tested in two files that run beside each other:
+`package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
+(launcher install). Each installs the tarball for itself. Both print the time of
+each phase to stderr as it ends, so a step that is cut off still shows how far it
+got and what was slow.
 
 The Linux build stages the already-pinned npm 12.0.1 package after packing
 vecnet. `npm-release` carries it as `npm-tool/npm.tgz` next to the exact
@@ -285,27 +306,71 @@ schema `go-compile-v1`, Linux host OS/architecture, exact Go 1.27.4, target
 GOOS/GOARCH, target versus tests role, `go.mod`/`go.sum` hash and checked-out
 Go source hash. The first fallback retains the full dependency prefix for
 source edits; a second fallback drops only the dependency hash so updates reuse
-standard-library and other unchanged build objects. Go module download/build
-validates input versions and checksums, and Go checks actual changed inputs,
-including embedded files, before reuse. The source hash is deliberately coarse;
-it does not replace Go input validation. Neither fallback crosses compiler,
-host, target or role boundaries.
+standard-library and other unchanged build objects. Go checks actual changed
+inputs, including embedded files, before it reuses a build object. It does not
+check a restored module against `go.sum` again. The source hash is deliberately
+coarse; it does not replace Go input validation. Neither fallback crosses
+compiler, host, target or role boundaries.
 
-Release producers restore existing remote snapshots only; their private caches
-remain writable for the current job. They publish no new snapshots and have no
-automatic cache-save post step. A 315 MB save stalled past the 60s guard after
-the required Windows ARM test bundle had uploaded, blocking its consumers;
-optional cache persistence must not delay required artifact delivery. Reuse
-replaces no build, compile, discovery or native execution command. Native
-consumers, assembly, publication and source/artifact validation are unchanged.
+Release producers only restore; their private caches remain writable for the
+current job. A 315 MB save in the Release run once stalled past the 60s guard
+after the required Windows ARM test bundle had uploaded, and blocked its
+consumers. `.github/workflows/go-cache.yml` therefore saves the entries in a run
+of its own, on each push to master that changes a file the key hashes or the
+workflow itself, which holds the Go version in the key. It can also be started by
+hand on master. A slow or failed save there cannot fail a Release run directly.
+It shares the runners with the Release run for the same push and can delay it by
+some seconds, so it runs one job at a time, the `tests` role first.
 
-Existing snapshots can become less useful as inputs diverge, and repository
-cache quota/eviction can remove them. A miss still runs every cold dependency and
-compilation stage. Cold-cache and aging-snapshot performance require actual
-hosted evidence: strict overall <300s and every-step <60s acceptance, including
-restores, remains mandatory. Existing PR-merge-ref snapshots cannot be reused
-on master; a warm PR run establishes neither master/tag cache state nor timing.
-Restore failures remain hard CI failures with no acceptance bypass.
+Each entry is built from an empty cache, so entries do not grow from one to the
+next. If the exact key exists already, the job stops. A `tests` entry holds the
+dependency stages and the six bundle compile groups. A `target` entry holds the
+dependency stages only. A release build can therefore take three things from the
+cache: the compiled standard library, compiled dependencies and dependency
+source. It compiles every vecnet package itself.
+
+Every pull request and every release build reads these entries, and nothing
+checks them again, so the workflow must never check out, build or run anything
+from a pull request. Only a push to master or a start by hand on master runs it,
+and it checks out `github.sha`. GitHub lets those two events write the cache of
+master and gives events that outsiders can cause, `workflow_run` among them, a
+read-only token. Do not lift that with `cache-mode`: release builds read the result.
+`audit.test.mjs` fails if one of these rules is dropped, if the workflow gets a
+key that the test does not list, or if the cache keys, paths or checkout lists
+differ from the restore steps in `release.yml`. Change both files together.
+
+One set of seven entries takes about 1.6 GB (about 278 MB for each `tests` entry
+and 195 MB for each `target` entry), and a master commit that changes Go source
+adds a set. GitHub keeps 10 GB per repository, about six sets, and deletes the entries
+that were used longest ago first; it also deletes any entry unused for 7 days.
+Restores take the newest match, so the old sets go first. A miss still runs
+every cold dependency and compilation stage. Reuse replaces no build, compile,
+discovery or native execution command. Strict overall <300s and every-step <60s
+acceptance, including restores, remains mandatory for warm and cold runs.
+
+A restore that fails logs a warning and exits 0, also when it has unpacked only
+part of the archive. The action names a matched key only after a complete restore,
+so without one the next step removes the cache directory and the job compiles
+everything. An entry that is damaged fails this way in every run until it is
+deleted from the repository's caches.
+
+By default the action waits 10 minutes for a stalled download, so the 60s step
+guard would fail the run. `SEGMENT_DOWNLOAD_TIMEOUT_MINS` makes it give up after
+15s for each 128 MiB part, also with a warning. That run is then slower than a
+cold one by those seconds and must still meet both limits. The setting covers only
+the download. If the cache service does not answer the key lookup or the size
+request before it, the step still ends at its 60s limit and the run fails.
+
+Artifact downloads stall now and then. `actions/download-artifact` is pinned to
+v8.0.2 because of that: after 30s without a byte it waits 5s and downloads the
+whole artifact again, which fits in the 60s step, and a wrong digest fails the
+step. The v5 used before reported such a transfer as a success with part of the
+files, and only warned about the digest. Two kinds of stall still end the step at
+its 60s limit and fail the run: a transfer that slows to a trickle, because every
+byte restarts the 30s, and a server that never answers the request. A limit for
+each whole attempt is not possible here. Most downloads run in jobs without a
+checkout, so none of our scripts is there yet, GitHub gives the artifact token to
+actions but not to commands, and step limits are whole minutes.
 
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
@@ -348,6 +413,49 @@ npm publication additionally has a40s cap and GitHub Release creation a14s cap.
 The npm helper shares a38s internal deadline across lookup/upload/verification;
 after one successful upload it polls only registry visibility for at most5s,
 within that deadline. Publication is never retried. No retries mask failures.
+
+After "Re-run failed jobs" GitHub takes some seconds to list the jobs carried
+into the new attempt. The audit reads a list that is still short again, for at
+most 10s, which counts against the run. It refuses a list that stays short.
+
+## Extended checks
+
+`.github/workflows/extended-checks.yml` runs what does not fit in the Release run.
+**It is not part of `accept`, and the 300s audit does not cover it.** A green
+Release run says nothing about it, so look at it before a merge like at every
+other check.
+
+The `scripts` job runs for every pull request and every push to master, on Linux:
+the connector type check and every test file under `scripts/` that no other workflow
+runs. `coverage.test.mjs` fails when a test file under `scripts/` is in no workflow.
+Name a new file in a workflow, or add it to the exceptions in that test with a
+reason. A file counts as run when any `run:` command names it, whatever the `if:`
+of that step or job says. The other tests there keep the workflow read-only: no
+secret, no cache, actions pinned to a commit.
+
+A hosted runner has no `just`, `tmux` or `bubblewrap`, so the job installs them, and
+the Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2`
+only runs the command: the runner is the limit there. Ubuntu 24.04 lets no program
+without root make a user namespace, and the sandbox tests skip themselves then, so
+the job lifts that restriction on its runner and fails when `bwrap` still does not
+work. The job holds one runner beside Release; in a simulation that made Release 0
+to 4 s longer.
+
+The `race` job runs the Go race detector once a day and when started by hand, never
+for a pull request or a push, because it would hold runners that Release needs. A
+scheduled run tests master, so a data race is found up to a day after its merge. To
+check a branch first, start the workflow by hand on it, but not while a Release run
+is going: its three runners made Release 24 to 31 s longer in a simulation. When the
+job fails, look for `WARNING: DATA RACE` in the log. Without it, the likely cause is a
+test that is too slow under the detector: run it again, and treat a second failure
+as a bug. It covers `hub`, `cli`,
+`store`, `oauth`, `httpapi`, `mcpserver` and `blob` under `internal/`: the packages
+with the most shared state, and those that serve requests. Every other package is
+left out to save time, among them `tui`, `push`, `events`, `opview` and
+`cmd/vecnet-hub`; run `go test -race` for those by hand after a change to their
+concurrency. One hub test is skipped there as well,
+`TestRetentionOneRowSliceIndependentOfPolicyHistory`: it starts no goroutine of its
+own and took 14 of the hub's 25 minutes.
 
 ## npm publication recovery
 

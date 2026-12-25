@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -227,7 +228,8 @@ func (h *Hub) sendAs(ctx context.Context, act actor, ingress string, req *envelo
 // so a caller that validates a SendRequest itself reaches the same reason
 // codes in the same order: a display name in recipients is
 // name_not_an_address and an oversize field is payload_too_large, not a
-// schema violation (PROTOCOL §2.2).
+// schema violation (PROTOCOL §2.2). Repeated names and nesting past
+// envelope.MaxNesting are not part of it: Send refuses them before these checks.
 func PrecheckSend(raw []byte) error {
 	if err := checkRecipientNames(raw); err != nil {
 		return err
@@ -382,9 +384,12 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 		ok := found && mThr == thr.ID
 		if found && thr.isNew {
 			// A new thread may point at a message in another thread the
-			// sender can see (PROTOCOL §7).
-			if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
-				return nil, false, nil, err
+			// sender can see (PROTOCOL §7); the operator sees them all.
+			ok = snd.kind == "operator"
+			if !ok {
+				if ok, err = isParticipant(ctx, tx, mThr, snd.peer); err != nil {
+					return nil, false, nil, err
+				}
 			}
 		}
 		if !ok {
@@ -415,21 +420,25 @@ func (h *Hub) sendTx(ctx context.Context, tx *sql.Tx, act actor, req *envelope.S
 
 	// Loop control (PROTOCOL §2.2 step 5, §6, §16.1): depth, max_depth and
 	// expiry, then the thread budget. A cut is counted, audited and
-	// committed; the send writes nothing else.
+	// committed, and uses up the sender's sends_per_min like a stored message
+	// (§16.2); the send writes nothing else.
 	loop, apiErr := h.buildLoopSnapshot(snapshot, parent, snd.peer, snd.kind, req, nowT)
 	var cutNotify []string
 	if apiErr == nil {
-		if apiErr, err = h.checkBudget(ctx, tx, thr, nowT); err != nil {
+		if apiErr, cutNotify, err = h.checkBudget(ctx, tx, thr, nowT); err != nil {
 			return nil, false, nil, err
-		}
-		if apiErr != nil {
-			cutNotify = thr.participants
 		}
 	}
 	if apiErr != nil {
 		if err := h.countCut(ctx, tx, CounterLoopCut, snd.peer, []string{thr.ID},
-			map[string]any{"reason": apiErr.Code}); err != nil {
+			map[string]any{"reason": apiErr.Code, "message_count": thr.MessageCount}); err != nil {
 			return nil, false, nil, err
+		}
+		// buildLoopSnapshot also refuses a bad expires_at, which is no loop cut.
+		if apiErr.Code != "invalid_value" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO reaction_ops(peer_id, at) VALUES (?, ?)`, snd.peer, now); err != nil {
+				return nil, false, nil, fmt.Errorf("hub: count refused send: %w", err)
+			}
 		}
 		return nil, false, cutNotify, &cutError{apiErr}
 	}
@@ -1093,20 +1102,49 @@ func checkRecipientNames(raw []byte) error {
 // pointerEscape escapes one JSON Pointer reference token (RFC 6901).
 var pointerEscape = strings.NewReplacer("~", "~0", "/", "~1")
 
+// bodyPlace is one step from the root of a body (nil) to a value in it.
+type bodyPlace struct {
+	up    *bodyPlace
+	token string
+}
+
+// pointer renders p as a JSON Pointer. Only a refusal pays for one: held at
+// every level of a walk, they take memory quadratic in the nesting depth.
+func (p *bodyPlace) pointer() string {
+	var tokens []string
+	for ; p != nil; p = p.up {
+		tokens = append(tokens, p.token)
+	}
+	var b strings.Builder
+	for _, token := range slices.Backward(tokens) {
+		b.WriteString("/" + pointerEscape.Replace(token))
+	}
+	return b.String()
+}
+
 // checkRepeatedNames refuses a body that repeats a member name in any
 // object. The byte caps, the schema and the idempotency hash see a repeated
 // name's last value, but encoding/json's struct decoder merges an earlier
 // object's map entries and fields into the result, so oversized or extra
 // metadata could pass the checks and still be stored. A body that is not
-// JSON is left to the checks that follow.
+// JSON is left to the checks that follow. Nesting past envelope.MaxNesting is
+// refused here too: this walk is the first to recurse into the body.
 func checkRepeatedNames(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var walk func(path string) error
-	walk = func(path string) error {
+	var walk func(at *bodyPlace, depth int) error
+	walk = func(at *bodyPlace, depth int) error {
 		tok, err := dec.Token()
 		if err != nil {
 			return err
+		}
+		if _, opens := tok.(json.Delim); opens && depth > envelope.MaxNesting {
+			// Validate finds the same place and names it without echoing the
+			// sender's keys, unless a repeated name hides it.
+			if err := envelope.Validate("sendRequest", raw); err != nil {
+				return err
+			}
+			return &envelope.SchemaError{Path: "", Message: fmt.Sprintf("nested more than %d levels deep", envelope.MaxNesting)}
 		}
 		switch tok {
 		case json.Delim('{'):
@@ -1117,12 +1155,12 @@ func checkRepeatedNames(raw []byte) error {
 					return err
 				}
 				name, _ := key.(string)
-				member := path + "/" + pointerEscape.Replace(name)
+				member := &bodyPlace{at, name}
 				if seen[name] {
-					return &envelope.SchemaError{Path: member, Message: fmt.Sprintf("member name %q is repeated", name)}
+					return &envelope.SchemaError{Path: member.pointer(), Message: fmt.Sprintf("member name %q is repeated", name)}
 				}
 				seen[name] = true
-				if err := walk(member); err != nil {
+				if err := walk(member, depth+1); err != nil {
 					return err
 				}
 			}
@@ -1130,7 +1168,7 @@ func checkRepeatedNames(raw []byte) error {
 			return err
 		case json.Delim('['):
 			for i := 0; dec.More(); i++ {
-				if err := walk(path + "/" + strconv.Itoa(i)); err != nil {
+				if err := walk(&bodyPlace{at, strconv.Itoa(i)}, depth+1); err != nil {
 					return err
 				}
 			}
@@ -1140,7 +1178,7 @@ func checkRepeatedNames(raw []byte) error {
 		return nil
 	}
 	var schemaErr *envelope.SchemaError
-	if err := walk(""); errors.As(err, &schemaErr) {
+	if err := walk(nil, 1); errors.As(err, &schemaErr) {
 		return err
 	}
 	return nil

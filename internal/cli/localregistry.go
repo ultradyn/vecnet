@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -113,6 +112,10 @@ func (a *app) localRegistryDirectory(create bool) (*os.File, error) {
 // only so in-package tests whose subject is not this deadline can wait for a
 // cold fixture process on a slow runner; product code never changes it.
 var localGitProbeBudget = 2 * time.Second
+
+// localInventoryBudget bounds one inventory update, including its wait for the
+// lock. A variable for the same reason as localGitProbeBudget.
+var localInventoryBudget = 2 * time.Second
 
 func (a *app) localRegistryContext() context.Context {
 	if a.ctx != nil {
@@ -300,7 +303,7 @@ func (a *app) localProjects() ([]localProject, error) {
 // Every mutation reads and validates under one stable inode lock, writes a
 // fresh owner-only inode, syncs it, renames it, then syncs its directory.
 func (a *app) mutateLocalRegistry(create bool, fn func(*localRegistryDocument) error) error {
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localInventoryBudget)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("local inventory update: %w", err)
@@ -374,8 +377,7 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
 	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery.
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {

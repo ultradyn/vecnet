@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -53,12 +54,16 @@ type hubError struct {
 
 func (e *hubError) Error() string { return e.format("") }
 
+// fromGateway reports an answer without the hub's error envelope, which
+// readHubError names http_<status>.
+func (e *hubError) fromGateway() bool { return e.Code == fmt.Sprintf("http_%d", e.Status) }
+
 // format projects only fixed public schema prose and recognized field paths.
 // Validator messages, rejected values and arbitrary Details properties may
 // carry credentials, URLs or terminal controls and are never presentation data.
 func (e *hubError) format(command string) string {
 	if e.Code != "invalid_body" {
-		return e.Code + ": " + e.Message
+		return displayText(e.Code + ": " + e.Message) // the hub quotes stored names
 	}
 	field, expected := invalidBodyField(e.Details)
 	if expected == "" {
@@ -153,7 +158,23 @@ func diagnosticArrayIndex(s string) bool {
 }
 
 // netError is a transport failure talking to the hub: exit 3.
-type netError struct{ err error }
+type netError struct {
+	err error
+	// deadline is set when the request's own time limit ended it. The hub may
+	// have acted on it already, unlike after a connect timeout, which also
+	// matches context.DeadlineExceeded.
+	deadline bool
+}
+
+// requestExpired reports whether err is ctx's own deadline.
+func requestExpired(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+}
+
+// requestCanceled reports whether err is ctx's cancellation, not its deadline.
+func requestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled)
+}
 
 func (e *netError) Error() string {
 	if e == nil || e.err == nil {
@@ -164,7 +185,12 @@ func (e *netError) Error() string {
 		return "network: blob_unavailable"
 	}
 	// Keep typed causes for classification, but never print their received prose.
-	return "network: " + httpdiag.TransportError(e.err).Error()
+	msg := "network: " + httpdiag.TransportError(e.err).Error()
+	var ne net.Error
+	if errors.As(e.err, &ne) && ne.Timeout() {
+		msg += " (timed out)"
+	}
+	return msg
 }
 func (e *netError) Unwrap() error { return e.err }
 
@@ -222,6 +248,7 @@ func (c *client) newRequest(ctx context.Context, method, path string, q url.Valu
 	if length >= 0 {
 		req.ContentLength = length
 	}
+	blobclient.LimitBodyReads(req) // an avatar can be 2 MiB
 	if ct != "" {
 		req.Header.Set("Content-Type", ct)
 	}
@@ -235,15 +262,17 @@ func (c *client) newRequest(ctx context.Context, method, path string, q url.Valu
 	return req, nil
 }
 
-// send performs req: a transport failure is a netError, a non-2xx status a
-// hubError (with the body already read and closed).
+// send performs req: a transport failure or an expired deadline is a netError,
+// a non-2xx status a hubError (with the body already read and closed).
+// Cancellation returns the bare context error.
 func (c *client) send(req *http.Request) (*http.Response, error) {
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		if ctxErr := req.Context().Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-			return nil, ctxErr
+		ctx := req.Context()
+		if requestCanceled(ctx, err) {
+			return nil, context.Canceled
 		}
-		return nil, &netError{err: err}
+		return nil, &netError{err: err, deadline: requestExpired(ctx, err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		defer resp.Body.Close()
@@ -292,7 +321,10 @@ func (c *client) doNoTimeout(ctx context.Context, method, path string, q url.Val
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return &netError{err: &url.Error{Op: "read", URL: req.URL.String(), Err: err}}
+		if requestCanceled(ctx, err) {
+			return context.Canceled
+		}
+		return &netError{err: &url.Error{Op: "read", URL: req.URL.String(), Err: err}, deadline: requestExpired(ctx, err)}
 	}
 	if out == nil {
 		return nil

@@ -10,6 +10,7 @@ import { ago, bytes, clean, deltaLabel, deltaTitle, fullWhen, kindShort, kindTit
 import { markdown } from './md.js';
 import { markPriority, prioritySeg } from './prio.js';
 import { createReactions } from './react.js';
+import { DELIVERY_STATE } from './store.js';
 import { budgetBanner, budgetOut, canShowFull, clientLabel, clientSuspect, excerpt, FULL_TEXT_CAP, GROK_QUOTA_DETAIL, INITIAL_PRIORITY, items, nextDivider, opening, replyKey, replyPriority, replyPriorityLocked, replyQuotaNote, replySig, sendError, SPILL_BYTES, TEXT_CAP, unreadOf } from './thread-model.js';
 import { createReader, enough } from './thread-read.js';
 import { createThumbs } from './thumbs.js';
@@ -33,9 +34,10 @@ function randKey() {
 // it; hosted is null when a page did not say, so thumbnails keep the
 // declared-only rule. states is every page's blob_states (R2 blob id ->
 // available/expired/purged/unavailable), the hub's projection on its clock.
-async function loadMessages(api, id) {
-  const messages = [], states = new Map();
-  let after, hosted = new Map();
+// Given an earlier result it fetches only what follows and adds that to it.
+async function loadMessages(api, id, had) {
+  const messages = had ? [...had.messages] : [], states = new Map(had && had.states);
+  let after = had && had.messages[had.messages.length - 1].message_id, hosted = had ? had.hosted && new Map(had.hosted) : new Map();
   for (let i = 0; i < MAX_PAGES; i++) {
     const page = await api.messages(id, { limit: PAGE, after });
     messages.push(...(page.messages || []));
@@ -50,7 +52,7 @@ async function loadMessages(api, id) {
     if (!page.next_after || !(page.messages || []).length) break;
     after = page.next_after;
   }
-  return { messages, hosted, states };
+  return had && messages.length === had.messages.length ? had : { messages, hosted, states };
 }
 
 // r2Chip: an R2 attachment in a message. Never a thumbnail (its bytes are
@@ -88,10 +90,30 @@ function jobBox(m) {
 export function mount(root, ctx) {
   const { api, store, me, nameOf, kindOf, toast, threadId } = ctx;
   const tag = 'thread:' + threadId;
-  // Three views share the thread's tag, so one event reloads all of them.
-  const history = store.resource(tag, () => loadMessages(api, threadId));
-  const detail = store.resource(tag, () => api.thread(threadId));
-  const matrix = store.resource(tag, () => loadMatrix(api, threadId));
+  // Three views share the thread's tag; each says which events it can skip.
+  // A new message only adds to the history. Anything else (a reaction, an
+  // expired file, an outage) can change old messages, so it is read again.
+  const history = store.resource(tag, async causes => {
+    const had = history.get();
+    if (had && had.messages.length && [...causes].every(c => c === 'delivery')) {
+      try { return await loadMessages(api, threadId, had); } catch (e) { if (e.code !== 'not_in_thread') throw e; }
+    }
+    return loadMessages(api, threadId);
+  }, { ignore: DELIVERY_STATE });
+  // The shell loads the detail for the tab's title and shares it.
+  const detail = ctx.threadDetail || store.resource(tag, () => api.thread(threadId), { ignore: DELIVERY_STATE });
+  // A message between other peers is no event to the operator: the matrix, which
+  // receipts and acks reload, is where it first shows. The history and the
+  // detail then load too if they lack it, unless they are loading already. A
+  // message to or from the operator has its own event on the way.
+  const matrix = store.resource(tag, async () => {
+    const out = await loadMatrix(api, threadId), last = out.rows[out.rows.length - 1];
+    if (!gone && last && last.sender !== me && !(last.cells || []).some(c => c.recipient === me)) {
+      if (!history.loading() && history.get() && !msgs().some(m => m.message_id === last.message_id)) history.reload('delivery');
+      if (!detail.loading() && detail.get()?.row?.last_message_at < last.created_at) detail.reload('delivery');
+    }
+    return out;
+  }, { afterAck: true });
   const scroller = root.closest('main') || root;
   const S = {
     replyTo: null,          // null picks a default; '' is an explicit thread-level reply
@@ -109,13 +131,27 @@ export function mount(root, ctx) {
     pinned: true,
     divider: null,          // message id the New divider sits above, or null
   };
-  // ticks: live approval countdowns; agos: the relative times on the right
-  // of each header. The one-second tick refreshes both.
-  let gone = false, ticks = [], agos = [];
+  // kept: message id -> { el, key, rc, ticks, agos } for each message in the
+  // page. A draw rebuilds only a message whose key changed (rc is its receipt
+  // line's own key): taking a node out loses its focus, text selection and
+  // inner scroll. ticks (live approval countdowns) and agos (relative times)
+  // are what the one-second tick refreshes in it.
+  let gone = false, kept = new Map();
   // Reply attachments, and the thread's inline thumbnails: a settled fetch or
   // an upload's change draws again.
   const atts = createAttachments({ api, onChange: () => render(), now: () => store.hubNow() });
-  const thumbs = createThumbs({ api, onReady: () => render() });
+  // thumbs hands out nodes and no state, so thumbLook reads how an attachment
+  // shows off one; that can change only when onReady says so.
+  let looks = new Map();
+  const thumbs = createThumbs({ api, onReady: () => { looks = new Map(); render(); } });
+  function thumbLook(att, hosted) {
+    const k = JSON.stringify([att, hosted]);
+    if (!looks.has(k)) {
+      const n = thumbs.render(att, hosted), img = n.querySelector('img');
+      looks.set(k, n.className + ' ' + (img ? img.getAttribute('src') : ''));
+    }
+    return looks.get(k);
+  }
   // R2 references for the Files panel beside this thread (thread-aside.js):
   // blob id -> { att, state } from the loaded history. Messages carry the
   // recorded class, deadline and trust; the hub's projection says the rest.
@@ -203,7 +239,7 @@ export function mount(root, ctx) {
 
   // The observer's view is the viewport less the composer floating over its
   // bottom (nothing under it is seen); rebuilt when the composer resizes.
-  let io = null, ioQueued = false;
+  let io = null, ioQueued = false, watched = new Set();
   function onIntersect(entries) {
     for (const e of entries) {
       const el = e.target;
@@ -223,16 +259,20 @@ export function mount(root, ctx) {
   function observe() {
     if (io) io.disconnect();
     io = new IntersectionObserver(onIntersect, { threshold: STEPS, rootMargin: '0px 0px -' + Math.round(comp.offsetHeight) + 'px 0px' });
+    watched = new Set();
     watch();
   }
   // watch observes the unread messages not yet seen; the others need nothing.
   function watch() {
     if (!io) return;
+    const next = new Set();
     for (const u of unread) {
-      if (reader.seen(u.message_id)) continue;
-      const el = document.getElementById('m-' + u.message_id);
-      if (el) io.observe(el);
+      const e = !reader.seen(u.message_id) && kept.get(u.message_id);
+      if (e) next.add(e.el);
     }
+    for (const el of watched) if (!next.has(el)) io.unobserve(el);
+    for (const el of next) if (!watched.has(el)) io.observe(el);
+    watched = next;
   }
   const coverChanged = () => {
     if (ioQueued) return;
@@ -415,7 +455,7 @@ export function mount(root, ctx) {
     return h('div', { class: 'composer' }, h('div', { class: 'cbanner', role: 'alert', hidden: true }), wrap);
   }
 
-  function approvalCard(a) {
+  function approvalCard(a, ticks) {
     const local = S.closed.has(a.approval_id) ? 'closed' : S.answered.has(a.approval_id) ? 'answered' : '';
     const live = a.open && !local && !S.expired.has(a.approval_id);
     const card = h('div', { class: 'apr' + (live ? ' open' : ' shut') + (live && a.actionable ? ' act' : '') });
@@ -448,7 +488,7 @@ export function mount(root, ctx) {
 
   // agoLabel is a message's relative time, refreshed by tick while the page
   // is visible; its title is the full local date and time.
-  function agoLabel(iso) {
+  function agoLabel(iso, agos) {
     const el = h('time', { class: 'ago', datetime: iso, title: fullWhen(iso), text: ago(iso, store.hubNow()) });
     agos.push({ el, iso });
     return el;
@@ -456,13 +496,14 @@ export function mount(root, ctx) {
 
   function tick() {
     const now = store.hubNow();
+    const all = [...kept.values()];
     if (document.visibilityState === 'visible') {
-      for (const a of agos) {
+      for (const a of all.flatMap(e => e.agos)) {
         const s = ago(a.iso, now);
         if (a.el.textContent !== s) a.el.textContent = s;
       }
     }
-    for (const t of ticks) {
+    for (const t of all.flatMap(e => e.ticks)) {
       const c = countdown(t.approval.expires_at, now);
       if (c.expired) {
         t.el.textContent = 'expired';
@@ -519,9 +560,24 @@ export function mount(root, ctx) {
     ];
   }
 
+  // keyOf is everything message() draws from, so an equal key is an equal
+  // node. The unread and target classes, New and the receipts are set outside it.
+  function keyOf(it, prev, today) {
+    const m = it.message, now = store.hubNow(), a = it.approval && it.approval.approval_id, full = S.full.get(m.message_id);
+    const people = [m.sender, ...(m.recipients || []), it.parent && it.parent.sender, ...(m.reactions || []).flatMap(g => g.peers || [])];
+    return JSON.stringify([{ ...it, receipts: null }, prev && prev.created_at, new Date(m.created_at).toDateString() === today,
+      people.map(id => id && nameOf(id)), kindOf(m.sender), ctx.avatarOf ? ctx.avatarOf(m.sender) : null,
+      full && full.state, a && [S.closed.has(a), S.answered.get(a), S.answering.has(a), S.expired.has(a)],
+      (m.attachments || []).filter(x => x !== it.spill).map(x => {
+        if (!x.blob_id) return thumbLook(x, hostedOf(m.message_id, x.sha256));
+        const v = blobView(x, stateOf(x.blob_id), now);
+        return [v.state, v.label, v.verified];
+      })]);
+  }
+
   // message draws one item; prev is the message before it in the thread, for
-  // the delta beside the timestamp (issue 25).
-  function message(it, prev) {
+  // the delta beside the timestamp (issue 25); e is its entry in kept.
+  function message(it, prev, e) {
     const m = it.message;
     if (it.system) return systemLine(it);
     const delta = prev ? deltaLabel(prev.created_at, m.created_at) : '';
@@ -529,7 +585,7 @@ export function mount(root, ctx) {
     // Images show inline from the thumbnail cache; everything else is a chip.
     const files = (m.attachments || []).filter(a => a !== it.spill).map(a => (a.blob_id ? r2Chip(a, blobView(a, stateOf(a.blob_id), store.hubNow())) : thumbs.render(a, hostedOf(m.message_id, a.sha256))));
     const full = S.full.get(m.message_id), showTxt = m.content && m.content.text && !(full && full.state === 'ok');
-    const cls = 'msg' + (m.message_id === S.replyTo ? ' target' : '') + (m.message_id === S.flash ? ' flash' : '');
+    const cls = 'msg' + (m.message_id === S.flash ? ' flash' : '');
     const el = h('div', { class: cls, id: 'm-' + m.message_id, onanimationend: e => { if (e.animationName === 'flash') { S.flash = ''; e.currentTarget.classList.remove('flash'); } } },
       avatar(m.sender, ctx),
       h('div', {},
@@ -541,18 +597,28 @@ export function mount(root, ctx) {
           delta ? h('span', { class: 'dt', text: delta, title: deltaTitle(prev.created_at, m.created_at) }) : null,
           h('span', { class: 'prio ' + m.priority, text: m.priority }),
           others ? h('span', { class: 'via' }, 'to ', (m.recipients || []).flatMap((r, i) => [i ? ', ' : '', peerLink(r, nameOf(r))])) : null,
-          h('span', { class: 'acts' }, agoLabel(m.created_at), h('button', { type: 'button', text: 'reply', 'data-focus': 'reply', onclick: () => { S.replyTo = m.message_id; render(); comp.querySelector('textarea').focus(); } }))),
+          h('span', { class: 'acts' }, agoLabel(m.created_at, e.agos), h('button', { type: 'button', text: 'reply', 'data-focus': 'reply', onclick: () => { S.replyTo = m.message_id; render(); comp.querySelector('textarea').focus(); } }))),
         it.parent ? replyQuote(it.parent) : null,
         // A spilled preview is clamped to a few lines; Show full text opens it.
         showTxt ? h('div', { class: 'txt' + (it.spill ? ' clamp' : '') }, markdown(m.content.text)) : null,
         it.spill ? spillBlock(m, it.spill) : (m.content && m.content.truncated ? h('span', { class: 'trunc', text: 'Preview only. The hub truncated this text.' }) : null),
-        it.approval ? approvalCard(it.approval) : jobBox(m),
+        it.approval ? approvalCard(it.approval, e.ticks) : jobBox(m),
         files.length ? h('div', { class: 'atts' }, files) : null,
-        R.chipsRow(m),
-        it.receipts.length ? h('div', { class: 'rc' }, it.receipts.map(r => h('span', { class: 'st-' + r.display, title: r.delivery_id + ' · ' + r.state }, h('i'), nameOf(r.recipient) + ' ' + r.display))) : null));
+        R.chipsRow(m)));
     el.querySelectorAll('a.plink').forEach((a, i) => { a.dataset.focus = 'peer-' + i; });
     el.querySelectorAll('button.thumb').forEach(b => { b.dataset.focus = 'thumb-' + b.dataset.sha; });
     return el;
+  }
+
+  // receipts redraws only a message's receipt line: every ack and receipt moves
+  // it, often on the message whose text the operator is reading or selecting.
+  function receipts(e, it) {
+    const k = JSON.stringify(it.receipts.map(r => [r, nameOf(r.recipient)]));
+    if (e.rc === k) return;
+    e.rc = k;
+    const old = e.el.querySelector('.rc');
+    if (old) old.remove();
+    if (it.receipts.length) e.el.lastElementChild.append(h('div', { class: 'rc' }, it.receipts.map(r => h('span', { class: 'st-' + r.display, title: r.delivery_id + ' · ' + r.state }, h('i'), nameOf(r.recipient) + ' ' + r.display))));
   }
 
   const head = h('div', { class: 'thead' }), list = h('div', { class: 'msgs' }), comp = composer();
@@ -587,8 +653,50 @@ export function mount(root, ctx) {
     return null;
   }
 
+  // A moved New is a new node, so arrange() never moves a message around it.
+  let divider = null, dividerAt = null;
   function newDivider() {
-    return h('div', { class: 'newdiv', role: 'separator', 'aria-label': 'New messages' }, h('span', { text: 'New' }));
+    if (dividerAt !== S.divider) {
+      dividerAt = S.divider;
+      divider = h('div', { class: 'newdiv', role: 'separator', 'aria-label': 'New messages' }, h('span', { text: 'New' }));
+    }
+    return divider;
+  }
+
+  // The header's nodes, each replaced only when what it says changes. The
+  // Archive button lives as long as the archived state it acts on, so a redraw
+  // does not disarm it and a change of state does.
+  let h1 = null, h1Key = '', archiveBtn = null, archiveFor = null;
+  const idLine = h('div', { class: 'ids' }), archivedNote = h('p', { class: 'note archived-note' });
+  const say = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  function heading(t) {
+    const name = t ? title(t, me, nameOf) : '', k = JSON.stringify([!!t, !!(t && t.title), name]);
+    if (k !== h1Key) {
+      h1Key = k;
+      h1 = t ? h('h1', { class: t.title ? null : 'un', text: name }) : h('h1', null, idText(threadId));
+    }
+    return h1;
+  }
+  function archiveButton(archived) {
+    if (archiveFor !== archived) {
+      archiveFor = archived;
+      archiveBtn = confirmButton(archived ? 'Unarchive' : 'Archive', archived ? 'Confirm unarchive' : 'Confirm archive', async () => {
+        try { await (archived ? api.unarchiveThread(threadId) : api.archiveThread(threadId)); store.invalidate('threads', tag); }
+        catch (e) { toast(e.message || String(e), true); }
+      });
+    }
+    return archiveBtn;
+  }
+
+  // arrange makes want the parent's children by adding and removing only what
+  // differs: replaceChildren detaches every node, the unchanged ones too.
+  function arrange(parent, want) {
+    const stay = new Set(want);
+    for (const n of [...parent.childNodes]) if (!stay.has(n)) n.remove();
+    let at = parent.firstChild;
+    for (const n of want) {
+      if (n === at) at = at.nextSibling; else parent.insertBefore(n, at);
+    }
   }
 
   // The draft a reply would send now. Text matches send(): empty text is kept
@@ -632,56 +740,80 @@ export function mount(root, ctx) {
     return { ...draft, prio: S.prio };
   }
 
+  // drawn is what the last draw read from the store. The store notifies as a
+  // load starts, lands and ends; news() is false when that changed nothing here.
+  let drawn = [];
+  const sources = () => [history.get(), history.error(), detail.get(), detail.error(), matrix.get(), matrix.error(),
+    ctx.threads.get(), ctx.threads.error(), ctx.peers.get(), history.loading() && !msgs().length];
+  const news = () => sources().some((v, i) => v !== drawn[i]);
+  const redraw = () => { if (news()) render(); };
+
   function render() {
     if (gone) return;
+    drawn = sources();
     const t = thread(), all = msgs(), d = detail.get();
     const dead = !history.get() && history.error() && history.error().code === 'unknown_thread';
     comp.hidden = !!dead;
-    const headHadFocus = head.contains(document.activeElement) && document.activeElement === readBtn;
-    head.replaceChildren(t ? h('h1', { class: t.title ? null : 'un', text: title(t, me, nameOf) }) : h('h1', null, idText(threadId)),
-      h('div', { class: 'ids', text: threadId + (t ? ' · ' + plural(t.message_count, 'message') : '') }));
+    say(idLine, threadId + (t ? ' · ' + plural(t.message_count, 'message') : ''));
+    const heads = [heading(t), idLine];
     // Offered while this thread has unread for the operator (the inbox
     // head's count, which the sidebar shows too) or while a run is going.
     const ib = ctx.inboxHead && ctx.inboxHead.get();
     const left = ib && ib.unread_by_thread ? ib.unread_by_thread[threadId] || 0 : 0;
-    if (left > 0 || readBusy) {
-      head.append(readBtn);
-      if (headHadFocus) readBtn.focus({ preventScroll: true });
-    }
+    if (left > 0 || readBusy) heads.push(readBtn);
+    const archiveFocused = !!archiveBtn && document.activeElement === archiveBtn;
     if (d?.row && api.archiveThread) {
-      const archived = !!d.row.archived_at;
-      head.append(confirmButton(archived ? 'Unarchive' : 'Archive', archived ? 'Confirm unarchive' : 'Confirm archive', async () => {
-        try { await (archived ? api.unarchiveThread(threadId) : api.archiveThread(threadId)); store.invalidate('threads', tag); }
-        catch (e) { toast(e.message || String(e), true); }
-      }));
-      if (archived) head.append(h('p', { class: 'note archived-note', text: `Archived${d.row.archived_by === 'hub' ? ' automatically' : ''}. Peers can still read and post. A new message reopens this thread.` }));
+      heads.push(archiveButton(!!d.row.archived_at));
+      if (d.row.archived_at) {
+        say(archivedNote, `Archived${d.row.archived_by === 'hub' ? ' automatically' : ''}. Peers can still read and post. A new message reopens this thread.`);
+        heads.push(archivedNote);
+      }
     }
-    ticks = [];
-    agos = [];
+    arrange(head, heads);
+    if (archiveFocused && document.activeElement !== archiveBtn) archiveBtn.focus({ preventScroll: true });
     // Unread needs my deliveries (the matrix); if it fails, history shows
     // and the view is placed once it loads.
     const ready = !!history.get() && !!matrix.get();
     const openAt = ready ? place(all, d) : null;
-    if (io) io.disconnect(); // the old nodes are going; watch() takes the new ones
     if (history.error() && !history.get()) {
+      kept = new Map();
       list.replaceChildren(h('div', { class: 'empty error' }, h('b', { text: 'Thread unavailable' }), history.error().message,
         h('div', null, h('a', { href: '#inbox', text: 'Back to the inbox' }))));
     } else if ((history.loading() && !all.length) || (!opened && !history.error() && !matrix.error())) {
       // The first draw waits for unread, to open there, not jump from the bottom.
+      kept = new Map();
       list.replaceChildren(h('div', { class: 'loading', text: 'Loading thread…' }));
     } else {
-      // A rebuild replaces every node. Reactions own their data-rx focus;
+      // Rebuilding a message drops its focus. Reactions own their data-rx focus;
       // other message controls keep their key without moving the viewport.
       const f = document.activeElement, keep = f && list.contains(f) && !f.closest('[data-rx]') && f.dataset.focus && f.closest('.msg');
       const key = keep && f.dataset.focus;
       const its = items(all, matrix.get() || null, (d && d.open_approvals) || []);
       const isUnread = new Set(unread.map(u => u.message_id));
-      list.replaceChildren(...its.flatMap((it, i) => {
-        const id = it.message.message_id, el = message(it, i ? its[i - 1].message : null);
-        if (isUnread.has(id) && !reader.seen(id)) el.classList.add('unread');
-        return id === S.divider ? [newDivider(), el] : [el];
-      }));
-      const again = keep && document.getElementById(keep.id);
+      const today = new Date().toDateString(), next = new Map(), scrolled = [];
+      const want = its.flatMap((it, i) => {
+        const id = it.message.message_id, prev = i ? its[i - 1].message : null, k = keyOf(it, prev, today);
+        let e = kept.get(id);
+        if (!e || e.key !== k) {
+          const old = e && e.el.querySelector('.full');
+          e = { key: k, ticks: [], agos: [] };
+          e.el = message(it, prev, e);
+          if (old && old.scrollTop) scrolled.push([e.el.querySelector('.full'), old.scrollTop]);
+        } else if (!R.picker.hidden) {
+          // A new react button pins the open picker to where the row is now.
+          const b = e.el.querySelector('.rx-btn[aria-expanded="true"]');
+          if (b) b.replaceWith(R.button(it.message));
+        }
+        next.set(id, e);
+        receipts(e, it);
+        e.el.classList.toggle('unread', isUnread.has(id) && !reader.seen(id));
+        if (!it.system) e.el.classList.toggle('target', id === S.replyTo);
+        return id === S.divider ? [newDivider(), e.el] : [e.el];
+      });
+      kept = next;
+      arrange(list, want);
+      for (const [el, top] of scrolled) if (el) el.scrollTop = top;
+      const again = keep && !f.isConnected && document.getElementById(keep.id);
       const control = again && [...again.querySelectorAll('[data-focus]')].find(el => el.dataset.focus === key);
       if (control && !control.matches(':disabled')) control.focus({ preventScroll: true });
       if (io) watch(); else observe();
@@ -719,6 +851,7 @@ export function mount(root, ctx) {
   // explicit dismissal ('') survives reloads as well as renders.
   let loaded;
   const onHistory = () => {
+    if (history.get() === loaded && !news()) return;
     if (history.get() !== loaded) {
       loaded = history.get();
       const list = msgs();
@@ -739,7 +872,7 @@ export function mount(root, ctx) {
   window.addEventListener('focus', onActive);
   window.addEventListener('blur', onActive);
   const timer = setInterval(tick, 1000);
-  const off = [history.subscribe(onHistory), detail.subscribe(render), matrix.subscribe(render), ctx.threads.subscribe(render), ctx.peers.subscribe(render)];
+  const off = [history.subscribe(onHistory), detail.subscribe(redraw), matrix.subscribe(redraw), ctx.threads.subscribe(redraw), ctx.peers.subscribe(redraw)];
   // The inbox head's per-thread count shows or hides Mark thread read.
   let readShown = null;
   if (ctx.inboxHead) off.push(ctx.inboxHead.subscribe(() => {

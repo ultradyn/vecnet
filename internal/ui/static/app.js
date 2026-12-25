@@ -1,8 +1,9 @@
 // vecnet operator UI shell: sign-in, nav, routing. Screens are modules that
 // export mount(root, ctx) and return an unmount function. Beyond the plan's
-// list, ctx carries threadId on a thread route and the session's shared
-// `peers`, `threads` and `inboxHead` resources, so a screen need not refetch
-// them. The sidebar's thread lists are the shell's own (see renderNav).
+// list, ctx carries threadId and threadDetail (the detail behind the tab's
+// title) on a thread route, and the session's shared `peers`, `threads` and
+// `inboxHead` resources, so a screen need not refetch them. The sidebar's
+// thread lists are the shell's own (see renderNav).
 // The operator secret stays in localStorage and travels only in
 // Authorization (PROTOCOL §2).
 import { activityAction } from './activity-model.js';
@@ -29,7 +30,7 @@ import * as presence from './presence.js';
 import { createSearchBox, renderResults } from './search.js';
 import * as settings from './settings.js';
 import { OTHER_PAGE, nextLimit, otherThreads, yourThreads, disclosureOpen, saveDisclosure } from './sidebar-model.js';
-import { createStore } from './store.js';
+import { createStore, DELIVERY_STATE } from './store.js';
 import * as threadAside from './thread-aside.js';
 import * as thread from './thread.js';
 
@@ -112,7 +113,7 @@ function renderNav(s, route) {
   if (s.ctx && id !== s.titleId) {
     s.titleOff();
     s.titleId = id;
-    s.titleThread = id ? s.store.resource('thread:' + id, () => s.ctx.api.thread(id)) : null;
+    s.titleThread = id ? s.store.resource('thread:' + id, () => s.ctx.api.thread(id), { ignore: DELIVERY_STATE }) : null;
     s.titleOff = s.titleThread ? s.titleThread.subscribe(() => { if (session === s) renderNav(s, parseRoute(location.hash)); }) : () => {};
   }
   const detail = s.titleThread && s.titleThread.get();
@@ -253,7 +254,7 @@ function renderRoute(s) {
   const key = routeKey(route), changed = !!s.mounted && key !== s.mounted;
   if (key !== s.mounted) {
     s.unmount();
-    const entry = SCREENS[route.view], ctx = { ...s.ctx, query: route.query, threadId: route.view === 'thread' ? route.id : undefined, peerId: route.view === 'peer' ? route.id : undefined };
+    const entry = SCREENS[route.view], ctx = { ...s.ctx, query: route.query, threadId: route.view === 'thread' ? route.id : undefined, threadDetail: route.view === 'thread' ? s.titleThread : undefined, peerId: route.view === 'peer' ? route.id : undefined };
     $('view').replaceChildren();
     $('aside').replaceChildren();
     const offView = entry.screen.mount($('view'), ctx);

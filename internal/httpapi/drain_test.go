@@ -256,7 +256,7 @@ func TestRestartKeepsGenerationAcrossReset(t *testing.T) {
 				case "activity_setup":
 					s.opActivity(w, r)
 				case "long_poll":
-					s.longPoll(w, r, "", nil, eventlog.Head, nil, 25*time.Second, alive)
+					s.longPoll(w, r, "", nil, eventlog.Head, nil, pollOptions{wait: 25 * time.Second, limit: eventsReadLimit}, alive)
 				default:
 					s.streamSSE(w, r, "", nil, eventlog.Head, nil, alive)
 				}
@@ -310,7 +310,7 @@ func TestLongPollRestartField(t *testing.T) {
 	}
 	go func() {
 		defer close(finished)
-		s.longPoll(w, r, "poll-owner", nil, cur, nil, 25*time.Second, alive)
+		s.longPoll(w, r, "poll-owner", nil, cur, nil, pollOptions{wait: 25 * time.Second, limit: eventsReadLimit}, alive)
 	}()
 	select {
 	case <-registered:
@@ -384,7 +384,7 @@ func TestLongPollRestartOverridesRereadEvents(t *testing.T) {
 			}
 			go func() {
 				defer close(finished)
-				s.longPoll(w, r, "poll-principal", owners, cur, first, 25*time.Second, alive)
+				s.longPoll(w, r, "poll-principal", owners, cur, first, pollOptions{wait: 25 * time.Second, limit: eventsReadLimit}, alive)
 			}()
 			select {
 			case <-registered:
