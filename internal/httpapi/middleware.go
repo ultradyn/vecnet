@@ -62,11 +62,14 @@ func limitBody(next http.Handler) http.Handler {
 // /v1/ingress/*, /v1/blobs/{sha} carrying ?t=, /ui/*, GET/HEAD /favicon.ico, and the OAuth endpoints
 // (/oauth/*, /.well-known/oauth-*), which a client reaches before it has a
 // token. /mcp also skips it because mcpserver authenticates every request
-// itself (bearer or OAuth, with its own 401 WWW-Authenticate).
+// itself (bearer or OAuth, with its own 401 WWW-Authenticate), and so do the
+// two POST /v1/hosts/ handlers, with the invite and the host credential.
 func isPublic(r *http.Request) bool {
 	p := r.URL.Path
 	switch {
 	case p == "/healthz", p == "/v1/enrol", p == "/mcp", p == "/v1/hub/identity":
+		return true
+	case r.Method == http.MethodPost && (p == "/v1/hosts/enrol" || p == "/v1/hosts/report"):
 		return true
 	case p == "/favicon.ico" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		return true

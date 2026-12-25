@@ -246,7 +246,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const outbox = createOutbox({ ledger, hub, clock, log });
     const jobs = createJobReporter({ ledger, outbox });
     const home = (userHome(o.env ?? process.env) ?? homedir());
-    const bridge = createParentBridge({ ledger, outbox, clock, log, cfg, self, home, dir, route: (p, job) => routeApproval(p, job, dir, cfg, home) });
+    const bridge = createParentBridge({ ledger, outbox, clock, log, cfg, self, home, dir, route: (p, job, requested) => routeApproval(p, job, dir, cfg, home, requested) });
 
     const lanes = new Map<string, SessionLane>();
     const parkable = new Map<string, boolean>();

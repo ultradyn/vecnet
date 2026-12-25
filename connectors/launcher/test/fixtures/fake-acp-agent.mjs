@@ -45,7 +45,8 @@ function permission(id) {
   const request = ++permissionId; permissions.set(request, id);
   send({ id: request, method: 'session/request_permission', params: { sessionId,
     toolCall: { toolCallId: 'edit-1', title: 'Change a file', name: 'write_file', kind: 'edit', locations: [{ path: '/outside/file' }], rawInput: { command: 'touch /outside/file' } },
-    options: scenario === 'unknown-option' ? [{ optionId: 'future', name: 'Future', kind: 'future_kind' }] :
+    options: scenario === 'long-label' ? [{ optionId: 'yes', name: "Yes, and don't ask again for npm run typecheck and npm run lint commands", kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] :
+      scenario === 'unknown-option' ? [{ optionId: 'future', name: 'Future', kind: 'future_kind' }] :
       [{ optionId: 'yes', name: 'Allow once', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] } });
 }
 const lines = createInterface({ input: process.stdin });
@@ -115,7 +116,7 @@ lines.on('line', line => {
     }
     if (scenario.startsWith('reuse-')) { reusedPermission(m.id); return; }
     if (scenario === 'hold' || scenario === 'hold-after-first' && prompts > 1) return;
-    if (scenario === 'permission' || scenario === 'unknown-option') { permission(m.id); return; }
+    if (scenario === 'permission' || scenario === 'unknown-option' || scenario === 'long-label') { permission(m.id); return; }
     reply(m.id);
     if (scenario === 'mode-change-idle') setTimeout(() => update({ sessionUpdate: 'current_mode_update', currentModeId: 'bypassPermissions' }), 5);
   } else if (m.method === 'session/cancel') {

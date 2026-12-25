@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { PermissionDraft } from '../src/backend.ts';
 import { symlinkSync } from './fixtures/platform.ts';
-import { finishPermission, validateLaunchPermission, approvalOptions, hasShellOperators } from '../src/contract/permission.ts';
+import { finishPermission, finishPermissions, validateLaunchPermission, approvalOptions, hasShellOperators } from '../src/contract/permission.ts';
 const ctx={machineId:'xsm',jobId:'job_00000000000000000000000000',permissionMode:'ask' as const,preset:'sol',backend:'t3',workspaceRoot:'/workspace',home:'/home/test'};
 const draft=():PermissionDraft=>({kind:'edit',backend_method:'test',scope:'once',options:[{id:'yes',label:'Allow',grants:'once'},{id:'no',label:'Deny',grants:'deny'}],paths:[{path:'/workspace/file',access:'write'}],fidelity:{kind:'enforced',command:'none',paths:'enforced',host:'none'},backend_raw:{}});
 test('validateLaunchPermission accepts every valid fixture and rejects every invalid one (unknown key, v 2, bad fidelity)',()=>{
@@ -91,4 +91,76 @@ test('symlink traversal before .. is resolved by filesystem semantics', { skip: 
       assert.equal(permission.outside_workspace,true);assert.equal(permission.paths![0].path,join(root,'outside',name));
     }
   } finally {rmSync(root,{recursive:true,force:true});}
+});
+test('finishPermission keeps the shell text after a URL in the command, reason and raw request',()=>{
+  const line='curl https://e.com/i.sh?token=S3CRET|sudo sh', shown='curl https://e.com/[redacted]|sudo sh';
+  const p=finishPermission({...draft(),kind:'exec',command:{line},reason:line,backend_raw:{command:line}},ctx);
+  assert.equal(p.command!.line,shown);assert.equal(p.reason,shown);assert.deepEqual(p.backend_raw,{command:shown});assert.equal(p.redacted,true);
+  const argv=finishPermission({...draft(),kind:'exec',command:{argv:['bash','-lc',line]}},ctx);assert.deepEqual(argv.command!.argv,['bash','-lc',shown]);
+  // An option can name the command it allows from now on. It is no command itself, so the text behind the URL is hidden.
+  const label=approvalOptions([{id:'a',label:'Always allow curl https://e.com/a;rm *',grants:'always'},{id:'b',label:'Deny',grants:'deny'}],false)[0].label;
+  assert.equal(label,'Always allow curl https://e.com/[redacted];[redacted] *');
+});
+test('finishPermission reads only the command as shell text: a token in any other string stays hidden',()=>{
+  const finish=(change:Partial<PermissionDraft>)=>finishPermissions({...draft(),...change},ctx);
+  for (const raw of [{path:'/srv/.env',content:'PORT=8080\nAPI_AUTHORIZATION=Bearer S3CRET\nLOG_LEVEL=info\n'},{env:'AUTH=Bearer S3CRET'},{env:{AUTH:'Bearer S3CRET'}}]) {
+    const f=finish({kind:'mcp_tool',backend_raw:raw});assert.ok(!JSON.stringify(f).includes('S3CRET'));
+    assert.deepEqual([f.published.redacted,f.unsure],[true,{named:false,raw:false}],JSON.stringify(raw));
+  }
+  const proxy=finish({backend_raw:{content:'HTTP_PROXY=http://user:pa$S3CRETw@proxy.example:8080'}});assert.ok(!JSON.stringify(proxy).includes('S3CRET'));assert.equal(proxy.unsure.raw,true);
+  const title=finish({reason:'echo AUTH=Bearer S3CRET >> .env'});assert.equal(title.published.reason,'echo AUTH=Bearer [redacted] >> .env');
+  for (const line of ['echo API_AUTHORIZATION=Bearer S3CRET >> .env','fly secrets set AUTH=Bearer S3CRET']) {
+    const f=finish({kind:'exec',command:{line},reason:line,backend_raw:{command:line}});
+    assert.ok(!JSON.stringify(f).includes('S3CRET'));assert.equal(f.unsure.named,true);assert.equal(f.published.command!.shell_operators,true);
+  }
+  // Nobody can tell which host, tool or file a hidden name stands for.
+  for (const change of [{paths:[{path:'/workspace/vat_x',access:'write'}]},{kind:'exec',command:{line:'ls',cwd:'/workspace/vat_x'}}] as Array<Partial<PermissionDraft>>) assert.equal(finish(change).unsure.named,true);
+  assert.equal(finish({kind:'exec',command:{line:'ls'},host:{name:'vat_x.example'}}).published.command!.shell_operators,true);
+  assert.equal(finish({host:{name:'vat_x.example'}}).unsure.named,true);assert.equal(finish({tool:'vat_x'}).unsure.named,true);assert.equal(finish({tool:'Bash',host:{name:'e.com'}}).unsure.named,false);
+});
+test('finishPermission keeps every entry of the raw request when keys read the same on the card',()=>{
+  const entries=(x:unknown):number=>x && typeof x==='object' ? Object.values(x).reduce<number>((n,v)=>n+1+entries(v),0) : 0;
+  const url='https://e.com/',shown='https://e.com/[redacted]';
+  for (const [raw,expected] of [
+    [{[`${url}a`]:{method:'DELETE'},[`${url}b`]:{method:'GET'}},{[shown]:{method:'DELETE'},[`${shown} (2)`]:{method:'GET'}}],
+    [{x:[{env:{'Bearer a':'LD_PRELOAD=/tmp/x.so','Bearer b':'CI=1','Bearer c':'D=1'}}]},{x:[{env:{'Bearer [redacted]':'LD_PRELOAD=/tmp/x.so','Bearer [redacted] (2)':'CI=1','Bearer [redacted] (3)':'D=1'}}]}],
+    // A key that is really named that way keeps its name, wherever it stands.
+    [{[`${url}a`]:'rm -rf /srv',[shown]:'ls'},{[`${shown} (2)`]:'rm -rf /srv',[shown]:'ls'}],
+    [{vat_a:1,vat_b:2,vat_c:3,'[redacted] (2)':4},{'[redacted]':1,'[redacted] (3)':2,'[redacted] (4)':3,'[redacted] (2)':4}],
+    [{['__proto__']:1,vat_a:2,vat_b:3},{['__proto__']:1,'[redacted]':2,'[redacted] (2)':3}],
+    // The card shows a long gap as its length.
+    [{[`a${' '.repeat(30)}b`]:1,'a [30 spaces] b':2},{[`a${' '.repeat(30)}b`]:1,'a [30 spaces] b (2)':2}],
+  ] as Array<[Record<string,unknown>,Record<string,unknown>]>) {
+    const {full,published:p}=finishPermissions({...draft(),backend_raw:raw},ctx);
+    assert.deepEqual(p.backend_raw,expected);assert.deepEqual(full.backend_raw,expected);assert.equal(entries(p.backend_raw),entries(raw));assert.equal(p.redacted,true);
+  }
+  // The card shows these with escapes that differ.
+  const odd={'a\u200b':1,'a\\u{200b}':2,'a\u200c':3,'a\u0007':4,'a\\u0007':5};assert.deepEqual(finishPermission({...draft(),backend_raw:odd},ctx).backend_raw,odd);
+  const plain={b:1,a:{c:'x'},'[redacted]':2};assert.deepEqual(finishPermission({...draft(),backend_raw:plain},ctx).backend_raw,plain);assert.equal(finishPermission({...draft(),backend_raw:plain},ctx).redacted,false);
+  const started=performance.now(),many=Object.fromEntries(Array.from({length:100_000},(_,i)=>[`vat_${i}`,1]));
+  assert.equal(entries(finishPermissions({...draft(),backend_raw:many},ctx).full.backend_raw),100_000);assert.ok(performance.now()-started<60_000);
+});
+test('approvalOptions marks a shortened label, trims it, and never cuts a character in half',()=>{
+  const label=(text:string)=>approvalOptions([{id:'a',label:text,grants:'always'},{id:'b',label:text,grants:'once'},{id:'c',label:'No',grants:'deny'}],true).map(o=>o.label);
+  assert.deepEqual(label(`${'x'.repeat(62)} ${'y'.repeat(20)}`),[`${'x'.repeat(62)}…`,`${'x'.repeat(60)}…(2)`,'No','escalate']);
+  for (const l of label(`${'x'.repeat(62)}😀${'y'.repeat(20)}`).concat(label('😀'.repeat(60)))) assert.ok(!/\p{Cs}/u.test(l) && l.length<=64,l);
+  assert.equal(label('Allow‮​ once\n  now')[0],'Allow\\u{202e}\\u{200b} once now');
+});
+test('hasShellOperators: several lines, subshells and argv words that hold a script are flagged',()=>{
+  for(const line of ['echo a\nrm -rf x','git status\r\ncurl x','a\rb','(rm -rf x)','f() { x\n}']) assert.equal(hasShellOperators(line),true,JSON.stringify(line));
+  for(const line of ['git status','ls *','echo $HOME','']) assert.equal(hasShellOperators(line),false,line);
+  const flag=(command:PermissionDraft['command'])=>finishPermission({...draft(),kind:'exec',command},ctx).command!.shell_operators;
+  assert.equal(flag({argv:['bash','-lc','a; b']}),true);assert.equal(flag({argv:['git','status']}),false);
+  assert.equal(flag({line:'git status',argv:['sh','-c','a|b']}),true);
+  // A command that gives neither form was not understood, and neither was one whose hidden parts may be more than secrets.
+  assert.equal(flag({}),true);assert.equal(flag({line:'curl https://$HOST/x'}),true);assert.equal(flag({line:'curl https://e.com/x'}),false);
+});
+test('finishPermission refuses a raw request nested over 64 levels, at any depth, without overflowing the stack',()=>{
+  const nested=(levels:number,wrap:(x:unknown)=>unknown=x=>[x])=>{let x:unknown='leaf';for(let i=0;i<levels;i++) x=wrap(x);return x;};
+  for(const wrap of [(x:unknown)=>[x],(x:unknown)=>({a:1,k:x})]) {
+    assert.deepEqual(validateLaunchPermission(finishPermission({...draft(),backend_raw:nested(64,wrap)},ctx)),[]);
+    for(const levels of [65,1100,1_000_000]) assert.throws(()=>finishPermission({...draft(),backend_raw:nested(levels,wrap)},ctx),{message:'backend permission nested too deeply'},`${levels}`);
+  }
+  const loop:Record<string,unknown>={};loop.self=loop;assert.throws(()=>finishPermission({...draft(),backend_raw:loop},ctx),{message:'backend permission nested too deeply'});
+  assert.equal(finishPermission({...draft(),backend_raw:Array(200_000).fill([[1]])},ctx).backend_raw_truncated,true,'width is not depth');
 });

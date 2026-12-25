@@ -1,0 +1,23 @@
+/* Hosts (#hosts): the dashboard's tables (it reuses .dash), one per machine. */
+body[data-route=hosts] .va .col{max-width:1120px}
+.hosts-head{display:flex;align-items:start;justify-content:space-between;gap:16px}
+.hosts-head .btn{flex:none}
+.hosts .empty{margin-top:14px}
+.inv h2+.inv-warn{margin-top:10px}
+.host-sec h2{margin-bottom:4px;overflow-wrap:anywhere}
+.host-sec .host-status{margin:0 0 8px;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.host-status .pd{display:inline-block;margin-right:6px}
+.host-table{overflow-x:auto;overscroll-behavior-x:contain}
+.host-table table{min-width:760px}
+/* What a machine reports may be long: it breaks inside a word rather than push
+   the other columns away. The widths keep usual names whole. */
+.host-table td{min-width:88px;overflow-wrap:anywhere}
+.host-table td:is(:nth-child(2),:nth-child(4)){min-width:220px}
+.host-table td:last-child{white-space:nowrap}
+.host-title{display:block;margin-top:2px;font-size:12.5px;color:var(--muted)}
+/* Children sit under their parent, one step in for each level. */
+.host-up{color:var(--dim)}
+.host-d1 td:nth-child(2){padding-left:18px}
+.host-d2 td:nth-child(2){padding-left:36px}
+.host-d3 td:nth-child(2){padding-left:54px}
+.host-d4 td:nth-child(2){padding-left:72px}

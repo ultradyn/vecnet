@@ -305,7 +305,8 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 	const before = "[profiles.other]\nhub = \"http://hub\"\nsecret = \"kept\"\n"
 	const added = before + "[profiles.added]\nhub = \"http://hub\"\nsecret = \"by hand\"\n"
-	for name, edited := range map[string]string{"readable": added, "damaged": "[profiles.other\n"} {
+	const taken = added + "[profiles.p]\nhub = \"http://hub\"\nsecret = \"another\"\n"
+	for name, edited := range map[string]string{"readable": added, "damaged": "[profiles.other\n", "same profile": taken} {
 		t.Run(name, func(t *testing.T) {
 			path, env := pinTestEnv(t, before)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -335,6 +336,9 @@ func TestEnrolKeepsEditMadeWhileWaiting(t *testing.T) {
 			if len(kept) != 1 || string(pinRead(t, kept[0])) != edited || !strings.Contains(errs, kept[0]) {
 				t.Fatalf("the edit is gone: kept %q, stderr %q", kept, errs)
 			}
+			if name == "same profile" && (cfg.Profiles["added"].Secret != "by hand" || !strings.Contains(errs, "another credential in profile p")) {
+				t.Fatalf("the edit is gone: %+v, stderr %q", cfg.Profiles, errs)
+			}
 		})
 	}
 }
@@ -350,7 +354,8 @@ func TestEnrolMeetsHalfSavedConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"})
+		aside, _, _, err = saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"}, "")
+		return aside, err
 	}
 	onRewrite := func(t *testing.T, fn func()) {
 		saved := enrolRewritten

@@ -1,9 +1,10 @@
 // vecnet operator UI shell: sign-in, nav, routing. Screens are modules that
 // export mount(root, ctx) and return an unmount function. Beyond the plan's
 // list, ctx carries threadId and threadDetail (the detail behind the tab's
-// title) on a thread route, and the session's shared `peers`, `threads` and
-// `inboxHead` resources, so a screen need not refetch them. The sidebar's
-// thread lists are the shell's own (see renderNav).
+// title) on a thread route, `tab` (whether the page is hidden), and the
+// session's shared `peers`, `threads` and `inboxHead` resources, so a screen
+// need not refetch them. The sidebar's thread lists are the shell's own (see
+// renderNav).
 // The operator secret stays in localStorage and travels only in
 // Authorization (PROTOCOL §2).
 import { activityAction } from './activity-model.js';
@@ -19,6 +20,7 @@ import * as dash from './dash.js';
 import * as threadsBrowse from './threads.js';
 import { h, peerLink, toast } from './dom.js';
 import { clean, short, title } from './format.js';
+import * as hosts from './hosts.js';
 import * as inbox from './inbox.js';
 import { addAgentPrefill } from './invite-model.js';
 import { closeInvite, openInvite } from './invite.js';
@@ -46,6 +48,7 @@ const SCREENS = {
   thread: { screen: thread, aside: threadAside.mountAside },
   dash: { screen: dash },
   peers: { screen: { mount: (root, ctx) => dash.mount(root, { ...ctx, peerBrowse: true }) } },
+  hosts: { screen: hosts },
   threads: { screen: threadsBrowse },
   peer: { screen: peer },
   new: { screen: compose },
@@ -70,6 +73,7 @@ function parseRoute(hash) {
   const browse = hash.match(/^#(threads|peers)(?:\?(.*))?$/);
   if (browse) return { name: browse[1], view: browse[1], query: new URLSearchParams(browse[2] || '') };
   if (hash === '#dash') return { name: 'dash', view: 'dash' };
+  if (hash === '#hosts') return { name: 'hosts', view: 'hosts' };
   if (hash === '#new') return { name: 'new', view: 'new' };
   if (hash === '#settings') return { name: 'settings', view: 'settings' };
   const p = hash.match(/^#peer\/([A-Za-z0-9_]+)$/);
@@ -139,10 +143,10 @@ function renderNav(s, route) {
   const named = ((s.peers.get() || {}).peers || []).find(p => p.peer_id === route.id);
   const label = route.view === 'thread' ? title((detail && detail.row && detail.row.thread) || threads.find(t => t.thread_id === id), s.me, s.nameOf) || 'Thread'
     : route.view === 'peer' ? (named && named.name) || 'Peer'
-    : ({ inbox: 'Inbox', new: 'New message', dash: 'Dashboard', peers: 'Peers', threads: 'Threads', settings: 'Settings' })[route.view];
+    : ({ inbox: 'Inbox', new: 'New message', dash: 'Dashboard', peers: 'Peers', hosts: 'Hosts', threads: 'Threads', settings: 'Settings' })[route.view];
   const tabTitle = (unread > 0 ? '(' + unread + ') ' : '') + clean(label) + ' · vecnet';
   if (document.title !== tabTitle) document.title = tabTitle;
-  for (const n of ['inbox', 'new', 'dash', 'threads', 'peers', 'settings']) {
+  for (const n of ['inbox', 'new', 'dash', 'threads', 'peers', 'hosts', 'settings']) {
     const a = $('nav-' + n), on = route.name === n;
     a.className = on ? 'on' : '';
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -375,7 +379,7 @@ function start(secret) {
     if (!op) return;
     s.me = op.peer_id;
     s.ctx = {
-      api, store, activity, me: s.me, nameOf, kindOf, avatars, avatarOf, peers, threads, inboxHead, toast, appearance,
+      api, store, activity, tab, me: s.me, nameOf, kindOf, avatars, avatarOf, peers, threads, inboxHead, toast, appearance,
       nav: hash => { location.hash = hash; },
       replaceRoute: hash => { history.replaceState(null, '', hash); s.shownHash = hash; s.mounted = routeKey(parseRoute(hash)); },
       setLeaveGuard: fn => { s.leaveGuard = fn || null; },

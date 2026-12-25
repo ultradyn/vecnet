@@ -191,6 +191,10 @@ func classify(r *http.Request) throttleKind {
 		return throttleEach
 	case p == "/v1/enrol", p == "/oauth/register", p == "/oauth/authorize", p == "/oauth/token":
 		return throttleEach
+	case r.Method == http.MethodPost && p == "/v1/hosts/enrol":
+		return throttleEach
+	case r.Method == http.MethodPost && p == "/v1/hosts/report":
+		return throttleFailure
 	case strings.HasPrefix(p, "/v1/ingress/"), p == "/mcp",
 		strings.HasPrefix(p, "/v1/blobs/") && r.URL.Query().Has("t"):
 		return throttleFailure
@@ -200,12 +204,12 @@ func classify(r *http.Request) throttleKind {
 
 // throttle applies l to the public routes (PROTOCOL §20.2):
 //   - identity metadata is free; a challenge costs one token per request;
-//   - enrolment and the OAuth endpoints that do work (register, authorize,
-//     token) cost one token per request;
-//   - ingress, tokened blob reads and /mcp cost one per failure (401, and for
-//     ingress and blobs also 403 and 404), and are refused while the client
-//     has none left, except /mcp requests carrying a credential, which may be
-//     good.
+//   - enrolment, of a peer or a host, and the OAuth endpoints that do work
+//     (register, authorize, token) cost one token per request;
+//   - ingress, tokened blob reads, host reports and /mcp cost one per failure
+//     (401, and for ingress and blobs also 403 and 404), and are refused while
+//     the client has none left, except /mcp requests and host reports carrying
+//     a credential, which may be good.
 //
 // Every other path is left to authenticate, which charges failed bearers.
 func throttle(l *Limiter, trustFly bool, next http.Handler) http.Handler {
@@ -227,7 +231,7 @@ func throttle(l *Limiter, trustFly bool, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		credentialed := r.URL.Path == "/mcp" && r.Header.Get("Authorization") != ""
+		credentialed := (r.URL.Path == "/mcp" || r.URL.Path == "/v1/hosts/report") && r.Header.Get("Authorization") != ""
 		if !credentialed {
 			if ok, wait := l.Check(key); !ok {
 				tooMany(w, wait)
