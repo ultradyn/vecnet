@@ -445,6 +445,20 @@ test('one wake whose own turn hits a limit gets one more turn, at the reset', { 
   assert.equal(starts(h), 2); assert.equal(carried(h).length, 1, 'the message goes out once'); assert.equal(new Set(ids(h)).size, 2); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+for (const [hours, told] of [[23, true], [30, false]] as const) test(`one wake and a limit that resets in ${hours} hours: ${told ? 'a' : 'no'} next try`, { skip }, async t => {
+  const h = await harness(t), reset = inHours(h, hours); await wokenThenFails(h, 'usageLimitExceeded', { primary: window(100, reset) });
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? reset : undefined));
+  // The new watch announces the earlier message again, because nobody has acked it.
+  await h.restart(); assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? reset : undefined), 'after a restart');
+  if (told) { await startsAt(h, reset, 'the turn at the reset'); asks(h); return; }
+  await h.tick(reset + hour - h.clock.now()); await h.tick(minute); assert.equal(starts(h), 1);
+});
+
+test('a new message goes out at a reset that is more than 24 hours away', { skip }, async t => {
+  const h = await harness(t), reset = inHours(h, 30); await wokenThenFails(h, 'usageLimitExceeded', { primary: window(100, reset) });
+  await queue(h, 'wake_idle'); await startsAt(h, reset, 'the message at the reset'); assert.equal(carried(h).length, 2);
+});
+
 test('one wake whose turns keep failing follows the delays, until one ends well', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded');
   for (const minutes of [1, 5, 15, 30, 60, 60]) { await startsAt(h, later(h, minutes), `turn after ${minutes} minutes`); asks(h); await fail(h, 'serverOverloaded'); }
