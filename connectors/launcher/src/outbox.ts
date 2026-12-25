@@ -36,6 +36,8 @@ function limitsOnlyThisPost(row: OutboxRow, err: HubError): boolean {
   if (typeof d.thread_id === 'string' || typeof d.recipient === 'string' || d.field === 'content.text') return true;
   return d.limit === 'threads_per_hour' && row.kind === 'send' && (row.payload as SendRequest).thread_id === undefined;
 }
+/** A wait in clock time. A clock that stands before its begin was set back, which ends it. */
+interface Wait { from: number; until: number }
 
 export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 'receipt'>; clock: Clock; log: Log }): Outbox {
   const { ledger, hub, clock, log } = deps;
@@ -44,9 +46,11 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
   let running: Promise<void> | undefined;
   let wake: (() => void) | undefined;
   // While the hub takes nothing from this credential, or cannot be reached,
-  // nothing is sent before blockedUntil. It is not stored, so a restart with a
-  // corrected credential sends at once.
-  let blocked = false, blockedUntil = 0;
+  // nothing is sent before the end of `hold`. It is not stored, so a restart
+  // with a corrected credential sends at once.
+  let blocked = false, hold: Wait = { from: 0, until: 0 };
+  const deferredAt = new Map<number, number>();
+  const over = (w: Wait) => clock.now() >= w.until || clock.now() < w.from;
   const limited = new Set<number>(); // Rows whose 429 is already logged.
   const failing = new Map<number, number>(); // Rows that used up a retry cycle, with how many of them ended in a 500.
   const ownFault = (row: OutboxRow) => (failing.get(row.id) ?? 0) >= OWN_FAULT_CYCLES;
@@ -108,9 +112,10 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
       for (const row of rows) {
         const thread = threadOf(row);
         if (held.has(thread)) continue;
-        // Longer than any wait: the clock was set back, or an earlier version stored it.
-        if (row.notBefore <= clock.now() || row.notBefore > clock.now() + LONGEST_WAIT_MS) return { row };
-        held.add(thread); dueAt = Math.min(dueAt ?? Infinity, row.notBefore);
+        const w = { from: deferredAt.get(row.id) ?? row.createdAt, until: row.notBefore };
+        // Longer than any wait: an earlier version stored it, or the clock was set back while the launcher was down.
+        if (over(w) || w.until > clock.now() + LONGEST_WAIT_MS) return { row };
+        held.add(thread); dueAt = Math.min(dueAt ?? Infinity, w.until);
       }
       if (rows.length < limit) return { dueAt };
     }
@@ -122,13 +127,13 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
     return { key: row.key, tag: row.tag, ...(job ? { jobId: job.jobId } : {}) };
   }
   function defer(row: OutboxRow, ms: number, everything: boolean): void {
-    const until = clock.now() + Math.min(ms, LONGEST_WAIT_MS);
-    ledger.deferOutbox(row.id, until);
-    if (everything) blockedUntil = until;
+    const from = clock.now(), until = from + Math.min(ms, LONGEST_WAIT_MS);
+    ledger.deferOutbox(row.id, until); deferredAt.set(row.id, from);
+    if (everything) hold = { from, until };
   }
   function block(err: HubError): void {
     if (!blocked) log.error('outbox blocked', { status: err.status, code: err.code });
-    blocked = true; blockedUntil = clock.now() + BLOCKED_RETRY_MS;
+    blocked = true; hold = { from: clock.now(), until: clock.now() + BLOCKED_RETRY_MS };
   }
   function rateLimited(row: OutboxRow, err: HubError): void {
     const everything = !limitsOnlyThisPost(row, err);
@@ -146,10 +151,10 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
     defer(row, Math.max(own ? 60_000 : 1000, err.retryAfterMs ?? 0), !own);
   }
   /** The hub has given its final answer about a row. */
-  function answered(row: OutboxRow): void { blocked = false; limited.delete(row.id); failing.delete(row.id); }
+  function answered(row: OutboxRow): void { blocked = false; limited.delete(row.id); failing.delete(row.id); deferredAt.delete(row.id); }
   async function drain(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
-      if (blockedUntil > clock.now()) { await wait(blockedUntil - clock.now(), signal); continue; }
+      if (!over(hold)) { await wait(hold.until - clock.now(), signal); continue; }
       const { row, dueAt } = next();
       if (!row) { await wait(dueAt === undefined ? undefined : dueAt - clock.now(), signal); continue; }
       let result: unknown, limit: HubError | undefined;

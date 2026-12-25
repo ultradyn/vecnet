@@ -349,17 +349,27 @@ for (const status of [429, 503]) {
   });
 }
 
-test('outbox: a clock set back by a month during a wait does not arm a timer longer than Node can hold', async t => {
-  const clock = fakeClock(60 * ONE_DAY), l = openLedger(':memory:', clock); t.after(() => l.close());
-  const delays: number[] = [], timer = clock.timer, now = clock.now; let back = 0;
-  clock.now = () => now() - back; clock.timer = (ms, fn) => { delays.push(ms); return timer(ms, fn); };
-  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send() { throw new HubError(401, 'unauthenticated'); }, async receipt() {}}});
-  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a');
-  const stop = new AbortController(), running = o.run(stop.signal); await flush();
-  back = 30 * ONE_DAY; o.kick(); await flush();
-  assert.deepEqual(delays, [60_000, ONE_DAY]);
-  stop.abort(); await running;
-});
+for (const [name, refusal, back] of [
+  ['a 401, by an hour', new HubError(401, 'unauthenticated'), 3_600_000], ['a 401, by 30 days', new HubError(401, 'unauthenticated'), 30 * ONE_DAY],
+  ['a 429 for the credential, by an hour', new HubError(429, 'rate_limited', { limit: 'sends_per_min' }, 30_000), 3_600_000],
+  ['a 429 for the credential, by 30 days', new HubError(429, 'rate_limited', { limit: 'sends_per_min' }, 30_000), 30 * ONE_DAY],
+  ['a 503, by an hour', new HubError(503, 'unavailable', {}, 90_000), 3_600_000], ['a 503, by 30 days', new HubError(503, 'unavailable', {}, 90_000), 30 * ONE_DAY],
+] as const) {
+  test(`outbox: a clock set back during the wait after ${name}, does not make the wait longer`, async t => {
+    const clock = fakeClock(60 * ONE_DAY), l = openLedger(':memory:', clock); t.after(() => l.close());
+    const delays: number[] = [], timer = clock.timer, now = clock.now; let set = 0, broken = true;
+    clock.now = () => now() - set; clock.timer = (ms, fn) => { delays.push(ms); return timer(ms, fn); };
+    const calls: string[] = [];
+    const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send(req) { calls.push(req.idempotency_key); if (broken) throw refusal; return response(); }, async receipt() {}}});
+    o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('send', 'b1', inThread('b1', 'thr_b'), 'job_b');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush();
+    await pass(clock, 5000); broken = false; set = back; calls.length = 0;
+    await pass(clock, 90_000);
+    assert.deepEqual(calls, ['a1', 'b1']); assert.deepEqual(l.pendingOutbox(10, Number.MAX_SAFE_INTEGER), []);
+    assert.deepEqual(delays.filter(ms => ms > ONE_DAY), []);
+    stop.abort(); await running;
+  });
+}
 
 test('outbox: a wait of more than a day that an earlier version stored does not hold its row', async t => {
   const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
