@@ -566,7 +566,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	if v := strings.TrimSpace(a.getenv("VECNET_PROFILE")); v != "" && v != name {
 		return hookResult{}
 	}
-	unlock, e := a.lockLegacyHookRecipient(c)
+	unlock, e := a.lockLegacyHookRecipient(c, lockShared)
 	if e != nil {
 		fmt.Fprintln(a.stderr, "vecnet: hook: automatic delivery refused; see `vecnet codex bindings`")
 		return hookResult{}

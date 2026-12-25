@@ -78,7 +78,7 @@ func (a *app) checkCodexEnrollmentOptOut(config, profile, as string) error {
 	if err := platform.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	unlock, err := lockPath(a.ctx, path+".lock")
+	unlock, err := lockCodexAuthority(a.ctx, path, lockPath)
 	if err != nil {
 		return err
 	}

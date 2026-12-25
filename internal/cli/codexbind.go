@@ -290,7 +290,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
-		unlock, err := lockPath(bindingLockContext, path+".lock")
+		unlock, err := lockCodexAuthority(bindingLockContext, path, lockPath)
 		if err != nil {
 			return err
 		}
