@@ -306,3 +306,110 @@ test('outbox: an unreachable hub still holds every thread, so nothing is asked t
   down = false; clock.advance(1); await flush(); assert.deepEqual(calls, ['a1', 'a1', 'b1']);
   stop.abort(); await running;
 });
+
+/** A launch refused in the thread of another job: its status has no job row in the ledger. */
+function strayStatus(l: ReturnType<typeof openLedger>, jobId: string) {
+  const key = `vl.js.${jobId}.1`;
+  l.enqueue('send', key, { ...inThread(key, 'thr_a'), kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'failed' } }, jobId);
+}
+
+test('outbox: a stale_sequence for a job without a ledger row rejects that row with a line that names the job, and the rest goes out, also after a restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vl-stray-')), path = join(dir, 'ledger.db'), clock = fakeClock(), log = memoryLog();
+  let l = openLedger(path, clock); t.after(() => { l.close(); rmSync(dir, {recursive: true, force: true}); });
+  const calls: string[] = [], rejected: string[] = [];
+  const hub = { async send(req: SendRequest) { calls.push(req.idempotency_key); if (req.job_status) throw new HubError(409, 'stale_sequence', {last_sequence: 1}); return response(); }, async receipt() {} };
+  for (const jobId of ['job_stray', 'job_again']) {
+    strayStatus(l, jobId); l.enqueue('send', `after ${jobId}`, inThread(`after ${jobId}`, 'thr_a'), 'job_a');
+    const o = createOutbox({ledger: l, clock, log, hub}), stop = new AbortController();
+    o.onRejected((row, err) => rejected.push(`${row.key} ${err.code}`));
+    const running = o.run(stop.signal).then(() => undefined, (err: unknown) => err); await flush(); stop.abort();
+    assert.equal(await running, undefined, 'the outbox goes on'); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+    l.close(); l = openLedger(path, clock);
+  }
+  assert.deepEqual(calls, ['vl.js.job_stray.1', 'after job_stray', 'vl.js.job_again.1', 'after job_again']);
+  assert.deepEqual(rejected, ['vl.js.job_stray.1 stale_sequence', 'vl.js.job_again.1 stale_sequence']);
+  assert.deepEqual(log.entries.map(e => [e.msg, e.meta!.tag]), [['outbox rejected', 'job_stray'], ['outbox rejected', 'job_again']]);
+});
+
+const ONE_DAY = 86_400_000;
+for (const status of [429, 503]) {
+  test(`outbox: a ${status} with a Retry-After of 30 days is asked again after a day, on a timer that Node can hold`, async t => {
+    const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    const delays: number[] = [], timer = clock.timer; clock.timer = (ms, fn) => { delays.push(ms); return timer(ms, fn); };
+    const calls: string[] = [];
+    const o = createOutbox({ledger: l, clock, log, hub: {async send(req) { calls.push(req.idempotency_key); if (calls.length === 1) throw new HubError(status, 'busy', {}, 30 * ONE_DAY); return response(); }, async receipt() {}}});
+    o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush();
+    assert.equal(l.pendingOutbox(10, Number.MAX_SAFE_INTEGER)[0].notBefore, 100 + ONE_DAY);
+    assert.deepEqual(delays.filter(ms => ms > 2_147_483_647), []);
+    assert.equal(log.entries.length, 1); assert.equal(log.entries[0].meta!.tag, 'job_a');
+    clock.advance(ONE_DAY - 1); await flush(); assert.equal(calls.length, 1);
+    clock.advance(1); await flush(); assert.equal(calls.length, 2); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+    stop.abort(); await running;
+  });
+}
+
+test('outbox: a clock set back by a month during a wait does not arm a timer longer than Node can hold', async t => {
+  const clock = fakeClock(60 * ONE_DAY), l = openLedger(':memory:', clock); t.after(() => l.close());
+  const delays: number[] = [], timer = clock.timer, now = clock.now; let back = 0;
+  clock.now = () => now() - back; clock.timer = (ms, fn) => { delays.push(ms); return timer(ms, fn); };
+  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send() { throw new HubError(401, 'unauthenticated'); }, async receipt() {}}});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  back = 30 * ONE_DAY; o.kick(); await flush();
+  assert.deepEqual(delays, [60_000, ONE_DAY]);
+  stop.abort(); await running;
+});
+
+test('outbox: a wait of more than a day that an earlier version stored does not hold its row', async t => {
+  const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
+  l.deferOutbox(l.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'), 100 + 30 * ONE_DAY);
+  const hub = limitingHub({}), o = createOutbox({ledger: l, clock, log: memoryLog(), hub});
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  assert.deepEqual(hub.calls, ['a1']); stop.abort(); await running;
+});
+
+/** Sends for `ms` of the clock, in steps small enough for every retry. */
+async function pass(clock: ReturnType<typeof fakeClock>, ms: number) { for (let at = 0; at < ms; at += 1000) { clock.advance(1000); await flush(); } }
+
+test('outbox: a post that always gets a 500 is logged once with its job, and after five retry cycles holds only its own thread, in order', async t => {
+  const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  l.createJob(jobRow('job_b')); admitted(l, 'dly_b', 'thr_job_b');
+  const calls: string[] = []; let broken = true, away = false;
+  const o = createOutbox({ledger: l, clock, log, hub: {
+    async send(req) { calls.push(req.idempotency_key); if (away) throw new HubError(503, 'unavailable'); if (broken && req.idempotency_key === 'a1') throw new HubError(500, 'internal_error'); return response(); },
+    async receipt(req) { calls.push(req.delivery_id); if (broken) throw new HubError(500, 'internal_error'); },
+  }});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('send', 'a2', inThread('a2', 'thr_a'), 'job_a');
+  o.enqueue('send', 'b1', inThread('b1', 'thr_job_b'), 'job_b'); o.enqueue('receipt', 'rb', {delivery_id: 'dly_b', state: 'processed'}, 'ingress');
+  o.enqueue('send', 'c1', inThread('c1', 'thr_c'), 'job_c');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  while (!calls.includes('b1') && clock.now() < 3_600_000) await pass(clock, 1000);
+  assert.equal(calls.filter(k => k === 'a1').length, 40, 'five cycles of eight attempts hold everything');
+  await pass(clock, 600_000);
+  assert.deepEqual(calls.filter(k => k !== 'a1' && k !== 'dly_b'), ['b1', 'c1']);
+  const asked = calls.filter(k => k === 'a1').length; await pass(clock, 600_000);
+  assert.ok(calls.filter(k => k === 'a1').length - asked <= 10, 'asked once a minute');
+  assert.deepEqual(log.entries.map(e => [e.msg, e.meta]), [
+    ['outbox post not taken yet', { status: 500, code: 'internal_error', key: 'a1', tag: 'job_a' }],
+    ['outbox post not taken yet', { status: 500, code: 'internal_error', key: 'rb', tag: 'ingress', jobId: 'job_b' }],
+  ]);
+  away = true; const start = calls.length; await pass(clock, 600_000); away = false;
+  assert.ok(calls.slice(start).filter(k => k === 'a1').length <= 10, 'no more often while the hub is away');
+  broken = false; const before = calls.length; await pass(clock, 61_000);
+  assert.deepEqual(calls.slice(before).sort(), ['a1', 'a2', 'dly_b']);
+  assert.ok(calls.lastIndexOf('a1') < calls.indexOf('a2')); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+  stop.abort(); await running;
+});
+
+test('outbox: a hub that is away (503, no connection) is no fault of the post: it holds every thread for as long as it lasts', async t => {
+  for (const status of [503, 0]) {
+    const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    const calls = new Set<string>();
+    const o = createOutbox({ledger: l, clock, log, hub: {async send(req) { calls.add(req.idempotency_key); throw new HubError(status, 'unavailable'); }, async receipt() {}}});
+    o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('send', 'b1', inThread('b1', 'thr_b'), 'job_b');
+    const stop = new AbortController(), running = o.run(stop.signal); await flush(); await pass(clock, 1_800_000);
+    assert.deepEqual([...calls], ['a1']); assert.equal(log.entries.length, 1);
+    stop.abort(); await running;
+  }
+});
