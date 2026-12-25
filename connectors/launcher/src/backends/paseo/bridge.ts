@@ -50,6 +50,6 @@ export class Bridge {
     try { result = await this.ctx.exec(['git', ...args], { timeoutMs: 90_000, signal }); }
     catch { throw new Error('paseo_git_unreachable'); }
     if (result.code !== 0) throw new Error('paseo_git_failed');
-    return result.stdout.trim();
+    return result.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
   }
 }

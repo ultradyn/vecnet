@@ -229,6 +229,14 @@ for (const what of ['limit', 'abort']) test(`exec gives a good code only with th
   if (what === 'abort') assert.ok(codes.indexOf(0) >= 8 && codes.indexOf(0) <= 12, `good from turn ${codes.indexOf(0)}`);
 });
 
+test('exec ends soon after its limit although a helper writes on in every turn of the loop', async t => {
+  const f = execLab(t), { child, exit } = childLab(t); let code: number | undefined;
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000 }).then(result => { code = result.code; });
+  exit(); f.clock.advance(1000);
+  for (let i = 0; i < 60 && !child.stdout.destroyed; i++) { child.stdout.write('more'); await turn(); }
+  assert.ok(child.stdout.destroyed, 'it waits for the helper'); await running; assert.equal(code, -1);
+});
+
 test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
   const f = execLab(t), { child, exit } = childLab(t), running = f.ctx.exec(['command'], { timeoutMs: 1000 });
   child.stdout.write('answer'); exit();

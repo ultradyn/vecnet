@@ -89,9 +89,9 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
         };
         // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first,
-        // and what an ended command has written is read to its end.
-        const limit = (): void => turns(3, () => { if (settled) return; if (child.exitCode !== null && !drained) limit(); else kill(); });
-        const timer = a.clock.timer(opts.timeoutMs, limit);
+        // and what an ended command has written is read to its end. 30 turns read more than 16 MiB; a helper can write for ever.
+        const limit = (rounds: number): void => turns(3, () => { if (settled) return; if (rounds > 1 && child.exitCode !== null && !drained) limit(rounds - 1); else kill(); });
+        const timer = a.clock.timer(opts.timeoutMs, () => limit(10));
         const abort = () => kill();
         opts.signal?.addEventListener('abort', abort, { once: true });
         function finish(fn: () => void) {

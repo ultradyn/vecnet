@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { definePlugin, hasNestedWorktree, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, userHome } from '../../backend.ts';
+import { definePlugin, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -76,7 +76,7 @@ export default definePlugin<CodexConfig>({
     async function git(args: string[], signal?: AbortSignal): Promise<string> {
       const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
       if (r.code !== 0) throw new Error('Codex workspace git operation failed');
-      return r.stdout.trim();
+      return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
     }
     function ref(o: Owned): SessionRef {
       if (!o.id) throw new Error('Codex launch outcome unknown');
@@ -484,10 +484,10 @@ export default definePlugin<CodexConfig>({
         try { workspace = await realpath(o.workspace); }
         catch { return { removed: false, reason: 'missing_workspace_metadata' }; }
         if (workspace !== o.workspace || await git(['-C', workspace, 'rev-parse', '--show-toplevel']) !== workspace) return { removed: false, reason: 'workspace_mismatch' };
-        if (await git(['-C', workspace, 'status', '--porcelain'])) return { removed: false, reason: 'dirty_workspace' };
         if (await git(['-C', workspace, 'branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
         await git(['-C', o.workspaceMode === 'temp' ? workspace : o.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
-        if (await hasNestedWorktree(workspace)) return { removed: false, reason: 'nested_worktree' };
+        const unsaved = await unsavedWork(git, workspace);
+        if (unsaved) return { removed: false, reason: unsaved };
         if (o.workspaceMode === 'temp') await rm(workspace, { recursive: true });
         else await git(['-C', o.repo, 'worktree', 'remove', '--', workspace]);
         return { removed: true };

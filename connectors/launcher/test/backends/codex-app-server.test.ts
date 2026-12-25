@@ -251,6 +251,24 @@ for (const workspaceMode of ['worktree', 'temp'] as const) test(`cleanup keeps a
   await assert.rejects(stat(workspace), { code: 'ENOENT' });
 });
 
+for (const workspaceMode of ['worktree', 'temp'] as const) test(`cleanup keeps a ${workspaceMode} workspace with work that "git status" does not show`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), temp = workspaceMode === 'temp';
+  if (temp) f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('hidden', { workspaceMode, ...(temp ? { project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}) }), f.hooks);
+  const workspace = String(handle.ref.extra!.workspace), clean = () => backend.cleanupWorkspace!(handle.ref);
+  await writeFile(join(workspace, 'kept.txt'), 'committed\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'agent work');
+  await handle.settle('requested');
+  await f.git('-C', workspace, 'config', 'status.showUntrackedFiles', 'no'); await writeFile(join(workspace, 'new.txt'), 'uncommitted\n');
+  assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
+  assert.deepEqual(await clean(), { removed: false, reason: 'dirty_workspace' });
+  await rm(join(workspace, 'new.txt')); await f.git('-C', workspace, 'update-index', '--assume-unchanged', 'kept.txt'); await writeFile(join(workspace, 'kept.txt'), 'changed\n');
+  assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
+  assert.deepEqual(await clean(), { removed: false, reason: 'files_hidden_from_status' });
+  assert.equal(await readFile(join(workspace, 'kept.txt'), 'utf8'), 'changed\n');
+  await f.git('-C', workspace, 'update-index', '--no-assume-unchanged', 'kept.txt'); await f.git('-C', workspace, 'checkout', '--', 'kept.txt');
+  assert.deepEqual(await clean(), { removed: true });
+});
+
 test('invalid workspace modes and scratch-metadata combinations reject before Git or workspace mutation', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   const choices: [LaunchSpec['workspaceMode'], boolean][] = [

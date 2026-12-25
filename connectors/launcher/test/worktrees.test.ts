@@ -2,10 +2,10 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rename, rm, symlink as link, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink as link, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hasNestedWorktree } from '../src/worktrees.ts';
+import { hasNestedWorktree, unsavedWork } from '../src/worktrees.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 
 // A repository with one job worktree, and the function that a backend would pass.
@@ -94,9 +94,72 @@ test('worktrees that cannot be read are an error, and so are records without the
   await assert.rejects(hasNestedWorktree(join(f.dir, 'missing')), { code: 'ENOENT' });
   await mkdir(join(f.dir, 'plain')); await assert.rejects(hasNestedWorktree(join(f.dir, 'plain')), { code: 'ENOENT' });
   await f.add(join(f.job, 'side'), 'side');
-  for (const damaged of ['', join(f.job, 'si')]) { await writeFile(side, damaged); await assert.rejects(hasNestedWorktree(f.job), /record is damaged/); }
+  for (const damaged of ['', '\0\0\0', join(f.job, 'si')]) {
+    await writeFile(side, damaged); await assert.rejects(hasNestedWorktree(f.job), /record is damaged/);
+    await writeFile(join(f.repo, '.git', 'info', 'exclude'), 'side/\n'); assert.equal(await unsavedWork(f.git, f.job), 'worktree_record_damaged');
+  }
   await rm(side); await mkdir(side); await assert.rejects(hasNestedWorktree(f.job));
   await rm(join(records, 'side'), { recursive: true }); assert.equal(await hasNestedWorktree(f.job), false);
   await writeFile(join(records, 'job_one', 'gitdir'), join(f.dir, 'elsewhere', '.git\n'));
   await assert.rejects(hasNestedWorktree(f.job), /workspace is not a worktree/);
+});
+
+const closed = { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false };
+test('worktrees that this user cannot reach are an error', closed, async t => {
+  const f = await lab(t), records = join(f.repo, '.git', 'worktrees'), away = join(f.dir, 'away');
+  await f.add(join(f.job, 'side'), 'side'); await chmod(records, 0o300);
+  await assert.rejects(hasNestedWorktree(f.job), { code: 'EACCES' }); await chmod(records, 0o700);
+  // Git knows the inner one by a link outside.
+  await mkdir(away); await link(join(f.job, 'side'), join(away, 'link')); await writeFile(join(records, 'side', 'gitdir'), join(away, 'link', '.git\n'));
+  assert.equal(await hasNestedWorktree(f.job), true); await chmod(away, 0);
+  await assert.rejects(hasNestedWorktree(f.job), { code: 'EACCES' }); await chmod(away, 0o700);
+});
+
+test('a file that Git was told not to check counts when its directory cannot be opened', closed, async t => {
+  const f = await lab(t), inner = join(f.job, 'inner');
+  await mkdir(inner); await writeFile(join(inner, 'file'), 'one\n'); await f.git(['-C', f.job, 'add', '.']);
+  await f.git(['-C', f.job, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'file']);
+  await f.git(['-C', f.job, 'update-index', '--skip-worktree', 'inner/file']); await chmod(inner, 0);
+  const said = await unsavedWork(async args => args.includes('status') ? '' : f.git(args), f.job); await chmod(inner, 0o700);
+  assert.equal(said, 'files_hidden_from_status');
+});
+
+test('a workspace whose .git is a link to, or a copy of, a worktree record of a repository belongs to that repository', { skip: process.platform === 'win32' ? 'Windows lets no user make such a link' : false }, async t => {
+  const f = await lab(t), record = join(f.repo, '.git', 'worktrees', 'job_one'), dotGit = join(f.job, '.git');
+  await rm(dotGit); await link(record, dotGit);
+  assert.equal(await hasNestedWorktree(f.job), false);
+  await f.git(['-C', f.job, 'worktree', 'add', '-b', 'side', join(f.job, 'side')]);
+  assert.equal(await hasNestedWorktree(f.job), true, 'a link');
+  await rm(dotGit); await mkdir(dotGit);
+  for (const file of ['HEAD', 'index', 'gitdir']) await writeFile(join(dotGit, file), await readFile(join(record, file)));
+  await writeFile(join(dotGit, 'commondir'), join(f.repo, '.git\n'));
+  assert.equal(await hasNestedWorktree(f.job), true, 'a copy');
+});
+
+test('a repository that keeps its files in another directory is its own main worktree', async t => {
+  const f = await lab(t), work = join(f.dir, 'work'); // The name ends in the byte A0, which trim() takes for a space.
+  await f.git(['init', '-b', 'master', '--separate-git-dir', join(f.dir, 'voil\u00e0'), work]);
+  await f.git(['-C', work, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture']);
+  assert.equal(await hasNestedWorktree(work), false);
+  await f.git(['-C', work, 'worktree', 'add', '-b', 'side', join(work, 'side')]);
+  assert.equal(await hasNestedWorktree(work), true);
+});
+
+test('unsaved work is found whatever the Git configuration hides, and the quoted list is read only for a name that needs it', async t => {
+  const f = await lab(t), calls: string[][] = [], git = (args: string[]) => { calls.push(args); return f.git(args); };
+  const commit = (message: string) => f.git(['-C', f.job, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', message]);
+  for (const name of ['plain.txt', '\u6587\u5b57.txt']) await writeFile(join(f.job, name), 'one\n');
+  assert.equal(await unsavedWork(git, f.job), 'dirty_workspace');
+  await f.git(['-C', f.repo, 'config', 'status.showUntrackedFiles', 'no']);
+  assert.equal(await f.git(['-C', f.job, 'status', '--porcelain']), '');
+  assert.equal(await unsavedWork(git, f.job), 'dirty_workspace', 'untracked files that the configuration hides');
+  await f.git(['-C', f.job, 'add', '.']); await commit('two files');
+  assert.equal(await unsavedWork(git, f.job), undefined);
+  await f.git(['-C', f.job, 'update-index', '--skip-worktree', '\u6587\u5b57.txt']);
+  assert.equal(await unsavedWork(git, f.job), 'files_hidden_from_status');
+  await rm(join(f.job, '\u6587\u5b57.txt')); assert.equal(await unsavedWork(git, f.job), undefined);
+  assert.deepEqual(calls.filter(args => args.includes('ls-files') && !args.includes('-z')), []);
+  await f.git(['-C', f.job, 'update-index', '--assume-unchanged', 'plain.txt']); await writeFile(join(f.job, 'plain.txt'), 'two\n');
+  assert.equal(await unsavedWork(git, f.job), 'files_hidden_from_status');
+  await assert.rejects(unsavedWork(() => Promise.reject(new Error('timed out')), f.job), /timed out/);
 });

@@ -263,6 +263,20 @@ test('cleanup keeps a workspace while another worktree lies in an ignored direct
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
 });
 
+test('cleanup keeps, and the settle names, work that "git status" does not show', async t => {
+  const h=await harness(t); h.state.waits=[{agentId:'a1',status:'idle'}]; const b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId);
+  await h.git('config','status.showUntrackedFiles','no'); await writeFile(join(ws,'new'),'uncommitted');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'dirty_workspace'});
+  assert.match((await s.settle('requested')).summary ?? '',/uncommitted changes left/);
+  await rm(join(ws,'new')); await h.git('-C',ws,'update-index','--assume-unchanged','file'); await writeFile(join(ws,'file'),'changed');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'files_hidden_from_status'});
+  assert.equal(await readFile(join(ws,'file'),'utf8'),'changed');
+  await h.git('-C',ws,'update-index','--no-assume-unchanged','file'); await h.git('-C',ws,'checkout','--','file');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
 test('idle rereads with no new text emit no phantom completion and do not reset activity', async t => {
   const h=await harness(t); h.state.waits=[{status:'idle',message:'fallback'},{status:'idle',message:'fallback'},{status:'idle'}]; h.state.reads=[['answer'],[],['answer']];
   const s=await (await h.create()).launch(h.spec,h.hooks), abort=new AbortController(), original=h.ctx.exec;
