@@ -323,6 +323,15 @@ func (h *Hub) deriveSetup(ctx context.Context, tx *sql.Tx, rec onboardRecord) (*
 	err := tx.QueryRowContext(ctx, `SELECT state, priority, held, thr_id, msg_id FROM deliveries WHERE dly_id=?`, rec.DeliveryID).
 		Scan(&state, &priority, &held, &thread, &message)
 	if errors.Is(err, sql.ErrNoRows) {
+		// History cleanup deletes only setups that have ended, and does not keep
+		// how. So a failed or expired one also reads as "no setup" from then on.
+		var cleaned bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_history_locators WHERE msg_id=?)`, rec.MessageID).Scan(&cleaned); err != nil {
+			return nil, fmt.Errorf("hub: onboarding setup: %w", err)
+		}
+		if cleaned {
+			return nil, nil
+		}
 		info.State = onboarding.SetupFailed
 		return info, nil
 	}
