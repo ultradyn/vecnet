@@ -204,9 +204,11 @@ signal-only; none of these guarantees reintroduces lifecycle peer content.
 ## Operations and validation
 
 The launcher environment locates the per-user authority and `VECNET_BIN` selects
-its CLI. Keep CLI and connector versions together. Status is bounded and contains
-owner/mode/health information, never credentials or peer bodies. A stopped or
-stale connector cannot establish readiness.
+its CLI. Keep CLI and connector versions together. With an older CLI, a wake that comes
+while the config or Codex home of another binding is away leaves a healthy binding at
+`identity_changed`, until you unbind it and bind it again (`--renew` does not end that).
+Status is bounded and contains owner/mode/health information, never credentials or peer
+bodies. A stopped or stale connector cannot establish readiness.
 
 For an existing configured launcher, start it in the foreground with
 `just ln-run run --config ~/.config/vecnet-launcher/config.json`, or upgrade its
