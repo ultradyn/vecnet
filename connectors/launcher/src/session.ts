@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HubError } from '../../hub-client/src/errors.ts';
+import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
 import { MAX_TURN_INPUT_BYTES } from './backend.ts';
@@ -34,6 +35,8 @@ export interface SessionLane {
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
+/** No upload of a long turn text is begun again after this time. */
+const UPLOAD_RETRY_MS = 30_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
@@ -43,10 +46,10 @@ function prefix(s: string, bytes: number): string {
   while (end > 0 && end < data.length && (data[end] & 0xc0) === 0x80) end--;
   return data.subarray(0, end).toString('utf8');
 }
-export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText): { req: SendRequest; fullText?: string } {
+export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText, attached = true): { req: SendRequest; fullText?: string } {
   const full = redact(ev.finalText).text;
   const size = Buffer.byteLength(full), cap = 60 * 1024;
-  const marker = `\n[truncated: ${size} bytes; full text attached]`;
+  const marker = `\n[truncated: ${size} bytes; ${attached ? 'full text attached' : 'the full text could not be attached'}]`;
   const key = `vl.tr.${job.jobId}.${hash(ev.turnId)}`;
   return {
     req: { idempotency_key: key, kind: 'message', thread_id: job.threadId, in_reply_to: job.launchMessageId,
@@ -323,12 +326,16 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const continuing = inputs.filter(r => { const chunks = parts(r); return chunks && position(r.deliveryId) < chunks.length; });
       const consumed = inputs.filter(r => !continuing.includes(r));
       const ids = consumed.map(r => r.deliveryId);
-      const reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText);
+      let reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText);
       // Upload outside the synchronous transaction. A crash here may orphan a
       // content-addressed blob, but can never publish a reply without its turn row.
       if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
+        const bytes = Buffer.from(reply.fullText), began = clock.now(), signal = controller?.signal;
         try {
-          const blob = await deps.hub.putBlob(Buffer.from(reply.fullText), 'text/markdown', controller?.signal);
+          // The lane and the reply wait for this, so only a quick failure is tried again.
+          const blob = await retryHub(() => deps.hub.putBlob(bytes, 'text/markdown', signal).catch((err: unknown) => {
+            throw clock.now() - began < UPLOAD_RETRY_MS ? err : new Error('upload took too long');
+          }), { attempts: 4, clock, signal, maxWaitMs: 5000 });
           // SendRequest attachments omit server-owned proof. sha256_verified and integrity stay on the BlobRef only.
           const attachment: NonNullable<SendRequest['attachments']>[number] = {
             sha256: blob.sha256, size: blob.size, media_type: 'text/markdown', name: `turn-${n}.md`,
@@ -339,7 +346,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           }
           if (blob.retention_class) attachment.retention_class = blob.retention_class;
           reply.req.attachments = [attachment];
-        } catch { log.warn('turn text attachment upload failed', { jobId }); }
+        } catch {
+          log.warn('turn text attachment upload failed', { jobId });
+          reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText, false);
+        }
       }
       let fresh = false;
       ledger.tx(() => {

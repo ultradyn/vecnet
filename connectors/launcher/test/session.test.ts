@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import type { BlobRef } from '../../hub-client/src/ports.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
@@ -85,6 +86,39 @@ test('turn finished posts exactly one reply in_reply_to the launch message with 
 });
 test('a 100 KiB final text is capped at 60 KiB with the marker and the full text attached via putBlob',async t=>{
   const s=await setup(t);await s.emit(finished('long','x'.repeat(100*1024)));const r=s.replies()[0];assert.ok(Buffer.byteLength(r.content.text)<=60*1024);assert.match(r.content.text,/\[truncated: \d+ bytes; full text attached\]$/);assert.equal(s.blobs[0].bytes.length,100*1024);assert.equal(s.blobs[0].mediaType,'text/markdown');assert.deepEqual(r.attachments,[{sha256:'a'.repeat(64),size:100*1024,media_type:'text/markdown',name:'turn-1.md'}]);
+});
+for (const [name, errors, tries, attached] of [
+  ['fails twice', [new HubError(503, 'unavailable'), new HubError(0, 'network_error')], 3, true],
+  ['keeps failing', Array.from({ length: 9 }, () => new HubError(503, 'unavailable')), 4, false],
+  ['is refused', [new HubError(401, 'unauthenticated')], 1, false],
+] as const) {
+  test(`the upload of a long turn text that ${name} is ${tries > 1 ? 'repeated' : 'not repeated'}, and the reply says whether the text is attached`, async t => {
+    const s = await setup(t), left = [...errors]; let calls = 0;
+    s.deps.hub.putBlob = async bytes => { calls++; const err = left.shift(); if (err) throw err; return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    for (let n = 0; n < 40; n++) { s.clock.advance(250); await tick(); }
+    assert.equal(calls, tries); assert.equal(s.replies().length, 1);
+    const [r] = s.replies();
+    assert.ok(Buffer.byteLength(r.content.text) <= 60 * 1024);
+    assert.equal(r.content.text.slice(r.content.text.lastIndexOf('\n[')), `\n[truncated: ${100 * 1024} bytes; ${attached ? 'full text attached' : 'the full text could not be attached'}]`);
+    assert.deepEqual(r.attachments?.map(a => a.name), attached ? ['turn-1.md'] : undefined);
+    assert.equal(/upload failed/.test(s.log.text()), !attached);
+  });
+}
+test('an upload that failed only after a long time is not repeated: the reply waits for it', async t => {
+  const s = await setup(t); let calls = 0;
+  s.deps.hub.putBlob = async () => { calls++; await s.clock.sleep(300_000); throw new HubError(0, 'timeout'); };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 0);
+  for (let n = 0; n < 12; n++) { s.clock.advance(60_000); await tick(); }
+  assert.equal(calls, 1); assert.equal(s.rows().filter(r => r.kind === 'send').length, 1);
+});
+test('a stop while the upload of a long turn text is repeated keeps the reply: not every backend can give the turn again', async t => {
+  const s = await setup(t); let calls = 0;
+  s.deps.hub.putBlob = async () => { calls++; throw new HubError(503, 'unavailable'); };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(calls, 1); assert.deepEqual(s.rows(), []);
+  await s.lane.stop(); // Ends without the clock moving.
+  assert.equal(calls, 1); assert.equal(s.replies().length, 1); assert.equal(s.ledger.job('job_one')!.turns, 1);
+  assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
 });
 test('launch.consumed over 100 ids is capped with launch.consumed_truncated',async t=>{
   const s=await setup(t);const ids=Array.from({length:103},(_,i)=>`msg_${i}`);const r=turnReply(s.job,1,finished(),ids,redactText).req;assert.deepEqual(r.metadata!['launch.consumed'],ids.slice(0,100));assert.equal(r.metadata!['launch.consumed_truncated'],3);
