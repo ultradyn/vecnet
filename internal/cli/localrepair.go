@@ -358,16 +358,20 @@ func codexHookOwners(raw []byte, bin string) []codexHookOwner {
 					continue
 				}
 				command := handler.member("command").scalarString()
-				owner := codexHookOwner{current: strings.Contains(command, " hook --client codex --event ")}
-				command = strings.Replace(command, " hook --client codex --event ", " hook --profile generic --event ", 1)
-				if m := matchOwnedHook(command); m != nil {
-					owner.binary = hookOwnedBinary(m)
-				}
-				owners = append(owners, owner)
+				owners = append(owners, codexHookOwner{binary: codexHookBinary(command), current: strings.Contains(command, " hook --client codex --event ")})
 			}
 		}
 	}
 	return owners
+}
+
+// codexHookBinary is the executable in a command of the form that vecnet installs
+// for Codex, and empty for any other command.
+func codexHookBinary(command string) string {
+	if m := matchOwnedHook(strings.Replace(command, " hook --client codex --event ", " hook --profile generic --event ", 1)); m != nil {
+		return hookOwnedBinary(m)
+	}
+	return ""
 }
 
 // codexHooksWork reports that raw's vecnet handlers are up to date and none

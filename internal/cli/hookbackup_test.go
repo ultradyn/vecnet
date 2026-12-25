@@ -103,6 +103,16 @@ func TestOnlyOwnedCodexHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An installation leaves the handlers of a vecnet with another name in the file.
+	var names []byte
+	for _, bin := range []string{"/opt/1/vn-nightly", "/opt/my tools/vn-beta", "/opt/2/vecnet"} {
+		if names, _, err = mergeCodexHooks(names, bin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(string(names), " --event session-start"); n != 3 {
+		t.Fatalf("%d handlers for one event, want 3: %s", n, names)
+	}
 	for _, tc := range []struct {
 		raw   string
 		want  bool
@@ -110,12 +120,18 @@ func TestOnlyOwnedCodexHooks(t *testing.T) {
 	}{
 		{string(shared), true, 0},
 		{strings.ReplaceAll(string(shared), " hook --client codex --event ", " hook --profile p --event "), true, 0},
-		{strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), false, 2},
+		{strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), false, 1},
+		{string(names), false, 1},
+		{strings.Replace(string(names), "{", `{"mine":1,`, 1), false, 2},
+		{strings.Replace(string(names), `"timeout": 5`, `"timeout": 9`, 1), false, 2},
+		{strings.Replace(strings.ReplaceAll(string(shared), "/vecnet", "/renamed"), " --event ", " --other ", 1), false, 2},
 		{strings.Replace(string(shared), `"timeout": 5`, `"timeout": 9`, 1), false, 2},
 		{strings.Replace(string(shared), "{", `{"mine":1,`, 1), false, 2},
 		{strings.Replace(string(shared), `"hooks": {`, `"hooks": {"Stop":[{"hooks":[]}],`, 1), false, 2},
 		{hookBackupUserFile, false, 2},
 		{`{"hooks":{"Stop":[{"hooks":[]}]}}`, false, 2},
+		{`{"hooks":{"Stop":[],"PreToolUse":[{"hooks":[]}]}}`, false, 2},
+		{`{"mine":1,"hooks":{}}`, false, 2},
 		{`{"hooks":{"Stop":{}}}`, false, 2},
 		{`{"hooks":[]}`, false, 2},
 		{`{"mine":1}`, false, 2},
@@ -127,7 +143,7 @@ func TestOnlyOwnedCodexHooks(t *testing.T) {
 		{" \n", false, 1},
 		{"", false, 1},
 	} {
-		if got := onlyOwnedCodexHooks([]byte(tc.raw)); got != tc.want {
+		if got := onlyOwnedCodexHooks([]byte(tc.raw), false); got != tc.want {
 			t.Errorf("onlyOwnedCodexHooks = %v, want %v: %s", got, tc.want, tc.raw)
 		}
 		if got := codexHookWorth([]byte(tc.raw)); got != tc.worth {
@@ -156,6 +172,87 @@ func TestCodexHookFirstBackupIsTheFirstWithForeignContent(t *testing.T) {
 	backups := hookBackups(t, migrationHome(path))
 	if len(backups) != 5 || hookBackupPreimage(t, backups[0]) != hookBackupUserFile {
 		t.Fatalf("backups=%v", backups)
+	}
+}
+
+// Handlers of a vecnet with another name are not the user's. A file with nothing
+// else must not keep the place of one that the user writes later, nor of the start.
+func TestCodexHookBackupsOfARenamedExecutableGiveWay(t *testing.T) {
+	added := `"PreToolUse": [{"hooks": [{"type": "command", "command": "notify --token FAKE", "timeout": 5}]}],`
+	for _, names := range [][]string{{"vn-nightly"}, {"vn-nightly", "vn-beta"}} {
+		for _, start := range []string{"", "{}", hookRollbackLegacy} {
+			for _, own := range []string{"", "a file", "a hook"} {
+				path := hookBackupChain(t, start)
+				for _, name := range names {
+					if _, _, err := migrationRun(t, "--settings", path, "--write", "--bin", "/opt/1/"+name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				hookBackupInstalls(t, path, 2)
+				want := start
+				if own != "" {
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want = hookBackupUserFile; own == "a hook" {
+						want = strings.Replace(string(raw), `"hooks": {`, `"hooks": {`+added, 1)
+					}
+					if err := os.WriteFile(path, []byte(want), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				hookBackupInstalls(t, path, 3, 4, 3, 4, 3, 4)
+				backups := hookBackups(t, migrationHome(path))
+				if len(backups) != 5 {
+					t.Errorf("%v, start %q, own %q: %d backups", names, start, own, len(backups))
+				}
+				if own == "" && start == hookRollbackLegacy {
+					continue // The start has only vecnet's handlers in it, too.
+				}
+				if got := hookBackupPreimage(t, backups[0]); got != want {
+					t.Errorf("%v, start %q, own %q: the first backup holds %s", names, start, own, got)
+				}
+				if own == "" {
+					hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...)
+					hookBackupRequire(t, path, start)
+				}
+			}
+		}
+	}
+}
+
+// While every backup has only vecnet's handlers in it, none of them is protected.
+func TestCodexHookBackupsOfVecnetsHandlersKeepFour(t *testing.T) {
+	path := hookBackupChain(t, hookRollbackLegacy, 1, 2, 3, 4, 5, 6, 7)
+	if n := len(hookBackups(t, migrationHome(path))); n != 4 {
+		t.Errorf("%d backups are kept", n)
+	}
+}
+
+// Somebody saves the file between the preparation and the rename.
+func TestCodexHooksKeepASaveBeforeTheRename(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		path := hookBackupChain(t, hookBackupUserFile, 1)
+		args := []string{"--settings", path, "--write", "--bin", "/opt/2/vecnet"}
+		if rollback {
+			args = []string{"--settings", path, "--write", "--rollback", hookBackups(t, migrationHome(path))[0]}
+		}
+		backups := len(hookBackups(t, migrationHome(path)))
+		hookBeforeReplace = func() {
+			if err := os.WriteFile(path, []byte(`{"saved":1}`), 0600); err != nil {
+				t.Error(err)
+			}
+		}
+		_, _, err := migrationRun(t, args...)
+		hookBeforeReplace = nil
+		if err == nil || !strings.Contains(err.Error(), "settings drift") {
+			t.Errorf("rollback %v: %v", rollback, err)
+		}
+		hookBackupRequire(t, path, `{"saved":1}`)
+		if n := len(hookBackups(t, migrationHome(path))); n != backups {
+			t.Errorf("rollback %v: %d backups, had %d", rollback, n, backups)
+		}
 	}
 }
 

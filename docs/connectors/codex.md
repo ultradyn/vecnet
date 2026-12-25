@@ -172,7 +172,8 @@ Each installation that changes the file saves a backup in the private directory
 `~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
 backups of a hooks file and the first one that holds something of your own, or, while
 there is none, the first one from before vecnet's handlers were in the file. It deletes
-the others. A backup is a base64 copy of the file as it was,
+the others. Handlers of a vecnet executable with another name, installed with `--bin`,
+do not count as your own. A backup is a base64 copy of the file as it was,
 so it holds any token in it. Without a home directory, or when that directory is not
 private, the installer does not write and says why.
 

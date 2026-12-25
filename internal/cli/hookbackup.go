@@ -331,7 +331,9 @@ func parseCodexHookBackup(raw []byte) (codexHookBackup, error) {
 }
 
 // codexHookWorth says what a hooks file has in it: 2 something of the user's, 1
-// nothing at all, 0 only vecnet's own handlers.
+// nothing at all, 0 only vecnet's own handlers. Handlers of vecnet's form that name
+// another executable count as 1: they are those of a renamed vecnet, or very
+// unlikely the user's, so they give way to what is certain and to an earlier start.
 func codexHookWorth(raw []byte) int {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return 1
@@ -345,15 +347,17 @@ func codexHookWorth(raw []byte) int {
 	switch {
 	case len(root.keys) == 0, len(root.keys) == 1 && hooks != nil && hooks.kind == '{' && !slices.ContainsFunc(hooks.vals, func(event *jsonNode) bool { return !empty(event) }):
 		return 1
-	case onlyOwnedCodexHooks(raw):
+	case onlyOwnedCodexHooks(raw, false):
 		return 0
+	case onlyOwnedCodexHooks(raw, true):
+		return 1
 	}
 	return 2
 }
 
 // onlyOwnedCodexHooks reports that raw has vecnet's handlers, of any version, and
-// nothing else. An executable with another name leaves doubt, so that is a no.
-func onlyOwnedCodexHooks(raw []byte) bool {
+// nothing else. With renamed their executables can have any name.
+func onlyOwnedCodexHooks(raw []byte, renamed bool) bool {
 	root, err := parseJSONNode(raw)
 	if err != nil || root.kind != '{' || len(root.keys) != 1 {
 		return false
@@ -363,6 +367,7 @@ func onlyOwnedCodexHooks(raw []byte) bool {
 		return false
 	}
 	handlers := 0
+	bins := []string{"vecnet"}
 	for _, groups := range hooks.vals {
 		for _, group := range groups.vals {
 			list := group.member("hooks")
@@ -370,9 +375,20 @@ func onlyOwnedCodexHooks(raw []byte) bool {
 				return false
 			}
 			handlers += len(list.vals)
+			for _, handler := range list.vals {
+				if bin := codexHookBinary(handler.member("command").scalarString()); renamed && bin != "" && !slices.Contains(bins, bin) {
+					bins = append(bins, bin)
+				}
+			}
 		}
 	}
-	return handlers > 0 && len(codexHookOwners(raw, "vecnet")) == handlers
+	// Each executable's handlers are counted with those that are called vecnet.
+	named := len(codexHookOwners(raw, "vecnet"))
+	owned := named
+	for _, bin := range bins[1:] {
+		owned += len(codexHookOwners(raw, bin)) - named
+	}
+	return handlers > 0 && owned == handlers
 }
 
 // oldCodexHookBackups counts the backups that vecnet up to 0.2.8 left beside target.
