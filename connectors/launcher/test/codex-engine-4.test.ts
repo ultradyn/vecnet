@@ -995,22 +995,23 @@ test('a receipt that comes after a release was started does not block later wake
 });
 
 // No send marker is left, and Go takes no receipt without one.
-test('a found message is settled by the next connector if this one crashes first', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
-  let recorded = false, looks = 0;
+for (const crash of ['while it looks', 'after the look'] as const) test(`a found message is settled by the next connector if this one crashes ${crash}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0, left: [string, string][] = [], claims = '';
+  const save = () => { left = h.kv.keys().map(key => [key, h.kv.get(key)!]); claims = readFileSync(h.plan.claims, 'utf8'); };
   const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
     async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
       const result = await rpc.call<T>(method, params, ms);
       if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
-      if (params.itemsView === 'full' && ++looks === 1) beside(h, { guardFailure: 'refuse' });
+      if (params.itemsView === 'full' && ++looks === 1) { beside(h, { guardFailure: 'refuse' }); if (crash === 'while it looks') save(); }
       return result;
     },
     onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
-  await h.wake(); await connected(h, 5); assert.equal(looks, 1); assert.deepEqual(h.rows().map(r => r.state), ['pending']);
-  const left = h.kv.keys().map(key => [key, h.kv.get(key)!]), claims = readFileSync(h.plan.claims, 'utf8');
-  await h.engine.stop(); // A crash releases nothing.
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); if (crash === 'after the look') save();
+  assert.deepEqual(left.filter(([key]) => key.startsWith('inflight:')).map(([, value]) => JSON.parse(value).state), [crash === 'while it looks' ? 'sending' : 'pending']);
+  await h.engine.stop(); // A crash releases and settles nothing.
   for (const key of h.kv.keys()) h.kv.delete(key);
   for (const [key, value] of left) h.kv.set(key, value);
-  writeFileSync(h.plan.claims, claims); beside(h, {}); await h.relaunch(); await connected(h, 20);
+  writeFileSync(h.plan.claims, claims); writeFileSync(h.plan.claims + '.accepted', '{}'); beside(h, {}); await h.relaunch(); await connected(h, 20);
   assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
   await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 5); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
 });
