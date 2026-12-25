@@ -240,7 +240,7 @@ Codex recovery mechanism.
 A send that Codex accepted stays claimed until the connector records its
 exact-thread receipt. If the binding that made the claim ends first, through
 `codex unbind` or a handoff, only the connector can still record it, once the same
-Codex thread has a binding again and shows the message.
+Codex thread has a binding again and shows the message in its newest 100 turns.
 `codex status` or reading the inbox does not release the claim. A profile that then
 moves to Claude Code, agy or pi stays paused, and its hook says on stderr that
 `profile P is paused: delivery dly_… is still claimed for Codex`. To end the pause,

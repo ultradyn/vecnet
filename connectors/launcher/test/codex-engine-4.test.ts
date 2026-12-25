@@ -1612,3 +1612,34 @@ test('a Codex home that became a symlink loop reads as unverified, not as an err
   unlinkSync(home); renameSync(home + '.away', home); await h.wake(); await connected(h, 20);
   assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
+
+// The thread went on while nothing was bound.
+for (const turns of [7, 98, 101]) test(`the receipt of an ended binding is ${turns < 100 ? 'found' : 'not looked for'} ${turns} turns back`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  await rebind(h);
+  h.fake.recordLater(sent.key, h.clock.now()); h.clock.advance(1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, turns);
+  const reads = () => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as { itemsView?: string }).itemsView === 'full').length;
+  const before = reads(); await h.restart(); await connected(h, 3);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.deepEqual(h.engine.setAside(), turns < 100 ? [] : ['w1']); assert.equal(endedSettles(h).length, turns < 100 ? 1 : 0);
+  assert.equal(reads() - before, Math.min(20, Math.floor(turns / 5) + 1));
+  const looked = reads(); h.disconnect(); await connected(h, 5);
+  assert.equal(h.opens > 2, true); assert.equal(reads() - looked, turns < 100 ? 0 : 1, 'a reconnect reads only what is new');
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']);
+});
+
+// A steer into a turn that was aborted never gets its receipt.
+test('a send without a receipt does not disable any later binding, however many there are', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), first = ownerOf(h.binding);
+  h.fake.withholdNextItem(); await h.wake();
+  const key = h.kv.keys('owners:')[0], generation = (n: number) => n.toString(16).padStart(32, '0');
+  h.kv.set(key, JSON.stringify([first, ...Array.from({ length: 31 }, (_, n) => ({ ...first, generation: generation(n) }))]));
+  for (const n of [101, 102, 103]) {
+    await rebind(h, { generation: generation(n) }); await h.restart();
+    assert.deepEqual(h.engine.liveness(), { live: true }, 'binding ' + n); assert.deepEqual(h.engine.setAside(), ['w1']);
+  }
+  const owners = JSON.parse(h.kv.get(key)!) as typeof first[];
+  assert.equal(owners.length, 33, 'the first one, and the newest 32'); assert.equal(owners[0].generation, first.generation); assert.equal(owners.at(-1)!.generation, generation(103));
+});

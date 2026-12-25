@@ -131,11 +131,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const setAside = new Map<string, InflightRow>();
   /** Of those, the ones whose message is in the thread, and the ones that Go has no proof for. */
   const arrived = new Set<string>(), unproven = new Set<string>(), carriedOver = new Set<string>(), unsettledLogged = new Set<string>();
+  let searchedBack = false;
   const ownersKey = 'owners:' + JSON.stringify([owner.configPath, owner.codexHome, owner.threadId]);
   /** Only an owner that the authority file has named before can have ended. A row of
    * any other one, or a file that cannot be read, is left for parseRow() to quarantine. */
   function recallEarlierBindings() {
-    setAside.clear();
+    setAside.clear(); searchedBack = false;
     if (ownershipChanged || !ownsBinding()) return;
     let owners: Owner[] = [];
     try { owners = (JSON.parse(kv.get(ownersKey) ?? '[]') as unknown[]).filter(validOwner); } catch { /* Start a new list. */ }
@@ -153,11 +154,32 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (sent.claim === r.claim) { kv.delete('inflight:' + r.key); kv.delete('diagnostic:unresolved:' + r.key); }
       kv.delete(key);
     }
-    if (!sameOwner(owners.at(-1), owner)) kv.set(ownersKey, JSON.stringify([...owners.filter(o => !sameOwner(o, owner)), owner].slice(-32)));
+    if (sameOwner(owners.at(-1), owner)) return;
+    // A receipt that never comes keeps its row, and that row needs its owner here.
+    const earlier = owners.filter(o => !sameOwner(o, owner)), open = [...setAside.values()];
+    kv.set(ownersKey, JSON.stringify([...earlier.filter((o, i) => i >= earlier.length - 31 || open.some(r => sameOwner(r.owner, o))), owner]));
   }
   function forget(key: string) {
     kv.delete('diagnostic:unresolved:' + key.slice('inflight:'.length)); kv.delete(key);
     setAside.delete(key); arrived.delete(key); unproven.delete(key);
+  }
+  /** The thread can be many turns further by now. Look as far back as scan() does,
+   * once; after that the newest turns are enough. */
+  async function findArrived() {
+    let open = [...setAside].filter(([key]) => !arrived.has(key)), cursor: string | undefined, limit = 5;
+    try {
+      for (let turns = 0; open.length && turns < (searchedBack ? 5 : 100); turns += limit) {
+        const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
+        if (!Array.isArray(result.data)) return;
+        for (const turn of result.data) open = open.filter(([key, r]) => {
+          if (holds(turn, r.key)) arrived.add(key);
+          return !arrived.has(key) && turn.id !== (r.attemptTurnId ?? r.priorTurnId); // No older turn can hold it.
+        });
+        if (typeof result.nextCursor !== 'string') break;
+        cursor = result.nextCursor;
+      }
+      searchedBack = true;
+    } catch { /* The next connection looks again. */ }
   }
   /** The accepted claim that Go keeps of an ended binding proves the receipt. Without
    * one Go gave the deliveries back, and withoutCarriedOver() stops a second send. */
@@ -834,8 +856,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     await recoverClaims();
     if (!rootVerified) return;
     for (const r of rows()) if (!waitingRetry.has(r.key)) await scan(r);
-    for (const [key, r] of setAside) if (!arrived.has(key) && await recorded(r.key)) arrived.add(key);
-    await settleArrived();
+    await findArrived(); await settleArrived();
   }
   async function connect() {
     if (!running || rpc) return;
