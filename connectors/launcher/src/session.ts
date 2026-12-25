@@ -35,8 +35,10 @@ export interface SessionLane {
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
-/** No upload of a long turn text is begun again after this time. */
+/** An upload of a long turn text that fails after this time is not tried again. */
 const UPLOAD_RETRY_MS = 30_000;
+/** The reply waits this long for the upload at most, tries included. */
+const UPLOAD_LIMIT_MS = 60_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
@@ -330,12 +332,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // Upload outside the synchronous transaction. A crash here may orphan a
       // content-addressed blob, but can never publish a reply without its turn row.
       if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
-        const bytes = Buffer.from(reply.fullText), began = clock.now(), signal = controller?.signal;
+        const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
+        const alarm = clock.timer(UPLOAD_LIMIT_MS, () => limit.abort());
+        const signal = controller ? AbortSignal.any([controller.signal, limit.signal]) : limit.signal;
         try {
-          // The lane and the reply wait for this, so only a quick failure is tried again.
+          // The lane and the reply wait for this. The tries outlast a restart of the hub.
           const blob = await retryHub(() => deps.hub.putBlob(bytes, 'text/markdown', signal).catch((err: unknown) => {
             throw clock.now() - began < UPLOAD_RETRY_MS ? err : new Error('upload took too long');
-          }), { attempts: 4, clock, signal, maxWaitMs: 5000 });
+          }), { attempts: 8, clock, signal, maxWaitMs: 30_000 });
           // SendRequest attachments omit server-owned proof. sha256_verified and integrity stay on the BlobRef only.
           const attachment: NonNullable<SendRequest['attachments']>[number] = {
             sha256: blob.sha256, size: blob.size, media_type: 'text/markdown', name: `turn-${n}.md`,
@@ -349,7 +353,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         } catch {
           log.warn('turn text attachment upload failed', { jobId });
           reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText, false);
-        }
+        } finally { alarm.cancel(); }
       }
       let fresh = false;
       ledger.tx(() => {
