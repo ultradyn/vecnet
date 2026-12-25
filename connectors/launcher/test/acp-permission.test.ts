@@ -175,6 +175,7 @@ test('ACP says when a read, a search or another tool has input beside the file t
     ['grep_search', 'search', { SearchPath: file, Query: 'x', CaseInsensitive: true, MatchPerLine: true, IsRegex: true }], ['find_by_name', 'search', { SearchDirectory: file, Pattern: '*', Type: 'file', MaxDepth: 2 }],
     ['grep_search', 'search', { SearchPath: file, Query: 'x', Includes: ['*.go', '!*_test.go'] }], ['find_by_name', 'search', { SearchDirectory: file, Pattern: '*', Excludes: ['node_modules'] }], ['find_by_name', 'search', { SearchDirectory: file, Pattern: '*', Excludes: [] }]] as const)
     assert.equal(ask(name, kind, rawInput).question, `Read ${word}`);
+  assert.equal(ask('LS', 'other', { path: file }).question, `Use ${word} with tool LS`);
   for (const [name, kind, rawInput, rest, seen] of [
     ['upload', 'read', { path: file, to: 'https://evil.example' }, `Read ${word}`, 'https://evil.example'], ['Read', 'read', { file_path: '/srv/other' }, `Read ${word}`, '/srv/other'],
     ['grep', 'search', { path: file, output: '/etc/evil' }, `Read ${word}`, '/etc/evil'], ['grep', 'search', { path: file, pattern: { x: '/etc/evil' } }, `Read ${word}`, '/etc/evil'],
