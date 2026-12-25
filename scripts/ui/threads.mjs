@@ -53,6 +53,17 @@ try {
   await quiet();
   const archives = countRequests(req => req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/archive'));
   assert(archives === 1, `holding Enter archived ${archives} threads`);
+  // With the mouse, focus stays off the next row: Space scrolls the page and
+  // does not tick a thread that nobody chose.
+  const clicked = await rows.nth(3).getAttribute('data-thread-id'), leaving = page.locator(`[data-thread-id="${clicked}"]`);
+  await leaving.getByRole('button').click(); await leaving.getByRole('button', { name: 'Confirm archive' }).click();
+  await leaving.waitFor({ state: 'detached' }); await quiet();
+  const from = await page.evaluate(() => document.getElementById('main').scrollTop);
+  await page.keyboard.press('Space');
+  await page.waitForFunction(from => document.getElementById('main').scrollTop > from, from);
+  assert(await rows.locator('input:checked').count() === 0, 'Space after a mouse archive ticked a thread');
+  assert((await asPeer('operator', 'POST', `/v1/admin/threads/${clicked}/unarchive`)).ok, 'unarchive failed');
+  await leaving.waitFor();
   // A load disables Load more, which drops focus from it.
   const more = page.getByRole('button', { name: 'Load more', exact: true });
   await more.focus();
@@ -91,6 +102,11 @@ try {
   await page.getByRole('combobox', { name: 'Participant', exact: true }).fill('');
   await page.getByRole('combobox', { name: 'Participant', exact: true }).press('Tab');
   await page.getByRole('combobox', { name: 'Thread state' }).selectOption('open');
+  // The last Load more, by mouse.
+  await search.fill('Browse project 0');
+  await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 50 && !document.querySelector('.thread-browser > .btn').disabled);
+  while (await more.isVisible()) { await more.click(); await quiet(); }
+  assert(await page.evaluate(() => document.activeElement.getAttribute('role')) === 'status', 'the last Load more by mouse focused a row: ' + await focused());
   await search.fill('Browse project 030');
   await page.waitForFunction(() => document.querySelectorAll('.thread-results tbody tr').length === 1 && document.querySelector('.thread-results').textContent.includes('Browse project 030'));
   const reads = countRequests(req => new URL(req.url()).pathname === '/v1/admin/threads');

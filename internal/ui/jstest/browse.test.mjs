@@ -374,6 +374,22 @@ test('a control that a load disables or hides gets focus back, or the status lin
   hub.threads = threadHub(3).threads; p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement.getAttribute('role'), 'status');
  });
 });
+test('after a mouse click, focus does not move on to a control of another thread', async () => {
+ const hub = threadHub(100);
+ await threadsPage(hub.threads, async p => {
+  await p.store.settled(); document.pointer = true;
+  const onStatus = () => document.activeElement?.getAttribute('role') === 'status';
+  for (const control of ['act', 'box', 'link']) {
+   const id = hub.ids[1]; inRow(p, id)[control].focus();
+   hub.ids = hub.ids.filter(x => x !== id); await settle(p, 'threads'); assert.ok(onStatus(), control);
+  }
+  // The same control in its own row, rebuilt, is still the one that was clicked.
+  inRow(p, 't0').act.focus(); hub.threads = (page => async q => { const r = await page(q); r.threads[0].thread.message_count = 9; return r; })(hub.threads);
+  await settle(p, 'threads'); assert.ok(document.activeElement === inRow(p, 't0').act);
+  const more = p.button('Load more'); more.focus(); more.on.click({}); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(more.hidden, true); assert.ok(onStatus(), 'the last Load more');
+ });
+});
 test('a thread just archived is not archived again before the list shows it', async () => {
  const hub = threadHub(5), sent = []; let gate = null, fail = false;
  await threadsPage(async q => { const answer = await hub.threads(q); await gate; if (fail) throw Object.assign(Error('down'), { status: 503 }); return answer; }, async p => {
