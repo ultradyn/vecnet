@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fakeTab } from './tab-fixture.mjs';
 import { activityAction, applyActivity, createSSEParser } from '../static/activity-model.js';
 
 const row = (id, at, count = 1) => ({ thread: { thread_id: id, title: null, participants: ['peer_a'], message_count: count }, last_message_at: at, cut: null });
@@ -203,6 +204,10 @@ test('connection indicator shows activity-only reconnects until both streams rec
   assert.equal(connectionState('live', 'live'), 'live');
   assert.equal(connectionState('stopped', 'live'), 'stopped');
   assert.equal(connectionState('live', 'stopped'), 'stopped');
+  // A stream a hidden tab closed on purpose says nothing about the hub.
+  assert.equal(connectionState('live', 'paused'), 'live');
+  assert.equal(connectionState('connecting', 'paused'), 'connecting');
+  assert.equal(connectionState('reconnecting', 'paused'), 'reconnecting');
 });
 
 test('silent activity reconnect releases its pending read and cancels the watchdog on stop', { timeout: 2000 }, async t => {
@@ -230,4 +235,59 @@ test('silent activity reconnect releases its pending read and cancels the watchd
   assert.equal(cancelled, 1);
   assert.equal(attempts, 1);
   assert.equal(feed.conn(), 'stopped');
+});
+
+test('a hidden tab closes its activity stream and opens it again at once when shown', { timeout: 5000 }, async t => {
+  const { createActivity } = await import('../static/activity.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stop = new AbortController(), tab = fakeTab(true);
+  t.after(() => stop.abort());
+  let open = 0, calls = 0;
+  const pass = async ms => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const states = [], seen = [];
+  const feed = createActivity({ tab, signal: stop.signal, random: () => 0.5, api: { activity: async () => {
+    if (++calls === 3) throw Object.assign(new Error('hub down'), { status: 503 });
+    open++;
+    return new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode('event: ready\ndata: {}\n\n')); },
+      cancel() { open--; },
+    }));
+  } } });
+  feed.onConn(state => states.push(state));
+  feed.subscribe(ev => seen.push(ev.type));
+  const running = feed.start();
+  await pass(600000);
+  assert.equal(calls, 0, 'a tab opened in the background opens no stream');
+  assert.equal(feed.conn(), 'paused');
+
+  tab.set(false);
+  await pass(0);
+  assert.deepEqual([calls, open], [1, 1]);
+  tab.set(true);
+  await pass(600000);
+  assert.deepEqual([calls, open], [1, 0]);
+  assert.deepEqual(states, ['paused', 'connecting', 'live', 'paused']);
+
+  // An outage met on the way back does show, and a tab shown again does not
+  // sit out its backoff.
+  tab.set(false);
+  tab.set(true);
+  tab.set(false);
+  await pass(0);
+  assert.deepEqual([calls, open], [2, 1]);
+  tab.set(true);
+  await pass(0);
+  tab.set(false);
+  await pass(0);
+  assert.equal(calls, 3);
+  assert.equal(feed.conn(), 'reconnecting');
+  tab.set(true);
+  tab.set(false);
+  await pass(0);
+  assert.deepEqual([calls, open], [4, 1]);
+  assert.deepEqual(states, ['paused', 'connecting', 'live', 'paused', 'connecting', 'live', 'paused', 'connecting', 'reconnecting', 'live']);
+  assert.deepEqual(seen, ['ready', 'ready', 'ready'], 'each open stream asks for a refetch');
+  stop.abort();
+  await running;
+  assert.equal(tab.watchers(), 0);
 });

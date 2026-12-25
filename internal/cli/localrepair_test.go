@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -390,8 +391,13 @@ func TestLocalLauncherInspectionFailureRemainsPending(t *testing.T) {
 
 func TestLocalMaintenanceFailedStartRemainsRetryable(t *testing.T) {
 	a, _, _ := localRegistryFixture(t)
-	a.localRepairStart = func(*exec.Cmd) error { return errors.New("failed") }
+	localPolicyBudget(t)
+	var tried int
+	a.localRepairStart = func(*exec.Cmd) error { tried++; return errors.New("failed") }
 	a.scheduleLocalRepair()
+	if tried != 1 {
+		t.Fatalf("tried %d starts, want 1", tried)
+	}
 	if _, err := a.readLocalState("repair-requested.json"); !os.IsNotExist(err) {
 		t.Fatalf("failed start throttled retry: %v", err)
 	}
@@ -400,6 +406,40 @@ func TestLocalMaintenanceFailedStartRemainsRetryable(t *testing.T) {
 	a.scheduleLocalRepair()
 	if count != 1 {
 		t.Fatal("did not retry")
+	}
+}
+
+// The saved request is all that keeps the next command from starting a repair too.
+func TestLocalStartupStartsOnlyRepairsThatItCanRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		writable bool
+		starts   int
+	}{
+		{"request can be saved", true, 1},
+		{"request cannot be saved", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, home := localRegistryFixture(t)
+				localPolicyVersion(t, "0.2.9")
+				localPolicyHook(t, a, root, "0.2.9") // never checked, so a repair is due
+				if !tc.writable {
+					// Stands for a full disk: a directory here fails every save, also for root.
+					if err := cliFixtureMkdir(filepath.Join(filepath.Dir(localRegistryInventory(home)), "repair-requested.json"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				for range 3 {
+					a.localStartup([]string{"peers"})
+				}
+				if starts != tc.starts {
+					t.Fatalf("3 commands started %d repairs, want %d", starts, tc.starts)
+				}
+			})
+		})
 	}
 }
 func TestLocalRepairBackgroundDoesNotQueue(t *testing.T) {
@@ -680,7 +720,7 @@ func TestLocalStartupDefersFileIntegrityToPeriodicRepair(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		last := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: time.Now()}
+		last := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
 		if err := a.writeLocalState("repair-status.json", mustLocalJSON(last)); err != nil {
 			t.Fatal(err)
 		}
@@ -699,6 +739,72 @@ func TestLocalStartupDefersFileIntegrityToPeriodicRepair(t *testing.T) {
 			t.Fatal("periodic integrity work was not scheduled")
 		}
 	})
+}
+
+// A slow disk alone must not start a repair where there is nothing to maintain.
+func TestLocalStartupOverBudgetSchedulesOnlyManagedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, a *app, root, home string)
+		late  int // repairs started if the budget is spent
+		early int // and if it is not
+	}{
+		{"nothing managed", func(*testing.T, *app, string, string) {}, 0, 0},
+		{"hooks of a newer release", func(t *testing.T, a *app, root, _ string) { localPolicyHook(t, a, root, "0.3.0") }, 0, 0},
+		{"finished enrollment", func(t *testing.T, a *app, root, _ string) { localBudgetEnrollment(t, a, root, "ready") }, 0, 0},
+		{"hooks of this version", func(t *testing.T, a *app, root, _ string) { localPolicyHook(t, a, root, "0.2.9") }, 1, 0},
+		{"delivery service", func(t *testing.T, _ *app, _, home string) {
+			unit := filepath.Join(home, ".config/systemd/user/vecnet-codex-delivery.service")
+			if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, 0},
+		{"saved enrollment", func(t *testing.T, a *app, root, _ string) { localBudgetEnrollment(t, a, root, "pending") }, 1, 1},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, late %t", tc.name, late), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a, root, home := localRegistryFixture(t)
+					localPolicyVersion(t, "0.2.9")
+					tc.setup(t, a, root, home)
+					report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
+					if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+						t.Fatal(err)
+					}
+					getenv := a.getenv
+					a.getenv = func(k string) string {
+						if late && k == "CODEX_HOME" { // asked for after the observation
+							time.Sleep(time.Second)
+						}
+						return getenv(k)
+					}
+					starts, want := 0, tc.early
+					if late {
+						want = tc.late
+					}
+					a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+					begin := time.Now()
+					a.localStartup([]string{"peers"})
+					if spent := time.Since(begin) >= time.Second; spent != late {
+						t.Fatalf("budget spent: %t, want %t", spent, late)
+					}
+					if starts != want {
+						t.Fatalf("started %d repairs, want %d", starts, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+func localBudgetEnrollment(t *testing.T, a *app, root, state string) {
+	t.Helper()
+	if err := a.saveLocalEnrollment(localEnrollment{IntentID: "id", Config: filepath.Join(root, "config.toml"), Profile: "p", Directory: root, ThreadID: bindT1, CodexHome: root, State: state, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Exercise the complete caller, including publication of the helper's new

@@ -95,20 +95,11 @@ func prepareWindows(o Options) (Options, []byte, error) {
 	if len(binary) > 128<<20 {
 		return o, nil, errors.New("CLI executable exceeds runtime integrity limit")
 	}
-	if o.Node == "" {
-		o.Node, e = findWindowsExecutable("node", o.Getenv("PATH"))
-		if e != nil {
-			return o, nil, errors.New("Node >=22.18 is required on the configured PATH")
+	if filepath.IsAbs(o.Node) && !unsafeWindowsPath(o.Node) {
+		// A path that cannot be resolved is refused by the checks before its use.
+		if real, e := platform.Canonical(o.Node); e == nil {
+			o.Node = real
 		}
-	}
-	if !filepath.IsAbs(o.Node) || unsafeWindowsPath(o.Node) {
-		return o, nil, errors.New("Node must be an absolute Windows executable path")
-	}
-	if o.Run == nil {
-		if e = platform.CheckPath(o.Node, false, false); e != nil {
-			return o, nil, fmt.Errorf("unsafe Node executable: %w", e)
-		}
-		o.Run = windowsRunner(o)
 	}
 	return o, binary, nil
 }
@@ -156,17 +147,33 @@ func readWindowsExecutable(path string) ([]byte, error) {
 	}
 	return b, e
 }
+
+// findWindowsExecutable returns the real path behind the PATH entry, which may
+// be a link: nvm-windows puts one there. The checks refuse links, so they run on
+// what the link leads to, and that is what the task starts.
 func findWindowsExecutable(name, path string) (string, error) {
+	missing := fmt.Errorf("no %s on the PATH", platform.Exe(name))
 	for _, dir := range filepath.SplitList(path) {
 		if !filepath.IsAbs(dir) || unsafeWindowsPath(dir) {
 			continue
 		}
 		p := filepath.Join(dir, platform.Exe(name))
-		if platform.CheckPath(p, false, false) == nil {
-			return p, nil
+		real, e := platform.Canonical(p)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
 		}
+		if e == nil && unsafeWindowsPath(real) {
+			e = fmt.Errorf("%s is not on a local disk", real)
+		}
+		if e == nil {
+			e = platform.CheckPath(real, false, false)
+		}
+		if e == nil {
+			return real, nil
+		}
+		missing = fmt.Errorf("%s was refused: %w", p, e)
 	}
-	return "", errors.New("executable missing")
+	return "", missing
 }
 
 // Retain the actual native executable and every safe ancestor through its probes
@@ -245,28 +252,57 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	if native {
-		release, err := pinWindowsExecutable(o.Node)
-		if err != nil {
-			return Result{}, fmt.Errorf("unsafe Node executable: %w", err)
-		}
-		defer release()
-	}
-	if e = nodeCapabilities(ctx, o); e != nil {
-		return Result{}, e
-	}
 	files, e := distribution(binary)
 	if e != nil {
 		return Result{}, e
 	}
 	release := filepath.Join(root(o.Home), releaseDigest(o.Version, files))
-	unit, e := windowsDefinition(o.Home, o.Node, release)
-	if e != nil {
+	named, recorded := o.Node, [2]string{}
+	unpinNode := func() {}
+	defer func() { unpinNode() }()
+	search := func() (string, error) { return findWindowsExecutable("node", o.Getenv("PATH")) }
+	use := func(ctx context.Context, node string) error {
+		if !filepath.IsAbs(node) || unsafeWindowsPath(node) {
+			return errors.New("Node must be an absolute Windows executable path")
+		}
+		o.Node = node
+		if native {
+			if e := platform.CheckPath(node, false, false); e != nil {
+				return fmt.Errorf("unsafe Node executable: %w", e)
+			}
+			unpin, e := pinWindowsExecutable(node)
+			if e != nil {
+				return fmt.Errorf("unsafe Node executable: %w", e)
+			}
+			unpinNode()
+			unpinNode = unpin
+			o.Run = windowsRunner(o)
+		}
+		return nodeCapabilities(ctx, o)
+	}
+	var unit []byte
+	var definition windowsTask
+	var desired manifest
+	plan := func() error {
+		if e := selectNode(ctx, named, recorded, search, use); e != nil {
+			return e
+		}
+		if unit, e = windowsDefinition(o.Home, o.Node, release); e != nil {
+			return e
+		}
+		desired = manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(unit)}
+		return json.Unmarshal(unit, &definition)
+	}
+	if named == "" {
+		old, pending, e := optionalManifests(o.Home)
+		if e != nil {
+			return Result{}, e
+		}
+		recorded = recordedNodes(old, pending)
+	}
+	if e = plan(); e != nil {
 		return Result{}, e
 	}
-	var definition windowsTask
-	_ = json.Unmarshal(unit, &definition)
-	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(unit)}
 	// Capability/conflict/custom-task checks precede ALL installation writes,
 	// including lock creation, staging, or recording pending metadata.
 	state, e := inspectTask(ctx, o, definition)
@@ -310,6 +346,12 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
+	if now := recordedNodes(old, pending); named == "" && now != recorded {
+		recorded = now
+		if e = plan(); e != nil {
+			return Result{}, e
+		}
+	}
 	if o.Automatic {
 		if m := automaticKeeps(o.Version, func(m *manifest) bool { return m.Release == release }, old, pending); m != nil {
 			return Result{}, &KeptError{Installed: m.kept(), Running: o.Version, Active: state.State == 4 && pending == nil}
@@ -332,6 +374,9 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	// Persist intent BEFORE stopping or replacing live paths. In particular a
 	// same-version repair must not be mistaken for a successfully activated release.
+	if e = backUpUnit(o.Home, current, unit); e != nil {
+		return Result{}, e
+	}
 	if e = writeManifest(o.Home, pendingName, desired); e != nil {
 		return Result{}, e
 	}
@@ -354,16 +399,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	restart = restart || repaired
 	if string(current) != string(unit) {
-		if len(current) > 0 {
-			backup := filepath.Join(root(o.Home), "unit-backups", sum(current)+".task.json")
-			if e = mkdirSafe(o.Home, filepath.Dir(backup), 0700); e != nil {
-				return Result{}, e
-			}
-			if e = atomicWrite(backup, current, 0600); e != nil {
-				return Result{}, e
-			}
-		}
-		if e = atomicWriteIf(desired.Unit, unit, 0600, platform.Unchanged(desired.Unit, current, len(current) > 0, errCustomTask)); e != nil {
+		if e = atomicWriteIf(desired.Unit, unit, 0600, platform.Unchanged(desired.Unit, current, len(current) > 0, customTask(o.Home))); e != nil {
 			return Result{}, e
 		}
 	}
@@ -373,7 +409,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	if e = acceptTask(state, o.Home, old, pending); e != nil {
+	if e = acceptTask(state, o.Home, current, old, pending); e != nil {
 		return Result{}, e
 	}
 	if !state.Exists || state.Definition != definition {
@@ -420,6 +456,9 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e = os.Remove(filepath.Join(root(o.Home), pendingName)); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return Result{}, e
 	}
+	if old != nil && old.Release != release {
+		prune(ctx, o.Home, release, old.Release)
+	}
 	r := desired.result(true)
 	r.BinarySHA256 = sum(binary)
 	return r, nil
@@ -442,17 +481,12 @@ func previewWindowsRelease(ctx context.Context, release string, files map[string
 	if !repairAllowed {
 		return false, errors.New("unrecognized staged release is modified; refusing replacement")
 	}
-	return false, safeBackupTree(ctx, release)
+	_, e := safeBackupTree(ctx, release)
+	return false, e
 }
 
-var errCustomTask = errors.New("custom or modified managed delivery task definition; refusing replacement")
-
 func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest, []byte, error) {
-	old, e := optionalManifest(home, manifestName)
-	if e != nil {
-		return nil, nil, nil, e
-	}
-	pending, e := optionalManifest(home, pendingName)
+	old, pending, e := optionalManifests(home)
 	if e != nil {
 		return nil, nil, nil, e
 	}
@@ -461,17 +495,17 @@ func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest,
 		return nil, nil, nil, e
 	}
 	if len(b) > 0 {
-		recognized := false
+		recognized := pending != nil && backedUp(home, b)
 		for _, m := range []*manifest{old, pending} {
 			if m != nil && sum(b) == m.UnitHash {
 				recognized = true
 			}
 		}
 		if !recognized {
-			return nil, nil, nil, errCustomTask
+			return nil, nil, nil, customTask(home)
 		}
 	}
-	if e = acceptTask(state, home, old, pending); e != nil {
+	if e = acceptTask(state, home, b, old, pending); e != nil {
 		return nil, nil, nil, e
 	}
 	return old, pending, b, nil

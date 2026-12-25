@@ -160,13 +160,19 @@ type Hub struct {
 	// EgressPolicy().Client(AvatarFetchTimeout). Tests swap in a client
 	// that trusts their TLS server.
 	AvatarClient *http.Client
+	// AvatarWait is how long an avatar set waits for each of its places; 0
+	// means DefaultAvatarWait.
+	AvatarWait time.Duration
 	// NotifyRetry is the wait before each retry of a failed notification;
 	// nil means DefaultNotifyRetry (3 retries over 30 s).
 	NotifyRetry []time.Duration
 
 	// Activity is the operator's live, lossy feed of committed thread
-	// activity (GET /v1/admin/activity). The zero value is ready.
+	// activity and changed hosts (GET /v1/admin/activity). The zero value is
+	// ready.
 	Activity ActivityFeed
+
+	hosts hostTable // the machines' latest reports (ReportHost)
 
 	retentionMu          sync.Mutex
 	retentionLast        EventRetentionStatus

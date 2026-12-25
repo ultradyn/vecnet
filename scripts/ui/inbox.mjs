@@ -146,11 +146,14 @@ try {
       const now = Date.parse((await snapshot()).now);
       const r = await asPeer('codex', 'POST', '/v1/messages', {
         idempotency_key: 'inbox-keyboard-answer', thread_id: demo.threads.hosting, recipients: [demo.operator_peer], kind: 'approval_request', priority: 'wake',
-        content: { text: 'Proceed with the keyboard check?' },
+        content: { text: '```sh\nmake keyboard-check\n```\nIt takes a minute.' },
         approval_request: { approval_id: id, question: 'Proceed with the keyboard check?', options: ['yes', 'no'], expires_at: new Date(now + 60 * 60_000).toISOString() },
       });
       assert(r.ok, `keyboard approval: ${r.status}`);
       const yes = card(id).getByRole('button', { name: 'Yes', exact: true });
+      // The two lines of the preview are the command, not the marks of its code block.
+      const preview = await card(id).locator('.ex').textContent();
+      assert(preview === 'make keyboard-check\nIt takes a minute.', `approval preview ${JSON.stringify(preview)}`);
       const fail = route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'Answer temporarily unavailable', details: {} } }) });
       await page.route('**/v1/messages', fail);
       await yes.focus();

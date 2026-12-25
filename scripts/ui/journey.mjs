@@ -128,6 +128,9 @@ try {
         assert((await inbox()).me.presence === 'idle', 'TUI heartbeat did not preserve the hub state');
         await page.locator('#me .who', { hasText: /^max is idle$/ }).waitFor();
         await waitFor('max@vecnet · idle');
+        // The 20 minutes above ran out the time limit of the page's event poll,
+        // and the short wait before it asks again needs a clock that runs.
+        await page.clock.resume();
       });
 
       await check('hub advance closes approval in both clients with expired history', async () => {

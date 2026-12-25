@@ -3,11 +3,13 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/opapi"
 	"github.com/XertroV/vecnet/internal/tui/theme"
 )
@@ -107,9 +109,14 @@ func sideAnyUnread(by map[string]int) map[string]any {
 	return out
 }
 
+// sidePageOf is a page's open threads. The unfiltered page the lists fall back
+// on holds archived ones too.
 func sidePageOf(p opapi.ThreadPage) sidePage {
 	out := sidePage{Next: p.Next != nil && *p.Next != ""}
 	for _, row := range p.Threads {
+		if row.ArchivedAt != nil {
+			continue
+		}
 		title := ""
 		if row.Thread.Title != nil {
 			title = *row.Thread.Title
@@ -133,6 +140,13 @@ func sideFilter(rows []opapi.ThreadRow, me string, mine bool) []opapi.ThreadRow 
 		}
 	}
 	return out
+}
+
+// listing reports whether one of the lists is still to come, and with it the
+// thread to open first. A stopped client gets no more of them.
+func (s *chatScreen) listing(m *Model) bool {
+	yours, others := s.groups(m)
+	return !m.stopped() && (yours.State == "loading" || others.State == "loading")
 }
 
 func (s *chatScreen) selectable(m *Model) []string {
@@ -177,7 +191,12 @@ func (s *chatScreen) listLines(m *Model, w int) []chatListLine {
 			on := r.ID == m.CurrentThread
 			lines = append(lines,
 				chatListLine{draw: func() string { return sideTitleLine(th, r, w, on) }, id: r.ID},
-				chatListLine{draw: func() string { return sideMetaLine(th, r, w, on) }, id: r.ID},
+				chatListLine{draw: func() string {
+					if at, err := envelope.ParseTime(r.LastAt); err == nil {
+						m.redrawAge(at.Truncate(time.Millisecond), 24*time.Hour)
+					}
+					return sideMetaLine(th, r, w, on)
+				}, id: r.ID},
 			)
 		}
 	}

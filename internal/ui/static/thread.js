@@ -28,7 +28,11 @@ const drafts = new Map();
 let failed = [];
 let era = 0; // changes at sign-out, so a late failure is not kept for the next sign-in
 let takeFailed = () => {}; // the open view's: fills its box from failed while it is empty
-export function forgetDrafts() { drafts.clear(); failed = []; era++; }
+let written = () => false; // the open view's: whether its reply box holds text or a file
+const flying = new Set(); // replies without an answer, also of a view that closed
+export function forgetDrafts() { drafts.clear(); failed = []; flying.clear(); era++; }
+// unsent reports whether a reload of the page would lose a reply.
+export const unsent = () => !!([...drafts.values()].some(d => d.text) || failed.length || flying.size || written());
 const sentence = s => s.replace(/\.?$/, '.');
 const FILES_GONE = ' Its files were not kept: attach them again.';
 
@@ -313,6 +317,7 @@ export function mount(root, ctx) {
     if (draft.replyTo) body.in_reply_to = draft.replyTo;
     if (draft.files.length) body.attachments = draft.files;
     S.sending = true;
+    flying.add(S);
     S.sent = submitted;
     S.banner = null;
     btn.disabled = true;
@@ -349,6 +354,7 @@ export function mount(root, ctx) {
         S.banner = err;
       }
     } finally {
+      flying.delete(S);
       S.sending = false;
       btn.disabled = false;
       takeOldest();
@@ -677,6 +683,7 @@ export function mount(root, ctx) {
   drafts.delete(threadId);
   if (saved) restore(saved); else takeOldest();
   const take = takeFailed = () => { takeOldest(); render(); };
+  const holds = written = () => !!(comp.querySelector('textarea').value.trim() || atts.items().length);
   const cover = new ResizeObserver(coverChanged);
   cover.observe(comp);
 
@@ -949,6 +956,7 @@ export function mount(root, ctx) {
       drafts.set(threadId, keptReply({ ...S, text, files }, pending, pending || files.length || S.banner?.lost ? S.banner : null));
     }
     if (takeFailed === take) takeFailed = () => {};
+    if (written === holds) written = () => false;
     gone = true;
     clearInterval(timer);
     clearTimeout(expiryTimer);

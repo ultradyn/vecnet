@@ -61,3 +61,14 @@ func (h *Hub) HoldReachWrites() (release func()) {
 func (h *Hub) OnboardReplay(ctx context.Context, c auth.Caller, n onboarding.Normalized) (onboarding.SubmitResult, error) {
 	return h.onboardReplay(ctx, c, n)
 }
+
+// RefreshHistoryRetentionStatus exposes refreshHistoryRetentionStatus to the
+// external hub_test package.
+func (h *Hub) RefreshHistoryRetentionStatus(ctx context.Context) error {
+	return h.refreshHistoryRetentionStatus(ctx)
+}
+
+// HoldAvatarDecodes takes every place for an avatar decode until release runs.
+func HoldAvatarDecodes() (release func(), err error) {
+	return avatarDecodeSlot(context.Background(), smallAvatarDecode+1)
+}

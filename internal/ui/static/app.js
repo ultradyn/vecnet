@@ -1,24 +1,26 @@
 // vecnet operator UI shell: sign-in, nav, routing. Screens are modules that
 // export mount(root, ctx) and return an unmount function. Beyond the plan's
 // list, ctx carries threadId and threadDetail (the detail behind the tab's
-// title) on a thread route, and the session's shared `peers`, `threads` and
-// `inboxHead` resources, so a screen need not refetch them. The sidebar's
-// thread lists are the shell's own (see renderNav).
+// title) on a thread route, `tab` (whether the page is hidden), and the
+// session's shared `peers`, `threads` and `inboxHead` resources, so a screen
+// need not refetch them. The sidebar's thread lists are the shell's own (see
+// renderNav).
 // The operator secret stays in localStorage and travels only in
 // Authorization (PROTOCOL §2).
 import { activityAction } from './activity-model.js';
 import { createActivity } from './activity.js';
 import { createApi } from './api.js';
 import { createAppearance } from './appearance.js';
-import { showBuildInfo } from './build-info.js';
+import { createBuildInfo } from './build-info.js';
 import { createUpdate } from './update.js';
 import { avatarHash, createAvatarCache } from './avatar-model.js';
 import * as compose from './compose.js';
-import { connectionState } from './connection-model.js';
+import { connectionState, tabOf } from './connection-model.js';
 import * as dash from './dash.js';
 import * as threadsBrowse from './threads.js';
 import { h, peerLink, toast } from './dom.js';
 import { clean, short, title } from './format.js';
+import * as hosts from './hosts.js';
 import * as inbox from './inbox.js';
 import { addAgentPrefill } from './invite-model.js';
 import { closeInvite, openInvite } from './invite.js';
@@ -36,6 +38,7 @@ import * as thread from './thread.js';
 
 const LOGIN_TITLE = 'vecnet · operator inbox';
 const SECRET_KEY = 'vecnet.ui.secret';
+const BUILD_KEY = 'vecnet.ui.build';
 const PEERS_REFRESH = 60000;
 const CONN_CLASS = { live: 'live', reconnecting: 'retry', stopped: 'off', restarting: 'warn' };
 const $ = id => document.getElementById(id);
@@ -45,6 +48,7 @@ const SCREENS = {
   thread: { screen: thread, aside: threadAside.mountAside },
   dash: { screen: dash },
   peers: { screen: { mount: (root, ctx) => dash.mount(root, { ...ctx, peerBrowse: true }) } },
+  hosts: { screen: hosts },
   threads: { screen: threadsBrowse },
   peer: { screen: peer },
   new: { screen: compose },
@@ -69,6 +73,7 @@ function parseRoute(hash) {
   const browse = hash.match(/^#(threads|peers)(?:\?(.*))?$/);
   if (browse) return { name: browse[1], view: browse[1], query: new URLSearchParams(browse[2] || '') };
   if (hash === '#dash') return { name: 'dash', view: 'dash' };
+  if (hash === '#hosts') return { name: 'hosts', view: 'hosts' };
   if (hash === '#new') return { name: 'new', view: 'new' };
   if (hash === '#settings') return { name: 'settings', view: 'settings' };
   const p = hash.match(/^#peer\/([A-Za-z0-9_]+)$/);
@@ -80,6 +85,24 @@ function parseRoute(hash) {
 }
 
 let session = null;
+
+// The lists are drawn afresh, and a browser sends no click for a press whose
+// element went before the release. So they wait while a row is pressed.
+let pressed = false, owed = false, releasing = 0;
+$('app').addEventListener('pointerdown', e => {
+  if (e.button > 1 || !e.target.closest('#threads, #others, #results')) return;
+  clearTimeout(releasing);
+  pressed = true;
+}, true);
+const letGo = ms => { if (pressed) { clearTimeout(releasing); releasing = setTimeout(release, ms); } };
+window.addEventListener('click', () => letGo(0), true);
+// A press may end without a click, and after a tap the click takes a moment.
+for (const type of ['pointerup', 'pointercancel', 'dragend', 'contextmenu', 'blur']) window.addEventListener(type, () => letGo(100));
+function release() {
+  pressed = false;
+  if (owed && session) renderNav(session, parseRoute(session.shownHash || location.hash));
+  owed = false;
+}
 
 function showLogin(msg, secret = '') {
   if (document.title !== LOGIN_TITLE) document.title = LOGIN_TITLE;
@@ -120,10 +143,10 @@ function renderNav(s, route) {
   const named = ((s.peers.get() || {}).peers || []).find(p => p.peer_id === route.id);
   const label = route.view === 'thread' ? title((detail && detail.row && detail.row.thread) || threads.find(t => t.thread_id === id), s.me, s.nameOf) || 'Thread'
     : route.view === 'peer' ? (named && named.name) || 'Peer'
-    : ({ inbox: 'Inbox', new: 'New message', dash: 'Dashboard', peers: 'Peers', threads: 'Threads', settings: 'Settings' })[route.view];
+    : ({ inbox: 'Inbox', new: 'New message', dash: 'Dashboard', peers: 'Peers', hosts: 'Hosts', threads: 'Threads', settings: 'Settings' })[route.view];
   const tabTitle = (unread > 0 ? '(' + unread + ') ' : '') + clean(label) + ' · vecnet';
   if (document.title !== tabTitle) document.title = tabTitle;
-  for (const n of ['inbox', 'new', 'dash', 'threads', 'peers', 'settings']) {
+  for (const n of ['inbox', 'new', 'dash', 'threads', 'peers', 'hosts', 'settings']) {
     const a = $('nav-' + n), on = route.name === n;
     a.className = on ? 'on' : '';
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -131,6 +154,7 @@ function renderNav(s, route) {
   $('nav-add').disabled = !s.ctx; // the invite needs the session's api
   const now = s.store.hubNow(), mineRes = s.mine;
   if (s.search) s.search.refresh(); // a directory rename also updates the scope chip
+  if (pressed) { owed = true; return; }
   // Search replaces the thread lists; closing it redraws their current state.
   const open = !!(s.search && s.search.state().open);
   $('lists').hidden = open;
@@ -289,12 +313,13 @@ function start(secret) {
     onUnauthorized: () => { if (session === s) signOut('The hub rejected that secret.'); },
     now: () => hubClock(),
   });
-  const store = createStore({ api });
+  const tab = tabOf(document);
+  const store = createStore({ api, tab });
   hubClock = () => store.hubNow();
-  // The operator activity feed (PROTOCOL §2.13): one stream per tab, shared
+  // The operator activity feed (PROTOCOL §2.13): one stream per shown tab, shared
   // by the sidebar and the dashboard. Activity in threads the operator is not
   // in reaches it only this way.
-  const activity = createActivity({ api, signal: stop.signal });
+  const activity = createActivity({ api, tab, signal: stop.signal });
   const notices = createNotices({ api, store, root: $('notices'), onPhase: () => renderConn(store, activity, notices) });
   // Hub update indicator: a sidebar card when npm has a newer vecnet.
   const update = createUpdate({ api, root: $('hub-update'), toast });
@@ -354,7 +379,7 @@ function start(secret) {
     if (!op) return;
     s.me = op.peer_id;
     s.ctx = {
-      api, store, activity, me: s.me, nameOf, kindOf, avatars, avatarOf, peers, threads, inboxHead, toast, appearance,
+      api, store, activity, tab, me: s.me, nameOf, kindOf, avatars, avatarOf, peers, threads, inboxHead, toast, appearance,
       nav: hash => { location.hash = hash; },
       replaceRoute: hash => { history.replaceState(null, '', hash); s.shownHash = hash; s.mounted = routeKey(parseRoute(hash)); },
       setLeaveGuard: fn => { s.leaveGuard = fn || null; },
@@ -383,7 +408,12 @@ function start(secret) {
   $('hubname').textContent = location.host;
   $('view').replaceChildren(h('div', { class: 'loading', text: 'Connecting to the hub…' }));
   renderConn(store, activity, notices);
+  // An announced restart, as after an update, shows only on the activity feed;
+  // the pump waits it out and stays live.
+  const reread = state => { if (state === 'live') buildInfo.refresh(); };
   s.offs.push(
+    store.onConn(reread),
+    activity.onConn(reread),
     store.onConn(() => renderConn(store, activity, notices)),
     activity.onConn(() => renderConn(store, activity, notices)),
     store.onRestart(ms => notices.poll(ms)),
@@ -443,9 +473,9 @@ $('login-form').addEventListener('submit', e => {
   if (secret) signIn(secret);
 });
 // leaving reports whether unsaved work may be dropped: true when there is
-// none, or the operator agrees to lose it.
-function leaving(s) {
-  const msg = s && s.leaveGuard ? s.leaveGuard() : '';
+// none, or the operator agrees to lose it. more names what else is lost.
+function leaving(s, more = '') {
+  const msg = [s && s.leaveGuard ? s.leaveGuard() : '', more].filter(Boolean).join('\n\n');
   return !msg || window.confirm(msg);
 }
 $('signout').addEventListener('click', () => { if (leaving(session)) signOut(''); });
@@ -492,7 +522,15 @@ document.addEventListener('click', e => {
 // The local read list was replaced by the hub's read state.
 removeLocal('vecnet.ui.read');
 
-showBuildInfo($('build-info'));
+// Going Back takes the scripts from the browser's cache without asking the hub,
+// so they are the ones that the last ordinary load in this browser got.
+const wentBack = performance.getEntriesByType('navigation')[0]?.type === 'back_forward';
+const buildInfo = createBuildInfo($('build-info'), {
+  loaded: (wentBack && readLocal(BUILD_KEY)) || '',
+  onLoaded: build => writeLocal(BUILD_KEY, build),
+  // close() lets go of unsaved settings, or the browser would ask once more.
+  reload: () => { if (leaving(session, compose.unsent() || thread.unsent() ? 'Reload? A message or reply that you have not sent will be lost.' : '')) { if (session) session.close(); location.reload(); } },
+});
 
 const stored = readLocal(SECRET_KEY);
 if (stored) start(stored);

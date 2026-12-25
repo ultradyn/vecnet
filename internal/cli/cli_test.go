@@ -1151,6 +1151,148 @@ func TestPrincipalLimitsWarnsUnscoped(t *testing.T) {
 	}
 }
 
+// An empty allow-list lets a peer message everyone, so only --clear may send one.
+func TestPeerScopeKeepsListsWithoutClear(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	peer, secret := env.NewPeer("session", "restricted")
+	other, _ := env.NewPeer("session", "other")
+	restricted := profileUser(t, env.URL, secret)
+	out := op.mustRun("peer", "scope", peer, "--allow", env.OperatorPeer+","+env.OperatorPeer)
+	if want := "scopes set for " + peer + ": allow 1 deny 0: may message only the allowed\n"; out != want {
+		t.Fatalf("allow printed %q, want %q", out, want)
+	}
+	for _, args := range [][]string{
+		nil,
+		{"--allow", ""},
+		{"--allow="},
+		{"--allow", " , "},
+		{"--deny", ""},
+		{"--allow", env.OperatorPeer, "--deny", ""},
+		{"--deny", other, "--deny", ""}, // --deny "$A" --deny "$B" without B
+		{"--deny", "", "--deny", other},
+		{"--deny", other + ","}, // --deny "$A,$B" without B
+		{"--allow", " ," + env.OperatorPeer},
+		{"--clear", "--allow", env.OperatorPeer},
+		{"--clear", "--deny="},
+	} {
+		code, out, errs := op.run(append([]string{"peer", "scope", peer}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(errs, "--clear") {
+			t.Fatalf("peer scope %q = %d %q %q, want a usage error that names --clear", args, code, out, errs)
+		}
+		if code, _, errs := restricted.run("send", other, "hi", "--hold"); code != 2 || !strings.Contains(errs, "scope_denied") {
+			t.Fatalf("after peer scope %q a denied send = %d %q", args, code, errs)
+		}
+	}
+	// The hub replaces both lists, so --deny alone ends the allow-list.
+	out = op.mustRun("peer", "scope", peer, "--deny", env.OperatorPeer)
+	if want := "scopes set for " + peer + ": allow 0 deny 1: may message everyone except the denied\n"; out != want {
+		t.Fatalf("deny printed %q, want %q", out, want)
+	}
+	out = op.mustRun("peer", "scope", peer, "--clear")
+	if want := "scopes set for " + peer + ": allow 0 deny 0: may message everyone\n"; out != want {
+		t.Fatalf("clear printed %q, want %q", out, want)
+	}
+	restricted.mustRun("send", env.OperatorPeer, "hi", "--hold")
+}
+
+// A flag that a peer subcommand does not use must not look as if it had been
+// applied: the new peer would be able to message everyone.
+func TestPeerRefusesFlagsThatItIgnores(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	peer, _ := env.NewPeer("session", "present")
+	before := rowCountCLI(t, env, `SELECT count(*) FROM peers`)
+	add := []string{"peer", "add", "--kind", "session", "--name", "limited"}
+	for _, args := range [][]string{
+		append(add[:len(add):len(add)], "--allow", env.OperatorPeer),
+		append(add[:len(add):len(add)], "--deny", env.OperatorPeer),
+		append(add[:len(add):len(add)], "--clear"),
+		{"peer", "invite", "--name", "limited", "--allow", env.OperatorPeer},
+		{"peer", "rename", peer, "renamed", "--deny", env.OperatorPeer},
+		{"peer", "avatar", peer, "--clear", "--allow", env.OperatorPeer},
+	} {
+		code, out, errs := op.run(args...)
+		if code != 1 || out != "" || !strings.Contains(errs, "peer scope") {
+			t.Errorf("%q = %d %q %q, want a usage error that names peer scope", args, code, out, errs)
+		}
+	}
+	for _, args := range [][]string{
+		append(add[:len(add):len(add)], "--sends-per-min", "1"),
+		append(add[:len(add):len(add)], "--threads-per-hour", "1"),
+		{"peer", "scope", peer, "--allow", env.OperatorPeer, "--sends-per-min", "1"},
+	} {
+		code, out, errs := op.run(args...)
+		if code != 1 || out != "" || !strings.Contains(errs, "peer limits") {
+			t.Errorf("%q = %d %q %q, want a usage error that names peer limits", args, code, out, errs)
+		}
+	}
+	op.mustRun("peer", "limits", peer, "--sends-per-min", "5", "--threads-per-hour", "5")
+	if n := rowCountCLI(t, env, `SELECT count(*) FROM peers`); n != before {
+		t.Fatalf("%d peers were added", n-before)
+	}
+	op.mustRun("peer", "avatar", peer, "--clear")
+}
+
+func TestPrincipalScopeKeepsListsWithoutClear(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	prn, _ := env.NewPrincipal("scoped-defaults")
+	denied, _ := env.NewPeer("session", "deny")
+	out := op.mustRun("principal", "scope", prn, "--allow", env.OperatorPeer, "--deny", denied)
+	if want := "scopes set for " + prn + ": allow 1 deny 1: peers it creates later may message only the allowed, never the denied\n"; out != want {
+		t.Fatalf("scope printed %q, want %q", out, want)
+	}
+	for _, args := range [][]string{nil, {"--allow", ""}, {"--deny", " , "}, {"--deny", denied, "--deny", ""}, {"--clear", "--deny", denied}} {
+		code, out, errs := op.run(append([]string{"principal", "scope", prn}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(errs, "--clear") {
+			t.Fatalf("principal scope %q = %d %q %q, want a usage error that names --clear", args, code, out, errs)
+		}
+		if rows := op.mustRun("principal", "list"); !strings.Contains(rows, "default-scopes allow 1 deny 1") {
+			t.Fatalf("after principal scope %q: %s", args, rows)
+		}
+	}
+	out = op.mustRun("principal", "scope", prn, "--clear")
+	if want := "scopes set for " + prn + ": allow 0 deny 0: peers it creates later may message everyone\n"; out != want {
+		t.Fatalf("clear printed %q, want %q", out, want)
+	}
+	if rows := op.mustRun("principal", "list"); !strings.Contains(rows, "default-scopes none") {
+		t.Fatalf("after --clear: %s", rows)
+	}
+}
+
+func TestNotifySetKeepsRoutesWithoutClear(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	routes := func() int {
+		t.Helper()
+		var n int
+		if err := env.Hub.DB.QueryRowContext(context.Background(), `SELECT count(*) FROM notify_routes`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	op.mustRun("notify", "set", "--url", "https://example.com/hook", "--filter", "all")
+	if n := routes(); n != 1 {
+		t.Fatalf("%d routes after notify set, want 1", n)
+	}
+	for _, args := range [][]string{nil, {"--url", "", "--filter", "all"}, {"--clear", "--url", "https://example.com/hook", "--filter", "all"}} {
+		code, out, errs := op.run(append([]string{"notify", "set"}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(errs, "--clear") {
+			t.Fatalf("notify set %q = %d %q %q, want a usage error that names --clear", args, code, out, errs)
+		}
+		if n := routes(); n != 1 {
+			t.Fatalf("%d routes after notify set %q, want 1", n, args)
+		}
+	}
+	if out := op.mustRun("notify", "set", "--clear"); out != "no notification routes\n" {
+		t.Fatalf("clear printed %q", out)
+	}
+	if n := routes(); n != 0 {
+		t.Fatalf("%d routes after --clear, want 0", n)
+	}
+}
+
 func TestPrincipalScopeAndList(t *testing.T) {
 	env := testhub.Start(t)
 	prn, _ := env.NewPrincipal("scope-list")

@@ -327,3 +327,46 @@ func TestTailRetriesHandleAndAck(t *testing.T) {
 		})
 	}
 }
+
+// Only the hub's own hub_moved refusal ends the tail. It carries the checked
+// details, so the caller can say where the hub went.
+func TestTailHubMoved(t *testing.T) {
+	for _, code := range []string{"hub_moved", "gone", ""} {
+		t.Run("code "+code, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusGone)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": "moved", "details": map[string]any{"new_url": "https://next.example/hub/", "extra": "unchecked"}}})
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c := New(srv.URL, "secret")
+			c.sleep = func(ctx context.Context, _ time.Duration) error {
+				if calls.Load() == 3 {
+					cancel()
+				}
+				return ctx.Err()
+			}
+			var states []string
+			err := c.Tail(ctx, func(Batch) error { t.Error("refusal called handler"); return nil }, func(s string) { states = append(states, s) })
+			if code != "hub_moved" {
+				if !errors.Is(err, context.Canceled) || calls.Load() != 3 {
+					t.Fatalf("err=%v calls=%d, want retries until the cancel", err, calls.Load())
+				}
+				return
+			}
+			var e *Error
+			if !errors.Is(err, ErrMoved) || !errors.As(err, &e) || calls.Load() != 1 {
+				t.Fatalf("err=%v calls=%d", err, calls.Load())
+			}
+			if want := map[string]any{"new_url": "https://next.example/hub/"}; !reflect.DeepEqual(e.Details, want) {
+				t.Errorf("details %v, want %v", e.Details, want)
+			}
+			if want := []string{"connecting"}; !reflect.DeepEqual(states, want) {
+				t.Errorf("states %v, want %v", states, want)
+			}
+		})
+	}
+}

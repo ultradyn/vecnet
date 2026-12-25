@@ -8,7 +8,7 @@ test('5. approval: allow once, escalate to an operator thread, expiry denies', a
   const l = await running(env);
   const prompt = (id: string) => env.requester.waitFor(e => {
     const m = delivered(e);
-    return m?.kind === 'approval_request' && m.approval_request?.question.includes(`(${id})`) ? m : undefined;
+    return m?.kind === 'approval_request' && m.content.text.includes(`(${id})`) ? m : undefined;
   }, WAIT, `approval_request ${id}`);
 
   // 1. Allowed once by the requester.
@@ -18,6 +18,7 @@ test('5. approval: allow once, escalate to an operator thread, expiry denies', a
   assert.equal(card.in_reply_to, l.launchId);
   assert.equal(card.priority, 'wake');
   assert.deepEqual(card.approval_request!.options, ['allow once', 'deny', 'escalate']);
+  assert.match(card.approval_request!.question, /Write .*README\.md/);
   const permission = card.metadata['launch.permission'];
   assert.deepEqual(validateSchema(PERMISSION_SCHEMA, permission), []);
   assert.ok(Buffer.byteLength(JSON.stringify(permission)) < 6 * 1024);
@@ -30,7 +31,7 @@ test('5. approval: allow once, escalate to an operator thread, expiry denies', a
   await env.requester.respond(card2, 'escalate');
   const opCard = await env.operator.waitFor(e => {
     const m = delivered(e);
-    return m?.kind === 'approval_request' && m.approval_request?.question.includes('(p2)') ? m : undefined;
+    return m?.kind === 'approval_request' && m.content.text.includes('(p2)') ? m : undefined;
   }, WAIT, 'operator approval_request');
   assert.notEqual(opCard.thread_id, l.thread);
   assert.equal(opCard.metadata['launch.escalated_from'], card2.approval_request!.approval_id);

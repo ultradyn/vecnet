@@ -79,7 +79,7 @@
         "seconds": 0.534
       },
       "connectors/launcher/test/parent-bridge.test.ts": {
-        "seconds": 0.654
+        "seconds": 6.5
       },
       "connectors/launcher/test/presence.test.ts": {
         "seconds": 0.51
@@ -94,7 +94,7 @@
         "seconds": 0.541
       },
       "connectors/launcher/test/acp-permission.test.ts": {
-        "seconds": 0.505
+        "seconds": 1.6
       },
       "connectors/launcher/test/backends/paseo.test.ts": {
         "seconds": 12,
@@ -119,7 +119,7 @@
         "seconds": 0.532
       },
       "connectors/launcher/test/permission.test.ts": {
-        "seconds": 0.537
+        "seconds": 2.6
       },
       "connectors/launcher/test/reattach.test.ts": {
         "seconds": 0.545
@@ -165,7 +165,7 @@
         "seconds": 0.646
       },
       "connectors/launcher/test/redact.test.ts": {
-        "seconds": 0.502
+        "seconds": 7
       },
       "connectors/launcher/test/sweep.test.ts": {
         "seconds": 0.512
@@ -252,7 +252,7 @@
         "seconds": 0.541
       },
       "connectors/launcher/test/parent-bridge.test.ts": {
-        "seconds": 0.795
+        "seconds": 8
       },
       "connectors/launcher/test/presence.test.ts": {
         "seconds": 0.512
@@ -267,7 +267,7 @@
         "seconds": 0.581
       },
       "connectors/launcher/test/acp-permission.test.ts": {
-        "seconds": 0.509
+        "seconds": 2.2
       },
       "connectors/launcher/test/backends/paseo.test.ts": {
         "seconds": 80,
@@ -292,7 +292,7 @@
         "seconds": 0.937
       },
       "connectors/launcher/test/permission.test.ts": {
-        "seconds": 0.572
+        "seconds": 3.4
       },
       "connectors/launcher/test/reattach.test.ts": {
         "seconds": 1.55
@@ -337,7 +337,7 @@
         "seconds": 1.266
       },
       "connectors/launcher/test/redact.test.ts": {
-        "seconds": 0.503
+        "seconds": 9
       },
       "connectors/launcher/test/sweep.test.ts": {
         "seconds": 0.519

@@ -952,7 +952,7 @@ func TestLocalStartupDoesNotScheduleForRefusedCopy(t *testing.T) {
 				a, root, _ := localRegistryFixture(t)
 				localPolicyHook(t, a, root, tc.reported)
 				localPolicyVersion(t, tc.running)
-				digest := localBinarySHA256
+				digest := localBinarySHA256()
 				if tc.otherBytes {
 					digest = strings.Repeat("a", 64)
 				}
@@ -2138,7 +2138,7 @@ func TestLocalStartupLeavesLastingFailuresToPeriodicCheck(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().Add(-time.Minute)}
+				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now().Add(-time.Minute)}
 				tc.change(&report)
 				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
 					t.Fatal(err)
@@ -2160,7 +2160,7 @@ func TestLocalStartupRepairsHooksAdoptedAtTheTimeOfTheLastAttempt(t *testing.T) 
 		a, root, _ := localRegistryFixture(t)
 		localPolicyVersion(t, "0.2.9")
 		localPolicyHook(t, a, root, "legacy")
-		report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now()}
+		report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
 		if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
 			t.Fatal(err)
 		}
@@ -2171,6 +2171,55 @@ func TestLocalStartupRepairsHooksAdoptedAtTheTimeOfTheLastAttempt(t *testing.T) 
 			t.Fatalf("started %d repairs, want 1", starts)
 		}
 	})
+}
+
+// The newest installation by an older release counts, wherever it is listed: an
+// attempt covers only what was installed before it.
+func TestLocalStartupRepairsTheNewestOlderInstallation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ages   [2]time.Duration
+		starts int
+	}{
+		{"both before the last attempt", [2]time.Duration{time.Hour, 2 * time.Minute}, 0},
+		{"the second after it", [2]time.Duration{time.Hour, 30 * time.Second}, 1},
+		{"the first after it", [2]time.Duration{30 * time.Second, time.Hour}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				localPolicyVersion(t, "0.2.9")
+				localPolicyHook(t, a, root, "0.2.8")
+				other := filepath.Join(root, "other-hooks.json")
+				if err := cliFixtureWriteFile(other, []byte(localPolicyHooks), 0600); err != nil {
+					t.Fatal(err)
+				}
+				localPolicyRegister(t, a, other, "0.2.8")
+				if err := a.updateLocalProject(root, func(p *localProject) error {
+					if len(p.Artifacts) != 2 {
+						t.Errorf("%d installations, want 2", len(p.Artifacts))
+						return nil
+					}
+					for i, age := range tc.ages {
+						p.Artifacts[i].InstalledAt = time.Now().Add(-age)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				report := localRepairReport{localSetupResult: localSetupResult{State: "pending"}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now().Add(-time.Minute)}
+				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+					t.Fatal(err)
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				a.localStartup([]string{"peers"})
+				if starts != tc.starts {
+					t.Fatalf("started %d repairs, want %d", starts, tc.starts)
+				}
+			})
+		})
+	}
 }
 
 func TestEnrollmentForMissingDirectoryWaitsForExplicitRepair(t *testing.T) {

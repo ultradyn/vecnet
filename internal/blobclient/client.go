@@ -80,6 +80,19 @@ func failure(code string) error { return &Error{Code: code} }
 // it to prove a construction failure is not ignored.
 var newTransferRequest = http.NewRequestWithContext
 
+// completionWait waits d between two completions, or until ctx ends. Tests
+// replace it to move their clock instead.
+var completionWait = func(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Read the bounded body before parsing: a decoder can both hide wire errors
 // behind JSON errors and accept a complete JSON value before a disconnect.
 func hubJSON(r io.Reader, out any) error {
@@ -432,15 +445,41 @@ func (c *Client) UploadUsing(ctx context.Context, caps Capabilities, r io.ReadSe
 	if ctx.Err() != nil {
 		return zero, ctx.Err()
 	}
-	// Do not follow the grant's complete_url: construct the trusted endpoint.
-	var ref blobwire.Ref
-	if err = c.json(ctx, "POST", "/v1/blobs/uploads/"+url.PathEscape(g.BlobID)+"/complete", "", struct{}{}, &ref); err != nil {
+	ref, err := c.complete(ctx, g)
+	if err != nil {
 		return zero, err
 	}
 	if ref.BlobID != g.BlobID || ref.SHA256 != digest || ref.Size != size || !verified(digest, ref.SHA256Verified, ref.Integrity) {
 		return zero, failure("bad_response")
 	}
 	return ref, nil
+}
+
+// complete asks the hub to check the stored object. The hub checks only a few at
+// once and answers upload_busy to the rest. The object and its grant are paid
+// for by then, so it asks again until the grant ends and never starts a new one.
+func (c *Client) complete(ctx context.Context, g blobwire.UploadGrant) (blobwire.Ref, error) {
+	end, err := time.Parse(time.RFC3339Nano, g.Upload.ExpiresAt)
+	if err != nil {
+		return blobwire.Ref{}, failure("bad_response")
+	}
+	for {
+		// Do not follow the grant's complete_url: construct the trusted endpoint.
+		var ref blobwire.Ref
+		err := c.json(ctx, "POST", "/v1/blobs/uploads/"+url.PathEscape(g.BlobID)+"/complete", "", struct{}{}, &ref)
+		var e *Error
+		if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests || e.Code != "upload_busy" {
+			return ref, err
+		}
+		// No grant lasts an hour, so a longer hint only has to stay in range.
+		wait := time.Duration(min(max(1, e.RetryAfterSeconds), 3600)) * time.Second
+		if !c.now().Add(wait).Before(end) {
+			return blobwire.Ref{}, err
+		}
+		if err := completionWait(ctx, wait); err != nil {
+			return blobwire.Ref{}, err
+		}
+	}
 }
 
 // Download exchanges a stable reference for a fresh grant on every invocation.
