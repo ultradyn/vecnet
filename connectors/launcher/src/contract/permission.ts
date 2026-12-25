@@ -196,7 +196,8 @@ const LASTING: Partial<Record<Grant, { applies: string; said: RegExp }>> = {
   session: { applies: 'for the rest of the session', said: /\bsession\b/i },
   always: { applies: 'always, also to later requests', said: /\balways\b|\bdon['’]t ask again\b/i },
 };
-const saysGrant = (label: string, said: RegExp) => said.test(label) && !/\b(?:once|only|not|never)\b/i.test(label);
+const DENIES = /\b(?:deny|reject|decline|refuse|cancel|no|never)\b/i;
+const saysGrant = (label: string, said: RegExp) => said.test(label) && !DENIES.test(label) && !/\b(?:once|only|not)\b/i.test(label);
 /** Labels for the list in brackets, or their number: one with other characters could pass for the end of that list. */
 function named(labels: string[], max: number): string {
   const list = labels.map(label=>`"${label}"`).join(', ');
@@ -231,8 +232,10 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   const answerCut = answers.some(a=>a.button !== undefined && !a.button.startsWith(a.label)), answerLost = answers.some(a=>a.button === undefined);
   const lasting = published.options.flatMap(o=>{ const grant = LASTING[o.grants]; return grant ? [{ label: o.label, ...grant }] : []; });
   const unsaid = lasting.filter(o=>!saysGrant(o.label,o.said)).map(o=>o.label);
+  // The label can say the opposite of what the answer does.
+  const allowing = published.options.filter(o=>['once','session','always'].includes(o.grants) && DENIES.test(o.label)).map(o=>o.label);
   const answerLines = [...answers.flatMap(a=>a.button === a.label ? [] : field(a.button === undefined ? 'answer left out' : `answer "${a.button}"`,a.label)),
-    ...lasting.map(o=>`answer "${o.label}" applies: ${o.applies}`)].join('\n');
+    ...allowing.map(label=>`answer "${label}" allows the request`),...lasting.map(o=>`answer "${o.label}" applies: ${o.applies}`)].join('\n');
   const after = [...(answerLines ? [bounded(answerLines,4096)] : []),
     ...(full.reason === undefined || withoutBackticks(full.reason) === line ? [] : field("agent's reason",full.reason)),...field('workspace',full.workspace_root),
     `stays inside the workspace: ${full.outside_workspace === 'unknown' ? 'not known' : full.outside_workspace ? 'no' : 'yes'}`];
@@ -290,6 +293,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
         ...(unsureParts ? ['parts hidden, which may be commands or the host'] : full.redacted ? ['parts hidden'] : []),
         ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
         ...(rawShown ? [] : ['raw request not in the message']),...(answerCut ? ['answers shortened'] : []),...(answerLost ? ['answers left out'] : []),
+        ...(allowing.length ? [`allows the request: ${named(allowing,tight ? 0 : 140)}`] : []),
         ...(unsaid.length ? [`applies to later requests too: ${named(unsaid,tight ? 0 : 140)}`] : []),
         ...(parts(full) === parts(published) ? [] : ['launch.permission shortened'])];
       return `${flags.length ? `[${flags.join('; ')}] ` : ''}${say.join('. ')}`;

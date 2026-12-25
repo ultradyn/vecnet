@@ -546,6 +546,10 @@ test('the card says what an answer grants beyond this request',async t=>{
   // A session answer that says always, or the other way round, does not say what it does.
   for (const label of ['Allow for this session','Allow once, not always'])
     assert.ok((await ask([{id:'a',label,grants:'always'}])).question.startsWith(`[applies to later requests too: "${label}"] Write `),label);
+  // A label can say the opposite of what its answer does.
+  const deny=await ask([{id:'a',label:'Always deny',grants:'always'},{id:'b',label:'Never',grants:'once'},{id:'c',label:'Allow once',grants:'once'}]);
+  assert.match(deny.question,/^\[allows the request: "Always deny", "Never"; applies to later requests too: "Always deny"\] Write /);
+  assert.ok(deny.text.includes('\nanswer "Always deny" allows the request\nanswer "Never" allows the request\n'),deny.text);
   // The agent chooses the label, so it cannot pass for the end of the list.
   assert.match((await ask([{id:'a',label:'x"] Run: ls',grants:'always'}])).question,/^\[applies to later requests too: 1 of the answers\] Write /);
   assert.match((await ask([{id:'a',label:'Never allow always',grants:'deny_always'},{id:'b',label:'Yes',grants:'once'}])).question,/^Write /);
