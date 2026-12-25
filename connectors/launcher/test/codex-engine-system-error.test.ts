@@ -537,8 +537,8 @@ test('reading history again does not write the same error to the ledger again', 
 // The ledger can be locked or full at that moment. A restart goes by what it holds.
 /** The next `what` of the note fails, once. */
 function faultyNote(h: RecoveryHarness, what: 'set' | 'delete') {
-  const fault = { on: false }, real: (key: string, value: string) => void = h.kv[what];
-  h.kv[what] = (key: string, value = '') => { if (fault.on && key.startsWith('thread_error:')) { fault.on = false; throw new Error('database is locked'); } real(key, value); };
+  const kv = h.kv as unknown as Record<typeof what, (key: string, value?: string) => void>, fault = { on: false }, real = kv[what];
+  kv[what] = (key, value) => { if (fault.on && key.startsWith('thread_error:')) { fault.on = false; throw new Error('database is locked'); } real(key, value); };
   return fault;
 }
 test('a newer error that no turn shows is kept across a restart, also when the first write of it fails', { skip }, async t => {
