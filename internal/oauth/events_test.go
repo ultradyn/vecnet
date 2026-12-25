@@ -22,9 +22,15 @@ import (
 // returns the subscription id.
 func subscribeDot(t *testing.T, env *testhub.Env, access string, cb *testhub.Callback) string {
 	t.Helper()
+	return subscribeAs(t, env, access, cb, map[string]any{})
+}
+
+// subscribeAs is subscribeDot with the subscribe arguments args.
+func subscribeAs(t *testing.T, env *testhub.Env, access string, cb *testhub.Callback, args map[string]any) string {
+	t.Helper()
 	resp, body := mcp(t, env, access, "events/subscribe", map[string]any{
 		"name":      events.Name,
-		"arguments": map[string]any{},
+		"arguments": args,
 		"delivery":  map[string]any{"mode": "webhook", "url": cb.URL, "secret": webhook.NewSecret()},
 	})
 	if resp.StatusCode != http.StatusOK {

@@ -21,6 +21,7 @@ import (
 func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) {
 	active := h.activePeers()
 	var archived []string
+	var paused PausedSubscriptions
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
 		if err != nil {
@@ -83,19 +84,21 @@ func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) 
 			return err
 		}
 		for _, c := range candidates {
-			changed, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
+			changed, subs, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
 			if err != nil {
 				return err
 			}
 			if changed {
 				archived = append(archived, c.id)
 			}
+			paused = append(paused, subs...)
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
+	paused.Log()
 	if len(archived) > 0 {
 		h.notifyEnabled(ctx)
 		h.Log.Notify(archived...)

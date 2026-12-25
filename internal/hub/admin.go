@@ -330,30 +330,36 @@ func (h *Hub) ConsumeDotLinkTx(ctx context.Context, tx *sql.Tx, code string) (st
 
 // BindDotPrincipalTx moves an OAuth-linkable peer peerID under a new principal named "dot:"
 // + the peer's name, inside tx, on the authority of the operator's link code
-// (PROTOCOL §2.12, §4.5), and ends any bearer left on it. It returns the
-// principal. After commit, wake readers with Log.Notify(peerID, prnID).
-func (h *Hub) BindDotPrincipalTx(ctx context.Context, tx *sql.Tx, peerID string) (string, error) {
+// (PROTOCOL §2.12, §4.5), and ends any bearer left on it with the Events
+// subscriptions that bearer made. It returns the principal and those
+// subscriptions. After commit, log them and wake readers with
+// Log.Notify(peerID, prnID).
+func (h *Hub) BindDotPrincipalTx(ctx context.Context, tx *sql.Tx, peerID string) (string, PausedSubscriptions, error) {
 	var name string
 	err := tx.QueryRowContext(ctx, `SELECT name FROM peers WHERE peer_id = ?`, peerID).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", unknownPeer(peerID)
+		return "", nil, unknownPeer(peerID)
 	}
 	if err != nil {
-		return "", fmt.Errorf("hub: find peer: %w", err)
+		return "", nil, fmt.Errorf("hub: find peer: %w", err)
 	}
 	prnID := ids.New(ids.Prn)
 	if err := insertPrincipal(ctx, tx, prnID, "dot:"+name, h.nowStr()); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := h.movePeer(ctx, tx, peerID, prnID, "hub"); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// A link code cuts off whoever had this peer, including any bearer or
 	// enrolment token from before the OAuth binding.
 	if err := h.Auth.RevokePeerCredentialsTx(ctx, tx, peerID); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return prnID, nil
+	paused, err := h.pauseBearerSubscriptions(ctx, tx, peerID)
+	if err != nil {
+		return "", nil, err
+	}
+	return prnID, paused, nil
 }
 
 // RetireOAuthPrincipalTx ends the login of the OAuth principal bound to peerID, if
@@ -383,9 +389,9 @@ func (h *Hub) RetireOAuthPrincipalTx(ctx context.Context, tx *sql.Tx, peerID str
 }
 
 // PausedCredentialRotated is the paused_reason of an MCP Events subscription
-// whose bearer was rotated. Rotation answers a leaked credential, and the
-// subscription is what that credential chose: it stops in the same
-// transaction, and the holder of the new credential subscribes again.
+// whose bearer was rotated, or ended by a link code or an archive. Each cuts off
+// whoever held it, and the subscription is what that credential chose: it stops
+// in the same transaction, and the holder of the new credential subscribes again.
 const PausedCredentialRotated = "credential_rotated"
 
 // PausedOperator is the paused_reason of the operator's own stop. Only the
@@ -396,7 +402,7 @@ const PausedOperator = "operator"
 // subject made (subject is a peer or principal id). An operator's pause stays
 // the operator's. Paused subscriptions keep their cursor, so nothing is lost.
 // Returned identities describe only changed rows; emit them after commit.
-func (h *Hub) pauseBearerSubscriptions(ctx context.Context, tx *sql.Tx, subject string) ([]pausedBearerSubscription, error) {
+func (h *Hub) pauseBearerSubscriptions(ctx context.Context, tx *sql.Tx, subject string) (PausedSubscriptions, error) {
 	now := h.nowStr()
 	rows, err := tx.QueryContext(ctx,
 		`UPDATE event_subscriptions SET paused_reason = ?, updated_at = ?
@@ -407,7 +413,7 @@ func (h *Hub) pauseBearerSubscriptions(ctx context.Context, tx *sql.Tx, subject 
 		return nil, fmt.Errorf("hub: pause subscriptions: %w", err)
 	}
 	defer rows.Close()
-	var paused []pausedBearerSubscription
+	var paused PausedSubscriptions
 	for rows.Next() {
 		var sub pausedBearerSubscription
 		if err := rows.Scan(&sub.id, &sub.peerID); err != nil {
@@ -423,8 +429,13 @@ func (h *Hub) pauseBearerSubscriptions(ctx context.Context, tx *sql.Tx, subject 
 
 type pausedBearerSubscription struct{ id, peerID string }
 
-func logBearerSubscriptionPauses(paused []pausedBearerSubscription) {
-	for _, sub := range paused {
+// PausedSubscriptions are the Events subscriptions that a transaction paused
+// because it ended the bearer that made them.
+type PausedSubscriptions []pausedBearerSubscription
+
+// Log emits one events.pause record for each. Call it after the commit.
+func (p PausedSubscriptions) Log() {
+	for _, sub := range p {
 		mcpdiag.Emit("events.pause", map[string]any{
 			"subscription_id": sub.id, "peer_id": sub.peerID,
 			"reason": PausedCredentialRotated, "result": "paused",
@@ -438,7 +449,7 @@ func logBearerSubscriptionPauses(paused []pausedBearerSubscription) {
 // unknown peer. Open streams on the old credential end (they wake here).
 func (h *Hub) RotatePeer(ctx context.Context, peerID string) (string, error) {
 	var secret string
-	var paused []pausedBearerSubscription
+	var paused PausedSubscriptions
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		_, kind, _, err := peerRow(ctx, tx, peerID)
 		if err != nil {
@@ -456,7 +467,7 @@ func (h *Hub) RotatePeer(ctx context.Context, peerID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	logBearerSubscriptionPauses(paused)
+	paused.Log()
 	h.Log.Notify(peerID)
 	return secret, nil
 }
@@ -467,7 +478,7 @@ func (h *Hub) RotatePeer(ctx context.Context, peerID string) (string, error) {
 // not_found for an unknown principal. Open streams on the old credential end.
 func (h *Hub) RotatePrincipal(ctx context.Context, prnID string) (string, error) {
 	var secret string
-	var paused []pausedBearerSubscription
+	var paused PausedSubscriptions
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		kind := "principal"
 		var isOp bool
@@ -493,7 +504,7 @@ func (h *Hub) RotatePrincipal(ctx context.Context, prnID string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	logBearerSubscriptionPauses(paused)
+	paused.Log()
 	h.Log.Notify(prnID)
 	return secret, nil
 }
@@ -659,14 +670,16 @@ func RequirePeerLifecycle(c auth.Caller) error {
 // does not mint or revive any credential.
 func (h *Hub) SetPeerArchived(ctx context.Context, peerID string, archived bool) error {
 	var changed bool
+	var paused PausedSubscriptions
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		changed, err = h.setPeerArchivedTx(ctx, tx, peerID, archived, "operator", nil, h.Now())
+		changed, paused, err = h.setPeerArchivedTx(ctx, tx, peerID, archived, "operator", nil, h.Now())
 		return err
 	})
 	if err != nil {
 		return err
 	}
+	paused.Log()
 	if changed {
 		h.notifyEnabled(ctx)
 		h.Log.Notify(peerID)
@@ -680,9 +693,11 @@ func (h *Hub) SetPeerArchived(ctx context.Context, peerID string, archived bool)
 }
 
 // setPeerArchivedTx is shared by manual archival and the idle sweep. The caller
-// owns the transaction and notifies directory and peer readers after commit.
-func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, archived bool, actor string, detail map[string]any, atTime time.Time) (bool, error) {
+// owns the transaction, and after commit logs the subscriptions it paused and
+// notifies directory and peer readers.
+func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, archived bool, actor string, detail map[string]any, atTime time.Time) (bool, PausedSubscriptions, error) {
 	var changed bool
+	var paused PausedSubscriptions
 	err := func() error {
 		var kind string
 		var was, disabled bool
@@ -719,6 +734,10 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 			if err := h.RetireOAuthPrincipalTx(ctx, tx, peerID, atTime); err != nil {
 				return err
 			}
+			var err error
+			if paused, err = h.pauseBearerSubscriptions(ctx, tx, peerID); err != nil {
+				return err
+			}
 			if err := h.DirectoryUpdated(ctx, tx, peerID, "removed", nil); err != nil {
 				return err
 			}
@@ -737,7 +756,7 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		changed = true
 		return nil
 	}()
-	return changed, err
+	return changed, paused, err
 }
 
 // RenamePeer sets peerID's display name. The peer id, threads, routes,
