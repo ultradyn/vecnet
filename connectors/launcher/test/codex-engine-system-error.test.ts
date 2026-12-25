@@ -580,6 +580,20 @@ test('a second error that no turn shows is kept across a crash when the record o
   h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a good turn here still ends it');
 });
 
+test('a second error that no turn shows is kept across a crash soon after an outage of the ledger that began before its turn', { skip }, async t => {
+  let runs = false, out = false, refusals = 0; // While it runs, history calls the turn of another Codex interrupted.
+  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) }), { set, delete: remove } = h.kv;
+  const works = () => { if (out) { refusals++; throw new Error('database is locked'); } };
+  h.kv.set = (key, value) => { works(); set(key, value); }; h.kv.delete = key => { works(); remove(key); };
+  await stops(h); await h.tick(minute); await unload(h); await idle(h); await h.tick(3 * second);
+  out = true; runs = true; await elsewhere(h); for (let i = 0; i < 13; i++) await h.tick(5 * second); runs = false;
+  await stops(h); await h.tick(second); assert.ok(refusals > 1, 'the note and the record were refused'); out = false;
+  for (let i = 0; i < 5; i++) await h.tick(second); await crash(h); // Long before the heartbeat.
+  for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
+  await h.restart(); await queue(h, 'wake_idle'); await held(h);
+  h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a good turn here still ends it');
+});
+
 test('a note that reached the ledger although its write failed is deleted once a person starts a turn', { skip }, async t => {
   const h = await harness(t, { status: active }), { set } = h.kv; let failures = 0; // The launcher writes to two ledgers, and the second one can be locked.
   h.kv.set = (key, value) => { set(key, value); if (key.startsWith('thread_error:')) { failures++; throw new Error('database is locked'); } };
@@ -595,6 +609,16 @@ for (const how of ['stop', 'heartbeat'] as const) for (const had of ['no note', 
     if (had === 'an older note') await stops(h);
     if (had.startsWith('a note')) { const fault = faultyNote(h, had.endsWith('written') ? 'set' : 'delete'); fault.on = true; if (had.endsWith('written')) await stops(h); else await fail(h, 'cyberPolicy'); assert.equal(fault.on, false, 'a write failed'); }
     h.kv.set(key, newer); if (how === 'stop') await h.engine.stop(); else await h.tick(minute); assert.equal(h.kv.get(key), newer);
+  });
+}
+
+for (const [name, unread] of [['during the write', false], ['after it, when the ledger cannot be read', true]] as const) {
+  test(`an engine whose write failed leaves a note that another connector made ${name}`, { skip }, async t => {
+    const h = await harness(t, { status: active }), { set, get } = h.kv, theirs = JSON.stringify({ at: 7, turnId: 'theirs' }); let key = '', broken = false;
+    h.kv.set = (k, value) => { if (!k.startsWith('thread_error:')) { set(k, value); return; } key = k; if (!unread) set(k, theirs); throw new Error('database is locked'); };
+    h.kv.get = k => { if (broken && k === key) throw new Error('disk I/O error'); return get(k); };
+    await stops(h); await h.tick(second); assert.ok(key, 'a write failed'); h.kv.set = set; if (unread) { set(key, theirs); broken = true; }
+    await h.tick(minute); assert.equal(get(key), theirs, 'at the heartbeat'); await h.engine.stop(); assert.equal(get(key), theirs, 'at the stop');
   });
 }
 

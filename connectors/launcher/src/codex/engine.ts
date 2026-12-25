@@ -382,7 +382,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function forgetFailure() { failed = undefined; failedRetry?.cancel(); failedRetry = undefined; }
   function setFailure(next: FailedTurn) {
     // First, because without the record no wake may use the delay.
-    const { kind: _, ...saved } = next; kv.set(failedKey, JSON.stringify(saved));
+    const { kind: _, ...saved } = next;
+    // Again in seconds: until then a crash loses this failure, and the heartbeat is a minute away.
+    try { kv.set(failedKey, JSON.stringify(saved)); } catch (e) { scheduleDeliveryRetry(); throw e; }
     forgetFailure(); failed = next;
     if (phase() === 'idle') arm(0); else scheduleFailedRetry();
   }
