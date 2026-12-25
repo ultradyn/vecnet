@@ -168,6 +168,22 @@ for (const scenario of ['v2', 'auth', 'no-mode', 'new-exit', 'init-hold']) test(
   assert.equal((await f.calls()).filter(c => c.method === 'initialize').length, 1);
 });
 
+test('only a claude preset disallows the plan mode tools in session/new', async t => {
+  for (const [provider, meta] of [['claude', { claudeCode: { options: { disallowedTools: ['EnterPlanMode', 'ExitPlanMode'] } } }], ['agy', undefined]] as const) {
+    const f = await fixture(t); f.config.presets.fake.provider = provider;
+    const h = await f.launch(); await eventsUntil(h, finished);
+    assert.deepEqual((await f.calls()).find(c => c.method === 'session/new')?.params._meta, meta, provider);
+  }
+});
+
+for (const [scenario, warned] of [['mode-change', 1], ['mode-change-idle', 1], ['plan-mode', 1], ['exit', 0]] as const) test(`a session stopped for its permission mode says so in the log and at its end: ${scenario}`, async t => {
+  const f = await fixture(t, scenario), order: string[] = [];
+  f.ctx.log.warn = (msg, meta) => { order.push(JSON.stringify([msg, meta])); };
+  const h = await f.launch(), exit = (await eventsUntil(h, e => { if (e.type === 'process_exited') order.push('exit'); return e.type === 'process_exited'; })).at(-1);
+  assert.equal(exit?.type === 'process_exited' && exit.reason, warned ? 'acp_permission_mode_changed' : undefined);
+  assert.deepEqual(order, [...(warned ? ['["acp session stopped",{"code":"acp_permission_mode_changed"}]'] : []), 'exit']);
+});
+
 for (const scenario of ['bad-stdout', 'exit', 'mode-change']) test(`transport or permission-policy loss ends unknown, without synthetic completed turn: ${scenario}`, async t => {
   const f = await fixture(t, scenario), h = await f.launch();
   const events = await eventsUntil(h, e => e.type === 'state' && e.state.kind === 'ended');

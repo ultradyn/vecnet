@@ -67,7 +67,7 @@ The launcher retains the generation-fenced exact-root connector. It never implic
 
 ## Set up Claude through ACP
 
-A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. Claude ACP exposes only ask permissions. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
+A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. Claude ACP exposes only ask permissions. For a preset with provider `claude` the launcher also disallows the tools `EnterPlanMode` and `ExitPlanMode`: in plan mode Claude lets its own classifier approve commands instead of asking. Check that the adapter still honours this (`_meta.claudeCode.options.disallowedTools` in `session/new`) when you change its version. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
 
 ```sh
 vecnet --net PROFILE launcher setup --backend acp \
@@ -278,7 +278,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `backend_error` | The launch call failed; `settled_orphan: true` when a half-started session was found and settled |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
-| `session_exited` | A non-resumable agent process ended |
+| `session_exited` | A non-resumable agent process ended. `reason` is there when the launcher stopped it: `acp_permission_mode_changed` means that the agent left the permission mode of its preset |
 | `expired` | A post into the job thread was refused 422 `expired`; the session ended |
 | `outcome_unknown` | A session was lost across a restart; the launcher never relaunches |
 

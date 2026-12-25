@@ -95,6 +95,7 @@ lines.on('line', line => {
       send({ id: request, method: 'session/request_permission', params: { sessionId: 'foreign' } });
       return;
     }
+    if (scenario === 'plan-mode') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' }); return; }
     if (scenario === 'mode-change') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'bypassPermissions' }); return; }
     if (scenario === 'unsupported-client') {
       const request = ++permissionId; clientChecks.set(request, m.id);

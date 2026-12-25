@@ -83,7 +83,8 @@ export type TurnEvent =
       outcome: "completed" | "interrupted" | "failed" | "refused" | "max_tokens";
       finalText: string; consumed: string[]; usage?: Record<string, number> }
   | { type: "state"; state: SessionState }
-  | { type: "process_exited"; at: string; code: number | null; resumable: boolean };
+  | { type: "process_exited"; at: string; code: number | null; resumable: boolean;
+      reason?: string };                        // a fixed code when the backend ended the process itself; reported to the requester
 
 export interface TurnCursor { value: string }   // plugin-defined; persisted per session
 

@@ -41,6 +41,8 @@ function agentEnv(env: Readonly<Record<string, string | undefined>>): Record<str
   return Object.fromEntries(Object.entries(env).filter(([key, value]) => value !== undefined &&
     !/^(?:VECNET_.*|.*_(?:API_KEY|AUTH_TOKEN|BASE_URL|SECRET|TOKEN|PASSWORD))$/i.test(key))) as Record<string, string>;
 }
+// Claude's plan mode lets its own classifier approve commands, so nobody would be asked. The adapter adds these names to its deny list.
+const claudeSession = { _meta: { claudeCode: { options: { disallowedTools: ['EnterPlanMode', 'ExitPlanMode'] } } } };
 const cancelled = () => ({ outcome: { outcome: 'cancelled' } });
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -127,7 +129,7 @@ class AcpBackend implements Backend {
       if (init.protocolVersion !== 1 || /codex/i.test(String(object(init.agentInfo).name ?? ''))) throw new Error('acp_protocol_or_agent_unsupported');
       // Authentication is provisioned by the operator. Never read auth files,
       // run authenticate, or change account routes from this plugin.
-      const session = object(await rpc.call('session/new', { cwd: owned.workspace.path, mcpServers: [] }, timeout, signal));
+      const session = object(await rpc.call('session/new', { cwd: owned.workspace.path, mcpServers: [], ...(preset.provider === 'claude' ? claudeSession : {}) }, timeout, signal));
       if (typeof session.sessionId !== 'string' || !session.sessionId || session.sessionId.length > 512) throw new Error('acp_invalid_session_id');
       owned.id = session.sessionId; this.save(owned);
       const modes = object(session.modes);
@@ -184,6 +186,7 @@ class AcpSession implements SessionHandle {
   private lastActivity: string;
   private sequence = 0;
   private processExited = false;
+  private stopReason?: string;
   private readonly approvals = new Map<string, { controller: AbortController; cancel(): void }>();
   private readonly wakes = new Set<() => void>();
   private settling?: Promise<SettleResult>;
@@ -196,7 +199,7 @@ class AcpSession implements SessionHandle {
       if (!this.closing) { this.owned.phase = 'lost'; this.backend.save(this.owned); this.stateTo({ kind: 'ended', reason: 'lost', resumable: false }); }
       this.wake();
     };
-    rpc.onExit = code => { this.owned.exitConfirmed = true; this.backend.save(this.owned); this.emit({ type: 'process_exited', at: this.now(), code, resumable: false }); this.processExited = true; this.wake(); };
+    rpc.onExit = code => { this.owned.exitConfirmed = true; this.backend.save(this.owned); this.emit({ type: 'process_exited', at: this.now(), code, resumable: false, ...(this.stopReason ? { reason: this.stopReason } : {}) }); this.processExited = true; this.wake(); };
   }
   get live() { return this.rpc.alive && !this.closing; }
   get ref(): SessionRef {
@@ -286,7 +289,11 @@ class AcpSession implements SessionHandle {
     const u = object(p.update), active = this.active;
     this.lastActivity = this.now();
     if (u.sessionUpdate === 'current_mode_update' && this.owned.phase === 'live' &&
-      u.currentModeId !== this.backend.config.presets[this.owned.preset].mode_id) throw new Error('acp_permission_mode_changed');
+      u.currentModeId !== this.backend.config.presets[this.owned.preset].mode_id) {
+      this.stopReason = 'acp_permission_mode_changed';
+      this.backend.ctx.log.warn('acp session stopped', { code: this.stopReason });
+      throw new Error(this.stopReason); // The transport ends the process.
+    }
     if (!active) return;
     if (u.sessionUpdate === 'agent_message_chunk') {
       const content = object(u.content);
