@@ -81,7 +81,7 @@ func TestRuntimeStatusMigrationUpgrade(t *testing.T) {
 	}
 }
 
-// 0041 widens the reason list by rebuilding the table. Every stored report must
+// 0042 widens the reason list by rebuilding the table. Every stored report must
 // survive with its columns, and the table must keep its key and its other checks.
 func TestRuntimeStatusSystemErrorMigrationKeepsReports(t *testing.T) {
 	ctx := context.Background()
@@ -98,7 +98,7 @@ func TestRuntimeStatusSystemErrorMigrationKeepsReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range migs {
-		if m.name >= "0041" {
+		if m.name >= "0042" {
 			continue
 		}
 		if _, err := applyOne(ctx, db, m); err != nil {
@@ -146,7 +146,7 @@ func TestRuntimeStatusSystemErrorMigrationKeepsReports(t *testing.T) {
 		return out
 	}
 	before := describe()
-	if applied, err := Migrate(ctx, db); err != nil || len(applied) == 0 || applied[0] != "0041_runtime_status_system_error.sql" {
+	if applied, err := Migrate(ctx, db); err != nil || len(applied) == 0 || applied[0] != "0042_runtime_status_system_error.sql" {
 		t.Fatalf("applied=%v err=%v", applied, err)
 	}
 	if after := describe(); !reflect.DeepEqual(before, after) {

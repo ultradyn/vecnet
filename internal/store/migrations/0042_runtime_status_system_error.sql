@@ -1,7 +1,7 @@
 -- Codex keeps a thread in systemError after a failed turn, and a peer can now
 -- say so (PROTOCOL section 2.6.1). SQLite cannot alter a CHECK, so the table is
 -- recreated; every report survives unchanged. Nothing references this table.
-CREATE TABLE peer_runtime_status_0041 (
+CREATE TABLE peer_runtime_status_0042 (
     peer_id TEXT PRIMARY KEY REFERENCES peers(peer_id) ON DELETE CASCADE,
     runtime TEXT NOT NULL CHECK (runtime = 'codex'),
     state TEXT NOT NULL CHECK (state IN ('idle', 'working', 'blocked', 'offline')),
@@ -29,8 +29,8 @@ CREATE TABLE peer_runtime_status_0041 (
     CHECK (delivery != 'ready' OR state IN ('idle', 'working'))
 ) STRICT;
 
-INSERT INTO peer_runtime_status_0041(peer_id, runtime, state, delivery, reason, version, updated_at, expires_at)
+INSERT INTO peer_runtime_status_0042(peer_id, runtime, state, delivery, reason, version, updated_at, expires_at)
 SELECT peer_id, runtime, state, delivery, reason, version, updated_at, expires_at FROM peer_runtime_status ORDER BY rowid;
 
 DROP TABLE peer_runtime_status;
-ALTER TABLE peer_runtime_status_0041 RENAME TO peer_runtime_status;
+ALTER TABLE peer_runtime_status_0042 RENAME TO peer_runtime_status;
