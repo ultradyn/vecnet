@@ -6,7 +6,8 @@ import (
 	"fmt"
 )
 
-// JSON-RPC 2.0 error codes, plus MCP Events' callback error (PROTOCOL §4.4).
+// JSON-RPC 2.0 error codes, plus MCP Events' callback error (PROTOCOL §4.4)
+// and the two of MCP 2026-07-28 that go with an HTTP 400 (PROTOCOL §4.1).
 // ErrCodeCallback is the one place that code lives [DOTS §3].
 const (
 	ErrParse          = -32700
@@ -15,6 +16,9 @@ const (
 	ErrInvalidParams  = -32602
 	ErrInternal       = -32603
 	ErrCodeCallback   = -32015
+
+	ErrHeaderMismatch     = -32020
+	ErrUnsupportedVersion = -32022
 )
 
 // RPCError is a JSON-RPC error object. Handlers return it to choose the

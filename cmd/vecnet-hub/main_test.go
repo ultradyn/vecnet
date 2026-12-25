@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -470,6 +471,14 @@ func TestShutdownStopsBackgroundWorkBeforeTheLastWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantSeenAtStop(t, db, peers, stopping)
+	// The pushes it cut short have to be stored in what is left of the stop.
+	var stop hub.StopCause
+	if !errors.As(context.Cause(background.Context), &stop) {
+		t.Fatalf("background work was cancelled with %v, want a StopCause", context.Cause(background.Context))
+	}
+	if limit := stop.By.Sub(stopping); limit < ShutdownGrace || limit > ShutdownGrace+endStreamsGrace+5*time.Second {
+		t.Errorf("background work was told to end %v after the stop began, want about %v", limit, ShutdownGrace+endStreamsGrace)
+	}
 }
 
 // Refused link codes are audited after their answer. A stop waits for those
