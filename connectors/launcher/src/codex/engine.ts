@@ -741,7 +741,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (lookForFailure && r === 'system_error') {
       lookForFailure = false; // A notice during the read asks for another one.
       try { await latest(); }
-      catch { lookForFailure = true; log.warn('codex_engine_operation_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
+      catch { lookForFailure = true; log.warn('codex_engine_operation_failed', { threadId: b.threadId }); } // The heartbeat reads it again.
     }
     if (!attached) {
       if (!allowLoad) return;

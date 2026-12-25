@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { threadId, minute, hour, harness, active, eventually, ambiguousAfterAccept, deliveryGuards } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
+import { CodexRpcError } from '../src/codex/rpc.ts';
 import type { CodexRpc } from '../src/codex/rpc.ts';
 
 const skip = process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts';
@@ -318,4 +319,15 @@ for (const [dormant, told] of [[2, false], [3, false], [4, true]] as const) test
   assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', told ? at : undefined));
   await h.tick(3 * hour); await h.tick(5 * second);
   if (told) await eventually(() => starts(h) === 1); else { assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'idle_stale' }); }
+});
+
+test('history that cannot be read is asked for once a minute, not every few seconds', { skip }, async t => {
+  let broken = false, reads = 0;
+  const h = await harness(t, { status: active, wrap: wrapped({ before: m => {
+    if (m === 'thread/turns/list' && broken) { reads++; throw new CodexRpcError(-32603, 'internal error'); }
+  } }) });
+  broken = true; await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded'); reads = 0;
+  for (let i = 0; i < 16; i++) await h.tick(15 * second);
+  assert.ok(reads >= 3 && reads <= 5, `${reads} reads in four minutes`); assert.equal(h.sends().length, 0);
+  broken = false; await h.tick(minute); await h.tick(second); await eventually(() => starts(h) === 1, 'the first delay is long over');
 });
