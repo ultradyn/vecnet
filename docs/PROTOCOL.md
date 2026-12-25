@@ -597,7 +597,8 @@ countdowns. View types are defined in `internal/opapi`:
 - Loop-cut `recent` entries carry `at`, `thread_id`, actor and reason;
   `by_reason` maps reason codes to counts. Delivery-health `blocked` entries
   carry recipient, thread/delivery ids, attempt and waiting counts, nullable
-  next-attempt time, last status and last error. `failed` entries carry
+  next-attempt time, last status and last error; a delivery held for a disabled
+  or archived peer (section 3.6) is not listed. `failed` entries carry
   delivery id, recipient, thread id, update time, nullable last status/error.
 
 `GET /v1/admin/subscriptions` retains its array response and existing fields
@@ -2126,7 +2127,10 @@ With the default scope only `session` peers qualify; widening includes every
 kind except `operator` and `source`. Disabled and already archived peers, and
 peers with an open in-memory stream, are skipped. Idle means the latest parsed
 hub-observed `last_seen`, `enrolled_at`, or `unarchived_at` is strictly older than
-`now - agents.auto_archive_after`. Missing times are ignored; no known time or
+`now - agents.auto_archive_after`. A peer whose push route (its own, else its
+principal's) is verified and works is skipped too: the route accepted a push
+within that time or, if no push was tried since it was verified, was verified
+within it. A route that only fails protects nobody. Missing times are ignored; no known time or
 a malformed time is conservatively left alone. Peer-supplied `presence_at` is
 not an observation and is deliberately excluded, so future reports cannot pin
 agents indefinitely. `enrolled_at` remains the peer-add/provisioning time, not

@@ -268,3 +268,98 @@ func TestOperatorTakesOverPrincipalStop(t *testing.T) {
 	}
 	provisionDirectoryEvent(t, env, env.OperatorPeer, peer, "removed", 1)
 }
+
+// A quiet peer whose push route works is not idle: its messages still arrive. A
+// route that stopped working, or was never proven, does not keep a dead peer.
+func TestIdleSweepSparesWorkingRoute(t *testing.T) {
+	ctx := context.Background()
+	const day = 24 * time.Hour
+	type push struct {
+		ago     time.Duration
+		outcome string
+	}
+	for name, tc := range map[string]struct {
+		owner    string        // "peer", "principal" or "other"
+		verified time.Duration // how long ago; negative for never
+		pushes   []push
+		want     int // peers archived
+	}{
+		"verified lately, no push yet":       {owner: "peer", verified: day},
+		"verified long ago, no push":         {owner: "peer", verified: 9 * day, want: 1},
+		"never verified":                     {owner: "peer", verified: -1, want: 1},
+		"accepted a push lately":             {owner: "peer", verified: 9 * day, pushes: []push{{3 * day, "fail"}, {day, "ok"}}},
+		"the principal's route works":        {owner: "principal", verified: 9 * day, pushes: []push{{day, "ok"}}},
+		"another peer's route works":         {owner: "other", verified: 9 * day, pushes: []push{{day, "ok"}}, want: 1},
+		"accepted long ago":                  {owner: "peer", verified: 9 * day, pushes: []push{{3 * day, "ok"}}, want: 1},
+		"accepted long ago, failing since":   {owner: "peer", verified: 9 * day, pushes: []push{{3 * day, "ok"}, {day, "fail"}}, want: 1},
+		"verified lately, failing since":     {owner: "peer", verified: day, pushes: []push{{time.Hour, "refused"}}, want: 1},
+		"failed, then verified at a new URL": {owner: "peer", verified: day, pushes: []push{{3 * day, "fail"}, {2 * day, "fail"}}},
+		"accepted at exactly the idle time":  {owner: "peer", verified: 9 * day, pushes: []push{{2 * day, "ok"}}},
+		"accepted just before the idle time": {owner: "peer", verified: 9 * day, pushes: []push{{2*day + time.Millisecond, "ok"}}, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			now := env.Now.Now()
+			at := func(ago time.Duration) string { return envelope.FormatTime(now.Add(-ago)) }
+			peer, _ := env.NewPeer("session", "quiet")
+			owner, kind := peer, tc.owner
+			switch tc.owner {
+			case "principal":
+				var err error
+				if owner, err = env.Hub.PeerPrincipal(ctx, peer); err != nil {
+					t.Fatal(err)
+				}
+			case "other":
+				owner, _ = env.NewPeer("dot", "other")
+				kind = "peer"
+			}
+			route, _, err := env.Hub.AddRoute(ctx, kind, owner, env.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.verified >= 0 {
+				archiveExec(t, env, `UPDATE routes SET verified_at=? WHERE route_id=?`, at(tc.verified), route)
+			}
+			for _, p := range tc.pushes {
+				archiveExec(t, env, `INSERT INTO route_attempts(route_id,delivery_id,at,outcome,error_class,body_bytes,latency_ms)
+					VALUES(?1,'dly_x',?2,?3,CASE WHEN ?3!='ok' THEN 'http_5xx' END,1,1)`, route, at(p.ago), p.outcome)
+			}
+			archiveExec(t, env, `UPDATE peers SET last_seen=?1,enrolled_at=?1 WHERE peer_id=?2`, at(5*day), peer)
+			if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != tc.want {
+				t.Fatalf("archived %d, %v; want %d", n, err, tc.want)
+			}
+		})
+	}
+}
+
+// Peers that their route protects do not use up the sweep's 200 changes.
+func TestIdleSweepLimitCountsArchivedPeers(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	now := env.Now.Now()
+	peer, _ := env.NewPeer("session", "protected")
+	prn, err := env.Hub.PeerPrincipal(ctx, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, _, err := env.Hub.AddRoute(ctx, "principal", prn, env.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveExec(t, env, `UPDATE routes SET verified_at=? WHERE route_id=?`, envelope.FormatTime(now), route)
+	other, _ := env.NewPrincipal("idle")
+	old := envelope.FormatTime(now.Add(-5 * 24 * time.Hour))
+	// The protected peers sort first.
+	for prefix, owner := range map[string]string{"peer_0a": prn, "peer_0b": other} {
+		archiveExec(t, env, `WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<201)
+			INSERT INTO peers(peer_id,prn_id,name,kind,enrolled_at) SELECT printf('%s%03d',?1,n),?2,?1||n,'session',?3 FROM c`, prefix, owner, old)
+	}
+	for _, want := range []int{200, 1, 0} {
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != want {
+			t.Fatalf("archived %d, %v; want %d", n, err, want)
+		}
+	}
+	if n := archiveCount(t, env, `SELECT count(*) FROM peers WHERE prn_id=? AND archived_at IS NOT NULL`, prn); n != 0 {
+		t.Fatalf("%d protected peers were archived", n)
+	}
+}
