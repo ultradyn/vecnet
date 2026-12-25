@@ -224,12 +224,17 @@ func (a *app) reportCodexSetup(profile, thread, home, config string, now time.Ti
 					"expect-hub": {found.Hub}, "expect-caller": {found.Caller},
 				}}
 				if _, err := a.codexOwner(ownerOpts, now); err != nil {
-					r.Reason = "binding authority is invalid, conflicting or changed"
+					r.Reason = "binding authority is invalid, conflicting or changed: " + err.Error()
 				} else if !a.codexSetupIdentityMatches(*found) {
 					r.Reason = "profile identity changed or cannot be verified"
 				} else {
 					r.Enrolled = true
 					r.Delivery, r.Reason = codexSetupReadiness(path+".status.json", *found, now)
+					if state, err := a.codexOwnerStatePath(*found); err != nil {
+						r.Delivery, r.Reason = "unavailable", "delivery state cannot be located: "+err.Error()
+					} else if err := codexStateDamage(state); err != nil { // The connector only retries.
+						r.Delivery, r.Reason = "unavailable", err.Error()
+					}
 					current, err := readPrivateCodexStatus(path)
 					if err != nil || !bytes.Equal(raw, current) {
 						r.Enrolled = false

@@ -289,3 +289,68 @@ func TestCodexBindOverItsOwnMissingHomeNamesUnbind(t *testing.T) {
 	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
 	f.bind("p", bindT2, "--codex-home", other)
 }
+
+var damagedStates = map[string]string{
+	"empty": "", "truncated": `{"hub":"http`, "not an object": "[]", "wrong type": `{"shown":42}`, "two values": `{"shown":[],"Shown":["dly_1"]}`,
+}
+
+// A damaged state file is no new identity. That refusal would disable the
+// binding until it has a new generation, and say nothing about the file.
+func TestHookAppServerDamagedStateHasItsOwnRefusal(t *testing.T) {
+	for name, raw := range damagedStates {
+		t.Run(name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			f.seed(t, raw)
+			if got, out, _ := f.run(t, "c1", "wake"); got.Refused != "state_damaged" || !got.Retry || len(got.Deliveries) != 0 {
+				t.Fatalf("claim: %s", out)
+			}
+			if out, _ := f.releaseOutput(t, "c1"); !strings.Contains(out, `"refused":"state_damaged"`) {
+				t.Fatalf("release: %s", out)
+			}
+			if string(f.bytes(t)) != raw {
+				t.Fatal("the damaged file was changed")
+			}
+		})
+	}
+	t.Run("session file", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		f.seed(t, `{"app_cursor":"e1.0"}`)
+		if err := cliFixtureWriteFile(bindingPath(f.path), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, out, _ := f.run(t, "c1", "wake"); got.Refused != "state_damaged" || !got.Retry {
+			t.Fatalf("claim: %s", out)
+		}
+	})
+}
+
+func TestCodexStatusNamesDamagedState(t *testing.T) {
+	f := newBindFixture(t)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	path := f.seedGuardClaim("send1")
+	writeSetupStatus(t, f)
+	if out, err := setupStatus(t, f); err != nil || !strings.Contains(out, "delivery ready") {
+		t.Fatalf("intact: %s %v", out, err)
+	}
+	if err := cliFixtureWriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := setupStatus(t, f); err != nil || strings.Contains(out, "delivery ready") || !strings.Contains(out, path) {
+		t.Fatalf("damaged: %s %v", out, err)
+	}
+	f.rejected(path, "unbind")
+	f.rejected(path, "bind", "--thread", bindT1, "--expect-generation", bindValue[string](t, f.entries()[0], "generation"))
+	code, _, errs := f.run(append([]string{"guard"}, f.guardFlags("send1")...)...)
+	if code == 0 || !strings.Contains(errs, path) {
+		t.Fatalf("guard: exit %d, stderr %q", code, errs)
+	}
+	if err := os.Rename(path, path+".damaged"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := setupStatus(t, f); err != nil || !strings.Contains(out, "delivery ready") {
+		t.Fatalf("moved away: %s %v", out, err)
+	}
+	f.ok("unbind")
+}

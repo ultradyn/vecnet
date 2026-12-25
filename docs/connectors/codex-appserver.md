@@ -57,6 +57,9 @@ tried again after 1, 2, 4, 8 and then every 15 seconds. After a few failures the
 is `delivery_unresolved` until it works.
 
 A hub error during a claim, an identity check or a send never disables the binding.
+Neither does a damaged delivery-state file: `codex status` names it, waiting wakes are
+tried again every 15 seconds, and delivery starts afresh once you have moved the file to
+another directory. Messages from before that stay in the inbox.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status
 `watch_stopped`. It resumes within a minute after the config file changes or the

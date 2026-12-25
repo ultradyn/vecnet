@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/XertroV/vecnet/internal/envelope"
-	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const appServerEntryBytes = 1000
@@ -158,12 +157,11 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			refuse()
 			return hookResult{}
 		}
-		var previous hookState
-		if raw, e := platform.ReadFile(path); e == nil {
-			if json.Unmarshal(raw, &previous) != nil {
-				refuse()
-				return hookResult{}
-			}
+		if codexStateDamage(path) != nil {
+			// No identity changed, so the engine must go on asking: it works again
+			// once the file is out of the way. `codex status` names the file.
+			_ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"state_damaged\",\"retry\":true}\n"))
+			return hookResult{}
 		}
 		caller, e := a.codexBindCaller(c)
 		if errors.As(e, new(codexCallerMismatch)) {

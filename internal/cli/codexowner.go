@@ -106,7 +106,30 @@ type codexPendingSend struct {
 }
 
 func codexUpdateState(ctx context.Context, path string, allowMissing bool, fn func(*hookState) error) error {
-	return (stateFile{path}).updateMode(ctx, fn, true, allowMissing)
+	err := (stateFile{path}).updateMode(ctx, fn, true, allowMissing)
+	if err != nil {
+		if damage := codexStateDamage(path); damage != nil {
+			return damage
+		}
+	}
+	return err
+}
+
+// codexStateDamage names a delivery state file, or the session file beside it,
+// whose content a strict update refuses.
+func codexStateDamage(path string) error {
+	damaged := func(file string, into any) bool {
+		raw, err := platform.ReadFile(file)
+		// Missing is a fresh start, and other errors say nothing about the content.
+		return err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, into) != nil)
+	}
+	file := path
+	if !damaged(path, new(hookState)) {
+		if file = bindingPath(path); !damaged(file, new(hookBinding)) {
+			return nil
+		}
+	}
+	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost: they are all in the inbox)")
 }
 
 func sameCodexOwner(a, b codexBinding) bool {
@@ -199,16 +222,16 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 		return err
 	}
 	defer unlock()
+	if err := codexStateDamage(path); err != nil {
+		return err
+	}
 	raw, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	var s hookState
-	if validateCodexStateJSON(raw) != nil {
-		return usageErr("corrupt delivery state; explicit recovery required")
-	}
-	if json.Unmarshal(raw, &s) != nil {
-		return usageErr("corrupt delivery state; explicit recovery required")
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
 	}
 	if s.Hub != b.Hub || s.Caller != b.Caller || s.As != b.As {
 		return usageErr("delivery state belongs to another identity")

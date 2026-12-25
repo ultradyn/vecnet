@@ -111,7 +111,7 @@ if (argv.includes('codex') && argv.includes('verify')) {
     const claimed = new Set(Object.values(claims).flat());
     console.log(JSON.stringify({ deliveries: (plan.items ?? []).filter((i: { id: string }) => !claimed.has(i.id)).map((i: { id: string }) => i.id) }));
   } else if (plan.retry) {
-    console.log(JSON.stringify({ version: 1, deliveries: [], retry: true }));
+    console.log(JSON.stringify({ version: 1, deliveries: [], retry: true, ...(plan.refused ? { refused: plan.refused } : {}) }));
   } else if (plan.refused) {
     console.log(JSON.stringify({ version: 1, refused: plan.refused, deliveries: [] }));
   } else {
