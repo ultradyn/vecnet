@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunnerEnvironmentHelper(t *testing.T) {
@@ -48,5 +51,35 @@ func TestRunnerUsesOnlyInjectedEnvironment(t *testing.T) {
 	}
 	if values["VECNET_TEST_ENV_LEAK"] != "" || strings.Contains(string(out), "secret-sentinel") {
 		t.Fatal("runner inherited the real environment")
+	}
+}
+
+// The node of a version manager can be a script, whose child keeps the output open.
+func TestRunnerDoesNotWaitForWhatACommandStarted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script")
+	}
+	run := runner(Options{Getenv: func(string) string { return "" }})
+	start := func(ctx context.Context, script string) (string, error) {
+		begin := time.Now()
+		out, e := run(ctx, "/bin/sh", "-c", script)
+		if waited := time.Since(begin); waited > 15*time.Second {
+			t.Errorf("%s: waited %v", script, waited)
+		}
+		pid := strings.TrimSpace(string(out))
+		if n, e := strconv.Atoi(pid); e == nil {
+			if child, e := os.FindProcess(n); e == nil {
+				_ = child.Kill()
+			}
+		}
+		return pid, e
+	}
+	if pid, e := start(context.Background(), "/bin/sleep 20 & echo $!"); e != nil || pid == "" {
+		t.Errorf("finished command: %q %v", pid, e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, e := start(ctx, "/bin/sleep 20 & echo $!; wait"); e == nil || ctx.Err() == nil {
+		t.Errorf("command that hangs: %v", e)
 	}
 }

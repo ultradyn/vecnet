@@ -5,7 +5,6 @@ package localruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const unitBackupSuffix = ".service"
 
 // checkPath never follows symlinks below HOME, including existing ancestors of
 // missing paths. Existing shared-readable parents are allowed; writable ones are not.
@@ -119,6 +121,10 @@ func atomicWrite(path string, b []byte, mode fs.FileMode) error {
 	}
 	return syncDir(filepath.Dir(path))
 }
+func executable(path string) bool {
+	st, e := os.Stat(path)
+	return e == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+}
 func syncDir(path string) error {
 	f, e := os.Open(path)
 	if e != nil {
@@ -137,26 +143,28 @@ func optionalManifest(home, name string) (*manifest, error) {
 	}
 	return &m, nil
 }
+func readPrivate(path string, limit int64) ([]byte, error) {
+	st, e := os.Lstat(path)
+	if e != nil {
+		return nil, e
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("unsafe runtime file %s", path)
+	}
+	if e = owned(st); e != nil {
+		return nil, e
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("invalid size of runtime file %s", path)
+	}
+	return os.ReadFile(path)
+}
 func readManifest(home, name string) (manifest, error) {
 	var m manifest
 	if e := checkPath(home, root(home)); e != nil {
 		return m, e
 	}
-	p := filepath.Join(root(home), name)
-	st, e := os.Lstat(p)
-	if e != nil {
-		return m, e
-	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
-		return m, errors.New("unsafe runtime manifest")
-	}
-	if e = owned(st); e != nil {
-		return m, e
-	}
-	if st.Size() > 64*1024 {
-		return m, errors.New("invalid runtime manifest size")
-	}
-	b, e := os.ReadFile(p)
+	b, e := readPrivate(filepath.Join(root(home), name), 64<<10)
 	if e != nil {
 		return m, e
 	}
@@ -168,9 +176,7 @@ func readManifest(home, name string) (manifest, error) {
 	if dec.Decode(new(any)) != io.EOF {
 		return m, errors.New("invalid runtime manifest trailing data")
 	}
-	hash := filepath.Base(m.Release)
-	_, hexErr := hex.DecodeString(hash)
-	if m.Schema != 1 || m.Version == "" || unsafeString(m.Version) || len(hash) != 64 || hexErr != nil || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeString(m.Node) || m.UnitHash != sum(makeUnit(home, m.Node, m.Release, true)) {
+	if m.Schema != 1 || m.Version == "" || unsafeString(m.Version) || !validHash(filepath.Base(m.Release)) || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeString(m.Node) || !validHash(m.UnitHash) {
 		return m, errors.New("incompatible or unsafe runtime manifest; setup pending")
 	}
 	return m, nil
@@ -197,14 +203,14 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if !repairAllowed {
 			return false, errors.New("unrecognized staged release is modified; refusing replacement")
 		}
-		if e = safeBackupTree(ctx, release); e != nil {
+		if _, e = safeBackupTree(ctx, release); e != nil {
 			return false, e
 		}
 		damaged = true
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return false, e
 	}
-	tmp, e := os.MkdirTemp(root(home), ".release-*")
+	tmp, e := os.MkdirTemp(root(home), staged+"*")
 	if e != nil {
 		return false, e
 	}
@@ -254,7 +260,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 	}
 	if damaged {
-		backupRoot := filepath.Join(root(home), "repair-backups")
+		backupRoot := filepath.Join(root(home), repairBackups)
 		if e = mkdirSafe(home, backupRoot, 0700); e != nil {
 			return false, e
 		}
@@ -269,6 +275,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 			_ = os.Remove(backup)
 			return false, e
 		}
+		stampBackup(backup)
 		if e = syncDir(backupRoot); e != nil {
 			return false, e
 		}
@@ -345,10 +352,11 @@ func verifyRelease(ctx context.Context, release string, files map[string][]byte)
 }
 
 // Backups preserve unknown entries without following symlinks or opening files.
-// Foreign-owned trees and unbounded traversals remain explicit conflicts.
-func safeBackupTree(ctx context.Context, path string) error {
+// Foreign-owned trees and unbounded traversals remain explicit conflicts. The
+// result is the time of the last change to anything in the tree.
+func safeBackupTree(ctx context.Context, path string) (changed time.Time, e error) {
 	entries := 0
-	return filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
+	e = filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -366,6 +374,10 @@ func safeBackupTree(ctx context.Context, path string) error {
 		if e = owned(st); e != nil {
 			return e
 		}
+		if st.ModTime().After(changed) {
+			changed = st.ModTime()
+		}
 		return nil
 	})
+	return changed, e
 }
