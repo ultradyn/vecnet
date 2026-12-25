@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // openPiRegular opens the regular file at path. Windows has no FIFOs, but
@@ -22,7 +24,7 @@ func openPiRegular(path string) (*os.File, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := platform.Open(path)
 	if err != nil {
 		return nil, err
 	}

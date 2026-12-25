@@ -89,6 +89,27 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 func SyncDir(f *os.File) error      { return f.Sync() }
 func Replace(old, new string) error { return os.Rename(old, new) }
 
+// ReplaceIf has a limit and a check for Windows only: here an open file does
+// not stop a rename over it, so nothing is waited for.
+func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
+	return os.Rename(old, new)
+}
+
+// Replaceable knows of a cause on Windows only: here a rename does not ask for
+// the mode of the file it replaces.
+func Replaceable(path string) error { return nil }
+
+// Busy is false here: no open file stops a replacement.
+func Busy(e error) bool { return false }
+
+// Open and ReadFile retry on Windows only: here a replacement in progress
+// never refuses a reader.
+func Open(path string) (*os.File, error)   { return os.Open(path) }
+func ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
+// ReadSettled serves a check of ReplaceIf, which runs on Windows only.
+func ReadSettled(path string) ([]byte, error) { return os.ReadFile(path) }
+
 func Background(cmd *exec.Cmd) {}
 
 // CancelTree matters on Windows only, where git is a launcher that starts the

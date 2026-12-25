@@ -439,7 +439,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		a.agyAdvice(mcp)
 		return nil
 	}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := platform.ReadFile(path); err == nil {
 		if others := otherHookProfiles(raw, profile); len(others) > 0 {
 			also := ""
 			if mcp != "" {
@@ -492,7 +492,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		target = path
 	}
 	mode := os.FileMode(0644)
-	existing, err := os.ReadFile(target)
+	existing, err := platform.ReadFile(target)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -510,7 +510,7 @@ func (a *app) cmdHookInstall(args []string) error {
 	if !changed {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 	} else {
-		if err := writeHookSettings(target, merged, mode); err != nil {
+		if err := writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing)); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
@@ -586,7 +586,7 @@ func (a *app) warnNestedCheckouts(path string) {
 	root := filepath.Dir(filepath.Dir(path))
 	home := platform.Home(a.getenv)
 	report := func(dir, rel string) {
-		raw, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
+		raw, err := platform.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
 		if err != nil {
 			return
 		}
@@ -847,8 +847,9 @@ func symlinkSettingsRefused(p, what, escape string) error {
 }
 
 // Settings have different permissions from secret config and shown-state,
-// so do not use writeFileAtomic (which always writes 0600) here.
-func writeHookSettings(path string, body []byte, mode os.FileMode) error {
+// so do not use writeFileAtomic (which always writes 0600) here. The check is
+// platform.ReplaceIf's: the client and editors write these files too.
+func writeHookSettings(path string, body []byte, mode os.FileMode, check func() error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -869,7 +870,14 @@ func writeHookSettings(path string, body []byte, mode os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return platform.Replace(f.Name(), path)
+	return platform.ReplaceIf(f.Name(), path, platform.BusyLimit, check)
+}
+
+// unchangedSettings refuses to replace target, given as path, once it is not
+// what was read any more; existing is nil when it was missing.
+func unchangedSettings(target, path string, existing []byte) func() error {
+	return platform.Unchanged(target, existing, existing != nil,
+		fmt.Errorf("hook install: another program changed %s meanwhile, so it was left as it is; run the command again", path))
 }
 
 // Objects retain source-ordered raw keys; scalars retain their original
@@ -1321,7 +1329,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 			return err
 		}
 	}
-	before, err := os.ReadFile(target)
+	before, err := platform.ReadFile(target)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1385,9 +1393,10 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	}
 	// Recheck after preparing the new content; other installer processes are
 	// serialized by the lock, and pre-existing external edits are refused.
-	current, e := os.ReadFile(target)
+	drift := errors.New("hook migration refused: settings drift while preparing update")
+	current, e := platform.ReadFile(target)
 	if (e == nil) != existed || (e != nil && !errors.Is(e, os.ErrNotExist)) || !bytes.Equal(current, before) {
-		return errors.New("hook migration refused: settings drift while preparing update")
+		return drift
 	}
 	if !o.has("rollback") {
 		backup := codexHookBackup{Version: 1, Target: target, Existed: existed, Mode: uint32(mode), Before: before, AfterSHA256: hookDigest(after)}
@@ -1417,7 +1426,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	if remove {
 		err = os.Remove(target)
 	} else {
-		err = writeHookSettings(target, after, mode)
+		err = writeHookSettings(target, after, mode, platform.Unchanged(target, before, existed, drift))
 	}
 	if err != nil {
 		return err
