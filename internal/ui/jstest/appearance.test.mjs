@@ -132,3 +132,15 @@ test('index.html loads the boot script in <head>, before any stylesheet paints',
   assert.ok(bootAt > 0, 'a classic (blocking) script in head');
   assert.ok(bootAt < head.indexOf('<link rel="stylesheet"'), 'before the first stylesheet');
 });
+
+// Firefox applies a filter of the root element to the top layer as well, so a
+// dialog, which inverts itself, came out dark there and an opened picture inverted.
+// A filter on the shell would hold its position:fixed parts as it scrolls.
+test('the light theme filters the parts of the page, not the root element or the shell', () => {
+  const css = readFileSync(new URL('../static/base.css', import.meta.url), 'utf8').replace(/\/\*[^]*?\*\//g, '');
+  const filtered = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selector, body]) => selector.includes('[data-theme=light]') && /(?:^|;)\s*filter\s*:\s*invert/.test(body))
+    .map(([, selector]) => selector.trim());
+  assert.ok(filtered.some(s => /\bmain\b/.test(s) && /\baside\b/.test(s) && /#toast\b/.test(s)), 'the light theme is a filter on the parts: ' + filtered.join(' | '));
+  for (const s of filtered) assert.doesNotMatch(s, /^(?::root|html)(?:\[[^\]]*\])*$|\bbody\b|#app\b|\.va\b(?! )/, s);
+});
