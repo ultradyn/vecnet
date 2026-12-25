@@ -7,7 +7,7 @@ import type { Clock } from '../../hub-client/src/ports.ts';
 
 type Params = Record<string, unknown>;
 type ThreadInput = { id: string; status: unknown; activeTurnId?: string; approvalPolicy?: string; approvalsReviewer?: string; source?: string };
-type Item = { id: string; type: 'userMessage'; clientId?: string; content: unknown };
+type Item = { id: string; type: 'userMessage' | 'commandExecution'; clientId?: string; content: unknown };
 type Turn = { id: string; status: string; items: Item[]; error: null };
 type Thread = ThreadInput & { turns: Turn[]; members: Set<number>; other: number; unload?: { cancel(): void } };
 type Peer = { id: number; socket: Socket; optOuts: string[]; send(value: unknown): void };
@@ -35,6 +35,8 @@ export interface FakeCodex {
   // Test controls described in the plan but omitted from its interface block.
   overrides: { threadId: string; params: unknown; conn: number }[];
   addTurns(threadId: string, n: number): void;
+  /** Give the newest turn one command output of this size, or replace its last one. */
+  setOutput(threadId: string, bytes: number): void;
   withholdNextItem(): void;
   recordLater(clientId: string, atMs: number): void;
 }
@@ -72,6 +74,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
   const timers = new Set<{ cancel(): void }>();
   const reservedTurnIds = new Set<string>();
   // Keep provenance off the wire, including when a receipt is recorded later.
+  // The summary view hides these and command output.
   const steeredItems = new WeakSet<Item>();
   let version = '0.166.0', connectionId = 0, serverId = 10000, turnId = 0, itemId = 0;
   let holdNext = false, stopped = false;
@@ -137,7 +140,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
     if (method === 'thread/read') {
       const gate = readGates.shift();
       if (gate) { const result = structuredClone({ thread: snapshot(t) }); gate(() => respond(result)); }
-      else respond({ thread: snapshot(t) });
+      else respond({ thread: snapshot(t, args.includeTurns === true) });
       return;
     }
     if (method === 'thread/turns/list') {
@@ -315,6 +318,12 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
     addTurns(threadId, n) {
       const t = get(threadId);
       for (let k = 0; k < n; k++) t.turns.push({ id: nextTurnId(), items: [], status: 'completed', error: null });
+    },
+    setOutput(threadId, bytes) {
+      const turn = get(threadId).turns.at(-1); if (!turn) throw new Error('fake output requires a turn');
+      const item: Item = { id: `item-${++itemId}`, type: 'commandExecution', content: 'x'.repeat(bytes) };
+      steeredItems.add(item);
+      turn.items = [...turn.items.filter(x => x.type !== 'commandExecution'), item];
     },
     withholdNextItem() { holdNext = true; },
     recordLater(clientId, atMs) {

@@ -192,7 +192,7 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 		return err
 	}
 	defer unlock()
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}
