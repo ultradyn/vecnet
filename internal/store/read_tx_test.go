@@ -83,7 +83,7 @@ func TestReadTxRefusesWritesAndLeavesTheConnectionWritable(t *testing.T) {
 	want := 0
 	stillWritable := func(name string) {
 		t.Helper()
-		if _, err := db.DB.ExecContext(ctx, `INSERT INTO counters(name, value) VALUES (?, 1)`, name); err != nil {
+		if err := insertCounter(ctx, &store.DB{DB: db.DB}, name); err != nil {
 			t.Fatalf("write after %s: %v", name, err)
 		}
 		want++
