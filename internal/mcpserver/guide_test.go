@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,71 @@ func TestGrokGuideIdentityAndCredentialModes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGrokGuideNamesUnlistedTools: tools/list shows a Grok Bot only the tools
+// of PROTOCOL §4.3, so before a step that needs another one the guide says
+// what to do about it.
+func TestGrokGuideNamesUnlistedTools(t *testing.T) {
+	const marker = "not in this bot's tools/list"
+	env := testhub.Start(t)
+	peer, bearer := env.NewPeer("grokbot", "guide gateway")
+	_, session := env.NewPeer("session", "guide session")
+	owner, err := env.Hub.PeerPrincipal(context.Background(), peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth := eventsFront(t, env, guideAuth{mcpserver.Principal{
+		Caller: auth.Caller{Kind: "peer", PeerID: peer, PrincipalID: owner, PeerKind: "grokbot"},
+		OAuth:  &mcpserver.OAuthInfo{PrincipalID: owner, Expires: env.Now.Now().Add(time.Hour)},
+	}}, nil)
+	guideFor := func(front *testhub.Env, secret, topic string) guideWire {
+		var guide guideWire
+		var result toolResult
+		_, r := rpc(t, front, secret, "tools/call", map[string]any{"name": "vecnet_guide", "arguments": map[string]any{"topic": topic}})
+		if r.Error != nil || json.Unmarshal(r.Result, &result) != nil || json.Unmarshal(result.StructuredContent, &guide) != nil {
+			t.Fatalf("guide %s: %s %+v", topic, r.Result, r.Error)
+		}
+		return guide
+	}
+	toolName := regexp.MustCompile(`vecnet_[a-z_]+`)
+	for _, tc := range []struct {
+		mode, secret string
+		front        *testhub.Env
+	}{{"oauth", "oauth-token", oauth}, {"bearer", bearer, env}} {
+		listed := map[string]bool{}
+		for _, tool := range mcpTools(t, tc.front, tc.secret, modern()) {
+			listed[tool["name"].(string)] = true
+		}
+		for _, topic := range []string{"start", "events", "replying", "etiquette"} {
+			var told map[string]bool
+			for _, step := range guideFor(tc.front, tc.secret, topic).Steps {
+				names := toolName.FindAllString(step, -1)
+				if strings.Contains(step, marker) {
+					told = map[string]bool{}
+					for _, name := range names {
+						if listed[name] {
+							t.Errorf("%s %s: %s is listed", tc.mode, topic, name)
+						}
+						told[name] = true
+					}
+					continue
+				}
+				for _, name := range names {
+					// Its step says that it needs a principal credential.
+					if !listed[name] && !told[name] && name != "vecnet_peer_create" {
+						t.Errorf("%s %s: %s is not listed, and no earlier step says so", tc.mode, topic, name)
+					}
+				}
+			}
+			if topic == "etiquette" && told != nil {
+				t.Errorf("%s etiquette names no unlisted tool, yet speaks of them", tc.mode)
+			}
+		}
+	}
+	if strings.Contains(guideFor(env, session, "start").Text, marker) {
+		t.Error("a session peer's guide speaks of a bot's tools/list")
 	}
 }
 
