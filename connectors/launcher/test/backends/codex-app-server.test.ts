@@ -346,6 +346,7 @@ for (const [name, change] of [
     const branch = await f.git('-C', ws, 'branch', '--show-current'); await f.git('-C', ws, 'switch', '--detach'); await f.git('-C', ws, 'branch', '-D', branch);
   }],
   ['a worktree elsewhere', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); }],
+  ['a worktree elsewhere that is on no branch', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '--detach', join(f.dir, 'side')); }],
   ['its repository in another directory', async (f, ws) => { await f.git('-C', ws, 'init', '--separate-git-dir', join(ws, '..', 'elsewhere')); }],
   ['a commit in a submodule that was taken out again', async (f, ws) => {
     await f.git('-C', ws, '-c', 'protocol.file.allow=always', 'submodule', 'add', f.repo, 'lib'); await f.git('-C', join(ws, 'lib'), 'commit', '--allow-empty', '-m', 'only here');
