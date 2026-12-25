@@ -384,7 +384,7 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 		return
 	case "server/discover":
 		if hv == "" || hv != metaVersion(req) {
-			httpErr(w, http.StatusBadRequest, "bad_request", "MCP-Protocol-Version header must equal the params._meta protocol version")
+			refuseHeaderMismatch(w, req)
 			return
 		}
 		if !accepts(r, "application/json", "text/event-stream") {
@@ -400,7 +400,7 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 	case hv == ProtoCurrent:
 		// 2026-07-28: no sessions; a stale Mcp-Session-Id is ignored.
 		if mv := metaVersion(req); mv != "" && mv != hv {
-			httpErr(w, http.StatusBadRequest, "bad_request", "MCP-Protocol-Version header must equal the params._meta protocol version")
+			refuseHeaderMismatch(w, req)
 			return
 		}
 		if !accepts(r, "application/json", "text/event-stream") {
@@ -424,6 +424,14 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 			return
 		}
 	case hv != "":
+		if mv := metaVersion(req); mv != "" && mv != hv {
+			refuseHeaderMismatch(w, req)
+			return
+		}
+		if !slices.Contains(SupportedVersions, hv) {
+			refuseVersion(w, req, hv)
+			return
+		}
 		httpErr(w, http.StatusBadRequest, "bad_request", "unsupported MCP-Protocol-Version "+hv+" without a session")
 		return
 	default:
@@ -517,7 +525,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 	writeResult(w, req.ID, res)
 }
 
-// unsupportedVersion is the -32602 answer to a revision /mcp does not serve
+// unsupportedVersion is the -32602 answer to an initialize without a revision
 // [R12]: data.supportedVersions lists ours (data.supported and
 // data.requested follow the go-sdk's UnsupportedProtocolVersionData).
 func unsupportedVersion(requested string) *RPCError {
@@ -527,6 +535,20 @@ func unsupportedVersion(requested string) *RPCError {
 			"supported":         SupportedVersions,
 			"requested":         requested,
 		}}
+}
+
+// refuseVersion answers a stateless request in a revision /mcp does not serve.
+// From this code a client picks one of data.supported; on another it falls
+// back to initialize.
+func refuseVersion(w http.ResponseWriter, req *Request, requested string) {
+	e := unsupportedVersion(requested)
+	e.Code = ErrUnsupportedVersion
+	writeRPCStatus(w, http.StatusBadRequest, req.ID, e)
+}
+
+func refuseHeaderMismatch(w http.ResponseWriter, req *Request) {
+	writeRPCStatus(w, http.StatusBadRequest, req.ID, &RPCError{Code: ErrHeaderMismatch,
+		Message: "MCP-Protocol-Version header must equal the params._meta protocol version"})
 }
 
 // initialize echoes supported session revisions. Unknown revisions (and a
@@ -575,7 +597,7 @@ func (s *Server) discover(w http.ResponseWriter, req *Request) {
 		return
 	}
 	if v := metaVersion(req); v != ProtoCurrent {
-		writeRPCError(w, req.ID, unsupportedVersion(v))
+		refuseVersion(w, req, v)
 		return
 	}
 	res, err := completeResult(map[string]any{
