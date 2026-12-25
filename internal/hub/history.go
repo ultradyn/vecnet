@@ -88,7 +88,7 @@ func (h *Hub) ListThreads(ctx context.Context, c auth.Caller, participant, group
 	}
 	var out []envelope.ThreadSummary
 	next := ""
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		viewer, with, err := threadViewer(ctx, tx, c, participant)
 		if err != nil {
 			return err
@@ -222,7 +222,7 @@ func (h *Hub) ThreadMessages(ctx context.Context, c auth.Caller, thrID, afterMsg
 	}
 	var out []envelope.Message
 	var nextAfter *string
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		t, err := loadThread(ctx, tx, thrID)
 		if err != nil {
 			return err

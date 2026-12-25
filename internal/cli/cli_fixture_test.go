@@ -99,6 +99,98 @@ func ExtendLocalGitProbeBudget(t *testing.T, budget time.Duration) {
 	t.Cleanup(func() { localGitProbeBudget = previous })
 }
 
+// localInventoryBudgetProduct is the inventory update limit vecnet ships, read
+// before any test changes localInventoryBudget.
+var localInventoryBudgetProduct = localInventoryBudget
+
+func setLocalInventoryBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := localInventoryBudget
+	localInventoryBudget = budget
+	t.Cleanup(func() { localInventoryBudget = previous })
+}
+
+// extendLocalInventoryBudget gives one test's inventory updates the time a slow
+// runner needs. The fixtures that reach the inventory call it.
+func extendLocalInventoryBudget(t *testing.T) {
+	t.Helper()
+	setLocalInventoryBudget(t, 20*time.Second)
+}
+
+// hookBudgetProduct is the hook deadline vecnet ships, read before any test
+// changes hookBudget.
+var hookBudgetProduct = hookBudget
+
+// setHookBudget sets the hook's deadline for one test, also in the hook
+// children it starts.
+func setHookBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := hookBudget
+	hookBudget = budget
+	t.Cleanup(func() { hookBudget = previous })
+}
+
+// ExtendHookBudget gives one test's hook runs the time a slow runner needs.
+// The shared hook fixtures call it once their directory exists
+// (awaitHookWorkers), so a test about the product deadline sets
+// hookBudgetProduct after its fixture. Any other budget already set stays.
+// CI ends a test process after 50 s, so a stuck hook, or a stuck child with
+// hookChildStart added, must fail its own test before that.
+func ExtendHookBudget(t *testing.T) {
+	t.Helper()
+	awaitHookWorkers(t)
+	if hookBudget == hookBudgetProduct {
+		setHookBudget(t, 20*time.Second)
+	}
+}
+
+// awaitHookWorkers makes the test wait at its end for the hook goroutines it
+// started. A hook that ran out of time leaves one behind, which would still
+// write to the test's directories while they are removed. Call it after those
+// directories exist: cleanups run last in, first out. Calling it again is fine.
+func awaitHookWorkers(t *testing.T) {
+	t.Helper()
+	var workers sync.WaitGroup
+	previous := hookWorker
+	hookWorker = func() func() {
+		workers.Add(1)
+		end := previous()
+		return func() { end(); workers.Done() }
+	}
+	t.Cleanup(func() {
+		hookWorker = previous
+		ended := make(chan struct{})
+		go func() { workers.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Error("a hook goroutine was still running 10 s after the test")
+		}
+	})
+}
+
+// hookChildStart is what a hook child may take to start, on top of its budget.
+const hookChildStart = 15 * time.Second
+
+// UseProductHookBudget is setHookBudget(t, hookBudgetProduct) for the tests in
+// package cli_test.
+func UseProductHookBudget(t *testing.T) {
+	t.Helper()
+	setHookBudget(t, hookBudgetProduct)
+}
+
+// A hook child starts with the product budget, so its parent passes its own.
+const hookBudgetEnv = "HH_HOOK_BUDGET"
+
+func hookBudgetFromParent() {
+	budget, err := time.ParseDuration(os.Getenv(hookBudgetEnv))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hook child budget:", err)
+		os.Exit(1)
+	}
+	hookBudget = budget
+}
+
 // CLIFixtureProgram installs a synthetic subprocess, never a real clipboard
 // or agent binary. Windows uses a distinct sidecar for each helper pathname.
 func CLIFixtureProgram(t *testing.T, dir, name, script string, spec CLIFixtureProgramSpec) {

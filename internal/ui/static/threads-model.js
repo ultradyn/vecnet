@@ -1,6 +1,7 @@
 // Server-filtered cursor list. One generation owns all in-flight work.
+const PAGE = 50, PAGE_MAX = 200; // the hub caps limit at 200 (PROTOCOL §2.13)
 export function threadQuery(filters = {}, me, cursor) {
- const q = { limit: 50 };
+ const q = { limit: PAGE };
  if (filters.state !== 'all') q.archived = filters.state === 'archived';
  if (filters.q) q.q = filters.q;
  if (filters.mine && me) q.participant = me;
@@ -9,19 +10,46 @@ export function threadQuery(filters = {}, me, cursor) {
  return q;
 }
 export function createThreadList(api, me, changed = () => {}) {
- let generation = 0, alive = true, filters = {}, value = { rows: [], next: null, loading: false, error: null };
- async function request(append, depth = 50) {
-  const token = ++generation;
-  value = { ...value, loading: true, error: null }; changed();
+ let generation = 0, alive = true, filters = {}, wanted = PAGE, drop = () => {}, value = { rows: [], next: null, stale: true, loading: false, error: null, cause: null };
+ // Resolves to whether the list now shows this load's answer or failure. A
+ // load that is replaced resolves false at once, without waiting for the hub.
+ // cause keeps the error itself: the store reads its status to decide on a retry.
+ // stale means the rows and the cursor are not for the current filters.
+ // With a depth it pages on to that many rows and swaps them in together; a
+ // page that brings nothing new ends it, whatever its cursor says.
+ async function request(append, depth = 0) {
+  const token = ++generation; drop();
+  const dropped = new Promise(resolve => { drop = resolve; });
+  const rows = new Map(append ? value.rows.map(r => [r.thread.thread_id, r]) : []);
+  let next = append ? value.next : null, had;
+  value = { ...value, loading: true }; changed();
   try {
-   const page = await api.threads({ ...threadQuery(filters, me, append ? value.next : null), limit: depth });
-   if (!alive || token !== generation) return;
-   const rows = [...(append ? value.rows : []), ...(page.threads || [])];
-   value = { rows: [...new Map(rows.map(r => [r.thread.thread_id, r])).values()], next: page.next || null, loading: false, error: null };
-  } catch (e) { if (alive && token === generation) value = { ...value, loading: false, error: e.message || String(e) }; }
-  if (alive && token === generation) changed();
+   do {
+    had = rows.size;
+    const page = await Promise.race([api.threads({ ...threadQuery(filters, me, next), limit: depth ? Math.min(PAGE_MAX, depth - had) : PAGE }), dropped]);
+    if (!alive || token !== generation) return false;
+    for (const r of page.threads || []) rows.set(r.thread.thread_id, r);
+    next = page.next || null;
+   } while (next && rows.size < depth && rows.size > had);
+   value = { rows: [...rows.values()], next, stale: false, loading: false, error: null, cause: null };
+  } catch (e) {
+   if (!alive || token !== generation) return false;
+   value = { ...value, loading: false, error: e.message || String(e), cause: e };
+  }
+  changed();
+  return true;
  }
- return { state: () => value, load: next => { filters = { ...next }; return request(false); }, refresh: () => request(false, Math.min(200, Math.max(50, value.rows.length))), more: () => value.next && !value.loading ? request(true) : Promise.resolve(), close: () => { alive = false; ++generation; } };
+ return {
+  state: () => value,
+  load: next => { filters = { ...next }; wanted = PAGE; value = { ...value, stale: true }; return request(false); },
+  // wanted is the depth asked for, so a refresh that overtakes Load more, or
+  // retries one that failed, brings its page too.
+  refresh: () => request(false, Math.max(wanted, value.rows.length)),
+  more: () => { if (!value.next || value.stale || value.loading) return Promise.resolve(false); wanted = value.rows.length + PAGE; return request(true); },
+  // The filters changed: nothing running, and no earlier failure, is about them.
+  cancel: () => { ++generation; drop(); value = { ...value, stale: true, error: null, cause: null }; },
+  close: () => { alive = false; ++generation; drop(); },
+ };
 }
 export async function bulkArchive(api, ids, archive) {
  const failures = [];

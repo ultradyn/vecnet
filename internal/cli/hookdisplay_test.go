@@ -85,7 +85,7 @@ func TestDisplayCommitFailureCannotRetryOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	id := hookIdentity{Hub: "http://hub", Caller: "peer_A", Cred: "credential"}
 	f := stateFile{path}
-	if err := f.prepareDisplay(t.Context(), &id, true, nil); err != nil {
+	if err := f.prepareDisplay(t.Context(), &id, true); err != nil {
 		t.Fatal(err)
 	}
 	called := 0

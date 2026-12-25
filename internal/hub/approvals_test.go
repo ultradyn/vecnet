@@ -1,9 +1,14 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,4 +285,181 @@ func TestApprovalExpiryDoesNotReviveExpiredThread(t *testing.T) {
 	} else if m := count(t, env, `SELECT count(*) FROM deliveries WHERE msg_id = ? AND state = 'expired'`, hubMsg); m != 0 {
 		t.Fatalf("ExpireDeliveries (%d) expired %d hub-message deliveries, want 0", n, m)
 	}
+}
+
+// The expiry notice is neutral for a send that names no in_reply_to: the
+// next one sees the loop it would have seen without the notice.
+func TestApprovalExpiryKeepsLatestLoop(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name            string
+		approval, reply time.Duration
+	}{
+		{"lapsed thread revived by the operator", 30 * time.Hour, 25 * time.Hour},
+		{"thread extended by the operator before it lapses", 24 * time.Hour, 20 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testhub.Start(t)
+			_, aSec := env.NewPeer("session", "A")
+			b, bSec := env.NewPeer("session", "B")
+			apr := ids.New(ids.Apr)
+			q := mustSend(t, env, aSec, approvalReq("q1", apr, env.Now.Now().Add(tc.approval), []string{"yes", "no"}, b))
+
+			env.Now.Advance(tc.reply)
+			mustSend(t, env, env.OperatorSecret, replyReq("op", q.ThreadID, ""))
+			last := mustSend(t, env, bSec, replyReq("b1", q.ThreadID, ""))
+
+			env.Now.Advance(tc.approval - tc.reply + time.Minute)
+			if n, err := env.Hub.ExpireApprovals(ctx, env.Now.Now()); err != nil || n != 1 {
+				t.Fatalf("ExpireApprovals = %d, %v; want 1", n, err)
+			}
+			want, got := storedLoop(t, env, last.MessageID), storedLoop(t, env, hubMessage(t, env, q.ThreadID))
+			if got.Depth != want.Depth || got.MaxDepth != want.MaxDepth || got.ExpiresAt != want.ExpiresAt || !chainEq(got.SenderChain, want.SenderChain) {
+				t.Fatalf("notice loop = %+v, want the latest message's %+v", got, want)
+			}
+			next := mustSend(t, env, bSec, replyReq("b2", q.ThreadID, ""))
+			if l := storedLoop(t, env, next.MessageID); l.Depth != want.Depth+1 || l.ExpiresAt != want.ExpiresAt {
+				t.Fatalf("send after the notice has loop %+v, want depth %d and expires_at %s", l, want.Depth+1, want.ExpiresAt)
+			}
+		})
+	}
+}
+
+func TestApprovalExpiryDoesNotResetDepth(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	b, bSec := env.NewPeer("session", "B")
+	apr := ids.New(ids.Apr)
+	body := approvalReq("q1", apr, env.Now.Now().Add(time.Hour), []string{"yes", "no"}, b)
+	body["max_depth"] = 2
+	q := mustSend(t, env, aSec, body)
+	mustSend(t, env, bSec, replyReq("d1", q.ThreadID, ""))
+	mustSend(t, env, aSec, replyReq("d2", q.ThreadID, ""))
+	mustReject(t, env, bSec, replyReq("d3", q.ThreadID, ""), http.StatusUnprocessableEntity, "max_depth_exceeded")
+
+	env.Now.Advance(2 * time.Hour)
+	if n, err := env.Hub.ExpireApprovals(context.Background(), env.Now.Now()); err != nil || n != 1 {
+		t.Fatalf("ExpireApprovals = %d, %v; want 1", n, err)
+	}
+	mustReject(t, env, bSec, replyReq("d4", q.ThreadID, ""), http.StatusUnprocessableEntity, "max_depth_exceeded")
+}
+
+// The notice still points at the request, and its deliveries outlive a loop
+// that ends later than the default TTL.
+func TestApprovalExpiryNoticeDeliveryFollowsLatestLoop(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	apr := ids.New(ids.Apr)
+	q := mustSend(t, env, aSec, approvalReq("q1", apr, env.Now.Now().Add(time.Hour), []string{"yes", "no"}, b))
+	op := replyReq("op", q.ThreadID, "")
+	late := envelope.FormatTime(env.Now.Now().Add(5 * 24 * time.Hour))
+	op["expires_at"] = late
+	mustSend(t, env, env.OperatorSecret, op)
+
+	env.Now.Advance(2 * time.Hour)
+	if n, err := env.Hub.ExpireApprovals(context.Background(), env.Now.Now()); err != nil || n != 1 {
+		t.Fatalf("ExpireApprovals = %d, %v; want 1", n, err)
+	}
+	msg := hubMessage(t, env, q.ThreadID)
+	if n := count(t, env, `SELECT count(*) FROM deliveries WHERE msg_id = ? AND expires_at = ?`, msg, late); n != 3 {
+		t.Fatalf("notice deliveries expiring at %s = %d, want 3", late, n)
+	}
+	if n := count(t, env, `SELECT count(*) FROM messages WHERE msg_id = ? AND json_extract(body, '$.in_reply_to') = ?`, msg, q.MessageID); n != 1 {
+		t.Fatal("the notice does not reply to the approval request")
+	}
+}
+
+// One approval that cannot be closed is logged and left open; the ones
+// before and after it in the same sweep still close, in expiry order.
+func TestApprovalExpiryIsolatesFailure(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	_, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	start := env.Now.Now()
+	aprs := []string{ids.New(ids.Apr), ids.New(ids.Apr), ids.New(ids.Apr)}
+	var threads []string
+	// Asked in the reverse of the order they expire in.
+	for i := len(aprs) - 1; i >= 0; i-- {
+		sr := mustSend(t, env, aSec, approvalReq(fmt.Sprint("q", i), aprs[i], start.Add(time.Duration(i+1)*time.Minute), []string{"yes", "no"}, b))
+		threads = append([]string{sr.ThreadID}, threads...)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE approvals SET msg_id = 'msg_gone' WHERE apr_id = ?`, aprs[1]); err != nil {
+		t.Fatal(err)
+	}
+	before := count(t, env, `SELECT coalesce(max(seq), 0) FROM events`)
+
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	env.Now.Advance(time.Hour)
+	env.Hub.Tick(ctx, false)
+	slog.SetDefault(old)
+
+	for i, closed := range []bool{true, false, true} {
+		if row := loadApproval(t, env, aprs[i]); (row.closed != nil) != closed {
+			t.Errorf("approval %d closed = %v, want %v", i, row.closed != nil, closed)
+		}
+	}
+	if got := strings.Count(logs.String(), "\n"); got != 1 || !strings.Contains(logs.String(), aprs[1]) {
+		t.Errorf("log has %d lines, want one naming %s:\n%s", got, aprs[1], logs.String())
+	}
+	// The failed one left nothing behind, and each of the others wrote its
+	// event and then its delivery.
+	rows, err := env.Hub.DB.Query(`SELECT type, coalesce(json_extract(data, '$.thread_id'), json_extract(data, '$.thread.thread_id')) FROM events
+		WHERE seq > ? AND owner = ? AND type IN ('approval_expired', 'delivery') ORDER BY seq`, before, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var typ, thr string
+		if err := rows.Scan(&typ, &thr); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, typ+" "+thr)
+	}
+	want := []string{"approval_expired " + threads[0], "delivery " + threads[0], "approval_expired " + threads[2], "delivery " + threads[2]}
+	if err := rows.Err(); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("events = %v, %v; want %v", got, err, want)
+	}
+}
+
+// An approval answered after the sweep listed it keeps its answer, and its
+// thread gets no expiry notice. The trigger stands in for the answer.
+func TestApprovalExpirySkipsOneAnsweredMidSweep(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	b, _ := env.NewPeer("session", "B")
+	start := env.Now.Now()
+	first, second := ids.New(ids.Apr), ids.New(ids.Apr)
+	mustSend(t, env, aSec, approvalReq("q1", first, start.Add(time.Minute), []string{"yes", "no"}, b))
+	sr := mustSend(t, env, aSec, approvalReq("q2", second, start.Add(2*time.Minute), []string{"yes", "no"}, b))
+	if _, err := env.Hub.DB.Exec(fmt.Sprintf(`CREATE TRIGGER answer AFTER UPDATE OF closed_at ON approvals WHEN NEW.apr_id = '%s'
+		BEGIN UPDATE approvals SET closed_at = NEW.closed_at, decision = 'yes', decided_by = '%s' WHERE apr_id = '%s'; END`, first, b, second)); err != nil {
+		t.Fatal(err)
+	}
+	env.Now.Advance(time.Hour)
+	if n, err := env.Hub.ExpireApprovals(context.Background(), env.Now.Now()); err != nil || n != 1 {
+		t.Fatalf("ExpireApprovals = %d, %v; want 1", n, err)
+	}
+	if row := loadApproval(t, env, second); *row.decision != "yes" || *row.decidedBy != b {
+		t.Fatalf("answered approval = %s by %s, want yes by B", *row.decision, *row.decidedBy)
+	}
+	if n := count(t, env, `SELECT count(*) FROM messages WHERE thr_id = ? AND sender = 'hub'`, sr.ThreadID); n != 0 {
+		t.Fatalf("expiry notices in the answered thread = %d, want 0", n)
+	}
+}
+
+// hubMessage is the id of the one hub-authored message of thr.
+func hubMessage(t *testing.T, env *testhub.Env, thr string) string {
+	t.Helper()
+	var id string
+	if err := env.Hub.DB.QueryRow(`SELECT msg_id FROM messages WHERE thr_id = ? AND sender = 'hub'`, thr).Scan(&id); err != nil {
+		t.Fatalf("hub message of %s: %v", thr, err)
+	}
+	return id
 }

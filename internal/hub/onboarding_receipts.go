@@ -254,7 +254,7 @@ func (h *Hub) OnboardingDigestMatches(ctx context.Context, c auth.Caller, n onbo
 		return false, invalidValue("request_id", "request_id must be 1 to 128 characters: letters, digits, and . _ : -")
 	}
 	var match bool
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		subject, _, err := h.operatorAuthorized(ctx, tx, c)
 		if err != nil {
 			return err
