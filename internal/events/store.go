@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 	"time"
 
@@ -779,7 +780,7 @@ func (st *Store) pauseExpiredTokens(ctx context.Context, now time.Time) error {
 
 func (st *Store) pause(ctx context.Context, id, reason string, now time.Time) error {
 	changed := false
-	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := st.hub.StoreOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE event_subscriptions SET paused_reason = ?, updated_at = ? WHERE sub_id = ? AND paused_reason IS NULL`,
 			reason, envelope.FormatTime(now), id)
@@ -904,7 +905,9 @@ func (st *Store) body(ctx context.Context, id, eventID string) (body string, ope
 	return body, true, nil
 }
 
-// settle closes a row (terminal "" for a delivery) and records the response.
+// settle closes a row (terminal "" for a delivery) and records the response. A
+// 2xx for a Delivery accepts it in the same transaction: nothing sends a closed
+// row again, so a stop between the two would leave the Delivery to expire.
 // status 0 is a network failure and leaves last_status NULL. A settled row's
 // body is cleared only for permanent settlement. Retryable exhaustion keeps
 // the exact bytes for an explicit replay, including legacy callback envelopes.
@@ -914,7 +917,8 @@ func (st *Store) settle(ctx context.Context, id, eventID, terminal string, statu
 	if terminal != "" {
 		term = terminal
 	}
-	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	var notify string
+	err := st.hub.StoreOutcome(ctx, func(ctx context.Context, tx *sql.Tx) (err error) {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE event_outbox SET done_at = ?, terminal = ?, next_attempt_at = NULL,
              body = CASE WHEN ? = 'exhausted' THEN body ELSE '' END,
@@ -927,8 +931,17 @@ func (st *Store) settle(ctx context.Context, id, eventID, terminal string, statu
 				return err
 			}
 		}
+		if terminal == "" && strings.HasPrefix(eventID, deliveryPrefix) {
+			if notify, err = st.hub.AcceptEventPush(ctx, tx, eventID, now); err != nil {
+				return err
+			}
+		}
 		return recordResult(ctx, tx, id, status, 0, nil, nowS)
 	})
+	if err == nil && notify != "" {
+		st.hub.Log.Notify(notify)
+	}
+	return err
 }
 
 // withdraw closes a row the delivery gate no longer passes. No POST was made,
@@ -953,7 +966,7 @@ func (st *Store) withdraw(ctx context.Context, id, eventID string, now time.Time
 // retryLater records a failed attempt of a row.
 func (st *Store) retryLater(ctx context.Context, id, eventID string, attempts, status int, next, now time.Time) error {
 	nextS := envelope.FormatTime(next)
-	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return st.hub.StoreOutcome(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE event_outbox SET attempts = ?, next_attempt_at = ? WHERE sub_id = ? AND event_id = ?`,
 			attempts, nextS, id, eventID); err != nil {

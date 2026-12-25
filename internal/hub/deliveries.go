@@ -334,6 +334,13 @@ func (h *Hub) storeOutcome(ctx context.Context, store func(ctx context.Context, 
 	return o.err
 }
 
+// StoreOutcome is storeOutcome for the Events worker. store can run in a
+// transaction that is rolled back, so what it tells others has to wait until
+// StoreOutcome has returned nil.
+func (h *Hub) StoreOutcome(ctx context.Context, store func(ctx context.Context, tx *sql.Tx) error) error {
+	return h.storeOutcome(ctx, store)
+}
+
 // pushOutcome classifies a push result (§3.3).
 type pushOutcome int
 
@@ -614,49 +621,38 @@ func (h *Hub) DeliveryUnread(ctx context.Context, deliveryID string) (bool, erro
 	return due, nil
 }
 
-// AcceptEventPush records a 2xx from a dot's Events callback for deliveryID:
-// accepted = 2xx on push (PROTOCOL §5.1), with the receipt by hub of §3.3. A
-// delivery past queued or pushed (a second subscription's 2xx, an ack, an
-// expiry) is left alone.
-func (h *Hub) AcceptEventPush(ctx context.Context, deliveryID string, now time.Time) error {
-	var notify string
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		notify = ""
-		var msgID, thr, sender string
-		var senderIsPeer bool
-		err := tx.QueryRowContext(ctx,
-			`UPDATE deliveries SET state = 'accepted', held = 0, next_attempt_at = NULL, updated_at = ?
-			 WHERE dly_id = ? AND state IN ('queued', 'pushed') RETURNING msg_id, thr_id`,
-			envelope.FormatTime(now), deliveryID).Scan(&msgID, &thr)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("hub: accept event push: %w", err)
-		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT m.sender, EXISTS (SELECT 1 FROM peers s WHERE s.peer_id = m.sender) FROM messages m WHERE m.msg_id = ?`,
-			msgID).Scan(&sender, &senderIsPeer); err != nil {
-			return fmt.Errorf("hub: delivery sender: %w", err)
-		}
-		if !senderIsPeer {
-			return nil // a hub-authored message: no peer log to receive it
-		}
-		r := envelope.Receipt{DeliveryID: deliveryID, MessageID: msgID, ThreadID: thr,
-			State: "accepted", By: "hub", At: envelope.FormatTime(now)}
-		if _, err := h.Log.Append(ctx, tx, sender, "receipt", now, r); err != nil {
-			return err
-		}
-		notify = sender
-		return nil
-	})
+// AcceptEventPush records, in tx, a 2xx from a dot's Events callback for
+// deliveryID: accepted = 2xx on push (PROTOCOL §5.1), with the receipt by hub of
+// §3.3. A delivery past queued or pushed (a second subscription's 2xx, an ack, an
+// expiry) is left alone. notify, unless empty, is the peer whose log to wake after
+// the commit.
+func (h *Hub) AcceptEventPush(ctx context.Context, tx *sql.Tx, deliveryID string, now time.Time) (notify string, err error) {
+	var msgID, thr, sender string
+	var senderIsPeer bool
+	err = tx.QueryRowContext(ctx,
+		`UPDATE deliveries SET state = 'accepted', held = 0, next_attempt_at = NULL, updated_at = ?
+		 WHERE dly_id = ? AND state IN ('queued', 'pushed') RETURNING msg_id, thr_id`,
+		envelope.FormatTime(now), deliveryID).Scan(&msgID, &thr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
 	if err != nil {
-		return err
+		return "", fmt.Errorf("hub: accept event push: %w", err)
 	}
-	if notify != "" {
-		h.Log.Notify(notify)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT m.sender, EXISTS (SELECT 1 FROM peers s WHERE s.peer_id = m.sender) FROM messages m WHERE m.msg_id = ?`,
+		msgID).Scan(&sender, &senderIsPeer); err != nil {
+		return "", fmt.Errorf("hub: delivery sender: %w", err)
 	}
-	return nil
+	if !senderIsPeer {
+		return "", nil // a hub-authored message: no peer log to receive it
+	}
+	r := envelope.Receipt{DeliveryID: deliveryID, MessageID: msgID, ThreadID: thr,
+		State: "accepted", By: "hub", At: envelope.FormatTime(now)}
+	if _, err := h.Log.Append(ctx, tx, sender, "receipt", now, r); err != nil {
+		return "", err
+	}
+	return sender, nil
 }
 
 // BumpCounter adds n to the dashboard counter name inside tx. Zero is a no-op.
