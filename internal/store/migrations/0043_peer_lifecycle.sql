@@ -15,7 +15,7 @@ CREATE TABLE peer_changes_0043 (
 ) STRICT;
 INSERT INTO peer_changes_0043
 SELECT json_extract(target_ids, '$[0]') AS peer_id, action, actor, min(at), max(at), max(id) FROM audit
-WHERE action IN ('peer_add', 'peer_create', 'peer_disable', 'peer_enable', 'peer_archive', 'peer_unarchive', 'rotate')
+WHERE action IN ('peer_add', 'peer_create', 'peer_disable', 'peer_enable', 'peer_archive', 'peer_unarchive', 'rotate', 'dot_link_consume')
   AND json_type(target_ids, '$[0]') = 'text'
 GROUP BY 1, 2, 3;
 
@@ -43,7 +43,7 @@ FROM stopped_0043 ORDER BY peer_id;
 UPDATE peers SET disabled_by = coalesce((
     SELECT CASE WHEN c.action = 'peer_disable' AND c.actor = peers.created_by THEN c.actor END
     FROM peer_changes_0043 c
-    WHERE c.peer_id = peers.peer_id AND c.action NOT IN ('peer_add', 'peer_create', 'rotate')
+    WHERE c.peer_id = peers.peer_id AND c.action IN ('peer_disable', 'peer_enable', 'peer_archive', 'peer_unarchive')
     ORDER BY c.last_id DESC LIMIT 1), 'operator')
 WHERE disabled = 1;
 
@@ -88,7 +88,9 @@ FROM ended_logins_0043 ORDER BY prn_id;
 -- subscription that the operator has resumed since stays: that was a decision. A
 -- rotation paused them at once, so after one, what is not paused was resumed. A
 -- resume after an archive or a link code shows only in an audit row, which hubs up
--- to 0.2.8 did not write: such a subscription is paused once more.
+-- to 0.2.8 did not write: such a subscription is paused once more. So is one that was
+-- resumed before the latest archive or used link code. That one may have found no bearer
+-- to revoke, so the revoked bearers alone do not tell its time.
 CREATE TABLE resumed_0043 (sub_id TEXT PRIMARY KEY, at TEXT NOT NULL) STRICT;
 INSERT INTO resumed_0043
 SELECT json_extract(target_ids, '$[0]'), max(at) FROM audit
@@ -101,7 +103,9 @@ WHERE principal_kind = 'vecnet' AND principal_id = peer_id AND coalesce(paused_r
   AND NOT EXISTS (SELECT 1 FROM peer_changes_0043 r WHERE r.peer_id = event_subscriptions.principal_id AND r.action = 'rotate'
                   AND r.last_at >= (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = r.peer_id))
   AND NOT EXISTS (SELECT 1 FROM resumed_0043 r WHERE r.sub_id = event_subscriptions.sub_id
-                  AND r.at > (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id));
+                  AND r.at > (SELECT max(c.revoked_at) FROM credentials c WHERE c.subject_id = event_subscriptions.principal_id)
+                  AND NOT EXISTS (SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = event_subscriptions.principal_id
+                                  AND c.action IN ('peer_archive', 'dot_link_consume') AND c.last_at >= r.at));
 
 DROP TABLE resumed_0043;
 DROP TABLE ended_logins_0043;
