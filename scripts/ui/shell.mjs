@@ -82,6 +82,7 @@ try {
         assert(over.hit && over.top === 18 && Math.abs(over.middle - over.width / 2) <= 1, `${theme}: the toast is not seen over the dialog: ${JSON.stringify(over)}`);
         assert(over.focus === 'inv-name', `${theme}: the toast took the focus: ${over.focus}`);
         assert(await spoken('Could not copy'), `${theme}: the toast is not in the accessibility tree`);
+        await say('Could not copy'); // its six seconds begin again: a slow box may have used them
         await p.keyboard.press('Escape');
         await p.locator('dialog.inv').waitFor({ state: 'detached' });
         await settled();
