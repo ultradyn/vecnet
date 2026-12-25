@@ -146,6 +146,9 @@ export interface SessionHandle {
   activity(): Promise<ActivityReport>;
   park?(): Promise<void>;                      // release the process, keep the transcript
   settle(mode: SettleMode): Promise<SettleResult>;
+  /** Only while a restart left it open whether the agent has its launch prompt:
+   * resolves when it has. Input that is sent before would overtake the prompt. */
+  promptArrival?(): Promise<void> | undefined;
 }
 
 export type ReattachResult =

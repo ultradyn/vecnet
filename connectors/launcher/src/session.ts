@@ -83,6 +83,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // (`held`) so none can commit while a batch it may have consumed is unsure,
   // and no new batch is dispatched ahead of it.
   let held = false;
+  // Set while the agent may still lack its launch prompt: later input waits.
+  let promptOpen = false;
   let fence: { promise: Promise<void>; release(): void } | undefined;
   let recovery: ReturnType<Clock['timer']> | undefined, recoveryAttempts = 0;
   let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0;
@@ -107,7 +109,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   function pending() { return ledger.inputs(jobId, ['buffered', 'sending', 'sent']); }
   const uncertain = () => ledger.inputs(jobId, ['sending']).length > 0;
-  const blocked = () => held || uncertain();
+  const blocked = () => held || promptOpen || uncertain();
   function cancelRetries() {
     recovery?.cancel(); recovery = undefined;
     cancelRetry?.cancel(); cancelRetry = undefined;
@@ -457,8 +459,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ledger.updateJob(jobId, { turnCursor: cursor, ...(busy ? {} : { sessionKind: 'idle' as const }) });
       store.set('awaitingTurn', awaitingNow());
     });
-    recovering = false;
+    recovering = promptOpen = false;
     if (!busy) await drive();
+  }
+  /** The launch prompt has arrived. Its turn sends what waited when it ends. */
+  function promptArrived() {
+    if (!promptOpen || !handle || stopped || job().state === 'ended') return;
+    promptOpen = false;
+    if (handle.state().kind === 'turn_running') ledger.tx(() => { ledger.updateJob(jobId, { sessionKind: 'turn_running' }); store.set('awaitingTurn', '1'); });
   }
   function startPump() {
     if (!handle || pump || stopped || job().state === 'ended') return;
@@ -573,6 +581,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         recovering = awaitingTurn &&
           (state.kind === 'idle' || state.kind === 'parked' || (state.kind === 'ended' && state.resumable));
         if (awaitingTurn) store.set('awaitingTurn', '1');
+        // A stored cursor says that the prompt arrived or was given up.
+        const arrival = job().turnCursor ? undefined : next.promptArrival?.();
+        if (arrival) { promptOpen = true; void arrival.then(() => serial(promptArrived)).catch(() => {}); }
         ledger.updateJob(jobId, { state: 'running', sessionKind: state.kind === 'ended' && state.resumable ? 'parked' : state.kind });
         // A cancel recorded before a restart (or a failed attempt) goes first.
         if (store.get('cancel')) { await cancelNow(); return; }

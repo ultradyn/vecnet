@@ -259,6 +259,8 @@ export default definePlugin<CodexConfig>({
       /** Each ends the wait of one turns() loop: a turn completed, or the connection was lost. */
       private wakes = new Set<(why: 'news' | 'lost') => void>();
       private closed = new AbortController();
+      private prompted!: () => void;
+      private prompt = new Promise<void>(resolve => { this.prompted = resolve; });
       constructor(o: Owned, hooks: SessionHooks) { this.o = o; this.ref = ref(o); this.hooks = hooks; this.subscribedTo = undefined; }
       /** Subscribes on r, unless Codex already did at the start of the thread, and
        * checks the policy it reports. Meanwhile arriving requests wait for this. */
@@ -420,7 +422,8 @@ export default definePlugin<CodexConfig>({
           () => { this.o.initialSending = false; save(this.o); });
         unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn }); this.initialDone();
       }
-      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; save(this.o); }
+      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; save(this.o); this.prompted(); }
+      promptArrival() { return this.o.initialSent ? undefined : this.prompt; }
       async send(input: TurnInput, mode: SendMode) {
         if (this.o.settled) throw new Error('Codex session settled');
         if (mode === 'queue') throw new Error('Codex queue belongs to launcher');

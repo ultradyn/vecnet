@@ -29,7 +29,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { harness, launched, message, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { harness, launch, launched, message, settle, until, REQUESTER } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -850,33 +850,63 @@ async function daemonHarness(t: TestContext) {
   const f = await fixture(t), h = await harness(t, { cfg: { backends: [{ id: 'codex-app-server', module: 'unused', config: {} }], projects: { repo: { repo_root: f.repo, base_ref: 'base' } },
     policies: { default: { backends: ['codex-app-server'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
   f.ctx.now = () => new Date(h.clock.now()); f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
-  await h.restart({ backends: new Map([['codex-app-server', await f.create()]]) });
-  const job = await launched(h, { backend: 'codex-app-server', preset: 'inherited' });
-  const thread = [...f.daemon.threads.values()][0];
-  return { f, h, ...job, turns: thread.turns, idle: () => { thread.status = { type: 'idle' }; },
+  const restart = async () => { await h.restart({ backends: new Map([['codex-app-server', await f.create()]]) }); f.daemon.disconnect(); };
+  await restart();
+  return { f, h, restart, input: { backend: 'codex-app-server', preset: 'inherited' }, thread: () => [...f.daemon.threads.values()][0],
     receipts: (id: string) => h.receipts().filter(r => r.delivery_id === id),
     pass: (cond: () => boolean, what: string) => until(() => { h.clock.advance(5000); return cond(); }, what) };
 }
 for (const lost of ['before Codex took it', 'after Codex took it', 'without an answer on a live connection'] as const) {
   test(`a message lost ${lost} gets one final receipt, and it is true`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
-    const s = await daemonHarness(t), { f, h, turns } = s;
-    f.daemon.complete(turns[0].id, [final('initial')]); await until(() => h.replies(s.thread).length === 1, 'the first reply');
-    if (lost === 'without an answer on a live connection') f.daemon.nextResponse('turn/start', () => { turns.pop(); s.idle(); return {}; });
+    const s = await daemonHarness(t), { f, h } = s, { thread } = await launched(h, s.input), turns = s.thread().turns;
+    f.daemon.complete(turns[0].id, [final('initial')]); await until(() => h.replies(thread).length === 1, 'the first reply');
+    if (lost === 'without an answer on a live connection') f.daemon.nextResponse('turn/start', () => { turns.pop(); s.thread().status = { type: 'idle' }; return {}; });
     else f.daemon.failNext('turn/start', lost === 'before Codex took it' ? 'drop' : 'accept-drop');
-    const d = message(s.thread, REQUESTER, 'please continue'); await h.push('delivery', d);
+    const d = message(thread, REQUESTER, 'please continue'); await h.push('delivery', d);
     await until(() => h.log.entries.some(e => e.msg === 'session lane operation failed'), 'the failed send'); await settle();
     assert.deepEqual(s.receipts(d.delivery_id), []);
     if (lost === 'without an answer on a live connection') {
       await s.pass(() => s.receipts(d.delivery_id).length > 0, 'the receipt');
-      assert.equal(h.replies(s.thread).filter(r => /may not have reached the agent/.test(r.content.text)).length, 1); assert.equal(turns.length, 1);
+      assert.equal(h.replies(thread).filter(r => /may not have reached the agent/.test(r.content.text)).length, 1); assert.equal(turns.length, 1);
     } else {
       await s.pass(() => turns.length === 2, 'the message'); f.daemon.complete(turns[1].id, [final('continued')]);
       await s.pass(() => s.receipts(d.delivery_id).length > 0, 'the receipt');
-      assert.deepEqual(h.replies(s.thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
+      assert.deepEqual(h.replies(thread).at(-1)!.metadata!['launch.consumed'], [d.message.message_id]);
     }
     for (let i = 0; i < 20; i++) { h.clock.advance(5000); await settle(5); }
     assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, ...(turns.length === 2 ? { state: 'processed' } : { state: 'failed', note: 'unconfirmed' }) }]);
     assert.equal(turns.length, lost === 'without an answer on a live connection' ? 1 : 2);
+  });
+}
+
+for (const later of ['waits when the launcher dies', 'arrives before the proof', 'arrives before the prompt is given up'] as const) {
+  test(`the launch prompt goes first when a later message ${later}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string;
+    const d = message(first.message.thread_id, REQUESTER, 'later'), replies = () => h.replies(first.message.thread_id).filter(r => r.metadata?.['launch.turn_id']);
+    const naming = f.daemon.holdNextResponse('thread/name/set'); f.daemon.failNext('turn/start', 'ignore');
+    if (later === 'arrives before the proof') f.daemon.failNext('turn/start', 'ignore');
+    await h.push('delivery', first); await naming.received;
+    if (later === 'waits when the launcher dies') { await h.push('delivery', d); await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 1), 'the stored message'); }
+    naming.release(); await until(() => f.methods('turn/start').length === 1, 'the lost prompt');
+    if (later === 'arrives before the prompt is given up') f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
+    await s.restart(); const turns = s.thread().turns, ids = () => turns.map(turn => turn.items.filter(item => item.type === 'userMessage').map(item => item.clientId));
+    if (later !== 'waits when the launcher dies') {
+      if (later === 'arrives before the proof') await s.pass(() => f.methods('turn/start').length === 2, 'the second try');
+      await h.push('delivery', d); await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 1), 'the stored message');
+      await settle(); assert.deepEqual(ids(), []);
+      if (later === 'arrives before the proof') f.daemon.disconnect();
+      else { await s.pass(() => s.receipts(first.delivery_id).length > 0, 'the note'); f.daemon.setMethodUnavailable('thread/turns/list'); }
+    }
+    if (later !== 'arrives before the prompt is given up') {
+      await s.pass(() => turns.length === 1, 'the prompt'); assert.deepEqual(ids(), [[`vl-${jobId}-initial`]]);
+      f.daemon.complete(turns[0].id, [final('first')]);
+    }
+    const own = later === 'arrives before the prompt is given up' ? 1 : 2;
+    await s.pass(() => turns.length === own, 'the later message'); f.daemon.complete(turns[own - 1].id, [final('second')]);
+    await s.pass(() => s.receipts(d.delivery_id).length > 0, 'the last receipt'); await settle();
+    assert.deepEqual(replies().map(r => r.metadata!['launch.consumed']), own === 1 ? [[d.message.message_id]] : [[first.message.message_id], [d.message.message_id]]);
+    assert.deepEqual(s.receipts(first.delivery_id), [{ delivery_id: first.delivery_id, ...(own === 1 ? { state: 'failed', note: 'unconfirmed' } : { state: 'processed' }) }]);
+    assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
   });
 }
 

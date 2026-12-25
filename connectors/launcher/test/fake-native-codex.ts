@@ -23,7 +23,7 @@ export interface NativeThread {
   threadSource?: string;
 }
 type Peer = { socket: Socket; connection: number; send(value: unknown): void };
-type Failure = 'drop' | 'accept-drop' | { code: number; message: string };
+type Failure = 'drop' | 'accept-drop' | 'ignore' | { code: number; message: string };
 
 // Only the client frames used by this native-backend fixture are needed here.
 function frame(op: number, payload: Buffer): Buffer {
@@ -107,6 +107,7 @@ export async function startFakeNativeCodex(dir: string) {
     };
     const error = (code: number, text: string) => deliver({ id: message.id, error: { code, message: text } });
     if (fail === 'drop') { peer.socket.destroy(); return; }
+    if (fail === 'ignore') return;
     if (typeof fail === 'object') { error(fail.code, fail.message); return; }
     if (method === 'initialize') { respond({ userAgent: 'codex-tui/0.166.0 (native fake)' }); return; }
     if (method === 'initialized') return;
