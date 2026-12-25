@@ -10,7 +10,7 @@ import { activityAction } from './activity-model.js';
 import { createActivity } from './activity.js';
 import { createApi } from './api.js';
 import { createAppearance } from './appearance.js';
-import { showBuildInfo } from './build-info.js';
+import { createBuildInfo } from './build-info.js';
 import { createUpdate } from './update.js';
 import { avatarHash, createAvatarCache } from './avatar-model.js';
 import * as compose from './compose.js';
@@ -36,6 +36,7 @@ import * as thread from './thread.js';
 
 const LOGIN_TITLE = 'vecnet · operator inbox';
 const SECRET_KEY = 'vecnet.ui.secret';
+const BUILD_KEY = 'vecnet.ui.build';
 const PEERS_REFRESH = 60000;
 const CONN_CLASS = { live: 'live', reconnecting: 'retry', stopped: 'off', restarting: 'warn' };
 const $ = id => document.getElementById(id);
@@ -403,7 +404,12 @@ function start(secret) {
   $('hubname').textContent = location.host;
   $('view').replaceChildren(h('div', { class: 'loading', text: 'Connecting to the hub…' }));
   renderConn(store, activity, notices);
+  // An announced restart, as after an update, shows only on the activity feed;
+  // the pump waits it out and stays live.
+  const reread = state => { if (state === 'live') buildInfo.refresh(); };
   s.offs.push(
+    store.onConn(reread),
+    activity.onConn(reread),
     store.onConn(() => renderConn(store, activity, notices)),
     activity.onConn(() => renderConn(store, activity, notices)),
     store.onRestart(ms => notices.poll(ms)),
@@ -512,7 +518,15 @@ document.addEventListener('click', e => {
 // The local read list was replaced by the hub's read state.
 removeLocal('vecnet.ui.read');
 
-showBuildInfo($('build-info'));
+// Going Back takes the scripts from the browser's cache without asking the hub,
+// so they are the ones that the last ordinary load in this browser got.
+const wentBack = performance.getEntriesByType('navigation')[0]?.type === 'back_forward';
+const buildInfo = createBuildInfo($('build-info'), {
+  loaded: (wentBack && readLocal(BUILD_KEY)) || '',
+  onLoaded: build => writeLocal(BUILD_KEY, build),
+  // close() lets go of unsaved settings, or the browser would ask once more.
+  reload: () => { if (leaving(session)) { if (session) session.close(); location.reload(); } },
+});
 
 const stored = readLocal(SECRET_KEY);
 if (stored) start(stored);
