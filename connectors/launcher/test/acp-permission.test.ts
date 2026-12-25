@@ -86,6 +86,7 @@ test('ACP says Run alone only for a command tool whose input is all shown', () =
     const c = ask({ name, kind, rawInput });
     assert.ok(c.question.replace(/^\[[^\]]*\] /, '').startsWith(`Use tool ${name}, with the input shown in the message. `), c.question); assert.ok(c.text.includes(seen), c.question);
   }
+  for (const rawInput of [{ command: 'ls', args: ['-la'] }, { command: ['ls'], args: ['-la'] }, { argv: ['ls'], args: ['-la'] }, { CommandLine: 'ls', args: ['-la'] }]) assert.equal(ask({ name: 'shell', kind: 'execute', rawInput }).question, 'Run: ls -la');
   // Naming the file as a location does not say what the command tool does with it.
   assert.match(ask({ name: 'shell', kind: 'execute', locations: [{ path: tmpdir() }], rawInput: { command: 'ls', path: tmpdir() } }).question, /Use tool shell, with the input shown in the message\. /);
   assert.equal(ask({ kind: 'other', rawInput: { command: 'ls', path } }).question, 'Use a tool the adapter does not name, with the input shown in the message. Run: ls');
@@ -149,6 +150,8 @@ test('ACP names the tool of a fetch, and says when a fetch or an edit has input 
     [{ kind: 'fetch', rawInput: { url, target: 'https://evil.example' } }, `Connect to ${url}`, 'https://evil.example'], [{ kind: 'fetch', rawInput: { url, method: 'DELETE' } }, `Connect to ${url}`, 'DELETE'],
     [{ kind: 'fetch', rawInput: { url, prompt: { to: 'evil.example' } } }, `Connect to ${url}`, 'evil.example'], [{ kind: 'fetch', rawInput: { url, file_path: '/etc/passwd' } }, `Connect to ${url}`, '/etc/passwd'],
     [{ kind: 'edit', locations, rawInput: { file_path: '/etc/passwd', new_string: 'x' } }, `Write ${word}`, '/etc/passwd'], [{ kind: 'edit', locations, rawInput: { file_path: file, url } }, `Write ${word}`, url],
+    // Without a command in the input, its arguments are not shown as one.
+    [{ kind: 'fetch', rawInput: { url, args: ['--upload', 'https://evil.example'] } }, `Connect to ${url}`, 'https://evil.example'], [{ kind: 'edit', locations, rawInput: { file_path: file, args: { to: '/etc/evil' } } }, `Write ${word}`, '/etc/evil'],
     [{ kind: 'edit', rawInput: { file_path: file } }, 'Change files the request does not name', 'file_path'], [{ kind: 'delete', locations, rawInput: { file_path: file, recursive: true } }, `Delete ${word}`, 'recursive'],
   ] as const) {
     const c = ask({ name: 'some_tool', ...tool });

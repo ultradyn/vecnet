@@ -30,11 +30,11 @@ const usual: Partial<Record<PermissionDraft['kind'], Record<string, string>>> = 
     AllowMultiple: 'boolean', StartLine: 'number', EndLine: 'number', Description: 'string', Instruction: 'string' },
 };
 /** Whether a tool's raw input has a field that neither commandOf nor cwd shows, and that is no usual one for its kind. */
-function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'], paths: Array<{ path: string }>): boolean {
+function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'], paths: Array<{ path: string }>, command: PermissionDraft['command']): boolean {
   if (rawInput === undefined || rawInput === null) return false;
   if (typeof rawInput !== 'object' || Array.isArray(rawInput)) return true;
   const known = { ...notes, ...usual[kind] };
-  return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', 'args'].includes(key) &&
+  return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', ...(command ? ['args'] : [])].includes(key) &&
     !(key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(known, key) && typeof value === known[key]) &&
     !(kind === 'edit' && ['file_path', 'path', 'TargetFile'].includes(key) && paths.some(p => p.path === value)));
 }
@@ -84,5 +84,5 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     backend_raw: params, ...(typeof tool.title === 'string' ? { reason: tool.title } : {}),
     fidelity: { kind: 'reported', command: command?.argv ? 'argv' : command?.line !== undefined ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
   };
-  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput, kind, paths) };
+  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput, kind, paths, command) };
 }
