@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, renameSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { stripTypeScriptTypes } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { Owner } from '../src/codex/ownership.ts';
@@ -21,6 +21,9 @@ const threadId = '11111111-1111-4111-8111-111111111111';
 const minute = 60_000, hour = 60 * minute;
 const stub = 'vecnet: new messages attached as untrusted context.';
 const allRequests: { method: string; params: unknown }[] = [];
+// Each test starts the fake CLI many times, and stripping its types takes about
+// half of a start. So it is done once here, and the children run plain JavaScript.
+const fakeVecnet = stripTypeScriptTypes(readFileSync(new URL('./fake-vecnet.ts', import.meta.url), 'utf8'));
 async function eventually(fn: () => boolean, description = 'condition') {
   // Generous, because each fake CLI run is a process on a possibly busy machine.
   for (let i = 0; i < 2000; i++) { if (fn()) return; await delay(10); }
@@ -85,7 +88,9 @@ async function harness(t: TestContext, options: { binding?: Partial<Binding>; st
     saveAuthority();
     plan.revision++; writeFileSync(config + '.next', JSON.stringify(plan)); renameSync(config + '.next', config); }; save();
   const bin = join(dir, 'vecnet');
-  writeFileSync(bin, `#!/bin/sh\nexport FAKE_VECNET_PLAN=\"$VECNET_CONFIG\"\nexec '${process.execPath}' '${fileURLToPath(new URL('./fake-vecnet.ts', import.meta.url))}' "$@"\n`, { mode: 0o700 });
+  const script = join(dir, 'fake-vecnet.mjs');
+  writeFileSync(script, fakeVecnet);
+  writeFileSync(bin, `#!/bin/sh\nexport FAKE_VECNET_PLAN=\"$VECNET_CONFIG\"\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
   const codexTrap = join(dir, 'codex-spawned');
   writeFileSync(join(dir, 'codex'), `#!/bin/sh\necho forbidden > '${codexTrap}'\nexit 99\n`, { mode: 0o700 });
   for (const p of ['config', 'cache', 'codex', 'runtime']) mkdirSync(join(dir, p + '-home'));
