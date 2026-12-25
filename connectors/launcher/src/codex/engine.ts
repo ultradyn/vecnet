@@ -146,10 +146,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
   let threadError: ThreadError | undefined, lastStart = -Infinity;
   try { const r = obj(JSON.parse(kv.get(errorKey) ?? 'null')); if (dateTime(r.at) !== undefined) threadError = r as ThreadError; } catch { /* As if there were none. */ }
+  /** Goes by what the ledger has, so the next call makes up for a write that failed. */
   function noteError(next?: ThreadError) {
-    if (next === threadError) return;
     threadError = next;
-    try { if (next) kv.set(errorKey, JSON.stringify(next)); else kv.delete(errorKey); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+    const text = next && JSON.stringify(next);
+    try { if (text === kv.get(errorKey)) return; if (text) kv.set(errorKey, text); else kv.delete(errorKey); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
   }
 
   function enqueue(fn: () => Promise<void>) {
@@ -1237,7 +1238,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function heartbeat() {
     minute = clock.timer(60_000, () => {
-      resumeWatch(); lookForFailure ||= !failed || unexplained;
+      resumeWatch(); noteError(threadError); lookForFailure ||= !failed || unexplained;
       enqueue(async () => {
         try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); }
         finally { if (running) heartbeat(); }

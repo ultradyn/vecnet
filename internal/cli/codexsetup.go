@@ -335,7 +335,7 @@ func codexFailedTurn(kind, retryAt string) string {
 	if at, err := time.Parse(time.RFC3339, retryAt); err == nil {
 		return text + "; vecnet tries again at " + at.UTC().Format(time.RFC3339) + " if messages wait"
 	}
-	return text + "; no next try is set, and a turn that someone starts in the thread ends the wait"
+	return text + "; no next try is set, and a turn that someone starts in the thread while the connector runs ends the wait"
 }
 
 // Enforce private regular files as well as the binding reader's inode-owner

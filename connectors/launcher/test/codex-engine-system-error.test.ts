@@ -534,6 +534,29 @@ test('reading history again does not write the same error to the ledger again', 
   await stops(h); for (let i = 0; i < 5; i++) await h.tick(minute); await reconnect(h); assert.deepEqual(h.engine.liveness(), failed()); assert.equal(writes, 2, 'the error, and then the newest turn');
 });
 
+// The ledger can be locked or full at that moment. A restart goes by what it holds.
+/** The next `what` of the note fails, once. */
+function faultyNote(h: RecoveryHarness, what: 'set' | 'delete') {
+  const fault = { on: false }, real: (key: string, value: string) => void = h.kv[what];
+  h.kv[what] = (key: string, value = '') => { if (fault.on && key.startsWith('thread_error:')) { fault.on = false; throw new Error('database is locked'); } real(key, value); };
+  return fault;
+}
+test('a newer error that no turn shows is kept across a restart, also when the first write of it fails', { skip }, async t => {
+  const h = await harness(t, { status: active }), fault = faultyNote(h, 'set'); await stops(h); await h.tick(minute);
+  h.disconnect(); await eventually(() => h.engine.state() === 'unreachable');
+  h.fake.personTurn(threadId); for (const type of ['idle', 'systemError']) h.fake.setThread({ id: threadId, status: { type } });
+  fault.on = true; await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); await h.tick(2 * minute); assert.equal(fault.on, false, 'a write failed');
+  await h.engine.stop(); for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
+  await h.restart(); await queue(h, 'wake_idle'); await held(h);
+});
+
+test('a refusal that history shows leaves no note behind, also when the first delete of it fails', { skip }, async t => {
+  const h = await harness(t, { status: active }), fault = faultyNote(h, 'delete'); await h.tick(minute);
+  fault.on = true; await fail(h, 'cyberPolicy'); await h.tick(2 * minute); assert.equal(fault.on, false, 'a delete failed'); assert.deepEqual(h.kv.keys('thread_error:'), []);
+  await h.engine.stop(); h.fake.personTurn(threadId); h.fake.interruptTurn(threadId); await h.restart(); await queue(h, 'wake_idle');
+  await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 test('a turn without a start time is not newer than an unread error', { skip }, async t => {
   const h = await harness(t, { status: active }); h.engine.setOverLimit(true); await h.sync(); await stops(h); await reload(h);
   h.fake.addTurns(threadId, 1, { startedAt: undefined }); h.engine.setOverLimit(false); await h.sync(); await queue(h, 'wake_idle'); await held(h);

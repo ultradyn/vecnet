@@ -468,7 +468,7 @@ func TestCodexSetupShowsAFailedTurn(t *testing.T) {
 	if err := json.Unmarshal(raw, &status); err != nil {
 		t.Fatal(err)
 	}
-	const person = "; no next try is set, and a turn that someone starts in the thread ends the wait"
+	const person = "; no next try is set, and a turn that someone starts in the thread while the connector runs ends the wait"
 	for _, tc := range []struct{ reason, kind, retryAt, want string }{
 		{"system_error", "serverOverloaded", "2026-11-06T00:05:00.000Z", "system_error (serverOverloaded); vecnet tries again at 2026-11-06T00:05:00Z if messages wait"},
 		{"system_error", "cyberPolicy", "", "system_error (cyberPolicy)" + person},
