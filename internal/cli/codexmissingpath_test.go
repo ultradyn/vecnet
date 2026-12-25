@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -215,6 +216,155 @@ func TestCodexBindHandsBackClaimsThatUnbindCouldNotReach(t *testing.T) {
 	}
 }
 
+// The home of one binding became a symlink to the home of another one with the same
+// thread. The command that is printed for the first must not end the second as well.
+func TestCodexUnbindTakesTheRowThatWasNamed(t *testing.T) {
+	f := newBindFixture(t)
+	other := filepath.Join(f.env["HOME"], "other-home")
+	if err := cliFixtureMkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.bind("p", bindT1)
+	f.bind("q", bindT1, "--codex-home", other)
+	if err := os.Remove(f.home); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, other, f.home); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	args := printedUnbind(t, f.env)
+	if args[len(args)-1] != f.home {
+		t.Fatalf("printed command %q, want the home %s", args, f.home)
+	}
+	if code, _, errs := runCodexCLI(t, f.env, args...); code != 0 {
+		t.Fatalf("exit %d, %s", code, errs)
+	}
+	if rows := f.entries(); len(rows) != 1 || bindValue[string](t, rows[0], "profile") != "q" {
+		t.Fatalf("bindings left: %v", rows)
+	}
+	config := f.env["VECNET_CONFIG"]
+	if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "p", "") || file.disabled(config, "q", "") {
+		t.Fatalf("opt-outs: %+v, %v", file, err)
+	}
+	// No row has this path as it is written any more, so where it leads decides.
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
+	if got := f.threads(); len(got) != 0 {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// The same for the config: the directory of another one became a symlink to it, and both
+// have a binding for a profile of that name.
+func TestCodexUnbindTakesTheProfileOfItsOwnConfig(t *testing.T) {
+	f := newBindFixture(t)
+	config, _ := f.secondBinding()
+	first := filepath.Join(f.env["HOME"], "first", "config.toml")
+	f.env["VECNET_CONFIG"] = first
+	f.config(f.hub)
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	dir := filepath.Dir(config)
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, filepath.Dir(first), dir); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.ok("--net", "q", "unbind")
+	if got := f.threads(); len(got) != 1 || got[0] != bindT2 {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// The config directory of a binding became a symlink to the one of another config, which
+// has a profile of that name with a peer of its own. The state there is not the binding's,
+// so the printed command must work without it, and leave it as it is.
+func TestCodexUnbindOfARowThatLeadsToAnotherConfig(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		expired, otherBound bool
+	}{{"live", false, false}, {"expired", true, false}, {"both bound", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			config, home := f.secondBinding() // q, bindT2
+			if c.expired {
+				f.now = f.now.Add(48 * time.Hour)
+			}
+			other := filepath.Join(f.env["HOME"], "other", "config.toml")
+			f.env["VECNET_CONFIG"] = other
+			f.config(f.hub)
+			f.peer.Store("peer_B")
+			generation := strings.Repeat("c", 32)
+			if c.otherBound {
+				f.bind("q", bindT1)
+				generation = bindValue[string](t, f.entries()[1], "generation")
+			}
+			state, err := statePathForConfig(other, "q", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := []byte(`{"hub":"` + f.hub + `","caller":"peer_B_q","app_cursor":"e1.0","shown":["dly_1"],"claims":[{"ID":"dly_1","After":"e1.0","Priority":"wake","Claim":"c1","Generation":"` + generation + `"}]}`)
+			if err := cliFixtureMkdirAll(filepath.Dir(state), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(state, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(config)
+			if err := os.Rename(dir, dir+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, filepath.Dir(other), dir); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			if c.otherBound {
+				if code, _, _ := f.run(f.verifyFlags(1)...); code == 0 {
+					t.Fatal("control: two bindings share one state, and one of them was verified")
+				}
+			}
+			args := printedUnbind(t, f.env)
+			if want := []string{"codex", "unbind", "--thread", bindT2, "--codex-home", home}; !slices.Equal(args, want) {
+				t.Fatalf("printed command %q, want %q", args, want)
+			}
+			if code, _, errs := runCodexCLI(t, f.env, args...); code != 0 {
+				t.Fatalf("exit %d, %s", code, errs)
+			}
+			if after, err := os.ReadFile(state); err != nil || !bytes.Equal(raw, after) {
+				t.Fatalf("the state of the other profile changed: %s, %v", after, err)
+			}
+			if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "q", "") || file.disabled(other, "q", "") {
+				t.Fatalf("opt-outs: %+v, %v", file, err)
+			}
+			if !c.otherBound {
+				if got := f.threads(); len(got) != 0 {
+					t.Fatalf("bindings left: %v", got)
+				}
+				return
+			}
+			if got := f.threads(); len(got) != 1 || got[0] != bindT1 {
+				t.Fatalf("bindings left: %v", got)
+			}
+			f.ok(f.verifyFlags(0)...)
+		})
+	}
+}
+
+// While the config is in place, the state beside it is the binding's own. Another
+// identity there is not explained by a path, so unbind still refuses.
+func TestCodexUnbindRefusesAnotherIdentityBesideItsConfig(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	state := f.seedGuardClaim("send1")
+	if err := (stateFile{state}).update(t.Context(), func(s *hookState) error { s.Caller = "peer_other"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(state)
+	f.rejected("delivery state identity changed", "unbind", "--thread", bindT1, "--codex-home", f.home)
+	if after, _ := os.ReadFile(state); !bytes.Equal(before, after) || len(f.threads()) != 1 {
+		t.Fatalf("state %s, bindings %v", after, f.threads())
+	}
+}
+
 // A thread that no row of this config has must not be reported as unbound.
 func TestCodexUnbindThreadReportsNoMatch(t *testing.T) {
 	f := newBindFixture(t)
@@ -338,6 +488,31 @@ func TestHookAppServerRetriesWhileItsHomeIsMissing(t *testing.T) {
 		t.Fatalf("home missing: %s", out)
 	}
 	if err := os.Rename(home+".away", home); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1")
+}
+
+// So must a config that leads elsewhere for a moment. It is looked up by its path, so no
+// row matches while it does.
+func TestHookAppServerRetriesWhileItsConfigLeadsElsewhere(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake", "one", "")
+	config := f.env["VECNET_CONFIG"]
+	if err := os.Rename(config, config+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, config+".away", config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	if got, out, _ := f.run(t, "c1", "wake"); !got.Retry || got.Refused != "" {
+		t.Fatalf("config leads elsewhere: %s", out)
+	}
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(config+".away", config); err != nil {
 		t.Fatal(err)
 	}
 	got, _, _ := f.run(t, "c2", "wake")
@@ -471,8 +646,13 @@ func TestCodexStatusNamesDamagedState(t *testing.T) {
 	if err := cliFixtureWriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := setupStatus(t, f); err != nil || strings.Contains(out, "delivery ready") || !strings.Contains(out, path) {
+	out, err := setupStatus(t, f)
+	if err != nil || strings.Contains(out, "delivery ready") || !strings.Contains(out, path) {
 		t.Fatalf("damaged: %s %v", out, err)
+	}
+	// The new file has no place in the event log before the first claim.
+	if want := "move it to another directory to start afresh (no message is lost, but the first one after that may wake nobody: look for it in the inbox)"; !strings.Contains(out, want) {
+		t.Fatalf("damaged: %s, want %q", out, want)
 	}
 	f.rejected(path, "unbind")
 	f.rejected(path, "bind", "--thread", bindT1, "--expect-generation", bindValue[string](t, f.entries()[0], "generation"))

@@ -64,7 +64,9 @@ is `delivery_unresolved` until it works.
 A hub error during a claim, an identity check or a send never disables the binding.
 Neither does a damaged delivery-state file: `codex status` names it, waiting wakes are
 tried again every 15 seconds, and delivery starts afresh once you have moved the file to
-another directory. Messages from before that stay in the inbox.
+another directory. Messages from before that stay in the inbox. If no wake was waiting
+when you moved it, the first wake after that is not sent either: it only shows the
+connector where to start. Look for it in the inbox. Later wakes are delivered.
 The watch that announces new messages is different: if the hub answers it with 401,
 403, 204 (peer disabled) or another final 4xx, delivery stops with the status
 `watch_stopped`. It resumes within a minute after the config file changes or the
@@ -202,9 +204,11 @@ signal-only; none of these guarantees reintroduces lifecycle peer content.
 ## Operations and validation
 
 The launcher environment locates the per-user authority and `VECNET_BIN` selects
-its CLI. Keep CLI and connector versions together. Status is bounded and contains
-owner/mode/health information, never credentials or peer bodies. A stopped or
-stale connector cannot establish readiness.
+its CLI. Keep CLI and connector versions together. With an older CLI, a wake that comes
+while the config or Codex home of another binding is away leaves a healthy binding at
+`identity_changed`, until you unbind it and bind it again (`--renew` does not end that).
+Status is bounded and contains owner/mode/health information, never credentials or peer
+bodies. A stopped or stale connector cannot establish readiness.
 
 For an existing configured launcher, start it in the foreground with
 `just ln-run run --config ~/.config/vecnet-launcher/config.json`, or upgrade its

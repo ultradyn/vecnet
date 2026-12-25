@@ -361,12 +361,19 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	case "unbind":
 		kept := make([]codexBinding, 0, len(file.Bindings))
 		noMatch := fmt.Sprintf("no Codex binding for thread %s in %s; see `vecnet codex bindings`", thread, namespace)
+		home := o.str("codex-home")
+		// Two rows can lead to one place by now. The one that has the path as it was
+		// given is meant then, and where a row leads counts only if there is none.
+		homeStored := slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
+		configStored := slices.ContainsFunc(file.Bindings, func(b codexBinding) bool {
+			return b.ConfigPath == namespace && b.Profile == a.namedProfile() && b.As == a.as
+		})
 		for _, b := range file.Bindings {
 			// The config that was bound can be a symlink by now, as dotfile managers make it.
 			mine := codexSamePath(b.ConfigPath, namespace)
-			remove := mine && b.Profile == a.namedProfile() && b.As == a.as
+			remove := mine && b.Profile == a.namedProfile() && b.As == a.as && (b.ConfigPath == namespace || !configStored)
 			if thread != "" {
-				remove = b.ThreadID == thread && (!o.has("codex-home") || codexSamePath(b.CodexHome, o.str("codex-home")))
+				remove = b.ThreadID == thread && (!o.has("codex-home") || b.CodexHome == home || !homeStored && codexSamePath(b.CodexHome, home))
 				if remove && !mine {
 					// Another config's row, unless that config is gone and the row is named in full.
 					remove = o.has("codex-home") && codexConfigProblem(b) != ""
@@ -389,11 +396,12 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				return usageErr(msg)
 			}
 			if remove {
-				if err := a.codexTransferClaims(b); err != nil {
+				err := a.codexTransferClaims(b)
+				if err != nil && !errors.Is(err, errCodexOtherState) {
 					return err
 				}
 				optouts.disable(b.ConfigPath, b.Profile, b.As)
-				if filepath.IsAbs(b.ConfigPath) {
+				if filepath.IsAbs(b.ConfigPath) && err == nil { // Else that is the other profile's.
 					optouts.disable(codexResolvedPath(b.ConfigPath), b.Profile, b.As)
 				}
 			}

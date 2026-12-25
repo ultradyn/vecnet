@@ -170,7 +170,7 @@ func codexStateDamage(path string) error {
 			return nil
 		}
 	}
-	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost: they are all in the inbox)")
+	return usageErr("delivery state file " + file + " is damaged; move it to another directory to start afresh (no message is lost, but the first one after that may wake nobody: look for it in the inbox)")
 }
 
 func sameCodexOwner(a, b codexBinding) bool {
@@ -187,6 +187,10 @@ func codexHasPending(path string, b codexBinding) bool {
 	_, err := os.Lstat(codexPendingPath(path, b))
 	return !errors.Is(err, os.ErrNotExist)
 }
+
+// errCodexOtherState says that the config of a binding is not where it was, and that the
+// state found there is another profile's. It can hold no claim of the binding.
+var errCodexOtherState = usageErr("the delivery state there belongs to another profile")
 
 // Under the authority lock, return definitely unsent work to the shared replay
 // queue before transferring ownership. Accepted and ambiguous sends stay shown.
@@ -208,6 +212,9 @@ func (a *app) codexTransferClaims(b codexBinding) error {
 		// The hub may differ: a monitor moves the state with the hub, and the
 		// generation below still names exactly this binding's claims.
 		if s.Hub != "" && (s.Caller != b.Caller || s.As != b.As) {
+			if codexConfigProblem(b) != "" {
+				return errCodexOtherState
+			}
 			return usageErr("delivery state identity changed; explicit recovery required")
 		}
 		codexHandBack(s, func(r claimRef) bool { return r.Generation == b.Generation })
