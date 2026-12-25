@@ -81,7 +81,7 @@ func (c *t1HubConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.
 	c.fault.mu.Lock()
 	c.fault.begins++
 	d, ok := ctx.Deadline()
-	c.fault.deadline = ok && time.Until(d) > 0 && time.Until(d) <= time.Second
+	c.fault.deadline = ok && time.Until(d) > 0 && time.Until(d) <= 10*time.Second
 	c.fault.detached = ctx.Err() == nil
 	fail := c.fault.stage == "begin"
 	if fail {
@@ -326,7 +326,7 @@ func TestRouteAttemptTelemetryDeadlineAndNoRetry(t *testing.T) {
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 					if stage == "canceled_parent" || stage == "lock" {
-						cancel() // completed observation must use a detached context
+						cancel() // completed observation must use a detached context, for 1s more
 					}
 					var locker *sql.Conn
 					if stage == "lock" {

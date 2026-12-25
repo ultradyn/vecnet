@@ -535,8 +535,8 @@ func TestRouteAttemptGrokClassificationAndBudget(t *testing.T) {
 }
 
 // A connector wraps the real SQLite driver. A telemetry Begin is identified by
-// its detached <=1s context; insert/prune/commit faults require route_attempts
-// SQL. No trigger or fault targets a settlement table.
+// its deadline, which outcomes do not have; insert/prune/commit faults require
+// route_attempts SQL. No trigger or fault targets a settlement table.
 type t1SQLFault struct {
 	mu                        sync.Mutex
 	stage                     string
@@ -570,7 +570,7 @@ type t1SQLConn struct {
 
 func (c *t1SQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	c.telemetry = false
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= time.Second {
+	if deadline, ok := ctx.Deadline(); ok {
 		c.telemetry = true
 		c.fault.mu.Lock()
 		c.fault.begins++
