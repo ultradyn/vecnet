@@ -35,20 +35,12 @@ func receivedURLCases(destination string) []receivedURLCase {
 	}
 }
 
-// receivedDestination counts the requests of a client that follows a received
-// URL. Only such a client knows its path; another program asks for "/".
+// receivedDestination counts the requests of a client that follows a received URL.
 func receivedDestination(t *testing.T, requests *atomic.Int32) *httptest.Server {
-	const path = "/received"
-	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, path) {
-			strayRequest(t, w, r)
-			return
-		}
+	return ownPathServer(t, "/received", func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	dst.URL += path
-	return dst
+	})
 }
 
 func receivedNoticeMap(t *testing.T) map[string]any {

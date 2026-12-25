@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,17 +94,78 @@ func cliFixtureProgram(t *testing.T, dir, name, script string, spec cliFixturePr
 
 // OwnRequests is the handler of a test hub that counts its requests or fails on
 // an unexpected one. Any program on the machine may ask a loopback port, so a
-// request that vecnet cannot have sent gets a 404 and a line in the log. Without
-// a credential vecnet only enrols and asks for the hub's identity.
+// request with no credential for a path that no hub request has gets a 404 and a
+// line in the log. One for a hub path is vecnet's own, also when it lacks the
+// credential: the test must see that.
 func OwnRequests(t *testing.T, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" ||
-			r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/enrol") ||
-			r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/hub/identity") {
+		if r.Header.Get("Authorization") != "" || strings.Contains(r.URL.Path, "/v1/") || strings.HasSuffix(r.URL.Path, "/mcp") {
 			h(w, r)
 			return
 		}
 		strayRequest(t, w, r)
+	}
+}
+
+// ownPathServer is a test hub that no client may ask for anything unexpected,
+// "/" without a credential included. Its URL ends in path, which only a client
+// that was given the URL knows; h sees the request without it.
+func ownPathServer(t *testing.T, path string, h http.HandlerFunc) *httptest.Server {
+	other := OwnRequests(t, h)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rest, ok := strings.CutPrefix(r.URL.Path, path); ok {
+			r.URL.Path = rest
+			h(w, r)
+			return
+		}
+		other(w, r)
+	}))
+	srv.URL += path
+	return srv
+}
+
+func TestOwnRequests(t *testing.T) {
+	var got string
+	h := func(w http.ResponseWriter, r *http.Request) { got = r.URL.Path }
+	plain := httptest.NewServer(OwnRequests(t, h))
+	defer plain.Close()
+	below := ownPathServer(t, "/hub", h)
+	defer below.Close()
+	origin := strings.TrimSuffix(below.URL, "/hub")
+	for _, tc := range []struct {
+		method, url string
+		credential  bool
+		want        string // the path that the hub sees, or "stray"
+	}{
+		{"GET", plain.URL + "/", false, "stray"},
+		{"GET", plain.URL + "/healthz", false, "stray"},
+		{"POST", plain.URL + "/", false, "stray"},
+		{"GET", plain.URL + "/", true, "/"},
+		{"GET", plain.URL + "/v1/health", false, "/v1/health"},
+		{"POST", plain.URL + "/v1/enrol", false, "/v1/enrol"},
+		{"POST", plain.URL + "/mcp", false, "/mcp"},
+		{"GET", origin + "/", false, "stray"},
+		{"GET", origin + "/v1/health", false, "/v1/health"},
+		{"GET", below.URL, false, ""},
+		{"GET", below.URL + "/", false, "/"},
+		{"GET", below.URL + "/v1/health", false, "/v1/health"},
+	} {
+		req, err := http.NewRequest(tc.method, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.credential {
+			req.Header.Set("Authorization", "Bearer synthetic")
+		}
+		got = "stray"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got != tc.want || (resp.StatusCode == http.StatusNotFound) != (tc.want == "stray") {
+			t.Errorf("%s %s, credential %t: hub saw %q with status %d, want %q", tc.method, req.URL.Path, tc.credential, got, resp.StatusCode, tc.want)
+		}
 	}
 }
 
