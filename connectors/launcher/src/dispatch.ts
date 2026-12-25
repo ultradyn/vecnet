@@ -64,6 +64,13 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     const job = ledger.jobByThread(row.threadId);
     return !!job && ledger.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === row.deliveryId);
   }
+  /** The job that its requester cancels with this row. */
+  function cancels(row: IngressRow): JobRow | undefined {
+    const m = row.delivery.message;
+    if (m.kind !== 'job_status' || m.job_status?.state !== 'cancelled') return undefined;
+    const job = ledger.job(m.job_status.job_id);
+    return job && job.threadId === m.thread_id && job.requester === m.sender ? job : undefined;
+  }
   /** Names a row in the log, with its job when that can be read. */
   function named(row: IngressRow): Record<string, unknown> {
     let jobId: string | undefined;
@@ -196,14 +203,12 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       }
       await jobRequest(row, signal); return;
     }
-    if (m.kind === 'job_status' && m.job_status?.state === 'cancelled') {
-      const job = ledger.job(m.job_status.job_id);
-      if (job && job.threadId === m.thread_id && job.requester === m.sender) {
-        const lane = job.state === 'ended' ? undefined : deps.lane(job.jobId);
-        if (lane) await lane.cancel(m.sender);
-        finish(row, 'processed');
-        return;
-      }
+    const cancelled = cancels(row);
+    if (cancelled) {
+      const lane = cancelled.state === 'ended' ? undefined : deps.lane(cancelled.jobId);
+      if (lane) await lane.cancel(m.sender);
+      finish(row, 'processed');
+      return;
     }
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
     const job = ledger.jobByThread(m.thread_id);
@@ -277,7 +282,12 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
-          if (blocked.has(row.threadId) || threads.has(row.threadId)) { blocked.add(row.threadId); continue; }
+          if (blocked.has(row.threadId) || threads.has(row.threadId)) {
+            blocked.add(row.threadId);
+            // The row ahead can wait for an upload, which a cancel ends.
+            try { const job = cancels(row); if (job && job.state !== 'ended') deps.lane(job.jobId)?.endUpload(); } catch { /* The row itself is still handled in its turn. */ }
+            continue;
+          }
           blocked.add(row.threadId);
           threads.add(row.threadId);
           const work: Promise<void> = processRow(row, signal).finally(() => { threads.delete(row.threadId); running.delete(work); kick(); });

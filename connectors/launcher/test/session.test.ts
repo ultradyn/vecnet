@@ -144,6 +144,44 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
   });
 }
+/** A lane whose uploads wait for `answer()` or for their signal, and the posts it made. */
+async function uploading(t: TestContext, change: (deps: LaneDeps) => Partial<LaneDeps> = () => ({})) {
+  const s = await setup(t, { attach: false }); let answer!: () => void; const answered = new Promise<void>(resolve => { answer = resolve; });
+  s.deps.hub.putBlob = async (bytes, _type, signal) => {
+    await Promise.race([answered, new Promise((_, reject) => { const cut = () => reject(new HubError(0, 'network_error')); if (signal!.aborted) cut(); signal!.addEventListener('abort', cut, { once: true }); })]);
+    return { sha256: 'a'.repeat(64), size: bytes.length };
+  };
+  const lane = createLane(s.job, { ...s.deps, ...change(s.deps) }); lane.attach(s.handle); await tick(); t.after(() => lane.stop());
+  return { ...s, lane, answer, posts: () => s.rows().filter(r => r.kind === 'send').map(r => { const p = r.payload as SendRequest; return p.job_status?.state ?? (p.attachments ? 'full reply' : 'cut reply'); }) };
+}
+const long = () => finished('long', 'x'.repeat(100 * 1024));
+test('a cancel ends the upload of a long turn text at once, and the reply goes out before the final status', async t => {
+  const s = await uploading(t); await s.emit(long());
+  void s.lane.cancel('other').catch(() => {}); await tick(); assert.deepEqual(s.posts(), [], 'only the requester or the operator can');
+  void s.lane.cancel('req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('a cancel also ends an upload that has not begun when it comes', async t => {
+  const s = await uploading(t), activity = s.handle.activity.bind(s.handle); let go!: () => void; const held = new Promise<void>(resolve => { go = resolve; });
+  s.handle.activity = async () => { await held; return activity(); };
+  void s.lane.activity(); await tick(); await s.emit(long());
+  void s.lane.cancel('req').catch(() => {}); go(); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
+  const s = await uploading(t), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  void s.lane.cancel('req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), []);
+  await s.emit(long()); assert.deepEqual(s.posts(), ['cut reply']);
+  s.handle.interrupt = interrupt; s.clock.advance(1000); await tick(); assert.deepEqual(s.posts(), ['cut reply', 'cancelled']);
+});
+test('a cancel that the ledger did not take leaves later uploads alone', async t => {
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, kv: ns => ({ ...ledger.kv(ns), set(k, v) { if (k === 'cancel') throw new Error('disk full'); ledger.kv(ns).set(k, v); } }) } }));
+  await assert.rejects(s.lane.cancel('req')); await s.emit(long()); assert.deepEqual(s.posts(), []);
+  s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
+});
+test('a settle does not end the upload of a long turn text', async t => {
+  const s = await uploading(t); await s.emit(long());
+  void s.lane.control('settle', 'req').catch(() => {}); await tick(); assert.deepEqual(s.posts(), []);
+  s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply', 'succeeded']);
+});
 test('two turns that end before the job is settled for its deadline are both posted, whatever the upload of the first one does', async t => {
   const lost: string[] = [], late: string[] = [], margin = 5000;
   for (const answers of [true, false]) for (const back of [3, 8, 15, 25]) for (const before of [5, 10, 15, 20, 30]) {

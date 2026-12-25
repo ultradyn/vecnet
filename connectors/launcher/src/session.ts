@@ -20,6 +20,8 @@ export interface LaneDeps {
   hub: Pick<HubApi, 'fetchBlob' | 'putBlob'>; clock: Clock; log: Log; self: string; caps: BackendCapabilities;
   /** How long before its deadline a job is settled. */
   deadlineMarginMs?: number;
+  /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
+  stopping?: AbortSignal;
   deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }>;
   onActivity(jobId: string): void; onEnded(jobId: string): void;
 }
@@ -29,6 +31,8 @@ export interface SessionLane {
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
+  /** Ends an upload that is under way, for a cancel that waits behind other deliveries. */
+  endUpload(): void;
   park(): Promise<void>; settle(mode: SettleMode, ended: EndReason, extra?: Record<string, unknown>): Promise<void>;
   activity(): Promise<ActivityReport & { launcherBuffered: number; lastRelayAt: number }>;
   /** A backend event from outside the turn stream (a plugin's hooks.onEvent). */
@@ -95,6 +99,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0, streamBroken = false;
   // The finished upload of a turn that is not recorded yet, for the next reading of that turn.
   let uploaded: { turnId: string; sha256: string; until: number; attachment: NonNullable<SendRequest['attachments']>[number] } | undefined;
+  let upload: AbortController | undefined, cancelling = 0; // The upload under way, and the cancels in the queue.
   let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0;
   const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
   const job = () => ledger.job(jobId)!;
@@ -347,7 +352,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
         const spare = current.deadlineAt - (deps.deadlineMarginMs ?? 0) - UPLOAD_SPARE_MS - began;
         const alarm = clock.timer(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare)), () => limit.abort());
-        const signal = controller ? AbortSignal.any([controller.signal, limit.signal]) : limit.signal;
+        const signal = AbortSignal.any([limit.signal, controller?.signal, deps.stopping].filter(s => s !== undefined));
+        upload = limit; if (cancelling || store.get('cancel')) limit.abort();
         try {
           // The lane and the reply wait for this. The tries outlast a restart of the hub.
           const blob = await retryHub(() => deps.hub.putBlob(bytes, 'text/markdown', signal).catch((err: unknown) => {
@@ -368,7 +374,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         } catch {
           unattached = true;
           reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText, false);
-        } finally { alarm.cancel(); }
+        } finally { alarm.cancel(); upload = undefined; }
       }
       let fresh = false;
       ledger.tx(() => {
@@ -652,11 +658,18 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // The cancel intent is durable before any backend I/O. A transient
     // interrupt or settle failure retries on Clock backoff, and a restarted
     // lane resumes it at attach, until the job reaches a terminal state.
-    cancel: by => serial(async () => {
-      if (!authorized(by) || stopped || job().state === 'ended') return;
-      store.set('cancel', by);
-      await cancelNow();
-    }),
+    async cancel(by) {
+      if (!authorized(by)) return;
+      cancelling++; upload?.abort();
+      try {
+        await serial(async () => {
+          if (stopped || job().state === 'ended') return;
+          store.set('cancel', by);
+          await cancelNow();
+        });
+      } finally { cancelling--; }
+    },
+    endUpload() { upload?.abort(); },
     park: () => serial(async () => { if (!stopped && job().state !== 'ended' && handle?.park) { await handle.park(); ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
     settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
     activity: () => serial(async () => ({ ...(handle ? await handle.activity() : { turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: false }, lastActivityAt: new Date(job().lastActivityAt).toISOString() }), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),

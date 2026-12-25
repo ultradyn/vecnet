@@ -247,6 +247,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const home = (userHome(o.env ?? process.env) ?? homedir());
     const bridge = createParentBridge({ ledger, outbox, clock, log, cfg, self, home, dir, route: (p, job, requested) => routeApproval(p, job, dir, cfg, home, requested) });
 
+    const controller = new AbortController(); // Ends the loops of step 10 and the uploads of the lanes.
+    const signal = controller.signal;
     const lanes = new Map<string, SessionLane>();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
@@ -337,7 +339,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
-        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms,
+        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
         onActivity: id => idle.touch(id), onEnded: ended,
       });
       lanes.set(jobId, lane);
@@ -474,8 +476,6 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     dir.onRefreshed?.(checkRetired);
 
     // 10. Outbox, idle clock (tracked on attach), presence, stream, dispatcher.
-    const controller = new AbortController();
-    const signal = controller.signal;
     const loops = new Set<Promise<unknown>>();
     // It ends by itself only when the ledger fails, and logs that. The row it was
     // at stays pending and may be at the hub already, which knows its key for a

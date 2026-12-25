@@ -631,6 +631,29 @@ for (const answer of ['refused', 'unanswered'] as const) for (const margin of [1
   });
 }
 
+for (const what of ['stop', 'cancel'] as const) for (const answer of ['refused', 'unanswered'] as const) for (const waiting of [false, true]) {
+  test(`a ${what} ends an upload that is ${answer} at once${waiting ? ', also when a follow-up waits for the session' : ''}`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    // The clock does not move. A daemon that waits for it could not stop at the end of the test either.
+    const soon = (cond: () => boolean, name: string) => until(cond, name).catch(err => { h.daemon.crash(); throw err; });
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    const m = message(thread, REQUESTER, 'next'), c = message(thread, REQUESTER, 'cancel');
+    Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (waiting) { await h.push('delivery', m); await settle(); }
+    let expected: string[] = [];
+    if (what === 'cancel') { await h.push('delivery', c); await soon(() => h.statuses(jobId).length === 3, 'the final status'); expected = ['cancelled']; }
+    else {
+      let stopped = false; void h.daemon.stop().then(() => { stopped = true; }); await soon(() => stopped, 'the stop');
+      await h.restart(); await until(() => h.replies(thread).length > 0, 'the reply');
+      if (waiting) { h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply'); expected = ['the second result']; }
+    }
+    await settle(); const [reply, ...rest] = h.sends().filter(s => s.thread_id === thread).slice(2);
+    assert.match(reply.content.text, /the full text could not be attached\]$/); assert.deepEqual(rest.map(s => s.job_status?.state ?? s.content.text), expected);
+    const receipts = (id: string) => [...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))];
+    assert.deepEqual([receipts(d.delivery_id), receipts(m.delivery_id)], [['processed'], !waiting ? [] : what === 'cancel' ? ['failed session_ended'] : ['processed']]);
+  });
+}
+
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
