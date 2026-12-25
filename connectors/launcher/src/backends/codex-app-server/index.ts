@@ -19,12 +19,16 @@ const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
 class EffectivePolicyRefusal extends Error {}
 // The hub takes attachments up to 25 MiB, and redaction can add to a text.
 const textLimit = 24 * 1024 * 1024, keptText = 8 * 1024 * 1024;
-function attachable(text: string): string {
+/** A result as it waits to be handed on: in UTF-8, because one character outside
+ * Latin-1 makes a string take two bytes for each of its characters. */
+function attachable(text: string): Buffer {
   const size = Buffer.byteLength(text);
-  if (size <= textLimit) return text;
-  const data = Buffer.from(text); // A copy: a slice would keep all of the text in memory.
-  let end = textLimit; while ((data[end] & 0xc0) === 0x80) end--;
-  return data.toString('utf8', 0, end) + `\n[truncated: ${size} bytes]`;
+  if (size <= keptText / 2) return Buffer.from(text);
+  // glibc returns a freed block to the system at once only from 32 MiB up. The
+  // unused rest of this one is never touched, so it takes no memory.
+  const data = Buffer.allocUnsafeSlow(33 * 1024 * 1024);
+  const end = data.subarray(0, textLimit).write(text); // Stops before a character that does not fit.
+  return data.subarray(0, size <= textLimit ? end : end + data.write(`\n[truncated: ${size} bytes]`, end));
 }
 interface Owned {
   tag: string; workspace: string; repo: string; branch: string; preset: string; mode: PermissionMode;
@@ -159,8 +163,8 @@ export default definePlugin<CodexConfig>({
       const messages = items.filter(i => i.type === 'agentMessage'), finals = messages.filter(i => i.phase === 'final_answer');
       return { id: turn.id as string, status: turn.status, completedAt: turn.completedAt,
         inputs: items.flatMap(i => i.type === 'userMessage' && i.clientId ? [i.clientId as string] : []),
-        text: unread ? 'This turn finished, but its result was too large to read. Ask the agent for a short summary.' :
-          attachable((finals.length ? finals : messages.slice(-1)).map(i => i.text).join('\n')) };
+        text: attachable(unread ? 'This turn finished, but its result was too large to read. Ask the agent for a short summary.' :
+          (finals.length ? finals : messages.slice(-1)).map(i => i.text).join('\n')) };
     }
     /** The finished turns after the cursor, oldest first. Whole turns are read
      * only when there is one, and no further back than needed. With long texts
@@ -475,6 +479,14 @@ export default definePlugin<CodexConfig>({
         const interval = config.poll_ms ?? 10_000, soon = Math.min(1000, interval);
         const stop = signal ? AbortSignal.any([signal, this.closed.signal]) : this.closed.signal;
         let wait = new AbortController(), news = false, lost = false;
+        const row = (turn: ReturnType<typeof finishedTurn>): { cursor: TurnCursor; event: TurnEvent } => {
+          if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
+          last = turn.id; this.forgetChanges(id => id === turn.id);
+          return { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
+            at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
+            outcome: turn.status, get finalText() { return turn.text.toString(); },
+            consumed: turn.inputs.flatMap(id => JSON.parse(ctx.store.get('consumed:' + id) ?? '[]') as string[]) } };
+        };
         const wake = (why: 'news' | 'lost') => { if (why === 'news') news = true; else if (lost) return; else lost = true; wait.abort(); };
         const end = () => wait.abort();
         const sleep = async (ms: number) => {
@@ -488,14 +500,8 @@ export default definePlugin<CodexConfig>({
             await this.ensure(false);
             const finished = await finishedTurns(this.ref.id, stop, last).catch(e => { if (stop.aborted) return; throw e; });
             if (!finished) return;
-            for (const turn of finished.turns) {
-              if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
-              last = turn.id; this.forgetChanges(id => id === turn.id);
-              yield { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
-                at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
-                outcome: turn.status, finalText: turn.text,
-                consumed: turn.inputs.flatMap(id => JSON.parse(ctx.store.get('consumed:' + id) ?? '[]') as string[]) } };
-            }
+            // Not a for loop: its variable would keep the last text in memory until the next result.
+            while (finished.turns.length) yield row(finished.turns.shift()!);
             if (finished.more) continue;
             const looked = ctx.now().getTime();
             // The notice can come before the history shows its turn: look again soon.

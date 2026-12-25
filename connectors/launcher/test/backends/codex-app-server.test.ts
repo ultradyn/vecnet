@@ -466,6 +466,24 @@ test('long results are handed on a few at a time, and one over the attachment li
   assert.ok(sizes[1] <= 25 * mib); assert.match(String(texts(rows)[1]).slice(-60), /^\u00e9+\n\[truncated: 27262976 bytes\]$/);
 });
 
+test('results that wait to be handed on take their UTF-8 size, few wait at a time, and none stays behind', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), id = handle.ref.id, thread = f.daemon.threads.get(id)!;
+  // One such character makes a string take two bytes for each of its characters.
+  const mib = 1024 * 1024, names = ['a', 'b', 'c', 'd', 'e', 'f'], text = Buffer.from('x'.repeat(3 * mib) + '\u2713').toString();
+  thread.turns.length = 0; store(f, id, names); for (const turn of thread.turns) turn.items = [final(text)];
+  setFlagsFromString('--expose-gc'); const gc: () => void = runInNewContext('gc');
+  const held = () => { gc(); gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return { heap: heapUsed / mib, texts: arrayBuffers / mib }; };
+  const before = held(), turns = handle.turns()[Symbol.asyncIterator](); t.after(() => turns.return?.());
+  // Reads one result in a function of its own, so that this test holds none of them.
+  const read = async (name: string) => { const { value } = await turns.next(); assert.equal('turnId' in value!.event && value.event.turnId, name); assert.ok(texts([value!])[0] === text); };
+  await read('a'); await settle(20); let now = held();
+  assert.ok(now.texts - before.texts < 9 && now.heap - before.heap < 3, JSON.stringify({ before, now }));
+  for (const name of names.slice(1)) await read(name);
+  const idle = turns.next(); await settle(20); now = held();
+  assert.ok(now.texts - before.texts < 1 && now.heap - before.heap < 3, JSON.stringify({ before, now }));
+  await handle.settle('requested'); assert.equal((await idle).done, true);
+});
+
 for (const [name, tries] of [['a page', 1], ['one turn', 3]] as const) {
   test(`${name} whose whole read takes too long is ${tries > 1 ? 'reported without its text after three tries' : 'read one turn at a time'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
