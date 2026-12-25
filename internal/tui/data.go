@@ -619,9 +619,12 @@ func (m *Model) fetchBlobs(key, id string) tea.Cmd {
 				for i := range next {
 					state, err := api.BlobStatus(ctx, refs[i].sha, refs[i].id)
 					if err != nil {
-						// One status blip must not drop the others. The row
-						// stays, with an unknown projection.
-						state = blobwire.State{State: "unknown"}
+						// One status blip must not drop the others, nor what
+						// is known of this one.
+						state = refs[i].was
+						if state.State == "" {
+							state.State = "unknown"
+						}
 					}
 					states[i] = state
 				}
@@ -950,7 +953,7 @@ func (m *Model) onTailStatus(status string) tea.Cmd {
 	// Coming back refetches what the outage or restart may have hidden. The
 	// loads start here, so upToDate is false from the moment the tail is live.
 	if (prev == ConnOffline || prev == ConnRestarting) && m.Conn == ConnLive {
-		return m.startLoads([]string{TagAll}, nil)
+		return m.startLoads([]string{TagAll, blobsPrefix + m.CurrentThread}, nil)
 	}
 	// The first loads run while the tail connects. One that failed then gets
 	// its retry here, not at the next slow refresh.

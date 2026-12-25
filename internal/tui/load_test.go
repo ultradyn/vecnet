@@ -426,6 +426,17 @@ func (a *blobAPI) BlobStatus(ctx context.Context, _, id string) (blobwire.State,
 	return blobwire.State{State: "available", RetentionClass: "keep"}, a.hit(ctx, "BlobStatus")
 }
 
+func testBlobID(i int) string { return fmt.Sprintf("blo_%026d", i) }
+
+// blobSeed gives the hark thread one message per hosted attachment.
+func blobSeed(files int) *blobAPI {
+	a := &blobAPI{pageAPI: pageSeed(files, 1)}
+	for i := range a.byID[chatHark].messages {
+		a.byID[chatHark].messages[i].Attachments = []envelope.Attachment{{BlobID: testBlobID(i + 1), SHA256: strings.Repeat("a", 64), Name: "a.txt", Size: 1, MediaType: "text/plain", RetentionClass: "keep"}}
+	}
+	return a
+}
+
 func (a *blobAPI) took() (asked []string, most int) {
 	a.bmu.Lock()
 	defer a.bmu.Unlock()
@@ -440,11 +451,7 @@ func (a *blobAPI) took() (asked []string, most int) {
 // the new message shows, its cursor is acked and the thread is marked read.
 func TestBlobStatusesDoNotHoldMessages(t *testing.T) {
 	const files = 30
-	a := &blobAPI{pageAPI: pageSeed(files, 1)}
-	blob := func(i int) string { return fmt.Sprintf("blo_%026d", i) }
-	for i := range a.byID[chatHark].messages {
-		a.byID[chatHark].messages[i].Attachments = []envelope.Attachment{{BlobID: blob(i + 1), SHA256: strings.Repeat("a", 64), Name: "a.txt", Size: 1, MediaType: "text/plain", RetentionClass: "keep"}}
-	}
+	a, blob := blobSeed(files), testBlobID
 	batches := make(chan opclient.Batch)
 	acked := make(chan error, 1)
 	a.tail = func(ctx context.Context, handle func(opclient.Batch) error, status func(string)) error {
@@ -533,6 +540,38 @@ func TestBlobStatusesDoNotHoldMessages(t *testing.T) {
 			t.Fatalf("asked for %d purged files, in flight %v", len(asked), m.inflight)
 		}
 	})
+}
+
+// A status request that fails takes back nothing the client knew, and the
+// reconnect asks again rather than the next slow refresh.
+func TestBlobStatusesSurviveAnOutage(t *testing.T) {
+	a := blobSeed(2)
+	m, p := chatStart(t, a, newClock(), chatHark)
+	p.settled()
+	st := m.Data.Thread[chatHark]
+	st.BlobStates[testBlobID(1)] = blobwire.State{State: "expired"}
+	wantFrame(t, chatFrame(t, m), "[attachment expired: a.txt]")
+
+	a.fail("BlobStatus", &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+	p.send(tailStatusMsg{status: "offline"})
+	p.press("]")
+	p.settled()
+	p.press("[")
+	p.settled()
+	if asked, _ := a.took(); len(asked) != 2 {
+		t.Fatalf("%d status requests in the outage", len(asked))
+	}
+	if one, two := st.BlobStates[testBlobID(1)].State, st.BlobStates[testBlobID(2)].State; one != "expired" || two != "unknown" {
+		t.Fatalf("after failed requests the known state is %q and the other %q", one, two)
+	}
+	wantFrame(t, chatFrame(t, m), "[attachment expired: a.txt]")
+
+	a.fail("BlobStatus", nil)
+	p.send(tailStatusMsg{status: "live"})
+	p.settled()
+	if one, two := st.BlobStates[testBlobID(1)].State, st.BlobStates[testBlobID(2)].State; one != "available" || two != "available" {
+		t.Fatalf("after the reconnect the states are %q and %q", one, two)
+	}
 }
 
 // One load of a thread stops after maxPages. The rest follows by itself, and
