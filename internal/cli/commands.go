@@ -378,6 +378,11 @@ func (a *app) parseGlobal(args []string) (rest []string, help bool, err error) {
 				val = args[i]
 			}
 			if name == "--net" {
+				// Taken for no --net, an unset variable would make this a bare
+				// run, which speaks as the operator.
+				if val == "" {
+					return nil, false, usageErr("--net is empty; name a profile, or leave --net out")
+				}
 				a.net = val
 			} else {
 				a.as = val

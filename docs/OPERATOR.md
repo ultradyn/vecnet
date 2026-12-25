@@ -29,7 +29,7 @@ The TUI's colours follow the terminal ([design](design/tui-color.md)). It uses t
 
 ### Bare `vecnet` is yours, not your agents'
 
-A run that names no profile (no `--net`, no `VECNET_PROFILE`) is *bare* ([PROTOCOL §13.7](PROTOCOL.md#137-vecnet-cli-t17-adr1)). There is no default profile: the old `default` key selects nothing.
+A run that names no profile (no `--net`, no `VECNET_PROFILE`) is *bare* ([PROTOCOL §13.7](PROTOCOL.md#137-vecnet-cli-t17-adr1)). There is no default profile: the old `default` key selects nothing. An empty `--net`, as from an unset shell variable, is refused.
 
 - **From your terminal** (stdin and stdout both terminals, no agent marker in the environment) a bare run uses `operator_profile`, which must hold a `vn_operator_…` credential. Its sends come from your operator peer, so replies reach your web inbox, and the hub labels them `Operator on <host> CLI`, plus `via ssh` in an ssh session. The web thread view and the TUI chat show the label beside the sender.
 - **From an agent** (any marker in the table below, or stdin or stdout not a terminal) a bare run fails with exit 1 and asks for `--net <profile>`. This keeps an agent that forgets `--net` from speaking as you.
