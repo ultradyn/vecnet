@@ -374,3 +374,29 @@ test('a control that a load disables or hides gets focus back, or the status lin
   hub.threads = threadHub(3).threads; p.button('Retry').on.click({}); await p.store.settled(); assert.equal(document.activeElement.getAttribute('role'), 'status');
  });
 });
+test('a thread just archived is not archived again before the list shows it', async () => {
+ const hub = threadHub(5), sent = []; let gate = null, fail = false;
+ await threadsPage(async q => { const answer = await hub.threads(q); await gate; if (fail) throw Object.assign(Error('down'), { status: 503 }); return answer; }, async p => {
+  p.api.archiveThread = async id => { sent.push('archive ' + id); if (id === 't3') throw Error('denied'); };
+  p.api.unarchiveThread = async id => { sent.push('unarchive ' + id); };
+  await p.store.settled();
+  const turn = () => new Promise(resolve => setImmediate(resolve)), press = async id => { const { act } = inRow(p, id); act.on.click({}); act.on.click({}); await turn(); };
+  let open; gate = new Promise(resolve => { open = resolve; });
+  // A load that began before the archive does not show it.
+  p.store.invalidate('threads'); await turn();
+  await press('t1'); await press('t1'); assert.deepEqual(sent, ['archive t1']);
+  open(); gate = new Promise(resolve => { open = resolve; }); await turn(); await turn();
+  await press('t1'); assert.deepEqual(sent, ['archive t1']);
+  await press('t2'); assert.deepEqual(sent, ['archive t1', 'archive t2'], 'another thread is not held up');
+  await press('t3'); await press('t3'); assert.deepEqual(sent.slice(2), ['archive t3', 'archive t3'], 'one that failed can be tried again');
+  // Bulk: only what has not been done, and the other way round is another matter.
+  sent.length = 0; for (const id of ['t0', 't1']) tick(inRow(p, id), true);
+  p.button('Archive selected').on.click({}); p.root.querySelectorAll('button').find(b => b.textContent === 'Confirm archive selected').on.click({}); await turn();
+  assert.deepEqual(sent, ['archive t0']);
+  tick(inRow(p, 't1'), true); p.button('Unarchive selected').on.click({}); p.root.querySelectorAll('button').find(b => b.textContent === 'Confirm unarchive selected').on.click({}); await turn();
+  assert.deepEqual(sent, ['archive t0', 'unarchive t1']);
+  // Once a load has drawn, the buttons mean what they say again.
+  gate = null; open(); await p.store.settled(); sent.length = 0;
+  await press('t2'); assert.deepEqual(sent, ['archive t2']);
+ }, { query: new URLSearchParams('state=all') });
+});
