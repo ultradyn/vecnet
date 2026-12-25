@@ -275,6 +275,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		}
 		binding = codexBinding{ConfigPath: config, Generation: hex.EncodeToString(generation[:]), Profile: name, As: a.as, Hub: normalizeHub(p.Hub), Caller: caller, CodexHome: home, ThreadID: thread, CreatedAt: now, ExpiresAt: now.Add(ttl), IdleDormantHours: idle.Hours(), Attended: o.has("attended")}
 	}
+	if args[0] == "unbind" && thread == "" && o.has("codex-home") {
+		return usageErr("codex unbind: --codex-home needs --thread <uuid>")
+	}
 	if args[0] == "unbind" && thread == "" && a.namedProfile() == "" {
 		return usageErr("codex unbind: pass --net <profile> or --thread <uuid>")
 	}
@@ -367,15 +370,20 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			return slices.ContainsFunc(file.Bindings, func(b codexBinding) bool { return b.ThreadID == thread && b.CodexHome == home })
 		}
 		home := o.str("codex-home")
-		if !storedHome(home) { // A shell completes it with a slash at its end.
-			home = filepath.Clean(home)
+		if !storedHome(home) {
+			home = filepath.Clean(home) // A shell completes it with a slash at its end.
+			if filepath.IsAbs(home) {
+				if named := codexStoredName(home, storedHome); named != "" {
+					home = named
+				}
+			}
 		}
 		homeStored := storedHome(home)
 		storedConfig := func(config string, rows []codexBinding, profile, as string) bool {
 			return slices.ContainsFunc(rows, func(b codexBinding) bool { return b.ConfigPath == config && b.Profile == profile && b.As == as })
 		}
 		config := namespace
-		if given, err := filepath.Abs(configFile); err == nil && storedConfig(given, file.Bindings, a.namedProfile(), a.as) {
+		if given := codexStoredName(configFile, func(p string) bool { return storedConfig(p, file.Bindings, a.namedProfile(), a.as) }); given != "" {
 			config = given
 		}
 		configStored := storedConfig(config, file.Bindings, a.namedProfile(), a.as)
@@ -433,6 +441,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		}
 		if thread == "" && a.namedProfile() != "" {
 			optouts.disable(config, a.namedProfile(), a.as)
+			// Automatic enrollment looks where the config leads.
+			if !storedConfig(namespace, kept, a.namedProfile(), a.as) {
+				optouts.disable(namespace, a.namedProfile(), a.as)
+			}
 		}
 	case "bind":
 		existing := -1
@@ -650,4 +662,27 @@ func isCodexEnvironment(getenv func(string) string) bool {
 		}
 	}
 	return false
+}
+
+// codexStoredName is how a given path is stored: as it was given, or with only its upper
+// directories resolved, as when HOME is a symlink. It is "" when no stored path is meant.
+func codexStoredName(path string, stored func(string) bool) string {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	if stored(path) {
+		return path
+	}
+	found := ""
+	for dir, tail := path, ""; ; dir, tail = filepath.Dir(dir), filepath.Join(filepath.Base(dir), tail) {
+		if resolved, err := platform.Canonical(dir); err == nil {
+			if p := filepath.Join(resolved, tail); stored(p) {
+				found = p // The last one resolved the least.
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return found
+		}
+	}
 }
