@@ -28,14 +28,24 @@ func localRegistryCheck(f *os.File, directory, private bool) error {
 		return err
 	}
 	if int(st.Uid) != localRegistryEUID() {
-		return fmt.Errorf("unsafe local inventory: %s is owned by another user", f.Name())
+		return &localUnsafeStateError{path: f.Name(), problem: "is owned by another user; run vecnet as that user, or change the owner"}
 	}
+	special := info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0
 	if directory {
-		if !info.IsDir() || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || info.Mode().Perm()&0022 != 0 || private && info.Mode().Perm() != 0700 {
-			return fmt.Errorf("unsafe local inventory directory %s", f.Name())
+		problem, mode := "is writable by its group or others", "go-w"
+		if private {
+			problem, mode = "must be accessible only to you (0700)", "700"
 		}
-	} else if !info.Mode().IsRegular() || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || info.Mode().Perm() != 0600 || st.Nlink != 1 {
-		return fmt.Errorf("unsafe local inventory file %s: require a single-link, owner-only regular file (0600)", f.Name())
+		if !info.IsDir() || special || info.Mode().Perm()&0022 != 0 || private && info.Mode().Perm() != 0700 {
+			if special {
+				problem = "has a setuid, setgid or sticky bit"
+				// GNU chmod keeps a directory's setgid bit under a numeric mode.
+				mode = "ug-s,-t," + strings.Replace(mode, "700", "u=rwx,go=", 1)
+			}
+			return &localUnsafeStateError{path: f.Name(), problem: problem, fix: "chmod " + mode + " " + hookShellWord(f.Name())}
+		}
+	} else if !info.Mode().IsRegular() || special || info.Mode().Perm() != 0600 || st.Nlink != 1 {
+		return &localUnsafeStateError{path: f.Name(), problem: "must be a single-link, owner-only regular file (0600)"}
 	}
 	return nil
 }
@@ -107,16 +117,25 @@ func localRegistryFile(dir *os.File, name string, flags int) (*os.File, error) {
 	if !localRegistryName(name) {
 		return nil, fmt.Errorf("invalid local state file name")
 	}
-	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
-	if err := localRegistryCheck(f, false, true); err != nil {
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+		err = localRegistryCheck(f, false, true)
+		if err == nil {
+			return f, nil
+		}
+		// Without a link left, the file is being replaced. The name can go on
+		// leading to it for 100 ms on a loaded machine.
+		var st unix.Stat_t
+		replaced := unix.Fstat(int(f.Fd()), &st) == nil && st.Nlink == 0
 		f.Close()
-		return nil, err
+		if !replaced || time.Now().After(deadline) {
+			return nil, err
+		}
 	}
-	return f, nil
 }
 func localRegistryLock(ctx context.Context, dir *os.File) (func(), error) {
 	return localRegistryNamedLock(ctx, dir, "inventory.lock")
