@@ -112,11 +112,14 @@ type fixture struct {
 	ref                                                blobwire.Ref
 	putStatus, getStatus                               int
 	mints, puts, completes, redirects, discovers, gets int
+	grants                                             int
 	hubCode                                            string
 	mutate                                             func()
 	capabilities                                       map[string]time.Time
 	accepted                                           []int
 	completion                                         *blobwire.Ref
+	busy, busyGrants, retryAfter                       int    // completions and grants to refuse, and the hint they carry
+	busyCode                                           string // instead of upload_busy
 	body                                               string
 }
 
@@ -125,6 +128,14 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), body: "abc", capabilities: make(map[string]time.Time), putStatus: 200, getStatus: 200}
 	verified := true
 	f.ref = blobwire.Ref{BlobID: testID, SHA256: abcSHA, SHA256Verified: &verified, Integrity: &blobwire.Integrity{Algorithm: "sha256", Value: abcSHA, Verified: true}, Size: 3, RetentionClass: "keep"}
+	refuse := func(w http.ResponseWriter) {
+		code := f.busyCode
+		if code == "" {
+			code = "upload_busy"
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "details": map[string]any{"retry_after_seconds": f.retryAfter}}})
+	}
 	f.direct = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 			t.Error("credential at direct endpoint")
@@ -186,6 +197,11 @@ func newFixture(t *testing.T) *fixture {
 			if f.mutate != nil {
 				f.mutate()
 			}
+			f.grants++
+			if f.grants <= f.busyGrants {
+				refuse(w)
+				return
+			}
 			ref := f.ref
 			no := false
 			ref.SHA256Verified = &no
@@ -194,6 +210,10 @@ func newFixture(t *testing.T) *fixture {
 			json.NewEncoder(w).Encode(blobwire.UploadGrant{Ref: ref, Upload: blobwire.Request{Method: "PUT", URL: f.direct.URL + "/object?private=signature", ExpiresAt: f.now.Add(5 * time.Minute).Format(time.RFC3339), Headers: map[string]string{"Content-Length": "3", "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "Cache-Control": "private, no-store", "If-None-Match": "*", "x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(sum), "x-amz-meta-vecnet-checksum-profile": "sha256", "x-amz-meta-vecnet-checksum": base64.StdEncoding.EncodeToString(sum)}}, CompleteURL: "/v1/blobs/uploads/" + testID + "/complete"})
 		case strings.HasSuffix(r.URL.Path, "/complete"):
 			f.completes++
+			if f.completes <= f.busy {
+				refuse(w)
+				return
+			}
 			ref := f.ref
 			if f.completion != nil {
 				ref = *f.completion
@@ -263,6 +283,105 @@ func TestR2UploadTransport(t *testing.T) {
 	ref, err := f.client.Upload(context.Background(), strings.NewReader("abc"), 3, "text/plain", "idem")
 	if err != nil || ref.BlobID != testID || ref.Integrity == nil || !ref.Integrity.Verified || f.puts != 1 || f.completes != 1 {
 		t.Fatalf("upload failed: %v, puts=%d completes=%d", err, f.puts, f.completes)
+	}
+}
+
+// waitBySteppingClock makes each wait between completions move f.now instead of
+// taking time, and returns the waits.
+func (f *fixture) waitBySteppingClock(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var waits []time.Duration
+	old := completionWait
+	completionWait = func(ctx context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		f.now = f.now.Add(d)
+		return ctx.Err()
+	}
+	t.Cleanup(func() { completionWait = old })
+	return &waits
+}
+
+// The object is stored and its grant is paid for by then: a new upload would
+// send the bytes again and use up the daily quota twice.
+func TestR2UploadRetriesBusyCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		busy, hint      int
+		wantErr         string
+		completes       int
+		each, totalWait time.Duration
+	}{
+		{"no hint", 2, 0, "", 3, time.Second, 2 * time.Second},
+		{"hint", 2, 7, "", 3, 7 * time.Second, 14 * time.Second},
+		// The grant lasts 300 s; a try at its end would only be told so.
+		{"never free", 1 << 30, 100, "upload_busy", 3, 100 * time.Second, 200 * time.Second},
+		{"hint past the grant", 1 << 30, 300, "upload_busy", 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.busy, f.retryAfter = tc.busy, tc.hint
+			waits := f.waitBySteppingClock(t)
+			ref, err := f.client.Upload(context.Background(), strings.NewReader("abc"), 3, "text/plain", "idem")
+			if tc.wantErr == "" {
+				if err != nil || ref.BlobID != testID {
+					t.Fatalf("upload = %+v, %v; want the reference", ref, err)
+				}
+			} else if e := (*Error)(nil); !errors.As(err, &e) || e.Code != tc.wantErr || e.RetryAfterSeconds != tc.hint {
+				t.Fatalf("err = %v, want %s with the hub's hint", err, tc.wantErr)
+			}
+			if f.completes != tc.completes || f.grants != 1 || f.puts != 1 {
+				t.Fatalf("completes=%d grants=%d puts=%d, want %d, 1 and 1", f.completes, f.grants, f.puts, tc.completes)
+			}
+			var total time.Duration
+			for _, d := range *waits {
+				if total += d; d != tc.each {
+					t.Errorf("waited %s, want %s", d, tc.each)
+				}
+			}
+			if total != tc.totalWait {
+				t.Errorf("waited %s in all, want %s", total, tc.totalWait)
+			}
+		})
+	}
+}
+
+func TestR2UploadRetriesNothingElse(t *testing.T) {
+	// upload_busy for a grant means 20 open grants, which can take 5 minutes.
+	f := newFixture(t)
+	f.busyGrants, f.retryAfter = 1<<30, 1
+	waits := f.waitBySteppingClock(t)
+	var e *Error
+	if _, err := f.client.Upload(context.Background(), strings.NewReader("abc"), 3, "text/plain", "idem"); !errors.As(err, &e) || e.Code != "upload_busy" {
+		t.Fatalf("err = %v, want upload_busy", err)
+	}
+	if f.grants != 1 || f.puts != 0 || len(*waits) != 0 {
+		t.Fatalf("grants=%d puts=%d waits=%v, want one grant request and no wait", f.grants, f.puts, *waits)
+	}
+
+	f = newFixture(t)
+	f.busy, f.retryAfter, f.busyCode = 1<<30, 1, "rate_limited"
+	waits = f.waitBySteppingClock(t)
+	if _, err := f.client.Upload(context.Background(), strings.NewReader("abc"), 3, "text/plain", "idem"); !errors.As(err, &e) || e.Code != "rate_limited" {
+		t.Fatalf("err = %v, want rate_limited", err)
+	}
+	if f.completes != 1 || len(*waits) != 0 {
+		t.Fatalf("completes=%d waits=%v, want one and none", f.completes, *waits)
+	}
+}
+
+func TestR2UploadBusyWaitEndsWithContext(t *testing.T) {
+	f := newFixture(t)
+	f.busy, f.retryAfter = 1<<30, 200
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	old := completionWait
+	t.Cleanup(func() { completionWait = old })
+	completionWait = func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return old(ctx, d)
+	}
+	if _, err := f.client.Upload(ctx, strings.NewReader("abc"), 3, "text/plain", "idem"); !errors.Is(err, context.Canceled) || f.completes != 1 {
+		t.Fatalf("err = %v after %d completions, want canceled after 1", err, f.completes)
 	}
 }
 func TestR2UploadRedirectAndMutation(t *testing.T) {

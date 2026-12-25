@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1616,6 +1617,108 @@ func TestReactionWakeInFlightNotWithdrawn(t *testing.T) {
 			env.Now.Advance(time.Hour)
 			step(t, env)
 			wantPosts(t, cb, 1)
+		})
+	}
+}
+
+// The stop does not wait out the busy timeout (5 s) of a database another
+// process keeps locked. The outbox row stays due, so the next start sends it
+// once more under the same id.
+// This runs in real time: SQLite's wait for a lock does not use the fake clock.
+func TestStopWithLockedDatabaseKeepsTheRow(t *testing.T) {
+	for name, answered := range map[string]bool{"cut short": false, "just answered": true} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			owner, ownerSecret := env.NewPeer("session", "d")
+			reactor, reactorSecret := env.NewPeer("session", "s")
+			resp, out := env.Do(ownerSecret, "POST", "/v1/messages", map[string]any{
+				"idempotency_key": "target", "priority": "hold",
+				"recipients": []string{reactor}, "content": map[string]any{"text": "target"},
+			})
+			var target struct {
+				MessageID string `json:"message_id"`
+			}
+			if err := json.Unmarshal(out, &target); err != nil || resp.StatusCode != http.StatusAccepted {
+				t.Fatalf("send: %d %s %v", resp.StatusCode, out, err)
+			}
+			cb := testhub.NewCallback(t)
+			subscribe(t, env, cb, owner, map[string]any{"types": []string{"delivery"}}, time.Time{})
+			// A reaction wake: only those hold a dispatch claim to release.
+			resp, out = env.Do(reactorSecret, "POST", "/v1/reactions", map[string]any{
+				"message_id": target.MessageID, "emoji": "✅", "op": "add", "priority": "wake",
+			})
+			var reaction hub.ReactResponse
+			if err := json.Unmarshal(out, &reaction); err != nil || reaction.Wake == nil {
+				t.Fatalf("react: %d %s %v", resp.StatusCode, out, err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			open := func() { once.Do(func() { close(release) }) }
+			t.Cleanup(open)
+			cb.OnPost(func(n int, w http.ResponseWriter) {
+				if n == 1 {
+					close(entered)
+					<-release
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := env.Events.Step(ctx)
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the worker did not POST")
+			}
+			lock, err := env.Hub.DB.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Rollback()
+			if answered {
+				open()
+				time.Sleep(200 * time.Millisecond) // the worker is waiting to record the answer
+			}
+			start := time.Now()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Step did not return after cancel")
+			}
+			if took := time.Since(start); took > 3500*time.Millisecond {
+				t.Errorf("the worker took %v to stop while the database was locked", took)
+			}
+			if err := lock.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			open()
+
+			// The next start releases the claim left behind.
+			if _, err := hub.New(env.Hub.DB, env.Hub.Cfg, env.Now.Now); err != nil {
+				t.Fatal(err)
+			}
+			if n := step(t, env); n != 1 {
+				t.Errorf("the next start sent %d, want 1", n)
+			}
+			posts := wantPosts(t, cb, 2)
+			if posts[0].ID != reaction.Wake.DeliveryID || posts[1].ID != posts[0].ID {
+				t.Errorf("ids = %q and %q, want %q twice", posts[0].ID, posts[1].ID, reaction.Wake.DeliveryID)
+			}
+			var state string
+			var claims int
+			if err := env.Hub.DB.QueryRow(`SELECT state, dispatching FROM deliveries WHERE dly_id = ?`, reaction.Wake.DeliveryID).Scan(&state, &claims); err != nil {
+				t.Fatal(err)
+			}
+			if state != "accepted" || claims != 0 {
+				t.Errorf("wake = %s with %d claims, want accepted with none", state, claims)
+			}
+			step(t, env)
+			wantPosts(t, cb, 2)
 		})
 	}
 }

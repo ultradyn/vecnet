@@ -7,7 +7,7 @@
 // Assert the idle box, hits, misses, loading, failure, participant + q,
 // narrow layouts, clearing, held pagination and inert hostile text. Export
 // screenshots through the shared harness to SHOTS_DIR.
-import { assert, cleanBuild, withDemo } from './lib.mjs';
+import { assert, cleanBuild, minuteTimers, withDemo } from './lib.mjs';
 
 const isSearch = url => { const u = new URL(url); return u.pathname === '/v1/threads' && (u.searchParams.has('q') || u.searchParams.has('participant')); };
 // Route matchers for one title query.
@@ -16,14 +16,7 @@ const titled = q => u => u.pathname === '/v1/threads' && u.searchParams.get('q')
 try {
   await withDemo({}, async ctx => {
     const { page, shot, demo, asPeer, hold, fail, allowConsole, countRequests, quiet, ignore } = ctx;
-    // Exercise the directory's normal timer callback without a minute-long wait.
-    await page.addInitScript(() => {
-      const interval = window.setInterval;
-      window.setInterval = (fn, ms, ...args) => {
-        if (ms === 60000) window.refreshDirectory = fn;
-        return interval(fn, ms, ...args);
-      };
-    });
+    const refreshDirectory = await minuteTimers(page, quiet);
     await page.reload();
     allowConsole(/status of 503/);
     // Keeps interception on when hold() unroutes (see shell.mjs).
@@ -429,9 +422,7 @@ try {
     await page.route('**/v1/peers', renameDirectory);
     const unpick = page.locator('.sr-unpick');
     await unpick.focus();
-    const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/peers');
-    await page.evaluate(() => window.refreshDirectory());
-    await refreshed;
+    await refreshDirectory();
     await page.locator('.sr-scope .nm', { hasText: renamed }).waitFor();
     await settled();
     assert(await unpick.evaluate(el => el === document.activeElement), 'directory rename dropped scope remove focus');

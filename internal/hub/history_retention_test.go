@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -242,8 +243,24 @@ func TestHistoryRetentionProspectiveArchiveAndOldMarks(t *testing.T) {
 	_ = a
 }
 
+func TestHistoryRetentionStatusNeedsNoWriteLock(t *testing.T) {
+	e := historyEnv(t, nil)
+	historyPolicy(t, e, 86400, true)
+	writer, err := e.Hub.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if err := e.Hub.RefreshHistoryRetentionStatus(context.Background()); err != nil {
+		t.Fatalf("beside an open writer: %v", err)
+	}
+	if s := e.Hub.HistoryRetentionStatus(); s.EffectiveSeconds != 86400 || s.ErrorReason != "" {
+		t.Fatalf("status = %+v, want 86400 s in effect", s)
+	}
+}
+
 func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
-	for _, kind := range []string{"reference_event", "inline_event", "queued", "held", "dispatching", "outbox", "parked", "exhausted", "job", "approval", "reaction_wake", "legacy_snapshot", "durable_blob"} {
+	for _, kind := range []string{"reference_event", "inline_event", "queued", "pushed", "dead_letter", "held", "dispatching", "outbox", "parked", "exhausted", "job", "approval", "reaction_wake", "legacy_snapshot", "durable_blob"} {
 		t.Run(kind, func(t *testing.T) {
 			e := historyEnv(t, func(c *hub.Config) { c.DeliveryReferences = kind != "inline_event" })
 			_, as := historyPeer(t, e, "a")
@@ -259,8 +276,8 @@ func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
 				historyExec(t, e, `UPDATE deliveries SET state='accepted' WHERE msg_id=?`, m.MessageID)
 			}
 			switch kind {
-			case "queued":
-				historyExec(t, e, `UPDATE deliveries SET state='queued' WHERE msg_id=?`, m.MessageID)
+			case "queued", "pushed", "dead_letter":
+				historyExec(t, e, `UPDATE deliveries SET state=? WHERE msg_id=?`, kind, m.MessageID)
 			case "held":
 				historyExec(t, e, `UPDATE deliveries SET state='queued',held=1 WHERE msg_id=?`, m.MessageID)
 			case "dispatching":
@@ -310,6 +327,54 @@ func TestHistoryRetentionDependenciesAndArchiveStopsNextSlice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A recipient that posts processed is done with the message, as one that only
+// acknowledges it is. Work that is still open keeps its message.
+func TestHistoryRetentionReclaimsProcessedMessages(t *testing.T) {
+	e := historyEnv(t, func(c *hub.Config) { c.EventRetentionEnabled = true })
+	a, as := historyPeer(t, e, "a")
+	b, bs := historyPeer(t, e, "b")
+	sent := map[string]hub.SendResponse{}
+	delivery := func(state string) string { return sent[state].Deliveries[0].DeliveryID }
+	for _, state := range []string{"processed", "failed", "accepted", "queued", "pushed", "held", "dead_letter", "dispatching"} {
+		sent[state] = historySend(t, e, as, state, "", b)
+	}
+	for _, state := range []string{"processed", "failed"} {
+		if resp, body := postReceipt(t, e, bs, map[string]any{"delivery_id": delivery(state), "state": state}); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s receipt = %d %s", state, resp.StatusCode, body)
+		}
+	}
+	for _, peer := range []string{a, b} {
+		tip, err := e.Hub.Log.Current(context.Background(), []string{peer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		retentionAck(t, e.Hub, peer, "*", tip)
+	}
+	historyExec(t, e, `UPDATE deliveries SET state='accepted' WHERE dly_id=?`, delivery("accepted"))
+	for _, state := range []string{"queued", "pushed", "dead_letter"} {
+		historyExec(t, e, `UPDATE deliveries SET state=? WHERE dly_id=?`, state, delivery(state))
+	}
+	historyExec(t, e, `UPDATE deliveries SET state='queued',held=1 WHERE dly_id=?`, delivery("held"))
+	// Its push is still being answered.
+	historyExec(t, e, `UPDATE deliveries SET state='processed',dispatching=1 WHERE dly_id=?`, delivery("dispatching"))
+	// No expiry sweep runs here, so the open ones stay open for 400 days.
+	e.Now.Advance(400 * 24 * time.Hour)
+	historyPolicy(t, e, 86400, true)
+	historyNight(t, e)
+	for range 4 {
+		retentionRun(t, e.Hub)
+		historySweep(t, e)
+	}
+	for state, want := range map[string]int{"processed": 0, "failed": 0, "accepted": 0, "queued": 1, "pushed": 1, "held": 1, "dead_letter": 1, "dispatching": 1} {
+		if n := count(t, e, `SELECT count(*) FROM messages WHERE msg_id=?`, sent[state].MessageID); n != want {
+			t.Errorf("%s: %d messages left, want %d", state, n, want)
+		}
+	}
+	// A late failed receipt finds no delivery any more.
+	resp, body := postReceipt(t, e, bs, map[string]any{"delivery_id": delivery("processed"), "state": "failed"})
+	wantCode(t, resp, body, http.StatusForbidden, "not_recipient")
 }
 
 func TestHistoryRetentionReadFailureAndBoundedSlices(t *testing.T) {

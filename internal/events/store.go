@@ -779,7 +779,7 @@ func (st *Store) pauseExpiredTokens(ctx context.Context, now time.Time) error {
 
 func (st *Store) pause(ctx context.Context, id, reason string, now time.Time) error {
 	changed := false
-	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := hub.SettleTx(ctx, st.DB, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE event_subscriptions SET paused_reason = ?, updated_at = ? WHERE sub_id = ? AND paused_reason IS NULL`,
 			reason, envelope.FormatTime(now), id)
@@ -914,7 +914,7 @@ func (st *Store) settle(ctx context.Context, id, eventID, terminal string, statu
 	if terminal != "" {
 		term = terminal
 	}
-	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return hub.SettleTx(ctx, st.DB, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE event_outbox SET done_at = ?, terminal = ?, next_attempt_at = NULL,
              body = CASE WHEN ? = 'exhausted' THEN body ELSE '' END,
@@ -953,7 +953,7 @@ func (st *Store) withdraw(ctx context.Context, id, eventID string, now time.Time
 // retryLater records a failed attempt of a row.
 func (st *Store) retryLater(ctx context.Context, id, eventID string, attempts, status int, next, now time.Time) error {
 	nextS := envelope.FormatTime(next)
-	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+	return hub.SettleTx(ctx, st.DB, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE event_outbox SET attempts = ?, next_attempt_at = ? WHERE sub_id = ? AND event_id = ?`,
 			attempts, nextS, id, eventID); err != nil {

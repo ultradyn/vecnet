@@ -24,7 +24,7 @@ test('weighted dynamic files and case shards conserve new files without duplicat
  assert.throws(()=>planNode(['a'],{a:{seconds:1,shards:5}}),/invalid/);
 });
 
-test('discovered inventory keeps Windows platform shards in separate groups only on Windows',()=>{
+test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
  const cwd=fileURLToPath(new URL('../../',import.meta.url));
  const profiles=JSON.parse(readFileSync(new URL('./node-timings.json',import.meta.url),'utf8')).profiles;
  const files=['connectors/hub-client/test/*.test.ts','connectors/launcher/test/*.test.ts',
@@ -32,9 +32,14 @@ test('discovered inventory keeps Windows platform shards in separate groups only
  const normalize=file=>file.replaceAll('\\','/');
  const windowsFile='connectors/launcher/test/windows-platform.test.ts';
  const paseo='connectors/launcher/test/backends/paseo.test.ts';
+ const split={
+  windows:{[paseo]:4,[windowsFile]:4},
+  // Windows skips the tests of the Codex engine files.
+  linux:{[paseo]:4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':4},
+ };
  const added='connectors/launcher/test/new-unprofiled-file.test.ts';
  const discovered=new Set(files.map(normalize));
- assert.ok(discovered.has(windowsFile)&&discovered.has(paseo),'both real sharded files must be discovered');
+ for(const file of Object.values(split).flatMap(Object.keys))assert.ok(discovered.has(file),`${file} must be discovered`);
  assert.ok(!discovered.has(added),'the simulated new file must not exist');
  for(const platform of ['windows','linux']){
   const plan=planNode([...files,added],profiles[platform]);
@@ -52,7 +57,7 @@ test('discovered inventory keeps Windows platform shards in separate groups only
   }
   assert.equal(byFile.size,discovered.size+1,`${platform}: distinct files`);
   for(const file of [...discovered,added]){
-   const count=file===paseo||(file===windowsFile&&platform==='windows')?4:1;
+   const count=split[platform][file]??1;
    const tasks=byFile.get(file)??[];
    assert.equal(tasks.length,count,`${platform}: ${file} task count`);
    assert.deepEqual(tasks.map(task=>task.shard).sort(),Array.from({length:count},(_,i)=>i),`${platform}: ${file} shard identities`);

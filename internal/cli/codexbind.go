@@ -76,6 +76,12 @@ func codexBindDuration(o opts, name string, def time.Duration) (time.Duration, e
 	return d, nil
 }
 
+// codexCallerMismatch marks a hub answer that names another caller or
+// recipient. Every other codexBindCaller error proves nothing about identity.
+type codexCallerMismatch struct{ error }
+
+func (e codexCallerMismatch) Unwrap() error { return e.error }
+
 // codexBindCaller preserves hub errors so dispatch can verify and follow a
 // relocation. Transport failures and unusable identities still exit 1 for bind.
 func (a *app) codexBindCaller(c *client) (string, error) {
@@ -97,18 +103,24 @@ func (a *app) codexBindCaller(c *client) (string, error) {
 	var caller string
 	switch me.Kind {
 	case "peer":
-		if a.as != "" && a.as != me.PeerID {
-			return "", usageErr("--as must name the authenticated peer")
+		if a.as != "" && me.PeerID != "" && a.as != me.PeerID {
+			return "", codexCallerMismatch{usageErr("--as must name the authenticated peer")}
 		}
 		caller = me.PeerID
 	case "principal":
 		if a.as == "" {
-			return "", usageErr("Codex principal bindings require --as with one peer")
+			return "", codexCallerMismatch{usageErr("Codex principal bindings require --as with one peer")}
 		}
 		if me.RecipientID != a.as {
-			return "", usageErr("hub cannot verify the scoped Codex recipient")
+			err := usageErr("hub cannot verify the scoped Codex recipient")
+			if me.RecipientID != "" { // An older hub omits it; only another peer is a mismatch.
+				err = codexCallerMismatch{err}
+			}
+			return "", err
 		}
 		caller = me.PrincipalID
+	case "operator":
+		return "", codexCallerMismatch{usageErr("cannot resolve binding identity from hub")}
 	}
 	if !hookID.MatchString(caller) {
 		return "", usageErr("cannot resolve binding identity from hub")

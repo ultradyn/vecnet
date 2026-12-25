@@ -3,6 +3,7 @@ package prefs
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -71,6 +72,7 @@ type Snapshot struct {
 	Revision    uint64 `json:"revision"`
 	ETag        string `json:"-"`
 	preferences []Descriptor
+	skipped     int // rows of a decoded snapshot whose key this build does not have
 }
 
 func NewSnapshot(revision uint64, etag string, definitions []Definition, values map[string]Effective) (Snapshot, error) {
@@ -165,6 +167,18 @@ func (s Snapshot) Descriptors() []Descriptor {
 	return out
 }
 
+// SkippedNote says how many settings the hub sent that this build does not
+// know, or "" when it knew them all.
+func (s Snapshot) SkippedNote() string {
+	switch s.skipped {
+	case 0:
+		return ""
+	case 1:
+		return "1 setting needs a newer vecnet"
+	}
+	return fmt.Sprintf("%d settings need a newer vecnet", s.skipped)
+}
+
 func (s Snapshot) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Revision    uint64       `json:"revision"`
@@ -177,15 +191,32 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var wire struct {
-		Revision    uint64       `json:"revision"`
-		Preferences []Descriptor `json:"preferences"`
+		Revision    uint64            `json:"revision"`
+		Preferences []json.RawMessage `json:"preferences"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return invalidBody()
 	}
 	defs := make([]Definition, 0, len(wire.Preferences))
 	values := make(map[string]Effective, len(wire.Preferences))
-	for _, d := range wire.Preferences {
+	skipped := 0
+	for _, raw := range wire.Preferences {
+		var row struct {
+			Key string `json:"key"`
+		}
+		if json.Unmarshal(raw, &row) != nil || row.Key == "" {
+			return invalidBody()
+		}
+		// A newer hub has keys this build does not. Skip one before decoding
+		// the rest of its row, whose enum value would fail the whole snapshot.
+		if _, err := Lookup(row.Key); err != nil {
+			skipped++
+			continue
+		}
+		var d Descriptor
+		if json.Unmarshal(raw, &d) != nil {
+			return invalidBody()
+		}
 		if _, ok := values[d.Key]; ok {
 			return invalidBody()
 		}
@@ -197,6 +228,7 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+	next.skipped = skipped
 	*s = next
 	return nil
 }

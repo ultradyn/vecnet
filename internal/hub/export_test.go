@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/store"
@@ -40,8 +41,27 @@ func (h *Hub) ReachQueued(peerID string) string {
 	return h.reachUnwritten[peerID].value
 }
 
+// OutcomesWaiting is how many outcomes wait for the next transaction that stores
+// them.
+func (h *Hub) OutcomesWaiting() int {
+	h.outcomeMu.Lock()
+	defer h.outcomeMu.Unlock()
+	return len(h.outcomes)
+}
+
 // HoldReachWrites makes every reachability write wait until release runs.
 func (h *Hub) HoldReachWrites() (release func()) {
 	h.reachTurn.Lock()
 	return h.reachTurn.Unlock
+}
+
+// RefreshHistoryRetentionStatus exposes refreshHistoryRetentionStatus to the
+// external hub_test package.
+func (h *Hub) RefreshHistoryRetentionStatus(ctx context.Context) error {
+	return h.refreshHistoryRetentionStatus(ctx)
+}
+
+// HoldAvatarDecodes takes every place for an avatar decode until release runs.
+func HoldAvatarDecodes() (release func(), err error) {
+	return avatarDecodeSlot(context.Background(), smallAvatarDecode+1)
 }

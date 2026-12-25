@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -25,6 +26,9 @@ type appServerOut struct {
 	Priorities map[string]string `json:"priorities"`
 	More       int               `json:"more"`
 	Pointer    bool              `json:"pointer"`
+	// Again tells the engine to claim once more: this run did not reach the end
+	// of the log.
+	Again bool `json:"again,omitempty"`
 	// Exact predecessor of the first claimed delivery; private to rendering.
 	inboxAfter string
 }
@@ -106,6 +110,10 @@ func (a *app) appServerBound(s *hookState) {
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
+	// The engine disables a refused binding until it has a new generation, which
+	// a plain bind or --renew does not give it. So a hub that could not answer
+	// must say retry. Nothing is claimed or released yet.
+	retry := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"retry\":true}\n")) }
 	authority, unlock, ownerErr := a.lockCodexOwner()
 	if ownerErr != nil {
 		refuse()
@@ -114,7 +122,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	defer unlock()
 	owner, ownerErr := a.codexOwner(o, hookNow(), o.has("release"))
 	if ownerErr != nil {
-		refuse()
+		// A binding that only expired still has its owner, and can be renewed.
+		if _, e := a.codexOwner(o, hookNow(), true); e == nil {
+			retry()
+		} else {
+			refuse()
+		}
 		return hookResult{}
 	}
 	release := o.has("release")
@@ -152,8 +165,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		caller, e := a.codexBindCaller(c)
-		if e != nil {
+		if errors.As(e, new(codexCallerMismatch)) {
 			refuse()
+			return hookResult{}
+		}
+		if e != nil {
+			retry()
 			return hookResult{}
 		}
 		id = hookIdentity{Hub: normalizeHub(c.base), As: a.as, Cred: hookCredential(c.secret), Caller: caller}
@@ -219,8 +236,14 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	hint := newHookHint(name, a.as, a.getenv("VECNET_CONFIG"))
 	names := ch.peerNames()
 	out := appServerOut{Version: 1, Deliveries: []string{}, Entries: []appServerEntry{}, Priorities: map[string]string{}}
+	hubFailed := false
 	poll := func(after string) (pollBody, error) {
 		body, e := a.poll(c, after, 0)
+		if e == nil && body.NextCursor == "" {
+			// Saving it would restart at the head of the log, past waiting wakes.
+			e = errors.New("hub answered without a cursor")
+		}
+		hubFailed = e != nil && !hookPurged(e)
 		afterPoll()
 		if _, err := a.codexOwner(o, hookNow()); err != nil {
 			return pollBody{}, err
@@ -296,13 +319,13 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			candidate.Priorities[item.Delivery] = priority
 			// Reserve a footer while testing the pipe cap, so adding More cannot
 			// make the eventual all-or-nothing write too large.
-			candidate.More = hookPageLimit + appServerReplayLimit
+			candidate.More, candidate.Again = hookPageLimit+appServerReplayLimit, true
 			candidate.Stub = appServerStub(hint, candidate)
 			if len(out.Deliveries) == hookMaxItems || (limit > 0 && len(appServerJSON(candidate)) > limit) {
 				more[item.Delivery] = true
 				return false, nil
 			}
-			candidate.More = 0
+			candidate.More, candidate.Again = 0, false
 			out = candidate
 			s.claim(item.Delivery)
 			var deliveryOrder uint64
@@ -327,12 +350,14 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return string(d.Message.Priority), e
 		}
 		// One replay poll, from the first eligible reference's exact predecessor.
+		replayPurged := false
 		for _, r := range slices.Clone(s.Replay) {
 			if !allowed[r.Priority] {
 				continue
 			}
 			body, e := poll(r.After)
 			if hookPurged(e) {
+				replayPurged = true
 				s.Replay = slices.DeleteFunc(s.Replay, func(ref replayRef) bool {
 					if ref.After != r.After {
 						return false
@@ -378,6 +403,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			after = oldest
 			body, e = poll(after)
 			if e != nil {
+				hubFailed, out.Again = true, true
 				a.appServerBound(s)
 				return a.ctx.Err()
 			}
@@ -426,23 +452,35 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		out.More = len(more)
+		out.Again = !cut && len(body.Events) >= hookPageLimit || replayPurged && len(more) > 0
 		a.appServerBound(s)
 		if len(claimed) > 0 {
 			a.rememberEvents(ch, claimed)
 		}
 		return a.ctx.Err()
 	})
-	if err != nil {
-		empty()
+	// The event log failed and nothing was claimed. An empty answer would tell
+	// the engine that no wake is waiting.
+	if hubFailed && (err != nil || len(out.Deliveries) == 0 && len(out.Entries) == 0) {
+		retry()
 		return hookResult{}
 	}
-	if err == nil {
-		if len(out.Deliveries) == 0 && len(out.Entries) == 0 {
-			empty()
-		} else {
-			out.Stub = appServerStub(hint, out)
-			_ = publish(appServerJSON(out))
+	if err != nil {
+		// A save that failed may still have replaced the state file. Without
+		// output the engine releases this nonce before it claims again.
+		if len(claimed) == 0 {
+			retry()
 		}
+		return hookResult{}
+	}
+	switch {
+	case len(out.Deliveries) > 0 || len(out.Entries) > 0:
+		out.Stub = appServerStub(hint, out)
+		_ = publish(appServerJSON(out))
+	case out.Again:
+		_ = publish([]byte("{\"version\":1,\"deliveries\":[],\"again\":true}\n"))
+	default:
+		empty()
 	}
 	return hookResult{}
 }

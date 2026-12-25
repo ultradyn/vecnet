@@ -260,7 +260,7 @@ try {
     // The hub's token and the draft never reach storage or the URL.
     const kept = await page.evaluate(() => [location.href, JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage }), document.cookie].join('\n'));
     assert(!kept.includes(token) && !kept.includes('30m') && !kept.includes('1800'), 'token or draft leaked to storage or the URL');
-    assert(await page.evaluate(() => Object.keys(localStorage).sort().join()) === 'vecnet.ui.secret,vecnet.ui.settingsView', `storage keys ${await page.evaluate(() => Object.keys(localStorage).join())}`);
+    assert(await page.evaluate(() => Object.keys(localStorage).sort().join()) === 'vecnet.ui.build,vecnet.ui.secret,vecnet.ui.settingsView', `storage keys ${await page.evaluate(() => Object.keys(localStorage).join())}`);
     for (const [size, vp] of Object.entries(SIZES)) { await page.setViewportSize(vp); await shot(`prefs-list-confirm-${size}`); }
     await page.setViewportSize(SIZES.desk);
     await page.keyboard.press('Escape');
