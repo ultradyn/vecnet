@@ -585,3 +585,24 @@ func TestMovedByOtherNeedsRecordOfTheMove(t *testing.T) {
 		})
 	}
 }
+
+// A command can send several requests, each with the config of that moment. The
+// credential of the first one counts.
+func TestFollowComparesFirstCredential(t *testing.T) {
+	h := newMovingHubs(t)
+	a := &app{ctx: context.Background(), getenv: h.env, stdin: strings.NewReader(""), stdout: new(bytes.Buffer), stderr: new(bytes.Buffer)}
+	if err := a.call(http.MethodGet, "/v1/peers", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(string(pinRead(t, h.path)), `"secret"`, `"another"`, 1)
+	if err := cliFixtureWriteFile(h.path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.moved.Store(true)
+	if followed, err := a.followFailure(a.call(http.MethodGet, "/v1/peers", nil, nil)); !followed || !errors.Is(err, errCredentialChanged) {
+		t.Fatalf("followed %v: %v", followed, err)
+	}
+	if hub := h.hub(t); hub != h.from {
+		t.Fatalf("config changed: %s", hub)
+	}
+}

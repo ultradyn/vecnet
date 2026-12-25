@@ -124,6 +124,10 @@ func enrolHub(t *testing.T, status int) (url string, requests *atomic.Int32) {
 
 func enrolBackupsOf(t *testing.T, path string) []string {
 	t.Helper()
+	path, err := canonicalLocalSetupPath(path) // as enrol prints it
+	if err != nil {
+		t.Fatal(err)
+	}
 	files, err := filepath.Glob(path + ".enrol-*.bak")
 	if err != nil {
 		t.Fatal(err)

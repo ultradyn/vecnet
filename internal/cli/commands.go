@@ -281,8 +281,8 @@ type app struct {
 	// lostSend is the request of a send that may be stored although no answer
 	// says so. A verified hub follow posts it again unchanged.
 	lostSend *envelope.SendRequest
-	// sentName and sentAs are the profile that connect gave this command. When it
-	// runs again after a hub move (rerun), it must not act as another peer.
+	// sentName and sentAs are the profile that connect first gave this command. When
+	// it runs again after a hub move (rerun), it must not act as another peer.
 	sentName         string
 	sentAs           Profile
 	rerun            bool
@@ -505,7 +505,9 @@ func (a *app) connect() (*client, string, cache, error) {
 	if a.rerun && a.credentialChanged(name, p) {
 		return nil, "", cache{}, errCredentialChanged
 	}
-	a.sentName, a.sentAs = name, p
+	if a.sentName == "" {
+		a.sentName, a.sentAs = name, p
+	}
 	// MCP runs TOFU after its additional startup refusals in cmdMCP.
 	if !a.inHook && !a.inMCP {
 		a.ensurePin(name, p)
@@ -910,7 +912,7 @@ func (a *app) cmdEnrol(args []string) error {
 		keep = readErr != nil || now.Profiles[name].Secret != old.Secret
 	}
 	if backup != "" && keep {
-		whose := "its credential"
+		whose := "another credential"
 		if ids.Is(ids.Peer, old.PeerID) { // anything else in the file is not printed
 			whose = "the credential of " + old.PeerID
 		}
