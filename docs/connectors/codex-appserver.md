@@ -62,7 +62,8 @@ is `delivery_unresolved` until it works.
 Codex keeps a thread in `systemError` after a turn that ended with an error, until
 another turn starts. The status is then `system_error`, and `codex status` shows the
 error kind and the next try. A hub that does not know `system_error` is told
-`not_loaded` instead.
+`not_loaded` instead, and `system_error` is tried again after an hour or once the hub
+was away.
 
 If messages wait, or if the failed turn had messages from vecnet, the connector starts
 a turn itself, but only after an error that is known to be temporary. It reads the kind

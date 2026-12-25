@@ -14,11 +14,15 @@ export interface RuntimeSnapshot {
 /** `reason_refused`: the hub is older than the reported reason. */
 export type RuntimeStatusPost = (binding: Binding, snapshot: RuntimeSnapshot, signal: AbortSignal) => Promise<boolean | 'reason_refused'>;
 type Entry = { binding: Binding; engine: { runtimeStatus(): RuntimeSnapshot } };
-type Slot = { entry: Entry; pending: boolean; active?: AbortController; sentSignature?: string; signature?: string; reportedAt: number; failed: boolean; olderHub: boolean };
+type Slot = { entry: Entry; pending: boolean; active?: AbortController; sentSignature?: string; signature?: string; reportedAt: number; failed: boolean;
+  /** When the hub refused system_error. */
+  refusedAt: number;
+  /** After a failed report of system_error, not_loaded is sent once. */
+  fallback?: 'due' | 'used' };
 const offline: RuntimeSnapshot = { state: 'offline', delivery: 'unavailable', reason: 'stopped' };
-/** What a hub that does not know system_error can be told instead. */
-function forHub(snapshot: RuntimeSnapshot, olderHub: boolean): RuntimeSnapshot {
-  return olderHub && snapshot.reason === 'system_error' ? { ...snapshot, state: 'offline', reason: 'not_loaded' } : snapshot;
+/** What a hub or a CLI that does not know system_error can be told instead. */
+function inOldWords(snapshot: RuntimeSnapshot, older: boolean): RuntimeSnapshot {
+  return older && snapshot.reason === 'system_error' ? { ...snapshot, state: 'offline', reason: 'not_loaded' } : snapshot;
 }
 
 function refusedReason(output: string): boolean {
@@ -60,6 +64,8 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
   const slots = new Map<string, Slot>();
   let active = 0, stopping = false, stopped = false, fenced = false, stopPromise: Promise<void> | undefined;
   let drained: (() => void) | undefined;
+  /** The hub can be upgraded meanwhile, so its refusal counts for an hour at most. */
+  const olderHub = (slot: Slot) => o.clock.now() - slot.refusedAt < 3_600_000;
   function pump() {
     if (stopped) return;
     for (const [key, slot] of slots) {
@@ -68,7 +74,9 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
       if (slot.entry.binding.expiresAt <= o.clock.now()) { slots.delete(key); continue; }
       slot.pending = false;
       const current = slot.entry.engine.runtimeStatus();
-      const snapshot = stopping ? { ...offline, version: current.version } : forHub(current, slot.olderHub);
+      if (current.reason !== 'system_error') slot.fallback = undefined;
+      const snapshot = stopping ? { ...offline, version: current.version } : inOldWords(current, olderHub(slot) || slot.fallback === 'due');
+      if (slot.fallback) slot.fallback = 'used';
       const signature = JSON.stringify(snapshot), controller = new AbortController();
       slot.active = controller; slot.sentSignature = signature; active++;
       // Defer invocation so even a throwing adapter cannot break local reloads.
@@ -76,9 +84,14 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
         .catch(() => false).then(result => {
           if (slots.get(key) !== slot || controller.signal.aborted) return;
           if (result === 'reason_refused' && snapshot.reason === 'system_error') {
-            slot.olderHub = slot.pending = true; o.log.info('codex_runtime_status_reason_refused', { reason: snapshot.reason });
+            slot.refusedAt = o.clock.now(); slot.pending = true; o.log.info('codex_runtime_status_reason_refused', { reason: snapshot.reason });
           } else if (result === true) { slot.signature = signature; slot.reportedAt = o.clock.now(); slot.failed = false; }
-          else if (!slot.failed) { slot.failed = true; o.log.warn('codex_runtime_status_failed'); }
+          else {
+            if (!slot.failed) { slot.failed = true; o.log.warn('codex_runtime_status_failed'); }
+            if (result === false) slot.refusedAt = -Infinity; // The hub was away, and can be a newer one now.
+            // An older CLI refuses the value itself, and that looks like any other failure.
+            if (snapshot.reason === 'system_error' && !slot.fallback) { slot.fallback = 'due'; slot.pending = true; }
+          }
         }).finally(() => { slot.active = undefined; active--; pump(); });
     }
     if (stopping && active === 0 && ![...slots.values()].some(s => s.pending)) drained?.();
@@ -91,9 +104,9 @@ export function createRuntimeStatusReporter(o: { clock: Clock; log: Log; post: R
         if (entry.binding.expiresAt <= now || !validOwner(ownerOf(entry.binding))) continue;
         const key = JSON.stringify(ownerOf(entry.binding)); wanted.add(key);
         let slot = slots.get(key);
-        if (!slot) { slot = { entry, pending: false, reportedAt: -Infinity, failed: false, olderHub: false }; slots.set(key, slot); }
+        if (!slot) { slot = { entry, pending: false, reportedAt: -Infinity, failed: false, refusedAt: -Infinity }; slots.set(key, slot); }
         slot.entry = entry;
-        const signature = JSON.stringify(forHub(entry.engine.runtimeStatus(), slot.olderHub));
+        const signature = JSON.stringify(inOldWords(entry.engine.runtimeStatus(), olderHub(slot)));
         slot.pending = slot.active ? slot.sentSignature !== signature : slot.signature !== signature || now - slot.reportedAt >= 30_000;
       }
       for (const [key, slot] of slots) if (!wanted.has(key)) { slots.delete(key); slot.active?.abort(); }

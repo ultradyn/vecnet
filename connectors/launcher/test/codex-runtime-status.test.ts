@@ -134,7 +134,7 @@ for (const duringStop of [false, true]) {
 
 // A hub from before system_error answers 400 for it, and never sees the thread's
 // state unless the connector falls back to a reason that hub knows.
-test('runtime reporter falls back to not_loaded for the rest of a binding once the hub refuses system_error', async () => {
+test('runtime reporter falls back to not_loaded once the hub refuses system_error', async () => {
   const clock = fakeClock(), log = memoryLog(), e = entry(1), reports: RuntimeSnapshot[] = [];
   const post: RuntimeStatusPost = async (_b, s) => { reports.push(s); return s.reason === 'system_error' ? 'reason_refused' : true; };
   const r = createRuntimeStatusReporter({ clock, log, post });
@@ -152,6 +152,35 @@ test('runtime reporter falls back to not_loaded for the rest of a binding once t
   // Another owner starts without that verdict.
   const next = entry(2); next.set(failed); r.sync([next]); await flush(); assert.deepEqual(reports.slice(-2), [failed, old]);
   await r.stop();
+});
+
+const systemError: RuntimeSnapshot = { state: 'blocked', delivery: 'unavailable', reason: 'system_error' };
+/** Reloads as the connector does, every 10 s; gives the reasons that were reported meanwhile. */
+function reloads(answer: (reason?: string) => boolean | 'reason_refused') {
+  const clock = fakeClock(), e = entry(1), sent: (string | undefined)[] = []; e.set(systemError); e.binding.expiresAt = 1e9;
+  const r = createRuntimeStatusReporter({ clock, log: memoryLog(), post: async (_b, s) => { sent.push(s.reason ?? s.state); return answer(s.reason); } });
+  return { e, r, async run(ms: number) { const from = sent.length; for (const end = clock.now() + ms; clock.now() < end; clock.advance(10_000)) { r.sync([e]); await flush(); } return sent.slice(from); } };
+}
+
+test('runtime reporter tries system_error again an hour after the refusal', async () => {
+  let upgraded = false; const { r, run } = reloads(reason => reason === 'system_error' && !upgraded ? 'reason_refused' : true);
+  assert.equal((await run(3_600_000)).filter(x => x === 'system_error').length, 1);
+  assert.deepEqual(await run(30_000), ['system_error', 'not_loaded'], 'a hub that is still old costs one refused report');
+  assert.deepEqual([...new Set(await run(3_500_000))], ['not_loaded']);
+  upgraded = true; const last = await run(120_000); assert.equal(last.at(-1), 'system_error'); await r.stop();
+});
+
+test('runtime reporter tries system_error again once the hub was away', async () => {
+  let hub: 'old' | 'away' | 'new' = 'old'; const { r, run } = reloads(reason => hub === 'away' ? false : hub === 'old' && reason === 'system_error' ? 'reason_refused' : true);
+  await run(60_000); hub = 'away'; await run(60_000); hub = 'new';
+  assert.deepEqual([...new Set(await run(60_000))], ['system_error']); await r.stop();
+});
+
+test('runtime reporter tells an older CLI not_loaded once for each error', async () => {
+  // It refuses the reason itself, which looks like a hub that is away.
+  const { e, r, run } = reloads(reason => reason !== 'system_error'); const old = async () => (await run(300_000)).filter(x => x === 'not_loaded').length;
+  assert.deepEqual(await run(10_000), ['system_error', 'not_loaded'], 'at once'); assert.equal(await old(), 0, 'and not with every reload');
+  e.set({ state: 'idle', delivery: 'ready' }); await run(10_000); e.set(systemError); assert.equal(await old(), 1); await r.stop();
 });
 
 test('runtime reporter does not spin when a hub refuses the fallback too', async () => {
