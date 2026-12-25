@@ -467,7 +467,7 @@ func TestCodexSetupLivenessReasonWhitelist(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := status["bindings"].([]any)[0].(map[string]any)
-	for _, reason := range []string{"expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "", "unexpected-private-detail\n\x1b[31m"} {
+	for _, reason := range []string{"expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error", "", "unexpected-private-detail\n\x1b[31m"} {
 		row["liveness"] = map[string]any{"live": false, "reason": reason}
 		raw, _ := json.Marshal(status)
 		if err := cliFixtureWriteFile(path, raw, 0600); err != nil {

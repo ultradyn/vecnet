@@ -282,7 +282,8 @@ Optional `reason` is one of `connecting`, `unreachable`, `refused_version`,
 `stopped`, `expired`, `archived`, `not_loaded`, `idle_stale`, `approval_policy`,
 `waiting_approval`, `waiting_input`, `over_limit`, `identity_changed`,
 `ownership_changed`, `unverified_thread`, `identity_unverified`,
-`watch_stopped`, `delivery_unresolved`. `stale` is reserved for hub read
+`watch_stopped`, `delivery_unresolved`, `system_error` (a failed turn left the
+thread stopped; older hubs answer it with 400). `stale` is reserved for hub read
 projections. Optional `version` is canonical SemVer 2.0.0, at most 128 ASCII
 characters, with three numeric core components, no `v` prefix or numeric
 leading zeroes; standard prerelease and build identifiers are allowed.

@@ -43,6 +43,7 @@ const RUNTIME_REASONS = {
   identity_changed: 'Runtime identity changed', ownership_changed: 'Runtime ownership changed',
   unverified_thread: 'Runtime not verified', identity_unverified: 'Runtime identity not verified',
   watch_stopped: 'Runtime connection stopped', delivery_unresolved: 'Delivery outcome unresolved',
+  system_error: 'Runtime stopped on an error',
 };
 const RUNTIME_STATES = ['idle', 'working', 'blocked', 'offline', 'unknown'];
 const RUNTIME_DELIVERIES = ['ready', 'unavailable', 'unsupported', 'unknown'];

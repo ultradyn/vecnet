@@ -20,7 +20,7 @@ type codexRuntimeInput struct {
 	Version  string `json:"version,omitempty"`
 }
 
-var codexRuntimeReasons = []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved"}
+var codexRuntimeReasons = []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error"}
 var codexRuntimeVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
 func validCodexRuntimeVersion(v string) bool {

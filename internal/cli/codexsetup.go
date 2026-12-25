@@ -303,7 +303,7 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		case !row.Liveness.Live:
 			delivery, reason = "unavailable", "connector is not ready or the exact owner is not live"
 			switch row.Liveness.Reason {
-			case "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved":
+			case "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error":
 				reason = "exact owner is not live: " + row.Liveness.Reason
 			}
 		default:

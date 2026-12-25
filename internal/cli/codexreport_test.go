@@ -427,6 +427,7 @@ func TestCodexReportAcceptsBlockedUnsupportedAndAbsentOptionals(t *testing.T) {
 	for _, input := range []string{
 		`{"state":"idle","delivery":"ready"}`,
 		`{"state":"blocked","delivery":"unsupported","reason":"refused_version","version":"1.2.3-dev.1+build.5"}`,
+		`{"state":"blocked","delivery":"unavailable","reason":"system_error"}`,
 	} {
 		out, err := reportRun(f, input, args)
 		if err != nil || !strings.Contains(out, `"reported":true`) {
@@ -434,7 +435,7 @@ func TestCodexReportAcceptsBlockedUnsupportedAndAbsentOptionals(t *testing.T) {
 		}
 	}
 	reports := capture.snapshot()
-	if len(reports) != 2 || reports[0].decodeErr != nil || reports[1].decodeErr != nil {
+	if len(reports) != 3 || reports[0].decodeErr != nil || reports[1].decodeErr != nil || reports[2].body["reason"] != "system_error" {
 		t.Fatalf("reports: %+v", reports)
 	}
 	if _, exists := reports[0].body["reason"]; exists {
