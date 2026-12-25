@@ -310,6 +310,11 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
+	if o.Automatic {
+		if m := automaticKeeps(o.Version, func(m *manifest) bool { return m.Release == release }, old, pending); m != nil {
+			return Result{}, &KeptError{Installed: m.kept(), Running: o.Version, Active: state.State == 4 && pending == nil}
+		}
+	}
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
 	valid = verifyRelease(ctx, release, files) == nil
 	if !valid && !repairAllowed {

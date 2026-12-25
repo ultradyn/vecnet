@@ -130,14 +130,81 @@ func defaultBin(exe string) (bin, warning string) {
 	if err != nil {
 		return "vecnet", "cannot resolve executable; using vecnet from PATH"
 	}
-	rel, err := filepath.Rel(os.TempDir(), absolute)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if inTemporary(absolute) {
 		return "vecnet", "executable is temporary; using vecnet from PATH"
 	}
-	if strings.Contains(filepath.ToSlash(absolute), "/.worktrees/") {
-		return absolute, "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+	if inWorktree(absolute) {
+		return absolute, worktreeBinWarning
 	}
 	return absolute, ""
+}
+
+// inTemporary recognizes places that are emptied without notice: temporary
+// directories and npm's cache of packages that npx runs. The shared /tmp counts
+// for a process with its own TMPDIR too; macOS keeps it in /private/tmp.
+func inTemporary(path string) bool {
+	if inNPXCache(path) {
+		return true
+	}
+	dirs := []string{os.TempDir()}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, "/tmp", "/private/tmp")
+	}
+	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })
+}
+
+func inNPXCache(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "_npx")
+}
+
+// vecnetOnPath reports whether the hosts that run hooks can find vecnet by name.
+// npx puts its cache on the PATH of the copy it runs, and only of that one.
+func vecnetOnPath(search string) bool {
+	names := []string{"vecnet"}
+	if runtime.GOOS == "windows" {
+		names = []string{"vecnet.exe", "vecnet.cmd", "vecnet.ps1"}
+	}
+	for _, dir := range filepath.SplitList(search) {
+		if !filepath.IsAbs(dir) || inNPXCache(dir) {
+			continue
+		}
+		for _, name := range names {
+			if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hookPathBelow reports whether path is in dir, as written or with symlinks resolved.
+func hookPathBelow(path, dir string) bool {
+	below := func(path, dir string) bool {
+		rel, err := filepath.Rel(dir, path)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return below(path, dir) || below(hookResolvePath(path), hookResolvePath(dir))
+}
+
+const worktreeBinWarning = "executable is in a worktree; the path will disappear when the worktree is cleaned up"
+
+// inWorktree recognizes the usual worktree directories by name and any other
+// linked worktree by its .git file.
+func inWorktree(path string) bool {
+	if slash := filepath.ToSlash(path); strings.Contains(slash, "/.worktrees/") || strings.Contains(slash, "/.claude/worktrees/") {
+		return true
+	}
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if st, err := os.Lstat(filepath.Join(dir, ".git")); err == nil && st.Mode().IsRegular() {
+			return true
+		}
+		if filepath.Dir(dir) == dir {
+			return false
+		}
+	}
 }
 
 func (a *app) cmdHookInstall(args []string) error {
@@ -231,11 +298,11 @@ func (a *app) cmdHookInstall(args []string) error {
 		if bin == "" {
 			return usageErr("hook install: --bin must not be empty")
 		}
-		if strings.Contains(filepath.ToSlash(bin), "/.worktrees/") {
-			a.warn("executable is in a worktree; the path will disappear when the worktree is cleaned up")
+		if inWorktree(bin) {
+			a.warn("%s", worktreeBinWarning)
 		}
 	} else {
-		exe, err := os.Executable()
+		exe, err := localExecutable()
 		if err != nil {
 			return err
 		}
@@ -1203,11 +1270,25 @@ func hookDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)
 // The backup carries the exact preimage and the expected postimage hash. A
 // rollback never overwrites changes made since installation, including modes.
 func (a *app) installCodexHooks(path, bin string, o opts) error {
-	return a.installCodexHooksExpected(path, bin, o, "")
+	err := a.installCodexHooksExpected(path, bin, o, "", func() error {
+		if a.localEnrollmentRetry && a.enrollmentKeepsHooks(path, bin) {
+			return errHooksKept
+		}
+		return nil
+	})
+	if err == errHooksKept {
+		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+		return nil
+	}
+	return err
 }
 
+var errHooksKept = errors.New("hooks belong to a build that this one may not replace unasked")
+
 // An unattended repair carries the inspected preimage through lock acquisition.
-func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string) error {
+// check, if not nil, runs under the lock and stops the installation with its
+// error: an installer records its hooks before it releases the lock.
+func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
 	target, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -1234,6 +1315,11 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 			return err
 		}
 		defer unlock()
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	before, err := os.ReadFile(target)
 	existed := err == nil
