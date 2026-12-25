@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -19,6 +21,41 @@ func owned(st os.FileInfo) error {
 	}
 	return nil
 }
+
+// eachProcess calls visit with the program, the working directory and the command
+// line of each running process, as far as this user may see them. Those of this
+// user are always visible, and no other can use a private release.
+var eachProcess = func(ctx context.Context, visit func(string)) error {
+	entries, e := os.ReadDir("/proc")
+	if e != nil {
+		return e
+	}
+	complete := false
+	for _, d := range entries {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		pid, e := strconv.Atoi(d.Name())
+		if e != nil {
+			continue
+		}
+		complete = complete || pid == os.Getpid()
+		dir := filepath.Join("/proc", d.Name())
+		for _, name := range []string{"exe", "cwd"} {
+			if p, e := os.Readlink(filepath.Join(dir, name)); e == nil {
+				visit(p)
+			}
+		}
+		if b, e := os.ReadFile(filepath.Join(dir, "cmdline")); e == nil {
+			visit(string(b))
+		}
+	}
+	if !complete {
+		return errors.New("cannot list the running processes")
+	}
+	return nil
+}
+
 func lock(ctx context.Context, path string) (func(), error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
