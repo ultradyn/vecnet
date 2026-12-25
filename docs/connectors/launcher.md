@@ -82,27 +82,7 @@ The integrated tested runtime is `@agentclientprotocol/claude-agent-acp@0.101.0`
 
 Repeat `--acp-arg=VALUE` for exact, ordered argv entries, for example `--acp-arg=--json --acp-arg='two words'`. The separate form also consumes exactly the next shell argument as child data: `--acp-arg -h`, `--acp-arg --help`, `--acp-arg --json`, and `--acp-arg --net=other` preserve those literal values. Vecnet global flags outside these operands retain their usual meaning. A `--` used as an ACP operand is literal child data; a standalone `--` ends vecnet flag parsing, so put setup flags such as `--write` before it. Setup writes only with its own `--write`; `--acp-arg=--write` passes a child argument and does not authorize writing.
 
-ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
-
-### Workspaces of finished ACP jobs
-
-Each ACP job works in its own directory `<workspace_root>/<job id>`. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago:
-
-- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone or a worktree of another repository in an ignored directory. A commit that the agent made on a detached `HEAD` and put on no branch is not looked for: Git deletes it some time after the worktree has gone. Everything else stays: uncommitted or untracked files, a file marked `assume-unchanged` or `skip-worktree` (Git does not say whether it changed), another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it. The launcher knows an inner worktree by the path that Git has recorded for it (`git worktree list` shows it): move one with `git worktree move`, because after a plain `mv` it is not found and goes too. When a record of a worktree in the repository is damaged, for example after a power cut, or leads to a directory that the launcher may not open, every workspace of that repository stays; for a damaged one the launcher's log says so once for each workspace. A checkout that Git could not finish stays as well. When Git was asked to remove a worktree and did not finish or refused, the launcher's log names it once (`workspace could not be removed and stays`).
-- A temporary directory is removed only when it is empty. One with files stays, and the launcher's log names it once (`temporary workspace is not empty and stays`).
-- An existing project root is never touched.
-- The workspace of a session that was open when the launcher stopped stays too, because the launcher cannot prove that its agent has ended.
-
-To remove a worktree by hand, look at what is in it first:
-
-```sh
-git -C /absolute/repository worktree list
-git -C /path/to/workspaces/JOB_ID status --short --ignored
-git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
-git -C /absolute/repository branch -d launch/JOB_ID
-```
-
-`worktree remove` refuses when there are uncommitted files; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
+ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. This backend advertises `resume: none`; persistent native Codex restart continuity is separate. When its workspaces are removed is under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
 ## Set up Antigravity (`agy`) through ACP
 
@@ -199,7 +179,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `limits.max_sessions` / `max_open_sessions` | 6 / 24 | Running (unparked) and open sessions on this launcher |
 | `limits.max_idle_wrapup_ms` | 8h | Largest `input.idle.wrapup_after` a requester may ask for |
 | `limits.max_session_lifetime_ms` | 72h | Hard bound on a session, whatever `expires_at` says |
-| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if it is clean, its branch exists and no other worktree of the repository lies inside it; the rules for what counts as clean are under [Workspaces of finished ACP jobs](#workspaces-of-finished-acp-jobs)) |
+| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only when nothing in it would be lost; the rules are under [Workspaces of finished jobs](#workspaces-of-finished-jobs)) |
 | `policies.default` | backends `t3`, `paseo`; every mode; **no projects**; 3 running, 12 open, 30 launches/hour | The ceiling for every requester without its own entry |
 | `policies.<peer_…\|prn_…>` | inherits `default` per field | A ceiling for one peer, or for every peer a principal created (keyed on the hub-set `created_by`) |
 | `approvals.parent_expires_ms` | 15m | How long the requester has to answer a permission prompt |
@@ -215,6 +195,49 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `wake_interrupts` | `false` | Reserved; no effect yet |
 
 Policy keys on the authenticated sender (and the directory's `created_by` for `prn_` keys), never on names, content or tags.
+
+## Workspaces of finished jobs
+
+ACP, native Codex and Paseo jobs work in a directory of their own, named after the job id. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago. The rules are the same for all three backends:
+
+- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge put aside, a file that differs from the last commit although `git status` does not show it (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
+- **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit: commits, a stash, ignored files and another worktree of it keep it.
+- An existing project root is never touched.
+- A workspace stays while its session may still run: an ACP session that was open when the launcher stopped, a Codex thread that is not settled, and a Paseo agent that the bridge lists as live or cannot be asked about.
+
+These limits are accepted:
+
+- Files that Git ignores go with a worktree, unless a `.git` lies among them.
+- What a clean filter of the repository leaves out of a commit goes too, for example notebook output under `nbstripout`: Git calls such a file unchanged.
+- With `core.fileMode=false` a changed file mode alone does not count.
+- A commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
+- Something that is written between the check and the removal can be lost.
+- When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
+
+For a workspace that a person has to look at, the launcher's log has one line with its path for each reason. To remove one by hand, look at what is in it first. `git status` shows neither an inner repository in an ignored directory, nor files in the directory of a submodule, nor a changed file that Git was told not to check, and `worktree remove` can delete them without a question:
+
+```sh
+cd /path/to/workspaces/JOB_ID
+git status --short --ignored --untracked-files=all
+# Inner repositories. Look in each one with git status, git stash list and git log.
+find . -mindepth 2 -iname .git
+# Submodules. ls -A shows whether the directory of one has files.
+git ls-tree -r -d HEAD | grep '^160000'
+# Changes that git status does not show. " D" is a file that a sparse checkout leaves out.
+export GIT_INDEX_FILE=$(mktemp -d)/index
+git -c core.sparseCheckout=false read-tree HEAD
+git -c core.sparseCheckout=false -c core.fsmonitor=false status --short
+unset GIT_INDEX_FILE
+```
+
+Save what you need, make sure that no agent still works there, and remove it:
+
+```sh
+git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
+git -C /absolute/repository branch -d launch/JOB_ID
+```
+
+`worktree remove` refuses when it sees uncommitted files or a submodule; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. A temporary workspace is on no other repository: check `ls -A /path/to/workspaces/JOB_ID`, for Codex also `git log --all`, `git stash list` and `git worktree list` in it, then run `rm -r /path/to/workspaces/JOB_ID`.
 
 ## Requester guide
 
@@ -311,7 +334,7 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`.
 3. `just ln-run check --config …` must show `paseo` healthy with its presets; then restart the unit.
 
-A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms`, only if it is clean, its branch is present and no other worktree of the repository lies inside it. What counts as clean is the same as for [finished ACP jobs](#workspaces-of-finished-acp-jobs).
+A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms` and by the rules under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
 **Build boxes x-tuf, x-p35, x-tall**, one at a time (coordinator-only):
 1. Clone `t3-bridge` unmodified. Pairing an auto token there is Max's step; no shared token is touched.
