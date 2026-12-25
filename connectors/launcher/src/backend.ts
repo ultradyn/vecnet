@@ -203,7 +203,8 @@ export interface LaunchPermission {
     line?: string;                 // the command string as the backend gave it
     cwd?: string;
     shell_operators: boolean;      // launcher-computed: line or an argv word contains ; | & ` > < ( ) or a line break, so it is not
-                                   // one argv; also true when neither line nor argv is given, because the command could not be read
+                                   // one argv; also true when a hidden part may be more than a secret, and when neither line nor argv
+                                   // is given, because the command could not be read
   };
   paths?: Array<{
     path: string;                  // absolute, after realpath where it exists

@@ -113,8 +113,8 @@ test('hasShellOperators: several lines, subshells and argv words that hold a scr
   const flag=(command:PermissionDraft['command'])=>finishPermission({...draft(),kind:'exec',command},ctx).command!.shell_operators;
   assert.equal(flag({argv:['bash','-lc','a; b']}),true);assert.equal(flag({argv:['git','status']}),false);
   assert.equal(flag({line:'git status',argv:['sh','-c','a|b']}),true);
-  // A command that gives neither form was not understood.
-  assert.equal(flag({}),true);
+  // A command that gives neither form was not understood, and neither was one whose hidden parts may be more than secrets.
+  assert.equal(flag({}),true);assert.equal(flag({line:'curl https://$HOST/x'}),true);assert.equal(flag({line:'curl https://e.com/x'}),false);
 });
 test('finishPermission refuses a raw request nested over 64 levels, at any depth, without overflowing the stack',()=>{
   const nested=(levels:number,wrap:(x:unknown)=>unknown=x=>[x])=>{let x:unknown='leaf';for(let i=0;i<levels;i++) x=wrap(x);return x;};

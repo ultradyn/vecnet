@@ -80,8 +80,9 @@ export function canonicalPermission(draft: PermissionDraft, ctx: PermissionConte
   const paths = draft.paths?.map(p => { const full = path(p.path); return { ...p, path: full, in_workspace: within(root,full) }; });
   const command = draft.command && { ...draft.command,
     ...(draft.command.cwd === undefined ? {} : { cwd: path(draft.command.cwd) }),
-    // A command the backend mapping could not read may hold anything.
-    shell_operators: (draft.command.line === undefined && !draft.command.argv?.length) || [draft.command.line ?? '',...draft.command.argv ?? []].some(hasShellOperators),
+    // A command the backend mapping or the redaction could not read may hold anything.
+    shell_operators: (draft.command.line === undefined && !draft.command.argv?.length) ||
+      [draft.command.line ?? '',...draft.command.argv ?? []].some(word=>hasShellOperators(word) || redactCommandText(word).unsure),
   };
   const outside = paths?.some(p=>!p.in_workspace) || (command?.cwd !== undefined && !within(root,command.cwd)) ? true :
     !command && draft.fidelity.paths === 'enforced' && paths !== undefined && paths.length > 0 && paths.every(p=>p.in_workspace) ? false : 'unknown';
@@ -106,26 +107,30 @@ function tooDeep(x: unknown): boolean {
 export function finishPermission(draft: PermissionDraft, ctx: PermissionContext): LaunchPermission {
   return finishPermissions(draft,ctx).published;
 }
-/** finishPermission, and the same redacted copy before anything was shortened. */
-export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): { full: LaunchPermission; published: LaunchPermission } {
+/** full is the redacted copy before anything was shortened. unsure: what is hidden in the command, or in the raw request, may be more than secrets. */
+export interface FinishedPermission { full: LaunchPermission; published: LaunchPermission; unsure: { command: boolean; raw: boolean } }
+export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext): FinishedPermission {
   if (tooDeep(draft.backend_raw)) throw new PermissionRefused('backend permission nested too deeply');
   let raw: string;
   try { raw = JSON.stringify(draft.backend_raw); if (raw === undefined) throw new Error(); }
   catch { throw new PermissionRefused('backend permission must be JSON serialisable'); }
   const sha256 = createHash('sha256').update(raw).digest('hex');
-  const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] };
+  const p: LaunchPermission = { ...canonicalPermission(draft,ctx), options:[] }, unsure = { command: false, raw: false };
   // Redact values structurally, never the serialised JSON (a bearer regex could
   // eat quotes and produce invalid JSON). Cover reason, argv and raw keys;
   // option labels are redacted during final normalization below.
-  function scrub(value: unknown): unknown {
+  function scrub(value: unknown, part?: keyof typeof unsure): unknown {
     if (typeof value === 'string') {
-      const r = redactCommandText(value); if (r.changed) p.redacted = true; return r.text;
+      const r = redactCommandText(value); if (r.changed) p.redacted = true;
+      if (part && r.unsure) unsure[part] = true;
+      return r.text;
     }
-    if (Array.isArray(value)) return value.map(scrub);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrub(key) as string,scrub(v)]));
+    if (Array.isArray(value)) return value.map(v=>scrub(v,part));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrub(key,part) as string,scrub(v,part)]));
     return value;
   }
-  const redacted = scrub(JSON.parse(JSON.stringify(p))) as LaunchPermission;
+  const { command, backend_raw, ...rest } = JSON.parse(JSON.stringify(p)) as LaunchPermission;
+  const redacted = { ...scrub(rest) as LaunchPermission, ...(command ? { command: scrub(command,'command') as LaunchPermission['command'] } : {}), backend_raw: scrub(backend_raw,'raw') };
   redacted.redacted = p.redacted;
   // Finalize options after request redaction: scrubbing a deduplication suffix
   // can collapse labels again. IDs are opaque; refuse ones unsafe to publish
@@ -151,7 +156,7 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
     if (jsonBytes(redacted) > 6144 && redacted.command) { delete redacted.command.argv; delete redacted.command.cwd; }
   }
   if (jsonBytes(redacted) > 6144 || validateLaunchPermission(redacted).length) throw new PermissionRefused('invalid or oversized backend permission');
-  return { full, published: redacted };
+  return { full, published: redacted, unsure };
 }
 
 // Text an approver reads. The request comes from the agent, so nothing in it
@@ -192,6 +197,11 @@ const LASTING: Partial<Record<Grant, { applies: string; said: RegExp }>> = {
   always: { applies: 'always, also to later requests', said: /\balways\b|\bdon['’]t ask again\b/i },
 };
 const saysGrant = (label: string, said: RegExp) => said.test(label) && !/\b(?:once|only|not|never)\b/i.test(label);
+/** Labels for the list in brackets, or their number: one with other characters could pass for the end of that list. */
+function named(labels: string[], max: number): string {
+  const list = labels.map(label=>`"${label}"`).join(', ');
+  return list.length <= max && labels.every(label=>/^[\p{L}\p{N} ,.'’…-]+$/u.test(label)) ? list : `${labels.length} of the answers`;
+}
 const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
 /**
  * What the person who decides sees: the question, and the message text with the
@@ -199,7 +209,7 @@ const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
  * backend's own options. The question itself says when any part of the request
  * is hidden, or missing from either of them.
  */
-export function approvalCard({ full, published }: { full: LaunchPermission; published: LaunchPermission }, summary: string, offered: PermissionRequest['options']): { question: string; text: string } {
+export function approvalCard({ full, published, unsure }: FinishedPermission, summary: string, offered: PermissionRequest['options']): { question: string; text: string } {
   const { command, host, tool } = full, order = Object.keys(VERBS);
   // The adapter named the paths, but its tool kind does not say what happens to them.
   const accessUnknown = full.fidelity.paths === 'reported' && full.kind !== 'edit';
@@ -220,9 +230,7 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   const answers = offered.map(o=>({ label: optionLabel(o.label), button: published.options.find(p=>p.id===o.id)?.label }));
   const answerCut = answers.some(a=>a.button !== undefined && !a.button.startsWith(a.label)), answerLost = answers.some(a=>a.button === undefined);
   const lasting = published.options.flatMap(o=>{ const grant = LASTING[o.grants]; return grant ? [{ label: o.label, ...grant }] : []; });
-  const unsaid = lasting.filter(o=>!saysGrant(o.label,o.said)).map(o=>`"${o.label}"`);
-  // A label with other characters could pass for the end of the list in brackets.
-  const unsaidShown = unsaid.join(', ').length <= 140 && unsaid.every(label=>/^"[\p{L}\p{N} ,.'’…-]+"$/u.test(label)) ? unsaid.join(', ') : `${unsaid.length} of the answers`;
+  const unsaid = lasting.filter(o=>!saysGrant(o.label,o.said)).map(o=>o.label);
   const answerLines = [...answers.flatMap(a=>a.button === a.label ? [] : field(a.button === undefined ? 'answer left out' : `answer "${a.button}"`,a.label)),
     ...lasting.map(o=>`answer "${o.label}" applies: ${o.applies}`)].join('\n');
   const after = [...(answerLines ? [bounded(answerLines,4096)] : []),
@@ -231,26 +239,32 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
   const pathLines = paths.map(p=>`${verb(p.access) === 'Use' ? 'access not stated, treated as write' : p.access}${p.in_workspace ? '' : ', outside the workspace'}: ${shownWord(p.path)}`).join('\n');
   const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - RAW_MIN - 512 - utf8([...before,...after].join('\n'));
   const shownCommand = bounded(commandText,Math.max(room - utf8(pathLines),room / 2)), shownPaths = bounded(pathLines,room - utf8(shownCommand));
-  let text = [...(line === undefined ? [] : [fence(shownCommand)]),
-    `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
   // Only the raw request holds the arguments of a tool call, and what a
   // reported call without a command does. Otherwise it is there when it fits.
   const rawNeeded = full.kind === 'mcp_tool' || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
+  const unsureParts = unsure.command || (rawNeeded && unsure.raw) || offered.some(o=>redactCommandText(o.label).unsure);
+  let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),
+    ...(line === undefined ? [] : [fence(shownCommand)]),
+    `Details:\n${fence([...before,...(shownPaths ? [shownPaths] : []),...after].join('\n').replace(/`{33,}/g,run=>`[${run.length} backticks]`))}`].join('\n\n');
   const compact = JSON.stringify(full.backend_raw), rawRoom = INLINE_TEXT - utf8(text) - 128;
   const raw = block(compact.length > INLINE_TEXT ? compact : JSON.stringify(full.backend_raw,null,1));
   const rawShown = rawNeeded || utf8(raw) <= rawRoom;
   if (rawShown) text += `\n\nRequest from the backend:\n${fence(bounded(raw,Math.max(rawRoom,RAW_MIN)))}`;
 
   const run = line === undefined ? '' : oneLine(line), parts = (p: LaunchPermission) => JSON.stringify([p.command,p.paths,p.host,p.tool,p.reason]);
-  /** The question with each name in it cut to max characters; undefined when the command does not fit after them. */
-  function ask(max: number, cutCommand: boolean): string | undefined {
+  /**
+   * The question with each name in it cut to max characters; undefined when
+   * the command, or with cutCommand a readable part of it, does not fit after
+   * them. tight names only the tool.
+   */
+  function ask(max: number, cutCommand: boolean, tight = false): string | undefined {
     let shortened = false;
     function brief(value: string, max: number): string {
       const cut = cutMiddle(value,max,'characters',s=>s.length); shortened ||= cut !== value; return cut;
     }
-    const say: string[] = [];
-    if (tool !== undefined && (full.kind === 'mcp_tool' || (full.kind === 'other' && !paths.length && !target && line === undefined)))
-      say.push(`Use tool ${brief(shownWord(tool),max)}${rawNeeded ? ', with the input shown in the message' : ''}`);
+    const say: string[] = [], toolName = () => tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`;
+    const toolSaid = tool !== undefined && (full.kind === 'mcp_tool' || (full.kind === 'other' && !paths.length && !target && line === undefined));
+    if (toolSaid) say.push(`Use ${toolName()}${rawNeeded ? ', with the input shown in the message' : ''}`);
     if (target) say.push(`Connect to ${brief(shownWord(target),max)}`);
     else if (full.kind === 'network') say.push('Use the network, at a host the request does not name');
     if (paths.length) {
@@ -261,29 +275,31 @@ export function approvalCard({ full, published }: { full: LaunchPermission; publ
         list = next; last = p.access; shown++;
       }
       if (shown < paths.length) { list += ` and ${paths.length - shown} more`; shortened = true; }
-      if (accessUnknown && !(full.kind === 'mcp_tool' && tool !== undefined) && paths.some(p=>p.access === 'write'))
-        list += ` with ${tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`}`;
+      if (accessUnknown && !toolSaid && paths.some(p=>p.access === 'write')) list += ` with ${toolName()}`;
       say.push(list);
     } else if (full.kind === 'edit') say.push('Change files the request does not name');
-    if (line !== undefined) say.push(`Run${cwd === undefined ? '' : ` in ${brief(shownWord(cwd),max)}`}: `);
+    if (tight && (target || paths.length)) { say.splice(toolSaid ? 1 : 0,Infinity,'Use files or hosts named in the message'); shortened = true; }
+    if (line !== undefined) say.push(`Run${cwd === undefined ? '' : tight ? ' in a directory named there' : ` in ${brief(shownWord(cwd),max)}`}: `);
     else if (full.kind === 'exec' || command) say.push('Run a command the request does not name');
     else if (!say.length) say.push('Do something the request does not name');
     function start(): string {
       const attached = utf8(text) > INLINE_TEXT, whole = `${textCut ? 'more' : 'full'} text ${attached ? 'attached' : 'in the message'}`;
-      const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),...(full.redacted ? ['parts hidden'] : []),
+      const flags = [...(full.outside_workspace === true ? ['outside the workspace'] : []),
+        ...(unsureParts ? ['parts hidden, which may be commands or the host'] : full.redacted ? ['parts hidden'] : []),
         ...(shortened ? [`shortened, ${whole}`] : attached ? [whole] : []),...(textCut ? ['details cut'] : []),
         ...(rawShown ? [] : ['raw request not in the message']),...(answerCut ? ['answers shortened'] : []),...(answerLost ? ['answers left out'] : []),
-        ...(unsaid.length ? [`applies to later requests too: ${unsaidShown}`] : []),
+        ...(unsaid.length ? [`applies to later requests too: ${named(unsaid,tight ? 0 : 140)}`] : []),
         ...(parts(full) === parts(published) ? [] : ['launch.permission shortened'])];
       return `${flags.length ? `[${flags.join('; ')}] ` : ''}${say.join('. ')}`;
     }
     if (start().length + run.length <= QUESTION_MAX) return start() + run;
     if (!cutCommand) return;
     shortened = true;
-    const lead = start(); return lead + brief(run,QUESTION_MAX - lead.length);
+    const lead = start(), room = QUESTION_MAX - lead.length;
+    return tight || room >= Math.min(run.length,128) ? lead + (run && brief(run,room)) : undefined;
   }
   // A name gives way before the command does, and the command keeps both ends.
-  return { question: (ask(120,false) ?? ask(48,true))!, text };
+  return { question: (ask(120,false) ?? ask(48,true) ?? ask(48,true,true))!, text };
 }
 
 const LABEL_MAX = 64;
