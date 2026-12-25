@@ -69,7 +69,8 @@ func (a *app) cmdDiag(args []string) error {
 				}
 			} else {
 				fields, _ := json.Marshal(rec.Fields)
-				if _, err := fmt.Fprintf(a.stdout, "%s %s %s\n", rec.Time, rec.Kind, fields); err != nil {
+				// A field can hold a name that an OAuth client chose.
+				if _, err := fmt.Fprintln(a.stdout, displayText(fmt.Sprintf("%s %s %s", rec.Time, rec.Kind, fields))); err != nil {
 					return err
 				}
 			}

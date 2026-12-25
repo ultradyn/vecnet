@@ -169,6 +169,19 @@ const block=(text,name)=>text.match(new RegExp(`^ *${name}: \\|\\n((?: {12}.+\\n
 const condition=(text,values)=>new Function(...Object.keys(values),`return ${text.replace(/^\$\{\{(.+)\}\}$/,'$1')}`)(...Object.values(values));
 const saver=()=>{const text=workflowText('go-cache.yml'),jobs=jobsOf(text);return {text,jobs,steps:[...jobs.values()].flatMap(stepsOf)};};
 
+test('the web UI tests run in the Linux Node job and nowhere else',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),shared=jobs.get('test-node-linux');
+ assert.match(shared,/^    steps: &node-steps$/m);
+ const steps=stepsOf(shared).filter(step=>step.includes('internal/ui/jstest'));
+ assert.equal(steps.length,1);
+ assert.equal(field(steps[0],'run'),'node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/');
+ assert.equal(field(steps[0],'timeout-minutes'),'1');
+ // The Windows Node jobs reuse these steps, and the UI is the same on every platform.
+ for(const [os,runs] of [['Linux',true],['Windows',false]])assert.equal(condition(field(steps[0],'if'),{runner:{os}}),runs,os);
+ assert.ok(block(shared,'sparse-checkout').split(/\s+/).includes('internal'),'the job must check out the UI and its tests');
+ assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
+});
+
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
  const {text,jobs}=saver();
  const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];
@@ -297,6 +310,17 @@ test('a stalled Go cache download is given up in time to compile without it',()=
   // The limit is per 128 MiB, and the largest entry so far, 308 MB, has three parts.
   assert.ok(seconds>=10&&3*seconds<=50,`${seconds}s per part must leave time to unpack within the 60s step`);
   assert.equal(field(step,'timeout-minutes'),'1');
+ }
+});
+
+test('every artifact download retries a silent transfer and refuses a wrong digest',()=>{
+ const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('actions/download-artifact@'));
+ assert.equal(steps.length,7);
+ for(const step of steps){
+  // v5 reported a transfer that fell silent as a success, with part of the files, and only warned about a wrong digest.
+  assert.match(step,/uses: actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2$/m);
+  assert.equal(field(step,'timeout-minutes'),'1');
+  for(const name of ['digest-mismatch','skip-decompress','continue-on-error'])assert.equal(field(step,name),undefined,`${name} would weaken the check`);
  }
 });
 

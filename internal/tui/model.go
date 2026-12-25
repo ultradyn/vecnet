@@ -189,20 +189,42 @@ func (m *Model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// Update routes one message. Shell messages stop here; anything else reaches
-// every screen, so a screen's own command results find it.
+// shown is the shell state the chat screen acts on: it opens and marks read the
+// thread on display, and waits for help or the command line to close.
+type shown struct {
+	tab         int
+	thread      string
+	mode        Mode
+	help, prefs bool
+}
+
+func (m *Model) shown() shown { return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn} }
+
+// Update routes one message. The keys and clicks that change what is shown
+// reach no other screen, so a change is followed by a chatWakeMsg.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	before := m.shown()
+	cmd := m.route(msg)
+	if m.shown() != before {
+		cmd = tea.Batch(cmd, m.broadcast(chatWakeMsg{}))
+	}
+	return m, cmd
+}
+
+// route handles one message. Shell messages stop here; anything else reaches
+// every screen, so a screen's own command results find it.
+func (m *Model) route(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		return m, m.updateKey(msg)
+		return m.updateKey(msg)
 	case tea.ResumeMsg:
 		// Bubble Tea has restored the terminal. ClearScreen forces a full
 		// redraw, which re-applies the mouse mode declared by View.
-		return m, tea.ClearScreen
+		return tea.ClearScreen
 	case tea.MouseClickMsg, tea.MouseWheelMsg, tea.MouseMotionMsg, tea.MouseReleaseMsg:
-		return m, m.updateMouse(msg)
+		return m.updateMouse(msg)
 	case tea.PasteMsg:
-		return m, m.updatePaste(msg)
+		return m.updatePaste(msg)
 	case tea.WindowSizeMsg:
 		m.W, m.H = msg.Width, msg.Height
 	case tea.BackgroundColorMsg:
@@ -210,23 +232,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.askBg {
 			m.th = theme.New(m.th.Profile(), msg.IsDark())
 		}
-		return m, nil
+		return nil
 	case tickMsg:
-		return m, m.onTick()
+		return m.onTick()
 	case reloadMsg:
-		return m, m.startLoads(msg.tags, nil)
+		return m.startLoads(msg.tags, nil)
 	case loadMsg:
-		return m, m.onLoad(msg)
+		return m.onLoad(msg)
 	case tailStatusMsg:
-		return m, tea.Batch(m.onTailStatus(msg.status), m.listenTail())
+		return tea.Batch(m.onTailStatus(msg.status), m.listenTail())
 	case tailBatchMsg:
-		return m, tea.Batch(m.onTailBatch(msg), m.listenTail())
+		return tea.Batch(m.onTailBatch(msg), m.listenTail())
 	case tailAckMsg:
-		return m, tea.Batch(m.onTailAck(), m.listenTail())
+		return tea.Batch(m.onTailAck(), m.listenTail())
 	case tailDoneMsg:
-		return m, m.onTailDone(msg.err)
+		return m.onTailDone(msg.err)
 	}
-	return m, m.broadcast(msg)
+	return m.broadcast(msg)
 }
 
 func (m *Model) broadcast(msg tea.Msg) tea.Cmd {
@@ -258,6 +280,10 @@ func (m *Model) View() tea.View {
 // HubNow is the hub's clock: m.Now() plus the offset from the last snapshot's
 // now. Countdowns use it, because the client's clock may be minutes out.
 func (m *Model) HubNow() time.Time { return m.Now().Add(m.hubOffset) }
+
+// inboxKnown reports whether an inbox has ever loaded. Until then its empty
+// lists and zero counts say nothing. The hub puts now in every snapshot.
+func (m *Model) inboxKnown() bool { return m.Data.Inbox.Now != "" }
 
 // noteHubNow takes the offset from a snapshot received at the client time at.
 // An unreadable now keeps the last good offset.

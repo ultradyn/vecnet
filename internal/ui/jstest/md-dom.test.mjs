@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { markdown } from '../static/md.js';
 
 // A minimal document: enough for h() to build nodes, strict enough to catch a
 // child that is not a node or a string (a real append() stringifies an array,
@@ -17,15 +18,20 @@ class El {
     }
   }
 }
-globalThis.document = { createElement: tag => new El(tag) };
-const { markdown } = await import('../static/md.js');
+// Every test here is synchronous, so its document never meets another file's.
+const domTest = (name, run) => test(name, t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = { createElement: tag => new El(tag) };
+  try { run(t); }
+  finally { if (previous) Object.defineProperty(globalThis, 'document', previous); else delete globalThis.document; }
+});
 
 const find = (el, pred, out = []) => {
   if (el instanceof El) { if (pred(el)) out.push(el); el.kids.forEach(k => find(k, pred, out)); }
   return out;
 };
 
-test('a link whose label hides its host is followed by the real host, in every context', () => {
+domTest('a link whose label hides its host is followed by the real host, in every context', () => {
   for (const src of ['see [github.com](https://evil.example/x) now', '# [docs](https://evil.example/x)', '- **[docs](https://evil.example/x)**', '1. *[docs](https://evil.example/x)*']) {
     const root = markdown(src);
     const [a] = find(root, e => e.tag === 'a');
@@ -39,7 +45,7 @@ test('a link whose label hides its host is followed by the real host, in every c
   }
 });
 
-test('hostile markup stays text and the root is div.md', () => {
+domTest('hostile markup stays text and the root is div.md', () => {
   const root = markdown('<script>alert(1)</script> <img src=x onerror=alert(2)>');
   assert.equal(root.tag, 'div');
   assert.equal(root.className, 'md');
@@ -47,7 +53,7 @@ test('hostile markup stays text and the root is div.md', () => {
   assert.equal(root.textContent, '<script>alert(1)</script> <img src=x onerror=alert(2)>');
 });
 
-test('a repeated body renders the same nodes from the memoised parse', () => {
+domTest('a repeated body renders the same nodes from the memoised parse', () => {
   const src = '**a** [docs](https://evil.example/x)\n- one';
   const one = markdown(src), two = markdown(src);
   assert.notEqual(one, two);
@@ -55,7 +61,7 @@ test('a repeated body renders the same nodes from the memoised parse', () => {
   assert.equal(find(two, e => e.tag === 'a').length, 1);
 });
 
-test('a mailto link that does not decode draws as text, and as a label shows the real host', () => {
+domTest('a mailto link that does not decode draws as text, and as a label shows the real host', () => {
   for (const src of ['<mailto:%zz@example.com>', '[x](mailto:100%@a.b)', '<mailto:%ff@example.com>']) {
     const root = markdown(src);
     assert.equal(root.textContent, src);
@@ -66,10 +72,9 @@ test('a mailto link that does not decode draws as text, and as a label shows the
   assert.equal(root.textContent, 'mailto:%zz@a (x.example)');
 });
 
-test('a body that cannot be drawn falls back to its plain text', t => {
+domTest('a body that cannot be drawn falls back to its plain text', () => {
   const src = '**bold** and\n[docs](https://evil.example/x)';
   const real = document.createElement;
-  t.after(() => { document.createElement = real; });
   document.createElement = tag => { if (tag === 'strong') throw new Error('cannot draw'); return real(tag); };
   const root = markdown(src);
   assert.equal(root.className, 'md');
@@ -77,7 +82,7 @@ test('a body that cannot be drawn falls back to its plain text', t => {
   assert.equal(find(root, e => e.tag === 'a').length, 0);
 });
 
-test('a body that cannot be parsed falls back to its plain text', t => {
+domTest('a body that cannot be parsed falls back to its plain text', t => {
   const src = 'unparsable\n**body**', split = String.prototype.split;
   t.after(() => { String.prototype.split = split; });
   String.prototype.split = function (...a) { if (String(this) === src) throw new Error('cannot parse'); return split.apply(this, a); };

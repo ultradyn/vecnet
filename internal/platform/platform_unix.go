@@ -91,6 +91,10 @@ func Replace(old, new string) error { return os.Rename(old, new) }
 
 func Background(cmd *exec.Cmd) {}
 
+// CancelTree matters on Windows only, where git is a launcher that starts the
+// real git: here the end of cmd's context stops the program itself.
+func CancelTree(cmd *exec.Cmd) {}
+
 func Canonical(path string) (string, error) { return filepath.EvalSymlinks(path) }
 
 func IsReparse(path string) (bool, error) {
