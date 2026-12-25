@@ -296,6 +296,12 @@ func chatSeed() *chatAPI {
 // chatModel opens the chat tab on the real screens, at the shot size.
 func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	t.Helper()
+	return chatStart(t, a, clock, a.threads.Threads[0].Thread.ThreadID)
+}
+
+// chatStart is chatModel on any API whose first listed thread is first.
+func chatStart(t *testing.T, a API, clock *testClock, first string) (*Model, *pump) {
+	t.Helper()
 	m := newTestModel(t, a, clock)
 	p := newPump(t, m)
 	p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
@@ -304,7 +310,6 @@ func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	p.until("live", func() bool { return m.Conn == ConnLive })
 	p.idle()
 	p.press("2")
-	first := a.threads.Threads[0].Thread.ThreadID
 	p.until("first thread", func() bool {
 		st := m.Data.Thread[first]
 		return m.CurrentThread == first && st != nil && !st.Loading
@@ -608,22 +613,52 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 		p.idle()
 	}
 	t.Run("what arrived behind something is marked read when it shows", func(t *testing.T) {
+		wide, small := tea.WindowSizeMsg{Width: 140, Height: 42}, tea.WindowSizeMsg{Width: 60, Height: 20}
 		for _, b := range []struct {
 			name  string
-			open  []string
-			close string
-		}{{"another tab", []string{"1"}, "2"}, {"help", []string{"?"}, "x"}, {"preferences", []string{":", "p", "r", "e", "f", "s", "enter"}, "2"}} {
+			open  []tea.Msg
+			close tea.Msg
+		}{
+			{"another tab", []tea.Msg{keyPress("1")}, keyPress("2")},
+			{"help", []tea.Msg{keyPress("?")}, keyPress("x")},
+			{"preferences", []tea.Msg{keyPress(":"), keyPress("p"), keyPress("r"), keyPress("e"), keyPress("f"), keyPress("s"), keyPress("enter")}, keyPress("2")},
+			{"the matrix", []tea.Msg{keyPress("m")}, keyPress("esc")},
+			{"the text pager", []tea.Msg{keyPress("e")}, keyPress("esc")},
+			{"a small terminal", []tea.Msg{small}, wide},
+			{"an answer prompt", []tea.Msg{keyPress("a")}, keyPress("x")}, // it keeps its card on screen
+		} {
 			a, m, p := chatOpen(t)
 			p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
-			p.press(b.open...)
+			for _, msg := range b.open {
+				p.send(msg)
+			}
 			arrive(t, a, m, p, "msg_01behind")
 			if asked(m) {
 				t.Fatalf("marked read behind %s", b.name)
 			}
-			m.Update(keyPress(b.close))
+			m.Update(b.close)
 			if !asked(m) {
 				t.Fatalf("not marked read once %s closed", b.name)
 			}
+		}
+	})
+	t.Run("what arrived behind the first load is marked read when it ends", func(t *testing.T) {
+		a := chatSeed()
+		release := a.hold("Audit")
+		m := newTestModel(t, a, newClock())
+		p := newPump(t, m)
+		p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
+		p.run(m.Init())
+		p.until("live", func() bool { return m.Conn == ConnLive && len(m.first) == 1 })
+		p.press("2")
+		p.until("the thread", func() bool { return m.upToDate(chatHark) })
+		if asked(m) {
+			t.Fatal("marked read behind the first load")
+		}
+		release()
+		p.until("the end of the first load", func() bool { return !m.firstLoading() })
+		if !asked(m) {
+			t.Fatal("not marked read once the first load ended")
 		}
 	})
 	t.Run("a clicked thread is marked read", func(t *testing.T) {
@@ -633,10 +668,16 @@ func TestChatWakesWithoutTimer(t *testing.T) {
 		p.until("the other thread", func() bool { return m.CurrentThread == chatOther && chatOf(m).readTo[chatOther] != "" })
 		arrive(t, a, m, p, "msg_01elsewhere")
 		plainAt(t, m, 140, 42)
-		clickHit(t, m, "thread:"+chatHark)
-		if m.CurrentThread != chatHark || !asked(m) {
-			t.Fatalf("thread %q, marks asked %v", m.CurrentThread, chatOf(m).readAsk)
+		h, ok := hitByID(m, "thread:"+chatHark)
+		if !ok {
+			t.Fatal("the thread is not listed")
 		}
+		// The click loads the thread again, and that load brings the mark.
+		p.send(tea.MouseClickMsg{X: h.x, Y: h.y, Button: tea.MouseLeft})
+		if m.CurrentThread != chatHark || asked(m) {
+			t.Fatalf("thread %q, marks asked %v before the load", m.CurrentThread, chatOf(m).readAsk)
+		}
+		p.until("the mark", func() bool { return chatOf(m).readTo[chatHark] == "msg_01elsewhere" })
 	})
 	t.Run("a click that lists Other Threads opens the first", func(t *testing.T) {
 		m := newTestModel(t, newFake(), newClock())
@@ -3355,8 +3396,13 @@ func TestOneBlobStatusFailureDoesNotBlockThreadReload(t *testing.T) {
 		}},
 	}
 	msg := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
+	if msg.err != nil || len(api.calls) != 0 {
+		t.Fatalf("the thread load asked for %v: %v", api.calls, msg.err)
+	}
+	msg.apply(m)
+	msg = m.fetchBlobs(blobsPrefix+chatHark, chatHark)().(loadMsg)
 	if msg.err != nil || msg.apply == nil {
-		t.Fatalf("one status failure blocked the reload: %v", msg.err)
+		t.Fatalf("one status failure dropped the others: %v", msg.err)
 	}
 	msg.apply(m)
 	st := m.Data.Thread[chatHark]
@@ -3381,7 +3427,9 @@ type statusFailAPI struct {
 }
 
 func (a *statusFailAPI) BlobStatus(_ context.Context, _, id string) (blobwire.State, error) {
+	a.mu.Lock()
 	a.calls = append(a.calls, id)
+	a.mu.Unlock()
 	if id == a.failID {
 		return blobwire.State{}, &opclient.Error{Status: 404, Code: "unknown_blob", Message: "missing"}
 	}
@@ -3565,7 +3613,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 			}
 			probe := &chatStateRefresh{chatAPI: a, sha: msg.Attachments[0].SHA256, id: id}
 			m.API = probe
-			// Both read paths are empty; neither can carry the held attachment.
+			// The inbox and the history are empty; neither can carry the held
+			// attachment.
 			if refresh == "timer" {
 				clock.advance(time.Minute)
 				p.send(tickMsg{})
@@ -3577,13 +3626,15 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 					t.Fatal(inbox.err)
 				}
 				inbox.apply(m)
-				refreshed := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
-				if refreshed.err != nil {
-					t.Fatal(refreshed.err)
+				for _, load := range []tea.Cmd{m.fetchThread(threadPrefix+chatHark, chatHark), m.fetchBlobs(blobsPrefix+chatHark, chatHark)} {
+					refreshed := load().(loadMsg)
+					if refreshed.err != nil {
+						t.Fatal(refreshed.err)
+					}
+					refreshed.apply(m)
 				}
-				refreshed.apply(m)
 			}
-			if probe.historyMessages != 0 || probe.historyCalls == 0 || probe.inboxCalls == 0 {
+			if probe.historyMessages != 0 || probe.inboxCalls == 0 {
 				t.Fatal("refresh unexpectedly returned messages")
 			}
 			wantFrame(t, chatFrame(t, m), "[attachment purged: keep.txt]", "keep this preview")
@@ -3609,8 +3660,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 
 type chatStateRefresh struct {
 	*chatAPI
-	sha, id                                                string
-	statusCalls, historyMessages, historyCalls, inboxCalls int
+	sha, id                                  string
+	statusCalls, historyMessages, inboxCalls int
 }
 
 func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwire.State, error) {
@@ -3622,7 +3673,6 @@ func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwi
 }
 func (a *chatStateRefresh) History(ctx context.Context, id, after string, limit int) (opapi.History, error) {
 	out, err := a.chatAPI.History(ctx, id, after, limit)
-	a.historyCalls++
 	a.historyMessages += len(out.Messages)
 	return out, err
 }

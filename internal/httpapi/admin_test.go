@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -358,6 +359,91 @@ func TestDeadLetterRetryKeepsIdContinuesAttempt(t *testing.T) {
 	// A discarded delivery is no longer a dead letter to retry.
 	resp, body := env.Do(env.OperatorSecret, "POST", "/v1/admin/dead-letters/"+dly2+"/retry", nil)
 	mustErr(t, resp, body, http.StatusNotFound, "not_found")
+}
+
+// A dead letter past its expires_at can no longer be pushed: the retry says so
+// and leaves it listed, to be discarded.
+func TestRetryExpiredDeadLetterIsRefused(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	_, aSec := env.NewPeer("grokbot", "a")
+	b, _ := env.NewPeer("session", "b")
+	rcv := newScriptedReceiver(t, func(n int) int {
+		if n < 2 {
+			return http.StatusGone
+		}
+		return http.StatusOK
+	})
+	route, _, err := env.Hub.AddRoute(ctx, "peer", b, rcv.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Worker.Verify(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	early := postSend(t, env, aSec, sendBody("dl-early", b), http.StatusAccepted).Deliveries[0].DeliveryID
+	late := postSend(t, env, aSec, sendBody("dl-late", b), http.StatusAccepted).Deliveries[0].DeliveryID
+	if _, err := env.Worker.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var expires string
+	if err := env.Hub.DB.QueryRow(`SELECT expires_at FROM deliveries WHERE dly_id = ?`, late).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	at, err := envelope.ParseTime(expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.Now.Advance(at.Add(-time.Millisecond).Sub(env.Now.Now()))
+	adminDo(t, env, "POST", "/v1/admin/dead-letters/"+early+"/retry", nil, http.StatusNoContent)
+	if _, err := env.Worker.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := dlyState(t, env, early); st != "accepted" {
+		t.Fatalf("retried a millisecond before it expires: %s, want accepted", st)
+	}
+
+	// Pushes need expires_at to be later than now, so at that very time the
+	// retry is refused too.
+	env.Now.Advance(time.Millisecond)
+	before := listDeadLetters(t, env)[late]
+	if before.DeliveryID != late {
+		t.Fatalf("%s is not listed before the retry", late)
+	}
+	audits := rowCount(t, env, `SELECT count(*) FROM audit WHERE action = 'dead_letter_retry'`)
+	for range 2 {
+		resp, body := env.Do(env.OperatorSecret, "POST", "/v1/admin/dead-letters/"+late+"/retry", nil)
+		mustErr(t, resp, body, http.StatusUnprocessableEntity, "expired")
+		var e struct {
+			Error struct {
+				Message string
+				Details map[string]any
+			}
+		}
+		if err := json.Unmarshal(body, &e); err != nil {
+			t.Fatal(err)
+		}
+		if d := e.Error.Details; len(d) != 2 || d["delivery_id"] != late || d["expires_at"] != expires {
+			t.Errorf("details = %v, want delivery_id %s and expires_at %s", d, late, expires)
+		}
+		// The TUI shows one line, "retry failed: " and this error, cut at the
+		// width of the terminal.
+		const step = "discard it and send the message again"
+		if m := e.Error.Message; !strings.HasPrefix(m, step) || len("retry failed: operator API 422 expired: "+step) > 80 {
+			t.Errorf("message %q does not name the next step within 80 columns", m)
+		}
+		if _, err := env.Hub.ExpireDeliveries(ctx, env.Now.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if after := listDeadLetters(t, env)[late]; !reflect.DeepEqual(before, after) {
+			t.Fatalf("the refused retry changed the dead letter from %+v to %+v", before, after)
+		}
+	}
+	if n := rowCount(t, env, `SELECT count(*) FROM audit WHERE action = 'dead_letter_retry'`); n != audits {
+		t.Errorf("a refused retry was audited as one: %d rows, want %d", n, audits)
+	}
+	adminDo(t, env, "POST", "/v1/admin/dead-letters/"+late+"/discard", nil, http.StatusNoContent)
 }
 
 func TestThreadPatchEmitsUpdate(t *testing.T) {

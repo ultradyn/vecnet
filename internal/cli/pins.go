@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -36,7 +37,7 @@ func pinsPath(getenv func(string) string) (string, error) {
 }
 func readPins(path string) (map[string]pinRecord, error) {
 	m := map[string]pinRecord{}
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
 	}
@@ -51,6 +52,11 @@ func readPins(path string) (map[string]pinRecord, error) {
 	}
 	return m, nil
 }
+
+// pinsLockWait bounds the wait for another process that holds the pins lock.
+// Tests replace it.
+var pinsLockWait = 2 * time.Second
+
 func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	path, err := pinsPath(a.getenv)
 	if err != nil {
@@ -66,7 +72,7 @@ func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, pinsLockWait)
 	defer cancel()
 	unlock, err := lockPath(ctx, path+".lock")
 	if err != nil {
@@ -80,24 +86,46 @@ func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	if err = fn(records); err != nil {
 		return err
 	}
+	return writePins(path, records)
+}
+func writePins(path string, records map[string]pinRecord) error {
 	raw, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, raw)
 }
+
+// savedPins reads the pins. A caller that decides what a hub has to prove must
+// not take its error, which names the file, for "no pin".
+func (a *app) savedPins() (map[string]pinRecord, error) {
+	path, err := pinsPath(a.getenv)
+	if err != nil {
+		return nil, err
+	}
+	records, err := readPins(path)
+	if err != nil {
+		var file *os.PathError
+		if errors.As(err, &file) {
+			err = file.Err
+		}
+		return nil, fmt.Errorf("cannot read the saved hub keys in %s: %w", path, err)
+	}
+	return records, nil
+}
 func (a *app) effectivePin(name string, p Profile) (pubkey, how string) {
+	records, _ := a.savedPins()
+	return pinFrom(records, name, p)
+}
+
+// pinFrom is effectivePin for a caller that must tell unreadable pins from
+// absent ones and has read them itself.
+func pinFrom(records map[string]pinRecord, name string, p Profile) (pubkey, how string) {
 	hub, err := hubid.NormalizeURL(p.Hub)
 	if err != nil {
 		return p.HubPubkey, "config"
 	}
-	path, err := pinsPath(a.getenv)
-	var r pinRecord
-	if err == nil {
-		if records, e := readPins(path); e == nil {
-			r = records[name]
-		}
-	}
+	r := records[name]
 	if p.HubPubkey != "" {
 		if r.Hub == hub && r.Pubkey == p.HubPubkey && r.How != "" {
 			return p.HubPubkey, r.How
@@ -169,9 +197,25 @@ func (a *app) ensureRelayPin(name string, c *client) {
 	a.ensurePin(name, p)
 }
 
-type relocationError struct{ Code, Reason string }
+type relocationError struct {
+	Code, Reason string
+	Err          error // errMoveUnsaved with its cause, errMoveOvertaken, or nil for any other refusal
+}
 
-func (e *relocationError) Error() string { return e.Code + ": " + e.Reason }
+func (e *relocationError) Error() string {
+	if errors.Is(e.Err, errMoveUnsaved) {
+		return e.Code + ": " + e.Reason + "; retry the command"
+	}
+	return e.Code + ": " + e.Reason
+}
+func (e *relocationError) Unwrap() error { return e.Err }
+
+// identityAway reports that a hub gave verifyHub no identity to check, as in an
+// outage.
+func identityAway(err error) bool {
+	var re *relocationError
+	return errors.As(err, &re) && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
+}
 
 // verifyHub uses only public identity data. No redirects or bearer credentials
 // can escape to a candidate destination. An empty pin performs first-use proof.

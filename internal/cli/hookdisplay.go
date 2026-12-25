@@ -43,7 +43,7 @@ func (f stateFile) displayState(s *hookState, id *hookIdentity, fresh bool) erro
 	if !id.confirmed() {
 		return errStateUnverified
 	}
-	raw, err := os.ReadFile(f.path)
+	raw, err := platform.ReadFile(f.path)
 	if errors.Is(err, os.ErrNotExist) && fresh {
 		s.bind(*id)
 		return nil
@@ -201,7 +201,7 @@ func (f stateFile) displayUnrecorded(ctx context.Context, id *hookIdentity, deli
 		return hold(err)
 	}
 	var s hookState
-	raw, err := os.ReadFile(f.path)
+	raw, err := platform.ReadFile(f.path)
 	if err == nil && (validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &s) != nil) {
 		return hold(errStateDamaged)
 	} else if err != nil && !unavailable(err) {

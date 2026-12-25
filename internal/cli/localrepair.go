@@ -866,7 +866,7 @@ func (a *app) repairLocalHooks(root string, art localArtifact, file localHookFil
 	}); err != nil {
 		return art, err
 	}
-	after, err := os.ReadFile(art.Path)
+	after, err := platform.ReadFile(art.Path)
 	if err != nil {
 		return art, err
 	}
@@ -1327,7 +1327,7 @@ func readLocalHooks(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, usageErr("managed hook target must be a regular file at most 1 MiB")
 	}
-	return os.ReadFile(path)
+	return platform.ReadFile(path)
 }
 
 type localRepairRuntime struct {

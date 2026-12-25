@@ -74,6 +74,23 @@ function heading(line) {
   return { level: m[1].length, text: line.slice(m[0].length, end) };
 }
 
+// withoutFences is text without the lines that only open or close a code
+// block, for a preview that shows it plain. An opening line that says more than
+// a language stays, so that the preview hides no words.
+export function withoutFences(text) {
+  let mark = '';
+  return String(text ?? '').replace(/\r\n?/g, '\n').split('\n').filter(line => {
+    if (mark) {
+      const closes = closesFence(line, mark);
+      if (closes) mark = '';
+      return !closes;
+    }
+    const m = FENCE.exec(line);
+    if (m) mark = m[1];
+    return !m || !/^[ \t]*[\w+#.-]*[ \t]*$/.test(line.slice(m[0].length));
+  }).join('\n');
+}
+
 function parseBlocks(lines, allowQuote) {
   const out = [];
   let i = 0;

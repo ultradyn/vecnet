@@ -30,6 +30,46 @@ legacy/mismatched rows are quarantined instead of released through a replacement
 profile. An uncertain send is reconciled against exact-thread receipts before
 retry. Accepted, presented, processed and acknowledged are distinct states.
 
+A wake that was certainly not sent is released and tried again after 1, 2, 4, 8
+and then every 15 seconds, but not within 5 seconds of the last send. This covers
+a hub that cannot answer, a guard that fails while ownership is unchanged, a
+thread Codex will not resume, and a send Codex rejects. Codex's overload error is
+retried until it clears; other rejections get three retries and then wait for the
+next message or status change. Before each of those retries the connector looks for
+the message in the newest turns, because Codex can record it just after answering
+with an error. The message can still arrive twice:
+
+- if that history cannot be read, if another message has joined the batch, or if
+  the connector restarts in between;
+- if Codex records the message only after the connector has looked;
+- if Codex answers with its overload error and records the message anyway, because
+  the connector does not look after that error;
+- if a send times out or its connection closes, and Codex handles the request only
+  after the connector has reconnected and found no message in the history.
+
+A steer that missed its turn waits for idle, and a closing thread waits to be
+loaded again. When history cannot settle an uncertain send, the send stays
+unresolved and the connection stays open. The history is read again when a turn
+ends, and after 1, 2, 4, 8 and then every 15 minutes.
+
+When the CLI cannot record the receipt of an accepted send, later wakes wait. This is
+tried again after 1, 2, 4, 8 and then every 15 seconds. After a few failures the status
+is `delivery_unresolved` until it works.
+
+A hub error during a claim, an identity check or a send never disables the binding.
+The watch that announces new messages is different: if the hub answers it with 401,
+403, 204 (peer disabled) or another final 4xx, delivery stops with the status
+`watch_stopped`. It resumes within a minute after the config file changes or the
+binding is renewed, or when the connector restarts.
+
+A hub answer that names another identity stops delivery at once. If the send guard
+sees it first, the status is `identity_unverified` and delivery resumes once the
+original identity is verified again. If a claim sees it, the status is
+`identity_changed` and the binding stays disabled until it has a new generation. A
+plain `codex bind` or `--renew` keeps the generation: run
+`codex unbind --thread UUID` and bind again, or, if the identity is unchanged, bind
+with `--expect-generation CURRENT_GENERATION`.
+
 `hook --release` reports both `released` and `remaining`. An accepted claim with
 `remaining > 0` retains its recovery rows; `released: 0` alone does not prove
 cleanup. `remaining: 0` confirms cleanup even after a crash between the release
@@ -77,9 +117,9 @@ On 2026-11-15, read-only probes of Codex `0.169.0` passed initialization,
 exact-root reads and summary-history reads through both adapters. A disposable
 root also passed resume-policy validation, untrusted model-context delivery,
 turn completion and exact client-message receipt recovery. These checks do not
-cover every launcher mode or the full enrollment path. Full history remains
-bounded by the existing 4 MiB transport limit: one existing root's latest full
-turn exceeded 27 MB and could not be read through that limit.
+cover every launcher mode or the full enrollment path. One existing root's latest
+full turn exceeded 27 MB. Receipt recovery reads full turns and accepts replies up
+to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
 
 ## Lifecycle and limits
 
@@ -87,7 +127,8 @@ turn exceeded 27 MB and could not be read through that limit.
   forks do not inherit it. A loaded thread and supported endpoint remain required.
 - Default TTL is 24 hours; `--ttl` and renewal accept 1–168 hours. Renewal keeps
   the generation. Expiry stops new delivery; exact original-owner recovery may
-  still settle earlier sends.
+  still settle earlier sends. One case waits for the renewal: a message that Codex
+  has although it answered with an error.
 - An archive, unloaded thread, missing socket, wrong identity, corrupt authority,
   or unsupported version prevents delivery. Resume loads a thread; the connector
   does not infer or select another thread for it.

@@ -112,7 +112,7 @@ func (a *app) cmdLauncher(args []string) error {
 }
 
 func launcherReadJSON(path string, out any) error {
-	raw, err := os.ReadFile(path)
+	raw, err := platform.ReadFile(path)
 	if err != nil {
 		return err
 	}

@@ -35,6 +35,8 @@ func TestEnrolSaveFailureNeverPrintsSecret(t *testing.T) {
 			if err := cliFixtureMkdir(u.conf, 0700); err != nil {
 				t.Error(err)
 			}
+		} else if err := cliFixtureChmod(filepath.Dir(u.conf), 0o500); err != nil {
+			t.Error(err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"peer_id": peer, "secret": secret, "name": "scout"})
@@ -44,15 +46,7 @@ func TestEnrolSaveFailureNeverPrintsSecret(t *testing.T) {
 	if err := cliFixtureMkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// enrol takes the config lock before contacting the hub; pre-create the
-	// lock file so only the save after the credential is issued fails.
-	if err := cliFixtureWriteFile(u.conf+".lock", nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if runtime.GOOS != "windows" {
-		if err := cliFixtureChmod(dir, 0o500); err != nil {
-			t.Fatal(err)
-		}
 		t.Cleanup(func() { cliFixtureChmod(dir, 0o700) })
 	}
 	var out, errb bytes.Buffer

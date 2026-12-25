@@ -1,8 +1,15 @@
 // Cached views, the event pump and the hub clock. No DOM: covered by node.
-import { retryDelay } from './connection-model.js';
+import { deadline, retryDelay, SHOWN, waitFor } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
-const WAIT = 25, BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
+// Seconds: a poll's wait, and how long it may take in all, as other calls may
+// (api.js). That holds the queue for a connection and a slow line as well: a poll
+// given up while its answer is on the way starts over, on a slow line for ever.
+const WAIT = 25, LIMIT = 75;
+const HIDDEN_MS = 45000; // between the polls of a hidden tab
+const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
+const BACKLOG_PAGES = 20; // read before what they touched is shown and acked
+const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
 const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
 const RECEIPT_GAP = 250; // receipts for one message come one by one
 
@@ -41,16 +48,7 @@ export function tagsFor(ev) {
   return thread ? [...THREAD_TAGS[type], 'thread:' + thread] : [];
 }
 
-function waitFor(ms, signal) {
-  return new Promise(resolve => {
-    if (signal && signal.aborted) { resolve(); return; }
-    const done = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', done); resolve(); };
-    const timer = setTimeout(done, ms);
-    if (signal) signal.addEventListener('abort', done);
-  });
-}
-
-export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random }) {
+export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random, tab = SHOWN }) {
   const live = new Set();       // resources invalidation reaches
   const inflight = new Set();   // running load cycles
   const connWatchers = new Set();
@@ -184,8 +182,11 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
   // A hub that answers can serve what it could not before. Nothing else would
   // ask again for a load no batch is waiting on: a first load that failed had
   // no event behind it at all.
-  function retryFailed() {
-    for (const r of live) if (r.error()) r.mark('reload');
+  function retryFailed(rs = live) {
+    for (const r of rs) if (r.error()) r.mark('reload');
+  }
+  function noteReconnect() {
+    for (const r of live) r.note('reconnect');
   }
   // Resolves once nothing is queued or loading. A failed load counts: its
   // error sits on the resource, and the pump decides whether to retry it.
@@ -253,10 +254,58 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
     const unpaid = () => [...live].filter(r => accepting.has(r.tag));
     const waiting = () => unpaid().filter(r => r.afterAck);
     let skipped = false; // a batch left waiting() out and nothing has loaded them since
+    // What the events read and not yet shown touched: event type → tags.
+    let batch = new Map(), pages = 0;
+    const collect = events => {
+      for (const ev of events) {
+        const type = ev && ev.type;
+        if (!batch.has(type)) batch.set(type, new Set());
+        for (const tag of tagsFor(ev)) batch.get(type).add(tag);
+      }
+      pages++;
+      return events.length;
+    };
+    // show reloads what the batch touched and waits for it. It resolves to
+    // undefined once all of it has loaded, or to what the ack at cursor still
+    // waits for and why. The loop spends its time parked in a poll, and what an
+    // async function has in hand stays alive meanwhile: only these helpers may
+    // take hold of a resource or an event, or a closed thread keeps its elements.
+    const show = async cursor => {
+      const arrived = new Set([...(batch.get('delivery') || [])].filter(t => t.startsWith('thread:')));
+      // The resources on this batch's tags: it is acked once they have loaded.
+      const rs = new Set();
+      for (const [type, tags] of batch) {
+        for (const r of live) {
+          if (!tags.has(r.tag) || (r.afterAck && arrived.has(r.tag))) continue;
+          if (!r.ignore.includes(type)) r.mark(type);
+          rs.add(r);
+        }
+      }
+      // A refused or skipped ack leaves these for the next one: an ack
+      // accepts every delivery at or before its cursor.
+      for (const t of arrived) accepting.add(t);
+      skipped = arrived.size > 0;
+      gap = batch.size === 1 && batch.has('receipt') ? RECEIPT_GAP : 0;
+      forget();
+      await resync();
+      const error = unshownError(rs);
+      return error ? { cursor, rs, error } : undefined;
+    };
+    const forget = () => { batch = new Map(); pages = 0; };
+    // accepted reloads what a paid ack moved on, and returns what the next poll
+    // waits for, if anything.
+    const accepted = () => {
+      const late = waiting().length > 0, rs = unpaid();
+      for (const r of rs) if (!r.ignore.includes('ack')) r.mark('ack');
+      accepting.clear();
+      return late ? { rs } : undefined;
+    };
+    const refused = () => ({ rs: unpaid() });
+    const loadSkipped = () => { for (const r of waiting()) r.mark('delivery'); };
     while (!aborted()) {
       try {
         if (unshown) {
-          for (const r of unshown.rs) if (r.error()) r.mark('reload');
+          retryFailed(unshown.rs);
           await resync();
           if (aborted()) break;
           const e = unshownError(unshown.rs);
@@ -267,67 +316,70 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (owed) {
           await api.ack(owed);
           owed = undefined;
-          const late = waiting().length > 0, rs = unpaid();
-          for (const r of rs) if (!r.ignore.includes('ack')) r.mark('ack');
-          accepting.clear();
-          if (late) { unshown = { rs }; continue; }
+          unshown = accepted();
+          if (unshown) continue;
         }
         if (gap) {
           await sleep(gap, signal);
           gap = 0;
           if (aborted()) break;
         }
-        const page = await api.events(first ? { wait: 0, signal } : { after, wait: WAIT, signal });
+        if (!first && !batch.size && tab.hidden()) {
+          await sleep(HIDDEN_MS, signal, tab);
+          if (aborted()) break;
+        }
+        // A poll on a dead connection ends too: its abort is an error with
+        // status 0, which the catch below takes for an outage. One that ends
+        // because the tab was hidden is not.
+        const query = first ? { wait: 0 } : { after, wait: batch.size || tab.hidden() ? 0 : WAIT };
+        const limit = deadline(LIMIT * 1000, signal);
+        let page, hid = false;
+        const off = tab.onChange(() => { if (query.wait && tab.hidden()) { hid = true; limit.stop(); } });
+        try {
+          page = await api.events({ ...query, signal: limit.signal });
+        } catch (e) {
+          if (!hid || e.status) throw e;
+        } finally {
+          off();
+          limit.done();
+        }
         if (aborted()) break;
+        if (page === undefined) continue;
         if (page === null) break; // 204: peer disabled
         first = false;
         backoff = BACKOFF_FIRST;
-        if (conn === 'reconnecting') for (const r of live) r.note('reconnect');
+        if (conn === 'reconnecting') noteReconnect();
         setConn('live');
         retryFailed();
         // A drain answers the parked poll with hub_restarting (PROTOCOL §21).
         const hint = page.hub_restarting, ms = isObject(hint) && Number.isFinite(hint.retry_after_ms) ? hint.retry_after_ms : null;
         for (const fn of [...restartWatchers]) fn(ms);
         after = page.next_cursor || after;
-        const events = page.events || [];
-        if (!events.length) {
-          // Wait the hint ±20%; meanwhile failures do not grow the backoff.
-          if (ms !== null) {
-            quietUntil = now() + ms + GRACE_MS;
-            await sleep(Math.round(Math.max(0, ms) * (0.8 + 0.4 * random())), signal);
-          }
+        const n = collect(page.events || []);
+        page = null;
+        // Wait the hint ±20%; meanwhile failures do not grow the backoff.
+        if (!n && ms !== null) {
+          quietUntil = now() + ms + GRACE_MS;
+          await sleep(Math.round(Math.max(0, ms) * (0.8 + 0.4 * random())), signal);
           continue;
         }
-        const arrived = new Set(events.filter(ev => ev && ev.type === 'delivery').flatMap(tagsFor).filter(t => t.startsWith('thread:')));
-        // The resources on this batch's tags: it is acked once they have loaded.
-        const rs = new Set();
-        for (const ev of events) {
-          const tags = tagsFor(ev);
-          for (const r of live) {
-            if (!tags.includes(r.tag) || (r.afterAck && arrived.has(r.tag))) continue;
-            if (!r.ignore.includes(ev.type)) r.mark(ev.type);
-            rs.add(r);
-          }
-        }
-        // A refused or skipped ack leaves these for the next one: an ack
-        // accepts every delivery at or before its cursor.
-        for (const t of arrived) accepting.add(t);
-        skipped = arrived.size > 0;
-        gap = events.every(ev => ev && ev.type === 'receipt') ? RECEIPT_GAP : 0;
-        await resync();
+        if (!batch.size) { pages = 0; continue; }
+        // A backlog is read to its end first, so each view loads once for it.
+        if (n >= FULL && pages < BACKLOG_PAGES) continue;
+        unshown = await show(after);
         if (aborted()) break;
-        const e = unshownError(rs);
-        if (e) { unshown = { cursor: after, rs }; throw e; }
+        if (unshown) throw unshown.error;
         owed = after;
       } catch (e) {
         if (aborted() || e.status === 401 || e.status === 403) break;
-        if (skipped) for (const r of waiting()) r.mark('delivery');
+        if (skipped) loadSkipped();
         skipped = false;
         const oldest = e.status === 409 && e.details && e.details.oldest_cursor;
         if (oldest) {
           first = false;
           after = oldest;
           owed = undefined;
+          forget();
           invalidateAll();
           await resync();
           continue;
@@ -338,10 +390,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (!unshown) setConn('reconnecting');
         // A plain refusal of the ack will not change on retry.
         if (e.status >= 400 && e.status < 500 && e.status !== 429) {
-          if (owed) unshown = { rs: unpaid() };
+          if (owed) unshown = refused();
           owed = undefined;
         }
-        await sleep(retryDelay(backoff, random), signal);
+        await sleep(retryDelay(backoff, random), signal, tab);
         // Inside a restart's grace, failures do not grow the backoff.
         backoff = now() < quietUntil ? BACKOFF_FIRST : Math.min(backoff * 2, BACKOFF_MAX);
       }

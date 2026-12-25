@@ -1115,6 +1115,65 @@ func TestLegacyPendingGETSessionRemoval(t *testing.T) {
 	}
 }
 
+// TestLegacyEvictionSparesOpenStream: a session that only streams makes no
+// call, so it is soon the least recently used one. Minting past the cap drops
+// an idle session instead, and a streaming one only when all of them stream.
+func TestLegacyEvictionSparesOpenStream(t *testing.T) {
+	env := testhub.Start(t)
+	_, sender := env.NewPeer("session", "sender")
+	peer, secret := env.NewPeer("session", "reader")
+	_, own := ownFront(t, env)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ping := func(sid string) int {
+		resp, _ := do(t, own, call{secret: secret, headers: map[string]string{"Mcp-Session-Id": sid}, body: map[string]any{"jsonrpc": "2.0", "id": 3, "method": "ping"}})
+		return resp.StatusCode
+	}
+
+	streaming := legacySession(t, own, secret)
+	legacySubscribe(t, own, secret, streaming, peerURI(peer))
+	stream, frames := getStream(t, ctx, own, secret, streaming)
+	defer stream.Body.Close()
+	// The hint shows that the stream is attached to its session.
+	sendTo(t, env, sender, peer, "before-the-cap")
+	if !hintFor(t, frames, peerURI(peer), 5*time.Second) {
+		t.Fatal("no hint on the open stream")
+	}
+
+	var idle []string
+	for range 64 {
+		env.Now.Advance(time.Second)
+		idle = append(idle, legacySession(t, own, secret))
+	}
+	sendTo(t, env, sender, peer, "past-the-cap")
+	if !hintFor(t, frames, peerURI(peer), 5*time.Second) {
+		t.Fatal("the open stream was evicted")
+	}
+	if got := ping(idle[0]); got != http.StatusNotFound {
+		t.Fatalf("oldest idle session: %d, want 404", got)
+	}
+
+	// Every session streams now, so the cap takes the oldest stream.
+	for _, sid := range idle[1:] {
+		resp, f := getStream(t, ctx, own, secret, sid)
+		defer resp.Body.Close()
+		legacySubscribe(t, own, secret, sid, peerURI(peer))
+		env.Now.Advance(time.Second)
+		growLog(t, env, peer) // not a send: 63 of them pass the hourly thread limit
+		if !hintFor(t, f, peerURI(peer), 5*time.Second) {
+			t.Fatal("no hint on a later stream")
+		}
+	}
+	env.Now.Advance(time.Second)
+	legacySession(t, own, secret)
+	if got := ping(streaming); got != http.StatusNotFound {
+		t.Fatalf("oldest of 64 streaming sessions: %d, want 404", got)
+	}
+	if got := ping(idle[1]); got != http.StatusOK {
+		t.Fatalf("second oldest streaming session: %d, want 200", got)
+	}
+}
+
 func TestLegacyPendingGETRequestCancellation(t *testing.T) {
 	env := testhub.Start(t)
 	_, sender := env.NewPeer("session", "sender")

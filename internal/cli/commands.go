@@ -757,12 +757,15 @@ func (a *app) cmdEnrol(args []string) error {
 			unlock()
 		}
 	}()
-	cfg, err := loadConfig(path)
+	raw, cfg, err := readConfig(path)
 	if err != nil {
 		return err
 	}
 	if _, taken := cfg.Profiles[name]; taken && defaulted {
 		return usageErr(fmt.Sprintf("enrol: profile %q already exists in %s; pass --profile to choose another", name, path))
+	}
+	if err := configWritable(path); err != nil {
+		return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
 	}
 	// Persist the exact target before consuming a one-use invitation. A missing
 	// host identity is a capability limitation; persistence failures on a
@@ -866,12 +869,15 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentHub = claudeIntent.Hub
 		enrolled.EnrollmentCaller = out.PeerID
 	}
-	cfg.Profiles[name] = enrolled
-	if err := saveConfigDurable(path, cfg); err != nil {
+	aside, err := saveEnrolled(path, raw, cfg, name, enrolled)
+	if err != nil {
 		// The secret was issued once and is never printed (PROTOCOL §12, §14
 		// inv. 6): name the peer and how to get a fresh credential instead.
 		fmt.Fprintf(a.stderr, "vecnet: could not durably save %s; %s is enrolled but its secret is not shown. Check the config path; if credentials are unavailable, ask the operator to rotate the secret (vecnet peer rotate %s) and save the new one with --profile %s\n", path, out.PeerID, out.PeerID, name)
 		return err
+	}
+	if aside != "" {
+		a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
 	}
 	// The one-use invitation is safely persisted. Setup may authenticate/read
 	// this config, so release its lock before reconciliation.

@@ -6,6 +6,7 @@ import { answerBody, countdown } from './approvals.js';
 import { avatar, confirmButton, h, idCopy, idText, peerLink } from './dom.js';
 import { ago, when } from './format.js';
 import { deadLetterParts, heldWhy, olderPager, sections, withOlder } from './inbox-model.js';
+import { withoutFences } from './md-model.js';
 import * as presence from './presence.js';
 import { readAllButton } from './read-all.js';
 import * as subs from './subs.js';
@@ -158,13 +159,13 @@ export function mount(root, ctx) {
       onclick: () => answer(a, i),
     }));
     const exp = h('span', { class: 'exp', title: 'expires ' + a.expires_at });
-    const question = a.question || a.text;
+    const text = withoutFences(a.text).trim(), question = a.question || text;
     const el = h('div', { class: 'item apr', 'data-id': a.approval_id },
       avatar(a.requester, ctx),
       h('div', { class: 'main' },
         h('div', { class: 'who' }, peerLink(a.requester, ctx.nameOf(a.requester)), ' ', h('span', { class: 'muted', text: 'asks' })),
         h('div', { class: 'q', text: question }),
-        a.text && a.text !== question ? h('div', { class: 'ex', text: a.text }) : null,
+        text && text !== question ? h('div', { class: 'ex', text }) : null,
         h('div', { class: 'opts' }, buttons), errorLine(a.approval_id)),
       h('div', { class: 'rs' }, exp,
         a.thread_title ? h('a', { class: 'meta tl', 'data-focus': 'thread', href: '#thread/' + a.thread_id, title: a.thread_id, text: a.thread_title }) : h('a', { class: 'meta tl', 'data-focus': 'thread', href: '#thread/' + a.thread_id }, idText(a.thread_id))));
