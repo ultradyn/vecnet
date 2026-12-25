@@ -282,10 +282,9 @@ type app struct {
 	// lostSend is the request of a send that may be stored although no answer
 	// says so. A verified hub follow posts it again unchanged.
 	lostSend *envelope.SendRequest
-	// sentName and sentAs are the profile that connect first gave this command. When
-	// it runs again after a hub move (rerun), it must not act as another peer.
-	sentName         string
-	sentAs           Profile
+	// sent is the profile that this command first used, see sendAs. When the command
+	// runs again after a hub move (rerun), it must not act as another peer.
+	sent             sentProfile
 	rerun            bool
 	prefsCmd         bool // preferences exit codes and JSON errors
 	claudeDeliverCmd bool // claude deliver's private 0/2/3/4/5 exit contract
@@ -503,15 +502,12 @@ func (a *app) connect() (*client, string, cache, error) {
 	if err := a.useStoredHub(name, p); err != nil {
 		return nil, "", cache{}, err
 	}
-	if a.rerun && a.credentialChanged(name, p) {
-		return nil, "", cache{}, errCredentialChanged
-	}
-	if a.sentName == "" {
-		a.sentName, a.sentAs = name, p
-	}
 	// MCP runs TOFU after its additional startup refusals in cmdMCP.
 	if !a.inHook && !a.inMCP {
 		a.ensurePin(name, p)
+	}
+	if err := a.sendAs(name, p); err != nil {
+		return nil, "", cache{}, err
 	}
 	dir, err := cacheDir(a.getenv)
 	if err != nil {

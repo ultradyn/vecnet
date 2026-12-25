@@ -1953,7 +1953,7 @@ These are the `vecnet` CLI's rules (§13.7). Other clients that follow moves MUS
 
 **The pin.** A profile's pin is its `hub_pubkey` in `config.toml`, written by `enrol` from the enrol answer (§2.12) or by an explicit `profile pin`, `repoint` or a verified follow. A profile without one is pinned in a sidecar, `<config dir>/state/pins.json` (directory 0700), keyed by profile name: `{Hub, Pubkey, PinnedAt, How, TofuTriedAt?, LastMove?}`, `How` being `tofu`, `accept`, `rotation` or `follow` (every profile a follow rewrote). A sidecar record counts only while its `Hub` equals the profile's normalised hub. A config pin wins over the sidecar. The CLI never rewrites `config.toml` just to record a pin.
 
-**Trust on first use.** The first non-hook command on an unpinned profile makes one public `GET /v1/hub/identity?challenge=` (2 s budget) and requires `public_url` to equal the profile's normalised hub and the challenge to verify; success records `How: tofu`. A failure records `TofuTriedAt`, is retried after 24 hours, and never blocks the command. `vecnet mcp` pins only after its request-free startup refusals. `vecnet hook` never pins, follows or rewrites anything, so it keeps its time budget.
+**Trust on first use.** The first non-hook command on an unpinned profile makes one public `GET /v1/hub/identity?challenge=` (2 s budget) and requires `public_url` to equal the profile's normalised hub and the challenge to verify; success records `How: tofu`. A failure records `TofuTriedAt`, is retried after 24 hours, and never blocks the command. Nothing is recorded for a hub that the profile has left meanwhile, so the record of a move stays. `vecnet mcp` pins only after its request-free startup refusals. `vecnet hook` never pins, follows or rewrites anything, so it keeps its time budget.
 
 **When the key is checked.**
 - At first use, as above.
@@ -1980,7 +1980,7 @@ A profile on an alias of the hub's `public_url` never follows (check 1 below): r
 Any failure is exit 1 `relocation_unverified` with the reason, unless another vecnet process has made the same move meanwhile. Several commands and watches can meet one move together, and only one of them can make it; the others go on at the new hub without following again. A command or a `watch` takes the move over only when, read together under the pins lock:
 - the profile's `hub` equals the notice's `new_url` and its `secret` is the one it used so far;
 - `LastMove` names that notice (`NoticeID`) with the same `From` and `To`;
-- the sidecar record belongs to that hub, its `Pubkey` is set, and neither the profile's `hub_pubkey` nor a pin known before differs from it;
+- the sidecar record belongs to that hub, its `Pubkey` is set, and neither the profile's `hub_pubkey` nor the pin known before, from the config or the sidecar, differs from it;
 - the notice's `sig` verifies against that `Pubkey`.
 
 A `watch` that finds the profile moved when it reconnects has no notice yet and applies the other conditions. A command that runs again after a move is refused (retry the command) when the profile's credential has changed since its first attempt, so that it never acts as another peer.

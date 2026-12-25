@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,7 +22,7 @@ import (
 )
 
 // movingHubs is a hub that announces its move to a second one, which has the
-// same key. Both answer with empty pages and streams.
+// same key. Both know one peer, a launcher, and answer with empty pages and streams.
 type movingHubs struct {
 	from, to string
 	notice   envelope.HubNotice
@@ -64,7 +65,7 @@ func newMovingHubs(t *testing.T) *movingHubs {
 				if !first {
 					h.served.Add(1)
 				}
-				fmt.Fprint(w, `{"peers":[],"events":[],"notices":[]}`)
+				fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_A","peers":[{"peer_id":"peer_A","kind":"launcher"}],"events":[],"notices":[]}`)
 			}
 		}))
 		t.Cleanup(srv.Close)
@@ -222,6 +223,7 @@ func TestFollowRacedByAnotherSaveCanBeRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The follow has read the pins by the time it asks for the new identity.
+	pinned := pinRecord{Hub: h.from, Pubkey: testIdentityKey(t, "1").Pubkey(), How: "accept"}
 	saves := 0
 	h.verify = func(first bool) {
 		if first {
@@ -229,7 +231,7 @@ func TestFollowRacedByAnotherSaveCanBeRetried(t *testing.T) {
 		}
 		if saves++; saves == 1 {
 			if err := a.updatePins(func(records map[string]pinRecord) error {
-				records["other"] = pinRecord{Hub: "http://elsewhere"}
+				records["p"] = pinned
 				return nil
 			}); err != nil {
 				t.Error(err)
@@ -419,6 +421,13 @@ func TestFollowRefusalStandsWithoutTheSameMove(t *testing.T) {
 			}
 		}
 	}
+	replaceKey := func(t *testing.T, h *movingHubs) {
+		config(t, h, testIdentityKey(t, "1").Pubkey(), other)
+		record(func(r *pinRecord) { r.Pubkey = other })(t, h)
+		if err := testIdentityKey(t, "2").SignNotice(&h.notice); err != nil {
+			t.Error(err)
+		}
+	}
 	for name, change := range map[string]func(*testing.T, *movingHubs){
 		"no move recorded":      record(func(r *pinRecord) { r.LastMove = nil }),
 		"another notice":        record(func(r *pinRecord) { r.LastMove.NoticeID = "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAW" }),
@@ -431,23 +440,20 @@ func TestFollowRefusalStandsWithoutTheSameMove(t *testing.T) {
 			config(t, h, testIdentityKey(t, "1").Pubkey(), other)
 			record(func(r *pinRecord) { r.Pubkey = other })(t, h)
 		},
-		"another pin, in config": func(t *testing.T, h *movingHubs) { config(t, h, testIdentityKey(t, "1").Pubkey(), other) },
-		"another pin, which signed the notice": func(t *testing.T, h *movingHubs) {
-			key := testIdentityKey(t, "2")
-			config(t, h, testIdentityKey(t, "1").Pubkey(), other)
-			record(func(r *pinRecord) { r.Pubkey = other })(t, h)
-			if err := key.SignNotice(&h.notice); err != nil {
-				t.Error(err)
-			}
-		},
-		"another credential":                         func(t *testing.T, h *movingHubs) { config(t, h, `"secret"`, `"another"`) },
-		"another hub":                                func(t *testing.T, h *movingHubs) { config(t, h, h.to, "https://elsewhere.example") },
-		"a notice nobody signed":                     func(t *testing.T, h *movingHubs) { h.notice.Message = "altered" },
-		"a notice that names the profile's hub only": func(t *testing.T, h *movingHubs) { h.notice.Hub = "https://elsewhere.example" },
+		"another pin, in config":                                      func(t *testing.T, h *movingHubs) { config(t, h, testIdentityKey(t, "1").Pubkey(), other) },
+		"another pin, which signed the notice":                        replaceKey,
+		"another pin, which signed the notice, after a first-use pin": replaceKey,
+		"another credential":                                          func(t *testing.T, h *movingHubs) { config(t, h, `"secret"`, `"another"`) },
+		"another hub":                                                 func(t *testing.T, h *movingHubs) { config(t, h, h.to, "https://elsewhere.example") },
+		"a notice nobody signed":                                      func(t *testing.T, h *movingHubs) { h.notice.Message = "altered" },
+		"a notice that names the profile's hub only":                  func(t *testing.T, h *movingHubs) { h.notice.Hub = "https://elsewhere.example" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newMovingHubs(t)
 			h.moved.Store(true)
+			if strings.HasSuffix(name, "first-use pin") {
+				config(t, h, fmt.Sprintf("hub_pubkey = %q\n", testIdentityKey(t, "1").Pubkey()), "") // the command saves the key in pins.json
+			}
 			h.gone = func() { h.follow(t); change(t, h) }
 			code, _, errs := pinRun(h.env, "peers")
 			if code != 1 || !strings.Contains(errs, "relocation_unverified") || h.served.Load() != 0 {
@@ -476,23 +482,57 @@ func TestFollowRefusesReplacedCredential(t *testing.T) {
 	}
 }
 
-// The command reads the config anew when it runs again, after every check.
-func TestFollowRerunKeepsCredential(t *testing.T) {
-	h := newMovingHubs(t)
-	h.moved.Store(true)
-	var errs bytes.Buffer
-	followed := writerFunc(func(p []byte) (int, error) {
-		if bytes.Contains(p, []byte("now uses")) {
-			body := strings.Replace(string(pinRead(t, h.path)), `"secret"`, `"another"`, 1)
-			if err := cliFixtureWriteFile(h.path, []byte(body), 0600); err != nil {
-				t.Error(err)
+// Every command that runs again after a move goes by the same rules, also one that
+// makes its own client.
+func TestFollowRulesHoldForEveryCommand(t *testing.T) {
+	for name, command := range map[string]func(*testing.T) []string{
+		"peers": func(*testing.T) []string { return []string{"peers"} },
+		"codex bind": func(t *testing.T) []string {
+			return []string{"codex", "bind", "--thread", bindT1, "--codex-home", t.TempDir()}
+		},
+		"codex setup": func(t *testing.T) []string {
+			return []string{"codex", "setup", "--thread", bindT1, "--codex-home", t.TempDir(), "--settings", filepath.Join(t.TempDir(), "hooks.json"), "--bin", "vecnet"}
+		},
+		"launcher setup": func(t *testing.T) []string {
+			repo := t.TempDir()
+			for _, args := range [][]string{{"init", "-q", repo}, {"-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"}} {
+				if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+					t.Fatalf("git: %v %s", err, out)
+				}
 			}
-		}
-		return errs.Write(p)
-	})
-	code := Run([]string{"peers"}, strings.NewReader(""), new(bytes.Buffer), followed, h.env)
-	if code != 1 || !strings.Contains(errs.String(), "retry the command") || h.served.Load() != 0 {
-		t.Fatalf("exit %d, %d requests at the new hub: %s", code, h.served.Load(), errs.String())
+			return []string{"launcher", "setup", "--project", "project-one", "--repo", repo, "--base-ref", "HEAD", "--codex-home", t.TempDir()}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := command(t)
+			t.Run("lost race", func(t *testing.T) {
+				h := newMovingHubs(t)
+				h.moved.Store(true)
+				h.gone = func() { h.follow(t) }
+				if code, _, errs := pinRun(h.env, args...); code != 0 || strings.Contains(errs, "relocation_unverified") || h.served.Load() == 0 {
+					t.Fatalf("exit %d, %d requests at the new hub: %s", code, h.served.Load(), errs)
+				}
+			})
+			// The command reads the config anew when it runs again, after every check.
+			t.Run("credential replaced before the rerun", func(t *testing.T) {
+				h := newMovingHubs(t)
+				h.moved.Store(true)
+				var errs bytes.Buffer
+				followed := writerFunc(func(p []byte) (int, error) {
+					if bytes.Contains(p, []byte("now uses")) {
+						body := strings.Replace(string(pinRead(t, h.path)), `"secret"`, `"another"`, 1)
+						if err := cliFixtureWriteFile(h.path, []byte(body), 0600); err != nil {
+							t.Error(err)
+						}
+					}
+					return errs.Write(p)
+				})
+				code := Run(args, strings.NewReader(""), new(bytes.Buffer), followed, h.env)
+				if code != 1 || !strings.Contains(errs.String(), "retry the command") || h.served.Load() != 0 {
+					t.Fatalf("exit %d, %d requests at the new hub: %s", code, h.served.Load(), errs.String())
+				}
+			})
+		})
 	}
 }
 

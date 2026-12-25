@@ -247,16 +247,13 @@ func (a *app) followFailure(err error) (bool, error) {
 	if !ok {
 		return true, &relocationError{Code: "relocation_unverified", Reason: "hub returned an invalid moving notice"}
 	}
-	if a.sentName == "" { // the command does not use connect
-		a.sentName, a.sentAs = name, p
-	}
 	if a.credentialChanged(name, p) {
 		return true, errCredentialChanged
 	}
 	if _, e = a.follow(a.ctx, name, p, n); e != nil {
 		// Of several commands that meet a move together only one can make it.
 		pause := func(d time.Duration) bool { return sleepCtx(a.ctx, d) }
-		if _, moved, _ := a.movedByOther(name, a.sentAs.Secret, a.sentAs.Hub, a.sentAs.HubPubkey, &n, pause); moved {
+		if _, moved, _ := a.movedByOther(name, a.sent.Secret, a.sent.Hub, a.sent.pin, &n, pause); moved {
 			return true, nil
 		}
 	}
@@ -267,7 +264,27 @@ var errCredentialChanged = &relocationError{Code: "relocation_unverified", Reaso
 
 // credentialChanged reports that p is not the credential the command has used.
 func (a *app) credentialChanged(name string, p Profile) bool {
-	return name != a.sentName || p.Secret != a.sentAs.Secret
+	return name != a.sent.name || p.Secret != a.sent.Secret
+}
+
+// sentProfile is a profile as a command first used it, with its name and the hub
+// key that was known then, from the config or from pins.json.
+type sentProfile struct {
+	Profile
+	name, pin string
+}
+
+// sendAs records p, before the first request with its credential, for the rules of
+// a hub move. It refuses p when the command runs again and p is another peer now.
+func (a *app) sendAs(name string, p Profile) error {
+	if a.rerun && a.credentialChanged(name, p) {
+		return errCredentialChanged
+	}
+	if a.sent.name == "" && !a.inHook { // a hook never follows, and has little time
+		pin, _ := a.effectivePin(name, p)
+		a.sent = sentProfile{Profile: p, name: name, pin: pin}
+	}
+	return nil
 }
 
 // movedByOther reports that another vecnet process made a move of the profile
