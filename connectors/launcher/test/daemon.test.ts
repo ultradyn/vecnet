@@ -286,6 +286,19 @@ test('jobs that cannot be reattached end as outcome_unknown before their deadlin
   assert.equal(h.inspect(l => l.job(next.jobId)!.state), 'running');
 });
 
+test('a finished job that an earlier version left running gives its slot back at the start, and its session is settled', async t => {
+  const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } }), { jobId } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  await h.daemon.stop();
+  h.inspect(l => l.updateJob(jobId, { state: 'running', terminal: 'cancelled', endedAt: h.clock.now() }));
+  await h.restart();
+  assert.equal(h.inspect(l => l.counts().open), 0);
+  await launched(h);
+  await tick(h); await until(() => h.backend.sessions()[0].settles === 1, 'the settled session'); await settle();
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+  h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.reattachPending], ['ended', false]); });
+});
+
 test('an unattached job also ends in time when its reattach hangs, and at once when the launcher starts within the margin', async t => {
   const h = await harness(t);
   const { jobId } = await launched(h);

@@ -127,9 +127,9 @@ test('unknown sender: the directory refreshes once, then a just-created bot laun
     directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
     directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
     directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
-    directoryEntry({ peer_id: NEW_BOT, name: 'new bot', kind: 'pagchat-bot', created_by: 'prn_01JD3Q2K8M4N6P8R0T2V4X6Z8A' }),
+    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'pagchat-bot', created_by: 'prn_01JD3Q2K8M4N6P8R0T2V4X6Z8A' }),
   ]);
-  const d = launch(h.clock.now()); d.message.sender = NEW_BOT;
+  const d = launch(h.clock.now()); d.message.sender = bot;
   const jobId = d.message.metadata['vecnet.job_id'] as string;
   await h.push('delivery', d);
   await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'bot launch running');
@@ -142,14 +142,14 @@ test('unknown sender: the directory refreshes once, then a just-created bot laun
 
 const NEW_BOT = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8F';
 /** A launch from a peer that the launcher's directory does not hold yet, although the hub does. */
-function newBotLaunch(h: Harness) {
+function newBotLaunch(h: Harness, bot = NEW_BOT) {
   h.hub.setPeers([
     directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
     directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
     directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
-    directoryEntry({ peer_id: NEW_BOT, name: 'new bot', kind: 'session' }),
+    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'session' }),
   ]);
-  const d = launch(h.clock.now()); d.message.sender = NEW_BOT;
+  const d = launch(h.clock.now()); d.message.sender = bot;
   return { d, jobId: d.message.metadata['vecnet.job_id'] as string };
 }
 
@@ -204,6 +204,46 @@ test('a directory read refused for good, or a Retry-After beyond ten minutes, is
     assert.equal((h.statuses(jobId)[0].output as { error: string }).error, 'directory_unavailable');
   }
   assert.equal(h.launches(), 0);
+});
+
+test('a launch cancelled while it waits for the directory, on a backend that starts at once, frees its slot and is settled once', async t => {
+  const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } });
+  // The cancel meets the attach only at one point of the launch: let it take one more microtask each time.
+  let turns = 0;
+  const start = h.backend.launch.bind(h.backend);
+  h.backend.launch = async (...args) => { const handle = await start(...args); for (let n = 0; n < turns; n++) await Promise.resolve(); return handle; };
+  for (; turns < 5; turns++) {
+    const { d, jobId } = newBotLaunch(h, NEW_BOT.slice(0, -2) + '01234'[turns] + 'G'), at = `with ${turns} microtasks`;
+    h.hub.failNext('/v1/peers', 503);
+    await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory' && e.meta!.jobId === jobId), 'the wait');
+    const cancel = message(d.message.thread_id, d.message.sender, 'cancelled');
+    cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
+    await h.push('delivery', cancel);
+    h.clock.advance(1000);
+    await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), `the cancel ${at}`); await settle(20);
+    h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false], at); assert.equal(l.counts().open, 0, at); });
+    assert.deepEqual(h.backend.sessions().filter(s => s.spec.jobId === jobId).map(s => [s.state.kind, s.settles]), [['ended', 1]], at);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state).filter(s => s !== 'running'), ['accepted', 'cancelled'], at);
+  }
+  await launched(h);
+});
+
+test('a follow-up that the launcher could not record as sent goes out by itself, once', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first');
+  await until(() => h.replies(thread).length === 1, 'first turn reply');
+  const heal = failWrites(h, 'UPDATE ON inputs', "json_extract(NEW.data, '$.state') = 'sending'");
+  const d = message(thread, REQUESTER, 'please continue');
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'input kept after a failed send'), 'the kept input');
+  heal();
+  await until(() => { h.clock.advance(1000); return h.inspect(l => l.inputs(jobId, ['sent']).length === 1); }, 'the input to be sent');
+  h.backend.finishTurn(jobId, 'answered');
+  await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+  assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  assert.equal(h.backend.sessions()[0].sent.length, 1);
 });
 
 test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {

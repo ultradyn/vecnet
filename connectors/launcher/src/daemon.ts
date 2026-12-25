@@ -19,7 +19,7 @@ import { createIdleClock } from './idle.ts';
 import type { IdleInput } from './idle.ts';
 import { createIngress } from './ingress.ts';
 import { createJobReporter } from './jobs.ts';
-import { clearPending, startLaunch } from './launch.ts';
+import { clearPending, markPending, settleUnattached, startLaunch } from './launch.ts';
 import type { LaunchDeps } from './launch.ts';
 import { openLedger } from './ledger.ts';
 import type { JobRow } from './ledger.ts';
@@ -346,6 +346,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     }
     function attach(jobId: string, handle: SessionHandle) {
       const lane = laneFor(jobId);
+      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle');
       if (!lane || attached.has(jobId)) return;
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
@@ -448,7 +449,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // reattach is never mistaken for one of them.
     for (const job of ledger.openJobs()) {
       try { bridge.abandonAll(job.jobId, 'restart'); } catch { log.warn('parent rows not abandoned', { jobId: job.jobId }); }
-      laneFor(job.jobId);
+      // An earlier version could reopen a finished job, which then held its
+      // slot for good. Its session may still run: retryPending settles it.
+      if (job.terminal !== null) ledger.tx(() => { markPending(job.jobId, launchDeps); ledger.updateJob(job.jobId, { state: 'ended' }); });
+      else laneFor(job.jobId);
     }
     for (const r of await reattachAll(launchDeps)) outcome(r);
     endUnattached();

@@ -827,3 +827,39 @@ test('without idle.wrapup_turn an idle settle settles at once; the deadline neve
   const s=await setup(t);await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,0);assert.deepEqual(s.calls,['settle:wrapup']);
   const d=await setup(t,{input:{idle:{wrapup_turn:true}}});await d.lane.settle('wrapup','deadline');assert.equal(d.sends.length,0);assert.deepEqual(d.calls,['settle:wrapup']);
 });
+
+for (const [kind, times] of [['idle', 1], ['idle', 3], ['turn_running', 1], ['turn_running', 3]] as const) {
+  test(`an input whose batch could not be recorded ${times === 1 ? 'once' : 'three times'} (session ${kind}) is sent by the lane itself, and gets one receipt`, async t => {
+    const s = await setup(t, { kind }), d = s.message('follow-up'), mark = s.ledger.markInputs;
+    let left: number = times; const failedAt: number[] = [];
+    s.ledger.markInputs = (ids, patch) => { if (patch.state === 'sending' && left > 0) { left--; failedAt.push(s.clock.now()); throw new Error('disk full'); } mark(ids, patch); };
+    await assert.rejects(s.lane.handleMessage(d));
+    assert.deepEqual(s.ledger.inputs(s.job.jobId, ['buffered']).map(r => r.deliveryId), [d.delivery_id]); assert.equal(s.sends.length, 0);
+    for (let n = 0; n < 20; n++) { s.clock.advance(500); await tick(); }
+    assert.deepEqual(failedAt.map(at => at - 100), [0, 1000, 3000].slice(0, times), 'each wait is twice as long');
+    assert.deepEqual(s.sends.map(b => [b.mode, b.input.items.map(i => i.deliveryId)]), [[kind === 'idle' ? 'start' : 'steer', [d.delivery_id]]]);
+    assert.equal(s.receipts().length, 0);
+    await s.emit(finished('answered')); s.clock.advance(120_000); await tick();
+    assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+    assert.equal(s.sends.length, 1); assert.equal(s.replies().length, 1);
+  });
+}
+
+test('a cancel ahead of the attach in the queue: the job stays ended, and the late handle is settled once', async t => {
+  const s = await setup(t, { attach: false }), cancelled = s.lane.cancel('req');
+  s.lane.attach(s.handle); await cancelled; await tick();
+  assert.deepEqual(s.calls, ['settle:cancel']);
+  const job = s.ledger.job(s.job.jobId)!;
+  assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false]);
+  assert.equal(s.ledger.counts().open, 0); assert.equal(s.ended(), 1);
+  assert.deepEqual(s.statuses().map(r => r.state), ['cancelled']);
+});
+
+test('a late handle that cannot be settled stays marked, so that the retries settle it', async t => {
+  const s = await setup(t, { attach: false }), cancelled = s.lane.cancel('req');
+  s.handle.settle = async () => { throw new Error('offline'); };
+  s.lane.attach(s.handle); await cancelled; await tick();
+  const job = s.ledger.job(s.job.jobId)!;
+  assert.deepEqual([job.state, job.reattachPending], ['ended', true]); assert.equal(s.ledger.counts().open, 0);
+  assert.ok(s.log.entries.some(e => e.msg === 'late session cleanup unavailable' && e.meta!.jobId === s.job.jobId));
+});

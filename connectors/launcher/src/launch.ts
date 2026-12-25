@@ -15,7 +15,7 @@ export interface LaunchDeps {
 }
 
 interface Pending { since: number; nextAt: number; noted: boolean }
-export function markPending(jobId: string, deps: LaunchDeps): void {
+export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): void {
   deps.ledger.tx(() => {
     const store = deps.ledger.kv('reattach');
     const old = store.get(jobId);
@@ -25,7 +25,7 @@ export function markPending(jobId: string, deps: LaunchDeps): void {
     deps.ledger.updateJob(jobId,{reattachPending:true});
   });
 }
-export function clearPending(jobId: string, deps: LaunchDeps): void {
+export function clearPending(jobId: string, deps: Pick<LaunchDeps, 'ledger'>): void {
   deps.ledger.kv('reattach').delete(jobId);
   deps.ledger.updateJob(jobId,{reattachPending:false});
 }
@@ -87,7 +87,7 @@ export function recordRunning(job: JobRow, handle: SessionHandle, deps: LaunchDe
   });
 }
 
-export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: LaunchDeps): Promise<void> {
+export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'log'>): Promise<void> {
   try {
     await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost');
     clearPending(job.jobId,deps);
@@ -96,6 +96,11 @@ export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps:
     // stays out of capacity while retryPending finishes its backend cleanup.
     deps.log.warn('late session cleanup unavailable',{backend:job.backend,jobId:job.jobId});
   }
+}
+/** Settles a session that was recorded for its job, but whose job ended before the lane took it. */
+export async function settleUnattached(jobId: string, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'clock' | 'log'>): Promise<void> {
+  markPending(jobId,deps); // First, so that retryPending repeats a settle that fails.
+  await settleLateHandle(deps.ledger.job(jobId)!,handle,deps);
 }
 
 // A failure fence is durable and distinct from a crash before recording the ref.
