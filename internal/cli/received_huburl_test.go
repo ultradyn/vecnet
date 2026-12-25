@@ -147,7 +147,7 @@ func TestReceivedEventPagesBeforeEffects(t *testing.T) {
 							events[0], events[1] = events[1], events[0]
 						}
 						var acks, receipts atomic.Int32
-						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 							switch r.URL.Path {
 							case "/v1/events":
 								if after := r.URL.Query().Get("after"); after != "" && after != "HELD_CURSOR" {

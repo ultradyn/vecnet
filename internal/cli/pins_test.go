@@ -241,7 +241,7 @@ func TestVerifyHubChecks(t *testing.T) {
 	var redirected atomic.Int32
 	target := receivedDestination(t, &redirected)
 	defer target.Close()
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
+	relay := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
 	defer relay.Close()
 	if _, _, e := verifyHub(ctx, relay.URL, k.Pubkey(), false); e == nil || redirected.Load() != 0 {
 		t.Fatalf("followed identity redirect: %v %d", e, redirected.Load())
