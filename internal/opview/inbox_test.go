@@ -434,7 +434,8 @@ func TestMarkThreadReadThrough(t *testing.T) {
 }
 
 // A reaction that woke the operator has a delivery and is in no log, so a mark
-// bounds it by the newest delivery that the inbox listed.
+// bounds it by the newest delivery that the inbox listed, also when the log has
+// gone past it.
 func TestMarkThreadReadUnlisted(t *testing.T) {
 	env := testhub.Start(t)
 	_, secret := env.NewPeer("session", "Sender")
@@ -452,27 +453,38 @@ func TestMarkThreadReadUnlisted(t *testing.T) {
 		return sent
 	}
 	delivery := func(r hub.SendResponse) string { return r.Deliveries[0].DeliveryID }
-	seen, plain, late := react("seen"), next("plain"), react("late")
-	for _, tc := range []struct {
-		name string
-		q    opapi.ReadThreadQuery
-		left []string
-	}{
-		{"the log only", opapi.ReadThreadQuery{Through: first.MessageID}, []string{delivery(late), delivery(plain), delivery(seen)}},
-		{"what the inbox listed", opapi.ReadThreadQuery{Through: first.MessageID, UnlistedThrough: delivery(plain)}, []string{delivery(late), delivery(plain)}},
-		{"no log", opapi.ReadThreadQuery{UnlistedThrough: delivery(late)}, []string{delivery(plain)}},
-	} {
-		if _, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), first.ThreadID, tc.q); err != nil {
-			t.Fatal(err)
+	mark := func(query string) string {
+		t.Helper()
+		resp, raw := env.Do(env.OperatorSecret, "POST", "/v1/admin/threads/"+first.ThreadID+"/read?"+query, nil)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s = %d %s", query, resp.StatusCode, raw)
 		}
+		return strings.TrimSpace(string(raw))
+	}
+	seen, missed, plain, late, last := react("seen"), react("missed"), next("plain"), react("late"), next("last")
+	for _, tc := range []struct {
+		name, query string
+		left        []string
+	}{
+		{"the log only", "through=" + first.MessageID, []string{delivery(last), delivery(late), delivery(plain), delivery(missed), delivery(seen)}},
+		{"what the inbox listed", "through=" + first.MessageID + "&unlisted_through=" + delivery(seen), []string{delivery(last), delivery(late), delivery(plain), delivery(missed)}},
+		{"a log past a reaction", "through=" + plain.MessageID, []string{delivery(last), delivery(late), delivery(missed)}},
+		{"a log past what the inbox listed", "through=" + plain.MessageID + "&unlisted_through=" + delivery(seen), []string{delivery(last), delivery(late), delivery(missed)}},
+		{"no log", "unlisted_through=" + delivery(last), []string{delivery(last)}},
+	} {
+		mark(tc.query)
 		if got := deliveryIDs(inbox(t, env, opapi.InboxQuery{UnreadOnly: true}).Deliveries); !reflect.DeepEqual(got, tc.left) {
 			t.Fatalf("%s: unread %v, want %v", tc.name, got, tc.left)
 		}
 	}
-	threadExecFixture(t, env, `UPDATE messages SET history_expired_at=created_at WHERE msg_id=?`, plain.MessageID)
-	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), first.ThreadID, opapi.ReadThreadQuery{UnlistedThrough: delivery(plain)})
-	if err != nil || got.Marked != 1 {
-		t.Fatalf("one that history has expired: %+v, %v", got, err)
+	threadExecFixture(t, env, `UPDATE messages SET history_expired_at=created_at WHERE msg_id=?`, last.MessageID)
+	if got := mark("unlisted_through=" + delivery(last)); got != `{"marked":1}` {
+		t.Fatalf("one that history has expired: %s", got)
+	}
+	// A client that sends no bound, as up to v0.2.8, reads a reaction too.
+	react("again")
+	if got := mark(""); got != `{"marked":1}` {
+		t.Fatalf("without a bound: %s", got)
 	}
 }
 

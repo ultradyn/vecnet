@@ -359,7 +359,9 @@ func (r *Reader) MarkThreadRead(ctx context.Context, c auth.Caller, thrID string
 				return out, err
 			}
 		}
-		query += ` AND EXISTS (SELECT 1 FROM messages m WHERE m.msg_id = deliveries.msg_id AND (m.seq <= ?
+		// The log goes past a reaction without listing it, so a newer message
+		// that was shown does not say that the reaction was.
+		query += ` AND EXISTS (SELECT 1 FROM messages m WHERE m.msg_id = deliveries.msg_id AND (m.kind != 'reaction' AND m.seq <= ?
   OR (m.kind = 'reaction' OR m.history_expired_at IS NOT NULL) AND deliveries.dly_id <= ?))`
 		args = append(args, seq, q.UnlistedThrough)
 	}
