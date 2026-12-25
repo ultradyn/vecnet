@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"testing"
@@ -123,6 +124,57 @@ func TestCanceledRequestIsNotANetworkError(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Ctrl-C ends a preferences request the same way before and inside the answer.
+func TestPrefsInterruptedRequest(t *testing.T) {
+	for _, inBody := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in body=%v", inBody), func(t *testing.T) {
+			_, env := pinTestEnv(t, "[profiles.p]\nhub=\"https://hub.example\"\nsecret=\"vn_operator_synthetic\"\nhub_pubkey=\"ed25519:test\"\n")
+			synctest.Test(t, func(t *testing.T) {
+				stalledHub(t, inBody)
+				ctx, cancel := context.WithCancel(t.Context())
+				var stdout, stderr bytes.Buffer
+				done := make(chan int, 1)
+				go func() {
+					done <- RunContext(ctx, []string{"--json", "prefs", "list"}, strings.NewReader(""), &stdout, &stderr, env)
+				}()
+				synctest.Wait() // the hub has stalled
+				cancel()
+				code := <-done
+				var got struct {
+					Error struct{ Code, Message string } `json:"error"`
+				}
+				if err := json.Unmarshal(stdout.Bytes(), &got); err != nil || code != exitUsage || got.Error.Code != "interrupted" || got.Error.Message != "interrupted" {
+					t.Fatalf("exit %d %q (%v), want %d and code interrupted", code, stdout.String(), err, exitUsage)
+				}
+			})
+		})
+	}
+}
+
+// A send that used up its deadline is not repeated, and may be stored.
+func TestSendDeadlineGivesTheKey(t *testing.T) {
+	for _, written := range []bool{false, true} {
+		t.Run(fmt.Sprintf("written=%v", written), func(t *testing.T) {
+			_, env := pinTestEnv(t, "[profiles.p]\nhub=\"https://hub.example\"\nsecret=\"vn_peer_synthetic\"\nhub_pubkey=\"ed25519:test\"\n")
+			synctest.Test(t, func(t *testing.T) {
+				calls := stalledHub(t, false)
+				stalled := http.DefaultTransport
+				http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if trace := httptrace.ContextClientTrace(r.Context()); written && trace != nil {
+						trace.WroteHeaders()
+					}
+					return stalled.RoundTrip(r)
+				})
+				var stdout, stderr bytes.Buffer
+				code := RunContext(t.Context(), []string{"send", "peer_00000000000000000000000002", "text", "--hold", "--idempotency-key", "my-key"}, strings.NewReader(""), &stdout, &stderr, env)
+				if code != exitNetwork || len(*calls) != 1 || strings.Contains(stderr.String(), "--idempotency-key 'my-key'") != written {
+					t.Fatalf("exit %d after %v: %q", code, *calls, stderr.String())
+				}
+			})
+		})
 	}
 }
 

@@ -611,7 +611,8 @@ func (st *Store) Pause(ctx context.Context, id string) error {
 }
 
 // Resume clears paused_reason and any backoff, the operator's nudge;
-// ErrNotFound when id has no row.
+// ErrNotFound when id has no row. Audited, with the pause it lifted, unless
+// there was nothing to clear.
 func (st *Store) Resume(ctx context.Context, id string) error {
 	var notify []string
 	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
@@ -643,7 +644,17 @@ func (st *Store) Resume(ctx context.Context, id string) error {
 		if err := clearBackoff(ctx, tx, id); err != nil {
 			return err
 		}
-		if st.hub != nil && (paused.Valid || attempts != 0 || next.Valid || pending) {
+		if !paused.Valid && attempts == 0 && !next.Valid && !pending {
+			return nil
+		}
+		var detail map[string]any
+		if paused.Valid {
+			detail = map[string]any{"reason": paused.String}
+		}
+		if err := audit.Record(ctx, tx, "operator", "subscription_resume", []string{id}, detail); err != nil {
+			return err
+		}
+		if st.hub != nil {
 			notify, err = st.hub.NoteOperatorSubscription(ctx, tx)
 			return err
 		}
@@ -797,7 +808,7 @@ func (st *Store) pause(ctx context.Context, id, reason string, now time.Time) er
 type outboxRow struct {
 	eventID  string
 	seq      int64
-	body     string
+	body     string // pending leaves it empty; see Store.body
 	attempts int
 	next     *string
 	parked   bool // read while its delivery was held; waits for the release
@@ -854,10 +865,11 @@ func (st *Store) skipPurged(ctx context.Context, id string, from, oldest eventlo
 
 // pending returns up to limit unsettled rows of sub, oldest first. A row whose
 // delivery is still held is not due and takes no place in the batch, so held
-// rows cannot starve the rest however many there are.
+// rows cannot starve the rest however many there are. It leaves the bodies out:
+// a drain waiting for its callback would hold the whole batch in memory.
 func (st *Store) pending(ctx context.Context, id string, limit int) ([]outboxRow, error) {
 	rows, err := st.DB.QueryContext(ctx,
-		`SELECT event_id, seq, body, attempts, next_attempt_at, parked FROM event_outbox o
+		`SELECT event_id, seq, attempts, next_attempt_at, parked FROM event_outbox o
 		 WHERE sub_id = ? AND done_at IS NULL
 		   AND NOT (parked = 1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.dly_id = o.event_id AND d.held = 1))
 		 ORDER BY seq LIMIT ?`, id, limit)
@@ -868,7 +880,7 @@ func (st *Store) pending(ctx context.Context, id string, limit int) ([]outboxRow
 	var out []outboxRow
 	for rows.Next() {
 		var r outboxRow
-		if err := rows.Scan(&r.eventID, &r.seq, &r.body, &r.attempts, &r.next, &r.parked); err != nil {
+		if err := rows.Scan(&r.eventID, &r.seq, &r.attempts, &r.next, &r.parked); err != nil {
 			return nil, fmt.Errorf("events: pending: %w", err)
 		}
 		out = append(out, r)
@@ -877,6 +889,19 @@ func (st *Store) pending(ctx context.Context, id string, limit int) ([]outboxRow
 		return nil, fmt.Errorf("events: pending: %w", err)
 	}
 	return out, nil
+}
+
+// body returns what an unsettled row sends; open is false when there is no such
+// row any more.
+func (st *Store) body(ctx context.Context, id, eventID string) (body string, open bool, err error) {
+	err = st.DB.QueryRowContext(ctx, `SELECT body FROM event_outbox WHERE sub_id = ? AND event_id = ? AND done_at IS NULL`, id, eventID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("events: outbox body: %w", err)
+	}
+	return body, true, nil
 }
 
 // settle closes a row (terminal "" for a delivery) and records the response.

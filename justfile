@@ -39,7 +39,7 @@ run *ARGS:
 
 # Check built binaries carry no x86 ISA-needed stamp (must print 0 for each; see docs/DEPLOY.md)
 isa-check: build
-    for b in bin/vecnet-hub bin/vecnet; do n=$(readelf -n "$b" | grep -c 'x86 ISA needed' || true); echo "$b: $n"; [ "$n" = 0 ]; done
+    for b in bin/vecnet-hub bin/vecnet; do notes=$(readelf -n "$b"); n=$(grep -c 'x86 ISA needed' <<<"$notes" || true); echo "$b: $n"; [ "$n" = 0 ]; done
 
 # Initialise a local dev hub's operator in .data/ (prints the secret once)
 hub-init NAME="Max":
@@ -185,14 +185,17 @@ ln-typecheck:
     command -v pnpm >/dev/null 2>&1 || manager=(corepack pnpm)
     GOMAXPROCS=2 build2 "${manager[@]}" exec tsc -p tsconfig.json
 
-# launcher + hub-client: unit tests; pass files to narrow
-ln-test *ARGS:
+# launcher + hub-client: unit tests against this checkout's vecnet; pass files to narrow
+ln-test *ARGS: build
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
     files=({{ARGS}})
     [ ${#files[@]} -gt 0 ] || files=(connectors/hub-client/test/*.test.ts connectors/launcher/test/*.test.ts connectors/launcher/test/backends/*.test.ts)
-    build2 node --disable-warning=ExperimentalWarning --test --test-concurrency=2 "${files[@]}"
+    # Without VECNET_BIN the tests run whichever vecnet is on PATH.
+    bin={{quote(justfile_directory() / "bin/vecnet")}}
+    [ "${VECNET_BIN:-$bin}" = "$bin" ] || echo "ln-test: ignoring VECNET_BIN=$VECNET_BIN; testing $bin" >&2
+    VECNET_BIN="$bin" build2 node --disable-warning=ExperimentalWarning --test --test-concurrency=2 "${files[@]}"
 
 ln-check: ln-typecheck ln-test
 

@@ -272,8 +272,8 @@ func (h *Hub) DotLinkLive(ctx context.Context, code string) (bool, error) {
 	}
 	var live bool
 	err := h.DB.QueryRowContext(ctx,
-		`SELECT used_at IS NULL AND expires_at > ? FROM dot_links WHERE code_hash = ?`,
-		h.nowStr(), auth.HashSecret(code)).Scan(&live)
+		`SELECT used_at IS NULL AND expires_at > ? AND expires_at > ? FROM dot_links WHERE code_hash = ?`,
+		h.nowStr(), h.linkGuard.cancelledTo(), auth.HashSecret(code)).Scan(&live)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -302,7 +302,7 @@ func (h *Hub) ConsumeDotLinkTx(ctx context.Context, tx *sql.Tx, code string) (st
 		return "", fmt.Errorf("hub: find link code: %w", err)
 	}
 	exp, err := envelope.ParseTime(expires)
-	if err != nil || used.Valid || !h.Now().Before(exp) {
+	if err != nil || used.Valid || !h.Now().Before(exp) || expires <= h.linkGuard.cancelledTo() {
 		return "", ErrDotLink
 	}
 	_, kind, disabled, err := peerRow(ctx, tx, peerID)

@@ -2,7 +2,8 @@
 # just bb [NAME=VALUE...] <command...>
 # Sync this worktree to a build box, run the command there with output
 # streamed, pull back SHOTS_DIR and any source files the command wrote, and
-# exit with the command's status. See docs/BUILDBOX.md.
+# exit with the command's status, or 74 when it succeeded but its files could
+# not be pulled back. See docs/BUILDBOX.md.
 set -euo pipefail
 
 PROJECT=vecnet4
@@ -147,6 +148,12 @@ fi
 if [[ ${BB_PULLBACK:-1} == 1 ]] && ((rc != 255)); then
   declare -a changed=() take=()
   mapfile -d '' -t changed < <(ssh "${ssh_opts[@]}" "$host" "cat '$RL/changed.list' 2>/dev/null" </dev/null)
+  # bash sets $! for the process substitution, so the read's own status is here.
+  if ! wait "$!"; then
+    changed=() # a dropped link can leave half a list
+    say "could not read the list of files the command wrote; nothing pulled back"
+    ((rc)) || rc=74
+  fi
   for p in "${changed[@]}"; do
     [[ -n $p && $p != /* && $p != *..* ]] || continue
     cur=$(cd "$ROOT" && stat --printf '%s %.9Y' -- "$p" 2>/dev/null || true)
@@ -160,7 +167,7 @@ if [[ ${BB_PULLBACK:-1} == 1 ]] && ((rc != 255)); then
   if ((${#take[@]})); then
     printf '%s\0' "${take[@]}" | rsync -rlt --checksum --from0 --files-from=- -e "ssh ${ssh_opts[*]}" "$host:$RL/src/" "$ROOT/" \
       && say "pulled back ${#take[@]} file(s) the command wrote: ${take[*]:0:8}$( ((${#take[@]} > 8)) && echo ' ...')" \
-      || say "pull-back failed"
+      || { say "pull-back failed; the files are still in $host:$RL/src"; ((rc)) || rc=74; }
   fi
 fi
 

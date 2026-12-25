@@ -161,10 +161,10 @@ func (a *app) cmdSource(args []string) error {
 			}
 			allowed := "*"
 			if len(s.EventAllow) > 0 {
-				allowed = flatten(strings.Join(s.EventAllow, ","))
+				allowed = displayText(strings.Join(s.EventAllow, ","))
 			}
 			fmt.Fprintf(a.stdout, "%s %s %s target=%s events=%s priority=%s disabled=%t\n",
-				s.SourceID, s.Kind, flatten(s.Name), s.Target, allowed, s.Priority, s.Disabled)
+				s.SourceID, s.Kind, displayText(s.Name), s.Target, allowed, s.Priority, s.Disabled)
 		}
 		return nil
 	}
@@ -201,19 +201,19 @@ func (a *app) cmdSubscriptions(args []string) error {
 			}
 			expires, paused, refreshed, status := "-", "-", "-", "-"
 			if s.ExpiresAt != nil {
-				expires = flatten(*s.ExpiresAt)
+				expires = displayText(*s.ExpiresAt)
 			}
 			if s.LastRefresh != nil {
-				refreshed = flatten(*s.LastRefresh)
+				refreshed = displayText(*s.LastRefresh)
 			}
 			if s.PausedReason != nil {
-				paused = flatten(*s.PausedReason)
+				paused = displayText(*s.PausedReason)
 			}
 			if s.LastStatus != nil {
 				status = strconv.Itoa(*s.LastStatus)
 			}
 			fmt.Fprintf(a.stdout, "%s %s %s cursor=%s expires=%s paused=%s last_refresh=%s last_status=%s\n",
-				s.SubID, s.PeerID, flatten(s.Host), s.Cursor, expires, paused, refreshed, status)
+				s.SubID, s.PeerID, displayText(s.Host), s.Cursor, expires, paused, refreshed, status)
 		}
 		return nil
 	case len(o.pos) == 2 && o.pos[0] == "pause":

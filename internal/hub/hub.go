@@ -180,6 +180,8 @@ type Hub struct {
 
 	linkGuard linkGuard // refused link codes (DotLinkFailed)
 
+	avatarFetches avatarFetches // self-service avatar URL fetches (SetAvatarURL)
+
 	reachMu        sync.Mutex           // guards the four fields below; never held across a database call
 	streams        map[string]int       // peer → open SSE streams
 	reachUnwritten map[string]reachMark // peer → newest observation not yet written
@@ -274,6 +276,7 @@ func New(db *store.DB, cfg Config, now func() time.Time) (*Hub, error) {
 	h := &Hub{DB: db, Log: log, Blobs: blobs, Auth: &auth.Resolver{DB: db, Now: now}, Cfg: cfg, Now: now,
 		streams: map[string]int{}, notifyBusy: map[string]int{}, notifyStop: make(chan struct{})}
 	h.notifyCtx, h.notifyCancel = context.WithCancel(context.Background())
+	h.linkGuard.writeCtx, h.linkGuard.writeStop = context.WithCancel(context.Background())
 	if err := h.loadIdentity(context.Background()); err != nil {
 		return nil, err
 	}
