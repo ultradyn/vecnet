@@ -731,6 +731,27 @@ for (const how of ['settle', 'settleOwned'] as const) {
   });
 }
 
+for (const how of ['settle', 'settleOwned'] as const) for (const result of ['ends', 'fails'] as const) {
+  test(`launch instructions whose lookup ends while the archive request of a ${how} is on its way ${result === 'ends' ? 'are not sent' : 'are sent once when the request fails'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), backend = await f.create();
+    f.daemon.failNext('turn/start', 'drop'); await assert.rejects(backend.launch(f.spec(), f.hooks));
+    const restarted = await f.create(), ref = await restarted.findByTag(f.spec().tag); assert.ok(ref);
+    const attached = await restarted.reattach(ref, f.hooks); if (attached.found === 'none') throw new Error('missing thread');
+    const end = async () => { if (how === 'settle') await attached.handle.settle('cancel'); else await restarted.settleOwned!(ref, 'cancel'); };
+    const read = f.daemon.holdNextResponse('thread/read'), archive = f.daemon.holdNextResponse('thread/archive');
+    if (result === 'fails') f.daemon.failNext('thread/archive', { code: -32603, message: 'cannot archive' });
+    const next = attached.handle.turns()[Symbol.asyncIterator]().next(); await read.received;
+    const ending = end().then(() => 'ended', error => error.message); await archive.received;
+    read.release(); await settle(); assert.equal(f.methods('turn/start').length, 1);
+    archive.release(); assert.equal(await ending, result === 'ends' ? 'ended' : 'cannot archive');
+    if (result === 'fails') {
+      const thread = f.daemon.threads.get(ref.id)!; await until(() => thread.turns.length === 1, 'the prompt');
+      f.daemon.complete(thread.turns[0].id, [final('started')]); assert.deepEqual(texts([(await next).value!]), ['started']); await end();
+    } else assert.deepEqual(await next, { done: true, value: undefined });
+    assert.equal(f.methods('turn/start').length, result === 'ends' ? 1 : 2); assert.equal(f.owned().settled, true);
+  });
+}
+
 test('a launch goes on when the connection drops right behind the thread/start reply', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   f.daemon.nextResponse('thread/start', result => { setImmediate(() => f.daemon.disconnect()); return result; });

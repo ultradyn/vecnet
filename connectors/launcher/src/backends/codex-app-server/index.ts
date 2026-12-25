@@ -69,6 +69,14 @@ export default definePlugin<CodexConfig>({
     const handles = new Map<string, NativeSession>();
     /** Inputs that the current connection carried and that got no usable answer. */
     const unanswered = new Set<string>();
+    /** Threads that a settle is ending. A launch prompt waits for the outcome:
+     * it must not go out behind thread/archive. */
+    const ending = new Map<string, Promise<unknown>>();
+    async function whileEnding(id: string, run: () => Promise<void>): Promise<void> {
+      const work = run(), done = Promise.allSettled([ending.get(id), work]).then(() => { if (ending.get(id) === done) ending.delete(id); });
+      ending.set(id, done);
+      return work;
+    }
     const owned = (): Owned[] => ctx.store.keys('session:').map(k => JSON.parse(ctx.store.get(k)!) as Owned);
     const save = (o: Owned) => ctx.store.set('session:' + o.tag, JSON.stringify(o));
     async function rpc(): Promise<CodexRpc> {
@@ -422,6 +430,7 @@ export default definePlugin<CodexConfig>({
         if (!this.o.initialSending) await this.ensure();
         else if (await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
+        while (ending.has(this.ref.id)) await ending.get(this.ref.id);
         if (this.o.settled || this.closed.signal.aborted) return;
         this.o.initialSending = true; save(this.o);
         const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
@@ -530,13 +539,13 @@ export default definePlugin<CodexConfig>({
       }
       async park() { await this.ensure(); await call('thread/unsubscribe', { threadId: this.ref.id }); this.subscribedTo = undefined; this.o.parked = true; save(this.o); this.current = { kind: 'parked', since: ctx.now().toISOString() }; }
       async settle(_mode: string) {
-        if (!this.o.settled) {
+        if (!this.o.settled) await whileEnding(this.ref.id, async () => {
           await this.interrupt('settle');
           await call('thread/archive', { threadId: this.ref.id });
           this.o.settled = true; this.o.phase = 'settled'; save(this.o);
           for (const c of this.pending.values()) c.abort();
           this.close(); this.current = { kind: 'ended', reason: 'settled', resumable: false };
-        }
+        });
         let headSha: string | undefined;
         try { headSha = await git(['-C', this.o.workspace, 'rev-parse', 'HEAD']); } catch { /* workspace retained */ }
         return { branch: this.o.branch, headSha, workspaceKept: true, transcriptRef: `codex:${this.ref.id}` };
@@ -628,19 +637,21 @@ export default definePlugin<CodexConfig>({
       async settleOwned(r, _mode) {
         const o = cleanupOwner(r);
         if (o.settled) return;
-        // Before initial dispatch there is no rollout to resume (or necessarily
-        // to read). Archive that exact recorded id directly. An uncertain input
-        // dispatch instead requires history and interruption before archiving.
-        if (o.initialSent || o.initialSending) {
-          const active = await activeTurn(o.id).catch(e => {
-            if (e instanceof CodexRpcError && e.message.startsWith(`thread ${o.id} is not materialized yet`)) return; // No turn yet.
-            throw e;
-          });
-          if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
-        }
-        await call('thread/archive', { threadId: o.id });
-        save({ ...o, settled: true, phase: 'settled' });
-        const h = handles.get(o.id); h?.disconnected(); h?.close();
+        await whileEnding(o.id, async () => {
+          // Before initial dispatch there is no rollout to resume (or necessarily
+          // to read). Archive that exact recorded id directly. An uncertain input
+          // dispatch instead requires history and interruption before archiving.
+          if (o.initialSent || o.initialSending) {
+            const active = await activeTurn(o.id).catch(e => {
+              if (e instanceof CodexRpcError && e.message.startsWith(`thread ${o.id} is not materialized yet`)) return; // No turn yet.
+              throw e;
+            });
+            if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
+          }
+          await call('thread/archive', { threadId: o.id });
+          save({ ...o, settled: true, phase: 'settled' });
+          const h = handles.get(o.id); h?.disconnected(); h?.close();
+        });
       },
       async findByTag(tag) { const o = owned().find(x => x.tag === tag && !x.settled); if (!o) return null; const found = await recover(o); return found ? ref(found) : null; },
       async listOwned() {
