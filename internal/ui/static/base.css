@@ -221,7 +221,8 @@ a.plink:hover,span.plink:hover{color:var(--violet);border-bottom-color:var(--vio
    the image viewer stays a dark lightbox. */
 :root[data-theme=light]{filter:invert(1) hue-rotate(180deg)}
 :root[data-theme=light] :is(img,video,canvas,.logo,.rx-g){filter:invert(1) hue-rotate(180deg)}
-:root[data-theme=light] :is(dialog[open],#toast[popover]){filter:invert(1) hue-rotate(180deg)}
+/* Not one :is(): the id in it would outweigh the viewer's rule below. */
+:root[data-theme=light] dialog[open],:root[data-theme=light] #toast[popover]{filter:invert(1) hue-rotate(180deg)}
 :root[data-theme=light] dialog[open]:not(.viewer){box-shadow:0 24px 60px #fff3}
 :root[data-theme=light] dialog[open]:not(.viewer)::backdrop{background:#c8cfe0b3}
 :root[data-theme=light] :is(dialog.viewer,dialog.viewer img){filter:none}
