@@ -140,7 +140,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // When the thread stopped on an error, until there is a newer turn. The connector may not
   // read history at that moment, and once the thread is loaded again its status is idle.
   const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
-  let errorAt = dateTime(Number(kv.get(errorKey) ?? NaN));
+  // A turn that ends well in another Codex process leaves this one at systemError.
+  let errorAt = dateTime(Number(kv.get(errorKey) ?? NaN)), errorOver = false;
   function noteError(at?: number) {
     if (at === errorAt) return;
     errorAt = at;
@@ -264,6 +265,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
    * Once its retry is due, the thread counts as idle. */
   function phase(): ReturnType<typeof mapStatus> {
     const s = mapStatus(status);
+    if (!failed && errorOver && s === 'system_error') return 'idle';
     if (!failed || (s !== 'idle' && s !== 'system_error')) return s;
     return failed.retryAt !== undefined && clock.now() >= failed.retryAt ? 'idle' : 'system_error';
   }
@@ -300,9 +302,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
     // thread again. Until there is a newer turn, that is an error without a kind.
-    const stopped = mapStatus(status) === 'system_error' || (errorAt !== undefined && !startedAfter(turn, errorAt));
-    if (!shown && !known && !stopped) {
-      const waited = failed !== undefined; forgetFailure(); noteError();
+    const stopped = mapStatus(status) === 'system_error', newer = errorAt !== undefined && startedAfter(turn, errorAt);
+    const over = stopped && newer && turn?.status === 'completed', ends = over && !errorOver; errorOver = over;
+    if (!shown && (over || (!known && !stopped && (newer || errorAt === undefined)))) {
+      const waited = failed !== undefined || ends; forgetFailure(); if (!over) noteError(); // Codex can name it again.
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (waited) arm(0);
       return;
@@ -570,6 +573,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
     if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); }
+    if (before !== s) errorOver = false;
     // After a restart the ledger can know when that was.
     if (s === 'system_error' && before !== s && (before !== 'not_loaded' || errorAt === undefined)) noteError(clock.now());
     // An unloaded thread can have had a turn elsewhere.

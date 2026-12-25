@@ -42,7 +42,7 @@ export interface FakeCodex {
   close(): Promise<void>;
   // Test controls described in the plan but omitted from its interface block.
   overrides: { threadId: string; params: unknown; conn: number }[];
-  addTurns(threadId: string, n: number): void;
+  addTurns(threadId: string, n: number, ended?: Partial<Turn>): void;
   /** Give the newest turn one command output of this size, or replace its last one. */
   setOutput(threadId: string, bytes: number): void;
   withholdNextItem(): void;
@@ -346,9 +346,9 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
     attachOther(threadId) { const t = get(threadId); t.other++; schedule(t); },
     detachOther(threadId) { const t = get(threadId); t.other = Math.max(0, t.other - 1); schedule(t); },
     failNext(method, err) { failures.set(method, [...(failures.get(method) ?? []), err]); },
-    addTurns(threadId, n) {
+    addTurns(threadId, n, ended = {}) {
       const t = get(threadId);
-      for (let k = 0; k < n; k++) t.turns.push({ id: nextTurnId(), items: [], status: 'completed', error: null, startedAt: startedAt() });
+      for (let k = 0; k < n; k++) t.turns.push({ id: nextTurnId(), items: [], status: 'completed', error: null, startedAt: startedAt(), ...ended });
     },
     setOutput(threadId, bytes) {
       const turn = get(threadId).turns.at(-1); if (!turn) throw new Error('fake output requires a turn');

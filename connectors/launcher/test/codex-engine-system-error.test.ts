@@ -384,6 +384,45 @@ test('history that names the error wins, also when it is read later', { skip }, 
   assert.equal((h.engine.liveness() as any).error, 'serverOverloaded'); await startsAt(h, at, 'the first delay');
 });
 
+// A turn in another Codex process leaves this app-server at systemError.
+async function reconnect(h: RecoveryHarness) { h.disconnect(); await h.sync(); await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await h.sync(); }
+for (const [name, read] of [['reconnect', reconnect], ['restart', h => h.restart()]] as [string, (h: RecoveryHarness) => Promise<void>][]) {
+  test(`a turn that ended well in another Codex ends a refusal after a ${name}`, { skip }, async t => {
+    const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute);
+    h.fake.addTurns(threadId, 1); await read(h); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the wake goes out');
+    await idle(h); for (const ms of [minute, hour]) await h.tick(ms); assert.equal(starts(h), 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  });
+  for (const [what, ended, kind] of [['failed', { status: 'failed', error: { message: '', codexErrorInfo: 'cyberPolicy' } }, 'cyberPolicy'], ['was interrupted', { status: 'interrupted' }, undefined]] as const) {
+    test(`a turn that ${what} in another Codex does not end a refusal after a ${name}`, { skip }, async t => {
+      const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute);
+      h.fake.addTurns(threadId, 1, ended); await read(h); for (const ms of [5 * second, minute, hour]) await h.tick(ms);
+      assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed(kind));
+      await unload(h); await h.tick(minute); await idle(h); await h.tick(hour); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed(kind));
+    });
+  }
+}
+
+test('a turn that still runs in another Codex ends the refusal once it has ended well', { skip }, async t => {
+  let runs = false; // Codex calls a turn of another process interrupted while it runs.
+  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
+  await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle'); await h.tick(minute); h.fake.addTurns(threadId, 1); runs = true; await reconnect(h); await h.tick(2 * minute);
+  assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
+  runs = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat sees that it ended');
+});
+
+test('a refused turn that is missing from history does not end the refusal', { skip }, async t => {
+  let missing = false;
+  const h = await harness(t, { wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && missing) result.data = result.data.length > 1 ? result.data.slice(1) : []; } }) });
+  h.fake.addTurns(threadId, 1); h.fake.personTurn(threadId); await h.sync(); await h.tick(minute); await fail(h, 'cyberPolicy'); await queue(h, 'wake_idle');
+  missing = true; await reconnect(h); for (const ms of [5 * second, minute, hour]) await h.tick(ms);
+  assert.equal(starts(h), 0); assert.equal((h.engine.liveness() as any).reason, 'system_error');
+});
+
+test('a turn that ended well in another Codex ends the wait for a delay too', { skip }, async t => {
+  const h = await harness(t, { status: active }); await fail(h, 'serverOverloaded'); const at = later(h, 1); await h.tick(10 * second); h.fake.addTurns(threadId, 1);
+  await queue(h, 'wake_idle'); await startsAt(h, at, 'the wake at the end of the delay'); await idle(h); await h.tick(hour); assert.equal(starts(h), 1);
+});
+
 // A message that Codex has recorded in a turn is settled, also when that turn fails.
 // So these turns bring no message again. They only ask for an answer.
 const newest = (h: RecoveryHarness) => h.sends().at(-1)!.params as any;
