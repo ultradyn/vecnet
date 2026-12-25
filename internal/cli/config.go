@@ -439,12 +439,63 @@ func writeConfigTo(f *os.File, c Config) error {
 	return err
 }
 
+// enrolBackupTime names the backups of an enrolment. Tests replace it.
+var enrolBackupTime = time.Now
+
+// backupForEnrol writes raw, the config at path, to a new private file beside it.
+// Profile edits overwrite config.toml.bak, and this can become the only copy of a
+// secret, so every enrolment has a file of its own.
+func backupForEnrol(path string, raw []byte) (string, error) {
+	base := path + ".enrol-" + enrolBackupTime().UTC().Format("20060102T150405Z")
+	name := base + ".bak"
+	for n := 2; ; n++ {
+		f, err := platform.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if os.IsExist(err) && n <= 100 {
+			name = fmt.Sprintf("%s-%d.bak", base, n)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if err := writeNewFile(f, raw); err != nil {
+			return "", err
+		}
+		dir, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			err = platform.SyncDir(dir)
+			dir.Close()
+		}
+		if err != nil {
+			os.Remove(f.Name())
+			return "", err
+		}
+		return f.Name(), nil
+	}
+}
+
+// writeNewFile writes raw to f durably and closes it. A failure leaves no file.
+func writeNewFile(f *os.File, raw []byte) error {
+	_, err := f.Write(raw)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
+}
+
 // saveEnrolled adds an enrolled profile to c, which was made from the bytes
 // seen, and saves it. When another program has changed the file since then, the
 // profile goes into that version instead: neither the edit nor the secret can be
-// had again. A version that is no TOML is kept in the file aside. An empty file is
-// one that a program began to save, and counts like a missing one.
+// had again. A version that is no TOML, or that has a new secret in that profile, is
+// kept in the file aside. An empty file is one that a program began to save, and
+// counts like a missing one.
 func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
+	known := c.Profiles[name].Secret
 	c.Profiles[name] = p
 	drop := func() {
 		if aside != "" {
@@ -464,11 +515,15 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 		}
 		if !empty {
 			drop() // of an earlier attempt, which may have met a half-written file
-			if next, err = parseConfig(path, now); err != nil {
-				next = c
+			next, err = parseConfig(path, now)
+			lost := next.Profiles[name].Secret
+			if err != nil || lost != "" && lost != known {
 				if aside, err = keepAside(path, now); err != nil {
 					return err
 				}
+			}
+			if next.Profiles == nil {
+				next = c
 			}
 			next.Profiles[name] = p
 		}
@@ -492,12 +547,7 @@ func keepAside(path string, raw []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = f.Write(raw)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(f.Name())
+	if err := writeNewFile(f, raw); err != nil {
 		return "", err
 	}
 	return f.Name(), nil

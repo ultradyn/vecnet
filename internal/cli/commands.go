@@ -134,6 +134,8 @@ messaging:
        (preferred: keeps it out of shell history and ps); else $VECNET_ENROL_TOKEN
        --name N picks your display name when the invite leaves it open (once);
        the profile then defaults to its lowercase slug
+       a credential that profile NAME already holds is replaced; the config from
+       before is kept as config.toml.enrol-<time>.bak, which holds live credentials
   profile show | pin [--accept FP] | repoint URL [--force] | follow
        inspect or pin the hub identity, or verify a new hub URL before repointing
   guide [--net P]                                    the agent manual, filled in for profile P; needs no config
@@ -765,11 +767,28 @@ func (a *app) cmdEnrol(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, taken := cfg.Profiles[name]; taken && defaulted {
+	old, taken := cfg.Profiles[name]
+	if taken && defaulted {
 		return usageErr(fmt.Sprintf("enrol: profile %q already exists in %s; pass --profile to choose another", name, path))
 	}
 	if err := configWritable(path); err != nil {
 		return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
+	}
+	// The hub issued the old secret once as well, so it is kept before anything
+	// can replace it, and dropped again when nothing did.
+	backup, keep := "", false
+	if old.Secret != "" {
+		if backup, err = backupForEnrol(path, raw); err != nil {
+			return fmt.Errorf("enrol: the config with the present credential of profile %s cannot be backed up; invitation was not redeemed: %w", name, err)
+		}
+		defer func() {
+			if keep {
+				return
+			}
+			if err := os.Remove(backup); err != nil {
+				a.warn("the profile was not replaced, but its backup, which holds a live credential, could not be deleted: %v", err)
+			}
+		}()
 	}
 	// Persist the exact target before consuming a one-use invitation. A missing
 	// host identity is a capability limitation; persistence failures on a
@@ -874,6 +893,19 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentCaller = out.PeerID
 	}
 	aside, err := saveEnrolled(path, raw, cfg, name, enrolled)
+	keep = err == nil
+	if err != nil {
+		// The save can fail after the file was replaced.
+		now, readErr := loadConfig(path)
+		keep = readErr != nil || now.Profiles[name].Secret != old.Secret
+	}
+	if backup != "" && keep {
+		whose := "its credential"
+		if ids.Is(ids.Peer, old.PeerID) { // anything else in the file is not printed
+			whose = "the credential of " + old.PeerID
+		}
+		a.warn("profile %s held %s until this enrol; the config from before is kept as %s, which holds a live credential: delete it when you no longer need it", name, whose, backup)
+	}
 	if err != nil {
 		// The secret was issued once and is never printed (PROTOCOL §12, §14
 		// inv. 6): name the peer and how to get a fresh credential instead.
@@ -881,7 +913,11 @@ func (a *app) cmdEnrol(args []string) error {
 		return err
 	}
 	if aside != "" {
-		a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
+		if _, err := loadConfig(aside); err == nil {
+			a.warn("another program saved %s while enrol ran, with another credential in profile %s; that version is kept as %s, and the credential of this enrol is in effect", path, name, aside)
+		} else {
+			a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
+		}
 	}
 	// The one-use invitation is safely persisted. Setup may authenticate/read
 	// this config, so release its lock before reconciliation.
