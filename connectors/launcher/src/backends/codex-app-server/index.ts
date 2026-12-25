@@ -239,8 +239,9 @@ export default definePlugin<CodexConfig>({
           this.verified = false;
           const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
           await validateEffective(this.o, result);
-          if (connection !== r) throw new CodexRpcError(-1, 'connection_closed', true);
-          this.verified = true; this.subscribedTo = r;
+          if (connection === r) { this.verified = true; this.subscribedTo = r; }
+          // A new thread has not been asked anything yet: ensure() subscribes again.
+          else if (!started) throw new CodexRpcError(-1, 'connection_closed', true);
           return obj(result.thread);
         };
         const checking = this.checking = { on: r, done: check() };

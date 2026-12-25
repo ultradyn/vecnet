@@ -585,6 +585,14 @@ test('a session goes on without launch instructions that stay unconfirmed, and n
   assert.equal(f.methods('turn/start').length, 1);
 });
 
+test('a launch goes on when the connection drops right behind the thread/start reply', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create();
+  f.daemon.nextResponse('thread/start', result => { setImmediate(() => f.daemon.disconnect()); return result; });
+  const handle = await backend.launch(f.spec(), f.hooks);
+  assert.equal(f.methods('thread/start').length, 1); assert.equal(f.methods('turn/start').length, 1);
+  assert.equal((await handle.activity()).turnRunning, true);
+});
+
 test('restart before initial dispatch resumes saved instructions when turn polling begins', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   f.daemon.failNext('thread/name/set', { code: -32000, message: 'temporary name failure' });

@@ -790,6 +790,12 @@ test('an input that stays unconfirmed for 10 minutes fails with one note, and la
   assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[s.later.delivery_id]]);
   const asked=s.state.asked;await s.pass(120_000);assert.equal(s.state.asked,asked);assert.equal(s.notes().length,1);
 });
+test('a turn that ended behind an unconfirmed input is reported once the lane gives that input up',async t=>{
+  const s=await lostSend(t);await s.emit(finished('running-turn'));await s.pass(9.5*60_000);
+  assert.equal(s.replies().filter(r=>r.metadata?.['launch.turn_id']).length,0);await s.pass(90_000);
+  assert.deepEqual(s.replies().flatMap(r=>r.metadata?.['launch.turn_id'] ? [[r.metadata['launch.turn_id'],r.metadata['launch.consumed']]] : []),[['running-turn',[]]]);
+  assert.equal(s.notes().length,1);assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[s.later.delivery_id]]);
+});
 test('time in which the backend could not be reached, and time before a restart, does not count toward the 10 minutes',async t=>{
   const s=await lostSend(t);await s.pass(8*60_000);
   s.state.answer='unreachable';await s.pass(60*60_000);s.state.answer='input_unresolved';await s.pass(60_000);assert.equal(s.notes().length,0);
