@@ -190,7 +190,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `questions.blocking_timeout_ms` | 30m | When a blocking question is answered "use your best judgement" |
 | `idle.park_after_ms` | 30m | Park an idle session, where the backend can resume it |
 | `idle.settle_opaque_ms` / `settle_observable_ms` | 2h / 24h | Settle an idle session (opaque background tasks / observable and parked) |
-| `idle.deadline_margin_ms` | 5m | Settle this long before the session deadline, busy or not |
+| `idle.deadline_margin_ms` | 5m | Settle this long before the session deadline, busy or not. A launcher that starts shortly before the deadline of several jobs whose backends answer slowly can end them after it |
 | `presence.heartbeat_ms` | 5m | Presence report interval (it also reports on change) |
 | `wake_interrupts` | `false` | Reserved; no effect yet |
 
