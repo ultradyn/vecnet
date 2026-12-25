@@ -168,12 +168,44 @@ try {
       await snap('pvi-5-none');
     }
     // A very long hostile name (and its Open thread quote) wraps or ellipsizes
-    // inside the one column at 390 px: the page never scrolls sideways.
-    await route('#peer/' + id('hostile'));
-    await pv.locator('.pv-head h1 .nm').waitFor();
-    await quiet();
-    const wide = await page.evaluate(() => ({ doc: document.documentElement.scrollWidth, out: [...document.querySelectorAll('.pv-head, .pv-head *')].filter(e => e.getBoundingClientRect().right > innerWidth + 0.5).map(e => e.className || e.tagName) }));
-    assert(wide.doc <= SIZES.phone.width && !wide.out.length, `hostile peer page scrolls sideways at 390 px: ${JSON.stringify(wide)}`);
+    // inside the header, at both widths: the page never scrolls sideways, and
+    // Mark all from <name> read keeps its words, before and after the first click.
+    // spill names what is too wide: a box past the edge, or text past its own
+    // box. What an ancestor scrolls or cuts off does not widen the page.
+    const spill = () => page.evaluate(() => {
+      const name = e => e.localName + [...e.classList].map(c => '.' + c).join('');
+      const held = e => { for (let p = e.parentElement; p && p.closest('.pv'); p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible') return true; return false; };
+      const els = [...document.querySelectorAll('.pv, .pv *')].filter(e => e.getClientRects().length && !held(e));
+      return {
+        doc: document.documentElement.scrollWidth, view: innerWidth,
+        out: els.filter(e => e.getBoundingClientRect().right > innerWidth + 0.5).map(name),
+        over: els.filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).overflowX === 'visible').map(e => `${name(e)} ${e.scrollWidth} > ${e.clientWidth}`),
+      };
+    });
+    for (const key of ['hostile', 'codex']) {
+      const sent = await asPeer(key, 'POST', '/v1/messages', { idempotency_key: 'invite-card-' + key, recipients: [demo.operator_peer], thread_title: 'Unread', priority: 'hold', content: { text: 'Unread, so there is something to mark.' } });
+      assert(sent.ok, `${key} message: ${sent.status}`);
+    }
+    for (const [size, viewport] of Object.entries(SIZES)) {
+      await page.setViewportSize(viewport);
+      for (const key of ['hostile', 'codex']) {
+        await route('#peer/' + id(key));
+        await pv.locator('.pv-head h1 .nm').waitFor();
+        const mark = pv.locator('.pv-read-all');
+        await mark.waitFor();
+        await quiet();
+        for (const words of [/^Mark all from [^]+ read$/, /^Confirm mark read$/]) {
+          await mark.filter({ hasText: words }).waitFor();
+          const wide = await spill(), box = await mark.evaluate(el => { const r = el.getBoundingClientRect(); return { h: r.height, text: el.scrollHeight <= el.clientHeight + 1 }; });
+          assert(wide.doc <= wide.view && !wide.out.length && !wide.over.length, `${key} peer page is too wide at ${viewport.width} px: ${JSON.stringify(wide)}`);
+          assert(box.h >= 34 && box.text, `${key} at ${viewport.width} px: the button's text does not fit its height: ${JSON.stringify(box)}`);
+          if (words.test('Confirm mark read')) break;
+          await shot(`pvi-6-mark-${key}-${size}`);
+          await mark.click();
+        }
+        await route('#inbox'); // leaves the armed button behind
+      }
+    }
     await page.setViewportSize(SIZES.desk);
 
     // ---- The peer enrols while its invite is open: the card closes and the
@@ -206,5 +238,5 @@ try {
     assert(reads() === before, 'an enrolled peer, a dot, a source or the operator cost an invite read');
     assert(inRequests() === 0, 'a request carried the token');
   });
-  console.log('Invite card passed: pending, New invite with the Add agent text copied, Done, two-click revoke refusing the token, a refused re-issue, expired with New invite only, at 1440 and 390 px; the card closes when the peer enrols; no card or read for enrolled peers, dots, sources or the operator; the token never in an attribute, URL, storage or request');
+  console.log('Invite card passed: pending, New invite with the Add agent text copied, Done, two-click revoke refusing the token, a refused re-issue, expired with New invite only, at 1440 and 390 px; the card closes when the peer enrols; no card or read for enrolled peers, dots, sources or the operator; the token never in an attribute, URL, storage or request; the header fits a hostile name at both widths');
 } finally { await cleanBuild(); }

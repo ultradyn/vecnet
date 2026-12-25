@@ -653,6 +653,109 @@ try {
     assert(oldMessages.length === 1, 'the send completing after unmount did not land exactly once');
     await ta.fill('');
 
+    // A reply that failed stays with its thread: what is in the box, why it
+    // failed, and the key that makes a retry the same send.
+    const why = comp.locator('.cbanner'), sent = [];
+    const answer = { status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'try again', details: {} } }) };
+    let hold = Promise.resolve(), refuse = true;
+    const busy = async route => {
+      sent.push(route.request().postDataJSON());
+      await hold;
+      if (refuse) await route.fulfill(answer); else await route.continue();
+    };
+    await page.route('**/v1/messages', busy);
+    const failedText = 'Failed reply that must survive navigation.';
+    await ta.fill(failedText);
+    await ta.press('Enter');
+    await why.filter({ hasText: 'unavailable: try again' }).waitFor();
+    await inbox();
+    await openThread(hosting);
+    assert(await ta.inputValue() === failedText, 'leaving the thread lost a reply that had failed');
+    assert(/unavailable: try again/.test(await why.textContent()), 'the kept reply does not say why it failed');
+    await shot('09-thread-kept-reply');
+    refuse = false;
+    await comp.locator('.send').click();
+    await page.locator('.msg .txt', { hasText: failedText }).waitFor();
+    await comp.locator('.send:enabled').waitFor();
+    assert(sent.length === 2 && JSON.stringify(sent[0]) === JSON.stringify(sent[1]), 'the retry after navigation was another send: ' + JSON.stringify(sent));
+    assert(await ta.inputValue() === '', 'the retried reply stayed in the box');
+
+    // The same when the answer comes after the operator has left.
+    const later = () => { refuse = true; let land; hold = new Promise(resolve => { land = resolve; }); return land; };
+    const awaySend = async text => {
+      const n = sent.length, off = ignore(req => req.method() === 'POST' && req.url().endsWith('/v1/messages'));
+      await ta.fill(text);
+      await ta.press('Enter');
+      while (sent.length === n) await new Promise(r => setTimeout(r, 20));
+      return off;
+    };
+    const lateText = 'Sent on the way to the inbox.';
+    let land = later(), settled = await awaySend(lateText);
+    await inbox();
+    land();
+    await page.locator('#toast.on.bad', { hasText: 'Reply not sent: unavailable: try again.' }).waitFor();
+    settled();
+    await openThread(hosting);
+    assert(await ta.inputValue() === lateText, 'a reply that failed after leaving is not in the box');
+    // Signing out forgets all three: a draft, a reply that failed and waits
+    // behind it, and one still in flight.
+    const oneAnswer = () => page.waitForEvent('requestfinished', req => req.method() === 'POST' && req.url().endsWith('/v1/messages'));
+    land = later();
+    settled = await awaySend(lateText);
+    await ta.fill('Typed after it.');
+    await inbox();
+    let answered = oneAnswer();
+    land();
+    await answered;
+    settled();
+    await openThread(hark);
+    land = later();
+    settled = await awaySend('In flight at sign-out.');
+    answered = oneAnswer();
+    await page.locator('#signout').click();
+    await page.locator('#secret').waitFor();
+    land();
+    await answered;
+    settled();
+    await page.locator('#secret').fill(demo.operator_secret);
+    await page.locator('#secret').press('Enter');
+    await page.locator('#conn.live').waitFor();
+    for (const id of [hosting, hark]) {
+      await openThread(id);
+      assert(await ta.inputValue() === '', 'signing out kept a reply for the next sign-in');
+    }
+    await page.unroute('**/v1/messages', busy);
+
+    // A thread past the page's limit of 10,000 messages says that it stops, and
+    // how to read on. The pages are made here: seeding so many takes minutes.
+    const TOTAL = 10050, mid = i => 'msg_01M' + String(i).padStart(23, '0');
+    const paged = (route, of) => {
+      const q = new URL(route.request().url()).searchParams, from = q.get('after') ? Number(q.get('after').slice(7)) + 1 : 0, to = Math.min(TOTAL, from + Number(q.get('limit')));
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(of(Array.from({ length: to - from }, (_, k) => from + k), to < TOTAL ? mid(to - 1) : null)) });
+    };
+    const day = i => new Date(Date.UTC(2026, 10, 1) + i * 1000).toISOString();
+    const long = { history: `**/v1/threads/${hosting}/messages?*`, matrix: `**/v1/admin/threads/${hosting}/deliveries?*`, detail: `**/v1/admin/threads/${hosting}` };
+    await page.route(long.history, r => paged(r, (is, next_after) => ({ next_after, hosted_blobs: {}, blob_states: {}, messages: is.map(i => ({ message_id: mid(i), thread_id: hosting, sender: demo.peers.codex.id, recipients: [demo.operator_peer], kind: 'message', priority: 'hold', created_at: day(i), content: { text: 'Long thread line ' + (i + 1) } })) })));
+    await page.route(long.matrix, r => paged(r, (is, next_after) => ({ next_after, recipients: [demo.operator_peer], rows: is.map(i => ({ message_id: mid(i), created_at: day(i), sender: demo.peers.codex.id, excerpt: '', cells: [] })) })));
+    await page.route(long.detail, async r => { const got = await r.fetch(), body = await got.json(); body.row.thread.message_count = TOTAL; await r.fulfill({ response: got, json: body }); });
+    await inbox();
+    await openThread(hosting);
+    const cutNote = page.locator('.msgs > .cut');
+    await cutNote.waitFor();
+    assert(await page.locator('.msgs > .msg').count() === 10000, 'the long thread is not cut at 10,000 messages');
+    const cutWords = await cutNote.textContent();
+    assert(/first 10,000 of 10,050 messages/.test(cutWords) && cutWords.endsWith(`vecnet thread ${hosting} --after ${mid(9999)}`), 'the end of a cut thread says: ' + cutWords);
+    assert(await cutNote.evaluate(el => { const r = el.getBoundingClientRect(), c = document.querySelector('.composer').getBoundingClientRect(); return el === el.parentNode.lastElementChild && r.top >= 0 && r.bottom <= c.top; }), 'the notice is not in view at the end of the list');
+    assert(await comp.locator('.to').isHidden(), 'a cut thread replies to an old message');
+    await shot('09-thread-cut');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await cutNote.scrollIntoViewIfNeeded();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= 390, 'the notice makes the page scroll sideways at 390 px');
+    await shot('09-thread-cut-phone');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await inbox();
+    for (const glob of Object.values(long)) await page.unroute(glob);
+
     // Run last: an unknown id must offer an exit, not a working Send button.
     allowConsole(/status of 404/);
     await page.evaluate(() => { location.hash = '#thread/thr_01ZZZZZZZZZZZZZZZZZZZZZZZZ'; });
@@ -665,5 +768,5 @@ try {
     assert(await comp.isVisible(), 'returning to a real thread hid its composer');
     assert(countRequests(isRead) === 0, 'the thread view posted mark-all');
   });
-  console.log('Thread passed: opens at New and reads by receipt, receipts, live delivery, reply jump, literal full text, reading and selecting through redraws, held retry key, budget banner, inline approvals, join notice, grokbot wake_idle preselect stays sticky');
+  console.log('Thread passed: opens at New and reads by receipt, receipts, live delivery, reply jump, literal full text, reading and selecting through redraws, held retry key, budget banner, failed replies kept until sign-out, a cut thread says so, inline approvals, join notice, grokbot wake_idle preselect stays sticky');
 } finally { await cleanBuild(); }

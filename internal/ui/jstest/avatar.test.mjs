@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AVATAR_MAX, avatarHash, createAvatarCache } from '../static/avatar-model.js';
+import { avatar } from '../static/dom.js';
+import { El, installDom } from './thread-dom-fixture.mjs';
 
 const sha = c => c.repeat(64);
 const png = (size = 900) => ({ type: 'image/png', size });
@@ -124,4 +126,144 @@ test('release revokes every URL once', async () => {
   cache.release();
   assert.deepEqual(URL.revoked.sort(), URL.created.slice().sort());
   assert.equal(cache.stats.revoked, 2);
+});
+
+// ---------- A fetch that failed on the way ----------
+
+const lost = status => Object.assign(new Error('try again'), { status, code: status ? 'unavailable' : 'network' });
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+for (const status of [0, 429, 500, 503]) {
+  test('a fetch that failed with status ' + status + ' is made again after 10 s, not before', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const { api, URL, cache } = setup();
+    cache.state('p', sha('a'));
+    api.fail(0, lost(status));
+    await settle();
+    for (let i = 0; i < 5; i++) assert.equal(cache.state('p', sha('a')).state, 'failed');
+    t.mock.timers.tick(9000);
+    for (let i = 0; i < 5; i++) assert.equal(cache.state('p', sha('a')).state, 'failed');
+    await settle();
+    assert.equal(api.calls.length, 1, 'a draw asked again at once');
+    t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(api.calls.length, 2);
+    api.settle(1, png());
+    await settle();
+    assert.equal(cache.state('p', sha('a')).state, 'ok');
+    assert.deepEqual(cache.state('p', sha('a')).url, URL.created[0]);
+    t.mock.timers.tick(600000);
+    assert.equal(api.calls.length, 2);
+    cache.release();
+  });
+}
+
+test('while the hub stays away the fetches thin out to one a minute', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  cache.state('p', sha('a'));
+  const at = [];
+  for (let s = 0; s <= 200; s++) {
+    cache.state('p', sha('a')); // it is on the page
+    if (api.calls.length > at.length) { at.push(s); api.fail(at.length - 1, lost(0)); }
+    await settle();
+    cache.state('p', sha('a'));
+    t.mock.timers.tick(1000);
+    await settle();
+  }
+  assert.deepEqual(at, [0, 10, 30, 70, 130, 190]);
+  cache.release();
+});
+
+test('an answer that will not change is not asked for again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  for (const c of ['a', 'b', 'c', 'd']) cache.state('p', sha(c));
+  api.fail(0, lost(404));
+  api.fail(1, lost(403));
+  api.settle(2, { type: 'text/html', size: 10 });
+  api.settle(3, png(AVATAR_MAX + 1));
+  await settle();
+  t.mock.timers.tick(600000);
+  await settle();
+  for (const c of ['a', 'b', 'c', 'd']) assert.equal(cache.state('p', sha(c)).state, 'failed', c);
+  // Asking is what has one fetched again, when its timer runs out.
+  t.mock.timers.tick(600000);
+  await settle();
+  assert.equal(api.calls.length, 4);
+});
+
+test('no fetch is made again for a hash that was pruned, or after release', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  cache.state('p1', sha('a'));
+  cache.state('p2', sha('b'));
+  api.fail(0, lost(503));
+  api.fail(1, lost(503));
+  await settle();
+  cache.state('p1', sha('a'));
+  cache.state('p2', sha('b'));
+  cache.prune([sha('b')]);
+  t.mock.timers.tick(9999);
+  cache.release();
+  t.mock.timers.tick(600000);
+  await settle();
+  assert.equal(api.calls.length, 2);
+});
+
+test('an image nobody shows any more is left alone until it is wanted, and then comes at once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  cache.state('p', sha('a'));
+  api.fail(0, lost(503));
+  await settle();
+  t.mock.timers.tick(600000);
+  await settle();
+  assert.equal(api.calls.length, 1);
+  assert.equal(cache.state('p', sha('a')).state, 'failed');
+  t.mock.timers.tick(0);
+  await settle();
+  assert.equal(api.calls.length, 2);
+  cache.release();
+});
+
+test('the image is asked for by a peer that still has it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { api, cache } = setup();
+  cache.state('p1', sha('a'));
+  api.fail(0, lost(503));
+  await settle();
+  cache.state('p1', sha('a'));
+  cache.state('p2', sha('a')); // p1 has another image by now
+  t.mock.timers.tick(10000);
+  await settle();
+  assert.deepEqual(api.calls, ['p1', 'p2']);
+  cache.release();
+});
+
+test('an avatar on the page takes its image when a later fetch works; one that left does not wait for it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const dom = installDom();
+  t.after(() => dom.restore());
+  const { api, cache } = setup();
+  const ctx = { nameOf: () => 'ann', kindOf: () => 'session', avatars: cache, avatarOf: () => sha('a') };
+  const box = new El('div');
+  dom.body.append(box);
+  const el = avatar('p', ctx), left = avatar('p', ctx);
+  box.append(el, left);
+  for (let n = 0; n < 3; n++) {
+    api.fail(n, lost(503));
+    await settle();
+    assert.equal(el.textContent, 'A');
+    if (n === 0) left.remove();
+    t.mock.timers.tick(60000);
+    await settle();
+    assert.equal(api.calls.length, n + 2);
+  }
+  api.settle(3, png());
+  await settle();
+  assert.equal(el.querySelector('img').getAttribute('src'), 'blob:fake/1');
+  assert.ok(el.classList.contains('pic'));
+  assert.equal(left.querySelector('img'), null);
+  cache.release();
 });
