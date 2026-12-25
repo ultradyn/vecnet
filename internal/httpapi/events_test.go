@@ -545,8 +545,12 @@ func slowSSEConsumerDoesNotBlockSend(t *testing.T, refs bool) {
 				conn.Close()
 			}
 		}()
-		for i := 0; i < poolSize; i++ {
-			conn, err := env.Hub.DB.Conn(context.Background())
+		for i := 0; i <= poolSize; i++ { // the last is the one for writes
+			pool := env.Hub.DB.DB
+			if i == poolSize {
+				pool = env.Hub.DB.Writer
+			}
+			conn, err := pool.Conn(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -835,8 +839,12 @@ func TestStalledSSEWriterDoesNotBlockSend(t *testing.T) {
 						conn.Close()
 					}
 				}()
-				for i := 0; i < poolSize; i++ {
-					conn, err := env.Hub.DB.Conn(context.Background())
+				for i := 0; i <= poolSize; i++ { // the last is the one for writes
+					pool := env.Hub.DB.DB
+					if i == poolSize {
+						pool = env.Hub.DB.Writer
+					}
+					conn, err := pool.Conn(context.Background())
 					if err != nil {
 						t.Fatal(err)
 					}

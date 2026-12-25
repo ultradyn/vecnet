@@ -103,10 +103,14 @@ export function createStatusPublisher(bindingsPath: string, lease: DeliveryLease
     publish(now, entries) {
       if (closed) return;
       if (!lease.valid()) throw new Error('status_lock_lost');
-      const bindings = [...entries].map(({ binding: b, engine }) => ({
-        config_path: b.configPath, profile: b.profile, as: b.as ?? '', codex_home: b.codexHome,
-        thread_id: b.threadId, generation: b.generation, state: engine.state(), liveness: engine.liveness(),
-      }));
+      const bindings = [...entries].map(({ binding: b, engine }) => {
+        const aside = engine.setAside().slice(0, 20); // Enough to find them in the inbox.
+        return {
+          config_path: b.configPath, profile: b.profile, as: b.as ?? '', codex_home: b.codexHome,
+          thread_id: b.threadId, generation: b.generation, state: engine.state(), liveness: engine.liveness(),
+          ...(aside.length ? { set_aside: aside } : {}),
+        };
+      });
       const data = JSON.stringify({ version: 1, updated_at: new Date(now).toISOString(), bindings });
       if (Buffer.byteLength(data) > 1_048_576) throw new Error('status_too_large');
       if (process.platform === 'win32') localPlatform('write-private', path, { env, input: data + '\n' });

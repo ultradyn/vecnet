@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GROK_URL, normalizeKey, ROUTE_KINDS, routeError, routeForm, routeSetup } from '../static/peer-model.js';
+import { GROK_URL, normalizeKey, peerRoutes, ROUTE_KINDS, routeError, routeForm, routeSetup, unverifiedRoute } from '../static/peer-model.js';
 
 // The peer page's route controls (peer-routes.js): which peers may edit
 // routes, when a Grok Bot's missing routine is called out, the form checks
@@ -39,6 +39,70 @@ test('routeSetup: the operator, a source, or no row: nothing to edit', () => {
   for (const f of [facts('operator'), facts('source'), null, { id: '', kind: 'session' }]) {
     assert.deepEqual(routeSetup(f, []), { editable: false, missing: false, suggest: 'http', canAdd: false });
   }
+});
+
+// Oldest first, as the hub lists them. A hub before used_by does not name the
+// route in use: each new route of the peer's own takes over
+// (internal/hub/routes.go), and only the removal of a newer one can put another
+// back.
+test('unverifiedRoute: the route in use when nothing is pushed through it, inferred', () => {
+  const r = (id, verified, via = 'peer', kind = 'http') => ({ id, via, kind, verified: verified ? '2026-11-01T00:00:00Z' : null });
+  const of = (routes, extra, kind = 'session') => { const got = unverifiedRoute(facts(kind, extra), routes); return got && (got.route ? [got.route.id, got.sure, got.instead] : 'one of them'); };
+  assert.deepEqual(of([r('a', false)]), ['a', true, '']);
+  assert.deepEqual(of([r('a', true), r('b', false)]), ['b', false, 'older'], 'an older verified route does not push meanwhile');
+  assert.deepEqual(of([r('a', false), r('b', false)]), ['b', false, '']);
+  // The principal's route can be in use beside the peer's own: once a newer own one
+  // is removed, one that the principal gets takes over, and stays after a move.
+  assert.deepEqual(of([r('p', true, 'principal'), r('a', false)]), ['a', false, 'principal']);
+  assert.deepEqual(of([r('a', false), r('p', true, 'principal')]), ['a', false, 'principal']);
+  // Without b the hub takes a, which is not verified either.
+  assert.deepEqual(of([r('p', true, 'principal'), r('a', false), r('b', false)]), ['b', false, '']);
+  assert.deepEqual(of([r('p', false, 'principal')]), ['p', true, '']);
+  assert.deepEqual(of([r('g', true, 'peer', 'grokbot'), r('a', false)], {}, 'grokbot'), ['a', false, 'older']);
+  // After a, b and c, none verified, and the removal of c the hub is on a: Verify
+  // on b then changes nothing.
+  assert.equal(of([r('a', false), r('b', true)]), 'one of them');
+  assert.equal(of([r('a', true), r('b', false), r('c', true)]), 'one of them');
+  assert.equal(of([r('a', true), r('b', true)]), null);
+
+  for (const [why, routes, extra] of [
+    ['no route', []], ['not loaded', null], ['verified', [r('a', true)]],
+    ['only its principal\'s is unverified', [r('p', false, 'principal'), r('a', true)]],
+    ['which of its principal\'s is in use is not known', [r('p', false, 'principal'), r('q', true, 'principal')]],
+    ['nothing is pushed to a disabled peer', [r('a', false)], { disabled: true }],
+    ['nor to an archived one', [r('a', false)], { archivedAt: '2026-11-15T00:00:00Z' }],
+  ]) assert.equal(of(routes, extra), null, why);
+  // The missing routine has a notice of its own.
+  assert.equal(of([r('a', false)], {}, 'grokbot'), null);
+  assert.equal(of([r('a', false)], {}, 'operator'), null);
+  assert.equal(unverifiedRoute(null, [r('a', false)]), null);
+});
+
+test('unverifiedRoute: the route that the hub names is the one in use', () => {
+  const row = (id, verified, usedBy, owner = 'peer_A') => ({ route_id: id, owner_id: owner, kind: 'http', host: id + '.example', verified_at: verified ? '2026-11-01T00:00:00Z' : null, ...(usedBy ? { used_by: usedBy } : {}) });
+  const of = rows => { const got = unverifiedRoute(facts('session'), peerRoutes({ routes: rows }, 'peer_A', 'prn_A')); return got && [got.route && got.route.id, got.sure, got.instead]; };
+  const me = ['peer_0', 'peer_A'];
+  // a, b and c added, c removed, then b verified: the hub stays on a.
+  assert.deepEqual(of([row('a', false, me), row('b', false)]), ['a', true, '']);
+  assert.deepEqual(of([row('a', false, me), row('b', true)]), ['a', true, 'newer']);
+  // b was in use, then c added and removed: back on a, which is verified.
+  assert.equal(of([row('a', true, me), row('b', false)]), null);
+  assert.deepEqual(of([row('a', true), row('b', false, me)]), ['b', true, 'older']);
+  // a, b, c and d added, d removed while none was verified, then c verified: the hub
+  // is on a without having recorded it, so without a it takes b. Had it recorded a,
+  // it would take c, and the list does not tell the two apart.
+  assert.deepEqual(of([row('a', false, me), row('b', false), row('c', true)]), ['a', true, '']);
+  // Any but the oldest is in use only as recorded, so the oldest verified one takes over.
+  assert.deepEqual(of([row('a', false), row('b', false, me), row('c', true)]), ['b', true, 'newer']);
+  assert.deepEqual(of([row('a', false), row('b', true), row('c', false, me), row('d', true)]), ['c', true, 'older']);
+  // Of its principal's, too; that one is not for this peer's page to remove.
+  assert.deepEqual(of([row('p', false, me, 'prn_A'), row('q', true, null, 'prn_A')]), ['p', true, '']);
+  assert.deepEqual(of([row('p', false, me, 'prn_A'), row('a', true)]), ['p', true, '']);
+  assert.equal(of([row('p', true, me, 'prn_A'), row('a', false)]), null);
+  assert.deepEqual(of([row('p', true, null, 'prn_A'), row('a', false, me)]), ['a', true, 'principal']);
+  // Named for another peer only: this hub has no word on this peer, as before.
+  assert.deepEqual(of([row('p', true, ['peer_0'], 'prn_A'), row('a', false)]), ['a', false, 'principal']);
+  assert.deepEqual(of([{ ...row('a', false), used_by: 'peer_A' }]), ['a', true, '']);
 });
 
 test('routeError: a verify raced by a URL change says to verify again', () => {

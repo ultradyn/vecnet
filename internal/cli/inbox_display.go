@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -152,5 +153,6 @@ func (a *app) displayInbox(c *client, profile string, events []envelope.Event, o
 		// failed proof publication, even though the page reached the consumer.
 		return fmt.Errorf("vecnet: inbox display state commit failed: %w", err)
 	}
+	sweepStateTemps(filepath.Dir(path), time.Now())
 	return nil
 }

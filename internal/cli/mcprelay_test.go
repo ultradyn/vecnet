@@ -259,7 +259,7 @@ func TestMCPRelayAsBound(t *testing.T) {
 // relayFake checks the HTTP boundary for every post, including internal posts.
 func relayFake(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		// Old hubs can lack identity; TOFU is best effort before MCP POSTs.
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/hub/identity" {
 			if r.Header.Get("Authorization") != "" {
@@ -406,7 +406,7 @@ func relayRefusal(t *testing.T, u *user, args []string, want string) {
 }
 func TestMCPRelayRefusesProfileMismatch(t *testing.T) {
 	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	server := httptest.NewServer(cli.OwnRequests(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	defer server.Close()
 	u := profileUser(t, server.URL, "relay-test-secret")
 	u.env["VECNET_PROFILE"] = "q"
@@ -417,7 +417,7 @@ func TestMCPRelayRefusesProfileMismatch(t *testing.T) {
 }
 func TestMCPRelayRefusesOperator(t *testing.T) {
 	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	server := httptest.NewServer(cli.OwnRequests(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	defer server.Close()
 	u := profileUser(t, server.URL, "vn_operator_test-secret")
 	relayRefusal(t, u, []string{"--net", "p", "mcp"}, "vecnet mcp: operator credentials stay on the CLI; enrol a peer or principal profile for MCP")
@@ -427,7 +427,7 @@ func TestMCPRelayRefusesOperator(t *testing.T) {
 }
 func TestMCPRelayRefusesBareAgent(t *testing.T) {
 	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	server := httptest.NewServer(cli.OwnRequests(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	defer server.Close()
 	u := profileUser(t, server.URL, "relay-test-secret")
 	delete(u.env, "VECNET_PROFILE")

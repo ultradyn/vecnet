@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CODEX_RELOAD_MS, codexBindingsPath, startCodexConnector } from '../src/codex/connector.ts';
@@ -13,6 +13,7 @@ import { openCodexRpc } from '../src/codex/rpc.ts';
 import { startFakeCodexAppServer } from './fake-codex-appserver.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { KeyValue } from '../src/backend.ts';
+import { openLedger } from '../src/ledger.ts';
 import { harness } from './daemon-harness.ts';
 
 // Every path below is private to the test: no real config, cache, Codex home,
@@ -536,14 +537,13 @@ test('smoke refuses a CODEX_HOME that is not a directory and a busy state direct
 });
 
 
-test('complete authority rejects every legacy, malformed, or unresolved row without partial admission', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+test('complete authority rejects every legacy or malformed row without partial admission', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const [a, b] = [uuid(100), uuid(101)];
   const s = await setup(t, { threads: [{ id: a }, { id: b }] });
   s.start();
   for (const extra of [
     { generation: undefined }, { generation: 'bad' }, { config_path: undefined },
-    { config_path: 'relative' }, { config_path: join(s.dir, 'missing') },
-    { codex_home: join(s.dir, 'missing') }, { caller: '' }, { hub: 'not-a-url' },
+    { config_path: 'relative' }, { codex_home: 'relative' }, { caller: '' }, { hub: 'not-a-url' },
     { profile: '  ' }, { thread_id: 'bad' }, { created_at: 'November 1, 2026' },
     { expires_at: 'bad' }, { idle_dormant_hours: -1 }, { attended: 'yes' },
   ]) {
@@ -557,6 +557,57 @@ test('complete authority rejects every legacy, malformed, or unresolved row with
   writeFileSync(s.bindingsPath, '{broken');
   await s.reload();
   assert.equal(s.subscribed(a), false, 'corruption revokes existing admission');
+});
+
+test('a binding whose home or config was deleted stops alone, and starts again when it is back', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const [a, b] = [uuid(102), uuid(103)];
+  const s = await setup(t, { threads: [{ id: a }] });
+  const other = await startFakeCodexAppServer({ dir: join(s.dir, 'other') });
+  t.after(() => other.close());
+  other.setThread({ id: b, status: { type: 'idle' } }); other.attachOther(b);
+  const home = join(s.dir, 'other', 'home'), config = join(s.dir, 'other', 'config.toml');
+  writeFileSync(config, '', { mode: 0o600 });
+  const list = [s.binding(a, 1), s.binding(b, 2, { codex_home: home, config_path: config })];
+  s.writeBindings(list);
+  s.start();
+  await eventually(() => s.subscribed(a) && other.subscribers(b).length === 1, 'both homes subscribed');
+  for (const [path, missing] of [[config, 'config'], [home, 'codex_home']]) {
+    renameSync(path, path + '.away');
+    await s.reload();
+    assert.equal(other.subscribers(b).length, 0, missing + ' is gone');
+    assert.ok(s.subscribed(a), 'the other binding goes on');
+    assert.deepEqual(s.logged('codex_binding_unusable').at(-1)?.meta, { threadId: b, missing });
+    const logs = s.logged('codex_binding_unusable').length;
+    await s.reload();
+    assert.equal(s.logged('codex_binding_unusable').length, logs, 'one line per change');
+    // It still reserves its recipient.
+    s.writeBindings([...list, s.binding(uuid(104), 3, { caller: 'peer_2' })]);
+    await s.reload();
+    assert.equal(s.subscribed(a), false, 'a second owner of one recipient stops everything');
+    s.writeBindings(list);
+    renameSync(path + '.away', path);
+    await s.reload();
+    await eventually(() => s.subscribed(a) && other.subscribers(b).length === 1, 'both are back');
+  }
+});
+
+test('a send that an earlier binding left open is listed in the status and does not stop the new binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const id = uuid(105), s = await setup(t, { threads: [{ id }] });
+  const old = s.binding(id, 1), status = () => JSON.parse(readFileSync(s.bindingsPath + '.status.json', 'utf8')).bindings[0];
+  s.writeBindings([old]);
+  const first = s.start(); await eventually(() => s.subscribed(id), 'the first binding is live'); await first.stop();
+  const owner = { profile: old.profile, as: '', hub: old.hub, caller: old.caller, codexHome: s.home, threadId: id, configPath: old.config_path, generation: old.generation };
+  // The connector imports the caller's store only once, so write to its own.
+  const ledger = openLedger(join(dirname(s.bindingsPath), 'delivery.sqlite'), s.clock);
+  ledger.kv('codex').set('inflight:vn.old', JSON.stringify({ owner, threadId: id, key: 'vn.old', claim: 'c'.repeat(24), attempt: 'd'.repeat(32), deliveries: ['dly_old'],
+    method: 'turn/steer', attemptTurnId: 'gone', priorTurnId: null, acceptedAt: T, state: 'pending' }));
+  ledger.close();
+  s.writeBindings([s.binding(id, 1, { generation: 'e'.repeat(32) })]);
+  // The server knows the subscription before the client has its answer: wait for the watch that follows.
+  const watches = () => readFileSync(s.trace, 'utf8').split('\n').filter(line => line === '--net p1 watch --json').length, before = watches();
+  s.start(); await eventually(() => s.subscribed(id) && watches() > before, 'the new binding is live'); await s.reload();
+  assert.deepEqual([status().generation, status().liveness, status().set_aside], ['e'.repeat(32), { live: true }, ['dly_old']]);
+  assert.equal(s.logged('codex_recovery_quarantined').length, 0);
 });
 
 test('recipient aliases, delegated recipients, and canonical thread conflicts reject the whole authority', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

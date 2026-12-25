@@ -55,12 +55,12 @@ func (c countedConn) QueryContext(ctx context.Context, q string, args []driver.N
 
 func countStatements(t *testing.T, env *testhub.Env, match string) *statementCounter {
 	t.Helper()
-	original := env.Hub.DB.DB
+	original := *env.Hub.DB
 	c := &statementCounter{driver: original.Driver(), match: match,
 		dsn: "file:" + filepath.Join(env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=busy_timeout(5000)"}
 	counted := sql.OpenDB(c)
-	env.Hub.DB.DB = counted
-	t.Cleanup(func() { env.Hub.DB.DB = original; counted.Close() })
+	env.Hub.DB.DB, env.Hub.DB.Writer = counted, nil // writes go through it too
+	t.Cleanup(func() { env.Hub.DB.DB, env.Hub.DB.Writer = original.DB, original.Writer; counted.Close() })
 	return c
 }
 

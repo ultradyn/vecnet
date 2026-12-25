@@ -91,7 +91,8 @@ func piExtensionName(profile string) string { return "vecnet-" + profile + ".ts"
 // the session file only once the session holds a user or assistant entry,
 // so those entries stay in memory and die with the process. They are then
 // kept in a durable sidecar file beside that session file, which the
-// session that finally opens the file consumes on its first prompt —
+// session that finally opens the file consumes on its first prompt (its
+// second without VECNET_PROFILE, as the first then only binds the profile) —
 // including a /reload of the same session, which re-imports the module and
 // so loses the in-memory handoff.
 //
@@ -151,7 +152,7 @@ const getHandoff = (key) => {
 // written a transcript for yet (pi creates the file only once the session
 // holds a user or assistant entry, so sendMessage's entries would die with
 // the process). The session that finally opens that session file consumes
-// the sidecar on its first prompt — a fresh process, or a /reload, which
+// the sidecar on that first or second prompt — a fresh process, or a /reload, which
 // re-imports the module and loses the in-memory handoff. Entries expire
 // like the in-memory ones, and expired sidecars for this profile are swept
 // when one is written, so abandoned switches cannot pin files either.

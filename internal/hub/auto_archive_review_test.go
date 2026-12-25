@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/prefs"
+	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -41,6 +43,36 @@ func TestReviewFreshDotLinkIsNotIdle(t *testing.T) {
 	}
 }
 
+// writesWait waits until n writes are in line for their turn. A write is counted a
+// moment before it is in line, and until then the next one can still get before it.
+func writesWait(db *store.DB, n int) bool {
+	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() < n || !countedWritesInLine(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
+}
+
+// countedWritesInLine reports whether no write is on its way into the line.
+func countedWritesInLine() bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if _, state, _ := strings.Cut(g, " ["); strings.Contains(g, "store.(*gate).enter(") && !strings.HasPrefix(state, "select") {
+			return false
+		}
+	}
+	return true
+}
+
 func TestReviewPrincipalSendRacesIdleSweep(t *testing.T) {
 	env := testhub.Start(t)
 	ctx := context.Background()
@@ -58,7 +90,6 @@ func TestReviewPrincipalSendRacesIdleSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.Hub.DB.SetMaxOpenConns(1)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	env.Hub.Now = func() time.Time { once.Do(func() { close(entered); <-release }); return env.Now.Now() }
@@ -68,14 +99,9 @@ func TestReviewPrincipalSendRacesIdleSweep(t *testing.T) {
 		done <- err
 	}()
 	<-entered
-	waits := env.Hub.DB.Stats().WaitCount
 	swept := make(chan error, 1)
 	go func() { _, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); swept <- err }()
-	deadline := time.Now().Add(5 * time.Second)
-	for env.Hub.DB.Stats().WaitCount == waits && time.Now().Before(deadline) {
-		runtime.Gosched()
-	}
-	if env.Hub.DB.Stats().WaitCount == waits {
+	if !writesWait(env.Hub.DB, 1) {
 		close(release)
 		t.Fatal("sweep never queued")
 	}
@@ -138,7 +164,6 @@ func TestReviewPrincipalPresenceRacesIdleSweep(t *testing.T) {
 	if err := env.Hub.DB.QueryRow(`SELECT prn_id FROM peers WHERE peer_id=?`, p).Scan(&prn); err != nil {
 		t.Fatal(err)
 	}
-	env.Hub.DB.SetMaxOpenConns(1)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	env.Hub.Now = func() time.Time { once.Do(func() { close(entered); <-release }); return env.Now.Now() }
@@ -147,14 +172,9 @@ func TestReviewPrincipalPresenceRacesIdleSweep(t *testing.T) {
 		presenceDone <- env.Hub.SetPresence(ctx, auth.Caller{Kind: "principal", PrincipalID: prn}, p, hub.PresenceReport{State: "working"})
 	}()
 	<-entered // SetPresence owns BEGIN IMMEDIATE, before committing its fresh presence.
-	waits := env.Hub.DB.Stats().WaitCount
 	sweepDone := make(chan error, 1)
 	go func() { _, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); sweepDone <- err }()
-	deadline := time.Now().Add(5 * time.Second)
-	for env.Hub.DB.Stats().WaitCount == waits && time.Now().Before(deadline) {
-		runtime.Gosched()
-	}
-	if env.Hub.DB.Stats().WaitCount == waits {
+	if !writesWait(env.Hub.DB, 1) {
 		close(release)
 		t.Fatal("sweep never queued")
 	}

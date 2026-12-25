@@ -98,7 +98,7 @@ func TestFixtureReopenAndCloneKeepExplicitPolicy(t *testing.T) {
 	}
 	env := testhub.Start(t)
 	clone := env.CloneDB(t)
-	for _, db := range []*sql.DB{reopened.DB, env.Hub.DB.DB, clone.Hub.DB.DB} {
+	for _, db := range []*sql.DB{reopened.DB, reopened.Writer, env.Hub.DB.DB, env.Hub.DB.Writer, clone.Hub.DB.DB, clone.Hub.DB.Writer} {
 		var got int
 		if err := db.QueryRow(`PRAGMA synchronous`).Scan(&got); err != nil || got != 1 {
 			t.Fatalf("fixture policy reverted: %d %v", got, err)

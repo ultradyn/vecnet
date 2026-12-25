@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,9 +24,8 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 	h := env.Hub
 	h.Cfg.DeliveryReferences = true
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	active, release, sendBegin := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var holdOnce, releaseOnce, beginOnce sync.Once
-	var watchSend atomic.Bool
+	active, release := make(chan struct{}), make(chan struct{})
+	var holdOnce, releaseOnce sync.Once
 	var workers sync.WaitGroup
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer func() {
@@ -36,8 +34,8 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 		workers.Wait() // Also join on assertion failures, before testhub closes DB.
 	}()
 
-	// Observe real SQLite transaction boundaries on every physical connection,
-	// without global driver hooks or production instrumentation. Hold COMMIT
+	// Observe real SQLite transaction boundaries on every connection that the slice
+	// can get, without global driver hooks or production instrumentation. Hold COMMIT
 	// compilation after the event conversion and checkpoint writes have run.
 	// Authorizers only signal/wait; they never issue SQL on their connection.
 	const poolSize = 4
@@ -61,21 +59,14 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 				return fmt.Errorf("SQLite authorizer unavailable")
 			}
 			return registerer.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, _, _, _ string) sqlite.AuthorizerReturnCode {
-				if action == sqlite.AuthTransaction {
-					switch arg1 {
-					case "COMMIT":
-						holdOnce.Do(func() {
-							close(active)
-							select {
-							case <-release:
-							case <-ctx.Done():
-							}
-						})
-					case "BEGIN":
-						if watchSend.Load() {
-							beginOnce.Do(func() { close(sendBegin) })
+				if action == sqlite.AuthTransaction && arg1 == "COMMIT" {
+					holdOnce.Do(func() {
+						close(active)
+						select {
+						case <-release:
+						case <-ctx.Done():
 						}
-					}
+					})
 				}
 				return sqlite.AuthorizerOK
 			})
@@ -143,7 +134,6 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 		err      error
 	}
 	sendDone := make(chan sendResult, 1)
-	watchSend.Store(true)
 	workers.Go(func() {
 		// Reuse the frozen send-byte fixture, including escaped Unicode, rather
 		// than constructing expected new bytes from the reference being tested.
@@ -158,14 +148,9 @@ func TestBackfillConcurrentTrafficDuringConversionTransaction(t *testing.T) {
 		response, _, err := h.Send(ctx, auth.Caller{Kind: "peer", PeerID: guardA, PrincipalID: guardPrn}, request, "http_send")
 		sendDone <- sendResult{response, err}
 	})
-	select {
-	case <-sendBegin: // SQLite is compiling the send's actual BEGIN IMMEDIATE.
-	case <-sendDone:
-		t.Fatal("send returned without attempting a transaction")
-	case <-ctx.Done():
-		t.Fatal("send never attempted a transaction while conversion held the writer")
+	if !writesWait(h.DB, 1) {
+		t.Fatal("the send did not wait for its turn while the conversion had it")
 	}
-	watchSend.Store(false)
 	readExact() // A public reader progresses while both writers are in flight.
 	select {
 	case <-sendDone:

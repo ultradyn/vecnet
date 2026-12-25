@@ -112,7 +112,7 @@ messaging:
   codex bind [--thread UUID] [--codex-home DIR] [--ttl DUR] [--idle-dormant DUR] [--attended] [--renew]
        [--expect-generation GENERATION]; thread defaults to CODEX_THREAD_ID; handoff requires expected generation
        opt in to app-server delivery; ttl defaults to 24h (1h–168h); unattended needs -a never or auto reviewer
-  codex unbind [--thread UUID] | codex bindings [--json]
+  codex unbind [--thread UUID [--codex-home DIR]] | codex bindings [--json]
   launcher setup --project ALIAS --repo PATH --base-ref REF [--backend codex-app-server|acp] [--write] [--force]
        native: [--codex-home DIR] [--model M] [--effort E]; ACP: --acp-command PATH [--acp-arg ARG]… [--acp-provider claude] [--acp-mode default]
   launcher install [--source CHECKOUT] [--node PATH] [--vecnet-bin PATH] [--write] [--enable] [--start]
@@ -1474,9 +1474,7 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	if err != nil {
 		return err
 	}
-	if err := ch.rememberMessages(map[string]string{resp.MessageID: resp.ThreadID}); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, map[string]string{resp.MessageID: resp.ThreadID})
 	if a.json {
 		return a.emitJSON(raw)
 	}
@@ -1570,7 +1568,7 @@ func sendRefused(err error) bool {
 		return false
 	}
 	switch he.Code {
-	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal":
+	case "bad_response", "unauthenticated", "forbidden", "client_rate_limited", "hub_moved", "internal", "storage_busy":
 		return false
 	}
 	return true
@@ -1941,6 +1939,14 @@ func (a *app) cmdAck(args []string) error {
 	return nil
 }
 
+// rememberMessages caches message → thread for reply. That a stopped command did not
+// wait for a busy cache is no news for its reader.
+func (a *app) rememberMessages(ch cache, pairs map[string]string) {
+	if err := ch.rememberMessages(a.ctx, pairs); err != nil && !errors.Is(err, a.ctx.Err()) {
+		a.warn("message cache: %v", err)
+	}
+}
+
 // rememberEvents caches message → thread for every delivery in evs.
 func (a *app) rememberEvents(ch cache, evs []envelope.Event) {
 	// Defensive seam for callers outside poll; HTTP policy is checked at admission.
@@ -1955,9 +1961,7 @@ func (a *app) rememberEvents(ch cache, evs []envelope.Event) {
 		f := eventFieldsOf(ev)
 		pairs[f.messageID] = f.thread
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, pairs)
 }
 
 // --- threads / thread / peers / groups ---
@@ -2081,9 +2085,7 @@ func (a *app) cmdThread(args []string) error {
 	for _, m := range body.Messages {
 		pairs[m.MessageID] = m.ThreadID
 	}
-	if err := ch.rememberMessages(pairs); err != nil {
-		a.warn("message cache: %v", err)
-	}
+	a.rememberMessages(ch, pairs)
 	if a.json {
 		return a.emitJSON(raw)
 	}

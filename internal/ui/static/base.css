@@ -60,7 +60,7 @@ span,b,time,code,a{unicode-bidi:isolate}
 .linkbtn{border:0;background:none;color:var(--dim);font-size:12px;padding:6px 9px;text-align:left}
 .linkbtn:hover{color:var(--text)}
 /* hidden, it sits its own height and its shadow above the page */
-#toast{position:fixed;top:18px;left:50%;transform:translateX(-50%) translateY(calc(-100% - 60px));z-index:70;background:#1e2640;border:1px solid var(--line2);color:var(--text);padding:9px 14px;border-radius:8px;font-size:13px;transition:transform .25s ease;box-shadow:0 10px 30px #0008;max-width:80vw;overflow-wrap:anywhere}
+#toast{position:fixed;inset:18px auto auto 50%;margin:0;overflow:visible;transform:translateX(-50%) translateY(calc(-100% - 60px));z-index:70;background:#1e2640;border:1px solid var(--line2);color:var(--text);padding:9px 14px;border-radius:8px;font-size:13px;transition:transform .25s ease;box-shadow:0 10px 30px #0008;max-width:80vw;overflow-wrap:anywhere}
 #toast.on{transform:translateX(-50%) translateY(0)}
 /* a failure must not look like a success */
 #toast.bad{border-color:#fb718599;background:#2a1626;color:#fecdd3}
@@ -216,9 +216,24 @@ a.plink:hover,span.plink:hover{color:var(--violet);border-bottom-color:var(--vio
 /* This browser's appearance (appearance.js; set before first paint by
    appearance-boot.js). Light inverts the dark palette, hue kept, until a
    dedicated light palette exists; pictures, the logo and emoji glyphs (not a
-   chip's face) are put back. Top-layer dialogs, out of the root filter's reach,
-   invert themselves over a light scrim; the image viewer stays a dark lightbox. */
-:root[data-theme=light]{filter:invert(1) hue-rotate(180deg)}
+   chip's face) are put back. Each part of the page has the filter, not :root,
+   whose filter Firefox applies to the top layer too, and not #app, which would
+   then hold its position:fixed parts. The parts are opaque, so that see-through
+   colours mix before they invert; #ecf0fa is --bg inverted. Dialogs, and a toast
+   over one, invert themselves, a dialog over a light scrim; the image viewer
+   stays a dark lightbox. */
+:root[data-theme=light],:root[data-theme=light] body{background:#ecf0fa}
+/* No filter reaches the page's own scrollbar: it keeps its dark track. */
+:root[data-theme=light]{scrollbar-color:var(--line2) var(--bg)}
+:root[data-theme=light]:hover{scrollbar-color:#3d4a73 var(--bg)}
+:root[data-theme=light] :is(#login,#toast,.skip,.notices,.side,main:not(:has(>#view>.rx-pick)),#view:has(>.rx-pick)>*,aside){filter:invert(1) hue-rotate(180deg)}
+/* The reaction picker shows over the Details button, so a thread's main is not
+   one layer: its rows have the filter, and its scrollbar the inverted colours.
+   A highlighted message (.msg.target) reaches 12px past the list. */
+:root[data-theme=light] main:has(>#view>.rx-pick){background:none;scrollbar-color:#bdc8e7 transparent}
+:root[data-theme=light] main:has(>#view>.rx-pick):hover{scrollbar-color:#a8b5de transparent}
+:root[data-theme=light] #view:has(>.rx-pick)>:is(.thead,.msgs){background:var(--bg);box-shadow:-12px 0 0 var(--bg),12px 0 0 var(--bg)}
+:where(:root[data-theme=light]) :is(.login,.va main,.va aside){background:var(--bg)}
 :root[data-theme=light] :is(img,video,canvas,.logo,.rx-g){filter:invert(1) hue-rotate(180deg)}
 :root[data-theme=light] dialog[open]{filter:invert(1) hue-rotate(180deg)}
 :root[data-theme=light] dialog[open]:not(.viewer){box-shadow:0 24px 60px #fff3}

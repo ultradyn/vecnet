@@ -3,8 +3,6 @@ package hub
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -44,7 +42,7 @@ type linkGuard struct {
 	ended     bool               // EndLinkWrites ran; guarded by mu
 	waiting   []linkRefusal      // refusals whose audit row is still to be written; guarded by mu
 	writes    sync.WaitGroup     // audit rows being written after the answer
-	writeTurn sync.Mutex         // held by the one writing, so that the rest take no connection from the hub's reads
+	writeTurn sync.Mutex         // held by the one writing, for all that wait
 	writeCtx  context.Context    // those writes run on it
 	writeStop context.CancelFunc // ends the ones EndLinkWrites has no more time for
 }
@@ -154,7 +152,7 @@ func (h *Hub) writeLinkRefusals() {
 		return
 	}
 	done := len(rows)
-	if err := h.linkTx(g.writeCtx, func(tx *sql.Tx) error {
+	if err := h.DB.Tx(g.writeCtx, func(tx *sql.Tx) error {
 		for _, r := range rows {
 			if err := recordLinkRefusal(g.writeCtx, tx, r); err != nil {
 				return err
@@ -190,7 +188,7 @@ func (h *Hub) EndLinkWrites(ctx context.Context) {
 // recordLinkLockout writes the audit rows of the refusal that spends the budget
 // and burns the live codes.
 func (h *Hub) recordLinkLockout(ctx context.Context, now time.Time, n int, until time.Time) error {
-	return h.linkTx(ctx, func(tx *sql.Tx) error {
+	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := recordLinkRefusal(ctx, tx, linkRefusal{now, n}); err != nil {
 			return err
 		}
@@ -209,58 +207,4 @@ func (h *Hub) recordLinkLockout(ctx context.Context, now time.Time, n int, until
 			"failures": n, "codes_burned": burned, "locked_until": envelope.FormatTime(until),
 		})
 	})
-}
-
-// linkTx is DB.Tx for a write that must not keep a connection while it waits
-// for the write lock: the hub's other writers can hold the rest of the pool,
-// and then every read would wait too. It tries for as long as the store's busy
-// timeout, and has no connection between two tries.
-func (h *Hub) linkTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	err := h.tryLinkTx(ctx, fn)
-	for end := time.Now().Add(5 * time.Second); sqliteBusy(err) && time.Now().Before(end); err = h.tryLinkTx(ctx, fn) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	return err
-}
-
-// tryLinkTx is one try of linkTx. Only its wait for the lock is short; once it
-// has the lock, a slow disk may take its time.
-func (h *Hub) tryLinkTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	conn, err := h.DB.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("hub: link code connection: %w", err)
-	}
-	defer conn.Close() // waits for the rollback of a transaction that ctx ended
-	// The pool's next user of the connection needs the ordinary busy timeout.
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if _, err := conn.ExecContext(cleanup, `PRAGMA busy_timeout=5000`); err != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-	}()
-	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=20`); err != nil {
-		return fmt.Errorf("hub: link code connection: %w", err)
-	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("hub: link code begin: %w", err)
-	}
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("hub: link code commit: %w", err)
-	}
-	return nil
-}
-
-func sqliteBusy(err error) bool {
-	var code interface{ Code() int }
-	return errors.As(err, &code) && code.Code()&255 == 5
 }

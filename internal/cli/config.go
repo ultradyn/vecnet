@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -273,7 +274,7 @@ func (c cache) writeJSON(name string, m map[string]string) error {
 	if c.dir == "" {
 		return errors.New("no cache dir")
 	}
-	raw, err := json.MarshalIndent(m, "", " ")
+	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
@@ -296,24 +297,80 @@ func (c cache) threadOf(messageID string) (string, bool) {
 	return t, ok && t != ""
 }
 
-// rememberMessages records message_id → thread_id pairs.
-func (c cache) rememberMessages(pairs map[string]string) error {
+// messageCacheWait is how long an update of messages.json waits for its lock. A
+// hook waits here inside its state transaction. Tests change it.
+var messageCacheWait = 250 * time.Millisecond
+
+// stoppedCacheWait is what remains of that wait when the command is being stopped.
+const stoppedCacheWait = 20 * time.Millisecond
+
+var errCacheBusy = errors.New("another vecnet process is updating it; to reply to these messages, pass --thread")
+
+// tryCacheLock is platform.TryLock; tests replace it.
+var tryCacheLock = platform.TryLock
+
+// lockMessages is lockPath for messages.json with three differences. It tries at least
+// once, also for a stopped command: a watch is often ended when its line is out. It
+// asks more often, because the hooks of all profiles can meet here. And where the lock
+// call fails, as on a file system without locks, the caller goes on without the lock.
+func (c cache) lockMessages(ctx context.Context) (func(), error) {
+	f, err := platform.OpenFile(filepath.Join(c.dir, "messages.json.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	end, stopped := time.Now().Add(messageCacheWait), false
+	for {
+		ok, err := tryCacheLock(f)
+		if ok {
+			return func() { platform.Unlock(f); f.Close() }, nil
+		}
+		if err != nil {
+			return func() { f.Close() }, nil
+		}
+		if !stopped && ctx.Err() != nil {
+			stopped, end = true, time.Now().Add(min(stoppedCacheWait, time.Until(end)))
+		}
+		if !time.Now().Before(end) {
+			f.Close()
+			return nil, cmp.Or(ctx.Err(), errCacheBusy)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// rememberMessages records message_id → thread_id pairs. Every process of the
+// user shares the file, so it is read again under the lock and written back whole.
+func (c cache) rememberMessages(ctx context.Context, pairs map[string]string) error {
 	if len(pairs) == 0 || c.dir == "" {
 		return nil
 	}
-	m, err := c.readJSON("messages.json")
-	if err != nil {
-		return err // writing back would drop every pair that was not read
-	}
-	changed := false
-	for id, thr := range pairs {
-		if id != "" && thr != "" && m[id] != thr {
-			m[id] = thr
-			changed = true
+	merge := func() (m map[string]string, changed bool, err error) {
+		m, err = c.readJSON("messages.json")
+		if err != nil {
+			return nil, false, err // writing back would drop every pair that was not read
 		}
+		for id, thr := range pairs {
+			if id != "" && thr != "" && m[id] != thr {
+				m[id] = thr
+				changed = true
+			}
+		}
+		return m, changed, nil
 	}
-	if !changed {
-		return nil
+	if _, changed, err := merge(); err != nil || !changed {
+		return err
+	}
+	if err := platform.MkdirAll(c.dir, 0o700); err != nil {
+		return err
+	}
+	unlock, err := c.lockMessages(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, changed, err := merge()
+	if err != nil || !changed {
+		return err
 	}
 	if len(m) > maxCachedMessages {
 		keys := make([]string, 0, len(m))
@@ -325,7 +382,11 @@ func (c cache) rememberMessages(pairs map[string]string) error {
 			delete(m, k)
 		}
 	}
-	return c.writeJSON("messages.json", m)
+	if err := c.writeJSON("messages.json", m); err != nil {
+		return err
+	}
+	sweepStateTemps(c.dir, time.Now())
+	return nil
 }
 
 // configParseError is a TOML failure that names the file and, when the

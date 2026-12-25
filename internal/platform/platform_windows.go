@@ -313,8 +313,9 @@ func CheckPath(path string, directory, private bool) error {
 	defer f.Close()
 	return CheckFile(f, directory, private)
 }
-func TryLock(f *os.File) (bool, error) {
-	e := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+func TryLock(f *os.File) (bool, error) { return tryLock(f, windows.LOCKFILE_EXCLUSIVE_LOCK) }
+func tryLock(f *os.File, mode uint32) (bool, error) {
+	e := windows.LockFileEx(windows.Handle(f.Fd()), mode|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
 	if errors.Is(e, windows.ERROR_LOCK_VIOLATION) || errors.Is(e, windows.ERROR_IO_PENDING) {
 		return false, nil
 	}
@@ -324,11 +325,18 @@ func Unlock(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{})
 }
 func Lock(ctx context.Context, f *os.File) (func(), error) {
+	return lock(ctx, f, windows.LOCKFILE_EXCLUSIVE_LOCK)
+}
+
+// LockShared is Lock for holders that do not exclude each other, only those of Lock.
+func LockShared(ctx context.Context, f *os.File) (func(), error) { return lock(ctx, f, 0) }
+
+func lock(ctx context.Context, f *os.File, mode uint32) (func(), error) {
 	for {
 		if e := ctx.Err(); e != nil {
 			return nil, e
 		}
-		ok, e := TryLock(f)
+		ok, e := tryLock(f, mode)
 		if e != nil {
 			return nil, e
 		}
