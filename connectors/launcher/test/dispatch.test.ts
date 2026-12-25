@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
-import { failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
@@ -276,6 +276,61 @@ test('an accepted launch that stops at a failed ledger write is logged with its 
   assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch failed').map(e => e.meta), [{ jobId: d.message.metadata['vecnet.job_id'] }]);
   assert.equal(h.launches(), 0);
 });
+
+test('a launch whose branch cannot be recorded is logged with its job', async t => {
+  const h = await harness(t), heal = failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'launching' AND json_extract(NEW.data, '$.branch') IS NOT NULL");
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  await until(() => { h.clock.advance(1000); return h.statuses(jobId).some(s => s.state === 'failed'); }, 'the failed status'); heal();
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'launch failed').map(e => e.meta), [{ jobId, backend: 'fake' }]);
+});
+
+const QUEUE = /FROM ingress WHERE json_extract\(data, '\$\.state'\) = 'queued'/;
+test('failed reads of the delivery queue do not end the dispatcher: a launch and a follow-up go through without a restart, each once', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'first'); await until(() => h.replies(thread).length === 1, 'the first reply'); await settle();
+  const lines = () => h.log.entries.filter(e => /^delivery queue/.test(e.msg)).map(e => [e.level, e.msg]);
+  for (let outage = 1; outage <= 2; outage++) {
+    const heal = failReads(QUEUE, 3); t.after(heal);
+    const d = launch(h.clock.now()), m = message(thread, REQUESTER, `follow-up ${outage}`), launchedId = d.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d); await h.push('delivery', m);
+    await until(() => lines().length === 2 * outage - 1, 'the failed read');
+    for (let n = 0; n < 3; n++) { h.clock.advance(30_000); await settle(20); }
+    await until(() => h.statuses(launchedId).some(s => s.state === 'running'), 'the launch');
+    await until(() => h.backend.sessions()[0].sent.length === outage, 'the follow-up'); heal(); await settle();
+    assert.equal(h.launches(), 1 + outage); assert.equal(h.backend.sessions()[0].sent.length, outage);
+  }
+  assert.deepEqual(lines(), [1, 2].flatMap(() => [['error', 'delivery queue not read; trying again'], ['info', 'delivery queue read again']]));
+});
+
+test('while the ledger takes no write a delivery is tried again every 30 s, not without a pause, and launches once afterwards', async t => {
+  const h = await harness(t);
+  const heals = [failWrites(h, 'UPDATE ON ingress'), failWrites(h, 'INSERT ON jobs'), failWrites(h, 'INSERT ON outbox')];
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  const lines = () => h.log.entries.filter(e => /^ingress row/.test(e.msg)).map(e => e.meta!.jobId);
+  await until(() => lines().length >= 2, 'the first try'); await settle(200);
+  assert.deepEqual(lines(), [jobId, jobId], 'one try while the clock stands still');
+  h.clock.advance(30_000); await until(() => lines().length === 4, 'the second try'); await settle();
+  assert.equal(lines().length, 4); assert.equal(h.launches(), 0);
+  for (const heal of heals) heal();
+  h.clock.advance(30_000); await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch'); await settle();
+  assert.equal(h.launches(), 1); assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+});
+
+for (const [name, fail, line] of [
+  ['a failed read of the delivery queue', () => failReads(QUEUE), 'delivery queue not read; trying again'],
+  ['a failure that could not be recorded', (h: Harness) => failWrites(h, 'UPDATE ON ingress'), 'ingress row failure not recorded'],
+] as const) {
+  test(`a stop while the dispatcher waits after ${name} ends at once, and the next start launches`, async t => {
+    const h = await harness(t); await settle();
+    const heal = fail(h); t.after(() => { try { heal(); } catch { /* Healed below. */ } });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+    await until(() => h.log.entries.some(e => e.msg === line), 'the failure');
+    let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+    await until(() => stopped, 'the stop, without the clock moving');
+    heal(); await h.restart();
+    await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the launch'); await settle(); assert.equal(h.launches(), 1);
+  });
+}
 
 test('a stop while a launch waits for the directory leaves it queued; the next start launches it once', async t => {
   const h = await harness(t);

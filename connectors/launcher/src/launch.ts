@@ -195,6 +195,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
     handle = await backend.launch(spec,deps.hooks(job),signal);
   } catch (err) {
     const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
+    deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
     deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));
     await recoverFailedLaunch(deps.ledger.job(job.jobId)!,backend,deps,true);
     return {ok:false,error:'backend_error'};

@@ -35,6 +35,8 @@ const BATCH = 500;
 // A launch from a peer the directory does not hold waits for a failed read this often and this long.
 const DIRECTORY_READS = 8;
 const DIRECTORY_WAIT_MS = 600_000;
+/** How long the queue, or a row that cannot be finished, waits after the ledger failed. */
+const LEDGER_RETRY_MS = 30_000;
 const JOB_ID = /^job_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal): Promise<void>; kick(): void } {
@@ -236,7 +238,11 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
-      } catch { log.warn('ingress row failure not recorded', named(row)); }
+      } catch {
+        // The row stays queued. Without a pause it would be tried again at once, for as long as the ledger fails.
+        log.warn('ingress row failure not recorded', named(row));
+        await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
+      }
     }
     try { deps.changed?.(); } catch { /* presence is best effort */ }
   }
@@ -246,12 +252,21 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     async run(signal) {
       const threads = new Set<string>();
       const running = new Set<Promise<void>>();
+      let unread = false;
       signal.addEventListener('abort', kick, { once: true });
       while (!signal.aborted) {
         kicked = false;
         let rows: IngressRow[];
         try { rows = ledger.queued(BATCH); }
-        catch { if (signal.aborted) break; throw new Error('ingress queue unavailable'); }
+        catch {
+          if (signal.aborted) break;
+          if (!unread) log.error('delivery queue not read; trying again');
+          unread = true;
+          await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
+          continue;
+        }
+        if (unread) log.info('delivery queue read again');
+        unread = false;
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
