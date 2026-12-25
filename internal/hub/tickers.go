@@ -27,7 +27,7 @@ const (
 )
 
 // RunTickers runs the hub's periodic jobs every `every` (DefaultTickInterval
-// when <= 0) until ctx ends: ExpireDeliveries and ExpireApprovals at the
+// when <= 0) until ctx ends: sweepHosts, ExpireDeliveries and ExpireApprovals at the
 // hub's now, then OnIdle for every peer holding wake_idle deliveries whose
 // presence is now idle or unknown (a report that just went stale counts as
 // unknown, PROTOCOL §5.2, §8); every SlowTickEvery-th tick also
@@ -115,6 +115,7 @@ func (h *Hub) runTransferCleanup(ctx context.Context, every time.Duration) {
 // blob cleanup is not part of it (see runTransferCleanup).
 func (h *Hub) Tick(ctx context.Context, slow bool) {
 	now := h.Now()
+	h.sweepHosts(now) // first: the jobs below wait on the database
 	if _, err := h.ExpireNotices(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("hub: tick expire notices", "err", err)
 	}

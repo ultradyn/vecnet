@@ -62,6 +62,7 @@ Every id is a ULID (Crockford base32, no I/L/O/U) with a type prefix; a wrong pr
 | `apr_` | Approval request | sender, inside `approval_request` [EX04] |
 | `src_` | Inbound webhook source | hub at `source add` |
 | `ntc_` | Hub notice (§21.2) | hub at `notice post` |
+| `host_` | Machine that reports its sessions (§2.12); not a peer | hub at host enrolment |
 
 Cursors are opaque strings matching `^e[0-9]+\.[0-9]+$` (`<epoch>.<seq>`, e.g. `e1.10423`) [SCH, SSE]. The epoch lets the hub detect a cursor from a rebuilt log. Clients MUST treat cursors as opaque.
 
@@ -112,6 +113,8 @@ All endpoints are under the hub's public HTTPS origin. Bodies are JSON unless st
 | `PATCH /v1/peers/{id}` | principal | Disable or re-enable a peer it created and still owns | §18.4 |
 | `POST /v1/ingress/{src_id}` | per-source verification | Inbound webhook source | [T12] |
 | `POST /v1/enrol` | one-time enrolment token | Exchange token for long-lived secret | *(proposed path)* |
+| `POST /v1/hosts/enrol` | host invite, in the body | Exchange the invite for a host credential | §2.12 |
+| `POST /v1/hosts/report` | host credential | Replace the machine's session snapshot | §2.12 |
 | `GET /v1/hub/identity[?challenge=]` | none | The hub's identity key and `public_url`, plus a signature over a client challenge | §21.1 |
 | `GET /v1/hub/notices` | any authenticated caller | Active hub notices | §21.2 |
 | `POST /v1/admin/notices`, `POST /v1/admin/notices/{id}/clear` | operator credential | Post or clear a signed hub notice | §21.2 |
@@ -362,6 +365,9 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 
 | Proposed path | CLI / power | Source |
 |---|---|---|
+| `POST /v1/admin/hosts/invites` | `host invite [--ttl]`: optional body `{ttl_seconds?}` → 201 `{token, expires_at, command}`, `Cache-Control: no-store`: a single-use invite, shown once, and the `command` that redeems it when run on the machine ([below](#machines-that-report-their-sessions-2026-12-25)). `ttl_seconds` defaults to 86400 (24 h) and must be 60–604800 (7 d), else 422 `invalid_value` | 2026-12-25 |
+| `GET /v1/admin/hosts`, `GET /v1/admin/hosts/{id}` | `host list`: the machines and their latest reports | §2.13 |
+| `DELETE /v1/admin/hosts/{id}` | `host revoke <host_id>`: no body → 204. Ends the credential for good and drops the machine's sessions at once; the machine needs a new invite to come back. An unknown or already revoked id is 404 `unknown_host` | 2026-12-25 |
 | `POST /v1/admin/principals` | `principal add --name` → `prn_` id + its credential | [R10] |
 | `PUT /v1/admin/principals/{id}/limits` | `principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K]`: body `{max_peers, creates_per_hour, kinds}`, 204 | §18.4 |
 | `PUT /v1/admin/principals/{id}/default-scopes` | `principal scope <prn> (--allow IDS and/or --deny IDS, or --clear)`: body `{allow?, deny?}`, default scopes for peers it creates later, 204. Replaces both lists; two empty lists remove them, which the CLI sends only for `--clear` | §18.4 |
@@ -396,6 +402,53 @@ Admin endpoints require the operator credential [T17]. Each mirrors a CLI comman
 | `GET /v1/admin/subscriptions`, `POST …/{id}/pause`, `POST …/{id}/resume`, `DELETE …/{id}` | `subscriptions list\|pause\|resume`: dot subscription health (section 13.4); pause stops one subscription until resume, and a re-subscribe does not lift it. Operator-only DELETE takes no body; removes the exact subscription, its outbox and refresh schedule atomically, audits `subscription_remove` with its ID only, and returns 204 (404 `not_found` when already absent). An in-flight callback may finish. Messages, peer credentials and other subscriptions are retained; an active client can subscribe again with a fresh ID. Emits the existing `operator_view` subscription change; clients invalidate `subs` as well as other operator views. The web peer page offers removal with exact-ID confirmation and visible error recovery | [T02, T19] |
 
 **Principals.** `vecnet principal add --name <n>` creates a principal and prints its `prn_` id and credential. `vecnet peer add … --principal <prn_>` enrols a peer under it. `peer add` without `--principal` creates an implicit single-peer principal with the peer's display name. Only the operator reassigns a peer, with `vecnet peer move <peer> --principal <prn_>` [R10] or, for a dot, by issuing the link code whose consumption moves it (section 4.5). Kind `operator` carries the operator powers of section 16, so `peer add --kind operator` is accepted only under the operator principal (otherwise 422 `invalid_value`).
+
+#### Machines that report their sessions (2026-12-25)
+
+A machine can show the operator which AI client sessions run on it. It is a **host**, not a peer: it has a `host_` id, sends and receives no Messages and is not in the directory. Its credential can only post its own report. Host invites and credentials have their own tables, which only the two routes below check, so every other route that needs a credential answers a host credential with 401.
+
+`POST /v1/hosts/enrol`, no bearer: body `{token, label}` with the invite and the machine's hostname → 200 `{host_id, secret}`, once, `Cache-Control: no-store`. An unknown or used invite is 401 `unauthenticated`, an unused one past its `expires_at` 410 `host_invite_expired`, and a `label` that is empty or over 100 characters 422 `invalid_value`; that last one leaves the invite good. The hub masks credentials in a label, here and in a report. The label is only for display: `host_id` identifies the machine.
+
+`POST /v1/hosts/report`, `Authorization: Bearer vn_host_…` → 204. The body replaces the machine's snapshot. Unknown fields are ignored, because a machine may run a newer release than the hub:
+
+```json
+{
+  "version": "0.3.0",
+  "label": "workstation",
+  "now": "2026-12-24T10:00:02.000Z",
+  "total": 1,
+  "sessions": [
+    {
+      "key": "peer_01J00000000000000000000000",
+      "client": "claude",
+      "id": "0b6cf2a4-5a0f-4a53-9c1e-3f6f3a1d2b11",
+      "name": "astral-golem-k3x9",
+      "unnamed": true,
+      "title": "Fix the importer",
+      "cwd": "/work/app",
+      "model": "",
+      "state": "working",
+      "last_activity": "2026-12-24T10:00:00.000Z",
+      "parent": null
+    }
+  ]
+}
+```
+
+- `key` identifies a session within the report, and `parent` is another session's `key` or null. A `key` is never an id in this hub's directory.
+- `state` is `working`, `idle`, `waiting` or `not_running`; anything else becomes `""`, unknown.
+- `total` counts the sessions before the machine cut the list. A report holds at most 200 sessions (else 422 `invalid_value`) and 256 KiB (else 413 `payload_too_large`). The hub cuts `label` to 100 characters, `cwd` to 1,024 bytes and every other string to 200 characters. An empty `label` keeps the last one.
+- `now` is the machine's clock. The hub moves each `last_activity` by the difference to its own clock, and never past the time of receipt. A time it cannot read becomes `""`.
+- A machine may report once per second. A faster report is 429 `rate_limited` with `details.retry_after_seconds` 1, checked after the credential and before the body is read; it changes nothing.
+- An unknown or revoked credential is 401 `unauthenticated`. A body that is not a report is 400 `invalid_body`. Every field may be missing: a body without `sessions` says that the machine has none.
+
+What a machine does:
+
+- It reports when something other than a time changed, at most every 2 seconds, and otherwise every 30 seconds.
+- When reporting is switched off, it sends one last report with `"total": 0, "sessions": []`.
+- On 401 it keeps its credential and tries again every 10 minutes, because a hub without this route answers 401 as well. On 410 `hub_moved` it stops until reporting is switched on again. After any other failure it waits 2 seconds, then longer each time, up to 60.
+
+A report carries no message text, prompt text, transcript content, command lines or environment, but a `title` may quote a conversation. The hub keeps the latest report in memory only. Its database holds the host's id, label, credential hash, times of creation and revocation, and last report time, saved at most once a minute. After 90 seconds without a report the host is offline and its sessions are dropped.
 
 #### Hub-owned Add agent kinds (2026-11-07)
 
@@ -448,6 +501,8 @@ in section 2.12 is unchanged.
 | `GET /v1/admin/threads/{id}` | none | `{now, row: ThreadRow, files, open_approvals}` |
 | `GET /v1/admin/threads/{id}/deliveries` | `after=<msg_id>`, `limit` | `{recipients, rows, next_after}`: the per-message delivery matrix |
 | `GET /v1/admin/peers` | none | `{peers: [PeerRow…]}` |
+| `GET /v1/admin/hosts` | none | `{now, hosts: [Host…]}`, by label; revoked hosts are left out |
+| `GET /v1/admin/hosts/{id}` | none | `{now, host: Host}`; unknown or revoked 404 `unknown_host` |
 | `GET /v1/admin/loop-cuts` | `hours` | `{since, hours, total, by_reason, recent}` |
 | `GET /v1/admin/delivery-health` | none | `{blocked, failed}` |
 | `GET /v1/admin/route-stats` | exactly one `id` | `{subject, window, retained_deliveries, routes}`; [route statistics](#route-statistics-2026-11-09) below |
@@ -463,6 +518,13 @@ are the delivery and message ids for the next page, respectively, or `null` at
 the end. `hours` is an integer from 1 through 168, default 24. Invalid `limit`,
 `before`, `participant`, `exclude_participant` or `hours` returns 422 `invalid_value` with
 `details.field` naming the parameter, before the view is read.
+
+`Host` is `{host_id, label, online, created_at, last_seen, received_at, version,
+total, sessions}` (§2.12). `online` means a report in the last 90 seconds, decided
+when the host is read. An offline host has `received_at: null`, `version: ""`,
+`total: 0` and `sessions: []`; `last_seen` is null before the first report. `now`
+is the hub's clock just before the hosts were read: of two answers, keep the one
+with the later `now`.
 
 `archived` is exactly `true` or `false`; absent includes both states, and any
 other value (including empty) is 422 `invalid_value`. `q` is a title substring,
@@ -578,18 +640,22 @@ string nor null invalidates nothing.
 
 `GET /v1/admin/activity` is an operator-only SSE stream (same headers and
 `: hb` heartbeat cadence as section 2.3) of committed thread activity, for
-views of threads the operator is not in, which no Event reaches. It is
-ephemeral and lossy: nothing is stored or replayed, frames carry no `id`,
-and `Last-Event-ID` is ignored. Frames, after `retry: 3000`:
+views of threads the operator is not in, and of changed hosts (§2.12). No
+Event reaches either. It is ephemeral and lossy: nothing is stored or
+replayed, frames carry no `id`, and `Last-Event-ID` is ignored. Frames, after
+`retry: 3000`:
 
 - `event: ready`, `data: {}`: the stream is subscribed. Clients refetch the
-  thread lists they show, then apply later frames.
+  thread lists and hosts they show, then apply later frames.
 - `event: message`, `data: {thread_id, message_id, sender, kind, at}`: a
   Message was stored (a send, or the hub's approval-expiry notice), published
   after its transaction commits. `sender` is a peer id (or `hub`); `at` is the
   message's `created_at`. Metadata only: never a body or a title.
 - `event: thread`, `data: {thread_id, at}`: thread metadata changed (a
   rename); clients re-read that thread's row.
+- `event: host`, `data: {host_id, at}`: a machine's report changed something
+  other than times, or the machine went offline or was revoked; clients re-read
+  that host. Never a title, a path or a label.
 - `event: resync`, `data: {}`: this subscriber fell behind (each holds 64
   frames) and frames were dropped. Clients refetch, as on `ready`.
 - `event: hub_restarting`, `retry: N`,
@@ -1160,6 +1226,7 @@ When R2 transfers are installed, auto-spilled full message text and raw source w
 | Dots `/mcp` | OAuth 2.1 PKCE access token of the bound ChatGPT principal |
 | Grok Bot | Hosted OAuth `/mcp` by default; alternatively webhook plus its own verified CLI bearer profile (`skip_mcp`), one mode per bot (§4.5) |
 | Dots event push | The `whsec_` ChatGPT supplies at `events/subscribe` |
+| `POST /v1/hosts/report` | Per-machine host secret; every other route refuses it (§2.12) |
 | Admin | Operator credential |
 
 - **Local Codex setup and maintenance.** Enrollment from a supported root records its exact host-provided conversation before redeeming the invitation, saves credentials, and reconciles project hooks, the matching embedded standalone connector/private CLI, and an exact-thread binding. A partial result reports credentials saved/setup pending; `vecnet repair` resumes saved intent without token redemption. Readiness still requires a fresh, live, generation-matching connector observation, never installation or inventory alone. The per-user private project inventory tracks ordinary use and applied artifact paths/version/hash separately from the observed CLI; it contains no credentials or message content and grants no delivery authority. First ordinary use after an upgrade to a newer release schedules bounded background maintenance across registered managed paths, including other projects and user settings; any other version change needs an explicit `vecnet repair`. Missing paths remain deferred; custom hooks, trust and recovery state survive. Upgrades cannot transfer owners or renew expired bindings. `projects list` inspects and `projects forget PATH` removes inventory only. Empty obsolete bindings may be archived only after proving old services/processes are retired; active or unresolved owners remain an explicit conflict. Unsupported hosts retain manual inbox access; Node >=22.18, Linux user systemd or Windows per-user Task Scheduler, and a supported exact-root app-server bridge are required for managed activation.
@@ -1167,9 +1234,9 @@ When R2 transfers are installed, auto-spilled full message text and raw source w
 - **Dots never hold a vecnet secret** [T11]. The hub enforces this (section 2.12), and a link code revokes any peer credential or enrolment token left on the dot from before it did.
 - **CLI profiles:** `~/.config/vecnet/config.toml` holds named profiles, each a hub URL plus a peer, principal or operator credential; `--net` selects; `--as <peer>` picks a principal's peer [T17]. One peer per long-lived agent identity; sessions reuse that identity's stored credential [T17].
 - **Send scopes:** default allow-all among enrolled peers and teams; per-peer allow/deny lists set by the operator; ad hoc group creation respects the same scopes [T11]. Scopes gate sends and group creation only: every peer MAY read the directory, and thread history is readable by participants only [R24] (and by the operator, section 2.8). A send to a team or group is checked per member as if each were addressed directly: a deny on the group or on any member refuses the whole send (403 `scope_denied`, `details.recipient` the member, `details.via` the group); under allow-list scopes each member must be allowed unless the group or team itself is. Group membership is not required to address a group.
-- **Audit:** append-only table of actor (the sending peer id; `operator` for an admin action taken with the operator credential; `hub` for a hub-initiated action; the principal's `prn_` id for a principal's own peer provisioning, §18.4), action (`send`, `ack`, `enrol`, `enrol_reissue`, `enrol_revoke`, `rotate`, group create/change, `purge`, scope change, `event_subscribe` with the callback host only, `subscription_pause`, `subscription_resume` with the reason of the pause it lifted, `subscription_remove`, `oauth_token_reuse`), target ids, timestamp [T11]; loop cuts are also audited [T16].
+- **Audit:** append-only table of actor (the sending peer id; `operator` for an admin action taken with the operator credential; `hub` for a hub-initiated action; the principal's `prn_` id for a principal's own peer provisioning, §18.4), action (`send`, `ack`, `enrol`, `enrol_reissue`, `enrol_revoke`, `rotate`, group create/change, `purge`, scope change, `event_subscribe` with the callback host only, `subscription_pause`, `subscription_resume` with the reason of the pause it lifted, `subscription_remove`, `oauth_token_reuse`, `host_invite`, `host_enrol` with the label and the new `host_` id as actor, `host_revoke`), target ids, timestamp [T11]; loop cuts are also audited [T16].
 - **Logging:** Message bodies and secrets MUST NOT enter logs or audit rows; redaction lives in the logger [T11]. MCP transport diagnostics log each parsed `initialize` and other requests with an allowed foreign Origin at INFO, and Origin/version/session/Accept refusals at WARN, using only client name/version (64 runes each), requested and negotiated protocol versions, Origin presence and normalized foreign origin (100 runes), Accept (100 runes), session-id presence, caller kind and authenticated peer id. They omit Authorization, cookies, bodies and session id values; Origin checks still precede authentication.
-- **Secrets at rest:** bearer, principal, operator and enrolment secrets are stored only as SHA-256 hashes. Signing keys (route and notify `whsec_`, the blob-token `hub_key`) must be usable for HMAC and so are stored in plaintext, protected by the 0700 data directory. Before opening `hub.db` the hub clears group and other permission bits on an existing data directory (a volume mount is often 0755), and refuses to start when it cannot.
+- **Secrets at rest:** bearer, principal, operator, enrolment and host secrets and host invites are stored only as SHA-256 hashes. Signing keys (route and notify `whsec_`, the blob-token `hub_key`) must be usable for HMAC and so are stored in plaintext, protected by the 0700 data directory. Before opening `hub.db` the hub clears group and other permission bits on an existing data directory (a volume mount is often 0755), and refuses to start when it cannot.
 
 ---
 
@@ -1272,7 +1339,7 @@ Setup is advisory, not authority: the user's pasted prompt grants only its state
 ### 13.7 `vecnet` CLI [T17, ADR1]
 
 - [ ] Single static Go binary per OS/arch.
-- [ ] Commands: `send <peer|group> "text" [--thread] [--reply-to] [--wake|--wake-idle|--hold] [--attach FILE]`, `reply <message_id> "text"`, `react <message_id> <emoji|name> [--remove] [--wake|--wake-idle|--hold]` (§17.6), `inbox [--since CURSOR] [--ack] [--limit N] [--include-sender-chain] [--no-display-proof]`, `blob get SHA [--blob-id ID] --out PATH [--json]`, `ack <cursor>`, `watch [--for-monitor] [--once]`, `hook [--event user-prompt|post-tool|session-start] [--auto-ack] [--mcp NAME]`, `hook --client agy [--profile P] [--event session-start|pre-invocation] [--mcp NAME]` (the Antigravity hook: `{}` or one `injectSteps` `systemMessage`, never `userMessage`; see the [agy connector guide](connectors/agy.md)), `hook --client pi [--profile P]` (the pi extension hook: a JSON payload on stdin, `{"additionalContext": …}` or nothing on stdout; see the [pi connector guide](connectors/pi.md)), `hook install [--client claude|codex|agy|pi] [--write] [--settings PATH] [--mcp]` (`--mcp` with `--client claude` or `agy`; `--client agy` writes `<git top-level>/.agents/hooks.json` and, with `--mcp`, `.agents/mcp_config.json` per worktree; `--client pi [--global]` writes the extension `.pi/extensions/vecnet-P.ts`), `hook rebind [--profile P]` (§13.9), `mcp` (the stdio relay below), `threads`, `thread <id> [--after MESSAGE_ID]`, `peers`, `groups create|add|list`, `presence set <state>`, `presence subscribe <all|teams|none>`; admin `principal add|limits|scope|list` (§18.4), `peer add [--principal]|invite|move|link|rotate|scope`, `guide` (the agent manual; no config needed), `source add`, `route add|verify|list|rotate|update|remove|stats` (§§2.12–2.13; `route list [--json]`, `route rotate <route_id> --key-file PATH`, `route update <route_id> [--url URL] [--key-file PATH] [--grokbot-transport delivery_v1|recipient_drain_v1]`, `route remove <route_id>`), `dead-letters list|retry|discard` [R08, R10, R15, R22].
+- [ ] Commands: `send <peer|group> "text" [--thread] [--reply-to] [--wake|--wake-idle|--hold] [--attach FILE]`, `reply <message_id> "text"`, `react <message_id> <emoji|name> [--remove] [--wake|--wake-idle|--hold]` (§17.6), `inbox [--since CURSOR] [--ack] [--limit N] [--include-sender-chain] [--no-display-proof]`, `blob get SHA [--blob-id ID] --out PATH [--json]`, `ack <cursor>`, `watch [--for-monitor] [--once]`, `hook [--event user-prompt|post-tool|session-start] [--auto-ack] [--mcp NAME]`, `hook --client agy [--profile P] [--event session-start|pre-invocation] [--mcp NAME]` (the Antigravity hook: `{}` or one `injectSteps` `systemMessage`, never `userMessage`; see the [agy connector guide](connectors/agy.md)), `hook --client pi [--profile P]` (the pi extension hook: a JSON payload on stdin, `{"additionalContext": …}` or nothing on stdout; see the [pi connector guide](connectors/pi.md)), `hook install [--client claude|codex|agy|pi] [--write] [--settings PATH] [--mcp]` (`--mcp` with `--client claude` or `agy`; `--client agy` writes `<git top-level>/.agents/hooks.json` and, with `--mcp`, `.agents/mcp_config.json` per worktree; `--client pi [--global]` writes the extension `.pi/extensions/vecnet-P.ts`), `hook rebind [--profile P]` (§13.9), `mcp` (the stdio relay below), `threads`, `thread <id> [--after MESSAGE_ID]`, `peers`, `groups create|add|list`, `presence set <state>`, `presence subscribe <all|teams|none>`; admin `principal add|limits|scope|list` (§18.4), `peer add [--principal]|invite|move|link|rotate|scope`, `host invite [--ttl] [--copy]|list|revoke <host_id>` (§2.12), `guide` (the agent manual; no config needed), `source add`, `route add|verify|list|rotate|update|remove|stats` (§§2.12–2.13; `route list [--json]`, `route rotate <route_id> --key-file PATH`, `route update <route_id> [--url URL] [--key-file PATH] [--grokbot-transport delivery_v1|recipient_drain_v1]`, `route remove <route_id>`), `dead-letters list|retry|discard` [R08, R10, R15, R22].
 - [ ] **Route statistics (2026-11-09).** `vecnet --net P route stats <peer_id|route_id|sub_id> [--json]` uses the selected profile and the operator-only [§2.13 contract](#route-statistics-2026-11-09). Exactly one positional selector makes one encoded stats GET; missing/extra selectors are local usage errors before helper client selection. Existing startup/identity requests may still occur. Global `--json` works before or after the verb, before an option terminator; `route -- stats ID` and `route stats -- ID` preserve literal arguments after `--`. Global `--as` adds no query parameter or authority. JSON preserves every shared DTO field/null/empty array; human output labels the newest-1000-per-route/168h sample, shared route-wide data and separate retained-delivery evidence, shows current owner/hostname and last fields, and uses `-` for null while preserving measured zero. Errors retain existing exit classes with fixed sanitized messages, excluding selectors, remote text, URLs and credentials. This read adds no configuration/authentication flow or UI.
 - [ ] **Hub notices and identity (2026-11-05).** `profile show | pin [--accept FP] | repoint URL [--force] | follow` inspects and pins the profile's hub key and verifies a new hub URL before switching (§21.5). Admin `notice post --kind maintenance|restart|moving --message TEXT [--at TIME] [--new-url URL] [--expires DUR|TIME]`, `notice list` and `notice clear ID | --kind K` (§21.2). `notice list` works with any credential; `post` and `clear` refuse a non-operator credential locally, without calling the admin endpoints. `--expires` takes a Go duration (`6h`) or a wire timestamp; `notice post` and `notice list` print `<notice_id> <text>`, the text built as for the `hub_notice` monitor line, carried whole and never cut (2026-12-20, issue #108): the hub caps the message at 1024 bytes but a moving notice's `new_url` only at the 256 KiB request cap, so a valid notice can be a wide line, and no recovery command exists once the notice is cleared, replaced or expired — `notice list` is active-only — so a cut could not be honestly marked.
 - [ ] **Profile selection and bare runs (2026-11-04).** A profile is named by `--net` (hook: `--profile`), else `VECNET_PROFILE`. An empty `--net` (an unset shell variable) is a usage error, not a bare run. A run naming neither is *bare*; the config's legacy `default` key no longer selects anything, and enrol never writes it. A config whose `default` names a profile holding a `vn_operator_` credential is refused for every hub command, with the fix (`operator_profile = "<that name>"`).
@@ -1829,15 +1896,15 @@ Codes typed during a lockout are refused unread and not audited; the per-client 
 
 | Request | Cost |
 |---|---|
-| `POST /v1/enrol`, `POST /oauth/register`, `GET`/`POST /oauth/authorize`, `POST /oauth/token` | one token each |
+| `POST /v1/enrol`, `POST /v1/hosts/enrol`, `POST /oauth/register`, `GET`/`POST /oauth/authorize`, `POST /oauth/token` | one token each |
 | `GET /v1/hub/identity?challenge=` (2026-11-05, §21.1): each signature costs the hub an Ed25519 sign | one token each; without `challenge` the metadata is free |
-| `/v1/ingress/{src}` (401, 403, 404), `GET /v1/blobs/{sha}?t=` (401, 403, 404), `/mcp` (401) | one token per failure; a client with none left is refused before the handler, except an `/mcp` request that carries `Authorization` |
+| `/v1/ingress/{src}` (401, 403, 404), `GET /v1/blobs/{sha}?t=` (401, 403, 404), `/mcp` (401), `POST /v1/hosts/report` (401) | one token per failure; a client with none left is refused before the handler, except an `/mcp` request or a host report that carries `Authorization` |
 | Any other path with a bearer that does not resolve | one token per 401; with none left, 429 instead of the 401 |
 | A credential that resolves; `/healthz`, `/ui`, `/.well-known/*`, `/oauth/consent.css` | free |
 
 So a good credential is never limited by this, even from an address that a broken client has drained. A refused request gets **429 `client_rate_limited`** with `Retry-After` (whole seconds, at least 1) and `details.retry_after_seconds`. The consent form's lockout (20.1) is a separate, HTML 429.
 
-**Read before write.** `POST /v1/enrol` refuses an unknown or spent token, and `POST /oauth/token` an unknown authorization code or refresh token, with a read **before** opening the write transaction, so junk never queues on the store's write lock. A known but spent code or refresh token still goes into the transaction, where reuse revokes its family (section 4.5).
+**Read before write.** `POST /v1/enrol` and `POST /v1/hosts/enrol` refuse an unknown or spent token, and `POST /oauth/token` an unknown authorization code or refresh token, with a read **before** opening the write transaction, so junk never queues on the store's write lock. A known but spent code or refresh token still goes into the transaction, where reuse revokes its family (section 4.5).
 
 ### 20.3 Timeouts, connections and HSTS
 
