@@ -960,11 +960,6 @@ func TestCapsCountTheBodyAsSent(t *testing.T) {
 func TestInboxReplacesMalformedJobText(t *testing.T) {
 	env := testhub.Start(t)
 	_, aSecret := env.NewPeer("session", "a1")
-	b, bSecret := env.NewPeer("session", "b1")
-	headers := map[string]map[string]string{}
-	for _, era := range []string{mcpserver.ProtoCurrent, mcpserver.ProtoLegacy} {
-		headers[era] = mcpEraHeaders(t, env, bSecret, era)
-	}
 	for i, tc := range []struct{ name, sent, want string }{
 		{"invalid UTF-8", "{\"a\":\"x\xffy\",\"n\":12345678901234567890.10}", "{\"a\":\"x\ufffdy\",\"n\":12345678901234567890.10}"},
 		{"in a key", "{\"a\xc3\":1}", "{\"a\ufffd\":1}"},
@@ -973,13 +968,15 @@ func TestInboxReplacesMalformedJobText(t *testing.T) {
 		{"surrogate pair", `{"a":"\ud83d\ude00"}`, `{"a":"😀"}`},
 		{"no escape", `{"a":"\\ud800"}`, `{"a":"\\ud800"}`},
 	} {
+		// One reader each: a page is repaired as a whole.
+		b, bSecret := env.NewPeer("session", fmt.Sprintf("b%d", i))
 		args := fmt.Sprintf(`{"idempotency_key":"k%d","recipients":[%q],"priority":"hold","content":{"text":"x"},`+
 			`"job_request":{"version":1,"job_key":"j%d","operation":"build.run","instructions":"go","input":%s}}`, i, b, i, tc.sent)
 		if res := verbatimResult(t, env, aSecret, "vecnet_send", args); res.IsError {
 			t.Fatalf("%s: vecnet_send: %s", tc.name, res.StructuredContent)
 		}
-		for era, h := range headers {
-			raw := mcpCallRaw(t, env, bSecret, h, "tools/call", map[string]any{"name": "vecnet_inbox", "arguments": map[string]any{"limit": 200}})
+		for _, era := range []string{mcpserver.ProtoCurrent, mcpserver.ProtoLegacy} {
+			raw := mcpCallRaw(t, env, bSecret, mcpEraHeaders(t, env, bSecret, era), "tools/call", map[string]any{"name": "vecnet_inbox", "arguments": map[string]any{"limit": 200}})
 			if !utf8.Valid(raw) {
 				t.Errorf("%s %s: the answer is not UTF-8", era, tc.name)
 			}
