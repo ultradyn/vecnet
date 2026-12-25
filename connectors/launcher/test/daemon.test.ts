@@ -585,6 +585,7 @@ test('a long turn that cannot be recorded for 5 minutes is not uploaded every se
 
 test('ten sessions with long results: two upload at once, and those that wait hold up no short reply, message, approval or cancel', async t => {
   let uploading = 0, most = 0, release!: () => void; const held = new Promise<void>(resolve => { release = resolve; }), send = globalThis.fetch;
+  t.after(() => release()); // Before the harness stops its daemon, which waits for the uploads.
   t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
     if (init?.method !== 'PUT') return send(url, init);
     most = Math.max(most, ++uploading); try { await held; return await send(url, init); } finally { uploading--; }

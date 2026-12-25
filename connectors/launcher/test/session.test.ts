@@ -202,10 +202,12 @@ for (const how of ['stop', 'cancel', 'settle', 'deadline'] as const) {
     s.others[0].leave(); assert.equal(next().open, true); await tick(); assert.equal(s.turns().length, 1);
   });
 }
-test('a settle that fails behind the end of a wait does not repeat the turn, and the session goes on', async t => {
+test('a settle that fails behind the end of a wait does not repeat the turn, and the session goes on with the input that waited', async t => {
   const s = await waitingUpload(t), settle = s.handle.settle.bind(s.handle); await s.emit(s.event('long'));
+  const d = s.message('go on'); await s.lane.handleMessage(d);
   s.handle.settle = async () => { throw new Error('backend unreachable'); };
   await assert.rejects(s.lane.settle('requested', 'settled')); await tick(); assert.equal(s.turns().length, 1);
+  s.clock.advance(1000); await tick(); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
   await s.emit(finished('next')); assert.equal(s.turns().length, 2); assert.equal(s.ledger.job('job_one')!.turns, 2);
   s.handle.settle = settle; await s.lane.settle('requested', 'settled'); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
 });
