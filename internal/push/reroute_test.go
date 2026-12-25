@@ -3,6 +3,8 @@ package push_test
 import (
 	"net/http"
 	"reflect"
+	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -510,6 +512,262 @@ func TestAddRouteLeavesSentWakesAlone(t *testing.T) {
 	f.step()
 	if hits := rcv.Hits(); len(hits) != 1 || hits[0].Header.Get("webhook-id") != waiting {
 		t.Errorf("the new receiver got %d pushes, want only %s", len(hits), waiting)
+	}
+}
+
+// wrongRoute gives an owner a route whose receiver does not pass verification.
+func (f *fixture) wrongRoute(ownerKind, ownerID string) *receiver {
+	f.t.Helper()
+	rcv := newReceiver(f.t, always(http.StatusOK))
+	rcv.verifyStatus = http.StatusNotFound
+	id, _, err := f.env.Hub.AddRoute(f.ctx, ownerKind, ownerID, rcv.srv.URL)
+	if err != nil {
+		f.t.Fatalf("AddRoute: %v", err)
+	}
+	if err := f.w.Verify(f.ctx, id); err == nil {
+		f.t.Fatal("the wrong URL passed verification")
+	}
+	return rcv
+}
+
+// drainRoute gives an owner a Grok Bot route in drain mode, to a fresh receiver
+// answering with respond.
+func (f *fixture) drainRoute(ownerKind, ownerID string, respond func(int, hit) reply) (string, *receiver) {
+	f.t.Helper()
+	old := hub.GrokbotURLPattern
+	hub.GrokbotURLPattern = regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+$`)
+	f.t.Cleanup(func() { hub.GrokbotURLPattern = old })
+	rcv := newReceiver(f.t, respond)
+	id, err := f.env.Hub.AddGrokbotRouteWithTransport(f.ctx, ownerKind, ownerID, rcv.srv.URL, grokKey, hub.GrokbotTransportRecipientDrainV1)
+	if err != nil {
+		f.t.Fatalf("AddGrokbotRouteWithTransport: %v", err)
+	}
+	return id, rcv
+}
+
+// The recipient's route is removed while another one that cannot push is left,
+// and what waited is handed to that. The next route that comes takes it from
+// there, so neither it nor the rest of its thread is stuck.
+func TestNextRouteTakesWhatIsLeftWhereNothingIsPushed(t *testing.T) {
+	leftovers := map[string]struct {
+		leave       func(f *fixture, prn string) *receiver // adds the route that cannot push
+		replacement bool                                   // added after the current one, for messages that already wait
+		next        string                                 // the owner of the next route
+	}{
+		"a replacement with a wrong URL": {
+			leave:       func(f *fixture, _ string) *receiver { return f.wrongRoute("peer", f.b) },
+			replacement: true, next: "peer",
+		},
+		"an older route of its own": {
+			leave: func(f *fixture, _ string) *receiver { return f.wrongRoute("peer", f.b) }, next: "peer",
+		},
+		"an older route of its own, and its principal gets one": {
+			leave: func(f *fixture, _ string) *receiver { return f.wrongRoute("peer", f.b) }, next: "principal",
+		},
+		"its principal's route": {
+			leave: func(f *fixture, prn string) *receiver { return f.wrongRoute("principal", prn) }, next: "peer",
+		},
+		"its principal's route, and its principal gets another": {
+			leave: func(f *fixture, prn string) *receiver { return f.wrongRoute("principal", prn) }, next: "principal",
+		},
+		"a drain-mode route of its own": {
+			leave: func(f *fixture, _ string) *receiver { _, rcv := f.drainRoute("peer", f.b, started); return rcv }, next: "peer",
+		},
+	}
+	ways := map[string]struct {
+		claimed bool // a push is in flight when the route goes
+		answer  int  // its answer once the next route is there; 0: its worker died
+		dead    bool // a dead letter, retried before the next route is added
+	}{
+		"queued":                          {},
+		"in flight, then refused":         {claimed: true, answer: http.StatusServiceUnavailable},
+		"in flight, then accepted":        {claimed: true, answer: http.StatusOK},
+		"claimed by a worker that died":   {claimed: true},
+		"dead letter, retried in between": {dead: true},
+	}
+	for leftName, left := range leftovers {
+		for wayName, way := range ways {
+			t.Run(leftName+"/"+wayName, func(t *testing.T) {
+				f := setup(t, nil)
+				prn, _ := f.env.NewPrincipal("owner")
+				f.peerOf(prn)
+				var leftRcv *receiver
+				if !left.replacement {
+					leftRcv = left.leave(f, prn)
+				}
+				current, currentRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+				done := f.wake() // accepted before any of this
+				f.step()
+				sent := f.send(f.aSec, f.msg("wake"))
+				dly := sent.Deliveries[0].DeliveryID
+				var d hub.DueDelivery
+				if way.claimed || way.dead {
+					d = f.claim(dly)
+				}
+				if way.dead {
+					f.result(d, http.StatusNotFound)
+				}
+				if left.replacement {
+					leftRcv = left.leave(f, prn)
+				}
+
+				f.removeRoute(current)
+				if way.dead {
+					if err := f.env.Hub.RetryDeadLetter(f.ctx, dly); err != nil {
+						t.Fatal(err)
+					}
+				}
+				owner := f.b
+				if left.next == "principal" {
+					owner = prn
+				}
+				next, rcv := f.routeTo(left.next, owner, always(http.StatusOK))
+				if got := f.routeOf(dly); got != next {
+					t.Errorf("route = %q, want the next one, %q", got, next)
+				}
+				if way.answer != 0 {
+					f.result(d, way.answer)
+				}
+				m := f.msg("wake")
+				delete(m, "recipients")
+				m["thread_id"] = sent.ThreadID
+				later := f.send(f.aSec, m).Deliveries[0].DeliveryID
+				for range 3 {
+					f.env.Now.Advance(time.Hour)
+					f.step()
+				}
+
+				want := []string{dly, later}
+				if way.answer == http.StatusOK {
+					want = want[1:]
+				}
+				var got []string
+				for _, h := range rcv.Hits() {
+					got = append(got, h.Header.Get("webhook-id"))
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("the next route's receiver got %v, want %v in this order", got, want)
+				}
+				for _, id := range []string{done, dly, later} {
+					if r := f.row(id); r.State != "accepted" {
+						t.Errorf("delivery %s = %+v, want accepted", id, r)
+					}
+				}
+				if n := len(currentRcv.Hits()); n != 1 {
+					t.Errorf("the removed route's receiver got %d pushes, want only %s", n, done)
+				}
+				if n := len(leftRcv.Hits()); n != 0 {
+					t.Errorf("the receiver that was left over got %d pushes", n)
+				}
+			})
+		}
+	}
+}
+
+// A drain-mode route is pushed to only while it is its peer's current one. So a
+// route added beside it takes what waits there, without the wait earned there, and
+// what is claimed, unless the bot has been started.
+func TestAddedRouteTakesOverFromADrainRoute(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer       func(int, hit) reply // to the wake that is out when the route is added; nil: none is
+		claimed      bool                 // the wake is claimed, but not sent yet
+		drain, added int                  // the pushes each receiver gets
+	}{
+		"backing off":             {nil, false, 0, 1},
+		"claimed":                 {nil, true, 0, 1},
+		"the wake is refused":     {answer(http.StatusServiceUnavailable, ""), false, 1, 1},
+		"the wake starts the bot": {started, false, 1, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, nil)
+			var next string
+			var rcv *receiver
+			add := func() { next, rcv = f.routeTo("peer", f.b, always(http.StatusOK)) }
+			_, drainRcv := f.drainRoute("peer", f.b, func(n int, h hit) reply {
+				add()
+				return tc.answer(n, h)
+			})
+			dly := f.wake()
+			switch {
+			case tc.answer != nil:
+				f.w.Push(f.ctx, f.claim(dly))
+			case tc.claimed:
+				d := f.claim(dly)
+				add()
+				f.w.Push(f.ctx, d)
+			default:
+				f.exec(`UPDATE deliveries SET next_attempt_at = '2099-01-01T00:00:00.000Z' WHERE dly_id = ?`, dly)
+				add()
+				f.step()
+			}
+			if got := f.routeOf(dly); got != next {
+				t.Errorf("route = %q, want the added one, %q", got, next)
+			}
+			for range 3 {
+				f.env.Now.Advance(time.Hour)
+				f.step()
+			}
+			if n, m := len(drainRcv.Hits()), len(rcv.Hits()); n != tc.drain || m != tc.added || f.row(dly).State != "accepted" {
+				t.Errorf("the drain-mode receiver got %d pushes and the added one %d, delivery %+v; want %d and %d, accepted", n, m, f.row(dly), tc.drain, tc.added)
+			}
+		})
+	}
+}
+
+// A route that can push keeps what waits on it when another one is added, and so
+// does a peer of the same principal that the new route is not for.
+func TestAddRouteLeavesAWorkingRouteItsDeliveries(t *testing.T) {
+	f := setup(t, nil)
+	prn, _ := f.env.NewPrincipal("owner")
+	shared, _ := f.drainRoute("principal", prn, started)
+	f.peerOf(prn)
+	bystander := f.wake()
+	f.peerOf(prn)
+	first, firstRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+	queued, claimed := f.wake(), f.wake()
+	f.exec(`UPDATE deliveries SET state = 'pushed', attempt = 1, next_attempt_at = '2020-01-01T00:00:00.000Z' WHERE dly_id = ?`, claimed) // its worker died
+
+	_, nextRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+	for dly, want := range map[string]string{queued: first, claimed: first, bystander: shared} {
+		if got := f.routeOf(dly); got != want {
+			t.Errorf("route of %s = %q, want %q still", dly, got, want)
+		}
+	}
+	f.step()
+	if n := len(firstRcv.Hits()); n != 2 {
+		t.Errorf("the first route's receiver got %d pushes, want 2", n)
+	}
+	if n := len(nextRcv.Hits()); n != 0 {
+		t.Errorf("the added route's receiver got %d pushes, want none", n)
+	}
+}
+
+// The removal of a later route makes a peer's drain-mode route its current one
+// again, also when an older route that cannot push is there.
+func TestRemovedRouteBringsADrainRouteBack(t *testing.T) {
+	for name, wrong := range map[string]bool{"alone": false, "with an older one that cannot push": true} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, nil)
+			if wrong {
+				f.wrongRoute("peer", f.b)
+				f.env.Now.Advance(time.Second) // routeFor goes by age
+			}
+			drain, drainRcv := f.drainRoute("peer", f.b, started)
+			later, laterRcv := f.routeTo("peer", f.b, always(http.StatusOK))
+			waiting := f.wake()
+			f.removeRoute(later)
+			fresh := f.wake()
+			for _, dly := range []string{waiting, fresh} {
+				if got := f.routeOf(dly); got != drain {
+					t.Errorf("route of %s = %q, want the drain-mode route %q", dly, got, drain)
+				}
+			}
+			f.step()
+			// One wake stands for everything that waits; the bot reads the rest.
+			if n, m := len(drainRcv.Hits()), len(laterRcv.Hits()); n != 1 || m != 0 {
+				t.Errorf("the drain-mode receiver got %d wakes and the removed one %d pushes, want 1 and 0", n, m)
+			}
+		})
 	}
 }
 

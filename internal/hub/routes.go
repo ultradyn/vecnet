@@ -34,7 +34,8 @@ const routePrefix ids.Prefix = "route"
 // once. A peer route becomes that peer's route; a principal route becomes
 // the route of every peer of the principal that has none, and serves peers
 // enrolled later (routeFor falls back to it at send time). Queued
-// deliveries of the affected peers that have no route yet pick this one up.
+// deliveries of the affected peers that have no route yet, or one that cannot
+// push, pick this one up (waitsForRoute).
 //
 // The route is not live until Worker.Verify has answered its verification
 // challenge (MarkRouteVerified): ClaimDue skips unverified routes (§3.2).
@@ -79,7 +80,7 @@ type newRoute struct {
 
 // insertRoute inserts r for an existing owner, makes it its peer's route (a
 // principal route: of every peer of the principal that has none), and hands
-// it the queued and claimed deliveries of those peers that have no route yet.
+// it the deliveries of those peers that wait for one (waitsForRoute).
 // An unknown owner is 422 invalid_value. It returns the new id and its creation
 // time.
 func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID, now string, err error) {
@@ -120,11 +121,11 @@ func (h *Hub) insertRoute(ctx context.Context, tx *sql.Tx, r newRoute) (routeID,
 	if err != nil {
 		return "", "", fmt.Errorf("hub: assign route: %w", err)
 	}
-	// Backfill: deliveries resolved at send time to no route (pull only) now
-	// push through the peer's route.
+	// Backfill. A backoff earned on another route ends, as in rerouteDeliveries.
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE deliveries SET route_id = (SELECT p.route_id FROM peers p WHERE p.peer_id = deliveries.recipient), updated_at = ?
-		 WHERE `+waitsForRoute+` AND recipient IN (SELECT peer_id FROM peers WHERE route_id = ?)`, now, routeID); err != nil {
+		`UPDATE deliveries SET route_id = ?1, updated_at = ?2,
+		        next_attempt_at = CASE state WHEN 'queued' THEN NULL ELSE next_attempt_at END
+		 WHERE recipient IN (SELECT peer_id FROM peers WHERE route_id = ?1) AND `+waitsForRoute, routeID, now); err != nil {
 		return "", "", fmt.Errorf("hub: backfill route: %w", err)
 	}
 	if err := audit.Record(ctx, tx, "operator", "route_add", []string{routeID, r.ownerID},
@@ -178,12 +179,18 @@ func rerouteDeliveries(ctx context.Context, tx *sql.Tx, recipient, now, onRoute 
 	return nil
 }
 
-// waitsForRoute matches the deliveries without a route that take the next one
-// their recipient gets: those queued, and claims whose route went away, in case
-// their push fails. A claim holds a lease; a pushed delivery without one is a
-// reaction wake that a notification has already carried (EndDispatch), and is
-// not sent again.
-const waitsForRoute = `route_id IS NULL AND (state = 'queued' OR (state = 'pushed' AND next_attempt_at IS NOT NULL))`
+// waitsForRoute matches the deliveries that take the next route their recipient
+// gets, because nothing is pushed where they are: they have no route, or one that
+// is not verified, or a drain-mode Grok Bot route that is not their recipient's
+// current one (BeginGrokbotPOST refuses it). Any other verified route still pushes
+// what it has, so that stays there. Claims match too, in case their push fails. A
+// claim holds a lease; a pushed delivery without one is a reaction wake that a
+// notification has already carried (EndDispatch), and is not sent again.
+const waitsForRoute = `state IN ('queued', 'pushed') AND (state = 'queued' OR next_attempt_at IS NOT NULL)
+ AND (route_id IS NULL
+      OR EXISTS (SELECT 1 FROM routes r WHERE r.route_id = deliveries.route_id AND r.verified_at IS NULL)
+      OR EXISTS (SELECT 1 FROM routes r JOIN peers p ON p.peer_id = deliveries.recipient
+                 WHERE r.route_id = deliveries.route_id AND r.grokbot_transport = 'recipient_drain_v1' AND p.route_id != r.route_id))`
 
 // routeWaiting gives recipient's deliveries that wait for a route the one it has
 // now, if any.
@@ -192,7 +199,7 @@ func routeWaiting(ctx context.Context, tx *sql.Tx, recipient, now string) error 
 	if err != nil || route == nil {
 		return err
 	}
-	return rerouteDeliveries(ctx, tx, recipient, now, waitsForRoute)
+	return rerouteDeliveries(ctx, tx, recipient, now, waitsForRoute+` AND route_id IS NOT ?`, route)
 }
 
 // RouteInfo is one route as the operator sees it (GET /v1/admin/routes). It
@@ -262,7 +269,11 @@ func (h *Hub) RemoveRoute(ctx context.Context, routeID string) error {
 			return nil
 		}
 		if err := remove(
-			`UPDATE peers SET route_id = NULL WHERE route_id = ?`,
+			// A drain-mode route is pushed to only while its peer has it recorded.
+			// One that is not verified is not recorded: the principal's next route
+			// would pass the peer by.
+			`UPDATE peers SET route_id = (SELECT r.route_id FROM routes r WHERE r.owner_kind = 'peer' AND r.owner_id = peers.peer_id
+			  AND r.route_id != ?1 AND r.verified_at IS NOT NULL ORDER BY r.created_at, r.route_id LIMIT 1) WHERE route_id = ?1`,
 			`DELETE FROM route_keys WHERE route_id = ?`,
 			`DELETE FROM routes WHERE route_id = ?`,
 		); err != nil {
