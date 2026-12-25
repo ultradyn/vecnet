@@ -129,6 +129,7 @@ func newClaudeRegFixture(t *testing.T) *claudeRegFixture {
 		"XDG_CONFIG_HOME": filepath.Join(d, "config"),
 		"XDG_CACHE_HOME":  filepath.Join(d, "cache"),
 	}
+	extendClaudeEnrollmentBudget(t)
 	return f
 }
 
@@ -1338,6 +1339,7 @@ func claudeHelperReconcile(t *testing.T) {
 		fail("payload: " + err.Error())
 	}
 	claudeHelperJobSeams(t, payload.HashLog)
+	extendClaudeEnrollmentBudget(t)
 	a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return payload.Env[k] }}
 	if payload.RuntimeOK {
 		a.localRuntime = func(context.Context) error { return nil }
