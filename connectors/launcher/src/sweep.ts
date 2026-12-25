@@ -10,6 +10,11 @@ const orphanHooks: SessionHooks = {
   async onPermissionRequest(req) { return {optionId:req.defaultOnExpiry,decidedBy:'expired'}; },
   async onQuestion() { return {answers:{},answeredBy:'timeout'}; },
 };
+// What stays until a person removes it. The log names each such workspace once.
+const byHand: Record<string, string> = {
+  temp_workspace_not_empty: 'temporary workspace is not empty and stays; remove it by hand when you no longer need it',
+  removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
+};
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {
   const report: SweepReport = {settled:[],workspacesRemoved:[],skipped:[]};
   for (const backend of deps.backends.values()) {
@@ -61,10 +66,10 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
         const result = await backend.cleanupWorkspace(ref);
         if (result.removed) report.workspacesRemoved.push(path);
         else report.skipped.push({ref,path,reason:result.reason ?? 'kept'});
-        if (result.reason === 'temp_workspace_not_empty') {
+        if (!result.removed && result.reason !== undefined && Object.hasOwn(byHand,result.reason)) {
           const named = deps.ledger.kv('sweep:workspace-named'), kept = result.path ?? job.workspace; // A failed launch left no path in the ledger.
           if (!named.get(job.jobId)) {
-            deps.log.info('temporary workspace is not empty and stays; remove it by hand when you no longer need it',{jobId:job.jobId,...(kept ? {path:kept} : {})});
+            deps.log.info(byHand[result.reason],{jobId:job.jobId,...(kept ? {path:kept} : {})});
             named.set(job.jobId,'1');
           }
         }

@@ -16,8 +16,8 @@ export function workspaceRoot(configured?: string): string {
   if (!isAbsolute(root)) throw new Error('acp_workspace_root_must_be_absolute');
   return resolve(root);
 }
-export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal): Promise<string> {
-  const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
+export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal, timeoutMs = 60000): Promise<string> {
+  const r = await ctx.exec(['git', ...args], { timeoutMs, signal });
   if (r.code !== 0) throw new Error('acp_workspace_git_failed');
   return r.stdout.trim();
 }
@@ -61,6 +61,8 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
   return { mode, path, repo, branch };
 }
+// A large ignored tree on a busy disk takes minutes to delete.
+const REMOVE_MS = 10 * 60000;
 /** Whether a file is marked assume-unchanged (small letter) or skip-worktree (S): "git status" does not say that it changed.
  * A sparse checkout puts the second mark on every file it leaves out, so an absent one does not count. */
 async function hidesFiles(run: (args: string[]) => Promise<string>, path: string): Promise<boolean> {
@@ -70,13 +72,14 @@ async function hidesFiles(run: (args: string[]) => Promise<string>, path: string
   }
   return false;
 }
-/** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays. */
-export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext): Promise<{ removed: boolean; reason?: string; path?: string }> {
-  const kept = (reason: string) => ({ removed: false, reason });
+/** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays.
+ * begun: Git was asked before to remove it, so changes can be the rest of that. begin() saves this first, for a launcher that ends meanwhile. */
+export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext, begun: boolean, begin: () => void): Promise<{ removed: boolean; reason?: string; path?: string }> {
+  const kept = (reason: string) => begun ? { removed: false, reason: 'removal_failed', path: ws.path } : { removed: false, reason };
   if (ws.mode === 'project-root') return kept('project_root_retained');
   let real: string;
   try { real = await realpath(ws.path); }
-  catch (error) { return kept((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable'); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { removed: false, reason: 'missing_workspace_metadata' } : kept('workspace_unverifiable'); }
   if (ws.path !== join(root, jobId) || real !== ws.path) return kept('workspace_mismatch');
   if (ws.mode === 'temp') {
     // Not a repository, so nothing tells an agent's output from leftovers: only an empty directory goes.
@@ -86,7 +89,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
   const { repo, branch } = ws;
   if (!repo || !branch) return kept('missing_workspace_metadata');
   // The agent could write the repository's configuration: run no hook and no file monitor that it names. Git has no such switch for a clean filter.
-  const run = (args: string[]) => git(ctx, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args]);
+  const run = (args: string[], timeoutMs?: number) => git(ctx, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], undefined, timeoutMs);
   try {
     if (resolve(await run(['-C', ws.path, 'rev-parse', '--show-toplevel'])) !== ws.path) return kept('workspace_mismatch');
     if (await run(['-C', ws.path, 'branch', '--show-current']) !== branch) return kept('branch_mismatch');
@@ -95,7 +98,8 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     if (await run(['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
     if (await hidesFiles(run, ws.path)) return kept('files_hidden_from_status');
     if (await hasNestedWorktree(run, repo, ws.path)) return kept('nested_worktree');
-    await run(['-C', repo, 'worktree', 'remove', '--', ws.path]);
+    begin(); begun = true;
+    await run(['-C', repo, 'worktree', 'remove', '--', ws.path], REMOVE_MS);
     return { removed: true };
   } catch { return kept('workspace_unverifiable'); }
 }

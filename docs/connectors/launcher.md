@@ -88,7 +88,7 @@ ACP stdio sessions remain attached to the launcher process. Hub reconnect preser
 
 Each ACP job works in its own directory `<workspace_root>/<job id>`. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago:
 
-- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone in an ignored directory. A commit that the agent made on a detached `HEAD` and put on no branch is not looked for: Git deletes it some time after the worktree has gone. Everything else stays: uncommitted or untracked files, a file marked `assume-unchanged` or `skip-worktree` (Git does not say whether it changed), another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it.
+- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone in an ignored directory. A commit that the agent made on a detached `HEAD` and put on no branch is not looked for: Git deletes it some time after the worktree has gone. Everything else stays: uncommitted or untracked files, a file marked `assume-unchanged` or `skip-worktree` (Git does not say whether it changed), another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it. When Git was asked to remove a worktree and did not finish or refused, the launcher's log names it once (`workspace could not be removed and stays`).
 - A temporary directory is removed only when it is empty. One with files stays, and the launcher's log names it once (`temporary workspace is not empty and stays`).
 - An existing project root is never touched.
 - The workspace of a session that was open when the launcher stopped stays too, because the launcher cannot prove that its agent has ended.
@@ -102,7 +102,7 @@ git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
 git -C /absolute/repository branch -d launch/JOB_ID
 ```
 
-`worktree remove` refuses when there are uncommitted files; `--force` discards them. The last command deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
+`worktree remove` refuses when there are uncommitted files; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. The last command deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
 
 ## Set up Antigravity (`agy`) through ACP
 

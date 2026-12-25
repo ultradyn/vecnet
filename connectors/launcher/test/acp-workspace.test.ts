@@ -161,13 +161,13 @@ for (const [name, reason, change] of [
   ['another branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '-c', 'elsewhere'); }],
   ['commits on no branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '--detach'); await f.git(path, 'commit', '--allow-empty', '-m', 'loose'); }],
   ['a deleted branch', 'workspace_unverifiable', async f => { await f.git(f.repo, 'update-ref', '-d', 'refs/heads/launch/job_keep'); }],
-  ['a lock', 'workspace_unverifiable', async (f, path) => { await f.git(f.repo, 'worktree', 'lock', path); }],
+  ['a lock', 'removal_failed', async (f, path) => { await f.git(f.repo, 'worktree', 'lock', path); }],
   ['a link in its place', 'workspace_mismatch', async (f, path) => { await rename(path, join(f.dir, 'moved')); await symlink(join(f.dir, 'moved'), path); }],
 ] as Array<[string, string, (f: Awaited<ReturnType<typeof cleanupLab>>, path: string) => Promise<void>]>) {
   test(`cleanupWorkspace keeps a worktree with ${name}`, async t => {
     const f = await cleanupLab(t), h = await f.launch('job_keep', 'worktree'), path = join(f.root, 'job_keep');
     await h.settle('requested'); await change(f, path);
-    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason });
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason, ...(reason === 'removal_failed' ? { path } : {}) });
     assert.equal(await f.there('job_keep'), true);
   });
 }
@@ -203,6 +203,29 @@ test('cleanupWorkspace runs no program that the repository names for the file mo
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
   assert.equal(await ran(), false);
   assert.deepEqual(calls.filter(argv => !argv.includes('core.hooksPath=/dev/null')), []);
+});
+
+test('a removal that failed is reported with its path, also when the launcher ended meanwhile, and is tried again once the worktree is clean', async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_part', 'worktree'), path = join(f.root, 'job_part'), exec = f.ctx.exec; await h.settle('requested');
+  const limits = new Set<number>(), set = f.ctx.store.set; let stop: () => { code: number; stdout: string; stderr: string } = () => ({ code: -1, stdout: '', stderr: '' });
+  // Git deletes a file and is then stopped.
+  f.ctx.exec = async (argv, opts) => {
+    if (!argv.includes('remove')) { assert.equal(opts.timeoutMs, 60000); return exec(argv, opts); }
+    limits.add(opts.timeoutMs); await unlink(join(path, 'tracked.txt')); return stop();
+  };
+  const left = { removed: false, reason: 'removal_failed', path };
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), left);
+  assert.deepEqual([...limits], [600000]);
+  await f.git(path, 'restore', 'tracked.txt');
+  // The launcher itself ends while Git deletes: from there on it runs and saves nothing.
+  stop = () => { f.ctx.exec = f.ctx.store.set = () => { throw new Error('launcher stopped'); }; throw new Error('launcher stopped'); };
+  await f.backend.cleanupWorkspace!(h.ref);
+  f.ctx.exec = exec; f.ctx.store.set = set;
+  const later = await plugin.create(f.config, f.ctx);
+  assert.deepEqual(await later.cleanupWorkspace!(h.ref), left);
+  await f.git(path, 'restore', 'tracked.txt');
+  assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: true });
+  assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: false, reason: 'missing_workspace_metadata' });
 });
 
 test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {

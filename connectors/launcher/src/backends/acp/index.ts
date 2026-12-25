@@ -22,6 +22,8 @@ export interface AcpConfig { presets: Record<string, AcpPreset>; workspace_root?
 interface Owned {
   tag: string; host: string; owner: string; jobId: string; preset: string;
   phase: 'intent' | 'live' | 'lost' | 'settled'; id?: string; workspace?: Workspace; exitConfirmed?: boolean; noProcessConfirmed?: boolean; fingerprint: string;
+  /** Git was asked to remove the worktree, which was clean then. */
+  removing?: boolean;
 }
 interface Active { id: string; consumed: string[]; text: string; messageId?: string; cancelSent: boolean; done: Promise<void>;
   /** Progress not emitted yet, and when the turn last emitted some. */
@@ -184,7 +186,7 @@ class AcpBackend implements Backend {
     // A launch that failed has no session id in the ledger job, only its tag.
     if (!o?.workspace || o.host !== this.ctx.host || ref.id && ref.id !== o.id) return { removed: false, reason: 'missing_workspace_metadata' };
     if (o.phase !== 'settled' && !(o.phase === 'lost' && (o.exitConfirmed || o.noProcessConfirmed))) return { removed: false, reason: 'session_not_settled' };
-    return reclaim(o.workspace, o.jobId, this.root, this.ctx);
+    return reclaim(o.workspace, o.jobId, this.root, this.ctx, o.removing === true, () => { this.save({ ...o, removing: true }); });
   }
 }
 

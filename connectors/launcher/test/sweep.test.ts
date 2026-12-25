@@ -101,8 +101,9 @@ test('the log names a workspace that a person must remove once, by its real path
     ledger.createJob({...job(),jobId,threadId:`thr_${jobId}`,tag:`vl-${jobId}`,state:'ended',sessionRef:null,workspace:null}); ledger.updateJob(jobId,{endedAt:clock.now()});
   }
   clock.advance(604800001);
-  backend.cleanupWorkspace = async r => r.extra?.tag === 'vl-job_left' ? {removed:false,reason:'temp_workspace_not_empty',path:'/jobs/job_left'} : {removed:false,reason:'temp_workspace_not_empty'};
+  backend.cleanupWorkspace = async r => r.extra?.tag === 'vl-job_left' ? {removed:false,reason:'removal_failed',path:'/jobs/job_left'} : {removed:false,reason:'temp_workspace_not_empty'};
   const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')}, before = log.entries.length;
   await sweep(sweepDeps); await sweep(sweepDeps);
   assert.deepEqual(log.entries.slice(before).map(e => e.meta).sort((a,b) => String(a?.jobId).localeCompare(String(b?.jobId))),[{jobId:'job_left',path:'/jobs/job_left'},{jobId:'job_unknown'}]);
+  assert.notEqual(log.entries.at(-1)!.msg,log.entries.at(-2)!.msg);
 });
