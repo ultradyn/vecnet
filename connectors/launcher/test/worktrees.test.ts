@@ -247,6 +247,10 @@ test('a mount is found through a link above the workspace, and a workspace that 
   assert.equal(await hasMount(join(f.dir, 'alias', 'job_one')), true); assert.equal(await hasMount(join(f.dir, 'jobs', 'job_two')), false);
 });
 
+test('a system without a list of mounts has none to name, and that is no error', async t => {
+  const f = await lab(t); standInMounts(t, undefined); assert.equal(await hasMount(f.job), false);
+});
+
 test('a mount in the worktree\'s own Git directory, which the removal deletes too, keeps the workspace, and nothing looks into it before', async t => {
   const f = await lab(t), own = join(f.repo, '.git', 'worktrees', 'job_one'), mounts = [own], touched = standInMounts(t, mounts);
   for (const at of [own, join(own, 'data'), join(own, 'rebase-merge')]) {

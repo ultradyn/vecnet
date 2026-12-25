@@ -350,6 +350,8 @@ for (const [name, change] of [
     await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt')));
     const branch = await f.git('-C', ws, 'branch', '--show-current'); await f.git('-C', ws, 'switch', '--detach'); await f.git('-C', ws, 'branch', '-D', branch);
   }],
+  ['a second branch on the launcher\'s own commit', async (f, ws) => { await f.git('-C', ws, 'branch', 'kept'); }],
+  ['a light tag on the launcher\'s own commit', async (f, ws) => { await f.git('-C', ws, 'tag', 'kept'); }],
   ['a worktree elsewhere', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); }],
   ['a worktree elsewhere that is on no branch', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '--detach', join(f.dir, 'side')); }],
   ['its repository in another directory', async (f, ws) => { await f.git('-C', ws, 'init', '--separate-git-dir', join(ws, '..', 'elsewhere')); }],
