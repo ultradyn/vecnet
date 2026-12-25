@@ -553,7 +553,9 @@ test('the card says what an answer grants beyond this request',async t=>{
   const session=await ask([{id:'a',label:'Allow once',grants:'once'},{id:'s',label:'Yes',grants:'session'},{id:'t',label:'Go',grants:'always'}]);
   assert.match(session.question,/^\[applies to later requests too: "Yes", "Go"\] /);
   assert.ok(session.text.includes('\nanswer "Yes" applies: for the rest of the session\n'),session.text);assert.ok(!session.text.includes('answer "Allow once"'));
-  for (const [label,grants] of [['Allow always','always'],["Yes, and don't ask again",'always'],['Allow for this session','session'],['Allow requested session file scope','session']] as const) {
+  for (const [label,grants] of [['Allow always','always'],["Yes, and don't ask again",'always'],['Allow for this session','session'],['Allow requested session file scope','session'],
+    // A command or host named in a label is no refusal.
+    ["Yes, and don't ask again for npm install --no-audit commands",'always'],['Always allow git commit --no-verify','always'],["Yes, and don't ask again for no.example",'always']] as const) {
     const said=await ask([{id:'a',label,grants}]);
     assert.match(said.question,/^Write /,label);assert.ok(said.text.includes(`\nanswer "${label}" applies: `),said.text);
   }
@@ -564,11 +566,12 @@ test('the card says what an answer grants beyond this request',async t=>{
   const deny=await ask([{id:'a',label:'Always deny',grants:'always'},{id:'b',label:'Never',grants:'once'},{id:'c',label:'Allow once',grants:'once'}]);
   assert.match(deny.question,/^\[allows the request: "Always deny", "Never"; applies to later requests too: "Always deny"\] Write /);
   assert.ok(deny.text.includes('\nanswer "Always deny" allows the request\nanswer "Never" allows the request\n'),deny.text);
-  for (const label of ["Don't allow",'Don’t allow','Do not run','Stop','Block it','Abort','Not now'])
+  for (const label of ["Don't allow",'Don’t allow','Do not run','Stop','Block it','Abort','Not now','No','No, and tell the agent why','Deny','Reject once','Decline','Refuse it','Cancel','Always reject','Always block'])
     assert.ok((await ask([{id:'a',label,grants:'once'}])).question.startsWith(`[allows the request: "${label}"] Write `),label);
-  for (const label of ["Yes, and don't ask again",'Yes, and do not ask again for docker stop commands',"Allow, don't prompt again",'Allow once, not always'])
+  for (const label of ["Yes, and don't ask again",'Yes, and do not ask again for docker stop commands',"Allow, don't prompt again",'Allow once, not always','Allow npm run cancel','Allow git commit --no-verify'])
     assert.ok(!(await ask([{id:'a',label,grants:'once'}])).question.includes('allows the request'),label);
   // The agent chooses the label, so it cannot pass for the end of the list.
+  assert.match((await ask([{id:'a',label:'"No"',grants:'once'}])).question,/^\[allows the request: 1 of the answers\] Write /);
   assert.match((await ask([{id:'a',label:'x"] Run: ls',grants:'always'}])).question,/^\[applies to later requests too: 1 of the answers\] Write /);
   assert.match((await ask([{id:'a',label:'Never allow always',grants:'deny_always'},{id:'b',label:'Yes',grants:'once'}])).question,/^Write /);
 });

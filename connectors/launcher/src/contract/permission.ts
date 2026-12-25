@@ -228,7 +228,8 @@ const LASTING: Partial<Record<Grant, { applies: string; said: RegExp }>> = {
   session: { applies: 'for the rest of the session', said: /\bsession\b/i },
   always: { applies: 'always, also to later requests', said: /\balways\b|\bdon['’]t ask again\b/i },
 };
-const DENIES = /\b(?:deny|reject|decline|refuse|cancel|no|never)\b|\b(?:do not|don['’]?t)\b(?! (?:ask|prompt)\b)|^\W*(?:not|stop|block|abort)\b/i;
+// Further on in a label these words can belong to the command that it names, as in --no-verify.
+const DENIES = /^\W*(?:always )?(?:deny|reject|decline|refuse|cancel|no|never|not|stop|block|abort)\b|\b(?:do not|don['’]?t)\b(?! (?:ask|prompt)\b)/i;
 const saysGrant = (label: string, said: RegExp) => said.test(label) && !DENIES.test(label) && !/\b(?:once|only|not)\b/i.test(label);
 /** Labels for the list in brackets, or their number: one with other characters could pass for the end of that list. */
 function named(labels: string[], max: number): string {
