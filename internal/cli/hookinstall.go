@@ -866,11 +866,6 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 	if hookBeforeReplace != nil {
 		hookBeforeReplace()
 	}
-	if runtime.GOOS != "windows" && check != nil {
-		if err := check(); err != nil { // ReplaceIf does this on Windows only
-			return err
-		}
-	}
 	return platform.ReplaceIf(f.Name(), path, platform.BusyLimit, check)
 }
 
