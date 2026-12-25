@@ -118,6 +118,28 @@ func TestRetentionExhaustedParkedResubscribeAtReportedCursor(t *testing.T) {
 	}
 }
 
+// pruneEvents runs prune slices, as the hub's ticker does, until a round over all
+// owners deletes nothing. One slice may reach a single owner: it has 50 ms.
+func pruneEvents(ctx context.Context, t *testing.T, h *hub.Hub) {
+	t.Helper()
+	var owners int
+	if err := h.DB.QueryRowContext(ctx, `SELECT count(DISTINCT owner) FROM events`).Scan(&owners); err != nil {
+		t.Fatal(err)
+	}
+	for kept := 0; kept < owners; {
+		slice, err := h.PruneEventSlice(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slice.Owners == 0 {
+			return
+		}
+		if kept += slice.Owners; slice.Deleted > 0 {
+			kept = 0
+		}
+	}
+}
+
 // Exercise hard-expiry consumers only after the shared service authorizes the class.
 func approveHardRetention(t *testing.T, h *hub.Hub) {
 	t.Helper()
