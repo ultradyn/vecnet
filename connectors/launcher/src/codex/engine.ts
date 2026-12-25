@@ -1109,8 +1109,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
     if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
     const signature = configSignature();
-    if (!force && authenticatedConfig === signature) return;
-    try {
+    if (force || authenticatedConfig !== signature) try {
       if (signature === 'missing') throw new Error('binding_path_missing');
       const result = obj(await runHook(['verify', ...ownerArgs(owner)], false, 'codex'));
       if (result.verified !== true || signature !== configSignature()) throw new Error('ownership_unverified');
@@ -1118,16 +1117,22 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     } catch {
       authenticatedConfig = undefined; stopWatch();
       log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
-      // A waiting wake does not wait for the heartbeat. After a refused
-      // credential (watchStopped) only a config change or a renewal helps.
-      // A path that is away can be back before the connector's reload sees that.
-      if ((signature === 'missing' || announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
+      // Without a watch no wake announces itself, so do not wait for the heartbeat.
+      // After a refused credential (watchStopped) only a config change or a renewal helps.
+      if (!watchStopped) scheduleDeliveryRetry();
+      return;
     }
+    // The binding can be live again from here on, as after an outage or a renewal, and
+    // perhaps no other event follows. connect() opens the watch itself, after recovery.
+    if (connectionState === 'ready' && !watchSub && !watchStopped) openWatch();
   }
   async function verifyWatch() {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
     await verifyAdmission();
-    if (authenticatedConfig !== configSignature()) return;
+    openWatch();
+  }
+  function openWatch() {
+    if (watchRetry || authenticatedConfig !== configSignature()) return;
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;

@@ -1624,6 +1624,91 @@ for (const what of ['codexHome', 'configPath'] as const) test(`a binding whose $
   await h.wake(); await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
 
+const runsOf = (h: RecoveryHarness, word: string) => h.records().filter(r => !r.ack && r.argv.includes(word)).length;
+/** The child writes its record once it runs, which is after the engine has started it. */
+const watchStarted = (h: RecoveryHarness, count: number) => eventually(() => runsOf(h, 'watch') === count, `watch ${count} runs`);
+/** A wake that leaves the config file alone, because a change of that would bring a check. */
+async function quietWake(h: RecoveryHarness) {
+  beside(h, { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] });
+  await eventually(() => h.records().some(r => r.watchSeen === 1), 'the watch announces the wake'); await delay(50); await h.tick(2000);
+}
+
+// Nothing waits when the check fails, so no event brings the next one.
+for (const cause of ['its config led elsewhere', 'the hub was away'] as const) test(`a quiet binding has its watch again within 15 s after ${cause}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), lost = h.plan.trace + '.identity-lost', path = h.binding.configPath!, before = runsOf(h, 'watch');
+  writeFileSync(lost, '');
+  if (cause === 'the hub was away') rewriteConfig(h); else { renameSync(path, path + '.away'); symlinkSync(path + '.away', path); }
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); await h.tick(100);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  if (cause !== 'the hub was away') { unlinkSync(path); renameSync(path + '.away', path); }
+  unlinkSync(lost); await connected(h, 15); // The heartbeat is more than 40 s away.
+  assert.deepEqual(h.engine.liveness(), { live: true }); await watchStarted(h, before + 1);
+  await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
+// Not the retry of a failed check, but the next event finds the binding in order.
+for (const cause of ['a failed check', 'a start while expired', 'its watch ended while expired'] as const) test(`a binding that is live again after ${cause} has its watch at once`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const started = cause === 'a start while expired';
+  const h = await harness(t, { status: active, ...(started ? { binding: { createdAt: -hour, expiresAt: 0 } } : {}) }), before = runsOf(h, 'watch');
+  assert.equal(before, started ? 0 : 1);
+  if (cause === 'a failed check') {
+    const lost = h.plan.trace + '.identity-lost'; writeFileSync(lost, ''); rewriteConfig(h);
+    h.engine.setOverLimit(false); await h.tick(100); assert.equal(h.engine.liveness().live, false); unlinkSync(lost);
+  } else if (!started) {
+    const crash = h.plan.trace + '.crash'; beside(h, { watchCrash: crash }); expireAt(h, h.clock.now());
+    writeFileSync(crash, ''); await eventually(() => !existsSync(crash)); await delay(100); await connected(h, 3);
+  }
+  assert.equal(runsOf(h, 'watch'), before);
+  if (cause !== 'a failed check') expireAt(h, h.clock.now() + 100 * hour);
+  h.engine.setOverLimit(false); await h.tick(100); // The connector does this for a renewal too.
+  assert.deepEqual(h.engine.liveness(), { live: true }); await watchStarted(h, before + 1);
+  await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
+test('a watch that ended starts again after a second, not with the next event', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), crash = h.plan.trace + '.crash', before = runsOf(h, 'watch'); beside(h, { watchCrash: crash });
+  writeFileSync(crash, ''); await eventually(() => !existsSync(crash)); await delay(100);
+  for (let i = 0; i < 3; i++) { h.engine.setOverLimit(false); await h.tick(100); }
+  await delay(200); assert.equal(runsOf(h, 'watch'), before); await h.tick(1000); await watchStarted(h, before + 1);
+});
+
+test('a hub that stays away is asked no more often for a quiet binding than for a waiting wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const checks: number[] = [];
+  for (const waits of [true, false]) {
+    const h = await harness(t); if (waits) beside(h, { expired: true });
+    if (waits) await h.wake(); else await h.tick(2000);
+    writeFileSync(h.plan.trace + '.identity-lost', ''); rewriteConfig(h); h.engine.setOverLimit(false); await h.tick(100);
+    const before = runsOf(h, 'verify'); for (let i = 0; i < 12; i++) await h.tick(15_000);
+    checks.push(runsOf(h, 'verify') - before);
+  }
+  assert.ok(checks[1] <= checks[0], `quiet ${checks[1]}, waiting ${checks[0]}`);
+  assert.ok(checks[0] <= 40, `${checks[0]} checks in three minutes`);
+});
+
+test('a start looks for the receipt of an open send before it opens the watch', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const { spawn } = childProcess; let watches = 0, atLook: number | undefined;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if ((params as { itemsView?: string }).itemsView === 'full') atLook ??= watches;
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); const { key } = h.rows()[0]; await h.engine.stop();
+  h.fake.recordLater(key, h.clock.now()); h.clock.advance(1);
+  childProcess.spawn = ((file: string, args: string[], options: object) => { if (args.includes('watch')) watches++; return spawn(file, args, options); }) as typeof spawn; syncBuiltinESMExports();
+  atLook = undefined; await h.restart();
+  assert.equal(atLook, 0); assert.equal(watches, 1); assert.deepEqual(h.rows(), []); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Only a config change or a renewal helps then, and the heartbeat looks for those.
+test('a failed check after a refused credential is left to the heartbeat', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); beside(h, { watchStop: 401 });
+  await eventually(() => h.log.entries.some(e => e.msg === 'codex_watch_stopped'), 'the watch was refused');
+  writeFileSync(h.plan.trace + '.identity-lost', ''); await h.tick(minute);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  const before = runsOf(h, 'verify'); for (let i = 0; i < 20; i++) await h.tick(15_000);
+  const checks = runsOf(h, 'verify') - before; assert.ok(checks <= 12, `got ${checks} checks in five minutes, expected the heartbeat's`);
+});
+
 // The thread went on while nothing was bound.
 for (const turns of [7, 98, 101]) test(`the receipt of an ended binding is ${turns < 100 ? 'found' : 'not looked for'} ${turns} turns back`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
