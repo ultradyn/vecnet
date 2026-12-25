@@ -26,16 +26,21 @@ test('both variables that Windows programs read are exported',async()=>{
 });
 
 test('the directory is closed to other users',{skip:process.platform!=='win32'&&'Windows access lists only'},async()=>{
- const directory=await privateDirectory(os.tmpdir()),saved=`${directory}.acl`;
+ // Below a directory that lets everyone in, as the root of a disk can.
+ const open=await mkdtemp(path.join(os.tmpdir(),'vecnet-open-'));
  try{
+  const icacls=(...args)=>execFileSync('icacls.exe',args,{stdio:['ignore','ignore','inherit']});
+  icacls(open,'/grant','*S-1-1-0:(OI)(CI)F');
+  const directory=await privateDirectory(open),saved=path.join(open,'acl');
   // Not Get-Acl: Windows PowerShell cannot load it under the module path of PowerShell 7.
-  execFileSync('icacls.exe',[directory,'/save',saved],{stdio:['ignore','ignore','inherit']});
+  icacls(directory,'/save',saved);
   const sddl=(await readFile(saved,'utf16le')).trim();
   const [,flags,entries]=sddl.match(/D:([A-Z]*)((?:\([^)]*\))+)/);
   assert.match(flags,/P/,sddl);
-  const trustees=[...entries.matchAll(/\(A;OICI;FA;;;([^)]+)\)/g)].map(m=>m[1]).sort();
+  const trustees=[...entries.matchAll(/\(A;OICI;FA;;;([^)]+)\)/g)].map(m=>m[1]);
   assert.equal(trustees.length,3,sddl);
   assert.equal([...entries.matchAll(/\(/g)].length,3,sddl);
-  assert.ok(trustees.includes('SY')&&trustees.includes('BA'),sddl);
- }finally{await rm(directory,{recursive:true,force:true});await rm(saved,{force:true});}
+  // SYSTEM, Administrators and one account of this machine, no group.
+  assert.deepEqual(trustees.map(who=>/^(?:LA|S-1-5-21-[\d-]+)$/.test(who)?'user':who).sort(),['BA','SY','user'],sddl);
+ }finally{await rm(open,{recursive:true,force:true});}
 });
