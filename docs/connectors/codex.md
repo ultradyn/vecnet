@@ -203,20 +203,22 @@ peer with `--as PEER_ID`; the hub must support the scoped
 `recipient_id` cannot verify that principal binding. Credential rotation is
 supported when the authenticated caller and recipient remain the same.
 
-A binding whose config file or Codex home was deleted, or now leads elsewhere through
-a symlink, gets no automatic delivery until the path is back. Other bindings and the
-hooks of other profiles go on. The binding still reserves its recipient, also after
-expiry. `vecnet codex bindings` shows what is wrong with it and the command that
-removes it, which works with the directory gone:
+A binding whose config file or Codex home was deleted, cannot be read, or now leads
+elsewhere through a symlink, gets no automatic delivery until the path is back. Other
+bindings and the hooks of other profiles go on. The binding still reserves its
+recipient, also after expiry. `vecnet codex bindings` shows what is wrong with it and
+the command that removes it, which works with the directory gone:
 
 ```sh
 vecnet codex unbind --thread UUID --codex-home DIR
 ```
 
 While the config file of a binding is in place, only that config can remove it: set
-`VECNET_CONFIG` to the path that the message names. `unbind --thread` fails if no
-binding matches. A malformed bindings file, or two bindings for one recipient, thread
-or delivery-state file, still stops all automatic delivery.
+`VECNET_CONFIG` to the path that the message names. `unbind` is refused while the last
+send of the binding is unresolved: restore the path, so that the connector can look for
+the message in the thread. `unbind --thread` fails if no binding matches. A malformed
+bindings file, or two bindings for one recipient, thread or delivery-state file, still
+stops all automatic delivery.
 
 Renewal keeps the owner generation. Moving to a different conversation requires
 an addressed compare-and-swap:
@@ -238,8 +240,8 @@ Codex recovery mechanism.
 A send that Codex accepted stays claimed until the connector records its
 exact-thread receipt. If the binding that made the claim ends first, through
 `codex unbind` or a handoff, only the connector can still record it, once the same
-Codex thread has a binding again and shows the message. `codex status` or reading the
-inbox does not release the claim. A profile that then
+Codex thread has a binding again and shows the message.
+`codex status` or reading the inbox does not release the claim. A profile that then
 moves to Claude Code, agy or pi stays paused, and its hook says on stderr that
 `profile P is paused: delivery dly_… is still claimed for Codex`. To end the pause,
 check with `vecnet codex bindings` that the profile is no longer bound, then move

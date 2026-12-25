@@ -285,11 +285,11 @@ export function startCodexConnector(o: {
     await e.engine.stop();
   }
   function fileChanged(s: FileState) {
-    const unusable = s.state === 'ok' ? s.unusable : [];
+    const unusable = s.state === 'ok' ? s.unusable.map(row => ({ threadId: row.binding.threadId, missing: row.missing })) : [];
     const sig = s.state + ':' + ('reason' in s ? s.reason ?? '' : JSON.stringify(unusable));
     if (sig === lastFile) return;
     lastFile = sig;
-    for (const row of unusable) log.warn('codex_binding_unusable', { ...row });
+    for (const row of unusable) log.warn('codex_binding_unusable', row);
     if (s.state === 'absent' || s.state === 'unlocatable') log.info('codex_connector_disabled', { reason: s.state === 'absent' ? 'no_bindings_file' : 'invalid_authority_path' });
     else if (s.state === 'refused') log.warn('codex_bindings_refused', { reason: s.reason });
     else if (s.state === 'invalid') log.warn('codex_bindings_invalid', { reason: s.reason });

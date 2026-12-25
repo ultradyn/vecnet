@@ -1075,8 +1075,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function configSignature(): string {
     if (configPath === undefined) return 'unlocatable';
-    try { const st = statSync(configPath); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':'); }
-    catch { return 'missing'; }
+    try {
+      if (!statSync(b.codexHome).isDirectory()) return 'missing';
+      const st = statSync(configPath); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+    } catch { return 'missing'; }
   }
   async function verifyAdmission(force = false) {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
@@ -1084,6 +1086,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const signature = configSignature();
     if (!force && authenticatedConfig === signature) return;
     try {
+      if (signature === 'missing') throw new Error('binding_path_missing');
       const result = obj(await runHook(['verify', ...ownerArgs(owner)], false, 'codex'));
       if (result.verified !== true || signature !== configSignature()) throw new Error('ownership_unverified');
       authenticatedConfig = signature;
@@ -1092,7 +1095,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
       // A waiting wake does not wait for the heartbeat. After a refused
       // credential (watchStopped) only a config change or a renewal helps.
-      if ((announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
+      // A path that is away can be back before the connector's reload sees that.
+      if ((signature === 'missing' || announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
     }
   }
   async function verifyWatch() {

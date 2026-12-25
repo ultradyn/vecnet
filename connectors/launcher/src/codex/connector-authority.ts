@@ -8,7 +8,7 @@ export type FileState = { state: 'absent' | 'refused' | 'invalid' | 'unlocatable
   | { state: 'ok'; bindings: Binding[]; unusable: UnusableBinding[] };
 /** A row whose config or home is not there now. Nothing may run for it, but it
  * still reserves its recipient, thread and delivery state. */
-export type UnusableBinding = { threadId: string; missing: 'config' | 'codex_home' };
+export type UnusableBinding = { binding: Binding; missing: 'config' | 'codex_home' };
 const maxBytes = 1_048_576, maxBindings = 1024;
 const threadPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -127,7 +127,7 @@ export function readBindings(path: string | undefined, euid: number, env?: Envir
     const profile = JSON.stringify([stateDir, b.profile, b.as ?? '']);
     if (recipients.has(recipient) || threads.has(thread) || profiles.has(profile)) return { state: 'invalid', reason: 'conflict' };
     recipients.add(recipient); threads.add(thread); profiles.add(profile);
-    if (missing) unusable.push({ threadId: b.threadId, missing }); else bindings.push(b);
+    if (missing) unusable.push({ binding: b, missing }); else bindings.push(b);
   }
   return { state: 'ok', bindings, unusable };
 }

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import childProcess, { execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, renameSync, unlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
@@ -1579,4 +1579,36 @@ test('an authority file that cannot be read still quarantines the row of an earl
   assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.ok(h.kv.get('inflight:' + sent.key));
   await h.engine.stop(); writeFileSync(path, good); await h.restart();
   assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// The connector reads the file every 10 s, so it does not see a path that is back
+// before that, and keeps this engine.
+for (const [what, during] of [['codexHome', 'a turn ends'], ['configPath', 'a turn ends'], ['codexHome', 'a wake comes'], ['codexHome', 'its guard starts']] as const) test(`a binding whose ${what} is away while ${during} goes on once it is back`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), path = h.binding[what]!;
+  const leave = () => renameSync(path, path + '.away');
+  if (during === 'a turn ends') { leave(); h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); }
+  else if (during === 'a wake comes') { leave(); await h.wake(); }
+  else {
+    const { set } = h.kv; let done = false;
+    h.kv.set = (k, v) => { set(k, v); if (!done && k.startsWith('inflight:')) { done = true; leave(); beside(h, { guardFailure: 'refuse' }); } };
+    await h.wake(); assert.ok(done);
+  }
+  await h.tick(1000); // The engine has looked by now.
+  await eventually(() => (h.engine.liveness() as { reason?: string }).reason === 'identity_unverified', 'the binding is not verified now');
+  assert.equal(h.sends().length, 0);
+  renameSync(path + '.away', path); beside(h, {}); await connected(h, 20);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  if (during === 'a turn ends') { await h.wake(); await connected(h, 10); }
+  assert.deepEqual(sentIds(h), ['vecnet_w1'], 'sent once');
+  // A file that names another owner still ends it.
+  h.plan.owner = { ...ownerOf(h.binding), generation: 'b'.repeat(32) }; h.save(); await connected(h, 65);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' });
+});
+
+test('a Codex home that became a symlink loop reads as unverified, not as an error', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), home = h.binding.codexHome;
+  renameSync(home, home + '.away'); symlinkSync(home, home);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  unlinkSync(home); renameSync(home + '.away', home); await h.wake(); await connected(h, 20);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
