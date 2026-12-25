@@ -922,7 +922,7 @@ For OAuth-linked `dot` and `grokbot` peers the hub is both an OAuth **resource s
 - RFC 8414 authorization-server metadata [R15].
 - RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource`; ChatGPT sends `resource=`; validate `aud`, issuer, expiry and scope on every call, and on each wake and heartbeat of a stream, which has no calls of its own (section 4.2) [DOTS §4, R15].
 - Metadata advertises `vecnet`, `events:read` and `events:write`. Fresh dot consent issues all three (the consent page names them). Old grants remain valid for tools but `events/subscribe` and `events/unsubscribe` require `events:write`: absent scope yields HTTP 403 / JSON-RPC `-32003` and `WWW-Authenticate: Bearer error="insufficient_scope", scope="events:write", resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`. Native bearer authorization is unchanged. Refresh preserves or narrows its original grant and cannot add event rights; old clients must authorize again.
-- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code ended.
+- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code or archiving the peer ended. A code whose peer is disabled, or has been moved to another principal, is `invalid_grant` too, but stays unspent until it expires.
 - Default redirect URIs: `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/{callback_id}` [DOTS §4], plus `https://www.cursor.com/agents/mcp/oauth/callback` for [Cursor Web and Agents](https://cursor.com/docs/mcp#static-redirect-url).
 - RFC 9207: every authorization response redirected to the client, the `code` and each `error` alike, carries `iss` equal to the issuer, and the authorization-server metadata advertises `authorization_response_iss_parameter_supported: true`, so a client can reject a response that another server forged. A redirect URI that is not registered is never redirected to [DOTS §4].
 - No machine-to-machine grants exist for ChatGPT [DOTS §4].
@@ -2093,8 +2093,10 @@ MCP. `POST /v1/admin/peers/{id}/disable`, `/enable`, `/archive`, and
 `peer_id` and action `disable`, `enable`, `archive`, or `unarchive`.
 
 Archive is a reversible soft state: the peer row and all message/thread history
-remain, but credentials, OAuth tokens, unused enrolment tokens and link codes
-are revoked immediately. An archived peer is disabled and absent from the
+remain, but credentials, unused enrolment tokens and link codes are revoked
+immediately, and an OAuth login ends whole: its tokens, its unused
+authorization codes, its consent cookie and its binding to the peer, audited as
+`oauth_principal_retire` (actor `hub`), as when a newer link code replaces it. An archived peer is disabled and absent from the
 public directory. Unarchive never revives credentials: it leaves the peer
 disabled and it must receive a new invite before use. Enabling an archived peer
 is 422 `invalid_value`: unarchive it first. The operator/bootstrap
@@ -2138,7 +2140,7 @@ observation or action committed before that transaction protects the peer, and a
 sweep committed first wins. A repeated call may leave the persisted `last_seen` up
 to 10 seconds old (section 8), so a peer can be archived that much early. No
 action takes the stream lock while holding the writer transaction.
-The exact manual archive effects (credential, OAuth token, enrol-token and
+The exact manual archive effects (credential, OAuth login, enrol-token and
 link-code revocation, directory removal and notification) run in the same
 transaction. Each archival audits `peer_archive`, actor `hub`, detail
 `{auto:true,idle_seconds:N}`. Unarchive also records `peers.unarchived_at=now`,

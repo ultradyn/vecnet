@@ -356,6 +356,32 @@ func (h *Hub) BindDotPrincipalTx(ctx context.Context, tx *sql.Tx, peerID string)
 	return prnID, nil
 }
 
+// RetireOAuthPrincipalTx ends the login of the OAuth principal bound to peerID, if
+// any: its tokens, its unspent codes and then the binding, without which its
+// consent cookie approves nobody. The principal's row stays. Audited as
+// "oauth_principal_retire" by "hub".
+func (h *Hub) RetireOAuthPrincipalTx(ctx context.Context, tx *sql.Tx, peerID string, at time.Time) error {
+	var prn string
+	err := tx.QueryRowContext(ctx, `SELECT prn_id FROM oauth_principals WHERE peer_id = ?`, peerID).Scan(&prn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("hub: find OAuth principal: %w", err)
+	}
+	now := envelope.FormatTime(at)
+	for _, step := range []struct{ query, name string }{
+		{`UPDATE oauth_tokens SET revoked_at = ?1 WHERE principal_id = ?2 AND revoked_at IS NULL`, "revoke OAuth tokens"},
+		{`UPDATE oauth_codes SET used_at = ?1 WHERE principal_id = ?2 AND used_at IS NULL`, "spend OAuth codes"},
+		{`UPDATE oauth_principals SET peer_id = NULL WHERE prn_id = ?2`, "unbind OAuth principal"},
+	} {
+		if _, err := tx.ExecContext(ctx, step.query, now, prn); err != nil {
+			return fmt.Errorf("hub: %s: %w", step.name, err)
+		}
+	}
+	return audit.Record(ctx, tx, "hub", "oauth_principal_retire", []string{peerID, prn}, nil)
+}
+
 // PausedCredentialRotated is the paused_reason of an MCP Events subscription
 // whose bearer was rotated. Rotation answers a leaked credential, and the
 // subscription is what that credential chose: it stops in the same
@@ -628,7 +654,7 @@ func RequirePeerLifecycle(c auth.Caller) error {
 }
 
 // SetPeerArchived archives or unarchives a peer. Archiving is a soft state:
-// message and audit history remain, while credentials, OAuth tokens, pending
+// message and audit history remain, while credentials, the OAuth login, pending
 // enrolment/link codes and open streams are stopped. Unarchive deliberately
 // does not mint or revive any credential.
 func (h *Hub) SetPeerArchived(ctx context.Context, peerID string, archived bool) error {
@@ -690,7 +716,7 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 			if _, err := tx.ExecContext(ctx, `UPDATE dot_links SET used_at=? WHERE peer_id=? AND used_at IS NULL`, now, peerID); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE oauth_tokens SET revoked_at=? WHERE revoked_at IS NULL AND principal_id IN (SELECT prn_id FROM oauth_principals WHERE peer_id=?)`, now, peerID); err != nil {
+			if err := h.RetireOAuthPrincipalTx(ctx, tx, peerID, atTime); err != nil {
 				return err
 			}
 			if err := h.DirectoryUpdated(ctx, tx, peerID, "removed", nil); err != nil {

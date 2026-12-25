@@ -149,6 +149,17 @@ func (s *Server) exchangeCode(ctx context.Context, form url.Values) (*tokenRespo
 			refused = badGrant("code_verifier does not match")
 			return nil
 		}
+		// The code stays unspent: what stopped the peer can end before it expires.
+		var usable bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM oauth_principals o JOIN peers p ON p.peer_id = o.peer_id
+			                WHERE o.prn_id = ? AND p.disabled = 0 AND p.prn_id = o.prn_id)`, prn).Scan(&usable); err != nil {
+			return fmt.Errorf("oauth: peer of code: %w", err)
+		}
+		if !usable {
+			refused = badGrant("the peer this code was for is disabled or no longer linked; ask the operator")
+			return nil
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
 			envelope.FormatTime(now), hash)
 		if err != nil {
