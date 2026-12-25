@@ -2327,6 +2327,12 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 	switch {
 	case id == "" && len(m.Data.Threads.Threads) == 0:
 		return muted.Render("no threads yet: :msg <peer> <text> starts one")
+	case id == "" && !s.listing(m):
+		none := "no thread open"
+		if !m.stopped() {
+			none += ": :msg <peer> <text> starts one"
+		}
+		return muted.Render(ansi.Wrap(none, w, " "))
 	case st == nil || st.Loading:
 		return muted.Render("loading")
 	}

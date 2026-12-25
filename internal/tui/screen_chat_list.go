@@ -142,6 +142,13 @@ func sideFilter(rows []opapi.ThreadRow, me string, mine bool) []opapi.ThreadRow 
 	return out
 }
 
+// listing reports whether one of the lists is still to come, and with it the
+// thread to open first. A stopped client gets no more of them.
+func (s *chatScreen) listing(m *Model) bool {
+	yours, others := s.groups(m)
+	return !m.stopped() && (yours.State == "loading" || others.State == "loading")
+}
+
 func (s *chatScreen) selectable(m *Model) []string {
 	yours, others := s.groups(m)
 	ids := make([]string, 0, len(yours.Rows)+len(others.Rows))

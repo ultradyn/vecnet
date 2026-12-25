@@ -206,6 +206,57 @@ func TestStatusHubMoved(t *testing.T) {
 	})
 }
 
+// With nothing in the list to open, the log says so. It says loading only while
+// a list is still on its way.
+func TestChatSaysWhenNoThreadIsOpen(t *testing.T) {
+	const none = "┃no thread open" // in the log: the composer says it too
+	start := func(t *testing.T, a *chatAPI) (*Model, *pump) {
+		m := newTestModel(t, a, newClock())
+		p := newPump(t, m)
+		p.run(m.Init())
+		p.until("first load", func() bool { return !m.firstLoading() && m.Conn == ConnLive })
+		p.settled()
+		return m, p
+	}
+	t.Run("every thread archived", func(t *testing.T) {
+		at := chatAt(7, 0)
+		a := chatSeed()
+		for i := range a.threads.Threads {
+			a.threads.Threads[i].ArchivedAt = &at
+		}
+		// The lists need the operator's id, which the inbox brings.
+		a.fail("Inbox", &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+		m, p := start(t, a)
+		p.press("2")
+		frame := chatFrame(t, m)
+		wantFrame(t, frame, "┃loading")
+		refuseFrame(t, frame, none)
+		a.fail("Inbox", nil)
+		p.press("ctrl+l")
+		p.settled()
+		if m.CurrentThread != "" {
+			t.Fatalf("opened %q", m.CurrentThread)
+		}
+		frame = chatFrame(t, m)
+		wantFrame(t, frame, none+": :msg <peer> <text> starts one", "No threads yet")
+		refuseFrame(t, frame, "loading")
+		wantFrame(t, plainAt(t, m, 80, 24), none+": :msg <peer> <text> starts", "┃one ") // wrapped
+	})
+	// A stopped client opens nothing by itself, and :msg sends nothing.
+	t.Run("stopped before the tab was opened", func(t *testing.T) {
+		m, p := start(t, chatSeed())
+		m.onTailDone(opclient.ErrUnauthorized)
+		p.press("2")
+		p.settled()
+		if m.CurrentThread != "" {
+			t.Fatalf("opened %q", m.CurrentThread)
+		}
+		frame := chatFrame(t, m)
+		wantFrame(t, frame, none)
+		refuseFrame(t, frame, "loading", ":msg <peer>")
+	})
+}
+
 // A reconnect, a cursor reset and ctrl+l reload the thread on screen, not every
 // thread opened in the session. A held one may then be behind: it is marked
 // read only once the load that opening it starts has landed.
