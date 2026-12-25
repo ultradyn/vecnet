@@ -1090,6 +1090,7 @@ func (m *Model) onTailDone(err error) tea.Cmd {
 	case errors.Is(err, opclient.ErrMoved):
 		m.Conn = ConnMoved
 		m.moved = m.movedNotice(err)
+		m.toast = toast{} // a load's refusal would hide what to run
 		m.halt(err)
 	}
 	return nil

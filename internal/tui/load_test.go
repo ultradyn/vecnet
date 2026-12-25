@@ -152,6 +152,10 @@ func TestStatusHubMoved(t *testing.T) {
 				return fmt.Errorf("%w: %w", opclient.ErrMoved, &opclient.Error{Status: 410, Code: "hub_moved", Message: "this hub moved SECRET", Details: tt.details})
 			}
 			m, p := loaded(t, f, newClock())
+			// A load can meet the move first; its toast must not hide what to run.
+			f.fail("Peers", &opclient.Error{Status: 410, Code: "hub_moved", Message: "hub moved"})
+			p.send(reloadMsg{tags: []string{"peers"}})
+			p.until("the refused load", func() bool { return m.toast.text != "" })
 			close(move)
 			p.until("the move", func() bool { return m.Conn == ConnMoved })
 			f.reset()
