@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -98,4 +99,23 @@ func TestReplaceIfAsksCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The check of an enrolment writes the file anew each time, which can take longer
+// than the pauses. The limit is for all of it.
+func TestReplaceIfLimitCountsTheCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("whileBusy counts its waits only")
+	}
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := ReplaceIf(filepath.Join(dir, "next"), filepath.Join(dir, "target"), 100*time.Millisecond, func() error {
+			time.Sleep(40 * time.Millisecond)
+			return ErrChanging
+		})
+		if took := time.Since(start); !errors.Is(err, ErrChanging) || took < 100*time.Millisecond || took > 150*time.Millisecond {
+			t.Fatalf("gave up after %v: %v", took, err)
+		}
+	})
 }

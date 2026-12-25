@@ -94,17 +94,16 @@ func Replace(old, new string) error { return os.Rename(old, new) }
 // ErrChanging it is asked again, up to limit. Nothing else is waited for: here an
 // open file does not stop a rename over it.
 func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
-	const pause = 5 * time.Millisecond
+	end := time.Now().Add(limit)
 	for check != nil {
 		e := check()
 		if e == nil {
 			break
 		}
-		if !errors.Is(e, ErrChanging) || limit <= 0 {
+		if !errors.Is(e, ErrChanging) || !time.Now().Before(end) {
 			return e
 		}
-		time.Sleep(pause)
-		limit -= pause
+		time.Sleep(5 * time.Millisecond)
 	}
 	return os.Rename(old, new)
 }
