@@ -302,12 +302,16 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 		if c.Kind != "principal" {
 			return refuse(E(http.StatusForbidden, "forbidden", "a principal credential is required"))
 		}
-		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled)
+		var archived bool
+		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled,archived_at IS NOT NULL FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled, &archived)
 		if errors.Is(err, sql.ErrNoRows) {
 			return refuse(unknownPeer(peerID))
 		}
 		if err != nil {
 			return fmt.Errorf("hub: find own peer: %w", err)
+		}
+		if archived && !disabled {
+			return refuse(enableArchived())
 		}
 		if result.Disabled == disabled {
 			return nil

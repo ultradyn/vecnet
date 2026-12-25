@@ -1,0 +1,70 @@
+package hub_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+// An archived peer comes back through unarchive only. Enabling it would leave a
+// peer that is archived and usable, which the next archive took for done.
+func TestEnableArchivedPeerRefused(t *testing.T) {
+	env, c, _ := provisionSetup(t, 2, 60)
+	ctx := context.Background()
+	peer := createProvisioned(t, env, c, "archived").Peer.PeerID
+	if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	enable := map[string]func() error{
+		"operator": func() error { return env.Hub.SetPeerDisabled(ctx, peer, false) },
+		"principal": func() error {
+			_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
+			return err
+		},
+	}
+	for name, call := range enable {
+		e := provisionError(t, call(), 422, "invalid_value")
+		if !strings.Contains(e.Message, "unarchive it first") {
+			t.Errorf("%s: message = %q", name, e.Message)
+		}
+	}
+	if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 1 AND archived_at IS NOT NULL`, peer); n != 1 {
+		t.Fatal("the refused enable changed the peer")
+	}
+	// A row that an older hub left archived and enabled is refused the same way:
+	// "already enabled" is no answer for it.
+	archiveExec(t, env, `UPDATE peers SET disabled = 0 WHERE peer_id = ?`, peer)
+	for name, call := range enable {
+		if e := provisionError(t, call(), 422, "invalid_value"); !strings.Contains(e.Message, "unarchive it first") {
+			t.Errorf("%s on an enabled archived row: message = %q", name, e.Message)
+		}
+	}
+}
+
+// Archiving again repairs a peer that is archived and enabled at once.
+func TestArchiveAgainRepairsEnabledPeer(t *testing.T) {
+	env, _, _ := provisionSetup(t, 2, 60)
+	ctx := context.Background()
+	peer, secret := env.NewPeer("session", "archived and enabled")
+	archiveExec(t, env, `UPDATE peers SET archived_at = '2026-11-01T00:00:00.000Z' WHERE peer_id = ?`, peer)
+	if resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil); resp.StatusCode != 200 {
+		t.Fatalf("setup: the credential should still work, got %d", resp.StatusCode)
+	}
+	if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil); resp.StatusCode != 401 {
+		t.Fatalf("the credential still works after archiving again: %d", resp.StatusCode)
+	}
+	if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 1 AND archived_at > '2026-11-01T00:00:00.000Z'`, peer); n != 1 {
+		t.Fatal("the row was not repaired")
+	}
+	// A peer that is archived and disabled stays as it is.
+	audits := count(t, env, `SELECT count(*) FROM audit WHERE action = 'peer_archive'`)
+	if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, env, `SELECT count(*) FROM audit WHERE action = 'peer_archive'`); n != audits || audits != 1 {
+		t.Fatalf("peer_archive audits = %d, then %d; want 1 and 1", audits, n)
+	}
+}

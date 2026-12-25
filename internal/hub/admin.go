@@ -548,7 +548,8 @@ func (h *Hub) SetPeerLimits(ctx context.Context, peerID string, sendsPerMin, thr
 // SetPeerDisabled disables or re-enables peerID. A disabled peer's
 // credential is refused (401; GET /v1/events answers 204) and it leaves the
 // directory ("removed"); re-enabling brings it back ("enrolled"). The
-// operator peer cannot be disabled (422 invalid_value). Audited.
+// operator peer cannot be disabled, and an archived one not enabled (422
+// invalid_value). Audited.
 func (h *Hub) SetPeerDisabled(ctx context.Context, peerID string, disabled bool) error {
 	var changed bool
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
@@ -569,12 +570,20 @@ func (h *Hub) SetPeerDisabled(ctx context.Context, peerID string, disabled bool)
 // setPeerDisabledTx shares the operator guard, directory event and audit with
 // principal provisioning. The caller notifies readers after commit.
 func (h *Hub) setPeerDisabledTx(ctx context.Context, tx *sql.Tx, peerID string, disabled bool, actor string) (changed bool, err error) {
-	_, kind, was, err := peerRow(ctx, tx, peerID)
+	var kind string
+	var was, archived bool
+	err = tx.QueryRowContext(ctx, `SELECT kind, disabled, archived_at IS NOT NULL FROM peers WHERE peer_id = ?`, peerID).Scan(&kind, &was, &archived)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, unknownPeer(peerID)
+	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("hub: find peer: %w", err)
 	}
 	if kind == "operator" && disabled {
 		return false, invalidValue("peer_id", "the operator peer cannot be disabled")
+	}
+	if archived && !disabled {
+		return false, enableArchived()
 	}
 	if was == disabled {
 		return false, nil
@@ -600,6 +609,13 @@ func (h *Hub) setPeerDisabledTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		return false, err
 	}
 	return true, nil
+}
+
+// enableArchived refuses to enable an archived peer. Callers check it before they
+// look for a change: an older hub could leave a peer archived and enabled.
+func enableArchived() *APIError {
+	// The next step first: the TUI cuts the text at the width of the terminal.
+	return invalidValue("peer_id", "unarchive it first, then enable it; the peer is archived, and only the operator can unarchive it")
 }
 
 // RequirePeerLifecycle is the single authorization check used by every
@@ -643,8 +659,8 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 	var changed bool
 	err := func() error {
 		var kind string
-		var at sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT kind, archived_at FROM peers WHERE peer_id=?`, peerID).Scan(&kind, &at); errors.Is(err, sql.ErrNoRows) {
+		var was, disabled bool
+		if err := tx.QueryRowContext(ctx, `SELECT kind, archived_at IS NOT NULL, disabled FROM peers WHERE peer_id=?`, peerID).Scan(&kind, &was, &disabled); errors.Is(err, sql.ErrNoRows) {
 			return unknownPeer(peerID)
 		} else if err != nil {
 			return fmt.Errorf("hub: find peer: %w", err)
@@ -652,7 +668,9 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		if kind == "operator" {
 			return invalidValue("peer_id", "the operator peer cannot be archived")
 		}
-		if at.Valid == archived {
+		// An older hub could enable an archived peer. Archiving that one again
+		// ends the credentials it got since.
+		if was == archived && (disabled || !archived) {
 			return nil
 		}
 		now := envelope.FormatTime(atTime)
