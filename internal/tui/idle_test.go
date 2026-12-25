@@ -166,3 +166,27 @@ func toastMsgFor(m *Model, text string) tea.Msg {
 	m.Toast(text, false)
 	return chatWakeMsg{}
 }
+
+// The first load's line counts seconds, which no message brings.
+func TestFirstLoadCountsSeconds(t *testing.T) {
+	a := chatSeed()
+	release := a.hold("Audit")
+	defer release()
+	clock := newClock()
+	m := newTestModel(t, a, clock)
+	p := newPump(t, m)
+	p.run(m.Init())
+	p.until("the other loads", func() bool { return len(m.first) == 1 })
+	p.send(tea.WindowSizeMsg{Width: 80, Height: 24})
+	for i := range 5 {
+		want := "connecting to "
+		if i >= 2 {
+			want = fmt.Sprintf("waiting on audit (%ds)", i)
+		}
+		if got := m.View().Content; !strings.Contains(got, want) {
+			t.Fatalf("after %d s no %q:\n%s", i, want, got)
+		}
+		clock.advance(time.Second)
+		m.Update(tickMsg{})
+	}
+}

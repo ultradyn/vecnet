@@ -77,9 +77,9 @@ type ThreadState struct {
 }
 
 // TagAll asks Reload for every resource and the current thread. Another opened
-// thread is loaded again when it is next opened. The other tags
-// are resource keys: opapi.Tags' "inbox", "threads", "peers", "notices" and
-// "thread:<id>", and the untagged "subs", "cuts", "health", "audit" and "counters".
+// thread is loaded again when it is next opened. The other tags are resource
+// keys: opapi.Tags' "inbox", "threads", "peers", "notices" and "thread:<id>",
+// and the untagged "subs", "cuts", "health", "audit" and "counters".
 const TagAll = "all"
 
 const (
