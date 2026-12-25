@@ -130,7 +130,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
    * engine's to release, and Codex may have their messages. */
   const setAside = new Map<string, InflightRow>();
   /** Of those, the ones whose message is in the thread, and the ones that Go has no proof for. */
-  const arrived = new Set<string>(), unproven = new Set<string>(), carriedOver = new Set<string>();
+  const arrived = new Set<string>(), unproven = new Set<string>(), carriedOver = new Set<string>(), unsettledLogged = new Set<string>();
   const ownersKey = 'owners:' + JSON.stringify([owner.configPath, owner.codexHome, owner.threadId]);
   /** Only an owner that the authority file has named before can have ended. A row of
    * any other one, or a file that cannot be read, is left for parseRow() to quarantine. */
@@ -169,7 +169,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         const result = obj(await runHook(['settle', '--ended', '--outcome', 'accepted', ...ownerArgs(of), '--claim', r.claim, '--attempt', r.attempt!,
           '--receipt-key', r.key, '--delivery-ids', r.deliveries.join(',')], false, 'codex', ['--net', of.profile, ...(of.as ? ['--as', of.as] : [])]));
         if (result.unproven === true) unproven.add(key); else forget(key);
-      } catch { log.warn('codex_receipt_settlement_failed', { threadId: b.threadId }); } // The heartbeat tries again.
+      } catch { // The heartbeat tries again, for as long as it takes.
+        if (!unsettledLogged.has(key)) { unsettledLogged.add(key); log.warn('codex_receipt_settlement_failed', { threadId: b.threadId }); }
+      }
     }
   }
   /** What is left to send of a claim, without the messages that the thread already
@@ -1169,13 +1171,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
+      // Before anything that is queued already can read the rows.
+      try { recallEarlierBindings(); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
       running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
-      enqueue(async () => {
-        try { recallEarlierBindings(); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
-        await recoverClaims(); await connect();
-      }); },
+      enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
       running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel();

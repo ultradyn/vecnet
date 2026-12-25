@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CODEX_RELOAD_MS, codexBindingsPath, startCodexConnector } from '../src/codex/connector.ts';
@@ -13,6 +13,7 @@ import { openCodexRpc } from '../src/codex/rpc.ts';
 import { startFakeCodexAppServer } from './fake-codex-appserver.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { KeyValue } from '../src/backend.ts';
+import { openLedger } from '../src/ledger.ts';
 import { harness } from './daemon-harness.ts';
 
 // Every path below is private to the test: no real config, cache, Codex home,
@@ -588,6 +589,23 @@ test('a binding whose home or config was deleted stops alone, and starts again w
     await s.reload();
     await eventually(() => s.subscribed(a) && other.subscribers(b).length === 1, 'both are back');
   }
+});
+
+test('a send that an earlier binding left open is listed in the status and does not stop the new binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const id = uuid(105), s = await setup(t, { threads: [{ id }] });
+  const old = s.binding(id, 1), status = () => JSON.parse(readFileSync(s.bindingsPath + '.status.json', 'utf8')).bindings[0];
+  s.writeBindings([old]);
+  const first = s.start(); await eventually(() => s.subscribed(id), 'the first binding is live'); await first.stop();
+  const owner = { profile: old.profile, as: '', hub: old.hub, caller: old.caller, codexHome: s.home, threadId: id, configPath: old.config_path, generation: old.generation };
+  // The connector imports the caller's store only once, so write to its own.
+  const ledger = openLedger(join(dirname(s.bindingsPath), 'delivery.sqlite'), s.clock);
+  ledger.kv('codex').set('inflight:vn.old', JSON.stringify({ owner, threadId: id, key: 'vn.old', claim: 'c'.repeat(24), attempt: 'd'.repeat(32), deliveries: ['dly_old'],
+    method: 'turn/steer', attemptTurnId: 'gone', priorTurnId: null, acceptedAt: T, state: 'pending' }));
+  ledger.close();
+  s.writeBindings([s.binding(id, 1, { generation: 'e'.repeat(32) })]);
+  s.start(); await eventually(() => s.subscribed(id), 'the new binding is live'); await s.reload();
+  assert.deepEqual([status().generation, status().liveness, status().set_aside], ['e'.repeat(32), { live: true }, ['dly_old']]);
+  assert.equal(s.logged('codex_recovery_quarantined').length, 0);
 });
 
 test('recipient aliases, delegated recipients, and canonical thread conflicts reject the whole authority', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
