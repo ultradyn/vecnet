@@ -385,6 +385,46 @@ func TestAvatarBodiesHeldAtOnce(t *testing.T) {
 	}
 }
 
+// panicReader panics when it is read.
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) { panic("test: the body panics") }
+
+// net/http goes on after a handler's panic, so a place it left taken would be
+// lost until the hub restarts.
+func TestAvatarPanicGivesPlaceBack(t *testing.T) {
+	env := testhub.Start(t)
+	_, sec := env.NewPeer("session", "A")
+	env.Hub.AvatarClient = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { panic("test: the fetch panics") })}
+	var deps httpapi.Deps
+	env.Configure(func(d *httpapi.Deps) { deps = *d })
+	h := httpapi.New(deps)
+	for name, c := range map[string]struct {
+		ctype string
+		body  func() io.Reader
+	}{
+		"image body": {"image/png", func() io.Reader { return panicReader{} }},
+		"JSON body":  {"application/json", func() io.Reader { return panicReader{} }},
+		"fetch":      {"application/json", func() io.Reader { return strings.NewReader(`{"url": "https://example.com/a.png"}`) }},
+	} {
+		for i := range hub.MaxAvatarImages + 1 {
+			req := httptest.NewRequest(http.MethodPut, "/v1/peers/me/avatar", c.body())
+			req.Header.Set("Content-Type", c.ctype)
+			req.Header.Set("Authorization", "Bearer "+sec)
+			rec := httptest.NewRecorder()
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				h.ServeHTTP(rec, req)
+			}()
+			if panicked == nil {
+				t.Fatalf("%s, request %d = %d %s; want it to find a place and panic", name, i+1, rec.Code, rec.Body)
+			}
+		}
+	}
+	setAvatarOK(t, env, sec, "/v1/peers/me/avatar", testPNG(t, 8, 8, color.White))
+}
+
 // A client that sends all of a large body before it reads still learns why its
 // upload was refused.
 func TestAvatarBusyAnswersWholeBody(t *testing.T) {

@@ -153,17 +153,20 @@ func uploaded(data []byte) avatarSource {
 
 // fetched fetches u into a place for one image.
 func (h *Hub) fetched(ctx context.Context, u *url.URL) avatarSource {
-	return func(t avatarTarget) ([]byte, func(), error) {
-		release, err := h.HoldAvatarImage(ctx)
+	return func(t avatarTarget) (data []byte, release func(), err error) {
+		place, err := h.HoldAvatarImage(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		data, err := h.fetchCounted(ctx, t, u)
-		if err != nil {
-			release()
+		defer func() {
+			if release == nil { // the fetch failed or panicked
+				place()
+			}
+		}()
+		if data, err = h.fetchCounted(ctx, t, u); err != nil {
 			return nil, nil, err
 		}
-		return data, release, nil
+		return data, place, nil
 	}
 }
 

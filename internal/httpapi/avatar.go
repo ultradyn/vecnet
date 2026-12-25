@@ -49,20 +49,35 @@ type avatarBody struct {
 }
 
 // readAvatarBody reads an avatar PUT once the hub has a place for an image. The
-// caller releases the place when it is done with the body; a URL needs none.
-func (s *server) readAvatarBody(r *http.Request) (b avatarBody, release func(), err error) {
-	release, err = s.Hub.HoldAvatarImage(r.Context())
+// caller releases the place when it is done with the body.
+func (s *server) readAvatarBody(r *http.Request) (avatarBody, func(), error) {
+	b, release, err := s.holdAvatarBody(r)
 	if err != nil {
 		// A client that sends the whole body before it reads would otherwise
 		// see its connection reset and not the reason.
 		_, _ = io.Copy(io.Discard, r.Body)
-		return avatarBody{}, nil, err
-	}
-	if b, err = parseAvatarBody(r); err != nil || b.url != "" {
-		release()
-		release = func() {}
 	}
 	return b, release, err
+}
+
+func (s *server) holdAvatarBody(r *http.Request) (b avatarBody, release func(), err error) {
+	place, err := s.Hub.HoldAvatarImage(r.Context())
+	if err != nil {
+		return avatarBody{}, nil, err
+	}
+	defer func() {
+		if release == nil { // the body was refused, or reading it panicked
+			place()
+		}
+	}()
+	if b, err = parseAvatarBody(r); err != nil {
+		return avatarBody{}, nil, err
+	}
+	if b.url != "" {
+		place() // the fetch takes its own
+		return b, func() {}, nil
+	}
+	return b, place, nil
 }
 
 func parseAvatarBody(r *http.Request) (avatarBody, error) {
