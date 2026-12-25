@@ -242,6 +242,26 @@ CLAIM_KEY = "claude-claims:claim:"
 FOREIGN_CURSOR = "e999999.0"  # another epoch: what a rebuilt hub log leaves behind
 
 
+def sandbox_command(run, reads):
+    """The bubblewrap call for everything the run starts. It shares the system
+    programs, `reads` (read-only) and the run directory. Sharing the whole root
+    left every host socket outside /run and /tmp within reach: --unshare-net
+    does not cover sockets in the file system."""
+    command = ["bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+               "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind", f"{run}/hosts", "/etc/hosts"]
+    for path in map(Path, ("/bin", "/sbin", "/lib", "/lib32", "/lib64")):
+        if path.is_symlink():
+            command += ["--symlink", os.readlink(path), str(path)]
+        elif path.exists():
+            command += ["--ro-bind", str(path), str(path)]
+    for path in map(Path, reads):
+        real = path.resolve()
+        command += ["--ro-bind", str(real), str(real)]
+        if real != path:
+            command += ["--symlink", str(real), str(path)]
+    return [*command, "--bind", str(run), str(run), "--remount-ro", "/"]
+
+
 def run_meta(nonce, session, commit, observed, started):
     """The run's provenance: no test-env provision, the canary record is the gate."""
     return {"nonce": nonce, "tmux_session": session, "commit": commit,
@@ -741,8 +761,9 @@ class Harness:
         # An extensionless launcher outside a package needs explicit ES-module mode.
         (self.bin / "package.json").write_text('{"type":"module"}\n')
         (self.bin / "systemctl").chmod(0o700)
-        entry = (f"bwrap --ro-bind / / --dev /dev --proc /proc --ro-bind {d}/hosts /etc/hosts "
-                 f"--tmpfs /tmp --bind {d} {d} --unshare-net -- "
+        # The fixture scheduler above imports from both source directories.
+        reads = [self.claude_bin, self.node_bin, self.repo / "scripts", self.repo / "connectors"]
+        entry = (f"{shlex.join(sandbox_command(d, reads))} -- "
                  f"env -i HOME={self.home} PATH={self.bin}:/usr/bin:/bin TERM=xterm-256color "
                  f"TMUX_TMPDIR={d}/tdir LC_ALL=C.UTF-8 "
                  f"sh -c 'umask 022; exec tmux -f /dev/null -L {self.sock_name} "
