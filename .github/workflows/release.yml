@@ -156,7 +156,7 @@ jobs:
       - name: Extract Go with native tar (no .NET ZIP expansion)
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs extract
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-*
@@ -358,7 +358,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           name: go-tests-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
@@ -371,6 +371,10 @@ jobs:
       - name: Restore producer source and fixtures at the tested revision
         timeout-minutes: 1
         run: node dist/go-tests/restore-source.mjs restore dist/go-tests "${{ github.sha }}"
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows Go command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -451,12 +455,16 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           path: dist/targets
           merge-multiple: true
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -466,7 +474,7 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs
       - name: Test command ownership and acceptance policies
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/ci/budget.test.mjs scripts/ci/ownership.test.mjs scripts/ci/partition.test.mjs scripts/ci/schedule.test.mjs scripts/ci/go-profile.test.mjs scripts/ci/node-schedule.test.mjs scripts/ci/native-node.test.mjs scripts/ci/windows-owner.test.mjs scripts/ci/audit.test.mjs scripts/ci/status.test.mjs scripts/npm/assemble.test.mjs
+        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/ci/budget.test.mjs scripts/ci/ownership.test.mjs scripts/ci/partition.test.mjs scripts/ci/schedule.test.mjs scripts/ci/go-profile.test.mjs scripts/ci/node-schedule.test.mjs scripts/ci/native-node.test.mjs scripts/ci/windows-owner.test.mjs scripts/ci/windows-temp.test.mjs scripts/ci/audit.test.mjs scripts/ci/status.test.mjs scripts/npm/assemble.test.mjs
       - name: Test release guards and cross-platform wrappers
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/release.test.mjs scripts/npm/npm-command.test.mjs scripts/npm/wrapper.test.mjs scripts/npm/verify-artifact.test.mjs scripts/ci/npm-tool.test.mjs scripts/ci/github-release.test.mjs
@@ -474,6 +482,10 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=1 scripts/codex-busy-rpc-tap.test.mjs scripts/codex-busy-fly-smoke.test.mjs scripts/codex-isolation-smoke.test.mjs
+      - name: Test the web UI
+        if: runner.os == 'Linux'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/
       - name: Test Windows artifact evidence helper
         timeout-minutes: 1
         if: runner.os == 'Windows'
@@ -536,12 +548,16 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           path: dist/targets
           merge-multiple: true
+      - name: Put Windows test files on the work disk
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/windows-temp.mjs
       - name: Verify and stage native Windows command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -589,7 +605,7 @@ jobs:
         timeout-minutes: 1
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: npm-release
@@ -598,7 +614,7 @@ jobs:
       - name: Restore producer source for native package tests
         timeout-minutes: 1
         run: node dist/npm-source/restore-source.mjs restore dist/npm-source "${{ github.sha }}"
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: runner.os == 'Windows'
         timeout-minutes: 1
         with:
@@ -625,7 +641,7 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/npm-tool.mjs use 12.0.1
       - name: Test same packed bytes on native platform
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/package.test.mjs
+        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/package.test.mjs scripts/npm/package-launcher.test.mjs
 
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
@@ -649,7 +665,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           pattern: npm-release

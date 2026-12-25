@@ -1124,6 +1124,40 @@ func TestReactionNotifiedWakeNotWithdrawn(t *testing.T) {
 	}
 }
 
+// A wake that a notification carried is not pushed again by a route added
+// later, also when a retry without a route had left it a time to be due.
+func TestReactionNotifiedWakeNotPushedByNewRoute(t *testing.T) {
+	f := newRX(t)
+	ctx := context.Background()
+	rxRoute(t, f)
+	w := needWake(t, rx(t, f.env, f.bs, f.target.MessageID, "✅", "add", "wake"))
+	due, err := f.env.Hub.ClaimDue(ctx, f.env.Now.Now(), 10)
+	if err != nil || len(due) != 1 || due[0].DeliveryID != w.DeliveryID {
+		t.Fatalf("claim = %+v, %v", due, err)
+	}
+	if err := f.env.Hub.PushResult(ctx, due[0], http.StatusBadRequest, 0, nil, f.env.Now.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.env.Hub.RemoveRoute(ctx, due[0].RouteID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.env.Hub.RetryDeadLetter(ctx, w.DeliveryID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.env.Hub.BeginDispatch(ctx, w.DeliveryID); err != nil || !ok {
+		t.Fatalf("dispatch = %v, %v", ok, err)
+	}
+	if err := f.env.Hub.EndDispatch(ctx, w.DeliveryID, true); err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := rxRoute(t, f)
+	f.env.Now.Advance(time.Hour)
+	rxStep(t, f.env)
+	if n := len(cb.Posts()); n != 0 {
+		t.Fatalf("a wake that was already sent was pushed %d times more", n)
+	}
+}
+
 func TestCoalesceAdminRetryDeadLetter(t *testing.T) {
 	for _, newerState := range []string{"queued", "accepted"} {
 		t.Run(newerState, func(t *testing.T) {

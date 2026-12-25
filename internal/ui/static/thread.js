@@ -15,14 +15,26 @@ import { budgetBanner, budgetOut, canShowFull, clientLabel, clientSuspect, excer
 import { createReader, enough } from './thread-read.js';
 import { createThumbs } from './thumbs.js';
 
-const PAGE = 200, MAX_PAGES = 50, PIN_SLACK = 80;
+const PAGE = 200, MAX_MESSAGES = 10000, PIN_SLACK = 80;
 // Observer steps: every 5%, geometric below, so even a message hundreds of
 // views tall reports once it fills 60% of the view.
 const STEPS = [0, ...Array.from({ length: 13 }, (_, i) => 0.002 * 1.5 ** i), ...Array.from({ length: 20 }, (_, i) => (i + 1) / 20)];
 const enc = new TextEncoder();
-// Text only: attachment chips, reply targets and priorities are not kept.
+// drafts: thread id -> what its reply box held when the view closed: the text,
+// and for a reply that failed to send what a retry under its key needs. failed
+// holds replies refused after their view closed, oldest first. Files are never
+// kept. All of it lives only in this module, never in browser storage.
 const drafts = new Map();
-export function forgetDrafts() { drafts.clear(); }
+let failed = [];
+let era = 0; // changes at sign-out, so a late failure is not kept for the next sign-in
+let takeFailed = () => {}; // the open view's: fills its box from failed while it is empty
+let written = () => false; // the open view's: whether its reply box holds text or a file
+const flying = new Set(); // replies without an answer, also of a view that closed
+export function forgetDrafts() { drafts.clear(); failed = []; flying.clear(); era++; }
+// unsent reports whether a reload of the page would lose a reply.
+export const unsent = () => !!([...drafts.values()].some(d => d.text) || failed.length || flying.size || written());
+const sentence = s => s.replace(/\.?$/, '.');
+const FILES_GONE = ' Its files were not kept: attach them again.';
 
 function randKey() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -35,10 +47,13 @@ function randKey() {
 // declared-only rule. states is every page's blob_states (R2 blob id ->
 // available/expired/purged/unavailable), the hub's projection on its clock.
 // Given an earlier result it fetches only what follows and adds that to it.
+// cut: the thread goes on past MAX_MESSAGES, where this stops.
 async function loadMessages(api, id, had) {
+  if (had && had.cut) return had;
   const messages = had ? [...had.messages] : [], states = new Map(had && had.states);
   let after = had && had.messages[had.messages.length - 1].message_id, hosted = had ? had.hosted && new Map(had.hosted) : new Map();
-  for (let i = 0; i < MAX_PAGES; i++) {
+  let cut = false;
+  while (!cut) {
     const page = await api.messages(id, { limit: PAGE, after });
     messages.push(...(page.messages || []));
     const bs = page.blob_states;
@@ -49,10 +64,12 @@ async function loadMessages(api, id, had) {
     } else {
       hosted = null;
     }
+    cut = messages.length > MAX_MESSAGES || (messages.length === MAX_MESSAGES && !!page.next_after);
     if (!page.next_after || !(page.messages || []).length) break;
     after = page.next_after;
   }
-  return had && messages.length === had.messages.length ? had : { messages, hosted, states };
+  if (messages.length > MAX_MESSAGES) messages.length = MAX_MESSAGES;
+  return had && !cut && messages.length === had.messages.length ? had : { messages, hosted, states, cut };
 }
 
 // r2Chip: an R2 attachment in a message. Never a thumbnail (its bytes are
@@ -67,13 +84,14 @@ function r2Chip(att, v) {
 }
 
 async function loadMatrix(api, id) {
-  const out = { recipients: [], rows: [] };
+  const out = { recipients: [], rows: [], cut: false };
   let after;
-  for (let i = 0; i < MAX_PAGES; i++) {
+  while (!out.cut) {
     const page = await api.matrix(id, { limit: PAGE, after });
     for (const r of page.recipients || []) if (!out.recipients.includes(r)) out.recipients.push(r);
     out.rows.push(...(page.rows || []));
     if (!page.next_after || !(page.rows || []).length) break;
+    out.cut = out.rows.length >= MAX_MESSAGES;
     after = page.next_after;
   }
   return out;
@@ -89,7 +107,7 @@ function jobBox(m) {
 
 export function mount(root, ctx) {
   const { api, store, me, nameOf, kindOf, toast, threadId } = ctx;
-  const tag = 'thread:' + threadId;
+  const tag = 'thread:' + threadId, mountEra = era;
   // Three views share the thread's tag; each says which events it can skip.
   // A new message only adds to the history. Anything else (a reaction, an
   // expired file, an outage) can change old messages, so it is read again.
@@ -121,6 +139,7 @@ export function mount(root, ctx) {
     prioManual: false,      // a click on the control; directory updates must not overwrite it
     pending: null,          // unsent reply: keeps its idempotency_key across retries
     sending: false,
+    sent: '',               // the box as the reply in flight left it; other text is the next draft
     banner: null,           // { kind, text } from the last failed send
     answering: new Set(),   // approval ids with a response in flight
     answered: new Map(),    // approval id -> decision this client sent
@@ -137,21 +156,10 @@ export function mount(root, ctx) {
   // inner scroll. ticks (live approval countdowns) and agos (relative times)
   // are what the one-second tick refreshes in it.
   let gone = false, kept = new Map();
-  // Reply attachments, and the thread's inline thumbnails: a settled fetch or
-  // an upload's change draws again.
+  // Reply attachments: an upload's change draws again.
   const atts = createAttachments({ api, onChange: () => render(), now: () => store.hubNow() });
-  // thumbs hands out nodes and no state, so thumbLook reads how an attachment
-  // shows off one; that can change only when onReady says so.
-  let looks = new Map();
-  const thumbs = createThumbs({ api, onReady: () => { looks = new Map(); render(); } });
-  function thumbLook(att, hosted) {
-    const k = JSON.stringify([att, hosted]);
-    if (!looks.has(k)) {
-      const n = thumbs.render(att, hosted), img = n.querySelector('img');
-      looks.set(k, n.className + ' ' + (img ? img.getAttribute('src') : ''));
-    }
-    return looks.get(k);
-  }
+  // An image that arrives changes its own node (thumbs.js), no message's key.
+  const thumbs = createThumbs({ api, scroller, onResize: above => { if (S.pinned) toBottom(); else if (above) scrolls().scrollTop += above; } });
   // R2 references for the Files panel beside this thread (thread-aside.js):
   // blob id -> { att, state } from the loaded history. Messages carry the
   // recorded class, deadline and trust; the hub's projection says the rest.
@@ -180,6 +188,7 @@ export function mount(root, ctx) {
   const summary = () => ((ctx.threads.get() || {}).threads || []).find(t => t.thread_id === threadId);
   const thread = () => { const d = detail.get(); return (d && d.row && d.row.thread) || summary() || null; };
   const msgs = () => (history.get() || {}).messages || [];
+  const cut = () => !!((history.get() || {}).cut || (matrix.get() || {}).cut);
   // hostedOf is the history page's word on one attachment: true, false, or
   // undefined when the hub did not say.
   const hostedOf = (msgId, sha) => {
@@ -277,7 +286,7 @@ export function mount(root, ctx) {
   const coverChanged = () => {
     if (ioQueued) return;
     ioQueued = true;
-    requestAnimationFrame(() => { ioQueued = false; if (!gone) observe(); });
+    requestAnimationFrame(() => { ioQueued = false; if (!gone) { observe(); thumbs.sync(); } });
   };
 
   async function send(ta, btn) {
@@ -302,20 +311,20 @@ export function mount(root, ctx) {
     }
     // Choose again before minting. An unchanged draft keeps the captured
     // priority and key; an edit after a 503 does not.
-    const submitted = ta.value, saved = drafts.get(threadId), draft = syncPriority();
+    const submitted = ta.value, draft = { ...syncPriority(), prioManual: S.prioManual };
     S.pending = replyKey(S.pending, draft, randKey);
     const body = { idempotency_key: S.pending.key, thread_id: threadId, priority: draft.prio, content: { text: draft.text } };
     if (draft.replyTo) body.in_reply_to = draft.replyTo;
     if (draft.files.length) body.attachments = draft.files;
     S.sending = true;
+    flying.add(S);
+    S.sent = submitted;
     S.banner = null;
     btn.disabled = true;
     render();
     try {
       const r = await api.send(body);
       S.pending = null;
-      // A late success must not erase a newer mount's saved draft.
-      if (drafts.get(threadId) === saved) drafts.delete(threadId);
       // The editable composer may already hold the next message.
       if (ta.value === submitted) ta.value = '';
       atts.clear(carried);
@@ -328,13 +337,61 @@ export function mount(root, ctx) {
       if (e.status === 401) return;
       const err = sendError(e);
       if (!err.keepKey) S.pending = null;
-      S.banner = err; // the text and the chips stay on every failure
       if (err.kind === 'budget') store.invalidate(tag, 'threads'); // refresh the stale budget
+      // The text and the chips stay on every failure. With another draft in the box
+      // the reply waits as a late one does, unless its own chips are still there.
+      const other = (ta.value.trim() && !ta.value.startsWith(text)) || (!ta.value.trim() && atts.items().length > 0);
+      if (gone || (other && !files.length)) {
+        failedLate(draft, err);
+        S.pending = null;
+      } else {
+        // Another target or priority may have been chosen for the next reply since.
+        if (!ta.value.trim() || ta.value === submitted) {
+          ta.value = text;
+          counter(ta);
+          Object.assign(S, { replyTo: draft.replyTo, prio: draft.prio, prioManual: draft.prioManual });
+        }
+        S.banner = err;
+      }
     } finally {
+      flying.delete(S);
       S.sending = false;
       btn.disabled = false;
+      takeOldest();
       render();
     }
+  }
+
+  // keptReply is what stays of a reply without its box. One that failed keeps its
+  // target and priority, and one that may have landed its key as well, so sending
+  // it again unchanged is the same send. Without its files it is another reply,
+  // and its banner says so (once: lost) until it is sent.
+  function keptReply({ text, files, replyTo, prio, prioManual }, pending, banner) {
+    if (files.length) return { text, banner: banner && !banner.lost ? { ...banner, text: sentence(banner.text) + FILES_GONE, lost: true } : banner };
+    return { text, banner, pending, ...((pending || banner) && { sent: { replyTo, prio, prioManual } }) };
+  }
+
+  // failedLate: the view closed, or other text took the box, while this reply was
+  // in flight, so its text is in no box. It waits for this thread's next empty one.
+  function failedLate(draft, err) {
+    const keep = era === mountEra && !!draft.text;
+    toast('Reply not sent: ' + sentence(err.text) + (draft.files.length ? FILES_GONE : '') + (!keep ? '' : gone ? ' Its text is kept in its thread.' : ' Its text comes back after your next reply.'), true);
+    if (!keep) return;
+    failed.push({ threadId, ...keptReply(draft, S.pending, { ...err, text: 'This reply was not sent. ' + err.text }) });
+    takeFailed();
+  }
+
+  function restore({ text, banner = null, pending = null, sent }) {
+    const ta = comp.querySelector('textarea');
+    ta.value = text;
+    Object.assign(S, { banner, pending }, sent);
+    syncPriority(); counter(ta); gate();
+  }
+
+  function takeOldest() {
+    const i = failed.findIndex(d => d.threadId === threadId);
+    if (i < 0 || gone || S.sending || comp.querySelector('textarea').value.trim() || atts.items().length) return;
+    restore(failed.splice(i, 1)[0]);
   }
 
   async function answer(a, index) {
@@ -422,7 +479,7 @@ export function mount(root, ctx) {
     requestAnimationFrame(() => {
       fitQueued = false;
       const bar = comp && comp.querySelector('.composer .bar'), hint = bar && bar.querySelector('.hint');
-      if (!hint) return;
+      if (gone || !hint) return;
       bar.classList.remove('tight');
       const cs = getComputedStyle(hint), lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.35;
       const box = hint.getBoundingClientRect();
@@ -569,7 +626,7 @@ export function mount(root, ctx) {
       people.map(id => id && nameOf(id)), kindOf(m.sender), ctx.avatarOf ? ctx.avatarOf(m.sender) : null,
       full && full.state, a && [S.closed.has(a), S.answered.get(a), S.answering.has(a), S.expired.has(a)],
       (m.attachments || []).filter(x => x !== it.spill).map(x => {
-        if (!x.blob_id) return thumbLook(x, hostedOf(m.message_id, x.sha256));
+        if (!x.blob_id) return hostedOf(m.message_id, x.sha256);
         const v = blobView(x, stateOf(x.blob_id), now);
         return [v.state, v.label, v.verified];
       })]);
@@ -606,7 +663,6 @@ export function mount(root, ctx) {
         files.length ? h('div', { class: 'atts' }, files) : null,
         R.chipsRow(m)));
     el.querySelectorAll('a.plink').forEach((a, i) => { a.dataset.focus = 'peer-' + i; });
-    el.querySelectorAll('button.thumb').forEach(b => { b.dataset.focus = 'thumb-' + b.dataset.sha; });
     return el;
   }
 
@@ -624,11 +680,10 @@ export function mount(root, ctx) {
   const head = h('div', { class: 'thead' }), list = h('div', { class: 'msgs' }), comp = composer();
   root.replaceChildren(head, list, comp, R.picker);
   const saved = drafts.get(threadId);
-  if (saved) {
-    const ta = comp.querySelector('textarea');
-    ta.value = saved.text;
-    syncPriority(); counter(ta); gate();
-  }
+  drafts.delete(threadId);
+  if (saved) restore(saved); else takeOldest();
+  const take = takeFailed = () => { takeOldest(); render(); };
+  const holds = written = () => !!(comp.querySelector('textarea').value.trim() || atts.items().length);
   const cover = new ResizeObserver(coverChanged);
   cover.observe(comp);
 
@@ -661,6 +716,15 @@ export function mount(root, ctx) {
       divider = h('div', { class: 'newdiv', role: 'separator', 'aria-label': 'New messages' }, h('span', { text: 'New' }));
     }
     return divider;
+  }
+
+  // The end of a list that stops before the thread does.
+  const cutText = h('span'), cutCmd = h('code'), cutNote = h('div', { class: 'empty cut' }, h('b', { text: 'Newer messages are not loaded' }), cutText, cutCmd);
+  function cutLine(t, all) {
+    const n = x => x.toLocaleString('en-US'), of = t && t.message_count > all.length ? ' of ' + n(t.message_count) : '';
+    say(cutText, 'This page shows only the first ' + n(all.length) + of + ' messages. To read on, run ');
+    say(cutCmd, 'vecnet thread ' + threadId + ' --after ' + all[all.length - 1].message_id);
+    return cutNote;
   }
 
   // The header's nodes, each replaced only when what it says changes. The
@@ -811,6 +875,7 @@ export function mount(root, ctx) {
         return id === S.divider ? [newDivider(), e.el] : [e.el];
       });
       kept = next;
+      if (cut() && all.length) want.push(cutLine(t, all));
       arrange(list, want);
       for (const [el, top] of scrolled) if (el) el.scrollTop = top;
       const again = keep && !f.isConnected && document.getElementById(keep.id);
@@ -818,6 +883,7 @@ export function mount(root, ctx) {
       if (control && !control.matches(':disabled')) control.focus({ preventScroll: true });
       if (io) watch(); else observe();
     }
+    thumbs.sync();
     tick();
 
     const banner = comp.querySelector('.cbanner');
@@ -835,20 +901,22 @@ export function mount(root, ctx) {
     gate();
     const at = openAt && (list.querySelector('.newdiv') || document.getElementById('m-' + openAt));
     if (at) { at.scrollIntoView({ block: 'start' }); onScroll(); }
-    else if (S.pinned) {
-      const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
-      el.scrollTop = el.scrollHeight;
-    }
+    else if (S.pinned) toBottom();
   }
 
-  // pinned: at the bottom of the column (of the page at phone width).
+  // scrolls is what scrolls the thread: the column, or the page at phone width.
+  const scrolls = () => (scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement);
+  function toBottom() { const el = scrolls(); el.scrollTop = el.scrollHeight; }
+
+  // pinned: at the bottom of it.
   function onScroll() {
-    const el = scroller.scrollHeight > scroller.clientHeight + 1 ? scroller : document.scrollingElement;
+    const el = scrolls();
     S.pinned = el.scrollHeight - el.scrollTop - el.clientHeight < PIN_SLACK;
   }
 
-  // Pick a default on first load or if a selected message disappears. An
-  // explicit dismissal ('') survives reloads as well as renders.
+  // Pick a default on first load or if a selected message disappears, but not
+  // in a cut thread, whose last message here is an old one. An explicit
+  // dismissal ('') survives reloads as well as renders.
   let loaded;
   const onHistory = () => {
     if (history.get() === loaded && !news()) return;
@@ -858,7 +926,7 @@ export function mount(root, ctx) {
       // An unsent reply keeps the target it was sent with: a load (often the
       // event for that very send, which landed though its answer was lost)
       // must not re-pick it, or the retry would mint a new idempotency key.
-      if (!S.pending && (S.replyTo === null || (S.replyTo && !list.some(m => m.message_id === S.replyTo)))) S.replyTo = lastFromOther(list) || null;
+      if (!S.pending && (S.replyTo === null || (S.replyTo && !list.some(m => m.message_id === S.replyTo)))) S.replyTo = (!cut() && lastFromOther(list)) || null;
       collectRefs();
     }
     render();
@@ -881,9 +949,14 @@ export function mount(root, ctx) {
     if (now !== readShown) { readShown = now; render(); }
   }));
   return () => {
-    const ta = comp.querySelector('textarea');
-    if (!S.pending && !S.sending && ta.value.trim()) drafts.set(threadId, { text: ta.value });
-    else drafts.delete(threadId);
+    const text = comp.querySelector('textarea').value, files = atts.items();
+    // A reply in flight is no draft: failedLate keeps it if it fails.
+    if ((text.trim() || (files.length && S.banner)) && !(S.sending && text === S.sent)) {
+      const pending = S.sending ? null : S.pending;
+      drafts.set(threadId, keptReply({ ...S, text, files }, pending, pending || files.length || S.banner?.lost ? S.banner : null));
+    }
+    if (takeFailed === take) takeFailed = () => {};
+    if (written === holds) written = () => false;
     gone = true;
     clearInterval(timer);
     clearTimeout(expiryTimer);

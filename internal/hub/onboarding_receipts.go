@@ -254,7 +254,7 @@ func (h *Hub) OnboardingDigestMatches(ctx context.Context, c auth.Caller, n onbo
 		return false, invalidValue("request_id", "request_id must be 1 to 128 characters: letters, digits, and . _ : -")
 	}
 	var match bool
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
 		subject, _, err := h.operatorAuthorized(ctx, tx, c)
 		if err != nil {
 			return err
@@ -288,12 +288,12 @@ func (h *Hub) deriveAuthState(ctx context.Context, tx *sql.Tx, peerID string) (s
 		  (SELECT count(*) FROM peers WHERE peer_id=?),
 		  (SELECT count(*) FROM credentials WHERE kind='peer' AND subject_id=? AND revoked_at IS NULL),
 		  (SELECT count(*) FROM enrol_tokens WHERE peer_id=? AND used_at IS NULL AND expires_at>?),
-		  (SELECT count(*) FROM dot_links WHERE peer_id=? AND used_at IS NULL AND expires_at>?),
+		  (SELECT count(*) FROM dot_links WHERE peer_id=? AND used_at IS NULL AND expires_at>? AND expires_at>?),
 		  (SELECT count(*) FROM oauth_tokens t
 		    JOIN oauth_principals o ON o.prn_id = t.principal_id
 		    JOIN peers p ON p.peer_id = o.peer_id AND p.prn_id = o.prn_id
 		    WHERE o.peer_id = ? AND t.revoked_at IS NULL AND t.expires_at > ?)`,
-		peerID, peerID, peerID, now, peerID, now, peerID, now).Scan(&peer, &cred, &token, &link, &oauth)
+		peerID, peerID, peerID, now, peerID, now, h.linkGuard.cancelledTo(), peerID, now).Scan(&peer, &cred, &token, &link, &oauth)
 	if err != nil {
 		return "", fmt.Errorf("hub: onboarding auth state: %w", err)
 	}
@@ -323,6 +323,15 @@ func (h *Hub) deriveSetup(ctx context.Context, tx *sql.Tx, rec onboardRecord) (*
 	err := tx.QueryRowContext(ctx, `SELECT state, priority, held, thr_id, msg_id FROM deliveries WHERE dly_id=?`, rec.DeliveryID).
 		Scan(&state, &priority, &held, &thread, &message)
 	if errors.Is(err, sql.ErrNoRows) {
+		// History cleanup deletes only setups that have ended, and does not keep
+		// how. So a failed or expired one also reads as "no setup" from then on.
+		var cleaned bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_history_locators WHERE msg_id=?)`, rec.MessageID).Scan(&cleaned); err != nil {
+			return nil, fmt.Errorf("hub: onboarding setup: %w", err)
+		}
+		if cleaned {
+			return nil, nil
+		}
 		info.State = onboarding.SetupFailed
 		return info, nil
 	}

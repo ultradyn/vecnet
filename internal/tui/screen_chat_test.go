@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -295,6 +296,12 @@ func chatSeed() *chatAPI {
 // chatModel opens the chat tab on the real screens, at the shot size.
 func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	t.Helper()
+	return chatStart(t, a, clock, a.threads.Threads[0].Thread.ThreadID)
+}
+
+// chatStart is chatModel on any API whose first listed thread is first.
+func chatStart(t *testing.T, a API, clock *testClock, first string) (*Model, *pump) {
+	t.Helper()
 	m := newTestModel(t, a, clock)
 	p := newPump(t, m)
 	p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
@@ -303,7 +310,6 @@ func chatModel(t *testing.T, a *chatAPI, clock *testClock) (*Model, *pump) {
 	p.until("live", func() bool { return m.Conn == ConnLive })
 	p.idle()
 	p.press("2")
-	first := a.threads.Threads[0].Thread.ThreadID
 	p.until("first thread", func() bool {
 		st := m.Data.Thread[first]
 		return m.CurrentThread == first && st != nil && !st.Loading
@@ -549,12 +555,157 @@ func TestChatMarksRead(t *testing.T) {
 		msgs := m.Data.Thread[chatHark].Messages
 		return msgs[len(msgs)-1].MessageID == "msg_01away"
 	})
-	p.send(chatTickMsg{}) // sync records a read on this goroutine, before its POST
+	p.send(chatWakeMsg{}) // sync records a read on this goroutine, before its POST
 	if got := chatOf(m).readAsk[chatHark]; got == "msg_01away" || chatOf(m).readTo[chatHark] == "msg_01away" {
 		t.Fatal("marked read while the tab is hidden")
 	}
 	p.press("2")
 	p.until("read on return", func() bool { return len(a.reads()) == 3 })
+}
+
+// The chat screen acts on state the shell changes: which tab shows, help, the
+// command line. It must hear of that from the change itself, because on an idle
+// hub no other message comes. Each key here is the last message the model gets.
+func TestChatWakesWithoutTimer(t *testing.T) {
+	blocks := []struct {
+		name, open, close string
+	}{{"the command line", ":", "esc"}, {"help", "?", "x"}}
+	for _, b := range blocks {
+		t.Run("a failed :msg returns after "+b.name, func(t *testing.T) {
+			a, m, p := chatOpen(t)
+			a.fail("Send", errors.New("connection refused"))
+			cmd := m.Commands["msg"].Run(m, []string{"claw", "keep this"})
+			p.press(b.open)
+			p.run(cmd)
+			p.until("the failure to be held", func() bool { return len(chatOf(m).heldMsgs) == 1 })
+			p.idle()
+			m.Update(keyPress(b.close))
+			if m.Mode != ModeCommand || m.Input != "msg claw keep this" {
+				t.Fatalf("mode %v input %q, held %d", m.Mode, m.Input, len(chatOf(m).heldMsgs))
+			}
+		})
+		t.Run("a new thread opens after "+b.name, func(t *testing.T) {
+			_, m, p := chatOpen(t)
+			p.press(b.open)
+			p.send(chatStartedMsg{peer: "claw-ops", result: opapi.SendResult{ThreadID: chatOther}})
+			p.until("the thread list", func() bool { return chatOf(m).openNew == chatOther })
+			p.idle()
+			m.Update(keyPress(b.close))
+			if m.CurrentThread != chatOther {
+				t.Fatalf("CurrentThread %q, still waiting to open %q", m.CurrentThread, chatOf(m).openNew)
+			}
+		})
+	}
+	// asked is whether the newest message of the open thread is being marked
+	// read. The mark is recorded before its request starts.
+	asked := func(m *Model) bool {
+		msgs := m.Data.Thread[m.CurrentThread].Messages
+		return chatOf(m).readAsk[m.CurrentThread] == msgs[len(msgs)-1].MessageID
+	}
+	arrive := func(t *testing.T, a *chatAPI, m *Model, p *pump, id string) {
+		t.Helper()
+		a.add(chatHark, chatMsg(id, chatCodex, "wake", chatAt(7, 40), "New."))
+		p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+		p.until(id, func() bool {
+			msgs := m.Data.Thread[chatHark].Messages
+			return msgs[len(msgs)-1].MessageID == id
+		})
+		p.idle()
+	}
+	t.Run("what arrived behind something is marked read when it shows", func(t *testing.T) {
+		wide, small := tea.WindowSizeMsg{Width: 140, Height: 42}, tea.WindowSizeMsg{Width: 60, Height: 20}
+		for _, b := range []struct {
+			name  string
+			open  []tea.Msg
+			close tea.Msg
+		}{
+			{"another tab", []tea.Msg{keyPress("1")}, keyPress("2")},
+			{"help", []tea.Msg{keyPress("?")}, keyPress("x")},
+			{"preferences", []tea.Msg{keyPress(":"), keyPress("p"), keyPress("r"), keyPress("e"), keyPress("f"), keyPress("s"), keyPress("enter")}, keyPress("2")},
+			{"the matrix", []tea.Msg{keyPress("m")}, keyPress("esc")},
+			{"the text pager", []tea.Msg{keyPress("e")}, keyPress("esc")},
+			{"a small terminal", []tea.Msg{small}, wide},
+			{"an answer prompt", []tea.Msg{keyPress("a")}, keyPress("x")}, // it keeps its card on screen
+		} {
+			a, m, p := chatOpen(t)
+			p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+			for _, msg := range b.open {
+				p.send(msg)
+			}
+			arrive(t, a, m, p, "msg_01behind")
+			if asked(m) {
+				t.Fatalf("marked read behind %s", b.name)
+			}
+			m.Update(b.close)
+			if !asked(m) {
+				t.Fatalf("not marked read once %s closed", b.name)
+			}
+		}
+	})
+	t.Run("what arrived behind the first load is marked read when it ends", func(t *testing.T) {
+		a := chatSeed()
+		release := a.hold("Audit")
+		m := newTestModel(t, a, newClock())
+		p := newPump(t, m)
+		p.send(tea.WindowSizeMsg{Width: 140, Height: 42})
+		p.run(m.Init())
+		p.until("live", func() bool { return m.Conn == ConnLive && len(m.first) == 1 })
+		p.press("2")
+		p.until("the thread", func() bool { return m.upToDate(chatHark) })
+		if asked(m) {
+			t.Fatal("marked read behind the first load")
+		}
+		release()
+		p.until("the end of the first load", func() bool { return !m.firstLoading() })
+		if !asked(m) {
+			t.Fatal("not marked read once the first load ended")
+		}
+	})
+	t.Run("a clicked thread is marked read", func(t *testing.T) {
+		a, m, p := chatOpen(t)
+		p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+		p.press("]")
+		p.until("the other thread", func() bool { return m.CurrentThread == chatOther && chatOf(m).readTo[chatOther] != "" })
+		arrive(t, a, m, p, "msg_01elsewhere")
+		plainAt(t, m, 140, 42)
+		h, ok := hitByID(m, "thread:"+chatHark)
+		if !ok {
+			t.Fatal("the thread is not listed")
+		}
+		// The click loads the thread again, and that load brings the mark.
+		p.send(tea.MouseClickMsg{X: h.x, Y: h.y, Button: tea.MouseLeft})
+		if m.CurrentThread != chatHark || asked(m) {
+			t.Fatalf("thread %q, marks asked %v before the load", m.CurrentThread, chatOf(m).readAsk)
+		}
+		p.until("the mark", func() bool { return chatOf(m).readTo[chatHark] == "msg_01elsewhere" })
+	})
+	t.Run("a click that lists Other Threads opens the first", func(t *testing.T) {
+		m := newTestModel(t, newFake(), newClock())
+		m.Tab = tabChat
+		m.Data.Inbox.Me.PeerID = chatOp
+		m.Data.MineKnown, m.Data.OthersKnown = true, true
+		m.Data.Others.Threads = []opapi.ThreadRow{sideThreadRow(chatOther, "elsewhere", []string{chatCodex}, chatAt(7, 0))}
+		chatOf(m).othersOpen = false
+		plainAt(t, m, 140, 42)
+		if m.CurrentThread != "" {
+			t.Fatalf("thread %q opened from a collapsed section", m.CurrentThread)
+		}
+		clickHit(t, m, "other-toggle")
+		if m.CurrentThread != chatOther {
+			t.Fatalf("thread %q, want %q", m.CurrentThread, chatOther)
+		}
+	})
+	t.Run("an idle screen starts nothing", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		p.until("the first mark", func() bool { return chatOf(m).readTo[chatHark] != "" })
+		p.idle()
+		for i, name := range tabNames {
+			m.Tab = i
+			if cmd := chatOf(m).Update(chatWakeMsg{}, m); cmd != nil {
+				t.Errorf("on the %s tab an unchanged chat screen returned a command", name)
+			}
+		}
+	})
 }
 
 // A mark that fails does not stop the unchanged thread being marked later:
@@ -566,7 +717,7 @@ func TestChatMarkReadRetries(t *testing.T) {
 		m, p := chatModel(t, a, newClock())
 		p.until("first mark", func() bool { return len(a.reads()) == 1 })
 		waitToast(t, p, m, "hub restarting")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if n := len(a.reads()); n != 1 {
 			t.Fatalf("a failed mark retried on a tick: %d", n)
 		}
@@ -829,6 +980,17 @@ func TestSendFlow(t *testing.T) {
 		p.until("send", func() bool { return len(a.sends()) == 1 })
 		if got := a.sends()[0].Content.Text; got != "pasted\nline" {
 			t.Fatalf("text %q", got)
+		}
+	})
+	t.Run("a pasted carriage return is a line break", func(t *testing.T) {
+		a, _, p := chatOpen(t)
+		p.press("i")
+		// tmux sends a bare CR for each pasted newline.
+		p.send(tea.PasteMsg{Content: "first\rsecond\r\nthird\n\rfifth"})
+		p.press("enter")
+		p.until("send", func() bool { return len(a.sends()) == 1 })
+		if got, want := a.sends()[0].Content.Text, "first\nsecond\nthird\n\nfifth"; got != want {
+			t.Fatalf("text %q, want %q", got, want)
 		}
 	})
 }
@@ -1380,6 +1542,27 @@ func TestSaveFileNameSafe(t *testing.T) {
 			t.Fatalf("cwd holds %q", got)
 		}
 	})
+	// The hub allows 255 characters, and file systems 255 bytes.
+	for _, tc := range []struct{ name, remote, first, second string }{
+		{"a long CJK name", strings.Repeat("字", 100) + ".txt", strings.Repeat("字", 83) + ".txt", strings.Repeat("字", 82) + " (1).txt"},
+		{"a name with no room for a number", strings.Repeat("n", 251) + ".txt", strings.Repeat("n", 251) + ".txt", strings.Repeat("n", 247) + " (1).txt"},
+		{"a name that is nearly all extension", "a." + strings.Repeat("字", 100), "a." + strings.Repeat("字", 84), "a." + strings.Repeat("字", 83) + " (1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, m, p := saved(t, tc.remote)
+			for i, want := range []string{tc.first, tc.second} {
+				m.toast = toast{}
+				p.press("s")
+				p.until("the result", func() bool { return m.toast.text != "" })
+				if m.toast.text != "saved as "+want {
+					t.Fatalf("save %d: %q, want %q", i+1, m.toast.text, want)
+				}
+				if data, err := os.ReadFile(filepath.Join(dir, want)); err != nil || string(data) != "contents" {
+					t.Fatalf("read %q, %v", data, err)
+				}
+			}
+		})
+	}
 	t.Run("a dangling link is not followed", func(t *testing.T) {
 		dir, m, p := saved(t, "link")
 		target := filepath.Join(filepath.Dir(dir), "outside")
@@ -1469,6 +1652,81 @@ func TestSaveFileNameSafe(t *testing.T) {
 	})
 }
 
+func TestChatSaveAs(t *testing.T) {
+	long := strings.Repeat("e", 40)
+	for _, tc := range []struct {
+		base string
+		n    int
+		want string
+	}{
+		// What fits is left alone, a long extension included.
+		{"report.txt", 0, "report.txt"},
+		{"report.txt", 2, "report (2).txt"},
+		{".profile", 1, ".profile (1)"},
+		{"a." + long, 1, "a (1)." + long},
+		{"dots...  .txt", 0, "dots...  .txt"},
+		{strings.Repeat("n", 255), 0, strings.Repeat("n", 255)},
+		// What does not fit loses the end of its stem, on a whole character.
+		{strings.Repeat("n", 256), 0, strings.Repeat("n", 255)},
+		{strings.Repeat("n", 255), 10, strings.Repeat("n", 250) + " (10)"},
+		{"x" + strings.Repeat("😀", 70), 0, "x" + strings.Repeat("😀", 63)},
+		{strings.Repeat("n", 230) + "." + long, 0, strings.Repeat("n", 230) + "." + long[:24]},
+		// A cut must not leave a name Windows refuses.
+		{strings.Repeat("n", 200) + strings.Repeat(". ", 40) + ".txt", 0, strings.Repeat("n", 200) + ".txt"},
+		{strings.Repeat(" ", 300) + ".txt", 1, "_ (1).txt"},
+	} {
+		got := chatSaveAs(tc.base, tc.n)
+		if got != tc.want {
+			t.Errorf("chatSaveAs(%q, %d) = %q, want %q", tc.base, tc.n, got, tc.want)
+		}
+		if len(got) > chatSaveNameMax || !utf8.ValidString(got) || !filepath.IsLocal(got) {
+			t.Errorf("chatSaveAs(%q, %d) = %q: %d bytes, or not a usable name", tc.base, tc.n, got, len(got))
+		}
+	}
+}
+
+// The hub lists a thread's files newest first; the pane shows the newest six.
+func TestWhoPaneNewestFiles(t *testing.T) {
+	leftOut := regexp.MustCompile(`\+\d+ more`)
+	open := func(t *testing.T, files, participants int) *Model {
+		a := chatSeed()
+		th := a.byID[chatHark]
+		th.detail.Files = nil
+		for i := files; i > 0; i-- {
+			th.detail.Files = append(th.detail.Files, opapi.ThreadFile{SHA256: fmt.Sprintf("sha-%02d", i), Name: fmt.Sprintf("file-%02d", i), Size: 1, MessageID: "msg_01root"})
+		}
+		for i := range participants {
+			th.detail.Row.Thread.Participants = append(th.detail.Row.Thread.Participants, fmt.Sprintf("peer_x%02d", i))
+		}
+		m, _ := chatModel(t, a, newClock())
+		return m
+	}
+	t.Run("ten files", func(t *testing.T) {
+		m := open(t, 10, 0)
+		for _, size := range [][2]int{{140, 42}, {80, 24}} {
+			frame := plainAt(t, m, size[0], size[1])
+			assertFrame(t, frame, size[0], size[1])
+			wantFrame(t, frame, "file-10", "file-05", "+4 more")
+			refuseFrame(t, frame, "file-04", "file-01")
+		}
+	})
+	t.Run("six files", func(t *testing.T) {
+		frame := chatFrame(t, open(t, 6, 0))
+		wantFrame(t, frame, "file-06", "file-01")
+		if counts := leftOut.FindAllString(frame, -1); counts != nil {
+			t.Fatalf("%q with nothing left out:\n%s", counts, frame)
+		}
+	})
+	t.Run("beside more peers than fit", func(t *testing.T) {
+		frame := plainAt(t, open(t, 10, 30), 80, 24)
+		assertFrame(t, frame, 80, 24)
+		wantFrame(t, frame, "file-10", "file-05")
+		if counts := leftOut.FindAllString(frame, -1); len(counts) != 2 || counts[1] != "+4 more" {
+			t.Fatalf("left out %q, want a count of peers and then of files:\n%s", counts, frame)
+		}
+	})
+}
+
 func TestMsgCommand(t *testing.T) {
 	run := func(t *testing.T, m *Model, p *pump, args ...string) {
 		t.Helper()
@@ -1494,6 +1752,128 @@ func TestMsgCommand(t *testing.T) {
 		if a.count("Send") != 0 {
 			t.Fatal("sent on an ambiguous prefix")
 		}
+	})
+	// An exact name or id beats a longer name, and a retired peer takes no
+	// message by name: the text must never reach somebody else instead.
+	t.Run("which peer an argument names", func(t *testing.T) {
+		retired := func(row opapi.PeerRow, disabled bool) opapi.PeerRow {
+			if row.Disabled = disabled; !disabled {
+				row.ArchivedAt = chatTitle(chatAt(5, 0))
+			}
+			return row
+		}
+		grok, reviewer, triage := chatPeer("peer_01g", "Grok", "idle", "connected"), chatPeer("peer_01gr", "grok-reviewer", "idle", "connected"), chatPeer("peer_02t", "grok-triage", "idle", "connected")
+		claude, old := chatPeer("peer_03c", "claude", "idle", "connected"), chatPeer("peer_04c", "claude-old", "idle", "connected")
+		for _, tc := range []struct {
+			name  string
+			peers []opapi.PeerRow
+			arg   string
+			to    string // the peer sent to, or
+			why   string // the refusal
+		}{
+			{name: "an exact name", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "grok", to: "peer_01g"},
+			{name: "an exact id that starts another", peers: []opapi.PeerRow{reviewer, grok}, arg: "peer_01g", to: "peer_01g"},
+			{name: "an id another peer took as its name", peers: []opapi.PeerRow{chatPeer("peer_09x", "peer_03c", "idle", "connected"), claude}, arg: "peer_03c", to: "peer_03c"},
+			{name: "a prefix of several", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "gro", why: "ambiguous prefix gro: grok-reviewer, grok-triage, Grok"},
+			{name: "a prefix of one", peers: []opapi.PeerRow{reviewer, triage, grok}, arg: "grok-t", to: "peer_02t"},
+			{name: "two of one name", peers: []opapi.PeerRow{claude, chatPeer("peer_05c", "Claude", "idle", "connected")}, arg: "claude", why: "ambiguous name claude: claude (peer_03c), Claude (peer_05c)"},
+			{name: "an exact name beside an archived longer one", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude", to: "peer_03c"},
+			{name: "a prefix beside an archived peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "clau", to: "peer_03c"},
+			{name: "a name an archived peer had too", peers: []opapi.PeerRow{retired(chatPeer("peer_05c", "claude", "idle", "connected"), false), claude}, arg: "claude", to: "peer_03c"},
+			{name: "a disabled peer's name", peers: []opapi.PeerRow{retired(grok, true), reviewer}, arg: "grok", why: "disabled or archived peer: use its full id peer_01g"},
+			{name: "an archived peer's name", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude-old", why: "disabled or archived peer: use its full id peer_04c"},
+			{name: "a prefix of only a retired peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "claude-o", why: "no peer matches claude-o; a disabled or archived peer needs its full id"},
+			{name: "a partial id of a retired peer", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "peer_04", why: "no peer matches peer_04; a disabled or archived peer needs its full id"},
+			{name: "a retired peer's full id", peers: []opapi.PeerRow{claude, retired(old, false)}, arg: "peer_04c", to: "peer_04c"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, m, p := chatOpen(t)
+				m.Data.Peers = tc.peers
+				run(t, m, p, tc.arg, "hello")
+				if tc.to == "" {
+					kept(t, p, m, "msg "+tc.arg+" hello", tc.why)
+					if a.count("Send") != 0 {
+						t.Fatalf("sent to %v", a.sends()[0].Recipients)
+					}
+					return
+				}
+				p.until("send", func() bool { return len(a.sends()) == 1 })
+				if got := a.sends()[0].Recipients; !slices.Equal(got, []string{tc.to}) {
+					t.Fatalf("sent to %v, want %s", got, tc.to)
+				}
+			})
+		}
+	})
+	// The line is split on spaces, so only the first word of a name with a space
+	// is read as the peer. The rest of that name must not go out as text to the
+	// peer the first word names.
+	t.Run("a name with a space", func(t *testing.T) {
+		live := func(id, name string) opapi.PeerRow { return chatPeer(id, name, "idle", "connected") }
+		claude, code, review := live("peer_03c", "claude"), live("peer_04c", "Claude Code"), live("peer_05c", "claude code review")
+		grok, reviewer, off := live("peer_01g", "grok"), live("peer_02g", "grok reviewer"), live("peer_08c", "claude")
+		off.Disabled = true
+		gone := code
+		gone.ArchivedAt = chatTitle(chatAt(5, 0))
+		for _, tc := range []struct {
+			name     string
+			peers    []opapi.PeerRow
+			line     string
+			to, text string // what is sent, or
+			why      string // the refusal
+		}{
+			{name: "beside its first word", peers: []opapi.PeerRow{claude, code}, line: "msg claude code the secret", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
+			{name: "another pair, listed the other way round", peers: []opapi.PeerRow{reviewer, grok}, line: "msg GROK Reviewer hi", why: "ambiguous name GROK: grok reviewer (peer_02g), grok (peer_01g)"},
+			{name: "three words", peers: []opapi.PeerRow{claude, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), claude (peer_03c)"},
+			{name: "every name the words spell", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), Claude Code (peer_04c), claude (peer_03c)"},
+			{name: "the line ends with the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude code", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
+			{name: "two of the first word's name", peers: []opapi.PeerRow{claude, live("peer_06c", "Claude"), code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c), Claude (peer_06c)"},
+			{name: "a disabled peer's name is the first word", peers: []opapi.PeerRow{off, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_08c)"},
+			{name: "the first word is nobody's name", peers: []opapi.PeerRow{code, review}, line: "msg claude code hi", why: "ambiguous prefix claude: Claude Code (peer_04c), claude code review (peer_05c)"},
+			{name: "a name with two spaces", peers: []opapi.PeerRow{claude, live("peer_07c", "claude  code")}, line: "msg claude code hi", why: "ambiguous name claude: claude  code (peer_07c), claude (peer_03c)"},
+			{name: "a longer name that is archived", peers: []opapi.PeerRow{claude, gone}, line: "msg claude code hi", to: "peer_03c", text: "code hi"},
+			{name: "other text", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude hello", to: "peer_03c", text: "hello"},
+			{name: "text that only starts like the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude codes well", to: "peer_03c", text: "codes well"},
+			{name: "a line shorter than the name", peers: []opapi.PeerRow{claude, review}, line: "msg claude code", to: "peer_03c", text: "code"},
+			{name: "a full id", peers: []opapi.PeerRow{claude, code}, line: "msg peer_03c code hi", to: "peer_03c", text: "code hi"},
+			{name: "the start of an id", peers: []opapi.PeerRow{claude, code}, line: "msg peer_04 code hi", to: "peer_04c", text: "code hi"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, m, p := chatOpen(t)
+				m.Data.Peers = tc.peers
+				p.press(":")
+				typeText(p, tc.line)
+				p.press("enter")
+				if tc.to == "" {
+					kept(t, p, m, tc.line, tc.why)
+					if a.count("Send") != 0 {
+						t.Fatalf("sent %q to %v", a.sends()[0].Content.Text, a.sends()[0].Recipients)
+					}
+					return
+				}
+				p.until("send", func() bool { return len(a.sends()) == 1 })
+				if got := a.sends()[0]; !slices.Equal(got.Recipients, []string{tc.to}) || got.Content.Text != tc.text {
+					t.Fatalf("sent %q to %v, want %q to %s", got.Content.Text, got.Recipients, tc.text, tc.to)
+				}
+			})
+		}
+	})
+	t.Run("the longer name's id can be read at 80 columns", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		const id = "peer_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+		m.Data.Peers = []opapi.PeerRow{chatPeer("peer_01JYYYYYYYYYYYYYYYYYYYYYYY", "claude", "idle", "connected"), chatPeer(id, "claude code", "idle", "connected")}
+		run(t, m, p, "claude", "code", "hello")
+		p.until("the line to reopen", func() bool { return m.Mode == ModeCommand })
+		wantFrame(t, plainAt(t, m, 80, 24), "claude code ("+id+")")
+	})
+	t.Run("a retired peer's id can be read at 80 columns", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		const id = "peer_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+		row := chatPeer(id, "a-name-of-thirty-two-characters-x", "idle", "connected")
+		row.Disabled = true
+		m.Data.Peers = []opapi.PeerRow{row}
+		run(t, m, p, "a-name-of-thirty-two-characters-x", "hello")
+		p.until("the line to reopen", func() bool { return m.Mode == ModeCommand })
+		wantFrame(t, plainAt(t, m, 80, 24), id)
 	})
 	t.Run("no match", func(t *testing.T) {
 		a, m, p := chatOpen(t)
@@ -1579,7 +1959,7 @@ func TestMsgCommand(t *testing.T) {
 			t.Fatalf("draft %q", d.text)
 		}
 		p.press("esc")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if m.Mode != ModeNormal {
 			t.Fatalf("a kept line came back twice: %v", m.Mode)
 		}
@@ -1636,7 +2016,7 @@ func TestMsgCommand(t *testing.T) {
 		p.press("esc")
 		kept(t, p, m, "msg codex second", "connection refused")
 		p.press("esc")
-		p.send(chatTickMsg{})
+		p.send(chatWakeMsg{})
 		if m.Mode != ModeNormal {
 			t.Fatalf("Mode = %v", m.Mode)
 		}
@@ -3016,8 +3396,13 @@ func TestOneBlobStatusFailureDoesNotBlockThreadReload(t *testing.T) {
 		}},
 	}
 	msg := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
+	if msg.err != nil || len(api.calls) != 0 {
+		t.Fatalf("the thread load asked for %v: %v", api.calls, msg.err)
+	}
+	msg.apply(m)
+	msg = m.fetchBlobs(blobsPrefix+chatHark, chatHark)().(loadMsg)
 	if msg.err != nil || msg.apply == nil {
-		t.Fatalf("one status failure blocked the reload: %v", msg.err)
+		t.Fatalf("one status failure dropped the others: %v", msg.err)
 	}
 	msg.apply(m)
 	st := m.Data.Thread[chatHark]
@@ -3042,7 +3427,9 @@ type statusFailAPI struct {
 }
 
 func (a *statusFailAPI) BlobStatus(_ context.Context, _, id string) (blobwire.State, error) {
+	a.mu.Lock()
 	a.calls = append(a.calls, id)
+	a.mu.Unlock()
 	if id == a.failID {
 		return blobwire.State{}, &opclient.Error{Status: 404, Code: "unknown_blob", Message: "missing"}
 	}
@@ -3226,7 +3613,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 			}
 			probe := &chatStateRefresh{chatAPI: a, sha: msg.Attachments[0].SHA256, id: id}
 			m.API = probe
-			// Both read paths are empty; neither can carry the held attachment.
+			// The inbox and the history are empty; neither can carry the held
+			// attachment.
 			if refresh == "timer" {
 				clock.advance(time.Minute)
 				p.send(tickMsg{})
@@ -3238,13 +3626,15 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 					t.Fatal(inbox.err)
 				}
 				inbox.apply(m)
-				refreshed := m.fetchThread(threadPrefix+chatHark, chatHark)().(loadMsg)
-				if refreshed.err != nil {
-					t.Fatal(refreshed.err)
+				for _, load := range []tea.Cmd{m.fetchThread(threadPrefix+chatHark, chatHark), m.fetchBlobs(blobsPrefix+chatHark, chatHark)} {
+					refreshed := load().(loadMsg)
+					if refreshed.err != nil {
+						t.Fatal(refreshed.err)
+					}
+					refreshed.apply(m)
 				}
-				refreshed.apply(m)
 			}
-			if probe.historyMessages != 0 || probe.historyCalls == 0 || probe.inboxCalls == 0 {
+			if probe.historyMessages != 0 || probe.inboxCalls == 0 {
 				t.Fatal("refresh unexpectedly returned messages")
 			}
 			wantFrame(t, chatFrame(t, m), "[attachment purged: keep.txt]", "keep this preview")
@@ -3270,8 +3660,8 @@ func TestChatKeepAttachmentRefreshPurged(t *testing.T) {
 
 type chatStateRefresh struct {
 	*chatAPI
-	sha, id                                                string
-	statusCalls, historyMessages, historyCalls, inboxCalls int
+	sha, id                                  string
+	statusCalls, historyMessages, inboxCalls int
 }
 
 func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwire.State, error) {
@@ -3283,7 +3673,6 @@ func (a *chatStateRefresh) BlobStatus(_ context.Context, sha, id string) (blobwi
 }
 func (a *chatStateRefresh) History(ctx context.Context, id, after string, limit int) (opapi.History, error) {
 	out, err := a.chatAPI.History(ctx, id, after, limit)
-	a.historyCalls++
 	a.historyMessages += len(out.Messages)
 	return out, err
 }

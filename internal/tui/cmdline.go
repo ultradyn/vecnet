@@ -92,7 +92,7 @@ func updateCommand(m *Model, msg tea.Msg) tea.Cmd {
 	c := lineOf(m)
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
-		m.Input += Clean(msg.Content)
+		m.Input += Clean(pasteBreaks.Replace(msg.Content))
 		c.matches = nil
 	case tea.KeyPressMsg:
 		key := msg.String()
@@ -220,7 +220,7 @@ func usage(m *Model, name string) tea.Cmd {
 // command must send nothing.
 func refuseStopped(m *Model) bool {
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 	}
 	return m.stopped()
 }
@@ -321,7 +321,7 @@ func runPrefs(m *Model, args []string) tea.Cmd {
 	m.prefsOn = true
 	m.Help = false
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return nil
 	}
 	return m.Reload("prefs")
@@ -412,9 +412,22 @@ func runPeerLifecycle(m *Model, args []string) tea.Cmd {
 		m.Toast("usage: peer <disable|enable|archive|unarchive> <peer-id>", true)
 		return nil
 	}
+	if refuseStopped(m) {
+		return nil
+	}
 	action, id := args[0], args[1]
+	api, ctx := m.API, m.ctx
+	// The event tail refreshes peers too, but not while it is down.
+	reload := m.Reload("peers")
 	return func() tea.Msg {
-		err := m.API.PeerLifecycle(m.ctx, id, action)
-		return loadMsg{key: lifecycleKey, err: err, apply: func(m *Model) { m.Toast("peer "+action+" complete", false) }}
+		if err := api.PeerLifecycle(ctx, id, action); err != nil {
+			return finish(lifecycleKey, func(m *Model) {
+				if isStatus(err, 401) {
+					m.reject(err)
+				}
+				m.Toast("peer "+action+": "+err.Error(), true)
+			}, nil)
+		}
+		return finish(lifecycleKey, func(m *Model) { m.Toast("peer "+action+" complete", false) }, reload)
 	}
 }

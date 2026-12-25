@@ -189,6 +189,33 @@ func TestWindowsEnsureUpgradeNoopAndIntentPreserved(t *testing.T) {
 		t.Fatalf("task registrations %d", n)
 	}
 }
+func TestWindowsAutomaticEnsureOnlyMovesToNewerRelease(t *testing.T) {
+	o, h := windowsFixture(t)
+	o.Version = "0.2.9"
+	installed := ensureWindowsTest(t, o)
+	o.Automatic = true
+	for _, version := range []string{"0.2.3", "dev+0123456789abcdef"} {
+		o.Version = version
+		calls := len(h.calls)
+		_, e := Ensure(context.Background(), o)
+		var kept *KeptError
+		if !errors.As(e, &kept) || kept.Installed.Release != installed.Release || !kept.Active {
+			t.Fatalf("automatic call replaced 0.2.9 with %s: %v", version, e)
+		}
+		for _, op := range h.calls[calls:] {
+			if op != "inspect" {
+				t.Fatalf("refused call changed the scheduler: %s", op)
+			}
+		}
+		if _, e := os.Lstat(filepath.Join(root(o.Home), pendingName)); !errors.Is(e, os.ErrNotExist) {
+			t.Fatalf("refused call left an activation pending: %v", e)
+		}
+	}
+	o.Version = "0.3.0"
+	if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "0.3.0" {
+		t.Fatalf("newer release was not installed: %+v", r)
+	}
+}
 func TestWindowsFailedActivationPendingAndRetry(t *testing.T) {
 	o, h := windowsFixture(t)
 	r := ensureWindowsTest(t, o)
@@ -640,5 +667,34 @@ func TestWindowsPendingReadConflictsWithCommitHandle(t *testing.T) {
 	defer windows.CloseHandle(h)
 	if _, e = optionalManifest(o.Home, pendingName); !errors.Is(e, windows.ERROR_SHARING_VIOLATION) {
 		t.Fatalf("pending read during commit window: %v", e)
+	}
+}
+
+// The wait for a program that has the task definition open ends in a refusal
+// when that program changed it.
+func TestWindowsDefinitionEditedWhileWaitingIsKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "delivery-task.json")
+	if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := atomicWrite(path, []byte("ours"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	editor, e := os.OpenFile(path, os.O_RDWR, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer editor.Close()
+	saved := platform.BusySleep
+	t.Cleanup(func() { platform.BusySleep = saved })
+	platform.BusySleep = func(time.Duration) {
+		_, _ = editor.WriteAt([]byte("mine"), 0)
+		editor.Close()
+	}
+	if e = atomicWriteIf(path, []byte("next"), 0600, platform.Unchanged(path, []byte("ours"), true, errCustomTask)); e != errCustomTask {
+		t.Errorf("error %v", e)
+	}
+	if b, e := os.ReadFile(path); e != nil || string(b) != "mine" {
+		t.Errorf("the edit is gone: %q %v", b, e)
 	}
 }

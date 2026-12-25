@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // displayInbox publishes proof only for a complete page printed by this
@@ -41,7 +42,7 @@ func (a *app) displayInbox(c *client, profile string, events []envelope.Event, o
 	// Read both before authentication and under the lock. The first check
 	// avoids creating shared state or querying identity for unrelated inboxes.
 	matching := func() (*hookState, map[string]json.RawMessage) {
-		raw, err := os.ReadFile(path)
+		raw, err := platform.ReadFile(path)
 		var stored *hookState
 		var fields map[string]json.RawMessage
 		if err != nil || validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &stored) != nil || stored == nil ||
@@ -52,7 +53,7 @@ func (a *app) displayInbox(c *client, profile string, events []envelope.Event, o
 		}
 		// Match strict state readers without adopting, repairing, or rewriting
 		// a binding. A malformed sidecar/embedded binding leaves proof uncertain.
-		bindingRaw, bindingErr := os.ReadFile(bindingPath(path))
+		bindingRaw, bindingErr := platform.ReadFile(bindingPath(path))
 		if errors.Is(bindingErr, os.ErrNotExist) {
 			bindingRaw, bindingErr = raw, nil
 		}

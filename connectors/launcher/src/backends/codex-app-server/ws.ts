@@ -23,7 +23,17 @@ function frame(opcode: number, payload: Buffer): Buffer {
   return out;
 }
 
-export interface WsOptions { maxMessageBytes: number; timeoutMs: number; signal?: AbortSignal }
+export interface WsOptions {
+  maxMessageBytes: number; timeoutMs: number; signal?: AbortSignal;
+  /** Gets the first bytes of a message over the limit. Return true to discard
+   * that message and stay connected; otherwise the connection closes. */
+  skipOversized?: (start: string) => boolean;
+}
+const startBytes = 256;
+// Each kept fragment costs far more than one byte, so bytes alone are no limit.
+const maxFragments = 65_536;
+// A message that never ends would otherwise hold the connection for ever.
+const maxDiscardBytes = 1024 ** 3;
 
 /** Minimal RFC 6455 client over a socket or a binary stdio tunnel. Discovery
  * and JSON-RPC belong to the caller. Only GET / is ever used, never shutdown. */
@@ -38,6 +48,10 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
     const expected = createHash('sha1').update(key + guid).digest('base64');
     let ready = false, ended: string | undefined;
     let bytes: Buffer = Buffer.alloc(0), fragments: Buffer[] = [], fragmentBytes = 0, fragmenting = false;
+    // Chunks wait here until `needed` bytes are buffered. Joining on every
+    // chunk would copy a large frame once per chunk.
+    let chunks: Buffer[] = [], buffered = 0, needed = 0;
+    let discarding = false, discard = 0, discarded = 0;
     const listeners: ((text: string) => void)[] = [], closers: ((why: string) => void)[] = [];
     const queued: string[] = []; let queuedBytes = 0;
     const timeout = setTimeout(() => finish('WebSocket handshake timeout'), o.timeoutMs);
@@ -46,7 +60,7 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
       ended = why; clearTimeout(timeout); o.signal?.removeEventListener('abort', abort);
       // Completed messages may precede close in the upgrade chunk, before the
       // connect caller can attach listeners. Keep them for onMessage to drain.
-      bytes = Buffer.alloc(0); fragments = [];
+      bytes = Buffer.alloc(0); fragments = []; chunks = [];
       if (closePayload && ready && socket.writable) {
         socket.end(frame(8, closePayload));
         // Socket.destroySoon is not available on a proxy Duplex. Destroy once
@@ -98,7 +112,9 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
     }
     socket.on('data', chunk => {
       if (ended !== undefined) return;
-      bytes = Buffer.concat([bytes, chunk]);
+      chunks.push(chunk); buffered += chunk.length;
+      if (buffered < needed) return;
+      bytes = Buffer.concat([bytes, ...chunks]); chunks = []; needed = 0;
       if (!ready) {
         const end = bytes.indexOf('\r\n\r\n');
         if (end < 0) { if (bytes.length > 16384) finish('WebSocket handshake header too large'); return; }
@@ -121,7 +137,18 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
         }
         bytes = bytes.subarray(end + 4); ready = true; clearTimeout(timeout); resolve(conn);
       }
-      while (ended === undefined && bytes.length >= 2) {
+      parse();
+      // An empty view would keep a large message's memory until the next chunk.
+      if (!bytes.length) bytes = Buffer.alloc(0);
+      buffered = bytes.length;
+    });
+    function parse() {
+      while (ended === undefined) {
+        if (discard > 0) {
+          const n = Math.min(discard, bytes.length);
+          bytes = bytes.subarray(n); discard -= n;
+        }
+        if (bytes.length < 2) return;
         const fin = !!(bytes[0] & 128), op = bytes[0] & 15, control = op >= 8;
         if (bytes[0] & 0x70 || bytes[1] & 128) { protocol('WebSocket invalid frame flags'); return; }
         if (![0, 1, 8, 9, 10].includes(op) || (control && !fin)) { protocol('WebSocket unsupported frame'); return; }
@@ -135,14 +162,23 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
           if (bytes.length < 10) return;
           const big = bytes.readBigUInt64BE(2);
           if (big < 65536n || big >> 63n) { protocol('WebSocket invalid 64-bit length'); return; }
-          if (big > BigInt(o.maxMessageBytes)) { protocol('WebSocket maxMessageBytes exceeded', 1009); return; }
+          if (big > BigInt(Number.MAX_SAFE_INTEGER)) { protocol('WebSocket maxMessageBytes exceeded', 1009); return; }
           length = Number(big); at = 10;
         }
-        if (!control && (length > o.maxMessageBytes || fragmentBytes + length > o.maxMessageBytes)) {
-          protocol('WebSocket maxMessageBytes exceeded', 1009); return;
-        }
         if ((op === 0 && !fragmenting) || (op === 1 && fragmenting)) { protocol('WebSocket invalid continuation'); return; }
-        if (bytes.length < at + length) return;
+        if (!control && !discarding && fragmentBytes + length > o.maxMessageBytes) {
+          const end = at + Math.min(length, startBytes);
+          if (o.skipOversized && bytes.length < end) { needed = end; return; }
+          const start = Buffer.concat([...fragments.slice(0, startBytes).map(f => f.subarray(0, startBytes)), bytes.subarray(at, end)]);
+          if (!o.skipOversized?.(start.toString('latin1', 0, startBytes))) { protocol('WebSocket maxMessageBytes exceeded', 1009); return; }
+          discarding = true; discarded = fragmentBytes; fragments = []; fragmentBytes = 0;
+        }
+        if (!control && discarding) {
+          discarded += length;
+          if (discarded > maxDiscardBytes) { protocol('WebSocket skipped message too large', 1009); return; }
+          bytes = bytes.subarray(at); discard = length; fragmenting = discarding = !fin; continue;
+        }
+        if (bytes.length < at + length) { needed = at + length; return; }
         const payload = Buffer.from(bytes.subarray(at, at + length)); bytes = bytes.subarray(at + length);
         if (op === 8) {
           if (length === 1) { protocol('WebSocket invalid close frame'); return; }
@@ -160,11 +196,13 @@ export function connectStreamWebSocket(socket: Duplex, o: WsOptions): Promise<Ws
         if (op === 10) continue;
         if (op === 1 && fin) text(payload);
         else {
-          fragments.push(payload); fragmentBytes += length; fragmenting = !fin;
+          if (length) fragments.push(payload);
+          if (fragments.length > maxFragments) { protocol('WebSocket too many fragments', 1009); return; }
+          fragmentBytes += length; fragmenting = !fin;
           if (fin) { const complete = Buffer.concat(fragments, fragmentBytes); fragments = []; fragmentBytes = 0; text(complete); }
         }
       }
-    });
+    }
   });
 }
 

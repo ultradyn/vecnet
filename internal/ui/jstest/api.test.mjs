@@ -11,6 +11,19 @@ function harness(reply = () => json(200, { ok: true }), extra = {}) {
   return { calls, api: createApi({ secret: 'vn_secret', fetch, ...extra }) };
 }
 
+// A request that settles only when it is aborted, as fetch does on a dead link.
+const parked = (url, { signal }) => new Promise((resolve, reject) => {
+  const stop = () => reject(new DOMException('stopped', 'AbortError'));
+  if (signal && signal.aborted) stop();
+  else if (signal) signal.addEventListener('abort', stop, { once: true });
+});
+const settledYet = async p => {
+  let done = false;
+  p.then(() => { done = true; }, () => { done = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  return done;
+};
+
 test('sends bearer and accepts JSON; 204 → null', async () => {
   const { api, calls } = harness(url => (url === '/v1/peers' ? json(200, { peers: [] }) : new Response(null, { status: 204 })));
   assert.deepEqual(await api.peers(), { peers: [] });
@@ -126,8 +139,8 @@ test('every method calls its route with the secret only in the header', async ()
     [() => api.matrix('thr_1', { after: 'msg_1', limit: 10 }), 'GET', '/v1/admin/threads/thr_1/deliveries?after=msg_1&limit=10'],
     [() => api.readThread('thr_1'), 'POST', '/v1/admin/threads/thr_1/read'],
     [() => api.receipt('dly_1', 'read'), 'POST', '/v1/receipts'],
-    [() => api.events({ wait: 0 }), 'GET', '/v1/events?wait=0'],
-    [() => api.events({ after: 'e1.2', wait: 25 }), 'GET', '/v1/events?after=e1.2&wait=25'],
+    [() => api.events({ wait: 0 }), 'GET', '/v1/events?wait=0&detail=refs'],
+    [() => api.events({ after: 'e1.2', wait: 25 }), 'GET', '/v1/events?after=e1.2&wait=25&detail=refs'],
     [() => api.ack('e1.2'), 'POST', '/v1/ack'],
     [() => api.send({ content: { text: 'hi' } }), 'POST', '/v1/messages'],
     [() => api.presence('idle', '2026-11-02T00:00:00.000Z'), 'POST', '/v1/presence'],
@@ -203,7 +216,7 @@ test('events passes the abort signal; an aborted fetch is status 0, code aborted
   const { api, calls } = harness(() => { throw new DOMException('stopped', 'AbortError'); });
   const error = await api.events({ wait: 25, signal: controller.signal }).catch(e => e);
   assert.equal(calls[0].init.signal, controller.signal);
-  assert.equal(calls[0].url, '/v1/events?wait=25');
+  assert.equal(calls[0].url, '/v1/events?wait=25&detail=refs');
   assert.equal(error.status, 0);
   assert.equal(error.code, 'aborted');
 });
@@ -257,23 +270,93 @@ test('agent kinds, submit and status use the operator routes and an abort signal
   await api.onboardingStatus('req/1', { signal: controller.signal });
   assert.equal(calls[0].url, '/v1/admin/agent-kinds');
   assert.equal(calls[0].init.method, 'GET');
-  assert.equal(calls[0].init.signal, controller.signal);
   assert.equal(calls[0].init.cache, 'no-store');
   assert.equal(calls[1].url, '/v1/admin/agents');
   assert.equal(calls[1].init.method, 'POST');
   assert.deepEqual(JSON.parse(calls[1].init.body), { kind: 'grokbot', spec_version: '2026-11-06', request_id: 'req_1', inputs: { name: 'Helper' } });
   assert.equal(calls[2].url, '/v1/admin/agents/onboarding/req%2F1');
-  assert.equal(calls[2].init.signal, controller.signal);
   for (const call of calls) {
     assert.ok(!call.url.includes('vn_secret'), call.url);
     assert.equal(call.init.headers.Authorization, 'Bearer vn_secret');
   }
+  // The call's own signal follows the caller's, before and during the call.
+  const held = harness(parked);
+  const running = held.api.agentKinds({ signal: controller.signal }).catch(e => e);
+  controller.abort();
+  assert.equal((await running).code, 'aborted');
+  assert.equal((await held.api.agentKinds({ signal: controller.signal }).catch(e => e)).code, 'aborted');
+});
+
+test('a JSON call the hub never answers fails after 75 s as a lost network, not as a cancel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { api, calls } = harness(parked);
+  const controller = new AbortController();
+  for (const call of [() => api.peers(), () => api.ack('e1.1'), () => api.agentKinds({ signal: controller.signal }), () => api.prefs()]) {
+    const running = call();
+    running.catch(() => {});
+    t.mock.timers.tick(74999);
+    assert.equal(await settledYet(running), false);
+    t.mock.timers.tick(1);
+    const error = await running.catch(e => e);
+    assert.ok(error instanceof APIError);
+    assert.equal(error.status, 0);
+    assert.equal(error.code, 'network');
+    assert.match(error.message, /75 s/);
+  }
+  assert.equal(calls.length, 4);
+});
+
+test('the 75 s cover the body too, and an answered call leaves no timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stuck = harness((url, { signal }) => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"peers":['));
+      signal.addEventListener('abort', () => c.error(new DOMException('stopped', 'AbortError')));
+    },
+  })));
+  const running = stuck.api.peers();
+  running.catch(() => {});
+  assert.equal(await settledYet(running), false);
+  t.mock.timers.tick(75000);
+  assert.equal((await running.catch(e => e)).code, 'network');
+
+  const done = harness();
+  await done.api.peers();
+  t.mock.timers.tick(75000);
+  assert.equal(done.calls[0].init.signal.aborted, false);
+});
+
+test('blob reads, the activity stream and the poll have no 75 s limit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { api, calls } = harness(parked);
+  const running = [api.blob('abc'), api.avatar('peer_a'), api.activity(), api.events({ wait: 25 })];
+  t.mock.timers.tick(600000);
+  for (const p of running) assert.equal(await settledYet(p), false);
+  assert.equal(calls.length, 4);
 });
 
 // ---------- R2 direct downloads (plan 2026-11-05-r2-blobs Task 7) ----------
 
 const r2 = (f, extra = {}) => createApi({ secret: 'vn_op', fetch: f.fetch, XHR: f.XHR, now: f.now, ...extra });
 const refOf = o => ({ sha256: o.sha256, blob_id: o.blob_id });
+
+test('completing an upload waits as long as storage takes', { timeout: 30000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fakeR2();
+  let completing, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const api = r2(f, { fetch: async (url, init) => {
+    if (url.endsWith('/complete')) { completing = init; await gate; }
+    return f.fetch(url, init);
+  } });
+  const running = api.upload(new File(['slow storage'], 'a.txt', { type: 'text/plain' }));
+  running.catch(() => {});
+  while (!completing) await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(600000);
+  assert.ok(!completing.signal || !completing.signal.aborted);
+  release();
+  assert.ok((await running).sha256);
+});
 
 test('blob third options forwards the signal to the local hub without becoming a blob id', async () => {
   const controller = new AbortController();
@@ -293,10 +376,11 @@ test('blob third options forwards the signal through R2 discovery, grant and pro
   const api = r2(f, { fetch: (url, init) => { calls.push({ url, init }); return f.fetch(url, init); } });
   assert.equal(await (await api.blob(o.sha256, o.blob_id, { signal: controller.signal })).text(), 'signal-bound attachment');
   assert.equal(calls.length, 3);
-  assert.ok(calls.every(c => c.init.signal === controller.signal));
+  // The two hub calls have a limit of their own; the provider read has none.
+  assert.equal(calls[2].init.signal, controller.signal);
   assert.equal(await (await api.blob(o.sha256, o.blob_id)).text(), 'signal-bound attachment');
   assert.equal(calls.length, 6);
-  assert.ok(calls.slice(3).every(c => c.init.signal === undefined));
+  assert.equal(calls[5].init.signal, undefined);
   controller.abort();
   await assert.rejects(api.blob(o.sha256, o.blob_id, { signal: controller.signal }), error => error instanceof APIError && error.status === 0 && error.code === 'aborted');
 });

@@ -235,3 +235,22 @@ func TestOAuthClientNameDropsMalformedURLs(t *testing.T) {
 		}
 	}
 }
+
+// A follower tells a restarted hub by the ring's id, and by a next number
+// that a filter does not change.
+func TestPositionNamesTheRing(t *testing.T) {
+	var a, b Buffer
+	id, next := a.Position()
+	if id == "" || next != 1 {
+		t.Fatalf("empty ring: id %q, next %d", id, next)
+	}
+	for range Capacity + 2 {
+		a.Emit("events.delivery", map[string]any{"peer_id": "peer_1"})
+	}
+	if again, next := a.Position(); again != id || next != Capacity+3 {
+		t.Fatalf("used ring: id %q, next %d; want %q, %d", again, next, id, Capacity+3)
+	}
+	if other, _ := b.Position(); other == id {
+		t.Fatalf("two rings share the id %q", id)
+	}
+}

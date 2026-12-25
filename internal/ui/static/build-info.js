@@ -1,3 +1,8 @@
+// The hub's version in the sidebar foot (#build-info), and the offer to reload
+// once the hub runs another one than this page's scripts came from.
+import { deadline } from './connection-model.js';
+import { h, setText } from './dom.js';
+
 const UNITS = [
   ['year', 31536000], ['month', 2592000], ['day', 86400],
   ['hour', 3600], ['minute', 60], ['second', 1],
@@ -27,12 +32,39 @@ export function buildInfoLine(info, now = Date.now()) {
   return `vecnet ${version} · ${commit} · ${date} · ${timeAgo(rawDate, now)}`;
 }
 
-export function showBuildInfo(element) {
-  fetch('/healthz').then(response => response.ok ? response.json() : Promise.reject())
-    .then(info => {
-      const render = () => { element.textContent = buildInfoLine(info); };
-      render();
-      setInterval(render, 60000);
-    })
-    .catch(() => { element.textContent = buildInfoLine(null); });
+// Two builds can share a version, so the commit counts too.
+const buildOf = info => info.version + ' ' + info.commit;
+
+// createBuildInfo draws the line into root and returns refresh(), which reads
+// the version again. loaded is the build the scripts are from when the page
+// knows it; otherwise it is the first one read, which onLoaded is told.
+export function createBuildInfo(root, { reload, loaded = '', onLoaded = () => {}, fetch = globalThis.fetch.bind(globalThis), now = Date.now }) {
+  const line = h('div');
+  const button = h('button', { type: 'button', class: 'btn', text: 'Reload to use the new version', onclick: () => reload() });
+  let info = null, reading = false, again = false;
+  const draw = () => setText(line, buildInfoLine(info, now()));
+  async function read() {
+    const limit = deadline(75000);
+    try {
+      const r = await fetch('/healthz', { cache: 'no-store', signal: limit.signal });
+      const next = r.ok && await r.json();
+      if (!next || !next.version) return;
+      info = next;
+    } catch { return; /* the last good line stays */ } finally { limit.done(); }
+    if (!loaded) onLoaded(loaded = buildOf(info));
+    draw();
+    if (buildOf(info) === loaded) button.remove(); else if (!button.parentNode) root.append(button);
+  }
+  async function refresh() {
+    again = true;
+    if (reading) return;
+    reading = true;
+    while (again) { again = false; await read(); }
+    reading = false;
+  }
+  draw();
+  root.replaceChildren(line);
+  setInterval(draw, 60000);
+  refresh();
+  return { refresh };
 }

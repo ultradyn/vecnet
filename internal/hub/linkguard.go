@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -31,19 +33,42 @@ const (
 )
 
 // linkGuard is the hub's in-memory count of refused link codes. A restart
-// forgets it, which costs nothing: a lockout's burned codes stay burned.
+// forgets it, which costs little: burned codes stay burned, and a code that is
+// only in cancelled lives for at most the rest of its DotLinkTTL.
 type linkGuard struct {
 	mu          sync.Mutex
 	failures    []time.Time
 	lockedUntil time.Time
+	cancelled   string // codes with an expires_at up to this are dead: a lockout could not write their burn
+
+	ended     bool               // EndLinkWrites ran; guarded by mu
+	waiting   []linkRefusal      // refusals whose audit row is still to be written; guarded by mu
+	writes    sync.WaitGroup     // audit rows being written after the answer
+	writeTurn sync.Mutex         // held by the one writing, so that the rest take no connection from the hub's reads
+	writeCtx  context.Context    // those writes run on it
+	writeStop context.CancelFunc // ends the ones EndLinkWrites has no more time for
+}
+
+// linkRefusal is one refused link code: when, and the refusals then in the window.
+type linkRefusal struct {
+	at time.Time
+	n  int
 }
 
 // unlock ends a lockout and forgets the refusals: the operator has issued a
-// fresh code.
+// fresh code. Older codes that are cancelled stay so.
 func (g *linkGuard) unlock() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.failures, g.lockedUntil = nil, time.Time{}
+}
+
+// cancelledTo is the last expires_at of the codes that a lockout cancelled but
+// could not burn, "" when there are none.
+func (g *linkGuard) cancelledTo() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cancelled
 }
 
 // DotLinkLocked reports how long link codes stay refused; 0 when none of
@@ -60,7 +85,8 @@ func (h *Hub) DotLinkLocked() time.Duration {
 
 // DotLinkFailed records one refused link code and returns how long link codes
 // are now locked out (0 while the budget lasts). The refusal that spends the
-// budget burns every live code in the same transaction as its audit row.
+// budget burns every live code in the same transaction as its audit row; when
+// that fails, the guard itself keeps those codes dead.
 func (h *Hub) DotLinkFailed() time.Duration {
 	now := h.Now()
 	g := &h.linkGuard
@@ -83,35 +109,90 @@ func (h *Hub) DotLinkFailed() time.Duration {
 	if lock {
 		g.failures, g.lockedUntil = nil, until
 	}
+	ended := g.ended
+	if !lock && !ended {
+		g.writes.Add(1)
+		g.waiting = append(g.waiting, linkRefusal{now, n})
+	}
 	g.mu.Unlock()
 
 	if lock {
 		// The lockout's burn is written before the answer, so a code the
 		// operator issues afterwards (which ends the lockout) is never caught
 		// by it. It waits on the write lock once per budget, not per guess.
-		if err := h.recordLinkFailure(now, n, lock, until); err != nil {
+		if err := h.recordLinkLockout(context.Background(), now, n, until); err != nil {
 			slog.Error("hub: link-code lockout", "err", err)
+			g.mu.Lock()
+			g.cancelled = max(g.cancelled, envelope.FormatTime(now.Add(DotLinkTTL)))
+			g.mu.Unlock()
 		}
 		return DotLinkLockout
 	}
+	if ended {
+		slog.Error("hub: record refused link code", "err", "the hub is stopping")
+		return 0
+	}
 	go func() {
-		if err := h.recordLinkFailure(now, n, false, until); err != nil {
-			slog.Error("hub: record refused link code", "err", err)
-		}
+		defer g.writes.Done()
+		h.writeLinkRefusals()
 	}()
 	return 0
 }
 
-// recordLinkFailure writes DotLinkFailed's audit rows and, at a lockout,
-// burns the live codes.
-func (h *Hub) recordLinkFailure(now time.Time, n int, lock bool, until time.Time) error {
-	ctx := context.Background()
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := audit.Record(ctx, tx, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": n}); err != nil {
-			return err
+// writeLinkRefusals writes the audit rows of all refusals that wait, in one
+// transaction: with one each, a slow disk would hold up a stop for too long.
+// There is one call for every refusal, so a call that fails gives up only the
+// oldest, and a call can find nothing left to do.
+func (h *Hub) writeLinkRefusals() {
+	g := &h.linkGuard
+	g.writeTurn.Lock()
+	defer g.writeTurn.Unlock()
+	g.mu.Lock()
+	rows := g.waiting
+	g.mu.Unlock()
+	if len(rows) == 0 {
+		return
+	}
+	done := len(rows)
+	if err := h.linkTx(g.writeCtx, func(tx *sql.Tx) error {
+		for _, r := range rows {
+			if err := recordLinkRefusal(g.writeCtx, tx, r); err != nil {
+				return err
+			}
 		}
-		if !lock {
-			return nil
+		return nil
+	}); err != nil {
+		slog.Error("hub: record refused link code", "err", err)
+		done = 1
+	}
+	g.mu.Lock()
+	g.waiting = g.waiting[done:]
+	g.mu.Unlock()
+}
+
+func recordLinkRefusal(ctx context.Context, tx *sql.Tx, r linkRefusal) error {
+	return audit.RecordAt(ctx, tx, r.at, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": r.n})
+}
+
+// EndLinkWrites waits for the audit rows that DotLinkFailed still writes, so
+// that the store may close. When ctx ends it gives up the rows that are left.
+// It does not cover the refusal that spends the budget, which writes within its
+// request.
+func (h *Hub) EndLinkWrites(ctx context.Context) {
+	g := &h.linkGuard
+	g.mu.Lock()
+	g.ended = true
+	g.mu.Unlock()
+	defer context.AfterFunc(ctx, g.writeStop)()
+	g.writes.Wait()
+}
+
+// recordLinkLockout writes the audit rows of the refusal that spends the budget
+// and burns the live codes.
+func (h *Hub) recordLinkLockout(ctx context.Context, now time.Time, n int, until time.Time) error {
+	return h.linkTx(ctx, func(tx *sql.Tx) error {
+		if err := recordLinkRefusal(ctx, tx, linkRefusal{now, n}); err != nil {
+			return err
 		}
 		at := envelope.FormatTime(now)
 		// Only codes issued by now: every code expires DotLinkTTL after issue.
@@ -124,8 +205,62 @@ func (h *Hub) recordLinkFailure(now time.Time, n int, lock bool, until time.Time
 		if err != nil {
 			return fmt.Errorf("hub: burn link codes: %w", err)
 		}
-		return audit.Record(ctx, tx, "hub", "dot_link_lockout", nil, map[string]any{
+		return audit.RecordAt(ctx, tx, now, "hub", "dot_link_lockout", nil, map[string]any{
 			"failures": n, "codes_burned": burned, "locked_until": envelope.FormatTime(until),
 		})
 	})
+}
+
+// linkTx is DB.Tx for a write that must not keep a connection while it waits
+// for the write lock: the hub's other writers can hold the rest of the pool,
+// and then every read would wait too. It tries for as long as the store's busy
+// timeout, and has no connection between two tries.
+func (h *Hub) linkTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	err := h.tryLinkTx(ctx, fn)
+	for end := time.Now().Add(5 * time.Second); sqliteBusy(err) && time.Now().Before(end); err = h.tryLinkTx(ctx, fn) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// tryLinkTx is one try of linkTx. Only its wait for the lock is short; once it
+// has the lock, a slow disk may take its time.
+func (h *Hub) tryLinkTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	conn, err := h.DB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("hub: link code connection: %w", err)
+	}
+	defer conn.Close() // waits for the rollback of a transaction that ctx ended
+	// The pool's next user of the connection needs the ordinary busy timeout.
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(cleanup, `PRAGMA busy_timeout=5000`); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=20`); err != nil {
+		return fmt.Errorf("hub: link code connection: %w", err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("hub: link code begin: %w", err)
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("hub: link code commit: %w", err)
+	}
+	return nil
+}
+
+func sqliteBusy(err error) bool {
+	var code interface{ Code() int }
+	return errors.As(err, &code) && code.Code()&255 == 5
 }

@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -83,5 +84,30 @@ func TestAuditFlyTrustsClientIP(t *testing.T) {
 	}
 	if !regexp.MustCompile(`(?m)^\s*VECNET_TRUST_FLY_CLIENT_IP\s*=\s*"1"`).Match(raw) {
 		t.Fatal(`fly.toml [env] lacks VECNET_TRUST_FLY_CLIENT_IP = "1": behind Fly every client would share the proxy's address`)
+	}
+}
+
+// Without a limit Go lets garbage grow to the size of what is in use, and a
+// large avatar beside a few refused uploads got the hub killed at 512 MB. The
+// rest is for what Go does not count: SQLite's memory and the kernel.
+func TestFlyMemoryLimitLeavesRoom(t *testing.T) {
+	raw, err := os.ReadFile("../../fly.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	number := func(re string) int {
+		m := regexp.MustCompile(re).FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatalf("fly.toml has no line like %s", re)
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	limit, memory := number(`(?m)^\s*GOMEMLIMIT = "(\d+)MiB"$`), number(`(?m)^\s*memory = "(\d+)mb"$`)
+	if limit < memory*6/10 || limit > memory*8/10 {
+		t.Fatalf("GOMEMLIMIT is %d MiB on a machine of %d MB; want 60 to 80 %%, so change them together", limit, memory)
 	}
 }

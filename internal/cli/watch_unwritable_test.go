@@ -383,6 +383,8 @@ type pinHub struct {
 	notice  atomic.Pointer[envelope.HubNotice] // the active notice, if any
 	events  atomic.Pointer[http.HandlerFunc]   // answers event requests instead, if set
 	down    atomic.Bool                        // every request is answered 503
+	legacy  atomic.Bool                        // the identity route answers 404
+	bearers atomic.Int32                       // requests that carried a credential
 	end     chan struct{}
 }
 
@@ -392,9 +394,14 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 	h.serve(key, previous)
 	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		events := h.events.Load()
+		if r.Header.Get("Authorization") != "" {
+			h.bearers.Add(1)
+		}
 		switch {
 		case h.down.Load():
 			http.Error(w, "away", http.StatusServiceUnavailable)
+		case r.URL.Path == "/v1/hub/identity" && h.legacy.Load():
+			http.NotFound(w, r)
 		case r.URL.Path == "/v1/events" && events != nil:
 			(*events)(w, r)
 		case r.URL.Path == "/v1/hub/identity":
@@ -434,6 +441,21 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 	}))
 	t.Cleanup(h.Close)
 	return h
+}
+
+// endStreamsUntil ends every stream until condition holds. A delivery that was
+// held back has ended its own stream, so there may be none to end.
+func (h *pinHub) endStreamsUntil(t *testing.T, condition func() bool) {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for !condition() {
+		select {
+		case h.end <- struct{}{}:
+		case <-time.After(10 * time.Millisecond):
+		case <-timeout:
+			t.Fatal("timed out ending streams")
+		}
+	}
 }
 
 func (h *pinHub) serve(key hubid.Key, previous *envelope.HubKeyPrevious) {

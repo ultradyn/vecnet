@@ -132,6 +132,11 @@ func openDash(t *testing.T, f *dashAPI, clock *testClock) (*Model, *pump) {
 	p.run(m.Init())
 	p.until("first load", func() bool { return !m.firstLoading() })
 	p.until("live", func() bool { return m.Conn == ConnLive })
+	// The first inbox starts these two after the first load has ended, when
+	// nothing may be in flight for a moment.
+	p.until("the operator's threads and the others", func() bool {
+		return (m.Data.MineKnown || m.Data.Errs["mine"] != nil) && (m.Data.OthersKnown || m.Data.Errs["other"] != nil)
+	})
 	p.idle()
 	p.press("3")
 	return m, p
@@ -339,6 +344,48 @@ func TestDashArchivedPeerInteractions(t *testing.T) {
 		if n := f.count(name); n != 0 {
 			t.Errorf("%s called %d times while filtering peers", name, n)
 		}
+	}
+}
+
+// A reload that archives the selected peer leaves its row under the cursor, so
+// Enter does not list another peer's threads.
+func TestDashKeepsSelectedPeer(t *testing.T) {
+	f := seededDash()
+	m, p := openDash(t, f, newClock())
+	d := m.screens[tabDash].(*dashScreen)
+	listed := func(id string) bool {
+		t.Helper()
+		plainAt(t, m, 140, 42)
+		return slices.Contains(d.peerVis, id)
+	}
+	listed("peer_dot")
+	clickHit(t, m, "peer:peer_dot")
+	f.mu.Lock()
+	f.peers = slices.Clone(f.peers)
+	for i, row := range f.peers {
+		if id := row.Peer.PeerID; id == "peer_dot" || id == "peer_claw" {
+			f.peers[i].ArchivedAt = dashBefore(time.Minute)
+		}
+	}
+	f.mu.Unlock()
+	f.reset()
+	p.send(reloadMsg{tags: []string{"peers"}})
+	p.loaded(f.fakeAPI, "Peers")
+	if !listed("peer_dot") || listed("peer_claw") {
+		t.Fatalf("listed %q, want the selected archived peer and no other", d.peerVis)
+	}
+	dashHas(t, dashRow(t, m, 140, 42, "dot-"), "> dot-", "archived")
+	p.press("enter")
+	p.until("a narrowed load", func() bool { return d.narrow != nil && d.narrow.done })
+	if n := f.narrowed("peer_dot"); n != 1 || d.narrow.peer != "peer_dot" {
+		t.Fatalf("Enter listed %q", d.narrow.peer)
+	}
+	p.press("esc")
+
+	// Its row goes once the cursor leaves it.
+	p.press("j")
+	if d.peer != "peer_triage" || listed("peer_dot") {
+		t.Fatalf("after j: selected %q, listed %q", d.peer, d.peerVis)
 	}
 }
 
@@ -782,6 +829,213 @@ func TestDashEnterOpensThread(t *testing.T) {
 		p.press("enter")
 		if m.Tab != tabDash || m.CurrentThread != "" {
 			t.Fatalf("Tab %d, CurrentThread %q", m.Tab, m.CurrentThread)
+		}
+	})
+}
+
+// dashOrder is threads thr_000 to thr_<n-1>, newest first, with those named
+// moved to the front as a new message would.
+func dashOrder(n int, newest ...string) []opapi.ThreadRow {
+	rows := make([]opapi.ThreadRow, 0, n)
+	for i := range n {
+		id := fmt.Sprintf("thr_%03d", i)
+		rows = append(rows, dashThread(id, "title "+id, time.Duration(i)*time.Minute, 10, "peer_op", "peer_codex"))
+	}
+	for _, id := range slices.Backward(newest) {
+		i := slices.IndexFunc(rows, func(r opapi.ThreadRow) bool { return r.Thread.ThreadID == id })
+		row := rows[i]
+		rows = slices.Insert(slices.Delete(rows, i, i+1), 0, row)
+	}
+	return rows
+}
+
+// A reload that pushes the selected thread off the loaded pages must not move
+// the cursor: Enter opens, and so marks read, whatever is under it.
+func TestDashKeepsSelectedThread(t *testing.T) {
+	serve := func(f *dashAPI, rows []opapi.ThreadRow) {
+		next := "page-2"
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.threads = opapi.ThreadPage{Threads: rows[:pageLimit], Next: &next}
+		f.byCursor = map[string]opapi.ThreadPage{"": f.threads, next: {Threads: rows[pageLimit:]}}
+	}
+	reload := func(p *pump, f *dashAPI) {
+		f.reset()
+		p.send(reloadMsg{tags: []string{"threads"}})
+		p.loaded(f.fakeAPI, "Threads")
+	}
+	open := func(t *testing.T) (*dashAPI, *Model, *pump, *dashScreen) {
+		f := seededDash()
+		serve(f, dashOrder(400))
+		m, p := openDash(t, f, newClock())
+		p.send(tea.KeyPressMsg{Code: tea.KeyTab})
+		return f, m, p, m.screens[tabDash].(*dashScreen)
+	}
+	wantMarked := func(t *testing.T, m *Model, id string) {
+		t.Helper()
+		dashHas(t, plainAt(t, m, 140, 42), "> title "+id)
+	}
+	enterOpens := func(t *testing.T, m *Model, p *pump, id string) {
+		t.Helper()
+		p.press("enter")
+		if m.CurrentThread != id {
+			t.Fatalf("Enter opened %q, want %q", m.CurrentThread, id)
+		}
+	}
+
+	t.Run("on a later page", func(t *testing.T) {
+		f, m, p, d := open(t)
+		p.press("n")
+		p.until("page two", func() bool { return len(d.threadRows(m)) == 400 })
+		for range 250 {
+			p.press("j")
+		}
+		wantMarked(t, m, "thr_250")
+		serve(f, dashOrder(400, "thr_005"))
+		reload(p, f)
+		if n := len(d.threadRows(m)); n != pageLimit+1 {
+			t.Fatalf("%d rows, want the first page and the selected one", n)
+		}
+		wantMarked(t, m, "thr_250")
+
+		// Loaded again, its page shows it once, in its own place.
+		p.press("n")
+		p.until("page two again", func() bool { return len(d.threadRows(m)) >= 400 })
+		rows := d.threadRows(m)
+		if len(rows) != 400 || rows[250].Thread.ThreadID != "thr_250" {
+			t.Fatalf("%d rows, row 250 is %s", len(rows), rows[250].Thread.ThreadID)
+		}
+		serve(f, dashOrder(400, "thr_007"))
+		reload(p, f)
+		wantMarked(t, m, "thr_250")
+		enterOpens(t, m, p, "thr_250")
+	})
+	t.Run("pushed off the first page", func(t *testing.T) {
+		f, m, p, _ := open(t)
+		for range pageLimit {
+			p.press("j")
+		}
+		wantMarked(t, m, "thr_199")
+		serve(f, dashOrder(400, "thr_300"))
+		reload(p, f)
+		wantMarked(t, m, "thr_199")
+		enterOpens(t, m, p, "thr_199")
+	})
+	t.Run("clicked", func(t *testing.T) {
+		f, m, p, _ := open(t)
+		for range pageLimit {
+			p.press("j")
+		}
+		plainAt(t, m, 140, 42)
+		clickHit(t, m, "thread:thr_198")
+		serve(f, dashOrder(400, "thr_300", "thr_301"))
+		reload(p, f)
+		wantMarked(t, m, "thr_198")
+		enterOpens(t, m, p, "thr_198")
+	})
+	t.Run("never moved", func(t *testing.T) {
+		f, m, p, _ := open(t)
+		wantMarked(t, m, "thr_000")
+		serve(f, dashOrder(400, "thr_300"))
+		reload(p, f)
+		wantMarked(t, m, "thr_000")
+		enterOpens(t, m, p, "thr_000")
+	})
+	t.Run("the kept row shows what was last loaded", func(t *testing.T) {
+		f, m, p, _ := open(t)
+		for range pageLimit {
+			p.press("j")
+		}
+		renamed := dashOrder(400)
+		renamed[199].Thread.Title = dashText("renamed since")
+		serve(f, renamed)
+		reload(p, f)
+		serve(f, dashOrder(400, "thr_300"))
+		reload(p, f)
+		dashHas(t, plainAt(t, m, 140, 42), "> renamed since")
+	})
+	t.Run("narrowed to one peer", func(t *testing.T) {
+		f := seededDash()
+		narrow := func(rows []opapi.ThreadRow) {
+			f.mu2.Lock()
+			defer f.mu2.Unlock()
+			f.byPeer["peer_codex"] = opapi.ThreadPage{Threads: rows[:pageLimit]}
+		}
+		again := func(p *pump, m *Model, first string) {
+			d := m.screens[tabDash].(*dashScreen)
+			p.send(reloadMsg{tags: []string{"threads"}})
+			p.until("the narrowed reload", func() bool { return d.narrow.page.Threads[0].Thread.ThreadID == first })
+		}
+		narrow(dashOrder(400))
+		m, p := openDash(t, f, newClock())
+		p.press("j", "enter")
+		p.until("narrowed rows", func() bool { return strings.Contains(plainAt(t, m, 140, 42), "> title thr_000") })
+		narrow(dashOrder(400, "thr_300"))
+		again(p, m, "thr_300")
+		wantMarked(t, m, "thr_000")
+		for range pageLimit {
+			p.press("j")
+		}
+		wantMarked(t, m, "thr_198")
+		narrow(dashOrder(400, "thr_301", "thr_300"))
+		again(p, m, "thr_301")
+		wantMarked(t, m, "thr_198")
+
+		// Another list does not inherit the row.
+		p.press("esc")
+		dashLacks(t, plainAt(t, m, 140, 42), "title thr_198")
+		p.press("j", "enter")
+		p.until("the next peer's rows", func() bool { return strings.Contains(plainAt(t, m, 140, 42), "> Hosting cost deep dive") })
+		dashHas(t, plainAt(t, m, 140, 42), "threads · dot-research · 1")
+	})
+}
+
+// n that cannot load its page says so, as every other load does.
+func TestDashNextPageFailure(t *testing.T) {
+	open := func(t *testing.T) (*dashAPI, *Model, *pump) {
+		f := seededDash()
+		next := "page-2"
+		f.threads.Next = &next
+		m, p := openDash(t, f, newClock())
+		p.send(tea.KeyPressMsg{Code: tea.KeyTab})
+		return f, m, p
+	}
+	down := &opclient.Error{Status: 500, Code: "internal", Message: "PAGEFAIL"}
+	t.Run("is shown, and n tries again", func(t *testing.T) {
+		f, m, p := open(t)
+		f.fail("Threads", down)
+		p.press("n")
+		p.until("the error", func() bool { return m.toast.text != "" })
+		if want := "more threads: " + Clean(down.Error()); m.toast.text != want || !m.toast.bad {
+			t.Fatalf("toast %q bad %v, want %q", m.toast.text, m.toast.bad, want)
+		}
+		f.fail("Threads", nil)
+		f.mu.Lock()
+		f.byCursor = map[string]opapi.ThreadPage{"page-2": {Threads: []opapi.ThreadRow{dashThread("thr_more", "one more", time.Hour, 1, "peer_op")}}}
+		f.mu.Unlock()
+		p.press("n")
+		p.until("page two", func() bool { return hasThread(m.screens[tabDash].(*dashScreen).threadRows(m), "thr_more") })
+	})
+	t.Run("401 rejects the credential", func(t *testing.T) {
+		f, m, p := open(t)
+		f.fail("Threads", &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"})
+		p.press("n")
+		p.until("the rejection", func() bool { return m.Conn == ConnRejected })
+	})
+	t.Run("a page of an older list stays quiet", func(t *testing.T) {
+		_, m, _ := open(t)
+		d := m.screens[tabDash].(*dashScreen)
+		d.pageGen++
+		d.Update(dashPageMsg{base: d.generationSnap, gen: d.pageGen - 1, err: down}, m)
+		d.Update(dashPageMsg{base: "another list", gen: d.pageGen, err: down}, m)
+		d.Update(dashPageMsg{base: d.generationSnap, gen: d.pageGen, err: context.Canceled}, m)
+		if m.toast.text != "" {
+			t.Fatalf("toast %q", m.toast.text)
+		}
+		// A refused credential is true whichever list asked.
+		d.Update(dashPageMsg{gen: d.pageGen - 1, err: &opclient.Error{Status: 401, Code: "unauthorized", Message: "no"}}, m)
+		if m.Conn != ConnRejected {
+			t.Fatalf("Conn %q", m.Conn)
 		}
 	})
 }

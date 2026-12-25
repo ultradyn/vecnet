@@ -48,6 +48,8 @@ const (
 	ConnRestarting = "restarting"
 	ConnRejected   = "credential rejected"
 	ConnDisabled   = "operator disabled"
+	// ConnMoved is a relocated hub's refusal. The TUI does not follow by itself.
+	ConnMoved = "hub moved"
 )
 
 // Tab indexes.
@@ -127,6 +129,14 @@ type Model struct {
 	progress    string // a running command's line, which a passing toast gives back
 	confirmQuit bool
 	fatal       error
+	moved       envelope.HubNotice // the move behind ConnMoved, if the hub said where
+
+	// The last frame, empty once a message may have changed it; see redraw.go.
+	frame    string
+	frameAt  time.Time // the time of the frame being drawn, zero outside one
+	drawnAt  time.Time // when frame was drawn
+	redrawAt time.Time // when a text in frame next changes by itself; zero is never
+	drawn    int       // frames drawn so far
 
 	// Load bookkeeping; see data.go.
 	inflight  map[string]bool
@@ -189,20 +199,53 @@ func (m *Model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// Update routes one message. Shell messages stop here; anything else reaches
-// every screen, so a screen's own command results find it.
+// shown is the state the chat screen acts on: it opens the thread on display,
+// marks it read while the tail is live and the end of its log shows, and waits
+// for help or the command line to close. The wheel moves the log without a
+// message to the screen.
+type shown struct {
+	tab                    int
+	thread                 string
+	mode                   Mode
+	help, prefs, live, end bool
+}
+
+func (m *Model) shown() shown {
+	chat, ok := m.active().(*chatScreen)
+	return shown{m.Tab, m.CurrentThread, m.Mode, m.Help, m.prefsOn, m.Conn == ConnLive, ok && chat.showsEnd(m)}
+}
+
+// Update routes one message. What changes the shell's state reaches no screen
+// by itself, so a change is followed by a chatWakeMsg.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	before, toast := m.shown(), m.toast
+	cmd := m.route(msg)
+	if m.shown() != before {
+		cmd = tea.Batch(cmd, m.broadcast(chatWakeMsg{}))
+	}
+	rows := m.loadShownRows()
+	// A tick changes nothing on screen but the toast it ends and what the time
+	// changes, which the frame itself knows.
+	if _, tick := msg.(tickMsg); !tick || m.toast != toast || rows != nil {
+		m.frame = ""
+	}
+	return m, tea.Batch(cmd, rows)
+}
+
+// route handles one message. Shell messages stop here; anything else reaches
+// every screen, so a screen's own command results find it.
+func (m *Model) route(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		return m, m.updateKey(msg)
+		return m.updateKey(msg)
 	case tea.ResumeMsg:
 		// Bubble Tea has restored the terminal. ClearScreen forces a full
 		// redraw, which re-applies the mouse mode declared by View.
-		return m, tea.ClearScreen
+		return tea.ClearScreen
 	case tea.MouseClickMsg, tea.MouseWheelMsg, tea.MouseMotionMsg, tea.MouseReleaseMsg:
-		return m, m.updateMouse(msg)
+		return m.updateMouse(msg)
 	case tea.PasteMsg:
-		return m, m.updatePaste(msg)
+		return m.updatePaste(msg)
 	case tea.WindowSizeMsg:
 		m.W, m.H = msg.Width, msg.Height
 	case tea.BackgroundColorMsg:
@@ -210,23 +253,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.askBg {
 			m.th = theme.New(m.th.Profile(), msg.IsDark())
 		}
-		return m, nil
+		return nil
 	case tickMsg:
-		return m, m.onTick()
+		return m.onTick()
 	case reloadMsg:
-		return m, m.startLoads(msg.tags, nil)
+		return m.startLoads(msg.tags, nil)
 	case loadMsg:
-		return m, m.onLoad(msg)
+		return m.onLoad(msg)
 	case tailStatusMsg:
-		return m, tea.Batch(m.onTailStatus(msg.status), m.listenTail())
+		return tea.Batch(m.onTailStatus(msg.status), m.listenTail())
 	case tailBatchMsg:
-		return m, tea.Batch(m.onTailBatch(msg), m.listenTail())
+		return tea.Batch(m.onTailBatch(msg), m.listenTail())
 	case tailAckMsg:
-		return m, tea.Batch(m.onTailAck(), m.listenTail())
+		return tea.Batch(m.onTailAck(), m.listenTail())
 	case tailDoneMsg:
-		return m, m.onTailDone(msg.err)
+		return m.onTailDone(msg.err)
 	}
-	return m, m.broadcast(msg)
+	return m.broadcast(msg)
 }
 
 func (m *Model) broadcast(msg tea.Msg) tea.Cmd {
@@ -247,7 +290,7 @@ func (m *Model) active() Screen {
 // View draws the full-screen frame. It sets no frame background or
 // foreground: the terminal's own show everywhere but the fills (design C2).
 func (m *Model) View() tea.View {
-	v := tea.NewView(m.render())
+	v := tea.NewView(m.content())
 	v.AltScreen = true
 	if m.mouse {
 		v.MouseMode = tea.MouseModeCellMotion
@@ -255,9 +298,13 @@ func (m *Model) View() tea.View {
 	return v
 }
 
-// HubNow is the hub's clock: m.Now() plus the offset from the last snapshot's
+// HubNow is the hub's clock: the client's plus the offset from the last snapshot's
 // now. Countdowns use it, because the client's clock may be minutes out.
-func (m *Model) HubNow() time.Time { return m.Now().Add(m.hubOffset) }
+func (m *Model) HubNow() time.Time { return m.now().Add(m.hubOffset) }
+
+// inboxKnown reports whether an inbox has ever loaded. Until then its empty
+// lists and zero counts say nothing. The hub puts now in every snapshot.
+func (m *Model) inboxKnown() bool { return m.Data.Inbox.Now != "" }
 
 // noteHubNow takes the offset from a snapshot received at the client time at.
 // An unreadable now keeps the last good offset.
@@ -286,7 +333,8 @@ func (m *Model) Toast(msg string, bad bool) {
 }
 
 // OpenThread leaves any Preferences overlay, switches to the chat tab, sets
-// m.CurrentThread and loads it.
+// m.CurrentThread and loads it. The log opens at its end, where it is marked
+// read, also when the thread was the current one and left scrolled up.
 func (m *Model) OpenThread(id string) tea.Cmd {
 	if id == "" {
 		return nil
@@ -294,10 +342,17 @@ func (m *Model) OpenThread(id string) tea.Cmd {
 	m.prefsOn = false
 	m.Tab = tabChat
 	m.CurrentThread = id
+	for _, screen := range m.screens {
+		if chat, ok := screen.(*chatScreen); ok {
+			chat.thread = "" // for track
+		}
+	}
 	if m.Data.Thread[id] == nil {
 		m.Data.Thread[id] = &ThreadState{Loading: true}
 	}
-	return m.Reload(threadPrefix + id)
+	// Started here, not through Reload: a thread held from before may be
+	// behind, and must not pass for up to date until this load is in.
+	return m.startLoads([]string{threadPrefix + id, blobsPrefix + id}, nil)
 }
 
 // quit ends the program and every request and tail it started.

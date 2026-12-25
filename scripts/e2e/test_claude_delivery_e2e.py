@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -152,6 +154,57 @@ class ProvisionFreeTests(unittest.TestCase):
                     [rej, base, dict(msg='claude_delivery_reconcile_failed')]):
             with self.subTest(events=bad), self.assertRaises(harness.Fail):
                 harness.check_rebaseline(bad, 's', 'g')
+
+
+class SandboxTests(unittest.TestCase):
+    def setUp(self):
+        # Not under /tmp, which the sandbox replaces anyway.
+        temporary = tempfile.TemporaryDirectory(prefix='ve2e-sandbox-', dir='/var/tmp')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.run_dir, self.outside, tools = root / 'run', root / 'outside', root / 'tools'
+        for directory in (self.run_dir, self.outside, tools / 'versions', tools / 'source'):
+            directory.mkdir(parents=True)
+        (self.run_dir / 'hosts').write_text('127.0.0.1 fixture-host\n')
+        (self.outside / 'private').write_text('private')
+        (tools / 'source/adapter.mjs').write_text('source')
+        self.tool = tools / 'tool'
+        (tools / 'versions/1.0').write_text('#!/bin/sh\necho tool\n')
+        (tools / 'versions/1.0').chmod(0o755)
+        self.tool.symlink_to(tools / 'versions/1.0')
+        self.reads = [self.tool, tools / 'source']
+
+    def test_shares_only_named_host_directories(self):
+        command = harness.sandbox_command(self.run_dir, self.reads)
+        shared = {command[i + 1] for i, word in enumerate(command) if word in ('--bind', '--ro-bind')}
+        self.assertEqual(shared - {'/usr', '/etc', '/bin', '/sbin', '/lib', '/lib32', '/lib64'}, {
+            str(self.run_dir), str(self.run_dir / 'hosts'), str(self.tool.resolve()), str(self.reads[1])})
+        self.assertEqual([command[i + 1] for i, word in enumerate(command) if word == '--bind'], [str(self.run_dir)])
+        self.assertIn('--unshare-net', command)
+
+    def test_programs_run_but_cannot_reach_host_sockets(self):
+        probe = subprocess.run(['bwrap', '--ro-bind', '/', '/', '--unshare-net', 'true'], capture_output=True) \
+            if shutil.which('bwrap') else None
+        if probe is None or probe.returncode:
+            self.skipTest('this host has no usable bubblewrap')
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.outside / 'host.sock'))
+            listener.listen()
+
+            def inside(*argv):
+                return subprocess.run([*harness.sandbox_command(self.run_dir, self.reads), '--', *argv],
+                                      capture_output=True, text=True)
+            connect = 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
+            self.assertNotEqual(inside('python3', '-I', '-c', connect, listener.getsockname()).returncode, 0)
+            self.assertNotEqual(inside('cat', self.outside / 'private').returncode, 0)
+            for argv, output in (((self.tool,), 'tool\n'), (('cat', self.reads[1] / 'adapter.mjs'), 'source'),
+                                 (('cat', '/etc/hosts'), '127.0.0.1 fixture-host\n')):
+                result = inside(*argv)
+                self.assertEqual((result.returncode, result.stdout), (0, output), result.stderr)
+            self.assertEqual(inside('touch', self.run_dir / 'written').returncode, 0)
+            self.assertTrue((self.run_dir / 'written').exists())
+            for path in ('/written', '/etc/written', self.reads[1] / 'written'):
+                self.assertNotEqual(inside('touch', path).returncode, 0, path)
 
 
 class PageTests(unittest.TestCase):

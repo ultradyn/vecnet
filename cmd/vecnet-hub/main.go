@@ -412,10 +412,11 @@ func hubConfigURL(flagName, raw string) error {
 // platform kills the process.
 const ShutdownGrace = 10 * time.Second
 
-// endStreamsGrace is what the last reachability write and the last operator
-// notifications have left, side by side, when the server used all of
-// ShutdownGrace. Both must end by the sum of the two (12 s), which also stays
-// below kill_timeout.
+// endStreamsGrace is what the last reachability write, the last operator
+// notifications and the audit rows of refused link codes have left, side by
+// side, when the server used all of ShutdownGrace. All must end by the sum of
+// the two (12 s), which also stays below kill_timeout. Only a disk that is slow
+// to commit one of the hub's own last writes takes longer: that is waited for.
 const endStreamsGrace = 2 * time.Second
 
 // endNotifiesGrace is the most a stop waits for operator notifications, also
@@ -619,15 +620,16 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// They share the write lock with the reachability write: dozens of waiting
 	// reactions after a full drain can use up its time. The next start then
 	// corrects the reachability, but that peer's last_seen stays older.
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancelCause(context.Background())
 	var bg sync.WaitGroup
 	var endBy time.Time
 	defer func() {
-		bgCancel()
+		bgCancel(hub.StopCause{By: endBy})
 		endCtx, cancel := context.WithDeadline(context.Background(), endBy)
 		defer cancel()
-		var notifies sync.WaitGroup
-		notifies.Go(func() {
+		var last sync.WaitGroup
+		last.Go(func() { h.EndLinkWrites(endCtx) })
+		last.Go(func() {
 			notifyCtx, cancel := context.WithTimeout(endCtx, endNotifiesGrace)
 			defer cancel()
 			h.EndNotifies(notifyCtx)
@@ -635,7 +637,7 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		if err := h.EndStreams(endCtx); err != nil {
 			slog.Error("vecnet-hub: last reachability write", "err", err)
 		}
-		notifies.Wait()
+		last.Wait()
 		bg.Wait()
 	}()
 	if target == "" {

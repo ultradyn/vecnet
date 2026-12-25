@@ -776,3 +776,129 @@ func TestPreviewChecksWithoutWrites(t *testing.T) {
 		}
 	}
 }
+
+// Automatic callers run unattended from whichever copy of the CLI was used
+// last, so they may only move an installation to a newer release.
+func TestAutomaticEnsureOnlyMovesToNewerRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, installed, running string
+		replaced                 bool
+	}{
+		{"newer release", "0.2.8", "0.2.9", true},
+		{"release after its pre-release", "0.2.9-rc.1", "0.2.9", true},
+		{"older release", "0.2.9", "0.2.3", false},
+		{"same version with other bytes", "0.2.9", "0.2.9", false},
+		{"stamped build over a release", "0.2.9", "2026.1224.1405+7d14ca2f", false},
+		{"development build over a release", "0.2.9", "dev+0123456789abcdef", false},
+		{"release over a stamped build", "2026.1224.1405+7d14ca2f", "0.2.9", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, h := fixture(t)
+			o.Version = tc.installed
+			installed := ensure(t, o)
+			manifest := filepath.Join(o.Home, ".local/share/vecnet-codex/manifest.json")
+			manifestBefore, unitBefore := read(t, manifest), read(t, installed.Unit)
+
+			write(t, o.Binary, "private-cli-other")
+			if err := os.Chmod(o.Binary, 0700); err != nil {
+				t.Fatal(err)
+			}
+			o.Version, o.Automatic = tc.running, true
+			calls := len(h.calls)
+			got, err := localruntime.Ensure(context.Background(), o)
+			if tc.replaced {
+				if err != nil || !got.Changed || got.Version != tc.running {
+					t.Fatalf("newer release was not installed: %#v %v", got, err)
+				}
+				return
+			}
+			var kept *localruntime.KeptError
+			if !errors.As(err, &kept) {
+				t.Fatalf("automatic call replaced %s with %s: %#v %v", tc.installed, tc.running, got, err)
+			}
+			if kept.Installed.Version != tc.installed || kept.Installed.Release != installed.Release || kept.Installed.BinarySHA256 != installed.BinarySHA256 || !kept.Active || !strings.Contains(err.Error(), "vecnet repair") {
+				t.Fatalf("refusal does not describe the installed release: %#v %v", kept, err)
+			}
+			if string(read(t, manifest)) != string(manifestBefore) || string(read(t, installed.Unit)) != string(unitBefore) {
+				t.Fatal("refused call changed the installation")
+			}
+			if entries, err := os.ReadDir(filepath.Dir(installed.Release)); err != nil || len(entries) != 3 {
+				t.Fatalf("refused call staged files: %v %v", entries, err)
+			}
+			for _, call := range h.calls[calls:] {
+				if strings.Contains(call, "restart") || strings.Contains(call, "daemon-reload") || strings.Contains(call, " enable ") {
+					t.Fatalf("refused call changed the service: %s", call)
+				}
+			}
+			o.Automatic = false
+			if got := ensure(t, o); !got.Changed || got.Version != tc.running {
+				t.Fatalf("explicit call did not replace the installation: %#v", got)
+			}
+		})
+	}
+}
+
+func TestAutomaticEnsureAndInterruptedActivation(t *testing.T) {
+	o, h := fixture(t)
+	o.Version = "0.2.9"
+	ensure(t, o)
+	interrupt := func(version string) localruntime.Options {
+		t.Helper()
+		next := o
+		next.Version = version
+		h.restartErr = true
+		if _, err := localruntime.Ensure(context.Background(), next); err == nil {
+			t.Fatal("interrupted activation reported success")
+		}
+		h.restartErr = false
+		next.Automatic = true
+		return next
+	}
+	// An explicit rollback stopped half way: the same copy may finish it.
+	older := interrupt("0.2.3")
+	if localruntime.AutomaticRefused(o.Home, "0.2.3") {
+		t.Fatal("a copy may not finish its own activation")
+	}
+	if r := ensure(t, older); !r.Changed || r.Version != "0.2.3" {
+		t.Fatalf("interrupted activation was not finished: %#v", r)
+	}
+	// Another build's unfinished upgrade is not taken over by an older one.
+	interrupt("0.3.0")
+	var kept *localruntime.KeptError
+	if _, err := localruntime.Ensure(context.Background(), older); !errors.As(err, &kept) || kept.Installed.Version != "0.3.0" || kept.Active {
+		t.Fatalf("older copy took over a newer build's unfinished activation: %v", err)
+	}
+	if !localruntime.AutomaticRefused(o.Home, "0.2.3") || localruntime.AutomaticRefused(o.Home, "0.3.1") {
+		t.Fatal("recorded versions disagree with Ensure")
+	}
+}
+
+// The manual installer records no version, so its unit cannot be ordered.
+func TestAutomaticEnsureLeavesManualUnit(t *testing.T) {
+	o, h := fixture(t)
+	r := ensure(t, o)
+	legacy := strings.Replace(string(read(t, r.Unit)), "# vecnet managed standalone delivery v1\n", "", 1)
+	legacy = strings.Replace(legacy, "Environment=\"VECNET_LOCAL_MAINTENANCE=0\"\n", "", 1)
+	legacy = strings.ReplaceAll(legacy, r.Release, filepath.Join(filepath.Dir(r.Release), "0123456789abcdefabcd"))
+	write(t, r.Unit, legacy)
+	manifest := filepath.Join(filepath.Dir(r.Release), "manifest.json")
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	h.active = true
+	o.Automatic = true
+	var kept *localruntime.KeptError
+	if _, err := localruntime.Ensure(context.Background(), o); !errors.As(err, &kept) || !kept.Active || kept.Installed.Version != "" {
+		t.Fatalf("automatic call replaced a manual installation: %v", err)
+	}
+	if localruntime.AutomaticRefused(o.Home, o.Version) {
+		t.Fatal("a unit without a recorded build stops all maintenance")
+	}
+	if string(read(t, r.Unit)) != legacy {
+		t.Fatal("refused call changed the unit")
+	}
+	o.Automatic = false
+	if !ensure(t, o).Changed {
+		t.Fatal("explicit call did not adopt the manual installation")
+	}
+}

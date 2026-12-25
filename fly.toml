@@ -24,6 +24,9 @@ kill_timeout = 15
   # Fly's proxy sets Fly-Client-IP; the per-client rate limit keys on it
   # (PROTOCOL §20.2). Never set this where clients reach the hub directly.
   VECNET_TRUST_FLY_CLIENT_IP = "1"
+  # Makes Go collect garbage in time: without it a large avatar beside a few
+  # refused uploads took the hub past the 512 MB below. Change the two together.
+  GOMEMLIMIT = "380MiB"
 
 [http_service]
   internal_port = 8080

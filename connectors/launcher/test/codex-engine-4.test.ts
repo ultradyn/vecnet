@@ -1,12 +1,14 @@
 import { test } from 'node:test';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, renameSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { InflightRow } from '../src/codex/engine.ts';
 import { CodexRpcError } from '../src/codex/rpc.ts';
+import type { CodexRpc } from '../src/codex/rpc.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
 import { threadId, minute, hour, stub, eventually, harness, active, row, receiptSettles, claimReservations, deliveryGuards, ambiguousAfterAccept } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
@@ -473,6 +475,861 @@ for (const status of [{ type: 'idle' }, active]) test(`definite ${status.type} r
   assert.equal(h.releases().filter(r => r.argv.includes(rejected.claim)).length, 2);
   assert.equal(h.kv.keys('releasing:').length, 0); assert.equal(h.plan.events.length, 1);
   assert.equal(h.opens, opens); await h.tick(2 * minute); assert.equal(h.sends().length, 2);
+});
+
+for (const status of [{ type: 'idle' }, active]) for (const code of [-32001, -32603]) test(`one ${code} rejection on a quiet ${status.type} thread is sent again without another event`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status }), method = status.type === 'idle' ? 'turn/start' : 'turn/steer';
+  h.fake.failNext(method, { code, message: 'rejected' }); await h.wake();
+  assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), [method, method]);
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w1']);
+  await h.tick(2 * minute); assert.equal(h.sends().length, 2); assert.equal(h.plan.events.length, 1);
+});
+
+test('an overloaded Codex is retried with backoff until it accepts', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t);
+  for (let i = 0; i < 7; i++) h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  await h.wake();
+  for (const [i, ms] of [1000, 2000, 4000, 8000, 15_000, 15_000, 15_000].entries()) {
+    assert.equal(h.sends().length, i + 1);
+    await h.tick(ms - 100); assert.equal(h.sends().length, i + 1, `retry ${i + 1} waits ${ms} ms`);
+    await h.tick(100);
+  }
+  assert.equal(h.sends().length, 8); await h.tick(2 * minute); assert.equal(h.sends().length, 8);
+});
+
+test('a persistent rejection stops after three retries until the next wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), reject = (n: number) => { for (let i = 0; i < n; i++) h.fake.failNext('turn/start', { code: -32602, message: 'invalid input: DO-NOT-LOG' }); };
+  reject(4); await h.wake();
+  for (let i = 0; i < 60; i++) await h.tick(1000);
+  await h.tick(hour); assert.equal(h.sends().length, 4, 'one attempt and three retries');
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.rows().length, 0);
+  const warnings = () => h.log.entries.filter(e => e.msg === 'codex_send_rejected');
+  assert.equal(warnings().length, 1); assert.match(h.log.text(), /-32602/); assert.doesNotMatch(h.log.text(), /DO-NOT-LOG/);
+  reject(1); await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 5); await h.tick(15_000);
+  assert.equal(h.sends().length, 6, 'a new wake gets its own retries');
+  assert.deepEqual(Object.keys((h.sends()[5].params as any).additionalContext), ['vecnet_w1', 'vecnet_w2']);
+});
+
+for (const status of [{ type: 'idle' }, active]) test(`an error after Codex recorded the ${status.type} message is not a rejection`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method.startsWith('turn/')) throw new CodexRpcError(-32603, 'internal error');
+    return result;
+  } }) });
+  await h.wake(); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'Codex already has the message'); assert.equal(h.rows().length, 0);
+  assert.equal(h.releases().length, 0); assert.equal(receiptSettles(h).length, 1);
+  assert.equal(existsSync(h.plan.trace + '.pending'), false); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+for (const status of [{ type: 'idle' }, active]) for (const pages of ['five turns', 'one turn']) test(`an error before Codex records the ${status.type} message does not send it twice (${pages} readable)`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let armed = true, late: Promise<unknown> = Promise.resolve();
+  const h = await harness(t, { status, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method.startsWith('turn/') && armed) { armed = false; late = rpc.call(method, params, ms); throw new CodexRpcError(-32603, 'internal error'); }
+    if (pages === 'one turn' && (params as any).itemsView === 'full' && (params as any).limit > 1) throw new CodexRpcError(-1, 'response_too_large', true);
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await h.wake(); await late; for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'Codex already has the message'); assert.equal(h.rows().length, 0);
+  assert.equal(receiptSettles(h).length, 1); assert.equal(existsSync(h.plan.trace + '.pending'), false);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2);
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
+test('a wake_idle whose history check loses the connection still waits for idle', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = false;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (drop && (params as any).itemsView === 'full') {
+      drop = false; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'busy' });
+      rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true);
+    }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  h.fake.failNext('turn/start', { code: -32603, message: 'internal error' }); drop = true;
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); await h.tick(1000); assert.equal(drop, false);
+  await h.tick(1000); await h.loaded(); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start'], 'a busy turn is not steered');
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start', 'turn/start']); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+for (const beside of ['alone', 'claimed with a wake'] as const) test(`a wake_idle does not reach a turn that starts during the history look (${beside})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let looking = false;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (looking && (params as any).itemsView === 'full') {
+      looking = false; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'user' });
+      await rpc.call('thread/read', { threadId }, ms); // The status notice has arrived.
+    }
+    return result;
+  } }) });
+  h.fake.failNext('turn/start', { code: -32603, message: 'internal error' }); looking = true;
+  await h.wake([...(beside === 'alone' ? [] : [{ id: 'w1', priority: 'wake' }]), { id: 'i1', priority: 'wake_idle' }]);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  const later = () => h.sends().slice(1).map(r => [r.method, ...Object.keys((r.params as any).additionalContext)]);
+  const steered = beside === 'alone' ? [] : [['turn/steer', 'vecnet_w1']];
+  assert.equal(looking, false); assert.deepEqual(later(), steered, 'the busy turn gets the wake only');
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.deepEqual(later(), [...steered, ['turn/start', 'vecnet_i1']]); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a release that keeps failing is reported until it finishes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.plan.releaseFailure = true; h.save(); await h.wake();
+  assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed release is not worth reporting');
+  for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  h.plan.releaseFailure = false; h.save(); await h.tick(15_000);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, 2);
+});
+
+test('engines in one process read full history pages one at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let reading = 0, most = 0, reads = 0;
+  const wrap = (rpc: CodexRpc): CodexRpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method !== 'thread/turns/list' || (params as any).itemsView !== 'full') return rpc.call<T>(method, params, ms);
+    reads++; most = Math.max(most, ++reading);
+    try { await delay(100); return await rpc.call<T>(method, params, ms); } finally { reading--; }
+  } });
+  const engines = await Promise.all([1, 2, 3].map(() => harness(t, { status: active, wrap, seed: row({ state: 'unresolved' }) })));
+  assert.ok(reads >= engines.length); assert.equal(most, 1);
+});
+
+// 'claiming:' is written before the claim runs and 'inflight:' before the guard.
+for (const stage of ['claiming:', 'inflight:']) test(`a wake released because the config changed after ${stage} is offered again`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), kvSet = h.kv.set;
+  let armed = true;
+  h.kv.set = (key, value) => { kvSet(key, value); if (armed && key.startsWith(stage)) { armed = false; h.save(); } };
+  await h.wake(); assert.equal(armed, false);
+  assert.equal(h.sends().length, 0); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  await h.tick(1000);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Enrolling another profile rewrites the config file. This binding's identity stays the same.
+for (const during of ['the send gap', 'the gap after a rejection', 'the wait after a load', 'the wait for a history retry', 'the turn list read before a claim', 'the turn list read for a held batch'] as const) test(`a wake is sent although the config changed during ${during}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let fail = false, rewrite = false;
+  const h: RecoveryHarness = await harness(t, { status: during === 'the wait after a load' ? { type: 'notLoaded' } : during.endsWith('held batch') ? active : { type: 'idle' },
+    wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      const list = method === 'thread/turns/list' && (params as any).limit === 1;
+      if (list && fail) { fail = false; throw new CodexRpcError(-1, 'response_timeout', true); }
+      const result = await rpc.call<T>(method, params, ms);
+      if (list && rewrite) { rewrite = false; h.save(); }
+      return result;
+    } }) });
+  const idle = async () => { h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); };
+  if (during === 'the send gap') {
+    h.deps.minGapMs = 5000; await h.wake(); await idle();
+    await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 1); h.save();
+  } else if (during === 'the gap after a rejection') {
+    h.deps.minGapMs = 5000; h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+    await h.wake(); await h.tick(1000); assert.equal(h.sends().length, 1); h.save();
+  } else if (during === 'the wait after a load') { await h.wake(); await idle(); await h.tick(1); assert.equal(h.engine.subscribed(), true); h.save(); }
+  else if (during === 'the wait for a history retry') {
+    fail = true; h.plan.items.push({ id: 'w1', priority: 'wake' }); await idle(); await h.tick(1); assert.equal(fail, false); h.save();
+  } else if (during === 'the turn list read before a claim') { rewrite = true; await h.wake(); assert.equal(rewrite, false); }
+  else {
+    // An approval prompt during the claim defers the steer and keeps its batch.
+    const kvSet = h.kv.set; let armed = true;
+    h.kv.set = (key, value) => {
+      kvSet(key, value);
+      if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' }); }
+    };
+    await h.wake(); assert.equal(h.rows().length, 1); await h.tick(2000); // The deferral's own retry has run.
+    rewrite = true; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync(); await h.tick(1); assert.equal(rewrite, false);
+  }
+  const sent = () => h.sends().filter(r => Object.keys((r.params as any).additionalContext).includes(during === 'the send gap' ? 'vecnet_w2' : 'vecnet_w1')).length;
+  const before = sent(), want = during === 'the gap after a rejection' ? 2 : 1; assert.ok(before < want);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.equal(sent(), want, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(sent(), want);
+});
+
+const sentIds = (h: RecoveryHarness) => h.sends().flatMap(r => Object.keys((r.params as any).additionalContext)).sort();
+
+// One claim takes eight. Codex records a steer when the running command ends, which can be before it answers or long after.
+for (const receipt of ['before the reply', 'late'] as const) test(`more wakes than one batch reach a busy thread without another event (receipt ${receipt})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), ids = Array.from({ length: 10 }, (_, i) => 'w' + i);
+  if (receipt === 'late') h.fake.withholdNextItem();
+  await h.wake(ids.map(id => ({ id, priority: 'wake' })));
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.deepEqual(sentIds(h), ids.map(id => 'vecnet_' + id)); assert.equal(h.sends().length, 2);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a steer that missed its turn twice is sent again if a config change released it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let steers = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'turn/steer' && ++steers === 2) h.save();
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  for (let i = 0; i < 2; i++) h.fake.failNext('turn/steer', { code: -32600, message: 'expectedTurnId mismatch' });
+  await h.wake(); assert.equal(h.sends().length, 2); assert.equal(h.releases().length, 1); assert.equal(h.rows().length, 0);
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer', 'turn/steer', 'turn/steer'], 'the wake is sent without another event');
+  assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a claim whose answer has the wrong shape is released and tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); h.plan.hookFailure = 'shape'; h.save(); await h.wake();
+  assert.equal(h.sends().length, 0); assert.ok(h.releases().length >= 1); assert.deepEqual(claimReservations(h), {});
+  h.plan.hookFailure = ''; h.save(); await h.tick(15_000);
+  assert.deepEqual(sentIds(h), ['vecnet_w1']); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a wake behind a page with nothing to claim is sent without another event', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); writeFileSync(h.plan.trace + '.pages', '3'); await h.wake();
+  for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.deepEqual(sentIds(h), ['vecnet_w1']); assert.equal(readFileSync(h.plan.trace + '.pages', 'utf8'), '0');
+});
+
+// Which write or delete of the recovery ledger fails, counted from the wake.
+for (const [op, prefix, nth] of [
+  ['set', 'claiming:', 1], ['set', 'inflight:', 1], ['set', 'inflight:', 2], ['set', 'inflight:', 3], ['set', 'inflight:', 4],
+  ['delete', 'claiming:', 1], ['delete', 'inflight:', 1], ['set', 'releasing:', 1], ['delete', 'releasing:', 1],
+] as const) test(`a wake is accepted once although ledger ${op} ${nth} of ${prefix} fails`, { timeout: 120_000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), rejected = prefix === 'releasing:'; let calls = 0;
+  if (rejected) h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.fake.withholdNextItem(); // Its receipt comes after the reply.
+  const original = h.kv[op] as (key: string, value: string) => void;
+  h.kv[op] = (key: string, value: string = '') => { if (key.startsWith(prefix) && ++calls === nth) throw new Error('disk full'); original(key, value); };
+  const run = async (seconds: number) => { for (let i = 0; i < seconds; i++) { await h.tick(1000); if (h.engine.state() === 'connecting') await eventually(() => h.engine.state() !== 'connecting'); } };
+  await h.wake(); await run(20);
+  h.fake.recordLater(h.rows()[0].key, h.clock.now()); await h.tick(); await run(20);
+  assert.ok(calls >= nth, 'the fault was reached'); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync();
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await run(20);
+  assert.deepEqual(sentIds(h), rejected ? ['vecnet_w1', 'vecnet_w1', 'vecnet_w2'] : ['vecnet_w1', 'vecnet_w2']);
+  assert.equal(existsSync(h.plan.trace + '.pending'), false);
+});
+
+// The same deliveries give the same key, so a second claim of them reuses the row's name.
+for (const send of ['accepted', 'uncertain'] as const) test(`a leftover release does not remove the row of a newer ${send} send`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let sends = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms).catch(e => { if (method === 'turn/start') sends++; throw e; });
+    if (method === 'turn/start' && ++sends === 2 && send === 'uncertain') { rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+    return result;
+  } }) });
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' }); h.fake.withholdNextItem();
+  const remove = h.kv.delete; let left = 1;
+  h.kv.delete = key => { if (key.startsWith('releasing:') && left-- > 0) throw new Error('disk full'); remove(key); };
+  await h.wake(); assert.equal(h.kv.keys('releasing:').length, 1); assert.equal(h.sends().length, 1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(1); // Pushes before the retry.
+  assert.equal(h.sends().length, 2); const key = h.rows()[0].key;
+  for (let i = 0; i < 5; i++) { await h.tick(1000); await eventually(() => h.engine.state() !== 'connecting'); }
+  assert.deepEqual(h.rows().map(r => r.key), [key], 'the newer send keeps its row');
+  h.fake.recordLater(key, h.clock.now()); await h.tick(); for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.equal(h.rows().length, 0); assert.equal(receiptSettles(h).length, 1); assert.equal(h.kv.keys('releasing:').length, 0);
+  assert.equal(existsSync(h.plan.trace + '.pending'), false); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, 2);
+});
+
+test('a binding that expires while a changed config is checked can be renewed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } }), crash = h.plan.trace + '.crash';
+  h.clock.advance(hour - 2000 - h.clock.now()); await h.sync();
+  h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash)); await delay(100);
+  // The watch restarts after a second, and its config check outlives the binding.
+  const { timer } = h.clock; let armed = true;
+  h.clock.timer = (ms, fn) => { const alarm = timer(ms, fn); if (armed && ms === 5000) { armed = false; h.clock.advance(1500); } return alarm; };
+  await h.tick(1000); assert.equal(armed, false); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  h.binding.expiresAt = 100 * hour; h.save(); await h.tick(minute);
+  await h.wake(); assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a push that a config change turns away is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), keys = h.kv.keys; let armed = true;
+  // The last thing before a push looks at the rows is the end of the check before it.
+  h.kv.keys = prefix => { if (armed && prefix === 'inflight:') { armed = false; h.save(); } return keys(prefix); };
+  await h.wake(); assert.equal(armed, false); assert.equal(h.sends().length, 0);
+  await h.tick(1000); assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  const claims = () => h.records().filter(r => !r.ack && r.argv.includes('--priorities')).length;
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(minute); const before = claims();
+  for (let i = 0; i < 10; i++) await h.tick(minute);
+  assert.equal(claims(), before, 'nothing is claimed once no wake waits');
+});
+
+test('a watch that cannot be started is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (args.includes('watch') && refused++ < 2) throw new Error('spawn E2BIG');
+    return spawn(file, args, options);
+  }) as typeof spawn; syncBuiltinESMExports();
+  h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
+  for (let i = 0; i < 50 && refused < 3; i++) { await h.tick(1000); await delay(10); }
+  assert.equal(refused, 3); await h.wake(); assert.equal(h.sends().length, 1);
+});
+
+test('a watch that never starts is tried once a second, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (args.includes('watch')) { refused++; throw new Error('spawn E2BIG'); }
+    return spawn(file, args, options);
+  }) as typeof spawn; syncBuiltinESMExports();
+  h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
+  for (let i = 0; i < 50 && !refused; i++) { await h.tick(1000); await delay(10); }
+  for (let i = 0; i < 5; i++) await h.tick(minute); // Each heartbeat checks the watch too.
+  refused = 0; for (let i = 0; i < 20; i++) await h.tick(1000);
+  assert.ok(refused >= 15 && refused <= 25, `got ${refused} attempts in 20 seconds`);
+});
+
+for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let left = 0;
+  const h = await harness(t, { status: { type: 'notLoaded' }, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'thread/resume' && left > 0) { left--; throw error; }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await h.wake(); left = 2; // The status notice and the push it arms each try once.
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick();
+  assert.equal(left, 0); assert.equal(h.engine.subscribed(), false); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 1); assert.equal(h.fake.requests.filter(r => r.method === 'thread/resume').length, 1);
+});
+
+// The connector reloads bindings every ten seconds, so it can miss the expiry.
+for (const by of ['the heartbeat', 'a notice']) test(`a wake that met an expired binding is sent when ${by} subscribes after the renewal`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } });
+  h.clock.advance(hour - h.clock.now()); await h.sync(); await h.wake();
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' }); assert.equal(h.engine.subscribed(), false);
+  h.binding.expiresAt = 100 * hour; h.save();
+  if (by === 'a notice') { h.fake.notify('thread/name/updated', { threadId }); await h.sync(); } else await h.tick(minute);
+  assert.equal(h.engine.subscribed(), true); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 3; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 1, 'the wake is sent without another event');
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a wake is sent although the binding expired and was renewed while its push waited', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { binding: { expiresAt: hour } }); h.deps.minGapMs = 5000;
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' });
+  h.clock.advance(hour - 3000 - h.clock.now()); await h.sync(); await h.wake(); assert.equal(h.sends().length, 1);
+  await h.tick(5000); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  h.binding.expiresAt = 100 * hour; h.save();
+  for (let i = 0; i < 3; i++) await h.tick(minute);
+  assert.equal(h.sends().length, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+/** Faults kept beside the plan, and a config file replaced by the same text, change nothing else. */
+const beside = (h: RecoveryHarness, faults: object) => { writeFileSync(h.plan.trace + '.next', JSON.stringify(faults)); renameSync(h.plan.trace + '.next', h.plan.trace + '.beside'); };
+const rewriteConfig = (h: RecoveryHarness) => { const file = h.binding.configPath!; writeFileSync(file + '.same', readFileSync(file)); renameSync(file + '.same', file); };
+const expireAt = (h: RecoveryHarness, at: number) => { h.binding.expiresAt = at; h.saveAuthority(); };
+const connected = async (h: RecoveryHarness, seconds: number) => { for (let i = 0; i < seconds; i++) { await h.tick(1000); await eventually(() => h.engine.state() !== 'connecting'); await h.sync(); } };
+
+/** An accepted steer whose receipt cannot be settled, and a second wake behind it. */
+async function unsettledReceipt(h: RecoveryHarness, by: 'a notice' | 'a reconnect') {
+  h.fake.withholdNextItem(); await h.wake(); const key = h.rows()[0].key;
+  beside(h, { settleFailure: true }); if (by === 'a reconnect') { h.disconnect(); await h.sync(); }
+  h.fake.recordLater(key, h.clock.now()); h.clock.advance(1); await h.sync();
+  if (by === 'a reconnect') { await h.tick(1000); await h.loaded(); assert.equal(h.rows().length, 1); }
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+}
+
+for (const by of ['a notice', 'a reconnect'] as const) test(`a wake behind a late settlement is sent although the binding expired then and was renewed (receipt from ${by})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }); await unsettledReceipt(h, by);
+  expireAt(h, h.clock.now()); beside(h, {});
+  for (let i = 0; i < 15 && h.rows().length; i++) await h.tick(1000);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  expireAt(h, h.clock.now() + 100 * hour); // The connector's reload sees neither.
+  for (let i = 0; i < 80; i++) await h.tick(1000);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+for (const by of ['a notice', 'a reconnect'] as const) test(`a receipt that cannot be settled is reported until it can (receipt from ${by})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), before = () => receiptSettles(h).length;
+  h.fake.withholdNextItem(); await h.wake(); const key = h.rows()[0].key;
+  beside(h, { settleFailure: true }); if (by === 'a reconnect') { h.disconnect(); await h.sync(); }
+  h.fake.recordLater(key, h.clock.now()); h.clock.advance(1); await h.sync(); if (by === 'a reconnect') await connected(h, 1);
+  assert.ok(before() >= 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed settlement is not worth reporting');
+  await connected(h, 20); assert.equal(h.rows().length, 1); assert.equal(h.engine.state(), 'ready');
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  assert.equal(h.engine.runtimeStatus().state, 'blocked'); assert.equal(h.engine.subscribed(), true);
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+  beside(h, {}); h.fake.withholdNextItem(); await connected(h, 16);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']);
+  const settles = before(); beside(h, { settleFailure: true }); h.fake.recordLater(h.rows()[0].key, h.clock.now()); h.clock.advance(1); await h.sync();
+  assert.equal(before(), settles + 1); assert.equal(h.rows().length, 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'the count starts again');
+});
+
+// turn/completed comes without an idle status, so only the recovery it starts can bring the next push.
+for (const fault of ['a config rewrite and a notice', 'an expiry and a renewal'] as const) for (const during of ['the status read', 'the release of old claims', 'the history scan'] as const) test(`the end of a turn still sends what waits after ${fault} during ${during}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let armed = false, drop = during === 'the history scan';
+  const hit = () => {
+    if (!armed) return;
+    armed = false;
+    if (fault === 'an expiry and a renewal') expireAt(h, h.clock.now());
+    else { rewriteConfig(h); h.fake.notifySubscribers(threadId, 'item/completed', { threadId, turnId: 'active', item: { type: 'agentMessage', id: 'a' } }); }
+  };
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'turn/steer' && drop) { drop = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+    const result = await rpc.call<T>(method, params, ms);
+    if (armed && (during === 'the status read' ? method === 'thread/read' : during === 'the history scan' && (params as any).itemsView === 'full')) {
+      hit(); await rpc.call('thread/read', { threadId }, ms); // The notice has arrived.
+    }
+    return result;
+  } }) });
+  await h.wake([{ id: 'w1', priority: during === 'the history scan' ? 'wake' : 'wake_idle' }]); await connected(h, 3); assert.equal(h.sends().length, 0);
+  if (during === 'the release of old claims') { const { keys } = h.kv; h.kv.keys = prefix => { const found = keys(prefix); if (prefix === 'claiming:') hit(); return found; }; }
+  armed = true; h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); await eventually(() => !armed); await h.sync();
+  if (fault === 'an expiry and a renewal') { assert.deepEqual(sentIds(h), []); expireAt(h, h.clock.now() + 100 * hour); }
+  await connected(h, 80);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start'], 'the wake is sent without another event'); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('the next turn does not hold back a wake that the end of the last one freed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = true, armed = false;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'turn/steer' && drop) { drop = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+    const result = await rpc.call<T>(method, params, ms);
+    if (armed && (params as any).itemsView === 'full') {
+      armed = false; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'next' });
+      await rpc.call('thread/read', { threadId }, ms); // The notice has arrived.
+    }
+    return result;
+  } }) });
+  await h.wake(); await connected(h, 3); assert.deepEqual(h.rows().map(r => r.state), ['unresolved']);
+  armed = true; h.fake.completeTurnOnly(threadId, 'active', active); await eventually(() => !armed); await h.sync(); assert.equal(h.rows().length, 0);
+  await connected(h, 60);
+  assert.deepEqual(h.sends().map(r => (r.params as any).expectedTurnId), ['next'], 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Codex records the message and answers with an error. The look before the next send finds it, and then sending is not allowed or the guard fails.
+for (const fault of ['a config rewrite during the look', 'a config rewrite as the guard starts', 'a guard that fails', 'a guard that dies after its marker'] as const) test(`a message found in the history is not sent again after ${fault}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0; const accepted: string[] = [];
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer') { accepted.push(...Object.keys(params.additionalContext)); if (!recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); } }
+      if (params.itemsView === 'full' && ++looks === 1) {
+        if (fault === 'a config rewrite during the look') rewriteConfig(h);
+        // Another wake, which a new claim would put into the same batch.
+        beside(h, { ...both, ...(fault === 'a guard that fails' ? { guardFailure: 'refuse' } : fault.endsWith('marker') ? { guardFailure: 'after-marker' } : {}) });
+      }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  const both = { items: ['w1', 'w2'].map(id => ({ id, priority: 'wake' })) };
+  let armed = fault === 'a config rewrite as the guard starts';
+  const { timer } = h.clock; h.clock.timer = (ms, fn) => { if (armed && looks && ms === 32000) { armed = false; rewriteConfig(h); } return timer(ms, fn); };
+  await h.wake(); await connected(h, 5); beside(h, both); assert.equal(looks > 0, true); assert.equal(armed, false);
+  h.plan.items.push({ id: 'w2', priority: 'wake' }); h.plan.events.push({ type: 'delivery', data: { delivery_id: 'w2', message: { priority: 'wake' } } }); h.save();
+  await connected(h, 60);
+  assert.deepEqual(accepted.sort(), ['vecnet_w1', 'vecnet_w2'], 'each wake is accepted once'); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(Object.keys(JSON.parse(readFileSync(h.plan.claims + '.accepted', 'utf8'))).length, 2); assert.equal(existsSync(h.plan.trace + '.pending'), false);
+});
+
+// Without its claim, Go accepts neither a guard nor a receipt for the found message.
+test('a message found in the history is reported while Go cannot settle it, and never sent again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0, claims = ''; const accepted: string[] = [];
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer') { accepted.push(...Object.keys(params.additionalContext)); if (!recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); } }
+      if (params.itemsView === 'full' && ++looks === 1) { claims = readFileSync(h.plan.claims, 'utf8'); writeFileSync(h.plan.claims, '{}'); }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 2); assert.equal(looks, 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'one failed settlement is not worth reporting');
+  await connected(h, 20); await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 20);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' }); assert.equal(h.engine.runtimeStatus().state, 'blocked');
+  assert.deepEqual(accepted, ['vecnet_w1']); assert.equal(h.releases().length, 1, 'only the rejected send was released'); assert.equal(h.rows().length, 1);
+  writeFileSync(h.plan.claims, claims); await connected(h, 30);
+  assert.deepEqual(accepted, ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// The found batch starts no turn, so no status change follows it.
+test('a wake_idle that came while a found message was held is sent once the thread is idle', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) {
+        h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' });
+        await rpc.call('thread/read', { threadId }, ms); // The status notice has arrived.
+      }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); assert.equal(h.rows().length, 1); assert.equal(h.sends().length, 1);
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); assert.equal(h.sends().length, 1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await connected(h, 60);
+  assert.deepEqual(h.sends().map(r => [r.method, ...Object.keys((r.params as any).additionalContext)]), [['turn/steer', 'vecnet_w1'], ['turn/start', 'vecnet_i1']], 'the wake_idle is sent without another event');
+});
+
+// Nothing follows the fourth rejection, so settling the message must bring the next push.
+test('wakes behind a batch whose receipt comes just after its fourth rejection are sent', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let notify!: (method: string, params: unknown) => void, steers = 0; const ids = Array.from({ length: 10 }, (_, i) => 'w' + i);
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      if (method !== 'turn/steer' || ++steers > 4) return rpc.call<T>(method, params, ms);
+      // By then the engine waits for the guard to end as rejected.
+      if (steers === 4) setImmediate(() => notify('item/started', { threadId, turnId: 'active', item: { type: 'userMessage', clientId: params.clientUserMessageId } }));
+      throw new CodexRpcError(-32603, 'internal error');
+    },
+    onNotification(fn) { notify = fn; rpc.onNotification(fn); } }) });
+  await h.wake(ids.map(id => ({ id, priority: 'wake' }))); await connected(h, 40);
+  assert.equal(steers, 5); assert.deepEqual(sentIds(h), ['vecnet_w8', 'vecnet_w9']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Go can have finished the release whose answer was lost. It then has no claim that a receipt could settle.
+test('a receipt that comes after a release was started does not block later wakes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let first = true;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method === 'turn/steer' && first) { first = false; beside(h, { releaseFailure: true }); throw new CodexRpcError(-32603, 'internal error'); }
+    return result;
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); assert.equal(h.kv.keys('releasing:').length, 1);
+  writeFileSync(h.plan.claims, '{}'); h.fake.recordLater(h.rows()[0].key, h.clock.now()); h.clock.advance(1); await h.sync();
+  beside(h, {}); await connected(h, 20); await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// No send marker is left, and Go takes no receipt without one.
+for (const crash of ['while it looks', 'after the look'] as const) test(`a found message is settled by the next connector if this one crashes ${crash}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0, left: [string, string][] = [], claims = '';
+  const save = () => { left = h.kv.keys().map(key => [key, h.kv.get(key)!]); claims = readFileSync(h.plan.claims, 'utf8'); };
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) { beside(h, { guardFailure: 'refuse' }); if (crash === 'while it looks') save(); }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); if (crash === 'after the look') save();
+  assert.deepEqual(left.filter(([key]) => key.startsWith('inflight:')).map(([, value]) => JSON.parse(value).state), [crash === 'while it looks' ? 'sending' : 'pending']);
+  await h.engine.stop(); // A crash releases and settles nothing.
+  for (const key of h.kv.keys()) h.kv.delete(key);
+  for (const [key, value] of left) h.kv.set(key, value);
+  writeFileSync(h.plan.claims, claims); writeFileSync(h.plan.claims + '.accepted', '{}'); beside(h, {}); await h.relaunch(); await connected(h, 20);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 5); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+});
+
+test('a push that the expiry of the binding turns away is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { keys } = h.kv; let armed = true;
+  h.kv.keys = prefix => { if (armed && prefix === 'inflight:') { armed = false; expireAt(h, h.clock.now()); } return keys(prefix); }; // As in the test for a config change.
+  await h.wake(); assert.equal(armed, false); assert.equal(h.sends().length, 0); assert.equal(h.engine.subscribed(), true);
+  expireAt(h, h.clock.now() + 100 * hour);
+  await h.tick(1000); assert.equal(h.sends().length, 1, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a wake that came while a batch was held back is sent after that batch', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), { set } = h.kv, waiting = { type: 'active', activeFlags: ['waitingOnApproval'] }; let armed = true;
+  h.kv.set = (key, value) => { set(key, value); if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: waiting, activeTurnId: 'active' }); } };
+  await h.wake(); assert.equal(h.rows().length, 1); await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 0);
+  h.fake.withholdNextItem(); // The receipt of the held batch would bring the next push too.
+  h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync(); await connected(h, 20);
+  assert.deepEqual(h.sends().map(r => Object.keys((r.params as any).additionalContext)), [['vecnet_w1'], ['vecnet_w2']], 'the wake is sent without another event');
+});
+
+for (const settles of [true, false]) test(`more wakes than one batch are sent although Codex answers a recorded batch with an error (settlement ${settles ? 'works' : 'fails at first'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let first = true;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method === 'turn/steer' && first) { first = false; if (!settles) beside(h, { settleFailure: true }); throw new CodexRpcError(-32603, 'internal error'); }
+    return result;
+  } }) }), ids = Array.from({ length: 10 }, (_, i) => 'w' + i);
+  await h.wake(ids.map(id => ({ id, priority: 'wake' }))); beside(h, {}); await connected(h, 20);
+  assert.deepEqual(sentIds(h), ids.map(id => 'vecnet_' + id)); assert.equal(h.sends().length, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_engine_operation_failed').length, 0, 'a settlement that must wait is not a failure of the engine');
+});
+
+test('a held batch that an expiry released is sent although the renewal came during the release', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), { set } = h.kv;
+  for (let i = 0; i < 2; i++) h.fake.failNext('turn/steer', { code: -32600, message: 'expectedTurnId mismatch' });
+  await h.wake(); await connected(h, 20); assert.equal(h.sends().length, 2); assert.equal(h.rows().length, 1); // Held until idle.
+  h.kv.set = (key, value) => { set(key, value); if (key.startsWith('releasing:')) expireAt(h, h.clock.now() + 100 * hour); };
+  expireAt(h, h.clock.now()); h.fake.notifySubscribers(threadId, 'item/completed', { threadId, turnId: 'active', item: { type: 'agentMessage', id: 'a' } });
+  await connected(h, 20); assert.equal(h.releases().length, 1); assert.equal(h.engine.subscribed(), true);
+  assert.equal(h.sends().length, 3, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// The first release fails at the hub, and the retry of it at the ledger.
+test('a retry that the ledger ends is itself tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { set } = h.kv; let writes = 0;
+  h.fake.failNext('turn/start', { code: -32001, message: 'Server overloaded; retry later.' }); beside(h, { releaseFailure: true });
+  h.kv.set = (key, value) => { if (key.startsWith('releasing:') && ++writes === 2) throw new Error('disk full'); set(key, value); };
+  await h.wake(); beside(h, {}); await connected(h, 20);
+  assert.ok(writes >= 2, 'the fault was reached'); assert.equal(h.sends().length, 2, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Binding again for a shorter time keeps the owner. The authority file can then expire before the engine's copy.
+test('an authority file that expires first does not count as a new owner', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { expiresAt } = h.binding, crash = h.plan.trace + '.crash'; beside(h, { watchCrash: crash });
+  expireAt(h, h.clock.now()); h.binding.expiresAt = expiresAt;
+  const watches = () => h.records().filter(r => !r.ack && r.argv.includes('watch')).length, before = watches();
+  writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
+  for (let i = 0; i < 50 && watches() === before; i++) { await h.tick(1000); await delay(10); }
+  assert.equal(watches(), before + 1); await h.wake(); assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  expireAt(h, h.clock.now()); h.binding.expiresAt = expiresAt; // Saving the wake renewed the file.
+  beside(h, { items: ['w1', 'w2'].map(id => ({ id, priority: 'wake' })) }); h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+for (const then of ['the wake is sent', 'nothing waits', 'the engine stops']) test(`a failed identity check is retried every 15 s until ${then}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), lost = h.plan.trace + '.identity-lost';
+  const runs = (word: string) => h.records().filter(r => !r.ack && r.argv.includes(word)).length;
+  h.plan.retry = true; h.save(); await h.wake(); writeFileSync(lost, '');
+  for (let i = 0; i < 70 && h.engine.liveness().live; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  for (let i = 0; i < 20; i++) await h.tick(1000); // The retry that was pending at the heartbeat has run.
+  if (then === 'the engine stops') {
+    await h.engine.stop(); const before = h.records().length;
+    h.clock.advance(hour); await delay(200); assert.equal(h.records().length, before); return;
+  }
+  if (then === 'nothing waits') h.plan.items = [];
+  unlinkSync(lost); h.plan.retry = false; h.save();
+  for (let i = 0; i < 18; i++) await h.tick(1000); // The next heartbeat is more than 20 s away.
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.sends().length, then === 'nothing waits' ? 0 : 1);
+  await h.tick(minute); const claims = runs('--priorities'), checks = runs('verify');
+  for (let i = 0; i < 20; i++) await h.tick(15_000);
+  assert.equal(runs('--priorities'), claims, 'no claim runs without an event');
+  assert.ok(runs('verify') - checks <= 6, `got ${runs('verify') - checks} checks in five minutes, expected the heartbeat's`);
+});
+
+test('a wake_idle that met a failed identity check is sent within 15 s of the hub answering', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), lost = h.plan.trace + '.identity-lost';
+  await h.wake([{ id: 'i1', priority: 'wake_idle' }]); assert.equal(h.sends().length, 0); writeFileSync(lost, '');
+  for (let i = 0; i < 70 && h.engine.liveness().live; i++) await h.tick(1000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync();
+  for (let i = 0; i < 20; i++) await h.tick(1000);
+  unlinkSync(lost); for (let i = 0; i < 18; i++) await h.tick(1000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start']); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+const MiB = 1024 * 1024, fullReads = (h: RecoveryHarness) => h.fake.requests.filter(r => r.method === 'thread/turns/list' && (r.params as any).itemsView === 'full');
+/** An accepted start whose receipt was missed, then one more turn with this much output. */
+async function missedReceipt(h: RecoveryHarness, outputs: number[]) {
+  h.fake.withholdNextItem(); await h.wake(); assert.equal(h.sends().length, 1);
+  const key = h.rows()[0].key; h.disconnect(); await h.sync();
+  h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  for (const bytes of outputs) { h.fake.addTurns(threadId, 1); h.fake.setOutput(threadId, bytes); }
+}
+
+test('a receipt behind a 5 MiB turn is found after a reconnect', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); await missedReceipt(h, [5 * MiB]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 2); assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+  assert.equal(h.opens, opens + 1, 'one reconnect is enough'); assert.equal(h.releases().length, 0);
+});
+
+test('a steer into a 5 MiB turn is recovered by a restarted connector', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.fake.withholdNextItem(); await h.wake(); const key = h.rows()[0].key;
+  await h.engine.stop(); h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1); h.fake.setOutput(threadId, 5 * MiB);
+  const opens = h.opens; await h.restart();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer', 'turn/steer']); assert.equal(h.opens, opens + 1);
+});
+
+test('a history page over the transport limit is read one turn at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [MiB / 2, MiB / 2, MiB / 2]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.deepEqual(fullReads(h).map(r => (r.params as any).limit), [5, 1, 1, 1, 1]);
+  assert.equal(h.rows().length, 0); assert.equal(h.opens, opens + 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('history that times out five turns at a time is read one turn at a time', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let slow = false;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (slow && method === 'thread/turns/list' && (params as any).itemsView === 'full' && (params as any).limit > 1) throw new CodexRpcError(-1, 'response_timeout', true);
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  await missedReceipt(h, [1024]); slow = true; await h.tick(1000); await h.loaded();
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.equal(h.sends().length, 2); assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
+test('a turn too large to read keeps the connection and the unresolved row, and is retried slowly', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [2 * MiB]);
+  const opens = h.opens; await h.tick(1000); await h.loaded();
+  assert.equal(h.engine.state(), 'ready'); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.equal(h.engine.state(), 'ready'); assert.equal(h.opens, opens + 1, 'the connection is kept');
+  assert.equal(h.rows()[0].state, 'unresolved'); assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 0);
+  // Each scan asks for five turns, then one: at once, then after 1, 2, 4, 8 and 15 minutes.
+  assert.ok(fullReads(h).length <= 12, `got ${fullReads(h).length} full reads in 30 minutes`);
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_delivery_unresolved').length, 1);
+  h.fake.setOutput(threadId, 1024); for (let i = 0; i < 16; i++) await h.tick(minute);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(h.sends().length, 2, 'the waiting wake is sent once the receipt is found');
+  assert.deepEqual(Object.keys((h.sends()[1].params as any).additionalContext), ['vecnet_w2']);
+});
+
+test('a readable unresolved row does not speed up reads for an unreadable one', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { maxMessageBytes: MiB }); await missedReceipt(h, [2 * MiB]);
+  // The second row's turn is newer than the large one and still running.
+  h.fake.setThread({ id: threadId, status: active, activeTurnId: 'now' });
+  h.kv.set('inflight:vn.second', JSON.stringify(row({ owner: ownerOf(h.binding), key: 'vn.second', deliveries: ['w9'], attemptTurnId: 'now', state: 'unresolved' })));
+  await h.tick(1000); await h.loaded(); assert.equal(h.rows().length, 2);
+  for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.ok(fullReads(h).length <= 36, `got ${fullReads(h).length} full reads in 30 minutes`);
+  assert.ok(h.rows().every(r => r.state === 'unresolved')); assert.equal(h.releases().length, 0);
+});
+
+// Codex still sends the idle status after an unsubscribe, but not turn/completed.
+for (const missed of ['a hub error', 'a lost notice'] as const) test(`an uncertain wake is settled when ${missed} hides the end of its turn`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = true, deaf = false;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      if (method === 'turn/steer' && drop) { drop = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+      return rpc.call<T>(method, params, ms);
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!deaf || m !== 'turn/completed') fn(m, p); }); } }) });
+  await h.wake(); await h.tick(1000); await h.loaded();
+  assert.deepEqual(h.rows().map(r => r.state), ['unresolved']); assert.equal(h.sends().length, 0);
+  for (let i = 0; i < 40; i++) await h.tick(minute); // Long enough for the slow retry to reach 15 minutes.
+  if (missed === 'a hub error') { h.plan.verifyFailure = true; h.save(); await h.tick(minute); assert.equal(h.engine.subscribed(), false); } else deaf = true;
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' });
+  h.fake.notify('thread/status/changed', { threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(1000);
+  h.plan.verifyFailure = false; h.save();
+  for (let i = 0; i < 2; i++) await h.tick(minute);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/start'], 'the wake is sent without another event');
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 2, 'later wakes are sent');
+});
+
+// Go settles no other row while an uncertain send's marker exists.
+for (const first of ['accepted', 'uncertain'] as const) for (const [lost, found] of [
+  ['request', 'a reconnect'], ['reply', 'a reconnect'], ['request', 'the end of the turn'], ['request', 'the slow scan'],
+] as const) test(`an accepted send does not hide an uncertain one (${first} row first, lost ${lost}, found by ${found})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let drop = false;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method !== 'turn/steer' || !drop) return rpc.call<T>(method, params, ms);
+    drop = false; if (lost === 'reply') await rpc.call(method, params, ms);
+    rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true);
+  } }) });
+  if (first === 'uncertain') { const keys = h.kv.keys; h.kv.keys = prefix => keys(prefix).reverse(); }
+  h.fake.withholdNextItem(); await h.wake(); const accepted = h.rows()[0].key;
+  drop = true; await h.wake([{ id: 'w2', priority: 'wake' }]);
+  assert.deepEqual(h.rows().map(r => r.state).sort(), ['pending', 'unresolved']);
+  const opens = h.opens;
+  if (found !== 'a reconnect') { await h.tick(1000); await h.loaded(); assert.equal(h.opens, opens + 1); }
+  h.fake.recordLater(accepted, h.clock.now()); await h.clock.advance(1); await h.sync();
+  if (found === 'the end of the turn') h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' });
+  else h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  if (found === 'a reconnect') { await h.tick(1000); await h.loaded(); }
+  for (let i = 0; i < (found === 'the slow scan' ? 90 : 30); i++) await h.tick(1000);
+  assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.opens, opens + 1);
+  assert.deepEqual(h.sends().map(r => Object.keys((r.params as any).additionalContext)), [['vecnet_w1'], ['vecnet_w2']], 'each wake reaches Codex once');
+  await h.wake([{ id: 'w3', priority: 'wake' }]); assert.equal(h.sends().length, 3);
+});
+
+for (const fault of ['a receipt for a changed row', 'a ledger write that fails', 'a ledger delete that fails'] as const) test(`${fault} during recovery still ends the connection`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let inject = false, left = 0;
+  const h: RecoveryHarness = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (inject && (params as any).itemsView === 'full') {
+      inject = false; h.kv.set(id, JSON.stringify({ ...h.rows()[0], attempt: 'd'.repeat(32) }));
+      h.fake.notifySubscribers(threadId, 'item/started', { threadId, turnId: 'turn-1', item: { type: 'userMessage', clientId: key } });
+      await rpc.call('thread/read', { threadId }, ms);
+    }
+    return result;
+  } }) });
+  h.fake.withholdNextItem(); await h.wake();
+  const key = h.rows()[0].key, id = 'inflight:' + key, { set, delete: remove } = h.kv;
+  h.disconnect(); await h.sync(); assert.equal(h.engine.state(), 'unreachable');
+  if (fault === 'a receipt for a changed row') inject = true;
+  if (fault === 'a ledger write that fails') { left = 1; h.kv.set = (k, value) => { if (k === id && left-- > 0) throw new Error('disk full'); set(k, value); }; }
+  if (fault === 'a ledger delete that fails') {
+    h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1);
+    left = 2; h.kv.delete = k => { if (k === id && left-- > 0) throw new Error('disk full'); remove(k); }; // One scan settles twice.
+  }
+  const opens = h.opens; h.clock.advance(1000);
+  await eventually(() => h.opens === opens + 1 && h.engine.state() !== 'connecting', 'the scan ends'); assert.equal(h.engine.state(), 'unreachable');
+  if (fault === 'a receipt for a changed row') { assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); return; }
+  await h.tick(2000); await eventually(() => h.engine.state() === 'ready'); assert.equal(h.opens, opens + 2);
+  if (fault === 'a ledger delete that fails') { assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true }); }
+});
+
+test('a row that changes after its settlement failed disables the binding at the retry', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); h.plan.settleFailure = true; h.save(); h.fake.withholdNextItem(); await h.wake();
+  const key = h.rows()[0].key; h.disconnect(); await h.sync();
+  h.fake.recordLater(key, h.clock.now()); await h.clock.advance(1); await h.tick(1000); await h.sync();
+  await eventually(() => h.engine.state() === 'ready', 'one failed settlement keeps the connection');
+  h.kv.set('inflight:' + key, JSON.stringify({ ...h.rows()[0], attempt: 'd'.repeat(32) })); await h.tick(4000);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.equal(h.sends().length, 1);
+});
+
+test('turns that keep ending cannot postpone the scan for an uncertain wake', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let reads = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      if (method === 'thread/turns/list' && (params as any).itemsView === 'full' && !(params as any).cursor) reads++;
+      return rpc.call<T>(method, params, ms);
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (m !== 'turn/completed') fn(m, p); }); } }) });
+  h.fake.withholdNextItem(); await h.wake(); await h.engine.stop();
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 101);
+  await h.restart(); reads = 0;
+  for (let i = 0; i < 20; i++) {
+    h.fake.setThread({ id: threadId, status: active, activeTurnId: `busy-${i}` }); await h.sync(); await h.tick(15_000);
+    h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(15_000);
+  }
+  assert.ok(reads >= 4 && reads <= 10, `got ${reads} reads in ten minutes of short turns`);
+});
+
+for (const why of ['the receipt is over 100 turns back', 'reads time out'] as const) test(`history that cannot settle a send because ${why} is read minutes apart`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let slow = false, reads = 0;
+  const h = await harness(t, { wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    if (method === 'thread/turns/list' && (params as any).itemsView === 'full' && !(params as any).cursor) {
+      if ((params as any).limit === 5) reads++; // A page that fails is asked for again with one turn.
+      if (slow) throw new CodexRpcError(-1, 'response_timeout', true);
+    }
+    return rpc.call<T>(method, params, ms);
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); await h.engine.stop();
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 101); slow = why === 'reads time out';
+  await h.restart(); assert.deepEqual(h.rows().map(r => r.state), ['unresolved']);
+  h.fake.notifySubscribers(threadId, 'turn/completed', { threadId, turn: { id: 'x', status: 'completed' } }); await h.sync();
+  reads = 0; for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.ok(reads <= 2, `the quick reads back off, got ${reads} in five seconds`);
+  for (let i = 0; i < 55; i++) await h.tick(1000);
+  assert.ok(reads >= 2 && reads <= 6, `got ${reads} reads in the minute after a turn ended`);
+  reads = 0; for (let i = 0; i < 30; i++) await h.tick(minute);
+  assert.ok(reads >= 2 && reads <= 5, `got ${reads} reads in the next 30 minutes`);
+  assert.deepEqual(h.rows().map(r => r.state), ['unresolved']); assert.equal(h.sends().length, 1); assert.equal(h.releases().length, 0);
+});
+
+for (const waiting of [false, true]) test(`a turn list that lags behind an active thread is read again with backoff (${waiting ? 'waiting batch' : 'new wake'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let stale = false, reads = 0;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<any>(method, params, ms);
+    if (stale && method === 'thread/turns/list' && (params as any).limit === 1) { reads++; result.data = [{ id: 'previous', status: 'completed', items: [] }]; }
+    return result;
+  } }) });
+  if (waiting) {
+    // An approval prompt during the claim defers the steer and keeps its batch.
+    const kvSet = h.kv.set; let armed = true;
+    h.kv.set = (key, value) => {
+      kvSet(key, value);
+      if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: { type: 'active', activeFlags: ['waitingOnApproval'] }, activeTurnId: 'active' }); }
+    };
+    await h.wake(); assert.equal(h.rows().length, 1); assert.equal(h.sends().length, 0);
+    stale = true; h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync();
+  } else { stale = true; await h.wake(); }
+  reads = 0; for (let i = 0; i < 120; i++) await h.tick(1000);
+  assert.equal(h.sends().length, 0); assert.ok(reads >= 5 && reads <= 14, `expected backoff, got ${reads} reads in two minutes`);
+  stale = false; await h.tick(15_000);
+  assert.deepEqual(h.sends().map(r => r.method), ['turn/steer'], 'the wake reaches the running turn');
 });
 
 test('launcher binding can ensure a thread after a closed broadcast', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

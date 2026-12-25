@@ -350,8 +350,9 @@ try {
       await page.keyboard.press('Escape');
     }
     await page.setViewportSize({ width: 1440, height: 900 });
+    // The panel is ready before this answer too, so wait for the count itself.
     mode = 'empty'; await refresh(); await ready();
-    assert(await page.locator('.activity-count').textContent() === '0', 'empty is zero');
+    await page.locator('.activity-count').filter({ hasText: /^0$/ }).waitFor();
     assert((await plot.getAttribute('aria-label')).includes('0 messages'), 'empty chart accessible summary');
     await shot('activity-empty-1440');
 

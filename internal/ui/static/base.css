@@ -98,6 +98,7 @@ span,b,time,code,a{unicode-bidi:isolate}
 .hub-update .uc .cpy{opacity:1}
 .hub-update .uc code{font:400 10.5px var(--mono);overflow-wrap:anywhere;user-select:all}
 .va .build-info{padding:8px 9px 0;color:var(--dim);font:400 9.5px/1.45 var(--mono);overflow-wrap:anywhere}
+.va .build-info .btn{margin-top:6px;padding:4px 10px;font:400 12px var(--sans);color:var(--text)}
 .va .side .brand{padding:2px 8px 18px}
 .va .brand .hub{margin-left:auto;font:400 11px var(--mono);color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px}
 .va .nav a{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:6px 9px;border-radius:6px;color:var(--muted);text-decoration:none;font-size:13.5px}

@@ -10,11 +10,11 @@ import { activityAction } from './activity-model.js';
 import { createActivity } from './activity.js';
 import { createApi } from './api.js';
 import { createAppearance } from './appearance.js';
-import { showBuildInfo } from './build-info.js';
+import { createBuildInfo } from './build-info.js';
 import { createUpdate } from './update.js';
 import { avatarHash, createAvatarCache } from './avatar-model.js';
 import * as compose from './compose.js';
-import { connectionState } from './connection-model.js';
+import { connectionState, tabOf } from './connection-model.js';
 import * as dash from './dash.js';
 import * as threadsBrowse from './threads.js';
 import { h, peerLink, toast } from './dom.js';
@@ -36,6 +36,7 @@ import * as thread from './thread.js';
 
 const LOGIN_TITLE = 'vecnet · operator inbox';
 const SECRET_KEY = 'vecnet.ui.secret';
+const BUILD_KEY = 'vecnet.ui.build';
 const PEERS_REFRESH = 60000;
 const CONN_CLASS = { live: 'live', reconnecting: 'retry', stopped: 'off', restarting: 'warn' };
 const $ = id => document.getElementById(id);
@@ -80,6 +81,24 @@ function parseRoute(hash) {
 }
 
 let session = null;
+
+// The lists are drawn afresh, and a browser sends no click for a press whose
+// element went before the release. So they wait while a row is pressed.
+let pressed = false, owed = false, releasing = 0;
+$('app').addEventListener('pointerdown', e => {
+  if (e.button > 1 || !e.target.closest('#threads, #others, #results')) return;
+  clearTimeout(releasing);
+  pressed = true;
+}, true);
+const letGo = ms => { if (pressed) { clearTimeout(releasing); releasing = setTimeout(release, ms); } };
+window.addEventListener('click', () => letGo(0), true);
+// A press may end without a click, and after a tap the click takes a moment.
+for (const type of ['pointerup', 'pointercancel', 'dragend', 'contextmenu', 'blur']) window.addEventListener(type, () => letGo(100));
+function release() {
+  pressed = false;
+  if (owed && session) renderNav(session, parseRoute(session.shownHash || location.hash));
+  owed = false;
+}
 
 function showLogin(msg, secret = '') {
   if (document.title !== LOGIN_TITLE) document.title = LOGIN_TITLE;
@@ -131,6 +150,7 @@ function renderNav(s, route) {
   $('nav-add').disabled = !s.ctx; // the invite needs the session's api
   const now = s.store.hubNow(), mineRes = s.mine;
   if (s.search) s.search.refresh(); // a directory rename also updates the scope chip
+  if (pressed) { owed = true; return; }
   // Search replaces the thread lists; closing it redraws their current state.
   const open = !!(s.search && s.search.state().open);
   $('lists').hidden = open;
@@ -289,12 +309,13 @@ function start(secret) {
     onUnauthorized: () => { if (session === s) signOut('The hub rejected that secret.'); },
     now: () => hubClock(),
   });
-  const store = createStore({ api });
+  const tab = tabOf(document);
+  const store = createStore({ api, tab });
   hubClock = () => store.hubNow();
-  // The operator activity feed (PROTOCOL §2.13): one stream per tab, shared
+  // The operator activity feed (PROTOCOL §2.13): one stream per shown tab, shared
   // by the sidebar and the dashboard. Activity in threads the operator is not
   // in reaches it only this way.
-  const activity = createActivity({ api, signal: stop.signal });
+  const activity = createActivity({ api, tab, signal: stop.signal });
   const notices = createNotices({ api, store, root: $('notices'), onPhase: () => renderConn(store, activity, notices) });
   // Hub update indicator: a sidebar card when npm has a newer vecnet.
   const update = createUpdate({ api, root: $('hub-update'), toast });
@@ -383,7 +404,12 @@ function start(secret) {
   $('hubname').textContent = location.host;
   $('view').replaceChildren(h('div', { class: 'loading', text: 'Connecting to the hub…' }));
   renderConn(store, activity, notices);
+  // An announced restart, as after an update, shows only on the activity feed;
+  // the pump waits it out and stays live.
+  const reread = state => { if (state === 'live') buildInfo.refresh(); };
   s.offs.push(
+    store.onConn(reread),
+    activity.onConn(reread),
     store.onConn(() => renderConn(store, activity, notices)),
     activity.onConn(() => renderConn(store, activity, notices)),
     store.onRestart(ms => notices.poll(ms)),
@@ -443,9 +469,9 @@ $('login-form').addEventListener('submit', e => {
   if (secret) signIn(secret);
 });
 // leaving reports whether unsaved work may be dropped: true when there is
-// none, or the operator agrees to lose it.
-function leaving(s) {
-  const msg = s && s.leaveGuard ? s.leaveGuard() : '';
+// none, or the operator agrees to lose it. more names what else is lost.
+function leaving(s, more = '') {
+  const msg = [s && s.leaveGuard ? s.leaveGuard() : '', more].filter(Boolean).join('\n\n');
   return !msg || window.confirm(msg);
 }
 $('signout').addEventListener('click', () => { if (leaving(session)) signOut(''); });
@@ -492,7 +518,15 @@ document.addEventListener('click', e => {
 // The local read list was replaced by the hub's read state.
 removeLocal('vecnet.ui.read');
 
-showBuildInfo($('build-info'));
+// Going Back takes the scripts from the browser's cache without asking the hub,
+// so they are the ones that the last ordinary load in this browser got.
+const wentBack = performance.getEntriesByType('navigation')[0]?.type === 'back_forward';
+const buildInfo = createBuildInfo($('build-info'), {
+  loaded: (wentBack && readLocal(BUILD_KEY)) || '',
+  onLoaded: build => writeLocal(BUILD_KEY, build),
+  // close() lets go of unsaved settings, or the browser would ask once more.
+  reload: () => { if (leaving(session, compose.unsent() || thread.unsent() ? 'Reload? A message or reply that you have not sent will be lost.' : '')) { if (session) session.close(); location.reload(); } },
+});
 
 const stored = readLocal(SECRET_KEY);
 if (stored) start(stored);

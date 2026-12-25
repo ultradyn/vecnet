@@ -55,6 +55,10 @@ func (a *app) prefsList(args []string) error {
 	if err != nil {
 		return err
 	}
+	// On stderr, so --json output is only the snapshot.
+	if note := snap.SkippedNote(); note != "" {
+		fmt.Fprintf(a.stderr, "vecnet: %s\n", note)
+	}
 	if a.json {
 		return a.emitValue(snap)
 	}
@@ -254,6 +258,9 @@ func (c *client) prefsCall(ctx context.Context, method, path, ifMatch string, bo
 	etag := resp.Header.Get("ETag")
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if requestCanceled(ctx, err) {
+			return "", context.Canceled
+		}
 		return "", &netError{err: err}
 	}
 	if out == nil {
@@ -374,7 +381,7 @@ func (a *app) authorizeRisks(accepted, required []string, preview prefs.Preview)
 		return err
 	}
 	fmt.Fprintf(a.stderr, "type %s to confirm\n", phrase)
-	line, err := bufio.NewReader(a.stdin).ReadString('\n')
+	line, err := a.awaitInput(func() (string, error) { return bufio.NewReader(a.stdin).ReadString('\n') })
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
@@ -578,7 +585,7 @@ func prefLine(d prefs.Descriptor) string {
 
 // prefText flattens operator-visible preference text. Descriptions and risk
 // messages are hub text and must not inject terminal controls.
-func prefText(s string) string { return unbidi(flatten(s)) }
+func prefText(s string) string { return displayText(s) }
 
 func prefLive(d prefs.Descriptor) string {
 	if d.Runtime == "live" && d.Editable && d.UnavailableReason == "" {

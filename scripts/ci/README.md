@@ -65,7 +65,7 @@ its worst group from 47.8s to 34.7s (measured: 287s and 50s); x64 stays near
 230s. The six roots that shared the slowest group now have six groups, but their
 hints include the disk stall described below: reset them from a run of the
 cheaper fixtures.
-The newest refresh is also for Windows only, from three runs, attempt 1 of each:
+The refresh after that is also for Windows only, from three runs, attempt 1 of each:
 51600770011 (`05ec5eef`), 51601782536 (`97019e64`) and 51611271430 (`efa4ec0d`).
 It adds 62 roots and raises 874. It also lowers 55 hints, the first refresh to do
 so: a hint is replaced by the slowest of the six passes (three runs, two
@@ -74,6 +74,16 @@ become cheaper, or had stalled once, and their old hints kept space free that th
 slower tests needed. Attempt 2 of the last run was not used for the refresh.
 Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
 from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
+The newest refresh is for both platforms, from the first two complete runs after
+the Windows tests moved to the work disk, attempt 1 of each: 51740756785
+(`00db9bd6`) and 51741311268 (`98d6668c`). It keeps the larger of hint and
+measurement for each root, and no hint falls. Each run was replayed with hints
+refreshed from the other one, so that no run judged its own times. The modeled
+longest Windows lanes fall from 58s and 54s to 54s and 45s on x64, and from 49s and
+54s to 48s and 47s on ARM64. Replacing all Windows hints by the new times did worse
+than keeping the larger in all four cases, probably because times of single runs
+vary: a tenth of the roots over half a second took at least 44% longer in the
+second run than in the first.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
@@ -217,6 +227,20 @@ testhub closes a finished store without fsync. Timing hints cannot show this
 cost, because the time is charged to the neighbours: a new fixture that writes
 tens of megabytes should not flush them.
 
+The hosted Windows runners have a slow system disk (C:) and a faster work disk
+(D:). `windows-temp.mjs` points TEMP and TMP of the Windows Go, Node and e2e jobs
+to a private directory at the root of the work disk. It is not below the
+workspace, because the launcher tests refuse a parent directory that other users
+can write to. A runner with one disk keeps its system directory. The package
+tests keep it too, because they install as a user would. The twelve Windows Go
+lanes took 60s to 95s in run 51737857787, with this change, and 90s to 150s in
+run 51734304442, before it. Two things are no longer covered outside the package
+tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
+temporary path with a short 8.3 name.
+Most Windows timing hints still come from the system disk and are about three
+times too high. Placement mostly compares hints with each other, so this matters
+little. Do not reset them from a few runs: see the last refresh above.
+
 Node file discovery remains exhaustive. R6 measured file costs place whole files
 across four groups with two workers and positive unknown fallback. One measured
 indivisible file, backends/paseo.test.ts (x6446s, ARM incomplete at50s), has four
@@ -227,6 +251,11 @@ case allowlist, connector edits or suite timeout changes. A future suite-shaped
 registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
 other worker and propagate. E2E files retain original whole-file grouping.
+
+The web UI tests (`internal/ui/jstest/`) run as one step of the Linux Node job.
+The Windows Node jobs share its step list but skip that step: the UI is plain
+JavaScript and the same on every platform. It needs no job of its own, so the
+job count is unchanged.
 
 Four independent target builds produce exact-source/version/toolchain/hash
 receipts and all eight CLI/hub binaries. Node/E2E reuse those fresh matching
@@ -245,6 +274,12 @@ tested tarball in `npm-release`, outside the published payload and checksums.
 Acceptance restores the same verified archive; the GitHub Release CLI uses
 explicit `GH_REPO` without requiring a checkout. Source producers retain all
 build and test inputs and the tag/master ancestry check.
+
+The installed package is tested in two files that run beside each other:
+`package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
+(launcher install). Each installs the tarball for itself. Both print the time of
+each phase to stderr as it ends, so a step that is cut off still shows how far it
+got and what was slow.
 
 The Linux build stages the already-pinned npm 12.0.1 package after packing
 vecnet. `npm-release` carries it as `npm-tool/npm.tgz` next to the exact
@@ -350,6 +385,17 @@ cold one by those seconds and must still meet both limits. The setting covers on
 the download. If the cache service does not answer the key lookup or the size
 request before it, the step still ends at its 60s limit and the run fails.
 
+Artifact downloads stall now and then. `actions/download-artifact` is pinned to
+v8.0.2 because of that: after 30s without a byte it waits 5s and downloads the
+whole artifact again, which fits in the 60s step, and a wrong digest fails the
+step. The v5 used before reported such a transfer as a success with part of the
+files, and only warned about the digest. Two kinds of stall still end the step at
+its 60s limit and fail the run: a transfer that slows to a trickle, because every
+byte restarts the 30s, and a server that never answers the request. A limit for
+each whole attempt is not possible here. Most downloads run in jobs without a
+checkout, so none of our scripts is there yet, GitHub gives the artifact token to
+actions but not to commands, and step limits are whole minutes.
+
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
 and reaped on early success/failure, deadline or cancellation. Windows creates
@@ -395,6 +441,45 @@ within that deadline. Publication is never retried. No retries mask failures.
 After "Re-run failed jobs" GitHub takes some seconds to list the jobs carried
 into the new attempt. The audit reads a list that is still short again, for at
 most 10s, which counts against the run. It refuses a list that stays short.
+
+## Extended checks
+
+`.github/workflows/extended-checks.yml` runs what does not fit in the Release run.
+**It is not part of `accept`, and the 300s audit does not cover it.** A green
+Release run says nothing about it, so look at it before a merge like at every
+other check.
+
+The `scripts` job runs for every pull request and every push to master, on Linux:
+the connector type check and every test file under `scripts/` that no other workflow
+runs. `coverage.test.mjs` fails when a test file under `scripts/` is in no workflow.
+Name a new file in a workflow, or add it to the exceptions in that test with a
+reason. A file counts as run when any `run:` command names it, whatever the `if:`
+of that step or job says. The other tests there keep the workflow read-only: no
+secret, no cache, actions pinned to a commit.
+
+A hosted runner has no `just`, `tmux` or `bubblewrap`, so the job installs them, and
+the Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2`
+only runs the command: the runner is the limit there. Ubuntu 24.04 lets no program
+without root make a user namespace, and the sandbox tests skip themselves then, so
+the job lifts that restriction on its runner and fails when `bwrap` still does not
+work. The job holds one runner beside Release; in a simulation that made Release 0
+to 4 s longer.
+
+The `race` job runs the Go race detector once a day and when started by hand, never
+for a pull request or a push, because it would hold runners that Release needs. A
+scheduled run tests master, so a data race is found up to a day after its merge. To
+check a branch first, start the workflow by hand on it, but not while a Release run
+is going: its three runners made Release 24 to 31 s longer in a simulation. When the
+job fails, look for `WARNING: DATA RACE` in the log. Without it, the likely cause is a
+test that is too slow under the detector: run it again, and treat a second failure
+as a bug. It covers `hub`, `cli`,
+`store`, `oauth`, `httpapi`, `mcpserver` and `blob` under `internal/`: the packages
+with the most shared state, and those that serve requests. Every other package is
+left out to save time, among them `tui`, `push`, `events`, `opview` and
+`cmd/vecnet-hub`; run `go test -race` for those by hand after a change to their
+concurrency. One hub test is skipped there as well,
+`TestRetentionOneRowSliceIndependentOfPolicyHistory`: it starts no goroutine of its
+own and took 14 of the hub's 25 minutes.
 
 ## npm publication recovery
 

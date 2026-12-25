@@ -154,8 +154,14 @@ func (a *app) peerInvite(o opts) error {
 	if err != nil {
 		return err
 	}
-	var out inviteAnswer
+	badProfile := usageErr("peer invite: --profile must match " + profileRE.String())
 	profile := o.str("profile")
+	// Before any hub call: a create or a re-issue cannot be taken back, and
+	// its token would not be shown.
+	if profile != "" && !profileRE.MatchString(profile) {
+		return badProfile
+	}
+	var out inviteAnswer
 	suggested := false
 	switch {
 	case len(o.pos) >= 2 && (o.pos[1] == "status" || o.pos[1] == "revoke"):
@@ -205,7 +211,7 @@ func (a *app) peerInvite(o opts) error {
 		profile = inviteSlug(out.Name) // an open invite's suggestion or placeholder
 	}
 	if !profileRE.MatchString(profile) {
-		return usageErr("peer invite: --profile must match " + profileRE.String())
+		return badProfile
 	}
 	hubURL := out.HubURL
 	if hubURL == "" { // an older hub: fall back to this profile's hub

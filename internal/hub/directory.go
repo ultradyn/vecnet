@@ -315,6 +315,9 @@ func (h *Hub) ObservePush(ctx context.Context, peerID string, accepted bool) {
 	h.reachMu.Lock()
 	due := h.queueReachLocked([]string{peerID}, value, "push")
 	h.reachMu.Unlock()
+	if stopNearlyOver(ctx) {
+		return // EndStreams stores it, unless that has run: then it is lost
+	}
 	h.writeReach(ctx, due)
 }
 
@@ -367,9 +370,12 @@ func (h *Hub) writeReach(ctx context.Context, peers []string) {
 		return
 	}
 	// The batch carries other callers' observations, so the end of this
-	// caller's request must not cancel it.
-	ctx = context.WithoutCancel(ctx)
-	err := h.DB.Tx(ctx, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
+	// caller's request must not cancel it. A SettleContext outlives its attempt
+	// anyway, and ends in time for a stop.
+	if ctx.Value(settlingKey{}) == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+	err := SettleTx(ctx, h.DB, func(tx *sql.Tx) error { return h.storeReach(ctx, tx, batch) })
 	if err != nil {
 		// Failed observations stay queued, so a full list would grow with every call.
 		ids := slices.Sorted(maps.Keys(batch))
@@ -504,7 +510,7 @@ func (h *Hub) DrainStreams() {
 // held write lock until ctx ends, past the store's busy timeout.
 func (h *Hub) EndStreams(ctx context.Context) error {
 	for {
-		err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		err := h.own.tx(ctx, h.DB, func(tx *sql.Tx) error {
 			// Copied under the write lock, so that background work still ending
 			// cannot store a newer observation in between.
 			h.reachMu.Lock()

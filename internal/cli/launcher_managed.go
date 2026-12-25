@@ -126,6 +126,9 @@ func launcherSyncDir(root *launcherRoot) error {
 
 // Every rename that authorizes a later publication is durable before returning.
 func launcherDurableWrite(root *launcherRoot, name string, raw []byte, mode fs.FileMode) error {
+	return launcherDurableWriteIf(root, name, raw, mode, nil)
+}
+func launcherDurableWriteIf(root *launcherRoot, name string, raw []byte, mode fs.FileMode, check func() error) error {
 	if _, err := launcherReadOwned(root, name, true); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -149,7 +152,7 @@ func launcherDurableWrite(root *launcherRoot, name string, raw []byte, mode fs.F
 	if err != nil {
 		return err
 	}
-	if err = root.Rename(tmp, name); err != nil {
+	if err = root.RenameIf(tmp, name, check); err != nil {
 		return err
 	}
 	return launcherSyncDir(root)

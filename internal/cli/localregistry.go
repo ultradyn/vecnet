@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -85,6 +84,18 @@ func localRegistryCanonical(path string) (string, error) {
 		tail = append(tail, filepath.Base(probe))
 		probe = filepath.Dir(probe)
 	}
+}
+
+// localUnsafeStateError is a refusal of private state for its owner or
+// permissions. fix is the command that corrects it, or empty.
+type localUnsafeStateError struct{ path, problem, fix string }
+
+func (e *localUnsafeStateError) Error() string {
+	text := "unsafe local inventory: " + e.path + " " + e.problem
+	if e.fix != "" {
+		text += "; run `" + e.fix + "`"
+	}
+	return text
 }
 func (a *app) localRegistryDirectory(create bool) (*os.File, error) {
 	if a.getenv == nil {
@@ -366,8 +377,7 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
 	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery.
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {
@@ -398,6 +408,15 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	} // Non-Git directories also work without git installed.
 	return p, nil
 }
+
+// localObservationInterval is how old a recorded last use can get. A write waits
+// for the disk twice, which costs more than the rest of a short command.
+const localObservationInterval = 10 * time.Minute
+
+// localObservationSkew is how far a last use can be ahead of a command that
+// started with others and got the lock after them. More is a clock set back.
+const localObservationSkew = 5 * time.Second
+
 func (a *app) observeLocalProject(version string, now time.Time) (localProject, error) {
 	var result localProject
 	if now.IsZero() || !localRegistryText(version) {
@@ -412,15 +431,25 @@ func (a *app) observeLocalProject(version string, now time.Time) (localProject, 
 		for i := range doc.Projects {
 			p := &doc.Projects[i]
 			if p.Root == identity.Root {
+				if ahead := p.LastSeen.Sub(now); ahead > 0 && ahead <= localObservationSkew {
+					now = p.LastSeen
+				}
+				same := p.Repository == identity.Repository && p.Worktree == identity.Worktree && p.ObservedVersion == version
+				if age := now.Sub(p.LastSeen); same && age >= 0 && age < localObservationInterval {
+					// The directory alone is no reason to write: use can alternate
+					// between two of them.
+					result = *p
+					return nil
+				}
 				p.Directory = identity.Directory
 				p.Repository = identity.Repository
 				p.Worktree = identity.Worktree
 				if now.Before(p.FirstSeen) {
 					p.FirstSeen = now
 				}
-				if now.After(p.LastSeen) {
-					p.LastSeen = now
-				}
+				// Also back, after the clock was wrong: a last use in the future
+				// would keep the interval from ever applying.
+				p.LastSeen = now
 				p.ObservedVersion = version
 				result = *p
 				return nil

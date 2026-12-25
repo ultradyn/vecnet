@@ -110,5 +110,5 @@ func localRegistryAtomic(dir *os.File, name string, raw []byte) error {
 func localRegistryArtifact(path string) (*os.File, error) {
 	// Artifacts may be intentionally shared-readable; require a safe regular
 	// object without turning its content into delivery authority.
-	return os.Open(path)
+	return platform.Open(path)
 }

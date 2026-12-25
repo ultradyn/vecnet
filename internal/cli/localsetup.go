@@ -11,7 +11,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/localruntime"
@@ -168,7 +170,18 @@ func (a *app) automaticEnrollment(profile string) localSetupResult {
 	return localSetupResult{State: "pending", Reason: "no saved enrollment intent; use explicit codex setup with the intended exact thread"}
 }
 
-func (a *app) ensureLocalRuntime(ctx context.Context) error {
+// installLocalRuntime is replaced in tests of what the callers below ask for.
+var installLocalRuntime = func(ctx context.Context, o localruntime.Options) error {
+	if strings.HasSuffix(o.Binary, ".test") || strings.HasSuffix(o.Binary, ".test.exe") {
+		return usageErr("delivery runtime unavailable in test executable")
+	}
+	_, err := localruntime.Ensure(ctx, o)
+	return err
+}
+
+// ensureLocalRuntime installs this CLI's delivery runtime. An automatic call
+// never replaces a build that is not older; it returns *localruntime.KeptError.
+func (a *app) ensureLocalRuntime(ctx context.Context, automatic bool) error {
 	if a.localRuntime != nil {
 		return a.localRuntime(ctx)
 	}
@@ -176,16 +189,38 @@ func (a *app) ensureLocalRuntime(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if strings.HasSuffix(bin, ".test") || strings.HasSuffix(bin, ".test.exe") {
-		return usageErr("delivery runtime unavailable in test executable")
-	}
-	_, err = localruntime.Ensure(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv})
-	return err
+	return installLocalRuntime(ctx, localruntime.Options{Home: platform.Home(a.getenv), Binary: bin, Node: a.getenv("VECNET_NODE"), Version: localSoftwareVersion(), Getenv: a.getenv, Automatic: automatic})
 }
+
+// Enrollment needs a running delivery runtime, not this copy's. It returns the
+// one that another build keeps, or nil.
+func (a *app) ensureEnrollmentRuntime(ctx context.Context) (*localruntime.KeptError, error) {
+	err := a.ensureLocalRuntime(ctx, true)
+	var kept *localruntime.KeptError
+	if errors.As(err, &kept) && kept.Active {
+		return kept, nil
+	}
+	return nil, err
+}
+
+// codexNoActiveBinding is reportCodexSetup's reason when no binding for the
+// target is in force, for example because it expired.
+const codexNoActiveBinding = "no matching active binding; run codex setup"
+
 func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	result := localSetupResult{State: "pending"}
+	var kept *localruntime.KeptError
 	fail := func(err error) localSetupResult {
 		result.Reason = err.Error()
+		// `vecnet repair` is the retry that enrollment prints. It cannot renew an
+		// expired binding with any CLI, so that reason stays as it is.
+		if kept != nil && result.State == "pending" && result.Reason != codexNoActiveBinding {
+			installed := kept.Installed.Version
+			if installed == "" {
+				installed = "no recorded version"
+			}
+			result.Reason += "; `vecnet repair` with this CLI (" + localSoftwareVersion() + ") would replace the delivery runtime in use (" + installed + "), so retry with the CLI that installed it"
+		}
 		r.State = result.State
 		r.Reason = result.Reason
 		r.UpdatedAt = time.Now().UTC()
@@ -200,13 +235,15 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	// 10s connector publication cycles and the addressed readiness probes.
 	ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
 	defer cancel()
-	// Serialize credential replacement with the entire addressed setup. The
+	// Serialize credential replacement with everything setup writes. The
 	// existing setup path only writes the independent pin and authority stores.
 	configUnlock, err := lockPath(ctx, r.Config+".lock")
 	if err != nil {
 		return fail(err)
 	}
+	configUnlock = sync.OnceFunc(configUnlock)
 	defer configUnlock()
+	superseded := usageErr("saved enrollment was not committed or its credential/profile identity was replaced; use explicit addressed setup for the current credentials")
 	cfg, err := loadConfig(r.Config)
 	if err != nil {
 		return fail(err)
@@ -216,7 +253,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 		p.EnrollmentIntent != r.IntentID || p.EnrollmentCredential != hookDigest([]byte(p.Secret)) ||
 		normalizeHub(p.Hub) != r.Hub || p.EnrollmentHub != r.Hub || p.PeerID != p.EnrollmentCaller ||
 		(r.Caller != "" && r.Caller != p.EnrollmentCaller) || p.Secret == "" {
-		return stop("superseded", usageErr("saved enrollment was not committed or its credential/profile identity was replaced; use explicit addressed setup for the current credentials"))
+		return stop("superseded", superseded)
 	}
 	// The config commit carries the redeemed caller even if interruption preceded
 	// the first post-commit progress write. The registry never carries a secret.
@@ -227,7 +264,9 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 		}
 		return fail(err)
 	}
-	if st, err := os.Stat(r.Directory); err != nil || !st.IsDir() {
+	if st, err := os.Stat(r.Directory); errors.Is(err, os.ErrNotExist) {
+		return stop(localEnrollmentUnavailable, usageErr("enrollment project is missing; restore it, then run `vecnet repair` to finish setup of profile "+r.Profile))
+	} else if err != nil || !st.IsDir() {
 		return fail(usageErr("enrollment project is unavailable"))
 	}
 	worker := *a
@@ -265,7 +304,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	worker.stderr = io.Discard
 	// Saved setup is addressed to this original root. It never follows the
 	// conversation that happens to run repair, and never passes --renew.
-	if err := worker.ensureLocalRuntime(ctx); err != nil {
+	if kept, err = worker.ensureEnrollmentRuntime(ctx); err != nil {
 		return fail(err)
 	}
 	if err := worker.retireEmptyLegacySources(); err != nil {
@@ -287,6 +326,12 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	if err := worker.cmdCodexSetup([]string{"--thread", r.ThreadID, "--codex-home", r.CodexHome, "--settings", settings}, time.Now); err != nil {
 		return fail(err)
 	}
+	// From here on setup only reads, and other config changes wait only 2s.
+	configUnlock()
+	warning := worker.temporaryHooksWarning(settings)
+	if warning != "" {
+		a.warn("%s", warning)
+	}
 	// A reload first publishes the newly launched engine as unverified; its
 	// ready status may not be published until the following 10s heartbeat.
 	deadline := time.Now().Add(25 * time.Second)
@@ -300,11 +345,19 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 			return fail(err)
 		}
 		if report.Delivery == "ready" {
-			result.State = "ready"
+			current, err := loadConfig(r.Config)
+			if err != nil {
+				return fail(err)
+			}
+			if current.Profiles[r.Profile].EnrollmentIntent != r.IntentID {
+				return stop("superseded", superseded)
+			}
+			result.State, result.Reason = "ready", warning
 			break
 		}
 		result.Reason = report.Reason
-		if report.Delivery == "unsupported" {
+		// Setup never renews an expired binding, so waiting cannot help.
+		if report.Delivery == "unsupported" || report.Reason == codexNoActiveBinding {
 			return fail(usageErr(report.Reason))
 		}
 		if time.Now().After(deadline) || !sleepCtx(ctx, 250*time.Millisecond) {
@@ -319,21 +372,61 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	}
 	return result
 }
-func (a *app) retryLocalEnrollments() error {
+
+// temporaryHooksWarning says what to do about hooks that a copy that will disappear
+// set up: they call that copy, or vecnet by name while there is none on PATH.
+func (a *app) temporaryHooksWarning(path string) string {
+	why := localTemporary()
+	if why == "" {
+		return ""
+	}
+	raw, err := readLocalHooks(path)
+	if err != nil {
+		return ""
+	}
+	bin := localBinary()
+	owners := codexHookOwners(raw, bin)
+	call := func(name string) bool {
+		return slices.ContainsFunc(owners, func(o codexHookOwner) bool { return o.binary == name })
+	}
+	if bin != "vecnet" && call(bin) {
+		return "hooks call this executable, which " + strings.TrimPrefix(why, "executable ") + "; run `vecnet repair` with the installed CLI before you delete it"
+	}
+	if !call("vecnet") || vecnetOnPath(a.getenv("PATH")) {
+		return ""
+	}
+	return "hooks call vecnet from PATH, because the running " + why + ", but PATH has no vecnet, so they cannot run; install it with `npm install -g vecnet`"
+}
+
+// retrySavedEnrollments returns setup that waits for a missing directory apart
+// from the failures. Only an explicit repair looks for that directory again.
+// Setup installs hooks, so a copy that will disappear leaves it to the installed one.
+func (a *app) retrySavedEnrollments(automatic bool) ([]localRepairDeferred, error) {
+	temporary := localTemporary()
 	records, err := a.localEnrollments()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var failures []error
+	var deferred []localRepairDeferred
 	for _, r := range records {
-		if !localEnrollmentRetryable(r.State) {
-			continue
+		result := localSetupResult{State: r.State, Reason: r.Reason}
+		if temporary != "" {
+			if !automatic {
+				result.Reason = "saved setup was not run, because the running " + temporary + "; run `vecnet repair` with the installed CLI"
+			} else if localEnrollmentRetryable(r.State) {
+				continue // the report says so, see workForInstalledCopy
+			}
+		} else if localEnrollmentRetryable(r.State) || r.State == localEnrollmentUnavailable && !automatic {
+			result = a.reconcileLocalEnrollment(r)
 		}
-		if result := a.reconcileLocalEnrollment(r); localEnrollmentRetryable(result.State) {
+		if result.State == localEnrollmentUnavailable {
+			deferred = append(deferred, localRepairDeferred{Root: r.Directory, Reason: result.Reason})
+		} else if localEnrollmentRetryable(result.State) {
 			failures = append(failures, fmt.Errorf("%s: %s", r.Profile, result.Reason))
 		}
 	}
-	return errors.Join(failures...)
+	return deferred, errors.Join(failures...)
 }
 
 // Resolve the existing prefix for a config that is about to be created.
@@ -361,5 +454,8 @@ func canonicalLocalSetupPath(path string) (string, error) {
 		path = filepath.Dir(path)
 	}
 }
+
+// localEnrollmentUnavailable is saved setup whose project directory is gone.
+const localEnrollmentUnavailable = "unavailable"
 
 func localEnrollmentRetryable(state string) bool { return state == "prepared" || state == "pending" }

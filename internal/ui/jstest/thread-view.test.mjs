@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStore, DELIVERY_STATE } from '../static/store.js';
+import { createAvatarCache } from '../static/avatar-model.js';
 import { mountAside } from '../static/thread-aside.js';
-import { mount } from '../static/thread.js';
+import { forgetDrafts, mount, unsent } from '../static/thread.js';
 import { El, installDom } from './thread-dom-fixture.mjs';
 
 const ME = 'usr_op', A = 'peer_a', B = 'peer_b', THREAD = 'thr_1', TAG = 'thread:' + THREAD;
@@ -11,10 +12,10 @@ const msg = (n, extra = {}) => ({ message_id: 'msg_' + n, thread_id: THREAD, sen
 
 // view mounts the real thread view over the real store and a fake hub. hub is
 // what the hub holds: a test changes it and calls invalidate.
-async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focused = true, extra = {}, shell = {}, sleep } = {}) {
+async function view(t, { messages = [msg(1), msg(2), msg(3)], hosted = {}, read = true, focused = true, extra = {}, shell = {}, sleep } = {}) {
   const dom = installDom({ focused });
   const hub = {
-    messages, hosted: {}, states: {}, deliveries: new Map(), approvals: [], archived: null, title: 'A thread', unread: 0,
+    messages, hosted, states: {}, deliveries: new Map(), approvals: [], archived: null, title: 'A thread', unread: 0,
     peers: [{ peer_id: ME, name: 'op', kind: 'operator' }, { peer_id: A, name: 'ann', kind: 'session' }, { peer_id: B, name: 'bob', kind: 'session' }],
     calls: { messages: [], matrix: 0, thread: 0 }, receipts: [],
   };
@@ -28,7 +29,11 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
       const page = hub.messages.slice(from, from + limit), more = from + limit < hub.messages.length;
       return copy({ messages: page, next_after: more ? page[page.length - 1].message_id : null, hosted_blobs: hub.hosted, blob_states: hub.states });
     },
-    matrix: async () => { hub.calls.matrix++; return copy({ recipients: [ME, B], rows: hub.messages.map(m => ({ message_id: m.message_id, created_at: m.created_at, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: null }); },
+    matrix: async (id, { limit, after }) => {
+      if (!after) hub.calls.matrix++;
+      const from = after ? hub.messages.findIndex(m => m.message_id === after) + 1 : 0, page = hub.messages.slice(from, from + limit), more = from + limit < hub.messages.length;
+      return copy({ recipients: [ME, B], rows: page.map(m => ({ message_id: m.message_id, created_at: m.created_at, sender: m.sender, cells: m.recipients.map(r => cell(m, r)) })), next_after: more ? page[page.length - 1].message_id : null });
+    },
     thread: async () => { hub.calls.thread++; return copy({ row: row(), files: [], open_approvals: hub.approvals }); },
     peers: async () => copy({ peers: hub.peers }),
     myThreads: async () => copy({ threads: [row().thread] }),
@@ -49,7 +54,7 @@ async function view(t, { messages = [msg(1), msg(2), msg(3)], read = true, focus
     nameOf: id => (byId(id) || {}).name || id, kindOf: id => (byId(id) || {}).kind || '', toast() {}, ...shell,
   };
   const off = mount(root, ctx);
-  t.after(() => { off(); dom.restore(); });
+  t.after(() => { off(); forgetDrafts(); dom.restore(); });
   await store.settled();
   const list = root.querySelector('.msgs');
   return { dom, hub, store, ctx, root, main, list, off, node: n => document.getElementById('m-msg_' + n), settled: () => store.settled() };
@@ -275,6 +280,101 @@ test('New moves to a later arrival without moving the messages around it', async
   unmoved(v, before);
 });
 
+// nearView tells the view that these images came within a screen of it, or left.
+function nearView(v, ...els) { imageWatch(v, els[0]).say(true, ...els); }
+const imageWatch = (v, el) => v.dom.observers.findLast(o => o.rootMargin.startsWith('100%') && o.targets.has(el));
+const picture = (c, extra) => ({ sha256: c.repeat(64), name: c + '.png', media_type: 'image/png', size: 10, ...extra });
+const landed = async () => { for (let i = 0; i < 8; i++) await turn(); };
+
+test('a picture is fetched when it comes near the view, and its arrival leaves the message alone', async t => {
+  const asked = [], land = {};
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [picture('a'), picture('b')] }), msg(2, { attachments: [picture('c')] }), msg(3, { attachments: [picture('a')] })],
+    hosted: { msg_1: ['a'.repeat(64), 'b'.repeat(64)], msg_2: ['c'.repeat(64)], msg_3: ['a'.repeat(64)] },
+    extra: { blob: sha => { asked.push(sha[0]); return new Promise(resolve => { land[sha[0]] = () => resolve(new Blob(['x'], { type: 'image/png' })); }); } },
+  });
+  const before = nodes(v), waits = v.list.querySelectorAll('.thumb.wait');
+  assert.equal(waits.length, 4);
+  assert.deepEqual(asked, [], 'fetched with nothing near the view');
+  nearView(v, waits[0], waits[1]);
+  assert.deepEqual(asked, ['a', 'b']);
+  const reply = v.node(1).querySelector('[data-focus="reply"]');
+  reply.focus();
+  // Just above the bottom: the picture has its placeholder's size, so it stays.
+  Object.assign(v.main, { scrollHeight: 2000, clientHeight: 900, scrollTop: 1060 });
+  v.main.fire('scroll');
+  const n = await draws(v, async () => { land.a(); await landed(); });
+  assert.equal(n, 0, 'an arriving picture drew the whole thread');
+  assert.equal(v.main.scrollTop, 1060);
+  unmoved(v, before);
+  assert.equal(document.activeElement, reply);
+  // The same bytes in two messages: one fetch, both shown.
+  assert.ok(v.node(1).querySelector('button.thumb img') && v.node(3).querySelector('button.thumb img'));
+  assert.equal(v.node(1).querySelectorAll('.atts')[0].children[0].getAttribute('data-focus'), 'thumb-' + 'a'.repeat(64));
+  assert.equal(v.node(1).querySelectorAll('.thumb.wait').length, 1);
+  assert.deepEqual(asked, ['a', 'b']);
+  // A message rebuilt for another reason draws its picture from the cache, and
+  // one still loading goes on loading.
+  v.node(1).querySelector('button.thumb').focus();
+  v.hub.messages[0].reactions = [{ emoji: '👍', peers: [A] }];
+  await reload(v, TAG);
+  assert.equal(document.activeElement, v.node(1).querySelector('button.thumb'));
+  land.b();
+  await landed();
+  assert.equal(v.node(1).querySelectorAll('button.thumb img').length, 2);
+  assert.deepEqual(asked, ['a', 'b']);
+  // A message that is gone is not watched any more.
+  const c = v.node(2).querySelector('.thumb.wait'), io = imageWatch(v, c);
+  v.hub.messages = [v.hub.messages[0]];
+  await reload(v, TAG);
+  assert.equal(io.targets.has(c), false);
+  v.off();
+  assert.equal(io.targets.size, 0);
+});
+
+test('a placeholder moves only while it is near the view', async t => {
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [picture('a')] }), msg(2, { attachments: [picture('b')] })],
+    hosted: { msg_1: ['a'.repeat(64)], msg_2: ['b'.repeat(64)] },
+    extra: { blob: () => new Promise(() => {}) },
+  });
+  const [a, b] = v.list.querySelectorAll('.thumb.wait'), io = imageWatch(v, a), moving = () => [a, b].map(el => el.style.animationPlayState);
+  io.say(false, a);
+  io.say(true, b);
+  assert.deepEqual(moving(), ['paused', 'running']);
+  io.say(true, a);
+  io.say(false, b);
+  assert.deepEqual(moving(), ['running', 'paused']);
+});
+
+test('the margin is on whatever scrolls the thread: the column, or the page on a phone', async t => {
+  const v = await view(t, { messages: [msg(1, { attachments: [picture('a')] })], hosted: { msg_1: ['a'.repeat(64)] }, extra: { blob: () => new Promise(() => {}) } });
+  const wait = v.node(1).querySelector('.thumb.wait');
+  assert.equal(imageWatch(v, wait).root, v.main);
+  const wide = imageWatch(v, wait);
+  v.main.overflowY = 'visible';
+  v.hub.messages.push(msg(2));
+  await reload(v, TAG);
+  assert.equal(imageWatch(v, wait).root, null);
+  assert.equal(wide.targets.size, 0);
+});
+
+test('a picture that takes the place of a chip keeps the view at the bottom, if it was there', async t => {
+  let up = false;
+  const v = await view(t, { messages: [msg(1, { attachments: [picture('a')] })], hosted: { msg_1: ['a'.repeat(64)] }, extra: { blob: async () => { if (!up) throw e503(); return new Blob(['x'], { type: 'image/png' }); } } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
+  await landed();
+  const chip = v.node(1).querySelector('.att');
+  nearView(v, chip);
+  Object.assign(v.main, { scrollHeight: 2000, clientHeight: 900, scrollTop: 1100 });
+  up = true;
+  t.mock.timers.tick(10000);
+  await landed();
+  assert.ok(v.node(1).querySelector('button.thumb'));
+  assert.equal(v.main.scrollTop, 2000);
+});
+
 test('attachments redraw when the hub hosts them, a picture arrives, or an R2 file ends', async t => {
   const sha = 'a'.repeat(64), blob = 'blo_1';
   let arrive;
@@ -294,11 +394,40 @@ test('attachments redraw when the hub hosts them, a picture arrives, or an R2 fi
   await reload(v, TAG);
   assert.ok(v.node(1).querySelector('.thumb.wait'));
   assert.ok(v.node(2).querySelector('.att.r2').classList.contains('s-purged'));
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
   arrive(new Blob(['x'], { type: 'image/png' }));
   await bytes;
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   assert.ok(v.node(1).querySelector('button.thumb img'));
   unmoved(v, [three]);
+});
+
+test('a picture and an avatar that failed to load come without a redraw once the hub is back', async t => {
+  const sha = 'a'.repeat(64);
+  let up = false, face = null;
+  const load = async (type = 'image/png') => { if (!up) throw e503(); return new Blob(['x'], { type }); };
+  const avatars = createAvatarCache({ api: { avatar: () => load() }, URL });
+  t.after(() => avatars.release());
+  const v = await view(t, {
+    messages: [msg(1, { attachments: [{ sha256: sha, name: 'shot.png', media_type: 'image/png', size: 10 }] }), msg(2)],
+    extra: { blob: () => load() }, shell: { avatars, avatarOf: () => face },
+  });
+  const settle = async () => { for (let i = 0; i < 8; i++) await turn(); };
+  const seen = () => [!!v.node(1).querySelector('button.thumb img'), v.list.querySelectorAll('.av.pic').length];
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  v.hub.hosted = { msg_1: [sha] }; // both images are first asked for here
+  face = 'b'.repeat(64);
+  await reload(v, TAG);
+  nearView(v, v.node(1).querySelector('.thumb.wait'));
+  await settle();
+  assert.deepEqual(seen(), [false, 0]);
+  nearView(v, v.node(1).querySelector('.att'));
+  up = true;
+  await reload(v, 'peers', TAG);
+  assert.deepEqual(seen(), [false, 0]);
+  t.mock.timers.tick(10000);
+  await settle();
+  assert.deepEqual(seen(), [true, 2]);
 });
 
 test('a kept R2 chip follows its deadline and its checksum', async t => {
@@ -768,4 +897,603 @@ test('the shell, the thread and the side panel share one detail', async t => {
     await v.say(arrival(msg(3)));
     assert.equal(calls.length, 2);
   } finally { offs.forEach(off => off()); }
+});
+
+// ---------- Replies that failed to send ----------
+
+const refused = (status, code) => Object.assign(new Error('try again'), { status, code, details: {} });
+
+// replies is the view with a hub that answers each send when the test says so.
+// open() mounts the thread again, as the router does on coming back.
+async function replies(t, opts = {}) {
+  const sends = [], toasts = [], mounted = new Set();
+  t.after(() => mounted.forEach(off => off())); // before view() takes the DOM away
+  const v = await view(t, {
+    ...opts,
+    extra: { send: body => new Promise((resolve, reject) => sends.push({ body, resolve, reject })), upload: async () => ({ sha256: 'f'.repeat(64) }), ...opts.extra },
+    shell: { toast: (msg, bad) => toasts.push([msg, !!bad]), ...opts.shell },
+  });
+  const drive = (root, off) => {
+    const ta = root.querySelector('textarea');
+    return {
+      root,
+      write(text) { ta.value = text; ta.fire('input'); },
+      send() { root.querySelector('.send').click(); },
+      attach(name) { const p = root.querySelectorAll('input').find(e => e.getAttribute('type') === 'file'); p.files = [{ name, size: 1, type: 'text/plain' }]; p.fire('change'); },
+      leave() { mounted.delete(off); off(); root.remove(); },
+      text: () => ta.value,
+      banner: () => { const b = root.querySelector('.cbanner'); return b.hidden ? '' : b.textContent; },
+      target: () => root.querySelector('.to').textContent,
+      prio: () => root.querySelector('.seg button.on').textContent,
+    };
+  };
+  const open = async (threadId = THREAD) => {
+    const root = new El('div');
+    v.main.append(root);
+    const off = mount(root, { ...v.ctx, threadId });
+    mounted.add(off);
+    await v.settled();
+    return drive(root, off);
+  };
+  const settle = async () => { for (let i = 0; i < 5; i++) await turn(); await v.settled(); };
+  return { v, sends, toasts, first: drive(v.root, v.off), open, settle };
+}
+
+for (const [what, err] of [['a 503', refused(503, 'unavailable')], ['a 429', refused(429, 'rate_limited')], ['a lost connection', refused(0, 'network')]]) {
+  test('a reply that failed with ' + what + ' is still there after leaving, and its retry is the same send', async t => {
+    const { v, sends, first, open, settle } = await replies(t);
+    v.node(1).querySelector('[data-focus="reply"]').click();
+    first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'hold').click();
+    first.write('Release notes drafted.');
+    first.send();
+    sends[0].reject(err);
+    await settle();
+    const said = first.banner();
+    assert.match(said, /try again/);
+    first.leave();
+    const back = await open();
+    assert.equal(back.text(), 'Release notes drafted.');
+    assert.equal(back.banner(), said);
+    assert.match(back.target(), /body 1/);
+    assert.equal(back.prio(), 'hold');
+    back.send();
+    assert.deepEqual(sends[1].body, sends[0].body);
+    sends[1].resolve({});
+    await settle();
+    assert.equal(back.text(), '');
+    back.leave();
+    assert.equal((await open()).text(), '');
+  });
+}
+
+test('a reply that fails after leaving says so, and is in the box on return', async t => {
+  const { sends, toasts, first, open, settle } = await replies(t);
+  first.write('Sent on the way out.');
+  first.send();
+  first.leave();
+  const inFlight = await open();
+  assert.equal(inFlight.text(), '', 'still in flight');
+  inFlight.leave();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0][0], /not sent.*unavailable: try again/i);
+  assert.equal(toasts[0][1], true);
+  const other = await open('thr_2');
+  assert.equal(other.text(), '', 'it belongs to its own thread');
+  other.leave();
+  const back = await open();
+  assert.equal(back.text(), 'Sent on the way out.');
+  assert.match(back.banner(), /unavailable/);
+  back.send();
+  assert.deepEqual(sends[1].body, sends[0].body);
+});
+
+test('a reply the hub refused after leaving comes back under a new key', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('To a gone peer.');
+  first.send();
+  first.leave();
+  sends[0].reject(refused(422, 'recipient_disabled'));
+  await settle();
+  const back = await open();
+  assert.equal(back.text(), 'To a gone peer.');
+  assert.match(back.banner(), /recipient_disabled/);
+  back.send();
+  assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+  assert.equal(sends[1].body.in_reply_to, sends[0].body.in_reply_to);
+});
+
+test('a reply that fails while the thread is open again goes into its empty box', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('Older reply.');
+  first.send();
+  first.leave();
+  const back = await open();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(back.text(), 'Older reply.');
+  assert.match(back.banner(), /unavailable/);
+  back.leave();
+  assert.equal((await open()).text(), 'Older reply.');
+});
+
+test('a failed reply waits behind a newer draft, and neither is lost', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('Older reply.');
+  first.send();
+  first.leave();
+  const busy = await open();
+  busy.write('Newer draft.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(busy.text(), 'Newer draft.');
+  assert.equal(busy.banner(), '');
+  busy.leave();
+  const back = await open();
+  assert.equal(back.text(), 'Newer draft.');
+  back.send();
+  assert.equal(sends[1].body.content.text, 'Newer draft.');
+  assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.text(), 'Older reply.', 'the box is free again');
+  back.send();
+  assert.deepEqual(sends[2].body, sends[0].body);
+});
+
+test('two replies that both fail after leaving both come back, oldest first', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.leave();
+  const second = await open();
+  second.write('Two.');
+  second.send();
+  second.leave();
+  for (const s of sends) s.reject(refused(503, 'unavailable'));
+  await settle();
+  for (const text of ['One.', 'Two.', '']) {
+    const back = await open();
+    assert.equal(back.text(), text);
+    back.write('');
+    back.leave();
+  }
+});
+
+test('text typed while a reply is in flight is a draft of its own, also after leaving', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  first.leave();
+  sends[0].resolve({});
+  await settle();
+  assert.equal((await open()).text(), 'Two.');
+});
+
+test('signing out forgets failed replies, also one that fails afterwards', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('Failed before.');
+  first.send();
+  first.leave();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  const second = await open();
+  second.write('Fails after.');
+  second.send();
+  second.leave();
+  forgetDrafts();
+  const next = await open();
+  assert.equal(next.text(), '');
+  sends[1].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(next.text(), '');
+  next.leave();
+  assert.equal((await open()).text(), '');
+});
+
+test('signing out forgets a reply that failed after leaving and was not looked at again', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('Failed before.');
+  first.send();
+  first.leave();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  forgetDrafts();
+  assert.equal((await open()).text(), '');
+});
+
+test('a failed reply waits while another is being sent, or a file is in the box', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.leave();
+  const back = await open();
+  back.write('Two.');
+  back.send();
+  back.write('');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(back.text(), '', 'the box of a reply in flight was filled');
+  back.attach('run.log');
+  await settle();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.text(), '', 'the failed reply took a file that is not its own');
+  back.leave();
+  assert.equal((await open()).text(), 'One.');
+});
+
+test('a reply that fails under other text is kept, and comes back after the next one', async t => {
+  const { sends, toasts, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'Two.');
+  assert.equal(first.banner(), '', 'the text in the box did not fail');
+  assert.match(toasts[0][0], /not sent.*unavailable: try again.*comes back after your next reply/i);
+  first.leave();
+  const back = await open();
+  assert.equal(back.text(), 'Two.');
+  back.send();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.text(), 'One.');
+  assert.match(back.banner(), /unavailable/);
+  back.send();
+  assert.deepEqual(sends[2].body, sends[0].body);
+});
+
+for (const file of [null, 'run.log']) {
+  test('a reply ' + (file ? 'with a file ' : '') + 'that fails after its box was emptied is back in it', async t => {
+    const { sends, toasts, first, settle } = await replies(t);
+    first.write('One.');
+    if (file) { first.attach(file); await settle(); }
+    first.send();
+    first.write('');
+    sends[0].reject(refused(503, 'unavailable'));
+    await settle();
+    assert.equal(first.text(), 'One.');
+    assert.match(first.banner(), /unavailable/);
+    assert.deepEqual(toasts, []);
+    first.send();
+    assert.deepEqual(sends[1].body, sends[0].body);
+  });
+}
+
+for (const [what, err] of [['a lost answer', refused(0, 'network')], ['a refusal', refused(422, 'recipient_disabled')]]) {
+  test('a reply that is back in its emptied box after ' + what + ' has its own target and priority', async t => {
+    const { v, sends, first, settle } = await replies(t);
+    const replyTo = n => v.node(n).querySelector('[data-focus="reply"]').click();
+    v.hub.peers[1].kind = 'grokbot';
+    v.store.invalidate('peers');
+    await settle();
+    replyTo(1);
+    first.write('For the first.');
+    first.send();
+    first.write('');
+    replyTo(2);
+    first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'hold').click();
+    sends[0].reject(err);
+    await settle();
+    assert.equal(first.text(), 'For the first.');
+    assert.match(first.target(), /body 1/);
+    assert.equal(first.prio(), 'wake_idle');
+    assert.match(first.root.querySelector('#r-quota').textContent, /Preselected/, 'the priority was not the operator\'s choice');
+    first.send();
+    assert.equal(sends[1].body.in_reply_to, 'msg_1');
+    assert.equal(sends[1].body.priority, 'wake_idle');
+    assert.equal(sends[1].body.idempotency_key === sends[0].body.idempotency_key, err.status === 0);
+  });
+}
+
+for (const [way, late] of [['after leaving', first => first.leave()], ['under other text', first => first.write('Newer.')]]) {
+  for (const [what, err] of [['a lost answer', refused(0, 'network')], ['a refusal', refused(422, 'recipient_disabled')]]) {
+    test('a reply that fails ' + way + ' with ' + what + ' comes back with its own target and priority', async t => {
+      const { v, sends, first, open, settle } = await replies(t);
+      v.node(1).querySelector('[data-focus="reply"]').click();
+      first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'wake_idle').click();
+      first.write('For the first.');
+      first.send();
+      late(first);
+      sends[0].reject(err);
+      await settle();
+      let back = first;
+      if (way === 'after leaving') back = await open();
+      else { back.write(''); back.leave(); back = await open(); }
+      assert.equal(back.text(), 'For the first.');
+      assert.match(back.target(), /body 1/);
+      assert.equal(back.prio(), 'wake_idle');
+      back.send();
+      assert.equal(sends[1].body.in_reply_to, 'msg_1');
+      assert.equal(sends[1].body.priority, 'wake_idle');
+      assert.equal(sends[1].body.idempotency_key === sends[0].body.idempotency_key, err.status === 0);
+    });
+  }
+}
+
+test('a target chosen while a reply is in flight does not take over its unchanged text when it fails', async t => {
+  const { v, sends, first, settle } = await replies(t);
+  const replyTo = n => v.node(n).querySelector('[data-focus="reply"]').click();
+  replyTo(1);
+  first.write('For the first.');
+  first.send();
+  replyTo(2);
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.match(first.target(), /body 1/);
+  first.send();
+  assert.deepEqual(sends[1].body, sends[0].body);
+  // With text added it is the operator's new draft, and so is its target.
+  replyTo(2);
+  first.write('For the first. And the second.');
+  sends[1].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.match(first.target(), /body 2/);
+});
+
+test('a reply that is back in its emptied box keeps the priority the operator chose for it', async t => {
+  const { sends, first, settle } = await replies(t);
+  const pick = p => first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === p).click();
+  pick('hold');
+  first.write('One.');
+  first.send();
+  first.write('');
+  pick('wake_idle');
+  sends[0].reject(refused(422, 'recipient_disabled'));
+  await settle();
+  assert.equal(first.prio(), 'hold');
+  first.write('One, edited.');
+  first.send();
+  assert.equal(sends[1].body.priority, 'hold');
+});
+
+test('a priority picked for newer text does not become the choice of the reply that waits', async t => {
+  const { v, sends, first, settle } = await replies(t);
+  v.hub.peers[1].kind = 'grokbot';
+  v.store.invalidate('peers');
+  await settle();
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'hold').click();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  first.send();
+  assert.equal(sends[1].body.priority, 'hold');
+  sends[1].resolve({});
+  await settle();
+  assert.equal(first.text(), 'One.');
+  assert.equal(first.prio(), 'wake_idle');
+  assert.match(first.root.querySelector('#r-quota').textContent, /Preselected/);
+});
+
+test('a reply that fails does not take a file added to its emptied box', async t => {
+  const { sends, first, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('');
+  first.attach('next.log');
+  await settle();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), '');
+  first.send();
+  assert.equal(sends[1].body.content.text, '');
+  sends[1].resolve({});
+  await settle();
+  assert.equal(first.text(), 'One.');
+});
+
+test('text added to a reply in flight stays with it when it fails', async t => {
+  const { sends, toasts, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('One. Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'One. Two.');
+  assert.match(first.banner(), /unavailable/);
+  assert.deepEqual(toasts, []);
+  first.write('');
+  first.leave();
+  assert.equal((await open()).text(), '', 'the first text came back as well');
+});
+
+test('files stay in the box with the text there when the reply they went out with fails', async t => {
+  const { sends, first, settle } = await replies(t);
+  first.write('One.');
+  first.attach('run.log');
+  await settle();
+  first.send();
+  first.write('Two.');
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(first.text(), 'Two.');
+  assert.match(first.banner(), /unavailable/);
+  assert.equal(first.root.querySelectorAll('.up-chip').length, 1);
+});
+
+test('text typed over a reply in flight is no retry of it', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('One.');
+  first.send();
+  first.write('Two.');
+  first.leave();
+  const back = await open();
+  back.write('One.');
+  back.send();
+  assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+});
+
+for (const late of [false, true]) {
+  test('a reply with files that fails ' + (late ? 'after' : 'before') + ' leaving keeps its text and asks for the files again', async t => {
+    const { sends, toasts, first, open, settle } = await replies(t);
+    first.write('The log is attached.');
+    first.attach('run.log');
+    await settle();
+    first.send();
+    assert.equal(sends[0].body.attachments.length, 1);
+    if (late) first.leave();
+    sends[0].reject(refused(503, 'unavailable'));
+    await settle();
+    if (late) assert.match(toasts[0][0], /files were not kept.*again/i); else first.leave();
+    const back = await open();
+    assert.equal(back.text(), 'The log is attached.');
+    assert.match(back.banner(), /unavailable.*files were not kept.*again/i);
+    // Another body than the first, so another key.
+    back.send();
+    assert.equal(sends[1].body.attachments, undefined);
+    assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+  });
+}
+
+test('the word about lost files stays with the text until it is sent, and is said once', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('The log is attached.');
+  first.attach('run.log');
+  await settle();
+  first.send();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  first.leave();
+  const seen = await open(), said = seen.banner();
+  seen.leave();
+  const again = async file => { const back = await open(); if (file) { back.attach(file); await settle(); } back.leave(); };
+  await again();
+  await again('run.log');
+  const back = await open();
+  assert.equal(back.text(), 'The log is attached.');
+  assert.equal(back.banner(), said);
+  assert.equal(said.match(/not kept/g).length, 1);
+  back.send();
+  sends[1].resolve({});
+  await settle();
+  assert.equal(back.banner(), '');
+  back.leave();
+  assert.equal((await open()).banner(), '');
+});
+
+test('a reply of files only that failed says on return that they must be attached again', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.attach('run.log');
+  await settle();
+  first.send();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  first.leave();
+  const back = await open();
+  assert.equal(back.text(), '');
+  assert.match(back.banner(), /files were not kept.*again/i);
+  back.leave();
+  assert.equal((await open()).banner(), '');
+});
+
+// ---------- A thread longer than the page loads ----------
+
+// Hub lines: the smallest nodes there are, since this draws ten thousand.
+const line = n => ({ message_id: 'msg_' + n, thread_id: THREAD, sender: 'hub', recipients: [ME], kind: 'message', priority: 'hold', created_at: at(n), content: { text: 'line ' + n } });
+const lines = n => Array.from({ length: n }, (_, i) => line(i + 1));
+const cutNote = v => { const last = v.list.lastElementChild; return last.className === 'empty cut' ? last.textContent : ''; };
+
+test('a thread cut at 10,000 messages says so, with the way to read on, and does not reply to an old message', async t => {
+  const v = await live(t, { messages: [msg(1), ...lines(10050).slice(1)] });
+  const last = v.list.lastElementChild;
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /^Newer messages are not loaded.*first 10,000 of 10,050 messages\./);
+  assert.match(cutNote(v), /vecnet thread thr_1 --after msg_10000$/);
+  assert.equal(v.root.querySelector('.to').hidden, true, 'an old message was picked to reply to');
+  // Live messages past the cut are counted, and cost no history request.
+  v.hub.messages.push(line(10051));
+  await v.say(arrival(line(10051)));
+  assert.deepEqual(v.costs().messages, []);
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /10,000 of 10,051/);
+  assert.equal(v.list.lastElementChild, last);
+  assert.equal(last.moves, 0);
+});
+
+test('a thread that grows past 10,000 messages while open is cut there, as a reload would show it', async t => {
+  const v = await live(t, { messages: lines(9999), sleep: turn });
+  assert.equal(cutNote(v), '');
+  v.hub.messages.push(line(10000));
+  await v.say(arrival(line(10000)));
+  assert.equal(v.list.children.length, 10000);
+  assert.equal(cutNote(v), '', 'every message is on the page');
+  // One the operator gets no event for: the next receipt's matrix is cut, and
+  // the detail with the total has not been read again.
+  v.hub.messages.push(silent(10001));
+  await v.say(on('receipt'));
+  assert.match(cutNote(v), /only the first 10,000 messages\./);
+  v.hub.messages.push(line(10002));
+  await v.say(arrival(line(10002)));
+  assert.equal(v.list.children.length, 10001);
+  assert.match(cutNote(v), /10,000 of 10,002 messages/);
+});
+
+test('unsent tells of text, a file, a reply in flight and a kept one, not of a sent reply', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  assert.equal(unsent(), false);
+  first.write('  ');
+  assert.equal(unsent(), false, 'blank text is not a reply');
+  first.write('a reply');
+  assert.equal(unsent(), true);
+  first.leave();
+  assert.equal(unsent(), true, 'the kept draft');
+  const back = await open();
+  assert.equal(back.text(), 'a reply');
+  back.send();
+  back.leave();
+  assert.equal(unsent(), true, 'in flight after the view closed');
+  sends[0].resolve({ message_id: 'msg_9' });
+  await settle();
+  assert.equal(unsent(), false);
+  const late = await open();
+  late.write('another');
+  late.send();
+  late.leave();
+  sends[1].reject(refused(503, 'unavailable'));
+  await settle();
+  assert.equal(unsent(), true, 'the refused reply waits for its thread');
+  forgetDrafts();
+  assert.equal(unsent(), false);
+  const file = await open();
+  file.attach('a.txt');
+  assert.equal(unsent(), true, 'a file');
+  file.leave();
+  assert.equal(unsent(), false, 'a file is not kept');
+});
+
+test('unsent tells of a restored reply, of one in a second thread, and of each of two sends', async t => {
+  const { sends, first, open, settle } = await replies(t);
+  first.write('one');
+  first.leave();
+  let v = await open();
+  assert.equal(unsent(), true, 'restored, untouched');
+  v.write('');
+  v.attach('a.txt');
+  await settle();
+  v.send();
+  sends[0].reject(refused(503, 'unavailable'));
+  await settle();
+  v.leave();
+  assert.equal(unsent(), false, 'only the error of a file is kept');
+
+  v = await open('thr_2');
+  v.write('two');
+  v.leave();
+  assert.equal(unsent(), true, 'the reply in the second thread');
+  v = await open('thr_2');
+  v.send();
+  v.leave();
+  v = await open();
+  v.write('three');
+  v.send();
+  v.leave();
+  sends[2].resolve({});
+  await settle();
+  assert.equal(unsent(), true, 'the other is still in flight');
 });

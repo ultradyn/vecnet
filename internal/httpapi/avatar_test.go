@@ -1,27 +1,32 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/avatar"
 	"github.com/XertroV/vecnet/internal/egress"
+	"github.com/XertroV/vecnet/internal/httpapi"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -259,6 +264,373 @@ func TestAvatarOversizeBody(t *testing.T) {
 	}
 }
 
+// Security: the hub gives a JSON body's place back before it fetches the URL, so
+// one that could be as large as an image would be memory without a limit.
+func TestAvatarJSONBodyLimit(t *testing.T) {
+	env := testhub.Start(t)
+	_, sec := env.NewPeer("session", "A")
+	hits := countFetches(env, http.StatusOK, testPNG(t, 8, 8, color.White))
+	body := func(size int) string {
+		const head, tail = `{"url": "https://example.com/`, `"}`
+		return head + strings.Repeat("a", size-len(head)-len(tail)) + tail
+	}
+	for _, path := range []string{"/v1/peers/me/avatar", "/v1/admin/peers/" + env.OperatorPeer + "/avatar"} {
+		secret := sec
+		if strings.Contains(path, "/admin/") {
+			secret = env.OperatorSecret
+		}
+		for _, size := range []int{httpapi.MaxBodyBytes + 1, avatar.MaxBytes, avatar.MaxBytes + 1} {
+			for form, r := range map[string]io.Reader{"declared": strings.NewReader(body(size)), "streamed": onlyReader{strings.NewReader(body(size))}} {
+				resp, raw := putAvatar(t, env, secret, path, "application/json; charset=utf-8", r)
+				e := mustErr(t, resp, raw, http.StatusRequestEntityTooLarge, "payload_too_large")
+				if e.Error.Details["limit"] != float64(httpapi.MaxBodyBytes) {
+					t.Errorf("%s, %d bytes %s: limit = %v, want %d", path, size, form, e.Error.Details["limit"], httpapi.MaxBodyBytes)
+				}
+			}
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("%d URLs of refused bodies were fetched", n)
+	}
+	for _, size := range []int{60, httpapi.MaxBodyBytes} {
+		if resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", "application/json", strings.NewReader(body(size))); resp.StatusCode != http.StatusOK {
+			t.Errorf("a JSON body of %d bytes = %d %s, want 200", size, resp.StatusCode, raw)
+		}
+	}
+
+	// An image may still take all of its 2 MiB, whatever its type is called.
+	img := append(testPNG(t, 8, 8, color.Black), make([]byte, avatar.MaxBytes)...)[:avatar.MaxBytes]
+	for _, ctype := range []string{"image/png", "application/octet-stream", ""} {
+		if resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", ctype, bytes.NewReader(img)); resp.StatusCode != http.StatusOK {
+			t.Errorf("a 2 MiB image as %q = %d %s, want 200", ctype, resp.StatusCode, raw)
+		}
+	}
+	resp, raw := putAvatar(t, env, sec, "/v1/peers/me/avatar", "multipart/form-data; boundary=x", bytes.NewReader(make([]byte, avatar.MaxBytes)))
+	mustErr(t, resp, raw, http.StatusUnsupportedMediaType, "unsupported_media_type") // read, and no image
+}
+
+// heldAvatars are uploads that take every place the hub has for an image and do
+// not finish by themselves.
+type heldAvatars struct {
+	pipes  []*io.PipeWriter
+	last   []byte
+	status chan int
+}
+
+func holdAvatarBodies(t *testing.T, env *testhub.Env) *heldAvatars {
+	t.Helper()
+	return startAvatarBodies(t, env, hub.MaxAvatarImagesPerCaller, avatarPeers(env, hub.MaxAvatarImages/hub.MaxAvatarImagesPerCaller)...)
+}
+
+// avatarPeers adds n peers to env's hub and returns their secrets.
+func avatarPeers(env *testhub.Env, n int) (secrets []string) {
+	for i := range n {
+		_, secret := env.NewPeer("session", fmt.Sprintf("Uploader %d", i))
+		secrets = append(secrets, secret)
+	}
+	return secrets
+}
+
+// startAvatarBodies starts each uploads for every secret, which stay short of
+// their last byte.
+func startAvatarBodies(t *testing.T, env *testhub.Env, each int, secrets ...string) *heldAvatars {
+	t.Helper()
+	img := testPNG(t, 8, 8, color.White)
+	h := &heldAvatars{last: img[len(img)-1:], status: make(chan int, each*len(secrets))}
+	for _, secret := range secrets {
+		for range each {
+			pr, pw := io.Pipe()
+			h.pipes = append(h.pipes, pw)
+			t.Cleanup(func() { pw.CloseWithError(io.ErrClosedPipe) })
+			go func() { h.status <- avatarStatus(env, secret, "image/png", pr) }()
+			pw.Write(img[:len(img)-1]) // fails if the hub has cut it off already; its status tells
+		}
+	}
+	return h
+}
+
+func (h *heldAvatars) finish() {
+	for _, pw := range h.pipes {
+		pw.Write(h.last)
+		pw.Close()
+	}
+}
+
+// want fails the test for every upload that did not end in status.
+func (h *heldAvatars) want(t *testing.T, status int) {
+	t.Helper()
+	for range h.pipes {
+		if code := <-h.status; code != status {
+			t.Errorf("a held upload = %d, want %d", code, status)
+		}
+	}
+}
+
+// avatarStatus is putAvatar for a goroutine; 0 is no answer.
+func avatarStatus(env *testhub.Env, secret, ctype string, body io.Reader) int {
+	req, err := http.NewRequest(http.MethodPut, env.URL+"/v1/peers/me/avatar", body)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", ctype)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// avatarHubs are two hubs that share the process's places for images: patient
+// waits a minute for one and quick 20 ms.
+func avatarHubs(t *testing.T) (patient, quick *testhub.Env) {
+	t.Helper()
+	patient, quick = testhub.Start(t), testhub.Start(t)
+	patient.Hub.AvatarWait, quick.Hub.AvatarWait = time.Minute, 20*time.Millisecond
+	return patient, quick
+}
+
+// waitAvatarBusy uploads to quick until no place is free and checks the answer.
+func waitAvatarBusy(t *testing.T, quick *testhub.Env, secret string) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		resp, body := putAvatar(t, quick, secret, "/v1/peers/me/avatar", "", strings.NewReader("no image"))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			mustAvatarBusy(t, resp, body)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("an upload with every place taken = %d %s; want 429", resp.StatusCode, body)
+		}
+	}
+}
+
+func mustAvatarBusy(t *testing.T, resp *http.Response, body []byte) {
+	t.Helper()
+	e := mustErr(t, resp, body, http.StatusTooManyRequests, "avatar_busy")
+	secs, _ := e.Error.Details["retry_after_seconds"].(float64)
+	if secs < 1 || resp.Header.Get("Retry-After") != strconv.Itoa(int(secs)) {
+		t.Fatalf("Retry-After = %q, details %v; want the same whole seconds in both", resp.Header.Get("Retry-After"), e.Error.Details)
+	}
+}
+
+// Security: the hub holds only so many upload bodies at once, or slow uploads
+// of 2 MiB each could use up its memory.
+func TestAvatarBodiesHeldAtOnce(t *testing.T) {
+	patient, quick := avatarHubs(t)
+	_, waiterSec := patient.NewPeer("session", "B")
+	_, quickSec := quick.NewPeer("session", "C")
+	hits := countFetches(quick, http.StatusOK, testPNG(t, 8, 8, color.Black))
+
+	held := holdAvatarBodies(t, patient)
+	waitAvatarBusy(t, quick, quickSec)
+	resp, body := putAvatar(t, quick, quick.OperatorSecret, "/v1/admin/peers/"+quick.OperatorPeer+"/avatar", "image/png", strings.NewReader("no image"))
+	mustAvatarBusy(t, resp, body)
+	resp, body = quick.Do(quickSec, http.MethodPut, "/v1/peers/me/avatar", map[string]string{"url": "https://example.com/a.png"})
+	mustAvatarBusy(t, resp, body)
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub fetched %d images it had no place for", n)
+	}
+	// Nothing else needs a place.
+	if resp, body := quick.Do(quickSec, http.MethodDelete, "/v1/peers/me/avatar", nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("clear with every place taken = %d %s", resp.StatusCode, body)
+	}
+
+	waited := make(chan int, 1)
+	white := testPNG(t, 8, 8, color.White)
+	go func() { waited <- avatarStatus(patient, waiterSec, "image/png", bytes.NewReader(white)) }()
+	held.finish()
+	held.want(t, http.StatusOK)
+	if code := <-waited; code != http.StatusOK {
+		t.Errorf("an upload that waited for a place = %d, want 200", code)
+	}
+}
+
+// Security: one caller's unfinished uploads must not keep everybody else from
+// setting an avatar.
+func TestAvatarPlacesPerCaller(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	_, bSec := env.NewPeer("session", "B")
+	env.Hub.AvatarWait = time.Minute
+	quick := env.CloneDB(t) // the same callers, with little patience
+	quick.Hub.AvatarWait = 20 * time.Millisecond
+
+	white, black := testPNG(t, 8, 8, color.White), testPNG(t, 8, 8, color.Black)
+	held := map[string]*heldAvatars{}
+	for _, secret := range []string{aSec, env.OperatorSecret} {
+		held[secret] = startAvatarBodies(t, env, 24, secret)
+		waitAvatarBusy(t, quick, secret)
+		setAvatarOK(t, env, bSec, "/v1/peers/me/avatar", white)
+		setAvatarOK(t, env, bSec, "/v1/peers/me/avatar", black)
+		if secret == aSec {
+			setAvatarOK(t, env, env.OperatorSecret, "/v1/peers/me/avatar", white)
+			setAvatarOK(t, env, env.OperatorSecret, "/v1/admin/peers/"+env.OperatorPeer+"/avatar", black)
+		}
+	}
+	// The operator's two routes count as one caller, for an upload and a URL.
+	hits := countFetches(quick, http.StatusOK, white)
+	resp, body := putAvatar(t, quick, env.OperatorSecret, "/v1/admin/peers/"+a+"/avatar", "image/png", bytes.NewReader(white))
+	mustAvatarBusy(t, resp, body)
+	resp, body = quick.Do(env.OperatorSecret, http.MethodPut, "/v1/admin/peers/"+a+"/avatar", map[string]string{"url": "https://example.com/a.png"})
+	mustAvatarBusy(t, resp, body)
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub fetched %d images for a caller that has its places taken", n)
+	}
+	// The rest of a caller's uploads get their turns.
+	for _, h := range held {
+		h.finish()
+		h.want(t, http.StatusOK)
+	}
+}
+
+// panicReader panics when it is read.
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) { panic("test: the body panics") }
+
+// net/http goes on after a handler's panic, so a place it left taken would be
+// lost until the hub restarts.
+func TestAvatarPanicGivesPlaceBack(t *testing.T) {
+	env := testhub.Start(t)
+	_, sec := env.NewPeer("session", "A")
+	env.Hub.AvatarClient = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { panic("test: the fetch panics") })}
+	var deps httpapi.Deps
+	env.Configure(func(d *httpapi.Deps) { deps = *d })
+	h := httpapi.New(deps)
+	for name, c := range map[string]struct {
+		ctype string
+		body  func() io.Reader
+	}{
+		"image body": {"image/png", func() io.Reader { return panicReader{} }},
+		"JSON body":  {"application/json", func() io.Reader { return panicReader{} }},
+		"fetch":      {"application/json", func() io.Reader { return strings.NewReader(`{"url": "https://example.com/a.png"}`) }},
+	} {
+		for i := range hub.MaxAvatarImages + 1 {
+			req := httptest.NewRequest(http.MethodPut, "/v1/peers/me/avatar", c.body())
+			req.Header.Set("Content-Type", c.ctype)
+			req.Header.Set("Authorization", "Bearer "+sec)
+			rec := httptest.NewRecorder()
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				h.ServeHTTP(rec, req)
+			}()
+			if panicked == nil {
+				t.Fatalf("%s, request %d = %d %s; want it to find a place and panic", name, i+1, rec.Code, rec.Body)
+			}
+		}
+	}
+	setAvatarOK(t, env, sec, "/v1/peers/me/avatar", testPNG(t, 8, 8, color.White))
+}
+
+// A client that sends all of a large body before it reads still learns why its
+// upload was refused.
+func TestAvatarRefusalAnswersWholeBody(t *testing.T) {
+	patient, quick := avatarHubs(t)
+	_, quickSec := quick.NewPeer("session", "B")
+	holdAvatarBodies(t, patient)
+	waitAvatarBusy(t, quick, quickSec)
+	resp, body := putWholeBody(t, quick, quickSec, "image/png", avatar.MaxBytes)
+	mustAvatarBusy(t, resp, body)
+	// A declared size needs no place to be refused.
+	resp, body = putWholeBody(t, quick, quickSec, "application/json", avatar.MaxBytes)
+	mustErr(t, resp, body, http.StatusRequestEntityTooLarge, "payload_too_large")
+}
+
+// putWholeBody uploads size zero bytes over a link of about 3 MB/s and reads
+// the answer only then.
+func putWholeBody(t *testing.T, env *testhub.Env, secret, ctype string, size int) (*http.Response, []byte) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(env.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	// Small buffers, so that the body does not fit in them.
+	_ = conn.(*net.TCPConn).SetWriteBuffer(32 << 10)
+	if _, err := fmt.Fprintf(conn, "PUT /v1/peers/me/avatar HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", secret, ctype, size); err != nil {
+		t.Fatal(err)
+	}
+	for range size >> 16 {
+		if _, err := conn.Write(make([]byte, 1<<16)); err != nil {
+			t.Fatalf("the hub cut the body off: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, body
+}
+
+// A sender that stalls keeps its place only until the server's ReadTimeout.
+func TestAvatarStalledBodyGivesPlaceBack(t *testing.T) {
+	env := testhub.StartWithServer(t, nil, func(srv *http.Server) {
+		httpapi.ConfigureServer(srv)
+		srv.ReadTimeout = time.Second
+	})
+	other := testhub.Start(t)
+	other.Hub.AvatarWait = time.Minute
+	_, otherSec := other.NewPeer("session", "B")
+	held := holdAvatarBodies(t, env)
+	for range held.pipes {
+		if code := <-held.status; code == http.StatusOK {
+			t.Error("an upload that never ended was accepted")
+		}
+	}
+	setAvatarOK(t, other, otherSec, "/v1/peers/me/avatar", testPNG(t, 8, 8, color.White))
+}
+
+// Security: an image the hub fetches takes as much memory as an uploaded one,
+// and a slow server can keep it for the whole fetch.
+func TestAvatarFetchesHeldAtOnce(t *testing.T) {
+	patient, quick := avatarHubs(t)
+	_, quickSec := quick.NewPeer("session", "B")
+	img := testPNG(t, 8, 8, color.White)
+	answer := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(finish) // a failure here must not hang the hub's shutdown
+	var fetching atomic.Int32
+	patient.Hub.AvatarClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		fetching.Add(1)
+		<-answer
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: int64(len(img)),
+			Body: io.NopCloser(bytes.NewReader(img)), Request: r}, nil
+	})}
+	const sets = hub.MaxAvatarImages + 2
+	status := make(chan int, sets)
+	for _, sec := range avatarPeers(patient, sets) {
+		go func() {
+			status <- avatarStatus(patient, sec, "application/json", strings.NewReader(`{"url": "https://example.com/a.png"}`))
+		}()
+	}
+	waitAvatarBusy(t, quick, quickSec)
+	for deadline := time.Now().Add(30 * time.Second); fetching.Load() < hub.MaxAvatarImages; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d fetches run, want %d", fetching.Load(), hub.MaxAvatarImages)
+		}
+	}
+	waitAvatarBusy(t, quick, quickSec)
+	if n := fetching.Load(); n != hub.MaxAvatarImages {
+		t.Errorf("%d fetches run at once, want %d", n, hub.MaxAvatarImages)
+	}
+	finish()
+	for range sets {
+		if code := <-status; code != http.StatusOK {
+			t.Errorf("a fetched avatar = %d, want 200", code)
+		}
+	}
+}
+
 // pngBomb is a PNG declaring w×h in a file of a few dozen bytes.
 func pngBomb(w, h uint32) []byte {
 	chunk := func(typ string, data []byte) []byte {
@@ -287,6 +659,27 @@ func TestAvatarPixelBomb(t *testing.T) {
 	e := mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_image")
 	if e.Error.Details["reason"] != "too_many_pixels" || e.Error.Details["max_pixels"] != float64(avatar.MaxPixels) {
 		t.Fatalf("details = %v", e.Error.Details)
+	}
+	if got := directoryAvatar(t, env, aSec, a); got != "" {
+		t.Fatalf("refused image was stored: %s", got)
+	}
+}
+
+// Security: an image within the pixel cap that would take too much memory to
+// decode is refused from its header, and the answer names that limit.
+func TestAvatarDecodeBudget(t *testing.T) {
+	env := testhub.Start(t)
+	a, aSec := env.NewPeer("session", "A")
+	bomb := []byte{0xff, 0xd8, // a progressive JPEG of 3000x3000, no picture data
+		0xff, 0xc2, 0, 17, 8, 3000 >> 8, 3000 & 0xff, 3000 >> 8, 3000 & 0xff, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+		0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 0, 0}
+	resp, body := putAvatar(t, env, aSec, "/v1/peers/me/avatar", "image/jpeg", bytes.NewReader(bomb))
+	e := mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_image")
+	if e.Error.Details["reason"] != "too_many_pixels" || e.Error.Details["max_decoded_bytes"] != float64(avatar.MaxDecodedBytes) {
+		t.Fatalf("details = %v", e.Error.Details)
+	}
+	if !strings.Contains(e.Error.Message, "64 MiB") {
+		t.Fatalf("message %q does not name the limit", e.Error.Message)
 	}
 	if got := directoryAvatar(t, env, aSec, a); got != "" {
 		t.Fatalf("refused image was stored: %s", got)
@@ -579,4 +972,150 @@ func TestAvatarRateLimit(t *testing.T) {
 
 	env.Now.Advance(time.Hour)
 	setAvatarOK(t, env, aSec, "/v1/peers/me/avatar", green)
+}
+
+// roundTrip is an http.RoundTripper that answers without a network.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// countFetches makes every avatar fetch of env's hub answer status and body,
+// and counts them.
+func countFetches(env *testhub.Env, status int, body []byte) *atomic.Int32 {
+	var n atomic.Int32
+	env.Hub.AvatarClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		n.Add(1)
+		return &http.Response{StatusCode: status, Header: http.Header{}, ContentLength: int64(len(body)),
+			Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
+	})}
+	return &n
+}
+
+// Security: only the default https port will do, so an avatar URL is no probe
+// of a host's other ports, for the peer's form and the operator's alike.
+func TestAvatarURLRefusesOtherPorts(t *testing.T) {
+	env := testhub.StartWith(t, func(c *hub.Config) { c.AllowPrivateEgress = false })
+	a, aSec := env.NewPeer("session", "A")
+	hits := countFetches(env, http.StatusOK, testPNG(t, 8, 8, color.White))
+	forms := map[string]string{"/v1/peers/me/avatar": aSec, "/v1/admin/peers/" + a + "/avatar": env.OperatorSecret}
+	for path, secret := range forms {
+		for _, port := range []string{"22", "80", "8443", "44", "4430", "65535"} {
+			resp, body := env.Do(secret, http.MethodPut, path, map[string]string{"url": "https://example.com:" + port + "/a.png"})
+			e := mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_url")
+			if e.Error.Details["field"] != "url" || !strings.Contains(e.Error.Message, "443") || !strings.Contains(e.Error.Details["reason"].(string), "port") {
+				t.Fatalf("PUT %s port %s: %s; want a refusal that names the port rule", path, port, body)
+			}
+			if strings.Contains(string(body), "example.com") {
+				t.Fatalf("error quotes the URL: %s", body)
+			}
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the hub sent %d requests to refused ports", n)
+	}
+	for path, secret := range forms {
+		for _, u := range []string{"https://example.com/a.png", "https://example.com:443/a.png"} {
+			if resp, body := env.Do(secret, http.MethodPut, path, map[string]string{"url": u}); resp.StatusCode != http.StatusOK {
+				t.Fatalf("PUT %s %s = %d; %s", path, u, resp.StatusCode, body)
+			}
+		}
+	}
+}
+
+// Security: every fetch a peer asks for counts, whatever comes of it, so the
+// hub cannot be made to send requests without end.
+func TestAvatarURLFetchLimit(t *testing.T) {
+	env := testhub.Start(t)
+	prn, prnSec := env.NewPrincipal("host")
+	a, token, err := env.Hub.AddPeer(context.Background(), "session", "A", prn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, aSec, err := env.Hub.Auth.Enrol(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bSec := env.NewPeer("session", "B")
+	hits := countFetches(env, http.StatusNotFound, nil)
+	set := func(secret, path, u string) (*http.Response, []byte) {
+		return env.Do(secret, http.MethodPut, path, map[string]string{"url": u})
+	}
+	const me, u = "/v1/peers/me/avatar", "https://example.com/a.png"
+
+	resp, body := set(aSec, me, "https://user:pw@example.com/a.png") // never sent, so not counted
+	mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_url")
+	for i := range 30 {
+		if i == 1 {
+			env.Now.Advance(time.Minute)
+		}
+		secret, path := aSec, me
+		if i%2 == 1 { // the peer's count, whoever acts for it
+			secret, path = prnSec, me+"?as="+a
+		}
+		resp, body := set(secret, path, u)
+		mustErr(t, resp, body, http.StatusUnprocessableEntity, "fetch_failed")
+	}
+	for range 3 {
+		resp, body := set(aSec, me, u)
+		e := mustErr(t, resp, body, http.StatusTooManyRequests, "rate_limited")
+		if e.Error.Details["limit"] != "avatar_url_fetches_per_hour" || e.Error.Details["max"] != float64(30) {
+			t.Fatalf("details = %v", e.Error.Details)
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "3540" || e.Error.Details["retry_after_seconds"] != float64(3540) {
+			t.Fatalf("Retry-After = %q, details %v; want 3540 (the first try, a minute old, ages out first)", ra, e.Error.Details)
+		}
+	}
+	if n := hits.Load(); n != 30 {
+		t.Fatalf("%d requests went out, want 30", n)
+	}
+
+	// Uploads, other peers and the operator are not held up.
+	setAvatarOK(t, env, aSec, me, testPNG(t, 8, 8, color.White))
+	for path, secret := range map[string]string{me: bSec, "/v1/admin/peers/" + a + "/avatar": env.OperatorSecret, me + "?": env.OperatorSecret} {
+		resp, body := set(secret, path, u)
+		mustErr(t, resp, body, http.StatusUnprocessableEntity, "fetch_failed")
+	}
+
+	env.Now.Advance(59 * time.Minute) // the first try is an hour old: room for one
+	resp, body = set(aSec, me, u)
+	mustErr(t, resp, body, http.StatusUnprocessableEntity, "fetch_failed")
+	resp, body = set(aSec, me, u)
+	mustErr(t, resp, body, http.StatusTooManyRequests, "rate_limited")
+}
+
+// A fetch that ends in no change counts too, and a peer out of changes is told
+// so without a fetch.
+func TestAvatarURLFetchLimitAndChanges(t *testing.T) {
+	env := testhub.StartWith(t, func(c *hub.Config) { c.AvatarChangesPerHour = 1 })
+	_, aSec := env.NewPeer("session", "A")
+	hits := countFetches(env, http.StatusOK, testPNG(t, 8, 8, color.White))
+	put := func() (*http.Response, []byte) {
+		return env.Do(aSec, http.MethodPut, "/v1/peers/me/avatar", map[string]string{"url": "https://example.com/a.png"})
+	}
+	if resp, body := put(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT url = %d; %s", resp.StatusCode, body)
+	}
+	for range 40 {
+		resp, body := put()
+		if e := mustErr(t, resp, body, http.StatusTooManyRequests, "rate_limited"); e.Error.Details["limit"] != "avatar_changes_per_hour" {
+			t.Fatalf("details = %v", e.Error.Details)
+		}
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("%d requests went out, want 1", n)
+	}
+
+	env.Hub.Cfg.AvatarChangesPerHour = 10
+	for range 29 { // the same image: no change
+		if resp, body := put(); resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT url = %d; %s", resp.StatusCode, body)
+		}
+	}
+	resp, body := put()
+	if e := mustErr(t, resp, body, http.StatusTooManyRequests, "rate_limited"); e.Error.Details["limit"] != "avatar_url_fetches_per_hour" {
+		t.Fatalf("details = %v", e.Error.Details)
+	}
+	if n := hits.Load(); n != 30 {
+		t.Fatalf("%d requests went out, want 30", n)
+	}
 }
