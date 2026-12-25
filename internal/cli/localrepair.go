@@ -369,6 +369,8 @@ type localHookFile struct {
 	own      bool // some project records this CLI's version
 	older    bool // some project records an older release
 	outdated bool // every project records an older release
+	// keeper is the recorded version that stops an automatic repair, or empty.
+	keeper string
 }
 
 // keeps reports that an automatic repair must leave the file with content raw.
@@ -390,7 +392,9 @@ func localHookFiles(projects []localProject) map[string]localHookFile {
 		file := localHookFile{outdated: true}
 		for _, art := range presentHookRows(path, arts) {
 			older := selfupdate.Newer(localSoftwareVersion(), art.Version)
-			file.kept = file.kept || !localBuildReplaceable(art.Version)
+			if !localBuildReplaceable(art.Version) && !file.kept {
+				file.kept, file.keeper = true, art.Version
+			}
 			file.own = file.own || art.Version == localSoftwareVersion()
 			file.older = file.older || older
 			file.outdated = file.outdated && older
@@ -580,11 +584,11 @@ func (a *app) dropLocalProjects(roots []string) error {
 
 // repairRegisteredProjects returns the projects that are missing apart from the
 // failures. An automatic pass leaves artifacts of a build it may not replace,
-// and their project records, exactly as they are.
-func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]localRepairDeferred, error) {
+// and their project records, exactly as they are, and describes them in kept.
+func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferred []localRepairDeferred, kept []string, err error) {
 	projects, err := a.localProjects()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	temporary := localTemporary()
 	files := localHookFiles(projects)
@@ -593,9 +597,16 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 	}
 	installed := map[string]string{}
 	reported := map[string]bool{} // hook files whose failure names the command that fixes them
+	named := map[string]bool{}
+	keep := func(art localArtifact, version string) {
+		if !named[art.Path] {
+			named[art.Path] = true
+			art.Version = version
+			kept = append(kept, keptLocalArtifact(art))
+		}
+	}
 	var failures []error
 	var gone []string
-	var deferred []localRepairDeferred
 	for _, p := range projects {
 		st, e := os.Stat(p.Root)
 		missing := errors.Is(e, os.ErrNotExist)
@@ -609,9 +620,20 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 				continue
 			}
 			if _, err := a.finishLocalProjectRepair(p.Root, nil, "ready", "", nil); err != nil {
-				return deferred, err
+				return deferred, kept, err
 			}
 			continue
+		}
+		for _, art := range p.Artifacts {
+			// Only what an explicit repair would move. A temporary copy leaves all
+			// hooks alone, which the report says already.
+			switch {
+			case !leave(art):
+			case art.Kind == "codex-hooks" && temporary == "" && hasLocalHooks(art.Path):
+				keep(art, files[art.Path].keeper)
+			case art.Kind == "launcher-profile" && !missing:
+				keep(art, art.Version)
+			}
 		}
 		const missingProject = "project is missing; restore it, or run `vecnet projects forget` with its path"
 		if !slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool { return !leave(art) }) {
@@ -634,7 +656,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		} else {
 			for _, art := range p.Artifacts {
 				if a.ctx.Err() != nil {
-					return deferred, a.ctx.Err()
+					return deferred, kept, a.ctx.Err()
 				}
 				if leave(art) {
 					completed[art.Path] = localArtifactRepair{Before: art, After: art}
@@ -647,9 +669,12 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 					done, e := worker.repairLauncherArtifactFor(p.Root, art, automatic)
 					if e != nil && e != errLauncherKept {
 						status, why = "pending", e.Error()
-					} else {
-						completed[art.Path] = localArtifactRepair{Before: art, After: done}
+						continue
 					}
+					if e == errLauncherKept {
+						keep(art, art.Version)
+					}
+					completed[art.Path] = localArtifactRepair{Before: art, After: done}
 					continue
 				}
 				if art.Kind != "codex-hooks" {
@@ -659,6 +684,9 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 				}
 				done, e := a.repairLocalHooks(p.Root, art, files[art.Path], automatic)
 				if e == errHooksKept {
+					if temporary == "" && !localBuildReplaceable(done.Version) {
+						keep(done, done.Version)
+					}
 					completed[art.Path] = localArtifactRepair{Before: done, After: done}
 					continue
 				}
@@ -678,7 +706,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		}
 		why, err = a.finishLocalProjectRepair(p.Root, completed, status, why, runtimeErr)
 		if err != nil {
-			return deferred, err
+			return deferred, kept, err
 		}
 		if missing {
 			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
@@ -690,7 +718,10 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 	// one, outlive those projects.
 	for _, orphan := range orphanedLocalHooks(projects) {
 		art := orphan.Artifacts[0]
-		if automatic && (temporary != "" || !files[art.Path].outdated) {
+		if file := files[art.Path]; automatic && (temporary != "" || !file.outdated) {
+			if temporary == "" && !file.kept && !file.own {
+				keep(art, "legacy") // the record that names no version stopped it
+			}
 			continue
 		}
 		done, e := a.repairLocalHooks(orphan.Root, art, files[art.Path], automatic)
@@ -705,7 +736,27 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) ([]loca
 		failures = append(failures, a.claimLocalHooks(path, hash, projects))
 	}
 	failures = append(failures, brokenLocalHooks(projects, reported))
-	return deferred, errors.Join(append(failures, a.dropLocalProjects(gone))...)
+	return deferred, kept, errors.Join(append(failures, a.dropLocalProjects(gone))...)
+}
+
+// keptLocalArtifact names an artifact and the build that it belongs to.
+func keptLocalArtifact(art localArtifact) string {
+	kind, build := "launcher", art.Version
+	if art.Kind == "codex-hooks" {
+		kind = "hooks"
+	}
+	switch build {
+	case "legacy":
+		build = "no recorded version"
+	case localSoftwareVersion():
+		build = "another build of " + build
+	}
+	return kind + " " + art.Path + " (" + build + ")"
+}
+
+func hasLocalHooks(path string) bool {
+	raw, err := readLocalHooks(path)
+	return err == nil && hasOwnedCodexHooks(raw, localBinary())
 }
 
 // repairLocalHooks moves one registered hook file to this CLI and returns its new
@@ -951,7 +1002,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
 	}
-	deferred, err := a.repairRegisteredProjects(runtimeErr, automatic)
+	deferred, others, err := a.repairRegisteredProjects(runtimeErr, automatic)
 	if err != nil {
 		failures = append(failures, err)
 	}
@@ -975,6 +1026,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 		result.Temporary = &localRepairAttempt{result.Version, result.BinarySHA256, result.AttemptedAt}
 		result.Version, result.BinarySHA256, result.AttemptedAt = last.Version, last.BinarySHA256, last.AttemptedAt
 		result.Reason = "registered hooks were left alone, because the running " + temporary
+	}
+	if len(others) > 0 {
+		result.Reason = joinLocalReasons(result.Reason, "left alone: "+strings.Join(others, ", ")+"; automatic maintenance only moves to a newer release, and this CLI is "+localSoftwareVersion()+"; to move them to this CLI, run `vecnet repair` with it")
 	}
 	if manual != nil {
 		result.Reason = joinLocalReasons(manual.Error(), result.Reason)

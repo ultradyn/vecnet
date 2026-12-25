@@ -88,9 +88,9 @@ Such a copy schedules no maintenance for them. `vecnet repair` installs the vers
 run it with, whatever is installed. Run it after a deliberate rollback, for example
 `npm install -g vecnet@OLDER_VERSION`, and when you change between development
 builds and releases. `vecnet repair --status` says when the CLI in use may not replace
-the installed runtime. CLI versions from before this rule do not follow it: one ordinary
-command with such a copy can still replace a newer runtime and hooks, so remove old
-copies.
+the installed runtime, and names hooks and launchers that automatic maintenance left to
+another build. CLI versions from before this rule do not follow it: one ordinary command
+with such a copy can still replace a newer runtime and hooks, so remove old copies.
 
 A hook file that several projects registered, such as the user-level one, stays if any
 of them records an installation that the CLI in use may not replace. Records of hooks

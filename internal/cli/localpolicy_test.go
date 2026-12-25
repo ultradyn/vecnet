@@ -26,7 +26,7 @@ import (
 // The forms an explicit `vecnet repair` uses.
 func (a *app) repairLocalProjects() error { return a.repairLocalProjectsAfterRuntime(nil) }
 func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
-	_, err := a.repairRegisteredProjects(runtimeErr, false)
+	_, _, err := a.repairRegisteredProjects(runtimeErr, false)
 	return err
 }
 func (a *app) retryLocalEnrollments() error {
@@ -749,6 +749,68 @@ func TestExplicitRepairReleasesSharedHooks(t *testing.T) {
 	localPolicyVersion(t, "0.3.0")
 	if !localArtifactReplaceable(localHookFiles(projects), projects[0].Artifacts[0]) {
 		t.Fatal("the next release may not maintain the hooks")
+	}
+}
+
+// A pass that leaves hooks alone is complete, but says so, and does not repeat
+// itself because of them.
+func TestBackgroundRepairNamesHooksItLeft(t *testing.T) {
+	const dev = "dev+0123456789abcdef"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, a *app, root string) string
+		build string // named as the one that keeps the hooks
+	}{
+		{"development build", func(t *testing.T, a *app, root string) string { return localPolicyHook(t, a, root, dev) }, dev},
+		{"development build in one of two projects", func(t *testing.T, a *app, root string) string {
+			path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, "0.2.8", dev)
+			return path
+		}, dev},
+		{"newer release beside an outdated record", func(t *testing.T, a *app, root string) string {
+			path, _ := localPolicySharedHook(t, a, root, localPolicyHooks, dev, "0.3.1")
+			localPolicyStaleRow(t, a, root)
+			return path
+		}, "0.3.1"},
+		{"deleted project", func(t *testing.T, a *app, root string) string {
+			return localPolicyUserHook(t, a, root, localPolicyHooks, dev)
+		}, dev},
+		{"deleted projects, one without a version", func(t *testing.T, a *app, root string) string {
+			return localPolicyUserHook(t, a, root, localPolicyCopyHooks(t), "0.2.8", "legacy")
+		}, "no recorded version"},
+		{"older release", func(t *testing.T, a *app, root string) string { return localPolicyHook(t, a, root, "0.2.8") }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, root, _ := localRegistryFixture(t)
+				a.ctx = t.Context()
+				path := tc.setup(t, a, root)
+				time.Sleep(time.Minute) // hooks registered at the time of an attempt count as new
+				localPolicyVersion(t, "0.3.0")
+				if err := localPolicyBackground(t, a); err != nil {
+					t.Fatal(err)
+				}
+				report := localPolicyReport(t, a)
+				if report.State != "ready" || (tc.build == "") != (report.Reason == "") ||
+					tc.build != "" && (strings.Count(report.Reason, "hooks ") != 1 || !strings.Contains(report.Reason, "hooks "+path+" ("+tc.build+")") || !strings.Contains(report.Reason, "`vecnet repair`")) {
+					t.Fatalf("%#v, want the hooks named as those of %q", report, tc.build)
+				}
+				starts := 0
+				a.localRepairStart = func(*exec.Cmd) error { starts++; return nil }
+				for range 3 {
+					time.Sleep(time.Minute) // past the marker that limits repairs
+					a.localStartup([]string{"peers"})
+				}
+				if starts != 0 {
+					t.Fatalf("scheduled %d repairs", starts)
+				}
+				if err := a.cmdLocalRepair(nil); err != nil {
+					t.Fatal(err)
+				}
+				if report := localPolicyReport(t, a); report.State != "ready" || report.Reason != "" {
+					t.Fatalf("after an explicit repair: %#v", report)
+				}
+			})
+		})
 	}
 }
 
@@ -2377,6 +2439,9 @@ func TestBackgroundRepairLeavesLauncherOfAnotherBuild(t *testing.T) {
 			}
 			if commands := launcherTestRead(t, filepath.Join(state, "commands")); len(commands) != 0 {
 				t.Fatalf("automatic repair touched the launcher service: %s", commands)
+			}
+			if report := localPolicyReport(t, a); report.State != "ready" || !strings.Contains(report.Reason, "launcher "+art.Path) || !strings.Contains(report.Reason, "`vecnet repair`") {
+				t.Fatalf("report does not say that the launcher was left alone: %#v", report)
 			}
 		})
 	}
