@@ -476,13 +476,15 @@ test('results that wait to be handed on take their UTF-8 size, few wait at a tim
   thread.turns.length = 0; store(f, id, names); for (const turn of thread.turns) turn.items = [final(text)];
   setFlagsFromString('--expose-gc'); const gc: () => void = runInNewContext('gc');
   const held = () => { gc(); gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return { heap: heapUsed / mib, texts: arrayBuffers / mib }; };
+  let asleep!: () => void; const waits = new Promise<void>(resolve => { asleep = resolve; });
+  f.ctx.sleep = (ms, signal) => { asleep(); return f.clock.sleep(ms, signal); };
   const before = held(), turns = handle.turns()[Symbol.asyncIterator](); t.after(() => turns.return?.());
   // Reads one result in a function of its own, so that this test holds none of them.
   const read = async (name: string) => { const { value } = await turns.next(); assert.equal('turnId' in value!.event && value.event.turnId, name); assert.ok(texts([value!])[0] === text); };
   await read('a'); await settle(20); let now = held();
   assert.ok(now.texts - before.texts < 9 && now.heap - before.heap < 3, JSON.stringify({ before, now }));
   for (const name of names.slice(1)) await read(name);
-  const idle = turns.next(); await settle(20); now = held();
+  const idle = turns.next(); await waits; await settle(20); now = held();
   assert.ok(now.texts - before.texts < 1 && now.heap - before.heap < 3, JSON.stringify({ before, now }));
   await handle.settle('requested'); assert.equal((await idle).done, true);
 });
