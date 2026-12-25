@@ -66,7 +66,8 @@ Ordinary project-scoped CLI use, enrollment and setup register projects locally
 for this OS user. The inventory records canonical roots, Git/worktree identity
 when available, first/last use, observed CLI version, managed artifact paths and
 successfully applied versions/hashes, migration progress and pending/deferred
-work. Path aliases deduplicate; separate worktrees and non-Git directories remain
+work. The recorded last use and directory can be ten minutes old, because repeated
+use of an unchanged project writes them no more often than that. Path aliases deduplicate; separate worktrees and non-Git directories remain
 supported. It contains no credentials or message bodies and grants no delivery
 ownership. Merely observing a directory does not install hooks there.
 
