@@ -137,6 +137,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     heldTurn = held(turnId);
     try { kv.set(heldKey, heldTurn); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
   }
+  // When the thread stopped on an error, until there is a newer turn. The connector may not
+  // read history at that moment, and once the thread is loaded again its status is idle.
+  const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
+  let errorAt = dateTime(Number(kv.get(errorKey) ?? NaN));
+  function noteError(at?: number) {
+    if (at === errorAt) return;
+    errorAt = at;
+    try { if (at === undefined) kv.delete(errorKey); else kv.set(errorKey, String(at)); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+  }
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -291,8 +300,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
     // thread again. Until there is a newer turn, that is an error without a kind.
-    if (!shown && !known && mapStatus(status) !== 'system_error') {
-      const waited = failed !== undefined; forgetFailure();
+    const stopped = mapStatus(status) === 'system_error' || (errorAt !== undefined && !startedAfter(turn, errorAt));
+    if (!shown && !known && !stopped) {
+      const waited = failed !== undefined; forgetFailure(); noteError();
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (waited) arm(0);
       return;
@@ -559,7 +569,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
-    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); }
+    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); }
+    // After a restart the ledger can know when that was.
+    if (s === 'system_error' && before !== s && (before !== 'not_loaded' || errorAt === undefined)) noteError(clock.now());
     // An unloaded thread can have had a turn elsewhere.
     if (before !== s && (s === 'system_error' || before === 'not_loaded')) lookForFailure = true;
     if (s === 'not_loaded') {
@@ -804,6 +816,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     observeTurn(result.data[0]); readEpoch = epoch; return result.data[0];
   }
   const turnTime = (at: unknown) => dateTime(typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : undefined);
+  /** Without a start time a turn does not count as a newer one. */
+  const startedAfter = (turn: RecordValue | undefined, at: number) => (turnTime(turn?.startedAt) ?? -Infinity) > at;
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
   const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
     if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
