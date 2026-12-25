@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/auth"
@@ -53,6 +54,15 @@ func TestLegacySessionsSwitch(t *testing.T) {
 				w = invoke("server/discover", map[string]any{"_meta": map[string]any{"io.modelcontextprotocol/protocolVersion": ProtoCurrent}}, true)
 				if w.Code != 200 || w.Header().Get(hdrSessionID) != "" {
 					t.Fatalf("discover %d %s", w.Code, w.Body.String())
+				}
+				// A refused revision is answered with those this caller can use.
+				rec := httptest.NewRecorder()
+				s.refuseVersion(rec, &Request{ID: json.RawMessage("1")}, p, "2027-01-01")
+				var refusal struct {
+					Error struct{ Data struct{ Supported []string } }
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil || slices.Contains(refusal.Error.Data.Supported, ProtoLegacy) == denied {
+					t.Fatalf("supported revisions, sessions denied %t: %s", denied, rec.Body.String())
 				}
 				w = invoke("unknown/method", nil, true)
 				if w.Code != 404 {
