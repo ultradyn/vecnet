@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -366,8 +365,7 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
 	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery.
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {
