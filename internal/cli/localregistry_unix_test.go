@@ -6,9 +6,12 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -84,6 +87,140 @@ func TestLocalRegistryRejectsUnsafeStorage(t *testing.T) {
 		})
 	}
 }
+
+// The error names a command, so that command must be enough.
+func TestLocalRegistryUnsafeDirectoryAdviceWorks(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir, advice string
+		mode              os.FileMode
+	}{
+		{"group-writable parent", ".local", "chmod go-w ", 0775},
+		{"setgid parent", ".local/state", "chmod ", 0775 | os.ModeSetgid},
+		{"readable inventory", ".local/state/vecnet/projects", "chmod 700 ", 0755},
+		{"setgid inventory", ".local/state/vecnet/projects", "chmod ", 0700 | os.ModeSetgid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, home := localRegistryFixture(t)
+			home = filepath.Join(filepath.Dir(home), "my home")
+			a.getenv = func(k string) string { return map[string]string{"HOME": home}[k] }
+			if _, err := a.observeLocalProject("v1", localRegistryNow()); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(home, tc.dir)
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := os.Stat(dir); err != nil || st.Mode()&os.ModeSetgid != tc.mode&os.ModeSetgid {
+				t.Skipf("the filesystem does not keep these mode bits: %v", err)
+			}
+			_, err := a.localProjects()
+			if err == nil || !strings.Contains(err.Error(), dir) || !strings.Contains(err.Error(), "`"+tc.advice) {
+				t.Fatalf("error does not say what to run: %v", err)
+			}
+			command := strings.Split(err.Error(), "`")[1]
+			fix := exec.Command("/bin/sh", "-c", command)
+			fix.Env = []string{"PATH=/usr/bin:/bin"}
+			if out, err := fix.CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v %s", command, err, out)
+			}
+			if _, err := a.localProjects(); err != nil {
+				t.Fatalf("still refused after %s: %v", command, err)
+			}
+		})
+	}
+}
+
+func TestLocalStartupWarnsAboutUnsafeDirectory(t *testing.T) {
+	// Logical time: a slow disk must not use up the 200ms startup budget.
+	synctest.Test(t, func(t *testing.T) {
+		a, _, home := localRegistryFixture(t)
+		var out, errs bytes.Buffer
+		a.stdout, a.stderr = &out, &errs
+		startup := func() string {
+			t.Helper()
+			errs.Reset()
+			a.localStartup([]string{"peers"})
+			return errs.String()
+		}
+		if got := startup(); got != "" {
+			t.Fatalf("warned about a safe directory: %s", got)
+		}
+		local, state := filepath.Join(home, ".local"), filepath.Join(home, ".local", "state")
+		if err := os.Chmod(local, 0775); err != nil {
+			t.Fatal(err)
+		}
+		if got := startup(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "maintenance") || !strings.Contains(got, "`chmod go-w "+local+"`") {
+			t.Fatalf("warning=%q", got)
+		}
+		if got := startup(); got != "" {
+			t.Fatalf("repeated at once: %s", got)
+		}
+		time.Sleep(25 * time.Hour)
+		if got := startup(); got == "" {
+			t.Fatal("not repeated after a day")
+		}
+		// Another directory is news, even within the day.
+		if err := os.Chmod(local, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(state, 0777); err != nil {
+			t.Fatal(err)
+		}
+		if got := startup(); !strings.Contains(got, "`chmod go-w "+state+"`") {
+			t.Fatalf("warning=%q", got)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("warning reached stdout: %s", out.String())
+		}
+	})
+}
+
+func TestLocalStartupStaysQuietWithoutUsefulAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *app, string)
+		want  string
+	}{
+		{"no stamp can be written", func(t *testing.T, a *app, home string) {
+			cache := filepath.Join(home, "not-a-directory")
+			if err := os.WriteFile(cache, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.getenv = func(k string) string { return map[string]string{"HOME": home, "XDG_CACHE_HOME": cache}[k] }
+		}, ""},
+		{"startup budget spent", func(t *testing.T, a *app, _ string) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			a.ctx = ctx
+		}, ""},
+		{"another owner", func(t *testing.T, _ *app, _ string) {
+			previous := localRegistryEUID
+			localRegistryEUID = func() int { return previous() + 1 }
+			t.Cleanup(func() { localRegistryEUID = previous })
+		}, "another user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, _, home := localRegistryFixture(t)
+				if _, err := a.observeLocalProject("v1", localRegistryNow()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(filepath.Join(home, ".local"), 0775); err != nil {
+					t.Fatal(err)
+				}
+				var errs bytes.Buffer
+				a.stderr = &errs
+				tc.setup(t, a, home)
+				a.localStartup([]string{"peers"})
+				got := errs.String()
+				if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) || strings.Contains(got, "chmod") {
+					t.Fatalf("warning=%q, want %q", got, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestLocalRegistryLockCancellationAndReadOnlyInspection(t *testing.T) {
 	a, root, home := localRegistryFixture(t)
 	if _, err := a.observeLocalProject("v1", localRegistryNow()); err != nil {
@@ -212,5 +349,46 @@ func TestLocalRegistryNamedStateReservesCaseFoldedInventoryNames(t *testing.T) {
 	}
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Fatal("reserved name created state")
+	}
+}
+
+// A file that another command replaces while it is opened is not unsafe.
+func TestLocalStateReadsWhileReplaced(t *testing.T) {
+	a, _, _ := localRegistryFixture(t)
+	if err := a.writeLocalState("repair-status.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := a.writeLocalState("repair-status.json", []byte("{}")); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	for range 20000 {
+		if _, err := a.readLocalState("repair-status.json"); err != nil {
+			t.Errorf("read of a replaced file: %v", err)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// A second name still is.
+	path := filepath.Join(filepath.Dir(localRegistryInventory(a.getenv("HOME"))), "repair-status.json")
+	if err := os.Link(path, path+".copy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.readLocalState("repair-status.json"); err == nil {
+		t.Fatal("read a file with a second name")
 	}
 }
