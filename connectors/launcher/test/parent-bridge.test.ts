@@ -604,7 +604,7 @@ test('the card says what an answer grants beyond this request',async t=>{
 test('the card points out a label that refuses although its answer allows, and no other label',async t=>{
   for (const [label,refuses] of [
     // Behind a number, a key, "please" or "always".
-    ['1. No',true],['2) Deny',true],['3. No, and tell it what to do differently',true],['[n] No',true],['(b) Reject',true],['n) No',true],['Please cancel',true],['Please deny',true],['1. Please deny',true],['Always deny',true],['✗ Deny',true],['10. Cancel',true],
+    ['1. No',true],['2) Deny',true],['3. No, and tell it what to do differently',true],['[n] No',true],['(b) Reject',true],['n) No',true],['Please cancel',true],['Please deny',true],['1. Please deny',true],['Always deny',true],['Please always deny',true],['✗ Deny',true],['10. Cancel',true],
     // Further on only a plain verb counts, behind a comma.
     ["Don't ask again, and deny",true],['Yes, deny it',true],['Skip this, and reject',true],['OK, abort',true],
     ['Yes, no need to ask again',false],['I approve, no changes',false],['Yes, and never ask again',false],['Yes, not only once',false],['Yes, stop asking',false],
