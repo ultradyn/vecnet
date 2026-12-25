@@ -1027,6 +1027,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 			}
 			report.Reason = joinLocalReasons(report.Reason, broken.Error())
 		}
+		if notes := a.hookRollbackNotes(); notes != "" {
+			report.Reason = joinLocalReasons(report.Reason, notes)
+		}
 		if a.json {
 			return a.emitValue(report)
 		}
@@ -1108,7 +1111,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		failures = append(failures, err)
 		runtimeErr = errors.Join(runtimeErr, err)
 	}
-	rolledBack, damaged, err := a.codexHookRollbacks()
+	rolledBack, _, err := a.codexHookRollbacks()
 	if err == nil {
 		// vecnet up to 0.2.8 does not know of rollbacks and registers such files.
 		err = a.dropLocalHooks(rolledBack)
@@ -1156,14 +1159,6 @@ func (a *app) cmdLocalRepair(args []string) error {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
 	}
-	for _, target := range rolledBack {
-		if _, err := os.Stat(filepath.Dir(target)); err == nil {
-			result.Reason = joinLocalReasons(result.Reason, rolledBackHooks(target))
-		}
-	}
-	if len(damaged) > 0 {
-		result.Reason = joinLocalReasons(result.Reason, strings.Join(damaged, "\n"))
-	}
 	if automatic && temporary != "" && a.workForInstalledCopy() {
 		result.keepEarlier(last)
 	}
@@ -1173,6 +1168,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 		result.Reason = errors.Join(failures...).Error()
 	}
 	if !o.has("background") {
+		if notes := a.hookRollbackNotes(); notes != "" {
+			result.Reason = joinLocalReasons(result.Reason, notes)
+		}
 		if a.json {
 			if err := a.emitValue(result); err != nil {
 				return err

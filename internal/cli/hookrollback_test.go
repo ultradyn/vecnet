@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,33 +241,137 @@ func TestHookRollbackIsKeptByEnrollment(t *testing.T) {
 // The user can roll back while a repair is under way: it has read the inventory,
 // and waits for the file.
 func TestHookRollbackDuringRepair(t *testing.T) {
+	for _, tc := range []struct{ name, before string }{
+		{"handlers of an older version", hookRollbackLegacy},
+		{"no file", ""},
+		{"only the user's hooks", hookBackupUserFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			localPolicyVersion(t, "0.2.8")
+			path := filepath.Join(root, "hooks.json")
+			if err := cliFixtureWriteFile(path, []byte(hookRollbackLegacy), 0600); err != nil {
+				t.Fatal(err)
+			}
+			localPolicyRegister(t, a, path, "legacy")
+			projects, err := a.localProjects()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.before == "" {
+				err = os.Remove(path)
+			} else {
+				err = os.WriteFile(path, []byte(tc.before), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if undo, err := a.markCodexHookRollback(path); err != nil || undo == nil {
+				t.Fatal(err)
+			}
+			art := projects[0].Artifacts[0]
+			if _, err := a.repairLocalHooks(root, art, localHookFiles(projects)[path], true); err != errHooksRolledBack {
+				t.Fatalf("repair of a file that was rolled back meanwhile: %v", err)
+			}
+			if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
+				t.Fatalf("rollback made the repair fail: %v", err)
+			}
+			projects, err = a.localProjects()
+			if err != nil || len(projects) != 1 || len(projects[0].Artifacts) != 0 || projects[0].Status != "" && projects[0].Status != "ready" {
+				t.Fatalf("%#v %v", projects, err)
+			}
+			hookBackupRequire(t, path, tc.before)
+		})
+	}
+}
+
+// A repair reports hooks that call a missing executable. Those of a restored file
+// are the user's business, also when an older vecnet registered the file again.
+func TestHookRollbackToHooksOfAMissingExecutable(t *testing.T) {
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("registered again %v", registered), func(t *testing.T) {
+			a, root, _ := localRegistryFixture(t)
+			localPolicyVersion(t, "0.3.0")
+			path := filepath.Join(root, ".codex", "hooks.json")
+			if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			command, err := json.Marshal(hookCommand(filepath.Join(root, "gone", "vecnet"), "p", "user-prompt", false, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := strings.Replace(hookRollbackLegacy, `"vecnet hook --profile p --event user-prompt"`, string(command), 1)
+			if err := cliFixtureWriteFile(path, []byte(before), 0600); err != nil {
+				t.Fatal(err)
+			}
+			hookRollback(t, a, path)
+			if registered {
+				localPolicyRegister(t, a, path, "legacy")
+			}
+			if said := hookRollbackRepair(t, a); !strings.Contains(said, "local repair ready") {
+				t.Errorf("repair:\n%s", said)
+			}
+			hookBackupRequire(t, path, before)
+		})
+	}
+}
+
+// The saved report outlives the rollback that it was written under.
+func TestHookRollbackIsNotReportedAfterAnInstallation(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
-	localPolicyVersion(t, "0.2.8")
+	localPolicyVersion(t, "0.3.0")
 	path := filepath.Join(root, "hooks.json")
 	if err := cliFixtureWriteFile(path, []byte(hookRollbackLegacy), 0600); err != nil {
 		t.Fatal(err)
 	}
-	localPolicyRegister(t, a, path, "legacy")
-	projects, err := a.localProjects()
-	if err != nil {
+	if said := hookRollbackRepair(t, a, "--status"); strings.Contains(said, "rolled back") {
+		t.Errorf("before the rollback:\n%s", said)
+	}
+	hookRollback(t, a, path)
+	for _, args := range [][]string{{"--status"}, {}, {"--status"}} {
+		if said := hookRollbackRepair(t, a, args...); strings.Count(said, "was rolled back") != 1 {
+			t.Errorf("repair %v while the file is left alone:\n%s", args, said)
+		}
+	}
+	hookRollbackRun(t, a, "--bin", "vecnet", "--settings", path, "--write")
+	for _, args := range [][]string{{"--status"}, {}, {"--status"}} {
+		if said := hookRollbackRepair(t, a, args...); strings.Contains(said, "rolled back") || strings.HasSuffix(said, "\n\n") {
+			t.Errorf("repair %v after the installation:\n%q", args, said)
+		}
+	}
+}
+
+// An installation that finds the hooks current needs no backup, so it can succeed
+// while the directory with the mark is refused.
+func TestHookRollbackMarkThatStaysIsReported(t *testing.T) {
+	a, root, home := localRegistryFixture(t)
+	path := filepath.Join(root, "hooks.json")
+	projects := filepath.Join(home, ".local", "state", "vecnet", "projects")
+	install := []string{"--bin", "vecnet", "--settings", path, "--write"}
+	hookRollbackRun(t, a, install...)
+	if err := cliFixtureChmod(projects, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if said := hookRollbackRun(t, a, install...); strings.Contains(said, "rolled back") {
+		t.Errorf("there was no rollback:\n%s", said)
+	}
+	if err := cliFixtureChmod(projects, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if undo, err := a.markCodexHookRollback(path); err != nil || undo == nil {
 		t.Fatal(err)
 	}
-	art := projects[0].Artifacts[0]
-	if _, err := a.repairLocalHooks(root, art, localHookFiles(projects)[path], true); err != errHooksRolledBack {
-		t.Fatalf("repair of a file that was rolled back meanwhile: %v", err)
+	if err := cliFixtureChmod(projects, 0755); err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
-		t.Fatalf("rollback made the repair fail: %v", err)
+	if said := hookRollbackRun(t, a, install...); !strings.Contains(said, "still counts as rolled back") || !strings.Contains(said, "hook-rollback-") {
+		t.Errorf("the mark stays and nothing says so:\n%s", said)
 	}
-	projects, err = a.localProjects()
-	if err != nil || len(projects) != 1 || len(projects[0].Artifacts) != 0 || projects[0].Status != "" && projects[0].Status != "ready" {
-		t.Fatalf("%#v %v", projects, err)
+	if err := cliFixtureChmod(projects, 0700); err != nil {
+		t.Fatal(err)
 	}
-	if raw, err := os.ReadFile(path); err != nil || string(raw) != hookRollbackLegacy {
-		t.Fatalf("repair changed the file: %s %v", raw, err)
+	if said := hookRollbackRun(t, a, install...); strings.Contains(said, "rolled back") || a.codexHooksRolledBack(path) {
+		t.Errorf("the next installation left the mark:\n%s", said)
 	}
 }
 

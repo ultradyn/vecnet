@@ -423,13 +423,20 @@ func removeHookState(path string) error {
 
 // clearCodexHookRollback ends the effect of a rollback after an explicit installation.
 func (a *app) clearCodexHookRollback(target string) {
-	dir, err := a.hookStateDirectory(false)
+	home, err := a.hookStateHome()
 	if err != nil {
 		return
 	}
-	defer dir.Close()
-	mark := filepath.Join(dir.Name(), hookStateName("rollback", target)+".json")
-	if err := removeHookState(mark); err != nil {
+	mark := filepath.Join(home, ".local", "state", "vecnet", "projects", hookStateName("rollback", target)+".json")
+	if _, err := os.Lstat(mark); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	dir, err := a.hookStateDirectory(false)
+	if err == nil {
+		dir.Close()
+		err = removeHookState(mark)
+	}
+	if err != nil {
 		a.warn("hooks are installed, but %s still counts as rolled back, so vecnet will not keep it up to date; delete %s (%v)", target, mark, err)
 	}
 }
@@ -460,6 +467,18 @@ func (a *app) codexHookRollbacks() (targets, damaged []string, err error) {
 		}
 	}
 	return targets, damaged, nil
+}
+
+// hookRollbackNotes is what a repair report says about rollbacks. It is not saved:
+// an installation can end a rollback at any time.
+func (a *app) hookRollbackNotes() string {
+	targets, notes, _ := a.codexHookRollbacks()
+	for _, target := range targets {
+		if _, err := os.Stat(filepath.Dir(target)); err == nil {
+			notes = append(notes, rolledBackHooks(target))
+		}
+	}
+	return strings.Join(notes, "\n")
 }
 
 // rolledBackHooks says what keeps vecnet from target and how to end that.
