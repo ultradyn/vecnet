@@ -668,7 +668,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	if automatic {
-		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && meta.BinarySHA256 != localBinarySHA256 {
+		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && localOtherBinary(meta.BinarySHA256) {
 			return done, errLauncherKept
 		}
 	}

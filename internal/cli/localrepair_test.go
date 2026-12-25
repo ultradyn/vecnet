@@ -680,7 +680,7 @@ func TestLocalStartupDefersFileIntegrityToPeriodicRepair(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		last := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256, AttemptedAt: time.Now()}
+		last := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
 		if err := a.writeLocalState("repair-status.json", mustLocalJSON(last)); err != nil {
 			t.Fatal(err)
 		}

@@ -952,7 +952,7 @@ func TestLocalStartupDoesNotScheduleForRefusedCopy(t *testing.T) {
 				a, root, _ := localRegistryFixture(t)
 				localPolicyHook(t, a, root, tc.reported)
 				localPolicyVersion(t, tc.running)
-				digest := localBinarySHA256
+				digest := localBinarySHA256()
 				if tc.otherBytes {
 					digest = strings.Repeat("a", 64)
 				}
@@ -2138,7 +2138,7 @@ func TestLocalStartupLeavesLastingFailuresToPeriodicCheck(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now().Add(-time.Minute)}
+				report := localRepairReport{localSetupResult: localSetupResult{State: tc.state}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now().Add(-time.Minute)}
 				tc.change(&report)
 				if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
 					t.Fatal(err)
@@ -2160,7 +2160,7 @@ func TestLocalStartupRepairsHooksAdoptedAtTheTimeOfTheLastAttempt(t *testing.T) 
 		a, root, _ := localRegistryFixture(t)
 		localPolicyVersion(t, "0.2.9")
 		localPolicyHook(t, a, root, "legacy")
-		report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256, AttemptedAt: time.Now()}
+		report := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: "0.2.9", BinarySHA256: localBinarySHA256(), AttemptedAt: time.Now()}
 		if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
 			t.Fatal(err)
 		}
