@@ -1256,6 +1256,62 @@ func TestOutcomesStoredTogetherFailAlone(t *testing.T) {
 	}
 }
 
+// Outcomes stored together do not share a time limit. A notification's claim has
+// less of a stop's time than a push, and when it gives up on a locked database,
+// the push outcomes that wait with it are still stored.
+// This runs in real time: SQLite's wait for a lock does not use the fake clock.
+func TestOutcomeThatGivesUpLeavesTheRest(t *testing.T) {
+	f := setup(t, always(http.StatusOK))
+	for range 4 {
+		f.wake()
+	}
+	due, err := f.env.Hub.ClaimDue(f.ctx, f.env.Now.Now(), 16)
+	if err != nil || len(due) != 4 {
+		t.Fatalf("claimed %d, %v; want 4", len(due), err)
+	}
+	lock, err := f.env.Hub.DB.BeginTx(f.ctx, nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	notification, cut := context.WithCancel(f.ctx)
+	short, done := f.env.Hub.SettleContext(notification)
+	defer done()
+	const releases = 4
+	gaveUp := make(chan error, releases)
+	for range releases { // the first has the turn, and waits for the lock; the others are next
+		go func() { gaveUp <- f.env.Hub.EndDispatch(short, due[0].DeliveryID, false) }()
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	long, done := f.env.Hub.SettleContext(f.ctx)
+	defer done()
+	var wg sync.WaitGroup
+	for _, d := range due {
+		wg.Go(func() {
+			if err := f.env.Hub.PushResult(long, d, http.StatusOK, 0, nil, f.env.Now.Now()); err != nil {
+				t.Errorf("a push outcome was lost with the notification's: %v", err)
+			}
+		})
+	}
+	time.Sleep(200 * time.Millisecond) // the pushes wait behind the releases
+	cut()
+	for range releases {
+		if err := <-gaveUp; err == nil {
+			t.Error("a claim was released while the database was locked")
+		}
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	for _, d := range due {
+		if r := f.row(d.DeliveryID); r.State != "accepted" {
+			t.Errorf("delivery = %+v, want accepted", r)
+		}
+	}
+}
+
 // The end of a stop does not cut off the hub's own writes, nor the outcomes that
 // wait for them, also when a stalling disk takes them past it: no other process
 // has the lock.

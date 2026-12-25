@@ -615,6 +615,46 @@ func TestEndNotifiesReleasesReactionClaim(t *testing.T) {
 	})
 }
 
+// Reaction notifications that a stop cuts off release their claims together. A
+// commit each, for the 32 that each route can have in flight, would hold the stop
+// up for seconds.
+func TestEndNotifiesReleasesClaimsTogether(t *testing.T) {
+	const reactions, routes = 24, 2
+	f := newRX(t)
+	f.env.SetLimits(f.env.OperatorPeer, 10000, 10000)
+	f.env.SetLimits(f.b, 10000, 10000)
+	url, arrived, _ := hangingReceiver(t)
+	putNotify(t, f.env, map[string]string{"url": url + "/1", "filter": "wake"}, map[string]string{"url": url + "/2", "filter": "wake"})
+	for i := range reactions { // a thread each: a newer wake in a thread withdraws the last
+		target := mustSend(t, f.env, f.env.OperatorSecret, holdReq("operator-"+strconv.Itoa(i), f.b))
+		needWake(t, rx(t, f.env, f.bs, target.MessageID, "✅", "add", "wake"))
+	}
+	waitNotified(t, "the URL", arrived, reactions*routes)
+
+	fault := t1HubInterpose(t, f.env, "", "")
+	fault.onReleaseCommit = func() { // a slow first commit: the rest have time to queue up
+		released := func() int {
+			fault.mu.Lock()
+			defer fault.mu.Unlock()
+			return fault.releases
+		}
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if released()+f.env.Hub.OutcomesWaiting() == reactions*routes {
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	f.env.Hub.EndNotifies(ctx)
+	if fault.releases != reactions*routes || fault.releaseCommits > 2 {
+		t.Errorf("%d claims were released in %d commits, want %d in 2 at most", fault.releases, fault.releaseCommits, reactions*routes)
+	}
+	if n := count(t, f.env, `SELECT sum(dispatching) FROM deliveries`); n != 0 {
+		t.Errorf("%d claims are left after the stop", n)
+	}
+}
+
 // A reaction notification records its result in the database. A stop must not
 // wait there for a held write lock (5 s busy timeout) past its own deadline.
 // This runs in real time: SQLite's wait for a lock does not use synctest's clock.

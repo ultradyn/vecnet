@@ -330,7 +330,7 @@ func (h *Hub) SettleContext(attempt context.Context) (context.Context, context.C
 	return ctx, func() { stop(); cancel() }
 }
 
-// outcome is the outcome of one push, waiting to be stored.
+// outcome is the outcome of one attempt, waiting to be stored.
 type outcome struct {
 	store func(ctx context.Context, tx *sql.Tx) error
 	done  bool // err is the result; both guarded by Hub.outcomeTurn
@@ -340,8 +340,9 @@ type outcome struct {
 // storeOutcome returns once store has run in a committed transaction, or has
 // failed. Callers with a SettleContext take turns, and whoever has the turn stores
 // everything that waits in one transaction: a stop can cut off any number of
-// pushes at once, and has time for few commits. An outcome that fails is undone
-// alone.
+// attempts at once, and has time for few commits. An outcome that fails is undone
+// alone, and a caller whose own time ends leaves the others to the next turn: a
+// notification has less of it than a push.
 func (h *Hub) storeOutcome(ctx context.Context, store func(ctx context.Context, tx *sql.Tx) error) error {
 	if ctx.Value(settlingKey{}) == nil { // it may never end, and others must not wait for that
 		return h.DB.Tx(ctx, func(tx *sql.Tx) error { return store(ctx, tx) })
@@ -377,6 +378,12 @@ func (h *Hub) storeOutcome(ctx context.Context, store func(ctx context.Context, 
 		}
 		return nil
 	})
+	if err != nil && ctx.Err() != nil {
+		h.outcomeMu.Lock()
+		h.outcomes = append(slices.DeleteFunc(batch, func(b *outcome) bool { return b == o }), h.outcomes...)
+		h.outcomeMu.Unlock()
+		return err
+	}
 	for _, o := range batch {
 		o.done = true
 		if err != nil {
