@@ -558,10 +558,11 @@ func launcherPublishCAS(root *launcherRoot, name string, old, new []byte) error 
 	if bytes.Equal(current, new) {
 		return nil
 	}
+	changed := errors.New("launcher publication changed; preserve file and inspect pending repair")
 	if !bytes.Equal(current, old) {
-		return errors.New("launcher publication changed; preserve file and inspect pending repair")
+		return changed
 	}
-	return launcherDurableWrite(root, name, new, 0o600)
+	return launcherDurableWriteIf(root, name, new, 0o600, platform.Unchanged(filepath.Join(root.Name(), name), old, true, changed))
 }
 
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
