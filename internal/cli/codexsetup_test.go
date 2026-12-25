@@ -470,7 +470,7 @@ func TestCodexSetupShowsAFailedTurn(t *testing.T) {
 	}
 	const person = "; waiting messages stay queued until someone starts a turn in the thread"
 	for _, tc := range []struct{ reason, kind, retryAt, want string }{
-		{"system_error", "serverOverloaded", "2026-11-06T00:05:00.000Z", "system_error (serverOverloaded); vecnet tries again at 2026-11-06T00:05:00Z if messages wait or got no answer"},
+		{"system_error", "serverOverloaded", "2026-11-06T00:05:00.000Z", "system_error (serverOverloaded); vecnet tries again at 2026-11-06T00:05:00Z if messages wait"},
 		{"system_error", "cyberPolicy", "", "system_error (cyberPolicy)" + person},
 		{"system_error", "", "", "system_error" + person},
 		{"system_error", "private text\x1b[31m", "tomorrow", "system_error" + person},
