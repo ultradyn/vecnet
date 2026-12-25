@@ -151,7 +151,7 @@ newer release. Forgetting removes only the inventory
 entry: it does not uninstall files, revoke credentials, unbind sessions, erase
 recovery state or cancel separately saved enrollment intent. Ordinary use may
 register that directory again. Repair and upgrades never hand off ownership or
-renew expired bindings. Custom content, backups and recovery state remain intact.
+renew expired bindings. Custom content and recovery state remain intact.
 
 ## Shared hooks and migration
 
@@ -167,6 +167,42 @@ The preview shows the proposed migration. Only identifiable vecnet-owned command
 handlers are replaced. Foreign/custom shell commands remain unchanged and require
 manual inspection. A saved backup permits rollback only while the current file
 matches the installed result, so rollback cannot overwrite subsequent edits.
+
+Each installation that changes the file saves a backup in the private directory
+`~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
+backups of a hooks file and the first one that holds something of your own, or, while
+there is none, the first one from before vecnet's handlers were in the file. It deletes
+the others. Handlers of a vecnet executable with another name, installed with `--bin`,
+do not count as your own. A backup is a base64 copy of the file as it was,
+so it holds any token in it. Without a home directory, or when that directory is not
+private, the installer does not write and says why.
+
+To go back further than one installation, roll back the kept backups one after
+another, newest first. After an interrupted installation the first one can fit
+earlier than its turn, so try it after each step, also after one that is refused. If
+the first one is refused, for example because the file was edited or version 0.2.8
+installed hooks in between, its `before` field still holds the file as it was, in
+base64.
+
+Backups stay when you delete the project, with any token in them. To remove those you
+no longer need, look at the `hook-backup-*.json` files in
+`~/.local/state/vecnet/projects`: `target` in each one names its hooks file.
+
+A rollback lasts. It takes the file out of every project in the inventory, and
+automatic maintenance, `vecnet repair` and enrollment leave the file alone from then
+on, also after you edit it. `vecnet repair` names such files. To install the hooks
+again, run `vecnet hook install --client codex --settings PATH --write` for that file;
+`vecnet codex setup` that you run yourself does it too.
+Processes of versions up to 0.2.8 do not know about it and can still install hooks
+again, so replace them before you roll back.
+
+Versions up to 0.2.8 wrote each backup beside the hooks file, as
+`hooks.json.vecnet-backup-*`. The installer leaves those alone and prints how many
+there are. Delete them once you no longer need them. A lock file,
+`hooks.json.vecnet.lock`, still appears there. To keep all of these out of git, list
+`.codex/hooks.json*` in `.git/info/exclude`; `.codex/hooks.json` matches only the
+hooks file.
+
 Review user-level hooks, nested projects, and neighboring worktrees too: Codex loads
 matching hooks from multiple config layers. Never assume one project file replaces
 another layer. New or changed hook definitions require trust review in `/hooks`;
