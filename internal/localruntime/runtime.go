@@ -76,6 +76,7 @@ func (e *KeptError) Error() string {
 const unitName = "vecnet-codex-delivery.service"
 const manifestName = "manifest.json"
 const pendingName = "pending.json"
+const unitBackups = "unit-backups"
 
 type manifest struct {
 	Schema   int    `json:"schema"`
@@ -84,6 +85,13 @@ type manifest struct {
 	Unit     string `json:"unit"`
 	Node     string `json:"node"`
 	UnitHash string `json:"unit_sha256"`
+}
+
+// validHash checks the form of a recorded digest. What the running build would
+// generate is no test for it: another release may have generated the unit.
+func validHash(s string) bool {
+	_, e := hex.DecodeString(s)
+	return e == nil && len(s) == 2*sha256.Size
 }
 
 func (m manifest) result(changed bool) Result {
@@ -121,6 +129,15 @@ func homePath(home string) (string, error) {
 		return "", e
 	}
 	return resolved, nil
+}
+
+// optionalManifests returns nil for a manifest that does not exist.
+func optionalManifests(home string) (old, pending *manifest, e error) {
+	if old, e = optionalManifest(home, manifestName); e != nil {
+		return nil, nil, e
+	}
+	pending, e = optionalManifest(home, pendingName)
+	return old, pending, e
 }
 
 // Read inspects the last successfully activated manifest without installing,
@@ -242,11 +259,7 @@ func AutomaticRefused(home, version string) bool {
 	if e != nil {
 		return false
 	}
-	old, e := optionalManifest(h, manifestName)
-	if e != nil {
-		return false
-	}
-	pending, e := optionalManifest(h, pendingName)
+	old, pending, e := optionalManifests(h)
 	if e != nil {
 		return false
 	}
@@ -258,6 +271,7 @@ func AutomaticRefused(home, version string) bool {
 // precede every installation write.
 // The applied manifest advances only after activation succeeds; pending metadata
 // authorizes retrying a unit written before an interrupted or failed activation.
+// An upgrade keeps the release before it and removes older ones that are not in use.
 func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e := ctx.Err(); e != nil {
 		return Result{}, e
@@ -303,23 +317,33 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
 		return Result{}, errors.New("CLI binary must be an executable regular file")
 	}
-	if o.Node == "" {
-		o.Node, e = findExecutable("node", o.Getenv("PATH"))
-		if e != nil {
-			return Result{}, errors.New("Node >=22.18 is required on the configured PATH")
-		}
-	}
-	if !filepath.IsAbs(o.Node) || unsafeString(o.Node) {
-		return Result{}, errors.New("Node must be an absolute executable path")
-	}
 	if o.Run == nil {
 		o.Run = runner(o)
 	}
 	// Cap total automatic startup work, including lock waiting and child processes.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if e = capabilities(ctx, o); e != nil {
+	named, recorded := o.Node, [2]string{}
+	search := func() (string, error) { return findExecutable("node", o.Getenv("PATH")) }
+	use := func(ctx context.Context, node string) error {
+		if !filepath.IsAbs(node) || unsafeString(node) {
+			return errors.New("Node must be an absolute executable path")
+		}
+		o.Node = node
+		return nodeCapabilities(ctx, o)
+	}
+	if named == "" {
+		old, pending, e := optionalManifests(home)
+		if e != nil {
+			return Result{}, e
+		}
+		recorded = recordedNodes(old, pending)
+	}
+	if e = selectNode(ctx, named, recorded, search, use); e != nil {
 		return Result{}, e
+	}
+	if _, e = o.Run(ctx, "systemctl", "--user", "show-environment"); e != nil {
+		return Result{}, errors.New("Linux user systemd manager unavailable; setup pending")
 	}
 	if e = conflicts(ctx, o); e != nil {
 		return Result{}, e
@@ -349,13 +373,14 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	old, e := optionalManifest(home, manifestName)
+	old, pending, e := optionalManifests(home)
 	if e != nil {
 		return Result{}, e
 	}
-	pending, e := optionalManifest(home, pendingName)
-	if e != nil {
-		return Result{}, e
+	if now := recordedNodes(old, pending); named == "" && now != recorded {
+		if e = selectNode(ctx, named, now, search, use); e != nil {
+			return Result{}, e
+		}
 	}
 	current, e := readUnit(home)
 	if e != nil {
@@ -381,10 +406,16 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		}
 	}
 	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(home), Node: o.Node}
-	unit := makeUnit(home, o.Node, release, true)
+	unit := makeUnit(home, o.Node, release)
 	desired.UnitHash = sum(unit)
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
-	repaired, e := stage(ctx, home, release, files, repairAllowed, func() error { return writeManifest(home, pendingName, desired) })
+	recordPending := func() error {
+		if e := backUpUnit(home, current, unit); e != nil {
+			return e
+		}
+		return writeManifest(home, pendingName, desired)
+	}
+	repaired, e := stage(ctx, home, release, files, repairAllowed, recordPending)
 	if e != nil {
 		return Result{}, e
 	}
@@ -393,19 +424,10 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		r.BinarySHA256 = sum(binary)
 		return r, nil
 	}
-	if e = writeManifest(home, pendingName, desired); e != nil {
+	if e = recordPending(); e != nil {
 		return Result{}, e
 	}
 	if string(current) != string(unit) {
-		if len(current) > 0 {
-			backup := filepath.Join(root(home), "unit-backups", sum(current)+".service")
-			if e = mkdirSafe(home, filepath.Dir(backup), 0700); e != nil {
-				return Result{}, e
-			}
-			if e = atomicWrite(backup, current, 0600); e != nil {
-				return Result{}, e
-			}
-		}
 		if e = mkdirSafe(home, filepath.Dir(desired.Unit), 0755); e != nil {
 			return Result{}, e
 		}
@@ -450,6 +472,9 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	if e = syncDir(root(home)); e != nil {
 		return Result{}, e
 	}
+	if old != nil && old.Release != release {
+		prune(ctx, home, release, old.Release)
+	}
 	r := desired.result(true)
 	r.BinarySHA256 = sum(binary)
 	return r, nil
@@ -470,13 +495,19 @@ func releaseDigest(version string, files map[string][]byte) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
+type assetTree struct {
+	files  fs.FS
+	prefix string
+}
+
+// connectorAssets are the connector files of a release. Tests of many upgrades
+// replace them, because staging the real ones takes most of the time.
+var connectorAssets = []assetTree{{connectors.Launcher, "connectors/launcher/"}, {connectors.HubClient, "connectors/"}}
+
 func distribution(binary []byte) (map[string][]byte, error) {
 	files := map[string][]byte{platform.Exe("vecnet"): binary}
 	addPlatformAssets(files)
-	for _, source := range []struct {
-		files  fs.FS
-		prefix string
-	}{{connectors.Launcher, "connectors/launcher/"}, {connectors.HubClient, "connectors/"}} {
+	for _, source := range connectorAssets {
 		e := fs.WalkDir(source.files, ".", func(p string, d fs.DirEntry, e error) error {
 			if e != nil {
 				return e
@@ -501,13 +532,11 @@ func findExecutable(name, path string) (string, error) {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		p := filepath.Join(dir, name)
-		st, e := os.Stat(p)
-		if e == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+		if p := filepath.Join(dir, name); executable(p) {
 			return p, nil
 		}
 	}
-	return "", errors.New("executable missing")
+	return "", fmt.Errorf("no %s on the PATH", name)
 }
 func runner(o Options) func(context.Context, string, ...string) ([]byte, error) {
 	env := []string{"HOME=" + o.Home, "PATH=" + o.Getenv("PATH"), "VECNET_LOCAL_MAINTENANCE=0"}
@@ -526,8 +555,19 @@ func runner(o Options) func(context.Context, string, ...string) ([]byte, error) 
 		}
 		c := exec.CommandContext(ctx, name, args...)
 		c.Env = env
-		return c.CombinedOutput()
+		return output(c)
 	}
+}
+
+// output runs c. What c started can outlive it and hold its output open, as behind
+// the node script of a version manager, so the end of the output is not waited for.
+func output(c *exec.Cmd) ([]byte, error) {
+	c.WaitDelay = time.Second
+	b, e := c.CombinedOutput()
+	if errors.Is(e, exec.ErrWaitDelay) {
+		e = nil // c itself has succeeded
+	}
+	return b, e
 }
 func nodeCapabilities(ctx context.Context, o Options) error {
 	b, e := o.Run(ctx, o.Node, "--version")
@@ -550,12 +590,60 @@ func nodeCapabilities(ctx context.Context, o Options) error {
 	}
 	return nil
 }
-func capabilities(ctx context.Context, o Options) error {
-	if e := nodeCapabilities(ctx, o); e != nil {
-		return e
+
+// recordedNodes are the Node of the applied manifest and, if it is another one,
+// that of the pending manifest.
+func recordedNodes(old, pending *manifest) (nodes [2]string) {
+	if old != nil {
+		nodes[0] = old.Node
 	}
-	if _, e := o.Run(ctx, "systemctl", "--user", "show-environment"); e != nil {
-		return errors.New("Linux user systemd manager unavailable; setup pending")
+	if pending != nil && pending.Node != nodes[0] {
+		nodes[1] = pending.Node
+	}
+	return nodes
+}
+
+// recordedNodeLimit is for the probes of all recorded Nodes together. One that
+// hangs must leave time to try the PATH and to start delivery.
+const recordedNodeLimit = 10 * time.Second
+
+// selectNode calls use, which probes a Node, for the one the caller named, or
+// else for the recorded ones and then for the one that search finds. A recorded
+// Node that works comes before PATH, because maintenance runs from shells with
+// different PATHs, and another Node restarts delivery.
+func selectNode(ctx context.Context, named string, recorded [2]string, search func() (string, error), use func(context.Context, string) error) error {
+	refused := func(node string, e error) error {
+		if ce := ctx.Err(); ce != nil {
+			e = fmt.Errorf("its check did not finish: %w", ce)
+		}
+		return fmt.Errorf("cannot use %s: %w; to use another Node, set VECNET_NODE to its executable and run `vecnet repair`", node, e)
+	}
+	node := named
+	if node == "" {
+		var known []string
+		for _, n := range recorded {
+			if n != "" && executable(n) {
+				known = append(known, n)
+			}
+		}
+		for _, n := range known {
+			probe, cancel := context.WithTimeout(ctx, recordedNodeLimit/time.Duration(len(known)))
+			e := use(probe, n)
+			cancel()
+			if e == nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return refused(n, e)
+			}
+		}
+		var e error
+		if node, e = search(); e != nil {
+			return fmt.Errorf("Node >=22.18 is required: %w; install it on the PATH, or set VECNET_NODE to its executable, and run `vecnet repair`", e)
+		}
+	}
+	if e := use(ctx, node); e != nil {
+		return refused(node, e)
 	}
 	return nil
 }
@@ -593,14 +681,24 @@ func serviceState(ctx context.Context, o Options) (map[string]string, error) {
 	if m["LoadState"] == "" || m["ActiveState"] == "" {
 		return nil, errors.New("incomplete managed delivery unit state; setup pending")
 	}
-	if m["LoadState"] != "loaded" && m["LoadState"] != "not-found" {
-		return nil, errors.New("incompatible or masked managed delivery unit")
+	if state := m["LoadState"]; state != "loaded" && state != "not-found" {
+		p := m["FragmentPath"]
+		if p == "" {
+			p = unitPath(o.Home)
+		}
+		if state == "masked" && p == unitPath(o.Home) {
+			return nil, fmt.Errorf("managed delivery unit %s is masked; to allow it again, run `systemctl --user unmask %s` and `vecnet repair`", p, unitName)
+		}
+		if state == "masked" { // unmask removes only what is in HOME
+			return nil, fmt.Errorf("managed delivery unit is masked by %s; once that file is removed, run `systemctl --user daemon-reload` and `vecnet repair`", p)
+		}
+		return nil, fmt.Errorf("systemd cannot load managed delivery unit %s (%s); refusing replacement. Once that file is moved away, run `systemctl --user daemon-reload` and `vecnet repair`", p, state)
 	}
 	if m["DropInPaths"] != "" {
-		return nil, errors.New("custom managed delivery systemd drop-ins; refusing replacement")
+		return nil, fmt.Errorf("custom managed delivery systemd drop-ins %s; refusing replacement. Once they are moved away, run `systemctl --user daemon-reload` and `vecnet repair`", m["DropInPaths"])
 	}
 	if p := m["FragmentPath"]; p != "" && p != unitPath(o.Home) {
-		return nil, errors.New("custom managed delivery unit outside managed HOME path; refusing replacement")
+		return nil, fmt.Errorf("custom managed delivery unit %s outside managed HOME path; refusing replacement. Once that file is moved away, run `systemctl --user daemon-reload` and `vecnet repair`", p)
 	}
 	return m, nil
 }
@@ -628,12 +726,38 @@ func readUnit(home string) ([]byte, error) {
 		return nil, e
 	}
 	if !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, errors.New("custom, empty or symlinked managed delivery unit")
+		return nil, fmt.Errorf("custom, empty or symlinked managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", p)
 	}
 	if e = owned(st); e != nil {
-		return nil, e
+		return nil, fmt.Errorf("managed delivery unit %s: %w; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", p, e)
 	}
 	return os.ReadFile(p)
+}
+
+// backUpUnit saves the recognized unit that next replaces. It comes before
+// pending.json is overwritten, which can be the only record of that unit: the
+// upgrade may stop before it writes its own.
+func backUpUnit(home string, unit, next []byte) error {
+	if len(unit) == 0 || string(unit) == string(next) {
+		return nil
+	}
+	dir := filepath.Join(root(home), unitBackups)
+	if e := mkdirSafe(home, dir, 0700); e != nil {
+		return e
+	}
+	return atomicWrite(filepath.Join(dir, sum(unit)+unitBackupSuffix), unit, 0600)
+}
+
+// backedUp recognizes a unit that backUpUnit saved. Callers ask only while an
+// activation is unfinished: at other times a unit that no manifest names was put
+// there by somebody else, even if it is an earlier one of ours.
+func backedUp(home string, unit []byte) bool {
+	dir := filepath.Join(root(home), unitBackups)
+	if checkPath(home, dir) != nil {
+		return false
+	}
+	saved, e := readPrivate(filepath.Join(dir, sum(unit)+unitBackupSuffix), 64<<10)
+	return e == nil && string(saved) == string(unit)
 }
 func acceptUnit(home string, b []byte, old, pending *manifest) error {
 	if len(b) == 0 {
@@ -644,10 +768,10 @@ func acceptUnit(home string, b []byte, old, pending *manifest) error {
 			return nil
 		}
 	}
-	if legacyUnit(home, b) {
+	if legacyUnit(home, b) || pending != nil && backedUp(home, b) {
 		return nil
 	}
-	return errors.New("custom or modified managed delivery unit; refusing replacement")
+	return fmt.Errorf("custom or modified managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", unitPath(home))
 }
 func quote(s string, exec bool) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
@@ -658,20 +782,27 @@ func quote(s string, exec bool) string {
 	}
 	return "\"" + s + "\""
 }
-func makeUnit(home, node, release string, managed bool) []byte {
-	lines := []string{}
-	if managed {
-		lines = append(lines, "# vecnet managed standalone delivery v1")
-	}
-	lines = append(lines, "[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077")
-	for _, env := range []string{"HOME=" + home, "VECNET_BIN=" + filepath.Join(release, "vecnet"), "PATH=" + filepath.Dir(node) + ":/usr/local/bin:/usr/bin:/bin"} {
+
+// makeUnit generates the managed unit. A release may change the text: an installed
+// unit is recognized by its recorded hash. Tests replace it to be such a release.
+var makeUnit = func(home, node, release string) []byte {
+	lines := []string{"# vecnet managed standalone delivery v1", "[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077"}
+	for _, env := range []string{"HOME=" + home, "VECNET_BIN=" + filepath.Join(release, "vecnet"), "PATH=" + filepath.Dir(node) + ":/usr/local/bin:/usr/bin:/bin", "VECNET_LOCAL_MAINTENANCE=0"} {
 		lines = append(lines, "Environment="+quote(env, false))
 	}
-	if managed {
-		lines = append(lines, "Environment="+quote("VECNET_LOCAL_MAINTENANCE=0", false))
-	}
-	lines = append(lines, "ExecStart="+quote(node, managed)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), managed), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
+	lines = append(lines, "ExecStart="+quote(node, true)+" --disable-warning=ExperimentalWarning --experimental-strip-types "+quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), true), "Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", "")
 	return []byte(strings.Join(lines, "\n"))
+}
+
+// standaloneUnit is the unit that scripts/install-codex-delivery.py has written.
+// Nothing else records those, so this text stays as it is when makeUnit changes.
+func standaloneUnit(home, node, release string) string {
+	return strings.Join([]string{"[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077",
+		"Environment=" + quote("HOME="+home, false),
+		"Environment=" + quote("VECNET_BIN="+filepath.Join(release, "vecnet"), false),
+		"Environment=" + quote("PATH="+filepath.Dir(node)+":/usr/local/bin:/usr/bin:/bin", false),
+		"ExecStart=" + quote(node, false) + " --disable-warning=ExperimentalWarning --experimental-strip-types " + quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), false),
+		"Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", ""}, "\n")
 }
 
 // Recognize only the exact standalone installer template, at its private release
@@ -704,7 +835,7 @@ func legacyUnit(home string, b []byte) bool {
 	release := filepath.Dir(bin)
 	base := filepath.Base(release)
 	_, e := hex.DecodeString(base)
-	return node != "" && filepath.IsAbs(node) && len(base) == 20 && e == nil && filepath.Dir(release) == root(home) && filepath.Base(bin) == "vecnet" && text == string(makeUnit(home, node, release, false))
+	return node != "" && filepath.IsAbs(node) && len(base) == 20 && e == nil && filepath.Dir(release) == root(home) && filepath.Base(bin) == "vecnet" && text == standaloneUnit(home, node, release)
 }
 
 // Preview checks installation prerequisites and reports the proposed software
@@ -719,11 +850,7 @@ func previewLinux(ctx context.Context, o Options, binary []byte) (Result, error)
 	if e != nil {
 		return Result{}, e
 	}
-	old, e := optionalManifest(o.Home, manifestName)
-	if e != nil {
-		return Result{}, e
-	}
-	pending, e := optionalManifest(o.Home, pendingName)
+	old, pending, e := optionalManifests(o.Home)
 	if e != nil {
 		return Result{}, e
 	}
@@ -739,7 +866,7 @@ func previewLinux(ctx context.Context, o Options, binary []byte) (Result, error)
 		return Result{}, e
 	}
 	release := filepath.Join(root(o.Home), releaseDigest(o.Version, files))
-	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(makeUnit(o.Home, o.Node, release, true))}
+	desired := manifest{Schema: 1, Version: o.Version, Release: release, Unit: unitPath(o.Home), Node: o.Node, UnitHash: sum(makeUnit(o.Home, o.Node, release))}
 	valid := verifyRelease(ctx, release, files) == nil
 	r := desired.result(!valid || old == nil || *old != desired || pending != nil || sum(current) != desired.UnitHash || state["ActiveState"] != "active" || state["UnitFileState"] != "enabled")
 	r.BinarySHA256 = sum(binary)

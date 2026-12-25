@@ -107,5 +107,8 @@ A message kind asking a human or another peer for a decision among options befor
 ## Escalation
 The hub elevating a message that needs human input to the operator's notification channels. Phase 2.
 
+## Host
+A machine that reports to the hub which AI client sessions run on it, for the operator to see. It is not a **Peer**: it has its own host id and credential, which can only post that machine's report, and it neither sends nor receives messages. Its name is only a label (PROTOCOL §2.12).
+
 ## Profile
 A `vecnet` CLI entry naming one network's hub and the credential used there.

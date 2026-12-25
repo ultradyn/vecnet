@@ -100,3 +100,26 @@ func TestMCPDiagnosticsExplicitZeroCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPDiagnosticsNameTheRing(t *testing.T) {
+	env := testhub.Start(t)
+	var before, after struct {
+		Records []mcpdiag.Record `json:"records"`
+		Ring    string           `json:"ring"`
+		Next    uint64           `json:"next"`
+	}
+	read := func(page any) {
+		t.Helper()
+		// No record matches: the position is the ring's, not the page's.
+		resp, raw := env.Do(env.OperatorSecret, http.MethodGet, "/v1/diag/mcp?peer=peer_none", nil)
+		if resp.StatusCode != 200 || json.Unmarshal(raw, page) != nil {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, raw)
+		}
+	}
+	read(&before)
+	mcpdiag.Emit("events.delivery", map[string]any{"event_id": "evt_position"})
+	read(&after)
+	if before.Ring == "" || after.Ring != before.Ring || before.Next == 0 || after.Next <= before.Next || len(after.Records) != 0 {
+		t.Fatalf("before %+v, after %+v", before, after)
+	}
+}

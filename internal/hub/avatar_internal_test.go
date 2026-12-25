@@ -6,12 +6,15 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"net/http"
 	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/auth"
 )
 
 // Security: a large decode runs alone. Small ones used to run beside it, and
@@ -121,6 +124,143 @@ func TestAvatarDecodeSlotsAllGetTurns(t *testing.T) {
 	wg.Wait()
 }
 
+// Security: a caller has at most its share of the places for images, queues for
+// no more than that, and leaves nothing behind.
+func TestAvatarImageShares(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	patient, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	var shares avatarShares
+	take := func(caller string) func() {
+		t.Helper()
+		release, err := shares.take(patient, caller)
+		if err != nil {
+			t.Fatalf("%s got no place: %v", caller, err)
+		}
+		release = sync.OnceFunc(release)
+		t.Cleanup(release)
+		return release
+	}
+	waits := func(caller string, held int) {
+		t.Helper()
+		// The loop is because select may notice the cancelled context first.
+		for range 50 {
+			release, err := shares.take(gone, caller)
+			if err == nil {
+				release()
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: err = %v; want it to wait", caller, err)
+			}
+		}
+		if len(avatarImages) != held {
+			t.Fatalf("%d places taken, want %d", len(avatarImages), held)
+		}
+	}
+
+	var releases []func()
+	for range MaxAvatarImagesPerCaller {
+		releases = append(releases, take("a"))
+	}
+	waits("a", MaxAvatarImagesPerCaller)
+	// A place given back frees one place, not the caller's whole share.
+	releases[0]()
+	releases[0] = take("a")
+	waits("a", MaxAvatarImagesPerCaller)
+	got := make(chan error, 1)
+	go func() {
+		release, err := shares.take(patient, "a")
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	for i := len(releases); i < MaxAvatarImages; i++ {
+		releases = append(releases, take(string(rune('b'+i))))
+	}
+	waits("z", MaxAvatarImages)
+	if s := shares.shares["z"]; s != nil {
+		t.Fatalf("a caller that gave up is still counted: %+v", s)
+	}
+	// One that has a place and gave up waiting for its next can still get it.
+	last := len(releases) - 1
+	waits(string(rune('b'+last)), MaxAvatarImages)
+	releases[last-1]()
+	releases = append(releases, take(string(rune('b'+last))))
+	for _, release := range releases {
+		release()
+	}
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	if len(shares.shares) != 0 || len(avatarImages) != 0 {
+		t.Fatalf("%d callers still counted and %d places taken; want none", len(shares.shares), len(avatarImages))
+	}
+}
+
+// A peer's images count for the peer whichever credential it uses; a principal
+// or the operator has one share for all the peers it acts for.
+func TestAvatarCaller(t *testing.T) {
+	for want, callers := range map[string][]auth.Caller{
+		"peer_a": {{Kind: "peer", PeerID: "peer_a", PrincipalID: "prn_a"}, {Kind: "principal", PeerID: "peer_a", PrincipalID: "prn_a"}},
+		"prn_a":  {{Kind: "principal", PrincipalID: "prn_a"}},
+		"prn_b":  {{Kind: "principal", PrincipalID: "prn_b"}},
+		"prn_op": {{Kind: "operator", PeerID: "peer_op", PrincipalID: "prn_op"}, {Kind: "operator", PrincipalID: "prn_op"}},
+	} {
+		for _, c := range callers {
+			if got := avatarCaller(c); got != want {
+				t.Errorf("%+v counts as %q, want %q", c, got, want)
+			}
+		}
+	}
+}
+
+// An upload that finds no decode place in time is told to come back: an answer
+// after the server's write timeout would never reach it.
+func TestNormalizeAvatarWaitEnds(t *testing.T) {
+	encode := func(side int) []byte {
+		var b bytes.Buffer
+		if err := png.Encode(&b, image.NewNRGBA(image.Rect(0, 0, side, side))); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	small, large := encode(64), encode(1500)
+	busy := func(what string, data []byte) {
+		t.Helper()
+		_, err := normalizeAvatar(context.Background(), 10*time.Millisecond, data)
+		var e *APIError
+		if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests || e.Code != "avatar_busy" {
+			t.Fatalf("%s: err = %v; want 429 avatar_busy", what, err)
+		}
+		if secs, ok := e.Details["retry_after_seconds"].(int); !ok || secs < 1 {
+			t.Fatalf("%s: details = %v; want retry_after_seconds", what, e.Details)
+		}
+	}
+	for _, need := range []int64{smallAvatarDecode, smallAvatarDecode + 1} {
+		release, err := avatarDecodeSlot(context.Background(), need)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = sync.OnceFunc(release)
+		t.Cleanup(release)
+		busy("a large image", large)
+		if need > smallAvatarDecode {
+			busy("a small image", small)
+		}
+		release()
+		if len(avatarDecodes) != 0 || len(largeAvatarDecode) != 0 {
+			t.Fatalf("places still held: %d of any size, %d large", len(avatarDecodes), len(largeAvatarDecode))
+		}
+		for _, data := range [][]byte{small, large} {
+			if _, err := normalizeAvatar(context.Background(), time.Minute, data); err != nil {
+				t.Fatalf("with every place free: %v", err)
+			}
+		}
+	}
+}
+
 // Security: what a large decode leaves behind is collected before the next one
 // may start, so uploads in a row do not add up.
 func TestNormalizeAvatarFreesLargeDecode(t *testing.T) {
@@ -131,7 +271,7 @@ func TestNormalizeAvatarFreesLargeDecode(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	if _, err := normalizeAvatar(context.Background(), b.Bytes()); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, b.Bytes()); err != nil {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
@@ -165,16 +305,16 @@ func TestNormalizeAvatarRunsLargeDecodesAlone(t *testing.T) {
 	for name, data := range map[string][]byte{"large PNG": encode(1500), "lossless WebP": webp} {
 		// The loop is because select may notice the cancelled context first.
 		for range 20 {
-			if _, err := normalizeAvatar(gone, data); !errors.Is(err, context.Canceled) {
+			if _, err := normalizeAvatar(gone, time.Minute, data); !errors.Is(err, context.Canceled) {
 				t.Fatalf("%s beside a small decode: err = %v; want it to wait", name, err)
 			}
 		}
 	}
-	if _, err := normalizeAvatar(context.Background(), encode(64)); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, encode(64)); err != nil {
 		t.Fatalf("small PNG beside a small decode: %v", err)
 	}
 	release()
-	if _, err := normalizeAvatar(context.Background(), webp); err != nil {
+	if _, err := normalizeAvatar(context.Background(), time.Minute, webp); err != nil {
 		t.Fatalf("lossless WebP with nothing beside it: %v", err)
 	}
 }

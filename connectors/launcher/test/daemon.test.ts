@@ -1,8 +1,8 @@
-import { writePrivate, makePublicReadable, removeTree } from './fixtures/platform.ts';
+import { writePrivate, makePublicReadable, removeTree, symlinkSync } from './fixtures/platform.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ import type { HubApi } from '../../hub-client/src/ports.ts';
 import { cursorPurgedHook, DaemonError, RECOVERY_EXIT, startDaemon, startFailure } from '../src/daemon.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import { createFakeBackend } from './fake-backend.ts';
-import { harness, launch, launched, message, settle, until, LAUNCHER, REQUESTER, T0 } from './daemon-harness.ts';
+import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
@@ -436,4 +436,18 @@ test('scoped backend modes honor the same configured policy union as global disc
   const d = launch(h.clock.now(), { permission_mode: 'read-only' });
   await h.push('delivery', d);
   await until(() => h.launches() === 1, 'advertised read-only launch accepted');
+});
+
+test('the daemon routes on the path as requested, so a link out of ~/.config still goes to the operator', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'vl-daemon-home-')));
+  t.after(() => removeTree(home));
+  mkdirSync(join(home, '.config')); mkdirSync(join(home, 'dotfiles')); symlinkSync(join(home, 'dotfiles'), join(home, '.config', 'fish'));
+  const h = await harness(t, { env: { HOME: home, VECNET_CODEX_BINDINGS: join(home, 'codex-bindings.json') }, cfg: { approvals: { to_operator: { presets: ['privileged'] } } } });
+  const { jobId } = await launched(h);
+  const options = [{ id: 'allow', label: 'Allow once', grants: 'once' as const }, { id: 'deny', label: 'Deny', grants: 'deny' as const }];
+  void h.backend.requestPermission(jobId, { requestId: 'p1', summary: 'Write', options, defaultOnExpiry: 'deny',
+    permission: { kind: 'edit', backend_method: 'file/edit', scope: 'once', options, paths: [{ path: '~/.config/fish/config.fish', access: 'write' }],
+      fidelity: { kind: 'reported', command: 'none', paths: 'reported', host: 'none' }, backend_raw: {} } });
+  await until(() => h.sends().some(s => s.kind === 'approval_request'), 'approval_request');
+  assert.deepEqual(h.sends().find(s => s.kind === 'approval_request')!.recipients, [OPERATOR]);
 });

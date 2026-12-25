@@ -238,6 +238,9 @@ func (a *app) launcherSetup(p launcherPaths, o opts) error {
 	if err = a.useStoredHub(p.Name, profile); err != nil {
 		return err
 	}
+	if err = a.sendAs(p.Name, profile); err != nil {
+		return err
+	}
 	// Resolve both authenticated identity and directory kind. No watch, ack,
 	// enrolment, hook registration or profile rewrite occurs during setup.
 	c := newClient(profile.Hub, profile.Secret)

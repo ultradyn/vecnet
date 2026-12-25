@@ -249,6 +249,9 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		// Bind is a non-hook command: record best-effort first-use trust before
 		// looking up the authenticated caller, as ordinary hub commands do.
 		a.ensurePin(name, p)
+		if err := a.sendAs(name, p); err != nil {
+			return err
+		}
 		c = newClient(p.Hub, p.Secret)
 		c.allowHTTP = p.AllowInsecureHTTP || a.getenv(insecureEnv) == "1"
 		if label := a.operatorLabel(p); label != nil {

@@ -203,6 +203,7 @@ type (
 	chatReadMsg struct {
 		thread string
 		last   string // the newest message when the mark was asked for
+		must   bool   // it was asked for by mustMark
 		marked int
 		err    error
 	}
@@ -234,8 +235,12 @@ type chatScreen struct {
 	// opened or loaded again, not the next tick, so a hub that keeps failing
 	// sees one POST per reload rather than a storm.
 	readAsk, readFailed map[string]string
-	answers             map[string]chatAnswerState
-	prompt              *opapi.OpenApproval // the approval waiting for its digit
+	// mustMark holds threads opened from the inbox, to mark once whatever the
+	// log shows: the item may be a reaction, which is no message of it. A mark
+	// that fails puts its thread back.
+	mustMark map[string]bool
+	answers  map[string]chatAnswerState
+	prompt   *opapi.OpenApproval // the approval waiting for its digit
 
 	overlay          chatOverlay
 	matrixX, matrixY int
@@ -248,7 +253,7 @@ type chatScreen struct {
 }
 
 func newChatScreen() Screen {
-	return &chatScreen{follow: true, othersOpen: true, otherLimit: otherPage, followList: true, drafts: map[string]*chatDraft{}, readTo: map[string]string{}, readAsk: map[string]string{}, readFailed: map[string]string{}, answers: map[string]chatAnswerState{}, newKeys: map[chatNewAttempt]string{}}
+	return &chatScreen{follow: true, othersOpen: true, otherLimit: otherPage, followList: true, drafts: map[string]*chatDraft{}, readTo: map[string]string{}, readAsk: map[string]string{}, readFailed: map[string]string{}, mustMark: map[string]bool{}, answers: map[string]chatAnswerState{}, newKeys: map[chatNewAttempt]string{}}
 }
 
 func (s *chatScreen) Title() string { return "chat" }
@@ -333,8 +338,8 @@ func (s *chatScreen) register(m *Model) {
 	m.Commands["react"] = Command{Help: "[n] <emoji|name> [--wake|--wake-idle|--hold]  toggle a reaction; n counts back from the newest message (1 = newest), default the selected one", Run: s.commandReact}
 }
 
-// track resets everything that belongs to one thread when another is opened,
-// whoever opened it.
+// track resets everything that belongs to one thread when another is opened, or
+// the same one again, whoever opened it.
 func (s *chatScreen) track(m *Model) {
 	if s.thread == m.CurrentThread {
 		return
@@ -348,9 +353,18 @@ func (s *chatScreen) track(m *Model) {
 	}
 }
 
-// sync opens the first thread and marks the shown thread read, once this
-// screen is the one on display. A Preferences overlay keeps the chat tab
-// selected underneath, so the tab number alone is not visibility.
+// showsEnd reports whether the tab, when it is on display, shows the log at its
+// newest message. A message below what is drawn, or behind something, has not
+// been seen. The size is 0 until the terminal has told it.
+func (s *chatScreen) showsEnd(m *Model) bool {
+	covered := m.firstLoading() || m.W > 0 && m.small() || s.overlay != chatNoOverlay
+	return !covered && s.following()
+}
+
+// sync opens the first thread, once this screen is the one on display, and
+// marks the shown thread read, once its log shows the newest message. A
+// Preferences overlay keeps the chat tab selected underneath, so the tab
+// number alone is not visibility.
 func (s *chatScreen) sync(m *Model) tea.Cmd {
 	if m.active() != s || m.Help || m.stopped() {
 		return nil
@@ -362,18 +376,26 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 		}
 	}
 	st := m.Data.Thread[m.CurrentThread]
-	if st == nil || st.Loading || len(st.Messages) == 0 {
+	id, last := m.CurrentThread, ""
+	if !m.upToDate(id) || !s.showsEnd(m) || s.readAsk[id] != "" {
 		return nil
 	}
-	id, last := m.CurrentThread, st.Messages[len(st.Messages)-1].MessageID
-	if s.readTo[id] == last || s.readAsk[id] != "" || s.readFailed[id] == last {
+	if n := len(st.Messages); n > 0 {
+		last = st.Messages[n-1].MessageID
+	}
+	if failed, ok := s.readFailed[id]; ok && failed == last {
 		return nil
 	}
+	must := s.mustMark[id]
+	if !must && (last == "" || s.readTo[id] == last) {
+		return nil
+	}
+	delete(s.mustMark, id)
 	s.readAsk[id] = last
 	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
 		r, err := api.ReadThread(ctx, id)
-		return chatReadMsg{thread: id, last: last, marked: r.Marked, err: err}
+		return chatReadMsg{thread: id, last: last, must: must, marked: r.Marked, err: err}
 	}
 }
 
@@ -381,6 +403,9 @@ func (s *chatScreen) onRead(msg chatReadMsg, m *Model) tea.Cmd {
 	delete(s.readAsk, msg.thread)
 	if msg.err != nil {
 		s.readFailed[msg.thread] = msg.last
+		if msg.must {
+			s.mustMark[msg.thread] = true
+		}
 		m.Toast("mark read: "+msg.err.Error(), true)
 		return nil
 	}
@@ -418,6 +443,19 @@ func (s *chatScreen) index(st *ThreadState) int {
 		return i
 	}
 	return last
+}
+
+// shownRows is the span of st's messages that a screen h rows high may show:
+// each message takes a row or more, so h either side of the selection covers it.
+func (s *chatScreen) shownRows(st *ThreadState, h int) (from, to int) {
+	if s.overlay == chatMatrix && len(st.Matrix.Rows) > 0 {
+		top := min(max(s.matrixY, 0), max(len(st.Matrix.Rows)-max(h, 1), 0))
+		id := st.Matrix.Rows[top].MessageID
+		i := slices.IndexFunc(st.Messages, func(msg envelope.Message) bool { return msg.MessageID == id })
+		return i, i + h
+	}
+	i := s.index(st)
+	return i - h, i + h
 }
 
 func (s *chatScreen) selected(st *ThreadState) *envelope.Message {
@@ -519,6 +557,12 @@ func (s *chatScreen) onKey(msg tea.KeyPressMsg, m *Model) tea.Cmd {
 	case "m":
 		if st != nil {
 			s.overlay, s.matrixX, s.matrixY = chatMatrix, 0, 1<<30
+			// Not every change of a receipt is told to this client, so the
+			// matrix opens on rows fetched whole.
+			for i := range st.Messages {
+				st.askRows(st.Messages[i].MessageID)
+			}
+			return m.startLoads([]string{threadPrefix + m.CurrentThread}, nil)
 		}
 	case "f":
 		if picked := s.selected(st); picked != nil && len(picked.Attachments) > 0 {
@@ -1058,7 +1102,7 @@ func (s *chatScreen) commandMsg(m *Model, args []string) tea.Cmd {
 		return s.refuseMsg(m, args, "usage: msg <peer-prefix> <text>")
 	}
 	if m.stopped() {
-		return s.refuseMsg(m, args, m.Conn+": restart with a valid profile")
+		return s.refuseMsg(m, args, m.Conn+": "+m.restartHow())
 	}
 	id, peer, why := chatPeerFor(m.Data.Peers, args)
 	if why != "" {
@@ -1129,7 +1173,7 @@ func (s *chatScreen) commandReact(m *Model, args []string) tea.Cmd {
 		return refuse(syntax)
 	}
 	if m.stopped() {
-		return refuse(m.Conn + ": restart with a valid profile")
+		return refuse(m.Conn + ": " + m.restartHow())
 	}
 	id := m.CurrentThread
 	st := m.Data.Thread[id]
@@ -1390,7 +1434,14 @@ func (s *chatScreen) onAnswered(msg chatAnsweredMsg, m *Model) tea.Cmd {
 // chatExpired reads the deadline against the hub's clock (Review Focus 3).
 func chatExpired(m *Model, at string) bool {
 	t, err := envelope.ParseTime(at)
-	return err == nil && !m.HubNow().Before(t)
+	if err != nil {
+		return false
+	}
+	gone := !m.HubNow().Before(t)
+	if !gone {
+		m.redrawOn(t)
+	}
+	return gone
 }
 
 // chatSpill is a spilled message's full-text attachment: the hub appends it
@@ -1645,6 +1696,9 @@ func (s *chatScreen) viewChips(m *Model, w int) string {
 	var b strings.Builder
 	used := 0
 	for i := range d.atts {
+		if d.atts[i].state == chatAttUploading { // its progress sends no message
+			m.redrawNextTick()
+		}
 		text := d.atts[i].chip(chatChipNameMax)
 		sep := ""
 		if i > 0 {
@@ -2169,6 +2223,7 @@ func (l *chatLog) countdown(at string) string {
 	if err != nil {
 		return ""
 	}
+	l.m.redrawStep(t, time.Minute)
 	left := t.Sub(l.m.HubNow())
 	text := fmt.Sprintf("%dm", int(left.Minutes()))
 	if left >= time.Hour {
@@ -2287,17 +2342,40 @@ func (s *chatScreen) window(n, picked, h int, height func(int) int) int {
 func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 	id := m.CurrentThread
 	muted := m.th.Fg(theme.Muted)
+	start := ": :msg <peer> <text> starts one"
+	if m.stopped() { // it would be refused
+		start = ""
+	}
 	switch {
-	case id == "" && len(m.Data.Threads.Threads) == 0:
-		return muted.Render("no threads yet: :msg <peer> <text> starts one")
+	case id == "" && m.Data.ThreadsKnown && len(m.Data.Threads.Threads) == 0:
+		return muted.Render(ansi.Wrap("no threads yet"+start, w, " "))
+	case id == "" && m.stopped() && !m.Data.ThreadsKnown:
+		return m.th.Fg(theme.Error).Render("not loaded: " + m.Conn)
+	case id == "" && !s.listing(m):
+		return muted.Render(ansi.Wrap("no thread open"+start, w, " "))
 	case st == nil || st.Loading:
 		return muted.Render("loading")
 	}
 	if err := m.Data.Errs[threadPrefix+id]; err != nil && len(st.Messages) == 0 {
 		return m.th.Fg(theme.Error).Render(ansi.Truncate(Clean("could not load: "+err.Error()), w, "…"))
 	}
+	if st.Detail.Now == "" && m.stopped() { // the hub puts now in every detail
+		return m.th.Fg(theme.Error).Render("not loaded: " + m.Conn)
+	}
 	if len(st.Messages) == 0 {
 		return muted.Render("no messages yet")
+	}
+	note := ""
+	if st.more { // newer messages, or held ones that are being fetched again
+		h--
+		note = "\n" + muted.Render("loading the rest of the thread")
+		if !m.inflight[threadPrefix+id] {
+			why := "ctrl+l tries again"
+			if m.stopped() {
+				why = m.Conn
+			}
+			note = "\n" + m.th.Fg(theme.Error).Render(ansi.Truncate("not all loaded: "+why, w, "…"))
+		}
 	}
 	l := s.newChatLog(m, st, w, h)
 	picked := s.index(st)
@@ -2317,7 +2395,7 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 			lines = append(lines, row.render(m.th, w, i == picked))
 		}
 	}
-	return strings.Join(lines[:min(len(lines), h)], "\n")
+	return strings.Join(lines[:min(len(lines), h)], "\n") + note
 }
 
 // chatPresence is self-reported presence in four cells, in its role.

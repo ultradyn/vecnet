@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -44,6 +45,19 @@ func TestActivityFeedFanOut(t *testing.T) {
 		}
 		if s.TakeLost() {
 			t.Fatal("a reading subscriber was marked lost")
+		}
+	}
+}
+
+// Clients read these frames, so a new event type must not change them.
+func TestActivityEventJSON(t *testing.T) {
+	for want, ev := range map[string]hub.ActivityEvent{
+		`{"thread_id":"thr_1","at":"T"}`: {Type: "thread", ThreadID: "thr_1", At: "T"},
+		`{"thread_id":"thr_1","message_id":"msg_1","sender":"peer_1","kind":"message","at":"T"}`: {
+			Type: "message", ThreadID: "thr_1", MessageID: "msg_1", Sender: "peer_1", Kind: "message", At: "T"},
+	} {
+		if raw, err := json.Marshal(ev); err != nil || string(raw) != want {
+			t.Errorf("%s event = %s, %v; want %s", ev.Type, raw, err, want)
 		}
 	}
 }

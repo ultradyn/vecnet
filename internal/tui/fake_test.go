@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -340,6 +344,9 @@ type pump struct {
 	m    *Model
 	msgs chan tea.Msg
 	done chan struct{}
+	// running counts the commands whose message is not queued yet. The ones
+	// that wait for the tail or the clock are left out: they may never end.
+	running atomic.Int64
 }
 
 func newPump(t *testing.T, m *Model) *pump {
@@ -353,7 +360,15 @@ func (p *pump) run(cmd tea.Cmd) {
 	if cmd == nil {
 		return
 	}
+	name := runtime.FuncForPC(reflect.ValueOf(cmd).Pointer()).Name()
+	counted := !strings.Contains(name, "Tail.func") && !strings.Contains(name, ".Tick.func")
+	if counted {
+		p.running.Add(1)
+	}
 	go func() {
+		if counted {
+			defer p.running.Add(-1)
+		}
 		msg := cmd()
 		if msg == nil {
 			return
@@ -413,6 +428,14 @@ func (p *pump) until(what string, cond func() bool) {
 func (p *pump) idle() {
 	p.t.Helper()
 	p.until("loads to finish", func() bool { return len(p.m.inflight) == 0 && len(p.msgs) == 0 })
+}
+
+// settled waits until no command is running and no message is queued, so
+// nothing more happens until the test, its tail or its clock does something.
+func (p *pump) settled() {
+	p.t.Helper()
+	// running first: a command queues its message before it stops counting.
+	p.until("everything to settle", func() bool { return p.running.Load() == 0 && len(p.msgs) == 0 })
 }
 
 // loaded waits until each method has been called and its load has landed.

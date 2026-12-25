@@ -5,7 +5,6 @@ package localruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
 )
+
+const unitBackupSuffix = ".task.json"
 
 func windowsHome(home string) (string, error) {
 	if home == "" || !filepath.IsAbs(home) || unsafeWindowsPath(home) {
@@ -164,6 +166,7 @@ func atomicWriteIf(path string, b []byte, mode fs.FileMode, check func() error) 
 	}
 	return platform.SyncDir(dir)
 }
+func executable(path string) bool { return platform.CheckPath(path, false, false) == nil }
 func syncDir(path string) error {
 	f, e := platform.OpenDir(path)
 	if e != nil {
@@ -178,6 +181,9 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 		return nil, e
 	}
 	defer f.Close()
+	return readLimited(f, limit)
+}
+func readLimited(f *os.File, limit int64) ([]byte, error) {
 	st, e := f.Stat()
 	if e != nil {
 		return nil, e
@@ -213,17 +219,8 @@ func readManifest(home, name string) (manifest, error) {
 	if e = decodePrivateJSON(b, &m); e != nil {
 		return m, errors.New("invalid runtime manifest JSON")
 	}
-	hash := filepath.Base(m.Release)
-	_, he := hex.DecodeString(hash)
-	if m.Schema != 1 || m.Version == "" || len(m.Version) > 256 || unsafeString(m.Version) || len(hash) != 64 || he != nil || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeWindowsPath(m.Node) {
+	if m.Schema != 1 || m.Version == "" || len(m.Version) > 256 || unsafeString(m.Version) || !validHash(filepath.Base(m.Release)) || filepath.Dir(m.Release) != root(home) || m.Unit != unitPath(home) || !filepath.IsAbs(m.Node) || unsafeWindowsPath(m.Node) || !validHash(m.UnitHash) {
 		return m, errors.New("incompatible or unsafe runtime manifest; setup pending")
-	}
-	unit, e := windowsDefinition(home, m.Node, m.Release)
-	if e != nil {
-		return m, e
-	}
-	if m.UnitHash != sum(unit) {
-		return m, errors.New("incompatible Windows runtime task definition; setup pending")
 	}
 	return m, nil
 }
@@ -301,7 +298,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if !repairAllowed {
 			return false, errors.New("unrecognized staged release is modified; refusing replacement")
 		}
-		if e = safeBackupTree(ctx, release); e != nil {
+		if _, e = safeBackupTree(ctx, release); e != nil {
 			return false, e
 		}
 		damaged = true
@@ -309,7 +306,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		return false, e
 	}
 	// Inherited DACLs do not establish TokenUser ownership on elevated tokens.
-	tmp, e := platform.MkdirTemp(root(home), ".release-*")
+	tmp, e := platform.MkdirTemp(root(home), staged+"*")
 	if e != nil {
 		return false, e
 	}
@@ -350,7 +347,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 	}
 	if damaged {
-		backups := filepath.Join(root(home), "repair-backups")
+		backups := filepath.Join(root(home), repairBackups)
 		if e = mkdirSafe(home, backups, 0700); e != nil {
 			return false, e
 		}
@@ -364,40 +361,95 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		if e = platform.Replace(release, backup); e != nil {
 			return false, e
 		}
+		stampBackup(backup)
 	}
 	if e = platform.Replace(tmp, release); e != nil {
 		return false, e
 	}
 	return damaged || repairAllowed, syncDir(root(home))
 }
+
+// walkPrivate checks a private tree and calls visit for each file and directory in
+// it, and for the tree itself, with "" as its name. Each entry is opened from its
+// parent's handle: opening by path starts at the drive root every time. No handle
+// is open after the return, because the caller may move the tree next.
+func walkPrivate(ctx context.Context, path string, limit int, tooMany string, visit func(name string, f *os.File, directory bool) error) error {
+	dir, e := platform.OpenDir(path)
+	if e != nil {
+		return e
+	}
+	entries := 0
+	count := func() error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		if entries++; entries > limit {
+			return errors.New(tooMany)
+		}
+		return nil
+	}
+	var walk func(dir *os.File, name string) error
+	walk = func(dir *os.File, name string) error {
+		defer dir.Close()
+		if e := count(); e != nil {
+			return e
+		}
+		if e := platform.CheckFile(dir, true, true); e != nil {
+			return e
+		}
+		if e := visit(name, dir, true); e != nil {
+			return e
+		}
+		for {
+			// In batches, so that the limit ends a huge directory early.
+			batch, e := dir.ReadDir(256)
+			if e != nil && e != io.EOF {
+				return e
+			}
+			for _, d := range batch {
+				name := filepath.Join(name, d.Name())
+				if d.IsDir() {
+					child, e := platform.OpenWindowsDirAt(dir, d.Name())
+					if e != nil {
+						return e
+					}
+					if e = walk(child, name); e != nil {
+						return e
+					}
+					continue
+				}
+				if e := count(); e != nil {
+					return e
+				}
+				// OpenAt checks the file, and refuses a link.
+				f, e := platform.OpenAt(dir, d.Name(), os.O_RDONLY, 0)
+				if e != nil {
+					return e
+				}
+				e = visit(name, f, false)
+				f.Close()
+				if e != nil {
+					return e
+				}
+			}
+			if e == io.EOF || len(batch) == 0 {
+				return nil
+			}
+		}
+	}
+	return walk(dir, "")
+}
 func verifyRelease(ctx context.Context, release string, files map[string][]byte) error {
-	seen, entries := 0, 0
-	e := filepath.WalkDir(release, func(path string, d fs.DirEntry, e error) error {
-		if ce := ctx.Err(); ce != nil {
-			return ce
-		}
-		if e != nil {
-			return e
-		}
-		entries++
-		if entries > len(files)*4+32 {
-			return errors.New("too many runtime integrity entries; repair required")
-		}
-		if e = platform.CheckPath(path, d.IsDir(), true); e != nil {
-			return e
-		}
-		if d.IsDir() {
+	seen := 0
+	e := walkPrivate(ctx, release, len(files)*4+32, "too many runtime integrity entries; repair required", func(name string, f *os.File, directory bool) error {
+		if directory {
 			return nil
 		}
-		rel, e := filepath.Rel(release, path)
-		if e != nil {
-			return e
-		}
-		expected, ok := files[filepath.ToSlash(rel)]
+		expected, ok := files[filepath.ToSlash(name)]
 		if !ok {
 			return errors.New("unexpected staged runtime asset")
 		}
-		b, e := readPrivate(path, int64(len(expected)))
+		b, e := readLimited(f, int64(len(expected)))
 		if e != nil {
 			return e
 		}
@@ -415,20 +467,16 @@ func verifyRelease(ctx context.Context, release string, files map[string][]byte)
 	}
 	return nil
 }
-func safeBackupTree(ctx context.Context, path string) error {
-	entries := 0
-	return filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
+
+// Refuse reparse points and hard links even while preserving an unknown tree. The
+// result is the time of the last change to anything in the tree.
+func safeBackupTree(ctx context.Context, path string) (changed time.Time, e error) {
+	e = walkPrivate(ctx, path, 100000, "managed release backup inspection limit exceeded", func(_ string, f *os.File, _ bool) error {
+		st, e := f.Stat()
+		if e == nil && st.ModTime().After(changed) {
+			changed = st.ModTime()
 		}
-		if e = ctx.Err(); e != nil {
-			return e
-		}
-		entries++
-		if entries > 100000 {
-			return errors.New("managed release backup inspection limit exceeded")
-		}
-		// Refuse reparse points/hard links even while preserving an unknown tree.
-		return platform.CheckPath(p, d.IsDir(), true)
+		return e
 	})
+	return changed, e
 }

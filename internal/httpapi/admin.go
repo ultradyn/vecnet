@@ -208,7 +208,7 @@ func (s *server) adminAddPeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &envelope.SchemaError{Path: "/name", Message: "name is required"})
 		return
 	}
-	ttl, err := enrolTTL(top)
+	ttl, err := ttlField(top, "enrol_ttl_seconds")
 	if err != nil {
 		writeError(w, err)
 		return
@@ -464,7 +464,8 @@ func (s *server) adminListRoutes(w http.ResponseWriter, r *http.Request) {
 }
 
 // adminRemoveRoute is DELETE /v1/admin/routes/{id}: 204, or 404 for an
-// unknown route. Pending deliveries remain available through pull.
+// unknown route. Pending deliveries move to the route their recipient has
+// left; with none they remain available through pull.
 func (s *server) adminRemoveRoute(w http.ResponseWriter, r *http.Request) {
 	if err := readNoBody(r); err != nil {
 		writeError(w, err)
@@ -666,7 +667,8 @@ func (s *server) adminDeadLetters(w http.ResponseWriter, r *http.Request) {
 }
 
 // adminRetryDeadLetter is POST /v1/admin/dead-letters/{dly}/retry: 204; the
-// delivery is queued for push now and the push worker is kicked.
+// delivery is queued for push now and the push worker is kicked. One past its
+// expires_at is 422 expired.
 func (s *server) adminRetryDeadLetter(w http.ResponseWriter, r *http.Request) {
 	if err := readNoBody(r); err != nil {
 		writeError(w, err)

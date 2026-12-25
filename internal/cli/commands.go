@@ -40,6 +40,7 @@ import (
 	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/inboxview"
 	"github.com/XertroV/vecnet/internal/opapi"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Exit codes.
@@ -134,6 +135,8 @@ messaging:
        (preferred: keeps it out of shell history and ps); else $VECNET_ENROL_TOKEN
        --name N picks your display name when the invite leaves it open (once);
        the profile then defaults to its lowercase slug
+       a credential that profile NAME already holds is replaced; the config from
+       before is kept as config.toml.enrol-<time>.bak, which holds live credentials
   profile show | pin [--accept FP] | repoint URL [--force] | follow
        inspect or pin the hub identity, or verify a new hub URL before repointing
   guide [--net P]                                    the agent manual, filled in for profile P; needs no config
@@ -143,7 +146,8 @@ admin (operator credential):
   notice list | clear (ID | --kind K)
   principal add --name N
   principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K]
-  principal scope <prn> [--allow IDS] [--deny IDS]
+  principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
+       default scopes for peers it creates later; replaces both lists, as peer scope does
   principal list
   peer add --kind K --name N [--principal PRN]
   peer invite [--name N [--open-name]] [--kind K] [--principal PRN] [--ttl 24h] [--profile P] [--copy]
@@ -170,10 +174,15 @@ admin (operator credential):
        safe onboarding status; queued is not connected
   peer avatar <peer> (FILE|https://URL|--clear)       set or clear any peer's avatar
   peer rotate <peer>
-  peer scope <peer> [--allow IDS] [--deny IDS]        IDS: comma-separated or repeated
+  peer scope <peer> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
+       IDS: comma-separated or repeated; replaces both lists, so --deny alone ends an allow-list;
+       --clear removes both: the peer may then message everyone
   peer limits <peer> --sends-per-min N --threads-per-hour N
   peer rename <id> <name>
   peer disable <id> | peer enable <id> | peer archive <id> | peer unarchive <id>
+  host invite [--ttl 24h] [--copy]    prints the command to run on the machine, once
+  host list                           machines that may report, and when each last did
+  host revoke <host_id>
   route add --owner ID --url URL | route verify <route_id>
   route add --owner ID --kind grokbot --url URL --key-file PATH [--grokbot-transport delivery_v1|recipient_drain_v1]
   route list [--json] | route rotate <route_id> --key-file PATH | route remove <route_id>
@@ -187,7 +196,8 @@ admin (operator credential):
   team add --name N [--members IDS]
   team list | team members <id> --add IDS         adds only; IDS: comma-separated or repeated
   dead-letters list | dead-letters retry <dly> | dead-letters discard <dly>
-  notify set --url URL --filter F [--url URL --filter F]…
+  notify set (--url URL --filter F [--url URL --filter F]…|--clear)
+       replaces every notification route; --clear removes them all
   diag mcp [--peer ID] [--method M] [--limit N] [--follow]
   audit [--limit N]
   prefs list | prefs get KEY | prefs set KEY VALUE [--preview] [--apply-existing]
@@ -274,7 +284,11 @@ type app struct {
 	retainedRequestID string
 	// lostSend is the request of a send that may be stored although no answer
 	// says so. A verified hub follow posts it again unchanged.
-	lostSend         *envelope.SendRequest
+	lostSend *envelope.SendRequest
+	// sent is the profile that this command first used, see sendAs. When the command
+	// runs again after a hub move (rerun), it must not act as another peer.
+	sent             sentProfile
+	rerun            bool
 	prefsCmd         bool // preferences exit codes and JSON errors
 	claudeDeliverCmd bool // claude deliver's private 0/2/3/4/5 exit contract
 	// claudeDeliverParsed marks claude deliver's flags parsed: a later usage
@@ -367,6 +381,11 @@ func (a *app) parseGlobal(args []string) (rest []string, help bool, err error) {
 				val = args[i]
 			}
 			if name == "--net" {
+				// Taken for no --net, an unset variable would make this a bare
+				// run, which speaks as the operator.
+				if val == "" {
+					return nil, false, usageErr("--net is empty; name a profile, or leave --net out")
+				}
 				a.net = val
 			} else {
 				a.as = val
@@ -495,6 +514,9 @@ func (a *app) connect() (*client, string, cache, error) {
 	if !a.inHook && !a.inMCP {
 		a.ensurePin(name, p)
 	}
+	if err := a.sendAs(name, p); err != nil {
+		return nil, "", cache{}, err
+	}
 	dir, err := cacheDir(a.getenv)
 	if err != nil {
 		dir = ""
@@ -581,6 +603,7 @@ func (a *app) dispatch(cmd string, args []string) error {
 	if a.stdinConsumed && a.lostSend == nil { // a lost send keeps its text
 		return usageErr("hub followed; re-run the command (stdin was consumed)")
 	}
+	a.rerun = true
 	return a.dispatchOnce(cmd, a.withRetainedRequestID(cmd, args))
 }
 
@@ -674,6 +697,8 @@ func (a *app) dispatchOnce(cmd string, args []string) error {
 		return a.cmdAgent(args)
 	case "invite":
 		return a.cmdInvite(args)
+	case "host":
+		return a.cmdHost(args)
 	case "route":
 		return a.cmdRoute(args)
 	case "source":
@@ -761,11 +786,28 @@ func (a *app) cmdEnrol(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, taken := cfg.Profiles[name]; taken && defaulted {
+	old, taken := cfg.Profiles[name]
+	if taken && defaulted {
 		return usageErr(fmt.Sprintf("enrol: profile %q already exists in %s; pass --profile to choose another", name, path))
 	}
-	if err := configWritable(path); err != nil {
-		return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
+	if err := platform.Replaceable(path); err != nil {
+		return enrolUnwritable(err)
+	}
+	// The hub issued the old secret once as well, so it is kept before anything
+	// can replace it, and dropped again when nothing did.
+	backup, keep := "", false
+	if old.Secret != "" {
+		if backup, err = backupForEnrol(path, raw); err != nil {
+			return fmt.Errorf("enrol: the config with the present credential of profile %s cannot be backed up; invitation was not redeemed: %w", name, err)
+		}
+		defer func() {
+			if keep {
+				return
+			}
+			if err := os.Remove(backup); err != nil {
+				a.warn("the profile was not replaced, but its backup, which holds a live credential, could not be deleted: %v", err)
+			}
+		}()
 	}
 	// Persist the exact target before consuming a one-use invitation. A missing
 	// host identity is a capability limitation; persistence failures on a
@@ -809,9 +851,7 @@ func (a *app) cmdEnrol(args []string) error {
 	if display != "" {
 		req["name"] = display
 	}
-	c := newClient(hubURL, "")
-	c.allowHTTP = insecure || a.getenv(insecureEnv) == "1"
-	if err := c.do(a.ctx, http.MethodPost, "/v1/enrol", nil, req, &out); err != nil {
+	cancelSetup := func() {
 		if intent != nil {
 			intent.State = "canceled"
 			intent.Reason = "enrollment request did not commit credentials; use a fresh or still-valid invitation"
@@ -828,6 +868,18 @@ func (a *app) cmdEnrol(args []string) error {
 				fmt.Fprintf(a.stderr, "vecnet: could not record canceled claude setup: %v\n", e)
 			}
 		}
+	}
+	// The last step before the request: the backup and the intents use space too.
+	release, err := reserveForEnrol(path, raw, cfg)
+	if err != nil {
+		cancelSetup()
+		return enrolUnwritable(err)
+	}
+	defer release()
+	c := newClient(hubURL, "")
+	c.allowHTTP = insecure || a.getenv(insecureEnv) == "1"
+	if err := c.do(a.ctx, http.MethodPost, "/v1/enrol", nil, req, &out); err != nil {
+		cancelSetup()
 		// "unauthenticated" alone reads as a revoked invite; say what else
 		// it covers and how to get a fresh one.
 		var he *hubError
@@ -869,15 +921,42 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentHub = claudeIntent.Hub
 		enrolled.EnrollmentCaller = out.PeerID
 	}
-	aside, err := saveEnrolled(path, raw, cfg, name, enrolled)
+	release()
+	aside, before, left, err := saveEnrolled(path, raw, cfg, name, enrolled, backup)
+	keep = err == nil
 	if err != nil {
+		// The save can fail after the file was replaced.
+		now, readErr := loadConfig(path)
+		keep = readErr != nil || now.Profiles[name].Secret != old.Secret
+	}
+	if backup != "" && keep {
+		whose := "another credential"
+		if ids.Is(ids.Peer, old.PeerID) { // anything else in the file is not printed
+			whose = "the credential of " + old.PeerID
+		}
+		a.warn("profile %s held %s until this enrol; the config from before is kept as %s, which holds a live credential: delete it when you no longer need it", name, whose, backup)
+	}
+	if before != "" {
+		a.warn("another program saved %s while enrol ran, without a credential that it had before; the config from before is kept as %s, which holds live credentials: delete it when you no longer need it", path, before)
+	}
+	for _, file := range left {
+		a.warn("%s holds live credentials and could not be deleted: compare it with %s, and delete it when it has none that the config lacks", file, path)
+	}
+	if err != nil {
+		if aside != "" {
+			a.warn("another program saved %s while enrol ran; that version is kept as %s, which holds live credentials", path, aside)
+		}
 		// The secret was issued once and is never printed (PROTOCOL §12, §14
 		// inv. 6): name the peer and how to get a fresh credential instead.
 		fmt.Fprintf(a.stderr, "vecnet: could not durably save %s; %s is enrolled but its secret is not shown. Check the config path; if credentials are unavailable, ask the operator to rotate the secret (vecnet peer rotate %s) and save the new one with --profile %s\n", path, out.PeerID, out.PeerID, name)
 		return err
 	}
 	if aside != "" {
-		a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
+		if _, err := loadConfig(aside); err == nil {
+			a.warn("another program saved %s while enrol ran, with another credential in profile %s; that version is kept as %s, and the credential of this enrol is in effect", path, name, aside)
+		} else {
+			a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
+		}
 	}
 	// The one-use invitation is safely persisted. Setup may authenticate/read
 	// this config, so release its lock before reconciliation.
@@ -910,6 +989,10 @@ func (a *app) cmdEnrol(args []string) error {
 		fmt.Fprintf(a.stdout, "display name %s; use --net %s on every vecnet command\n", out.Name, name)
 	}
 	return nil
+}
+
+func enrolUnwritable(err error) error {
+	return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
 }
 
 const enrolUnauthHint = "the token may be mistyped, already used, re-issued or expired; ask the operator for a fresh invite (vecnet peer invite <peer>)"
@@ -1139,7 +1222,7 @@ func checkArgumentID(field, value string, kinds ...ids.Prefix) error {
 	// Classify only fixed known prefixes; no malformed or received bytes are
 	// ever interpolated into a local error, even when they look like an ID.
 	head, _, _ := strings.Cut(value, "_")
-	kindName := map[string]string{"thr": "thread", "msg": "message", "dly": "delivery", "job": "job", "apr": "approval", "src": "source", "prn": "principal", "ntc": "notice", "blo": "blob"}[head]
+	kindName := map[string]string{"thr": "thread", "msg": "message", "dly": "delivery", "job": "job", "apr": "approval", "src": "source", "prn": "principal", "ntc": "notice", "host": "host", "blo": "blob"}[head]
 	if kindName != "" {
 		label += " looks like a " + kindName + " ID"
 	} else if canonicalCursor(value) {
@@ -2222,11 +2305,11 @@ func (a *app) emitObject(out map[string]any, keys ...string) error {
 }
 
 func (a *app) cmdPrincipal(args []string) error {
-	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> [--allow IDS] [--deny IDS] | principal list"
+	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list"
 	specs := map[string]map[string]flagKind{
 		"add":    {"name": strFlag},
 		"limits": {"max-peers": strFlag, "creates-per-hour": strFlag, "kinds": strFlag},
-		"scope":  {"allow": multiFlag, "deny": multiFlag},
+		"scope":  {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
 		"list":   {},
 	}
 	// Parse the complete slice so flag values cannot be mistaken for a
@@ -2293,11 +2376,14 @@ func (a *app) cmdPrincipal(args []string) error {
 		if len(o.pos) != 1 {
 			return usageErr(usage)
 		}
-		body := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+		body, err := scopeLists("principal scope", o)
+		if err != nil {
+			return err
+		}
 		if err := a.call(http.MethodPut, "/v1/admin/principals/"+pathEscape(o.pos[0])+"/default-scopes", body, nil); err != nil {
 			return err
 		}
-		return a.ok("scopes set for " + o.pos[0])
+		return a.ok("scopes set for " + o.pos[0] + ": " + scopeSummary(body, "peers it creates later may message"))
 	case "list":
 		if len(o.pos) != 0 {
 			return usageErr(usage)
@@ -2335,6 +2421,54 @@ func (a *app) principalRows() ([]opapi.PrincipalRow, error) {
 	return body.Principals, nil
 }
 
+// scopeLists returns the --allow and --deny lists of cmd. The hub replaces both,
+// and two empty lists let a peer message everyone, so an unset shell variable or
+// a bare command must not send them: only --clear does.
+func scopeLists(cmd string, o opts) (map[string][]string, error) {
+	lists := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+	given := false
+	for _, name := range []string{"allow", "deny"} {
+		if !o.has(name) {
+			continue
+		}
+		given = true
+		for _, id := range strings.Split(strings.Join(o.all(name), ","), ",") {
+			if strings.TrimSpace(id) == "" { // an unset variable beside a set one: the rest is not what was meant
+				return nil, usageErr(fmt.Sprintf("%s: --%s has an empty id; nothing was changed (to remove both lists, pass --clear alone)", cmd, name))
+			}
+		}
+	}
+	switch {
+	case given && o.has("clear"):
+		return nil, usageErr(cmd + ": --clear removes both lists; pass it without --allow and --deny")
+	case !given && !o.has("clear"):
+		return nil, usageErr(cmd + ": pass --allow IDS, --deny IDS or both, or --clear to remove both lists; nothing was changed")
+	}
+	return lists, nil
+}
+
+// scopeSummary says what lists now permit; may names who they apply to.
+func scopeSummary(lists map[string][]string, may string) string {
+	count := func(ids []string) int { // as the hub stores them, each id once
+		seen := map[string]bool{}
+		for _, id := range ids {
+			seen[id] = true
+		}
+		return len(seen)
+	}
+	allow, deny := count(lists["allow"]), count(lists["deny"])
+	whom := "everyone"
+	switch {
+	case allow > 0 && deny > 0:
+		whom = "only the allowed, never the denied"
+	case allow > 0:
+		whom = "only the allowed"
+	case deny > 0:
+		whom = "everyone except the denied"
+	}
+	return fmt.Sprintf("allow %d deny %d: %s %s", allow, deny, may, whom)
+}
+
 func (a *app) cmdPeer(args []string) error {
 	o, err := parseFlags("peer", args, map[string]flagKind{
 		"kind": strFlag, "name": strFlag, "principal": strFlag,
@@ -2348,6 +2482,18 @@ func (a *app) cmdPeer(args []string) error {
 	sub := ""
 	if len(o.pos) > 0 {
 		sub = o.pos[0]
+	}
+	// Ignored without a word, these would leave a peer unrestricted that the
+	// operator believes to be restricted.
+	for _, name := range []string{"allow", "deny", "clear"} {
+		if o.has(name) && sub != "scope" && !(name == "clear" && sub == "avatar") {
+			return usageErr("peer: --" + name + " sets no scopes here and nothing was done; use `vecnet peer scope <peer>` for an existing peer")
+		}
+	}
+	for _, name := range []string{"sends-per-min", "threads-per-hour"} {
+		if o.has(name) && sub != "limits" {
+			return usageErr("peer: --" + name + " sets no limits here and nothing was done; use `vecnet peer limits <peer>` for an existing peer")
+		}
 	}
 	switch {
 	case sub == "invite":
@@ -2389,11 +2535,14 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		return a.emitObject(out, "secret")
 	case sub == "scope" && len(o.pos) == 2:
-		body := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+		body, err := scopeLists("peer scope", o)
+		if err != nil {
+			return err
+		}
 		if err := a.call(http.MethodPut, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/scopes", body, nil); err != nil {
 			return err
 		}
-		return a.ok("scopes set for " + o.pos[1])
+		return a.ok("scopes set for " + o.pos[1] + ": " + scopeSummary(body, "may message"))
 	case sub == "limits" && len(o.pos) == 2:
 		perMin, err1 := strconv.Atoi(o.str("sends-per-min"))
 		perHour, err2 := strconv.Atoi(o.str("threads-per-hour"))
@@ -2421,7 +2570,7 @@ func (a *app) cmdPeer(args []string) error {
 		return a.ok(verb + " " + o.pos[1])
 	}
 	return usageErr("usage: vecnet peer add --kind K --name N [--principal PRN] | peer invite [--name N] [--ttl 24h] | peer move <peer> --principal PRN | " +
-		"peer link <peer> | peer avatar <peer> (FILE|URL|--clear) | peer rotate <peer> | peer scope <peer> [--allow IDS] [--deny IDS] | peer limits <peer> --sends-per-min N --threads-per-hour N | " +
+		"peer link <peer> | peer avatar <peer> (FILE|URL|--clear) | peer rotate <peer> | peer scope <peer> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | peer limits <peer> --sends-per-min N --threads-per-hour N | " +
 		"peer rename <id> <name> | peer disable <id> | peer enable <id> | peer archive <id> | peer unarchive <id>")
 }
 
@@ -2644,13 +2793,19 @@ func (a *app) cmdDeadLetters(args []string) error {
 }
 
 func (a *app) cmdNotify(args []string) error {
-	o, err := parseFlags("notify", args, map[string]flagKind{"url": multiFlag, "filter": multiFlag})
+	o, err := parseFlags("notify", args, map[string]flagKind{"url": multiFlag, "filter": multiFlag, "clear": boolFlag})
 	if err != nil {
 		return err
 	}
 	urls, filters := o.all("url"), o.all("filter")
 	if len(o.pos) != 1 || o.pos[0] != "set" || len(urls) != len(filters) {
-		return usageErr("usage: vecnet notify set --url URL --filter F [--url URL --filter F]… (one --filter per --url)")
+		return usageErr("usage: vecnet notify set (--url URL --filter F [--url URL --filter F]…|--clear) (one --filter per --url)")
+	}
+	switch {
+	case o.has("clear") && len(urls) > 0:
+		return usageErr("notify set: --clear removes every route; pass it without --url and --filter")
+	case !o.has("clear") && len(o.list("url")) == 0:
+		return usageErr("notify set: pass --url URL --filter F, or --clear to remove every route; nothing was changed")
 	}
 	routes := make([]map[string]string, len(urls))
 	for i := range urls {

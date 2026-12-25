@@ -3,13 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -113,11 +117,19 @@ func parseConfig(path string, raw []byte) (Config, error) {
 
 // saveConfig writes c to path (mode 0600, directory 0700) atomically.
 func saveConfig(path string, c Config) error {
+	raw, err := encodeConfig(c)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw)
+}
+
+func encodeConfig(c Config) ([]byte, error) {
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(c); err != nil {
-		return fmt.Errorf("encode config: %w", err)
+		return nil, fmt.Errorf("encode config: %w", err)
 	}
-	return writeFileAtomic(path, b.Bytes())
+	return b.Bytes(), nil
 }
 
 // profile returns the profile called name, which callers have already
@@ -361,21 +373,6 @@ var enrolRewritten = func() {}
 // process has open: the hub issues the secret once. Tests shorten it.
 var enrolSaveLimit = 10 * time.Second
 
-// configWritable finds out before an invitation is redeemed whether the config
-// can be saved. A file that is only busy now does not count against it.
-func configWritable(path string) error {
-	if err := platform.Replaceable(path); err != nil {
-		return err
-	}
-	f, err := platform.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	f.Close()
-	_ = os.Remove(f.Name()) // a virus scanner can hold a new file open on Windows
-	return nil
-}
-
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {
@@ -417,19 +414,25 @@ func saveConfigDurableIf(path string, c Config, check func(rewrite func(Config) 
 	if err = platform.ReplaceIf(tmp, path, enrolSaveLimit, recheck); err != nil {
 		return err
 	}
-	return platform.SyncDir(dir)
+	return syncDir(dir)
 }
+
+// syncDir makes the save of an enrolment durable. Tests replace it.
+var syncDir = platform.SyncDir
 
 // writeConfigTo writes c to f durably and closes it.
 func writeConfigTo(f *os.File, c Config) error {
-	var b bytes.Buffer
-	err := toml.NewEncoder(&b).Encode(c)
+	raw, err := encodeConfig(c)
 	if err != nil {
-		err = fmt.Errorf("encode config: %w", err)
+		f.Close()
+		return err
 	}
-	if err == nil {
-		_, err = f.Write(b.Bytes())
-	}
+	return writeSynced(f, raw)
+}
+
+// writeSynced writes raw to f durably and closes it. Tests replace it.
+var writeSynced = func(f *os.File, raw []byte) error {
+	_, err := f.Write(raw)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -439,18 +442,117 @@ func writeConfigTo(f *os.File, c Config) error {
 	return err
 }
 
+// enrolProfileRoom is more than one profile takes in the config.
+const enrolProfileRoom = 4 << 10
+
+// reserveForEnrol takes the disk space that c, the config at path, needs with one
+// more profile, and that saveEnrolled needs to keep the bytes seen, from which c was
+// made; an edit that it must keep as well has no room here. An invitation is redeemed only while it is held, and release gives it to the
+// save.
+func reserveForEnrol(path string, seen []byte, c Config) (release func(), err error) {
+	raw, err := encodeConfig(c)
+	if err != nil {
+		return nil, err
+	}
+	// A file system that compresses would store zeros without using the space.
+	space := make([]byte, len(seen)+len(raw)+enrolProfileRoom)
+	if _, err := rand.Read(space); err != nil {
+		return nil, err
+	}
+	dir, prefix := filepath.Dir(path), filepath.Base(path)+".enrol-reserve-"
+	// The caller holds the config lock, so these are of enrolments that were killed.
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, old := range files {
+		if strings.HasPrefix(old.Name(), prefix) {
+			os.Remove(filepath.Join(dir, old.Name()))
+		}
+	}
+	f, err := platform.CreateTemp(dir, prefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeNewFile(f, space); err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() { os.Remove(f.Name()) }), nil
+}
+
+// enrolBackupTime names the backups of an enrolment. Tests replace it.
+var enrolBackupTime = time.Now
+
+// backupForEnrol writes raw, the config at path, to a new private file beside it.
+// Profile edits overwrite config.toml.bak, and this can become the only copy of a
+// secret, so every enrolment has a file of its own.
+func backupForEnrol(path string, raw []byte) (string, error) {
+	base := path + ".enrol-" + enrolBackupTime().UTC().Format("20060102T150405Z")
+	name := base + ".bak"
+	for n := 2; ; n++ {
+		f, err := platform.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if os.IsExist(err) && n <= 100 {
+			name = fmt.Sprintf("%s-%d.bak", base, n)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if err := writeNewFile(f, raw); err != nil {
+			return "", err
+		}
+		dir, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			err = platform.SyncDir(dir)
+			dir.Close()
+		}
+		if err != nil {
+			os.Remove(f.Name())
+			return "", err
+		}
+		return f.Name(), nil
+	}
+}
+
+// writeNewFile is writeSynced for a file that a failure must not leave behind.
+func writeNewFile(f *os.File, raw []byte) error {
+	err := writeSynced(f, raw)
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
+}
+
 // saveEnrolled adds an enrolled profile to c, which was made from the bytes
 // seen, and saves it. When another program has changed the file since then, the
 // profile goes into that version instead: neither the edit nor the secret can be
-// had again. A version that is no TOML is kept in the file aside. An empty file is
-// one that a program began to save, and counts like a missing one.
-func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (aside string, err error) {
+// had again. A version that is no TOML, or that has a new secret in that profile, is
+// kept in the file aside. An empty file is one that a program began to save, and
+// counts like a missing one. A program that is still writing can be met later than
+// that: when that version lacks a secret that seen had in another profile, seen is
+// kept in the file before, which is backup if that has it already. A secret that is
+// new in the part still to be written cannot be missed, and is lost. So is one that
+// only aside had, when the version met next is half-written. The files left were
+// needed for a while and could not be deleted.
+func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, backup string) (aside, before string, left []string, err error) {
+	first, known := seen, c.Profiles[name].Secret
+	var had []string
+	for other, old := range c.Profiles {
+		if other != name && old.Secret != "" {
+			had = append(had, old.Secret)
+		}
+	}
 	c.Profiles[name] = p
 	drop := func() {
-		if aside != "" {
-			os.Remove(aside)
-			aside = ""
+		for _, file := range []string{aside, before} {
+			if file == "" || file == backup {
+				continue
+			}
+			if e := os.Remove(file); e != nil && !errors.Is(e, fs.ErrNotExist) {
+				left = append(left, file)
+			}
 		}
+		aside, before = "", ""
 	}
 	next, made := c, true // what is to be saved, and that it was made from seen
 	err = saveConfigDurableIf(path, c, func(rewrite func(Config) error) error {
@@ -464,10 +566,21 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 		}
 		if !empty {
 			drop() // of an earlier attempt, which may have met a half-written file
-			if next, err = parseConfig(path, now); err != nil {
-				next = c
-				if aside, err = keepAside(path, now); err != nil {
+			next, err = parseConfig(path, now)
+			lost := next.Profiles[name].Secret
+			if err != nil || lost != "" && lost != known {
+				if aside, err = keepAside(path, ".edited-*", now); err != nil {
 					return err
+				}
+			}
+			if next.Profiles == nil {
+				next = c
+			}
+			if lacksSecret(next, had) {
+				if before = backup; backup == "" {
+					if before, err = keepAside(path, ".before-*", first); err != nil {
+						return err
+					}
 				}
 			}
 			next.Profiles[name] = p
@@ -481,23 +594,29 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile) (a
 		return platform.ErrChanging // the file can have changed during the rewrite
 	})
 	if err != nil {
-		drop() // that version is still in its place
+		// The save can fail after the file was replaced, and then they are needed.
+		if now, e := loadConfig(path); e == nil && now.Profiles[name].Secret != p.Secret {
+			drop()
+		}
 	}
-	return aside, err
+	return aside, before, left, err
 }
 
-// keepAside writes raw to a new private file beside path.
-func keepAside(path string, raw []byte) (string, error) {
-	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+".edited-*")
+// lacksSecret reports that no profile of c has one of the secrets.
+func lacksSecret(c Config, secrets []string) bool {
+	for _, p := range c.Profiles {
+		secrets = slices.DeleteFunc(slices.Clone(secrets), func(secret string) bool { return secret == p.Secret })
+	}
+	return len(secrets) > 0
+}
+
+// keepAside writes raw to a new private file beside path, named as path with suffix.
+func keepAside(path, suffix string, raw []byte) (string, error) {
+	f, err := platform.CreateTemp(filepath.Dir(path), filepath.Base(path)+suffix)
 	if err != nil {
 		return "", err
 	}
-	_, err = f.Write(raw)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(f.Name())
+	if err := writeNewFile(f, raw); err != nil {
 		return "", err
 	}
 	return f.Name(), nil
