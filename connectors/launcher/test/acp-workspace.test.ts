@@ -156,6 +156,8 @@ for (const [name, reason, change] of [
   ['an untracked file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); }],
   ['an untracked file that the Git configuration hides', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); await f.git(f.repo, 'config', 'status.showUntrackedFiles', 'no'); }],
   ['a changed file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); }],
+  ['a changed file marked assume-unchanged', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--assume-unchanged', 'tracked.txt'); }],
+  ['a changed file marked skip-worktree', 'files_hidden_from_status', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); await f.git(path, 'update-index', '--skip-worktree', 'tracked.txt'); }],
   ['another branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '-c', 'elsewhere'); }],
   ['commits on no branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '--detach'); await f.git(path, 'commit', '--allow-empty', '-m', 'loose'); }],
   ['a deleted branch', 'workspace_unverifiable', async f => { await f.git(f.repo, 'update-ref', '-d', 'refs/heads/launch/job_keep'); }],
@@ -181,6 +183,15 @@ test('cleanupWorkspace keeps a worktree while another one lies in an ignored dir
   await f.git(f.repo, 'worktree', 'remove', '--force', side);
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
   assert.equal(await f.there('job_outer'), false);
+});
+
+test('cleanupWorkspace removes a clean sparse worktree, whose absent files carry the skip-worktree mark', async t => {
+  const f = await cleanupLab(t);
+  await mkdir(join(f.repo, 'extra')); await writeFile(join(f.repo, 'extra', 'large.txt'), 'x'); await f.git(f.repo, 'add', '.'); await f.git(f.repo, 'commit', '-m', 'more');
+  const h = await f.launch('job_sparse', 'worktree'), path = join(f.root, 'job_sparse'); await h.settle('requested');
+  await f.git(path, 'sparse-checkout', 'init', '--cone');
+  assert.match(await f.git(path, 'ls-files', '-v'), /^S extra\/large\.txt$/m);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
 });
 
 test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {

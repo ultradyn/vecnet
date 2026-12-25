@@ -1,4 +1,4 @@
-import { mkdir, realpath, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
 import { hasNestedWorktree, userHome } from '../../backend.ts';
@@ -61,6 +61,15 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
   return { mode, path, repo, branch };
 }
+/** Whether a file is marked assume-unchanged (small letter) or skip-worktree (S): "git status" does not say that it changed.
+ * A sparse checkout puts the second mark on every file it leaves out, so an absent one does not count. */
+async function hidesFiles(run: (args: string[]) => Promise<string>, path: string): Promise<boolean> {
+  for (const line of (await run(['-C', path, 'ls-files', '-v', '-z'])).split('\0')) {
+    if (/^[a-z] /.test(line)) return true;
+    if (line.startsWith('S ') && await lstat(join(path, line.slice(2))).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT')) return true;
+  }
+  return false;
+}
 /** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays. */
 export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext): Promise<{ removed: boolean; reason?: string }> {
   const kept = (reason: string) => ({ removed: false, reason });
@@ -81,6 +90,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     await git(ctx, ['-C', ws.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + ws.branch]);
     // Both options override Git configuration that hides files; "worktree remove" checks again, but follows that configuration.
     if (await git(ctx, ['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
+    if (await hidesFiles(args => git(ctx, args), ws.path)) return kept('files_hidden_from_status');
     if (await hasNestedWorktree(args => git(ctx, args), ws.repo, ws.path)) return kept('nested_worktree');
     await git(ctx, ['-C', ws.repo, 'worktree', 'remove', '--', ws.path]);
     return { removed: true };
