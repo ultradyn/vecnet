@@ -91,6 +91,8 @@ the last turn ended with an error, that the messages are above in the thread, an
 list the inbox. The failed turn of a person that had no message from vecnet is not
 followed up. These turns end with the first turn that ends well, and at most 24 hours
 after the first failure. Then the thread waits for a new message or a person.
+Ownership is checked right before such a turn, but not locked while it is sent: a
+rebind in that moment can leave one turn, without any message, in the old thread.
 
 ### Hub errors and identity changes
 
