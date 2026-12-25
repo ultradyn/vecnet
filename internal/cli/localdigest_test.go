@@ -528,3 +528,14 @@ func TestLocalDigestEntryRoundTrip(t *testing.T) {
 		t.Fatalf("%+v, want %+v: %v", got, want, err)
 	}
 }
+
+// Two builds can share size and times, so the number must be of the file.
+func TestLocalDigestIdentityTellsFilesApart(t *testing.T) {
+	cli := newLocalDigestCLI(t, "dev")
+	first := cli.identity()
+	cli.path += "-2"
+	cli.write(cli.path, "first build")
+	if second := cli.identity(); second.File == first.File {
+		t.Fatalf("two files have the number %d", first.File)
+	}
+}
