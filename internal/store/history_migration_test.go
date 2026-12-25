@@ -91,6 +91,7 @@ func TestHistoryMaintenanceQueriesUseKeptIndexes(t *testing.T) {
 		{`SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message.message_id')='msg_synthetic'`, "events_history_inline_message"},
 		{`SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.message_id')='msg_synthetic'`, "events_history_message"},
 		{`SELECT 1 FROM events WHERE payload_format='inline' AND json_extract(data,'$.delivery_id')='dly_synthetic'`, "events_history_delivery"},
+		{`SELECT EXISTS(SELECT 1 FROM deliveries d WHERE d.msg_id='msg_synthetic' AND EXISTS(SELECT 1 FROM events e WHERE e.payload_format='inline' AND json_extract(e.data,'$.delivery_id')=+d.dly_id))`, "events_history_delivery (<expr>=?)"},
 		{`SELECT 1 FROM event_outbox WHERE event_id='dly_synthetic'`, "event_outbox_history_delivery"},
 		{`SELECT 1 FROM approvals WHERE msg_id='msg_synthetic'`, "approvals_history_message"},
 		{`SELECT 1 FROM jobs WHERE thr_id='thr_synthetic'`, "jobs_history_thread"},

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
-import { definePlugin, MAX_TURN_INPUT_BYTES } from '../../backend.ts';
+import { definePlugin, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
 import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks,
   SessionRef, SessionState, TurnCursor, TurnEvent, TurnInput, SendMode, SendResult, SettleMode, SettleResult } from '../../backend.ts';
 import { AcpRpc, object } from './rpc.ts';
@@ -320,8 +320,10 @@ class AcpSession implements SessionHandle {
       const decision = await Promise.race([this.hooks.onPermissionRequest(req, controller.signal), stopped]);
       if (!decision || controller.signal.aborted || decision.optionId === CANCEL_OPTION || !req.options.some(o => o.id === decision.optionId)) return cancelled();
       return { outcome: { outcome: 'selected', optionId: decision.optionId } };
-    } catch { return cancelled(); }
-    finally {
+    } catch (error) {
+      this.backend.ctx.log.warn('acp permission request refused', { code: error instanceof PermissionRefused ? error.message : 'acp_permission_failed', method });
+      return cancelled();
+    } finally {
       this.approvals.delete(requestId);
       if (this.active && !this.closing && this.rpc.alive) this.stateTo(this.approvals.size ? { kind: 'waiting_approval', requestIds: [...this.approvals.keys()] } :
         { kind: 'turn_running', turnId: this.active.id, since: this.lastActivity });

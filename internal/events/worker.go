@@ -534,14 +534,16 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		}
 		LogLifecycle("events.delivery", s, map[string]any{"event_id": r.eventID, "http_status": status, "duration_ms": time.Since(attemptStarted).Milliseconds(), "result": result, "reason": reason, "retry": retry, "dead": dead})
 		var delivered, stop bool
+		settle, done := w.Hub.SettleContext(ctx)
 		if netErr == nil || ctx.Err() == nil {
-			delivered, stop, err = w.record(context.WithoutCancel(ctx), s, r, status, retryAfter, netErr)
+			delivered, stop, err = w.record(settle, s, r, status, retryAfter, netErr)
 		}
 		if claimed {
-			if endErr := w.Hub.EndDispatch(ctx, r.eventID, false); err == nil {
+			if endErr := w.Hub.EndDispatch(settle, r.eventID, false); err == nil {
 				err = endErr
 			}
 		}
+		done()
 		// record and EndDispatch have returned, including their error paths.
 		// No settlement transaction or reachability lock is held here.
 		w.Hub.NoteRouteAttempt(ctx, observation)
@@ -662,7 +664,13 @@ func (w *Worker) post(ctx context.Context, s Subscription, r outboxRow, observat
 // transaction; pause counts only a transition from an unpaused subscription.
 func (w *Worker) record(ctx context.Context, s Subscription, r outboxRow, status int, retryAfter time.Duration, netErr error) (delivered, stop bool, err error) {
 	now := w.now()
-	w.Hub.ObservePush(ctx, s.PeerID, netErr == nil && status >= 200 && status < 300)
+	defer func() {
+		// Last, and only once the outcome is stored, as for a route's push: a
+		// stop may have time for one of the two writes only.
+		if err == nil {
+			w.Hub.ObservePush(ctx, s.PeerID, netErr == nil && status >= 200 && status < 300)
+		}
+	}()
 	switch {
 	case netErr == nil && status >= 200 && status < 300:
 		if err := w.Store.settle(ctx, s.ID, r.eventID, "", status, now); err != nil {

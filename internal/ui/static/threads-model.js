@@ -16,21 +16,30 @@ export function createThreadList(api, me, changed = () => {}) {
  // cause keeps the error itself: the store reads its status to decide on a retry.
  // stale means the rows and the cursor are not for the current filters.
  // With a depth it pages on to that many rows and swaps them in together; a
- // page that brings nothing new ends it, whatever its cursor says.
+ // page that brings nothing new ends it, whatever its cursor says. A thread
+ // that gets a message between two pages moves up past both: when one is
+ // missing that belongs above the last row, the first page is read once more.
  async function request(append, depth = 0) {
   const token = ++generation; drop();
   const dropped = new Promise(resolve => { drop = resolve; });
-  const rows = new Map(append ? value.rows.map(r => [r.thread.thread_id, r]) : []);
-  let next = append ? value.next : null, had;
+  let rows = new Map(append ? value.rows.map(r => [r.thread.thread_id, r]) : []);
+  let next = append ? value.next : null, had, last;
+  const read = async (cursor, limit) => ((await Promise.race([api.threads({ ...threadQuery(filters, me, cursor), limit }), dropped])) || {});
   value = { ...value, loading: true }; changed();
   try {
    do {
     had = rows.size;
-    const page = await Promise.race([api.threads({ ...threadQuery(filters, me, next), limit: depth ? Math.min(PAGE_MAX, depth - had) : PAGE }), dropped]);
+    const page = await read(next, depth ? Math.min(PAGE_MAX, depth - had) : PAGE);
     if (!alive || token !== generation) return false;
-    for (const r of page.threads || []) rows.set(r.thread.thread_id, r);
+    for (const r of page.threads || []) rows.set(r.thread.thread_id, last = r);
     next = page.next || null;
    } while (next && rows.size < depth && rows.size > had);
+   if (depth > PAGE_MAX && value.rows.some(r => !rows.has(r.thread.thread_id) && (!next || r.last_message_at >= last?.last_message_at))) {
+    const top = await read(null, PAGE_MAX);
+    if (!alive || token !== generation) return false;
+    const first = new Map((top.threads || []).map(r => [r.thread.thread_id, r]));
+    rows = new Map([...first, ...[...rows].filter(([id]) => !first.has(id))]);
+   }
    value = { rows: [...rows.values()], next, stale: false, loading: false, error: null, cause: null };
   } catch (e) {
    if (!alive || token !== generation) return false;

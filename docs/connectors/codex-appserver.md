@@ -243,7 +243,11 @@ cannot take the readiness lock or start another delivery engine.
 For delivery without a launcher, enrollment automatically stages and activates
 `vecnet-codex-delivery.service` using embedded connector assets and a private copy
 of the matching CLI. It requires Linux, working user systemd and Node ≥22.18 in
-the same OS user/HOME as the session. `VECNET_NODE` can select the Node executable.
+the same OS user/HOME as the session. The first installation uses the Node on
+`PATH`. Later repairs keep that Node while it works, whatever `PATH` says then. To
+change a working Node, set `VECNET_NODE` once:
+`VECNET_NODE=/path/to/node vecnet repair`. Once that repair succeeds, the new one
+is kept.
 Node must include working built-in TypeScript and SQLite: capabilities are probed,
 not inferred from the version number. Missing capabilities, custom/conflicting
 services and unavailable host bridges leave setup pending with a specific reason.

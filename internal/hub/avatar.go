@@ -45,9 +45,24 @@ const (
 	// alone: the worst one, a WebP, adds about 330 MB to the hub's memory for
 	// a moment, and a Fly machine has 512 MB.
 	smallAvatarDecode = 8 << 20
+	// MaxAvatarImages is how many avatar images of up to avatar.MaxBytes,
+	// uploaded or fetched, the hub holds at once.
+	MaxAvatarImages = 8
+	// MaxAvatarImagesPerCaller is how many of them one caller may have, so
+	// that its slow uploads leave places for everybody else.
+	MaxAvatarImagesPerCaller = 2
+	// DefaultAvatarWait is how long an avatar set waits for each place it
+	// needs. An answer after the server's 60 s write timeout is lost, and the
+	// slowest set takes 30 s to send its body, then waits for a place to
+	// fetch, fetches for AvatarFetchTimeout and waits for its decode.
+	DefaultAvatarWait = 8 * time.Second
+	// avatarRetrySeconds is the hint of avatarBusy.
+	avatarRetrySeconds = 5
 )
 
 var (
+	avatarImages      = make(chan struct{}, MaxAvatarImages)
+	avatarCallers     avatarShares
 	avatarDecodes     = make(chan struct{}, maxAvatarDecodes)
 	largeAvatarDecode = make(chan struct{}, 1)
 )
@@ -103,7 +118,7 @@ func (h *Hub) SetAvatarURL(ctx context.Context, c auth.Caller, as, rawURL string
 	if err != nil {
 		return "", err
 	}
-	return h.setAvatar(ctx, h.selfTarget(c, as), h.fetched(ctx, u))
+	return h.setAvatar(ctx, h.selfTarget(c, as), h.fetched(ctx, c, u))
 }
 
 // ClearAvatar removes the caller's own avatar; clearing none is a no-op.
@@ -117,12 +132,13 @@ func (h *Hub) AdminSetAvatar(ctx context.Context, peerID string, data []byte) (s
 }
 
 // AdminSetAvatarURL is AdminSetAvatar from a URL, fetched as SetAvatarURL does.
-func (h *Hub) AdminSetAvatarURL(ctx context.Context, peerID, rawURL string) (string, error) {
+// c is the operator, whom the fetched image counts for.
+func (h *Hub) AdminSetAvatarURL(ctx context.Context, c auth.Caller, peerID, rawURL string) (string, error) {
 	u, err := h.checkAvatarURL(rawURL)
 	if err != nil {
 		return "", err
 	}
-	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, u))
+	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, c, u))
 }
 
 // AdminClearAvatar removes peerID's avatar for the operator.
@@ -130,27 +146,140 @@ func (h *Hub) AdminClearAvatar(ctx context.Context, peerID string) error {
 	return h.clearAvatar(ctx, operatorTarget(peerID))
 }
 
-// avatarSource returns the image bytes of a set for t.
-type avatarSource func(t avatarTarget) ([]byte, error)
+// avatarSource returns the image bytes of a set for t, and the function that
+// gives back the place they take.
+type avatarSource func(t avatarTarget) (data []byte, release func(), err error)
 
+// uploaded is for bytes the caller has: an HTTP body, in a place the caller
+// holds (HoldAvatarImage), or an MCP argument, which is too small to need one.
 func uploaded(data []byte) avatarSource {
-	return func(avatarTarget) ([]byte, error) { return data, nil }
+	return func(avatarTarget) ([]byte, func(), error) { return data, func() {}, nil }
 }
 
-// fetched fetches u, counting it against t's peer before the request goes out.
-func (h *Hub) fetched(ctx context.Context, u *url.URL) avatarSource {
-	return func(t avatarTarget) ([]byte, error) {
-		if t.limited {
-			if retry := h.avatarFetches.take(t.peer, h.Now()); retry > 0 {
-				e := E(http.StatusTooManyRequests, "rate_limited", "avatar URL fetch rate limit exceeded; upload the image instead, or try again later")
-				e.Details["limit"] = "avatar_url_fetches_per_hour"
-				e.Details["max"] = AvatarFetchesPerHour
-				e.Details["retry_after_seconds"] = retry
-				return nil, e
-			}
+// fetched fetches u into a place for one image of c's.
+func (h *Hub) fetched(ctx context.Context, c auth.Caller, u *url.URL) avatarSource {
+	return func(t avatarTarget) (data []byte, release func(), err error) {
+		place, err := h.HoldAvatarImage(ctx, c)
+		if err != nil {
+			return nil, nil, err
 		}
-		return h.fetchAvatar(ctx, u)
+		defer func() {
+			if release == nil { // the fetch failed or panicked
+				place()
+			}
+		}()
+		if data, err = h.fetchCounted(ctx, t, u); err != nil {
+			return nil, nil, err
+		}
+		return data, place, nil
 	}
+}
+
+// fetchCounted fetches u, counting it against t's peer before the request goes
+// out.
+func (h *Hub) fetchCounted(ctx context.Context, t avatarTarget, u *url.URL) ([]byte, error) {
+	if t.limited {
+		if retry := h.avatarFetches.take(t.peer, h.Now()); retry > 0 {
+			e := E(http.StatusTooManyRequests, "rate_limited", "avatar URL fetch rate limit exceeded; upload the image instead, or try again later")
+			e.Details["limit"] = "avatar_url_fetches_per_hour"
+			e.Details["max"] = AvatarFetchesPerHour
+			e.Details["retry_after_seconds"] = retry
+			return nil, e
+		}
+	}
+	return h.fetchAvatar(ctx, u)
+}
+
+// HoldAvatarImage waits for a place for one avatar image of c's in memory and
+// returns the function that gives it back. Take it before reading the image,
+// and keep it until the image is set or refused. With no place in time it is
+// 429 avatar_busy.
+func (h *Hub) HoldAvatarImage(ctx context.Context, c auth.Caller) (release func(), err error) {
+	return waitAvatarPlace(ctx, h.avatarWait(), func(ctx context.Context) (func(), error) {
+		return avatarCallers.take(ctx, avatarCaller(c))
+	})
+}
+
+// avatarCaller is whom an image of c's counts for: its peer, or its principal
+// for the operator and for a principal that names a peer in each request.
+func avatarCaller(c auth.Caller) string {
+	if c.Kind == "operator" || c.PeerID == "" {
+		return c.PrincipalID
+	}
+	return c.PeerID
+}
+
+// avatarShares hands out the places of avatarImages, at most
+// MaxAvatarImagesPerCaller to one caller.
+type avatarShares struct {
+	mu     sync.Mutex
+	shares map[string]*avatarShare // caller → its share, while a request uses it
+}
+
+type avatarShare struct {
+	held chan struct{} // one entry for each place the caller has
+	uses int           // requests that have a place or wait for one; guarded by avatarShares.mu
+}
+
+// take waits for one of caller's own places first, so that a caller with many
+// requests has no more of them in the queue for avatarImages than it has
+// places.
+func (a *avatarShares) take(ctx context.Context, caller string) (release func(), err error) {
+	a.mu.Lock()
+	s := a.shares[caller]
+	if s == nil {
+		s = &avatarShare{held: make(chan struct{}, MaxAvatarImagesPerCaller)}
+		if a.shares == nil {
+			a.shares = map[string]*avatarShare{}
+		}
+		a.shares[caller] = s
+	}
+	s.uses++
+	a.mu.Unlock()
+	leave := func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if s.uses--; s.uses == 0 {
+			delete(a.shares, caller)
+		}
+	}
+	select {
+	case s.held <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+	select {
+	case avatarImages <- struct{}{}:
+	case <-ctx.Done():
+		<-s.held
+		leave()
+		return nil, ctx.Err()
+	}
+	return func() {
+		<-avatarImages
+		<-s.held
+		leave()
+	}, nil
+}
+
+func (h *Hub) avatarWait() time.Duration {
+	if h.AvatarWait > 0 {
+		return h.AvatarWait
+	}
+	return DefaultAvatarWait
+}
+
+// waitAvatarPlace runs take, which waits for a place until its context ends,
+// for at most wait.
+func waitAvatarPlace(ctx context.Context, wait time.Duration, take func(context.Context) (func(), error)) (release func(), err error) {
+	limited, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	release, err = take(limited)
+	if err != nil && ctx.Err() == nil {
+		return nil, avatarBusy()
+	}
+	return release, err
 }
 
 // avatarFetches counts each peer's avatar URL fetches of the last
@@ -199,11 +328,12 @@ func (h *Hub) setAvatar(ctx context.Context, target func(context.Context, *sql.T
 	}); err != nil {
 		return "", err
 	}
-	data, err := load(t)
+	data, release, err := load(t)
 	if err != nil {
 		return "", err
 	}
-	res, err := normalizeAvatar(ctx, data)
+	defer release()
+	res, err := normalizeAvatar(ctx, h.avatarWait(), data)
 	if err != nil {
 		return "", err
 	}
@@ -362,14 +492,14 @@ func avatarDecodeSlot(ctx context.Context, need int64) (release func(), err erro
 	}, nil
 }
 
-// normalizeAvatar runs avatar.Normalize under the decode bounds and maps its
-// errors onto the wire (PROTOCOL §8.1).
-func normalizeAvatar(ctx context.Context, data []byte) (avatar.Result, error) {
+// normalizeAvatar runs avatar.Normalize under the decode bounds, waiting at most
+// wait for a place, and maps its errors onto the wire (PROTOCOL §8.1).
+func normalizeAvatar(ctx context.Context, wait time.Duration, data []byte) (avatar.Result, error) {
 	need, err := avatar.DecodeBytes(data)
 	if err != nil {
 		return avatar.Result{}, avatarError(err)
 	}
-	release, err := avatarDecodeSlot(ctx, need)
+	release, err := waitAvatarPlace(ctx, wait, func(ctx context.Context) (func(), error) { return avatarDecodeSlot(ctx, need) })
 	if err != nil {
 		return avatar.Result{}, err
 	}
@@ -406,6 +536,13 @@ func avatarError(err error) error {
 		return e
 	}
 	return err
+}
+
+// avatarBusy is the 429 for a set that got no place in time.
+func avatarBusy() *APIError {
+	e := E(http.StatusTooManyRequests, "avatar_busy", "the hub is busy with other avatar images; try again in a few seconds")
+	e.Details["retry_after_seconds"] = avatarRetrySeconds
+	return e
 }
 
 // avatarTooLarge is the 413 for an image over avatar.MaxBytes.

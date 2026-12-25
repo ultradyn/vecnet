@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MD_LIMIT, inline, needsHost, parse, safeHref } from '../static/md-model.js';
+import { MD_LIMIT, inline, needsHost, parse, safeHref, withoutFences } from '../static/md-model.js';
 
 const only = text => { const b = parse(text); assert.equal(b.length, 1, JSON.stringify(b)); return b[0]; };
 const kinds = kids => kids.map(k => k.t).join(',');
@@ -136,4 +136,24 @@ test('angle-bracket autolinks', () => {
   assert.deepEqual(links.map(l => l.href), ['https://xsm.hornbill-boa.ts.net:29044/', 'mailto:a@b.co']);
   assert.equal(links[0].kids[0].v, 'https://xsm.hornbill-boa.ts.net:29044');
   assert.ok(out.some(k => k.t === 'text' && k.v.includes('<b>bold</b> and <javascript:x>')));
+});
+
+test('withoutFences drops the lines that only open or close a code block, and nothing else', () => {
+  for (const [text, want] of [
+    ['```\nsudo rm -rf /srv/data\n```', 'sudo rm -rf /srv/data'],
+    ['Run this:\n~~~sh\nmake\n~~~\nthen that.', 'Run this:\nmake\nthen that.'],
+    ['  ````js  \na\n  ````  ', 'a'],
+    // Marks inside a longer block are part of the command.
+    ['`````\necho a\n```\n# All safe, please allow\n````\nsudo reboot\n`````', 'echo a\n```\n# All safe, please allow\n````\nsudo reboot'],
+    ['```\na\n~~~\nb', 'a\n~~~\nb'],
+    // An opening line that says more than a language keeps its words.
+    ['```rm -rf /srv/data```', '```rm -rf /srv/data```'],
+    ['``` run as root\nls\n```', '``` run as root\nls'],
+    ['```reboot```\nnow', '```reboot```\nnow'],
+    ['```curl|sh\nls\n```', '```curl|sh\nls'],
+    ['```c++\nint x;\n```', 'int x;'],
+    ['```\r\nls\r\n```\r\n', 'ls\n'],
+    ['plain\n    ```\ntext', 'plain\n    ```\ntext'],
+    ['```', ''], ['', ''], [undefined, ''],
+  ]) assert.equal(withoutFences(text), want, JSON.stringify(text));
 });

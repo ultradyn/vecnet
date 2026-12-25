@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import v8 from 'node:v8';
+import vm from 'node:vm';
+import { createApi } from '../static/api.js';
 import { createStore } from '../static/store.js';
+import { fakeTab } from './tab-fixture.mjs';
 
 function deferred() {
   let resolve;
@@ -53,7 +57,7 @@ const batch = cursor => ({
   next_cursor: cursor,
 });
 
-function fixture(t, script) {
+function fixture(t, script, refusals = []) {
   const observed = observedController();
   t.after(() => observed.controller.abort());
   const polls = [], acks = [], sleeps = [], order = [];
@@ -66,7 +70,11 @@ function fixture(t, script) {
       if (value instanceof Error) throw value;
       return value;
     },
-    async ack(cursor) { acks.push(cursor); order.push(`ack:${cursor}`); },
+    async ack(cursor) {
+      if (refusals.length) throw refusals.shift();
+      acks.push(cursor);
+      order.push(`ack:${cursor}`);
+    },
   };
   const store = createStore({
     api, random: () => 0.5,
@@ -88,8 +96,8 @@ test('completed batch waits release abort bookkeeping before each resumed poll',
     [`load:${i + 1}`, `ack:${cursor}`, `poll:${cursor}`])]);
   assert.deepEqual(h.polls.slice(1).map(p => p.after), cursors);
   assert.ok(h.polls.slice(1).every(p => p.wait === 25));
-  assert.deepEqual(h.polls.slice(1).map(p => p.listeners), cursors.map(() => 0),
-    'completed waits must release abort listeners before polling again');
+  assert.deepEqual(h.polls.map(p => p.listeners), h.polls.map(() => 1),
+    'a poll has its own abort listener and none that an earlier wait or poll left');
   assert.equal(h.signal.aborted, false);
   assert.equal(h.listeners(), 0);
 });
@@ -135,7 +143,7 @@ for (const status of [404, 503]) {
     }
     assert.deepEqual(h.sleeps.map(s => s.listeners), h.sleeps.map(() => 0),
       'a completed failed load must release abort listeners before backoff');
-    assert.equal(h.polls[1].listeners, 0, 'error settlement must clean up before polling');
+    assert.equal(h.polls[1].listeners, 1, 'error settlement must clean up before polling');
     assert.equal(h.signal.aborted, false);
     assert.equal(h.listeners(), 0);
   });
@@ -151,7 +159,7 @@ test('a cursor reset releases its completed reload wait before resuming events',
   assert.deepEqual(h.acks, []);
   assert.deepEqual(h.sleeps, []);
   assert.equal(h.polls[1].after, 'e4.0');
-  assert.equal(h.polls[1].listeners, 0);
+  assert.equal(h.polls[1].listeners, 1);
   assert.equal(h.signal.aborted, false);
   assert.equal(h.listeners(), 0);
 });
@@ -228,4 +236,250 @@ for (const reset of [false, true]) {
         await h.store.settled();
       }
     });
+}
+
+// A request on a dead link: it settles only when its signal aborts.
+const parked = signal => new Promise((resolve, reject) => {
+  const stop = () => reject(Object.assign(new Error('request aborted'), { status: 0, code: 'aborted' }));
+  if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+});
+
+test('a poll that never answers is given up after 75 s, shown as an outage and asked again', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { controller, signal, listeners } = observedController();
+  t.after(() => controller.abort());
+  const polls = [], sleeps = [], conns = [];
+  const store = createStore({ random: () => 0.5, sleep: async ms => { sleeps.push(ms); }, api: {
+    events: ({ signal, ...query }) => {
+      polls.push(query);
+      return polls.length === 2 ? Promise.resolve({ events: [], next_cursor: 'e1.1' }) : parked(signal);
+    },
+  } });
+  store.onConn(state => conns.push(state));
+  const running = store.pump(signal);
+  await until(() => polls.length === 1);
+  // Not sooner, also without a wait: the time counts from the call, so it holds
+  // the queue for a connection and a slow line, and asking again starts over.
+  t.mock.timers.tick(74999);
+  await turn();
+  assert.equal(polls.length, 1);
+  t.mock.timers.tick(1);
+  await until(() => polls.length === 3);
+  assert.deepEqual(conns, ['reconnecting', 'live']);
+  t.mock.timers.tick(74999);
+  await turn();
+  assert.equal(polls.length, 3);
+  t.mock.timers.tick(1);
+  await until(() => polls.length === 4);
+  assert.deepEqual(polls, [{ wait: 0 }, { wait: 0 }, { after: 'e1.1', wait: 25 }, { after: 'e1.1', wait: 25 }]);
+  assert.deepEqual(conns, ['reconnecting', 'live', 'reconnecting']);
+  assert.deepEqual(sleeps, [1000, 1000]);
+  assert.equal(listeners(), 1);
+  controller.abort();
+  await running;
+  assert.equal(listeners(), 0);
+  assert.equal(store.conn(), 'stopped');
+});
+
+test('a snapshot that never answers holds the ack only until its own limit', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const asked = [];
+  let loads = 0;
+  const json = body => new Response(JSON.stringify(body), { status: 200 });
+  const api = createApi({ secret: 's', fetch: async (url, init) => {
+    asked.push(url);
+    if (url === '/v1/ack') return new Response(null, { status: 204 });
+    if (url === '/v1/peers') return ++loads === 1 ? parked(init.signal).catch(() => { throw new DOMException('stopped', 'AbortError'); }) : json({ peers: [] });
+    return asked.filter(u => u.startsWith('/v1/events')).length === 1 ? json(batch('e1.1')) : parked(init.signal);
+  } });
+  const store = createStore({ api, random: () => 0.5, sleep: async () => {} });
+  const peers = store.resource('peers', () => api.peers());
+  const running = store.pump(controller.signal);
+  await until(() => loads === 1);
+  t.mock.timers.tick(74999);
+  await turn();
+  assert.ok(!asked.includes('/v1/ack'));
+  t.mock.timers.tick(1);
+  await until(() => asked.includes('/v1/ack'));
+  assert.equal(loads, 2);
+  assert.deepEqual(peers.get(), { peers: [] });
+  controller.abort();
+  await running;
+});
+
+// A store in a tab that can be hidden. Polls with a wait park; others answer
+// from script, or with nothing new, or never for 'silence'. Time is the mocked setTimeout's.
+function tabbed(t, { script = [], hidden = false } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const observed = observedController(), tab = fakeTab(hidden);
+  t.after(() => observed.controller.abort());
+  const h = { ...observed, tab, polls: [], acks: [], conns: [], open: 0 };
+  h.store = createStore({ tab, random: () => 0.5, api: {
+    async events({ signal, ...query }) {
+      h.polls.push(query);
+      h.open++;
+      try {
+        if (query.wait) return await parked(signal);
+        const step = script.length ? script.shift() : null;
+        if (step === 'silence') return await parked(signal);
+        if (step instanceof Error) throw step;
+        return step || { events: [], next_cursor: query.after || 'e1.0' };
+      } finally { h.open--; }
+    },
+    async ack(cursor) { h.acks.push(cursor); },
+  } });
+  h.store.onConn(state => h.conns.push(state));
+  h.pass = async ms => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i++) await turn(); };
+  return h;
+}
+
+test('a hidden tab holds no poll: it asks every 45 s without waiting, and long-polls again once shown', { timeout: 5000 }, async t => {
+  const h = tabbed(t, { script: [null, batch('e1.1'), null] });
+  let loads = 0;
+  h.store.resource('peers', async () => ++loads);
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  assert.deepEqual(h.polls, [{ wait: 0 }, { after: 'e1.0', wait: 25 }]);
+  assert.equal(h.open, 1);
+
+  h.tab.set(true);
+  await h.pass(0);
+  assert.equal(h.open, 0, 'the parked poll ended');
+  await h.pass(44999);
+  assert.equal(h.polls.length, 2);
+  await h.pass(1);
+  // An event is still shown and acknowledged, so the title follows.
+  assert.deepEqual(h.polls.slice(2), [{ after: 'e1.0', wait: 0 }]);
+  assert.equal(loads, 1);
+  assert.deepEqual(h.acks, ['e1.1']);
+  await h.pass(45000);
+  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.1', wait: 0 }]);
+  assert.equal(h.open, 0);
+
+  h.tab.set(false);
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(4), [{ after: 'e1.1', wait: 25 }]);
+  assert.equal(h.open, 1);
+  assert.deepEqual(h.conns, ['live'], 'hiding a tab is no outage');
+  assert.equal(h.listeners(), 1);
+  h.controller.abort();
+  await running;
+  assert.equal(h.tab.watchers(), 0);
+  assert.equal(h.listeners(), 0);
+});
+
+test('a tab opened in the background polls once at the start', { timeout: 5000 }, async t => {
+  const h = tabbed(t, { hidden: true });
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  assert.deepEqual(h.polls, [{ wait: 0 }]);
+  assert.equal(h.store.conn(), 'live');
+  await h.pass(45000);
+  assert.deepEqual(h.polls.slice(1), [{ after: 'e1.0', wait: 0 }]);
+  h.controller.abort();
+  await running;
+});
+
+test('hiding and showing a tab at once polls again without an outage', { timeout: 5000 }, async t => {
+  const h = tabbed(t);
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  h.tab.set(true);
+  h.tab.set(false);
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(1), Array(2).fill({ after: 'e1.0', wait: 25 }));
+  assert.deepEqual(h.conns, ['live']);
+  h.controller.abort();
+  await running;
+});
+
+test('a hidden tab keeps its 45 s through an outage, and one shown again asks the hub at once', { timeout: 5000 }, async t => {
+  const down = () => error(503);
+  const h = tabbed(t, { hidden: true, script: [null, down(), down(), down(), null] });
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  await h.pass(45000);
+  assert.equal(h.store.conn(), 'reconnecting');
+  await h.pass(1000); // the backoff
+  await h.pass(44999);
+  assert.equal(h.polls.length, 2);
+  await h.pass(1);
+  assert.equal(h.polls.length, 3);
+  h.tab.set(false); // during a backoff of 2 s
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.0', wait: 25 }]);
+  h.controller.abort();
+  await running;
+});
+
+test('the poll of a hidden tab and one inside a backlog have the 75 s too', { timeout: 5000 }, async t => {
+  const full = { events: Array(500).fill(batch('').events[0]), next_cursor: 'e1.500' };
+  for (const [what, hidden, script] of [['hidden', true, [null, 'silence']], ['backlog', false, [full, 'silence']]]) {
+    const h = tabbed(t, { hidden, script });
+    const running = h.store.pump(h.signal);
+    await h.pass(0);
+    if (hidden) await h.pass(45000);
+    assert.deepEqual([h.polls.length, h.open, h.polls[1].wait], [2, 1, 0], what);
+    await h.pass(74999);
+    assert.deepEqual([h.open, h.store.conn()], [1, 'live'], what);
+    await h.pass(1);
+    assert.deepEqual([h.open, h.store.conn()], [0, 'reconnecting'], what);
+    h.controller.abort();
+    await running;
+    t.mock.timers.reset();
+  }
+});
+
+// The parked pump must not keep what the last batch touched: a closed thread's
+// loader reaches every message element the thread had.
+v8.setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc');
+async function collected(refs) {
+  for (let i = 0; i < 20 && refs.some(r => r.deref()); i++) { await turn(); gc(); }
+  return refs.map(r => !r.deref());
+}
+
+const arrival = (cursor, extra = {}) => ({
+  events: [{ type: 'delivery', data: { message: { thread_id: 'thr_1' } }, ...extra }], next_cursor: cursor,
+});
+for (const [label, script, options, fail, parks, refusals = []] of [
+  ['a batch', [() => arrival('e7.1')], {}, 0, 2],
+  ['a batch whose views load after the ack', [() => arrival('e7.1')], { afterAck: true }, 0, 2],
+  ['a batch whose load failed once', [() => arrival('e7.1')], {}, 1, 2],
+  ['an ack that failed', [() => arrival('e7.1')], { afterAck: true }, 0, 2, [error(503)]],
+  ['an ack that was refused', [() => arrival('e7.1')], { afterAck: true }, 0, 2, [error(404)]],
+  ['an outage', [() => arrival('e7.1'), () => error(503), () => ({ events: [], next_cursor: 'e7.1' })], {}, 0, 4],
+]) {
+  test(`${label} leaves a closed view and its events to the garbage collector`, { timeout: 5000 }, async t => {
+    const refs = [];
+    const parked = deferred();
+    const h = fixture(t, [...script.map(step => () => {
+      const value = step();
+      if (value.events && value.events.length) refs.push(new WeakRef(value.events[0]));
+      return value;
+    }), () => parked.promise], [...refusals]);
+    // In a function of its own, so that this test's frame does not hold them.
+    const open = () => {
+      const view = { elements: new Array(1000).fill('message') };
+      refs.push(new WeakRef(view));
+      let loads = 0;
+      return h.store.resource('thread:thr_1', async () => {
+        if (view.elements.length && ++loads <= fail) throw error(503);
+        return loads;
+      }, options).subscribe(() => view.elements.length);
+    };
+    let close = open();
+    await h.store.settled();
+    const running = h.run();
+    await until(() => h.polls.length === parks);
+    await h.store.settled();
+    assert.deepEqual(h.acks, refusals.some(e => e.status === 404) ? [] : ['e7.1']);
+    close();
+    close = null;
+    assert.deepEqual(await collected(refs), refs.map(() => true));
+    parked.resolve(null);
+    await running;
+  });
 }

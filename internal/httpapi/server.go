@@ -186,5 +186,6 @@ func (s *server) routes(mux *http.ServeMux) {
 	mux.Handle("/mcp", newMCP(s.Deps)) // every method; mcpserver answers 405 itself
 	mux.HandleFunc("GET /v1/diag/mcp", s.getMCPDiag)
 	s.oauthRoutes(mux)
+	s.hostRoutes(mux)
 	s.adminRoutes(mux)
 }

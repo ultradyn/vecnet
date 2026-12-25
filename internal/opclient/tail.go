@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"strconv"
 	"time"
@@ -18,6 +19,9 @@ var (
 	ErrUnauthorized = errors.New("operator credential unauthorized")
 	ErrForbidden    = errors.New("operator credential forbidden")
 	ErrDisabled     = errors.New("operator peer disabled")
+	// ErrMoved is a relocated hub's 410. It comes wrapped with the *Error,
+	// whose checked details say where the hub went.
+	ErrMoved = errors.New("hub moved")
 )
 
 // Batch is applied synchronously before the cursor can be acknowledged.
@@ -36,6 +40,10 @@ func terminal(err error) error {
 			return ErrUnauthorized
 		case 403:
 			return ErrForbidden
+		case http.StatusGone:
+			if e.Code == "hub_moved" {
+				return fmt.Errorf("%w: %w", ErrMoved, e)
+			}
 		}
 	}
 	return nil

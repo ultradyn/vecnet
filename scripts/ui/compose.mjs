@@ -1,19 +1,12 @@
 // Task 15: start a new thread from #new, in a real browser.
-import { assert, cleanBuild, withDemo } from './lib.mjs';
+import { assert, cleanBuild, minuteTimers, withDemo } from './lib.mjs';
 
 const isSend = req => req.method() === 'POST' && new URL(req.url()).pathname === '/v1/messages';
 
 try {
   await withDemo({}, async ctx => {
     const { page, shot, demo, asPeer, hold, allowConsole } = ctx;
-    // Exercise the directory's normal timer callback without a minute-long wait.
-    await page.addInitScript(() => {
-      const interval = window.setInterval;
-      window.setInterval = (fn, ms, ...args) => {
-        if (ms === 60000) window.refreshDirectory = fn;
-        return interval(fn, ms, ...args);
-      };
-    });
+    const refreshDirectory = await minuteTimers(page, ctx.quiet);
     await page.reload();
     // Chromium logs every non-2xx fetch as a console error: the two rejections
     // this script stages, and the views other tasks have yet to fill in.
@@ -30,6 +23,9 @@ try {
     const search = view.getByLabel('Search peers');
     const text = view.locator('#c-text');
     const opt = peerId => view.locator(`.opts .opt[title="${peerId}"]`);
+    // One step in the page: a redraw replaces the recipient buttons, so a node
+    // found first and looked at next may be gone.
+    const focused = locator => locator.and(page.locator(':focus')).count();
     const pick = async peerId => { await opt(peerId).click(); await view.locator(`.pick[title="${peerId}"]`).waitFor(); };
 
     await page.evaluate(() => { location.hash = '#new'; });
@@ -49,16 +45,13 @@ try {
     for (const key of ['codex', 'sleuth']) {
       await opt(id(key)).focus();
       await page.keyboard.press('Enter');
-      assert(await opt(id(key)).evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'), 'recipient option lost focus on Enter');
+      assert(await focused(opt(id(key)).and(page.locator('[aria-pressed="true"]'))), 'recipient option lost focus on Enter');
     }
     assert(await view.locator('.picked .pick').count() === 2, 'keyboard did not pick both peers');
     for (const control of [opt(id('codex')), view.locator(`.pick[title="${id('codex')}"] button`)]) {
       await control.focus();
-      const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/peers');
-      await page.evaluate(() => window.refreshDirectory());
-      await refreshed;
-      await ctx.quiet();
-      assert(await control.evaluate(el => el === document.activeElement), 'directory refresh lost recipient control focus');
+      await refreshDirectory();
+      assert(await focused(control), 'directory refresh lost recipient control focus');
     }
     for (const key of ['codex', 'sleuth']) await view.locator(`.pick[title="${id(key)}"] button`).click();
     assert(await search.evaluate(el => el === document.activeElement), 'removing a chip did not focus search');
@@ -416,10 +409,7 @@ try {
       body.peers = body.peers.filter(p => p.peer_id !== id('grok'));
       await route.fulfill({ response: res, json: body });
     });
-    const updated = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/peers');
-    await page.evaluate(() => window.refreshDirectory());
-    await updated;
-    await ctx.quiet();
+    await refreshDirectory();
     await page.locator('#nav-new').click();
     await opt(id('codex')).waitFor();
     assert(await view.locator('.pick').count() === 0, 'restored an ineligible recipient');

@@ -11,7 +11,6 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -51,7 +50,9 @@ const (
 )
 
 // maxSessionsPerCaller bounds one credential's live 2025 sessions; minting
-// past it evicts that caller's least recently used session.
+// past it evicts that caller's least recently used session, and one with an
+// open GET stream only when all of them have one. Streams therefore take
+// places from sessions that only POST: beside 63 of them there is one left.
 const maxSessionsPerCaller = 64
 
 // Version is serverInfo.version.
@@ -207,31 +208,35 @@ func serverInfo() map[string]any {
 }
 
 // completeResult adds the current era's envelope without mutating the
-// handler's result or discarding other metadata.
-func completeResult(res any) (map[string]any, error) {
+// handler's result or discarding other metadata. Only the envelope is
+// decoded: a result can be a full inbox page.
+func completeResult(res any) (map[string]json.RawMessage, error) {
 	b, err := json.Marshal(res)
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	if err := dec.Decode(&result); err != nil {
+	var result, meta map[string]json.RawMessage
+	if err := json.Unmarshal(b, &result); err != nil {
 		return nil, err
 	}
 	if result == nil {
-		result = map[string]any{}
+		result = map[string]json.RawMessage{}
 	}
-	meta, ok := result["_meta"].(map[string]any)
-	if !ok {
-		if result["_meta"] != nil {
+	if raw, ok := result["_meta"]; ok {
+		if err := json.Unmarshal(raw, &meta); err != nil {
 			return nil, errors.New("mcp: result _meta must be an object")
 		}
-		meta = map[string]any{}
 	}
-	meta["io.modelcontextprotocol/serverInfo"] = serverInfo()
-	result["_meta"] = meta
-	result["resultType"] = "complete"
+	if meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	if meta["io.modelcontextprotocol/serverInfo"], err = json.Marshal(serverInfo()); err != nil {
+		return nil, err
+	}
+	if result["_meta"], err = json.Marshal(meta); err != nil {
+		return nil, err
+	}
+	result["resultType"] = json.RawMessage(`"complete"`)
 	return result, nil
 }
 
@@ -382,15 +387,21 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 		s.initialize(w, r, req, p)
 		return
 	case "server/discover":
-		if hv == "" || hv != metaVersion(req) {
-			httpErr(w, http.StatusBadRequest, "bad_request", "MCP-Protocol-Version header must equal the params._meta protocol version")
+		mv := metaVersion(req)
+		if hv != "" && mv == "" {
+			writeRPCStatus(w, http.StatusBadRequest, req.ID, &RPCError{Code: ErrInvalidParams,
+				Message: "server/discover needs the protocol version in params._meta[\"" + metaVersionKeys[0] + "\"]"})
+			return
+		}
+		if hv == "" || hv != mv {
+			refuseHeaderMismatch(w, req)
 			return
 		}
 		if !accepts(r, "application/json", "text/event-stream") {
 			httpErr(w, http.StatusNotAcceptable, "not_acceptable", "Accept must list application/json and text/event-stream")
 			return
 		}
-		s.discover(w, req)
+		s.discover(w, req, p)
 		return
 	}
 
@@ -399,7 +410,7 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 	case hv == ProtoCurrent:
 		// 2026-07-28: no sessions; a stale Mcp-Session-Id is ignored.
 		if mv := metaVersion(req); mv != "" && mv != hv {
-			httpErr(w, http.StatusBadRequest, "bad_request", "MCP-Protocol-Version header must equal the params._meta protocol version")
+			refuseHeaderMismatch(w, req)
 			return
 		}
 		if !accepts(r, "application/json", "text/event-stream") {
@@ -423,6 +434,14 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
 			return
 		}
 	case hv != "":
+		if mv := metaVersion(req); mv != "" && mv != hv {
+			refuseHeaderMismatch(w, req)
+			return
+		}
+		if !slices.Contains(SupportedVersions, hv) {
+			s.refuseVersion(w, req, p, hv)
+			return
+		}
 		httpErr(w, http.StatusBadRequest, "bad_request", "unsupported MCP-Protocol-Version "+hv+" without a session")
 		return
 	default:
@@ -499,11 +518,12 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 		return
 	}
 	if err == nil && sess.Proto == ProtoCurrent {
-		res, err = completeResult(res)
+		var result map[string]json.RawMessage
+		result, err = completeResult(res)
 		if err == nil && req.Method == "tools/list" {
-			result := res.(map[string]any)
-			result["ttlMs"], result["cacheScope"] = 0, "private"
+			result["ttlMs"], result["cacheScope"] = json.RawMessage("0"), json.RawMessage(`"private"`)
 		}
+		res = result
 	}
 	if err != nil {
 		var re *RPCError
@@ -516,16 +536,35 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 	writeResult(w, req.ID, res)
 }
 
-// unsupportedVersion is the -32602 answer to a revision /mcp does not serve
+// unsupportedVersion is the -32602 answer to an initialize without a revision
 // [R12]: data.supportedVersions lists ours (data.supported and
 // data.requested follow the go-sdk's UnsupportedProtocolVersionData).
-func unsupportedVersion(requested string) *RPCError {
+func unsupportedVersion(requested string, supported []string) *RPCError {
 	return &RPCError{Code: ErrInvalidParams, Message: "unsupported protocol version",
 		Data: map[string]any{
-			"supportedVersions": SupportedVersions,
-			"supported":         SupportedVersions,
+			"supportedVersions": supported,
+			"supported":         supported,
 			"requested":         requested,
 		}}
+}
+
+// refuseVersion answers a stateless request in a revision /mcp does not serve.
+// From this code a client picks one of data.supported; on another it falls
+// back to initialize. The session revisions are left out for a caller refused
+// sessions, and for a server/discover in one of them, which has no such method.
+func (s *Server) refuseVersion(w http.ResponseWriter, req *Request, p Principal, requested string) {
+	supported := SupportedVersions
+	if !s.legacyAllowed(p) || slices.Contains(SupportedVersions, requested) {
+		supported = []string{ProtoCurrent}
+	}
+	e := unsupportedVersion(requested, supported)
+	e.Code = ErrUnsupportedVersion
+	writeRPCStatus(w, http.StatusBadRequest, req.ID, e)
+}
+
+func refuseHeaderMismatch(w http.ResponseWriter, req *Request) {
+	writeRPCStatus(w, http.StatusBadRequest, req.ID, &RPCError{Code: ErrHeaderMismatch,
+		Message: "MCP-Protocol-Version header must equal the params._meta protocol version"})
 }
 
 // initialize echoes supported session revisions. Unknown revisions (and a
@@ -546,7 +585,7 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, req *Request
 		}
 	}
 	if params.ProtocolVersion == "" {
-		writeRPCError(w, req.ID, unsupportedVersion(""))
+		writeRPCError(w, req.ID, unsupportedVersion("", SupportedVersions))
 		return
 	}
 	proto := ProtoLegacy
@@ -568,13 +607,13 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, req *Request
 }
 
 // discover answers 2026-07-28 server/discover; no session is minted.
-func (s *Server) discover(w http.ResponseWriter, req *Request) {
+func (s *Server) discover(w http.ResponseWriter, req *Request, p Principal) {
 	if req.IsNotification() {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if v := metaVersion(req); v != ProtoCurrent {
-		writeRPCError(w, req.ID, unsupportedVersion(v))
+		s.refuseVersion(w, req, p, v)
 		return
 	}
 	res, err := completeResult(map[string]any{
@@ -764,7 +803,16 @@ func (s *Server) mint(p Principal, proto string) *Session {
 		}
 	}
 	if len(mine) >= maxSessionsPerCaller {
-		slices.SortFunc(mine, func(a, b *Session) int { return a.lastUsed.Compare(b.lastUsed) })
+		// An open stream is in use though it makes no calls, as in sweepLocked.
+		slices.SortFunc(mine, func(a, b *Session) int {
+			if (a.stream == nil) != (b.stream == nil) {
+				if a.stream == nil {
+					return -1
+				}
+				return 1
+			}
+			return a.lastUsed.Compare(b.lastUsed)
+		})
 		for _, o := range mine[:len(mine)-maxSessionsPerCaller+1] {
 			delete(s.sessions, o.ID)
 			o.dropResources()

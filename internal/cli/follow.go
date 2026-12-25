@@ -44,8 +44,8 @@ func moveUnsaved(reason string, cause error) error {
 var errMoveOvertaken = errors.New("hub move already made")
 
 var (
-	errPinsChanged     = errors.New("pins changed while verifying")
-	errProfilesChanged = errors.New("profiles changed while verifying")
+	errPinsChanged    = errors.New("pins changed while verifying")
+	errProfileChanged = errors.New("profile changed while verifying")
 )
 
 // localFileError tells a file that could not be locked, read or written from a
@@ -64,7 +64,7 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 	}
 	failed := func(err error, reason string) (string, error) {
 		switch {
-		case errors.Is(err, errPinsChanged), errors.Is(err, errProfilesChanged):
+		case errors.Is(err, errPinsChanged), errors.Is(err, errProfileChanged):
 		case errors.Is(err, errConfigEdited):
 			reason = errConfigEdited.Error()
 		case localFileError(err):
@@ -173,8 +173,16 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		if replay(current[name]) {
 			return overtaken("moving notice was already followed")
 		}
-		if !reflect.DeepEqual(records, current) {
-			return errPinsChanged
+		// Only this profile must be as it was verified. Another one that was enrolled,
+		// edited or pinned meanwhile is left alone: it follows when it is used.
+		for profile := range edits {
+			if reflect.DeepEqual(records[profile], current[profile]) {
+				continue
+			}
+			if profile == name {
+				return errPinsChanged
+			}
+			delete(edits, profile)
 		}
 		// Find out that the pins can be written before the config names the new
 		// hub: other watches need the record to accept the change.
@@ -182,8 +190,14 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 			return err
 		}
 		if err := editProfilesIf(path, edits, func(latest Config) error {
-			if !reflect.DeepEqual(cfg, latest) {
-				return errProfilesChanged
+			for profile := range edits {
+				if latest.Profiles[profile] == cfg.Profiles[profile] {
+					continue
+				}
+				if profile == name {
+					return errProfileChanged
+				}
+				delete(edits, profile)
 			}
 			return nil
 		}); err != nil {
@@ -247,6 +261,103 @@ func (a *app) followFailure(err error) (bool, error) {
 	if !ok {
 		return true, &relocationError{Code: "relocation_unverified", Reason: "hub returned an invalid moving notice"}
 	}
-	_, e = a.follow(a.ctx, name, p, n)
+	if a.credentialChanged(name, p) {
+		return true, errCredentialChanged
+	}
+	if _, e = a.follow(a.ctx, name, p, n); e != nil {
+		// Of several commands that meet a move together only one can make it.
+		pause := func(d time.Duration) bool { return sleepCtx(a.ctx, d) }
+		if _, moved, _ := a.movedByOther(name, a.sent.Secret, a.sent.Hub, a.sent.pin, &n, pause); moved {
+			return true, nil
+		}
+	}
 	return true, e
+}
+
+var errCredentialChanged = &relocationError{Code: "relocation_unverified", Reason: "the profile's credential changed while the command ran; retry the command"}
+
+// credentialChanged reports that p is not the credential the command has used.
+func (a *app) credentialChanged(name string, p Profile) bool {
+	return name != a.sent.name || p.Secret != a.sent.Secret
+}
+
+// sentProfile is a profile as a command first used it, with its name and the hub
+// key that was known then, from the config or from pins.json.
+type sentProfile struct {
+	Profile
+	name, pin string
+}
+
+// sendAs records p, before the first request with its credential, for the rules of
+// a hub move. It refuses p when the command runs again and p is another peer now.
+func (a *app) sendAs(name string, p Profile) error {
+	if a.rerun && a.credentialChanged(name, p) {
+		return errCredentialChanged
+	}
+	if a.sent.name == "" && !a.inHook { // a hook never follows, and has little time
+		pin, _ := a.effectivePin(name, p)
+		a.sent = sentProfile{Profile: p, name: name, pin: pin}
+	}
+	return nil
+}
+
+// movedByOther reports that another vecnet process made a move of the profile
+// name away from the hub base, and returns the profile as it is now: it names the
+// recorded destination, holds the recorded pin (which is pin, unless that is "")
+// and still has secret. With n, it is the move that n announces, and that pin
+// signed n. An error means that the files could not be read.
+func (a *app) movedByOther(name, secret, base, pin string, n *envelope.HubNotice, pause func(time.Duration) bool) (Profile, bool, error) {
+	from, err := hubid.NormalizeURL(base)
+	if err != nil {
+		return Profile{}, false, nil
+	}
+	for again := true; ; again = false {
+		current, p, r, locked, err := a.readFollowed()
+		if err != nil {
+			return Profile{}, false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
+		}
+		hub, err := hubid.NormalizeURL(p.Hub)
+		if err != nil || hub == from || current != name || p.Secret != secret {
+			return Profile{}, false, nil
+		}
+		if m := r.LastMove; m != nil && m.From == from && m.To == hub && r.Hub == hub &&
+			r.Pubkey != "" && (p.HubPubkey == "" || p.HubPubkey == r.Pubkey) && (pin == "" || pin == r.Pubkey) {
+			return p, n == nil || announcedMove(*n, *m, r.Pubkey), nil
+		}
+		// Without the lock this may be the moment between the two saves of a follow.
+		if locked || !again || !pause(watchMinBackoff) {
+			return Profile{}, false, nil
+		}
+	}
+}
+
+// announcedMove reports that m records the move that n announces, and that pin
+// signed n.
+func announcedMove(n envelope.HubNotice, m moveRecord, pin string) bool {
+	from, e1 := hubid.NormalizeURL(n.Hub)
+	to, e2 := hubid.NormalizeURL(n.NewURL)
+	return e1 == nil && e2 == nil && from == m.From && to == m.To && n.NoticeID == m.NoticeID && hubid.VerifyNotice(pin, n) == nil
+}
+
+// readFollowed reads the profile and its pin record under the pins lock, which
+// follow holds while it writes both. A process that may not take the lock reads
+// them without it.
+func (a *app) readFollowed() (name string, p Profile, r pinRecord, locked bool, err error) {
+	var profErr error
+	err = a.updatePins(func(records map[string]pinRecord) error {
+		_, name, p, profErr = a.profileSelection()
+		r = records[name]
+		return errPinsReadOnly
+	})
+	if errors.Is(err, errPinsReadOnly) {
+		return name, p, r, true, profErr
+	}
+	if heldByOther(err) {
+		return name, p, r, false, err
+	}
+	if _, name, p, err = a.profileSelection(); err != nil {
+		return name, p, r, false, err
+	}
+	records, err := a.savedPins()
+	return name, p, records[name], false, err
 }

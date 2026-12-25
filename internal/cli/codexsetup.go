@@ -80,7 +80,9 @@ func (a *app) cmdCodexSetup(args []string, nowTime func() time.Time) error {
 	}
 	binder := *a
 	binder.stdout = io.Discard
-	if err := binder.cmdCodex(bindArgs, nowTime); err != nil {
+	err = binder.cmdCodex(bindArgs, nowTime)
+	a.sent = binder.sent // dispatch needs it when the hub has moved
+	if err != nil {
 		return err
 	}
 	if err := a.cmdHookInstall(append(installArgs, "--write")); err != nil {

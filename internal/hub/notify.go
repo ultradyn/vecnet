@@ -49,9 +49,6 @@ const (
 	// NotifyTimeout is the per-request timeout of a notification POST, the
 	// egress total every other outbound path has.
 	NotifyTimeout = 30 * time.Second
-	// notifyReleaseGrace is the end of EndNotifies' time, kept for reaction
-	// notifications it cut off to release their claims in the database.
-	notifyReleaseGrace = 500 * time.Millisecond
 )
 
 // DefaultNotifyRetry is the wait before each of the 3 retries of a
@@ -253,9 +250,9 @@ func (h *Hub) notifyStopping() bool {
 
 // EndNotifies ends the operator notifications for a hub that is stopping. New
 // ones are refused, one waiting to retry is sent once more at once, and any
-// still unanswered notifyReleaseGrace before ctx's deadline is cancelled. Each
-// one lost is logged. It returns when every attempt is over, database use
-// included, so the store may close.
+// still unanswered settleGrace before ctx's deadline is cancelled, so that a
+// reaction can still release its claim. Each one lost is logged. It returns when
+// every attempt is over, database use included, so the store may close.
 func (h *Hub) EndNotifies(ctx context.Context) {
 	h.notifyMu.Lock()
 	if !h.notifyStopping() {
@@ -264,7 +261,7 @@ func (h *Hub) EndNotifies(ctx context.Context) {
 	h.notifyMu.Unlock()
 	if end, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, end.Add(-notifyReleaseGrace))
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-settleGrace))
 		defer cancel()
 	}
 	defer context.AfterFunc(ctx, h.notifyCancel)()
@@ -302,7 +299,10 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, evType, id string, 
 		}
 		lastErr = h.postNotifyOnce(ctx, client, r, id, body)
 		if reactionDeliveryID != "" {
-			if err := h.endNotifyDispatch(ctx, reactionDeliveryID, lastErr == nil); err != nil {
+			settle, done := h.SettleContext(ctx)
+			err := h.EndDispatch(settle, reactionDeliveryID, lastErr == nil)
+			done()
+			if err != nil {
 				slog.Error("hub: reaction notification release", "err", err)
 			}
 		}
@@ -324,32 +324,6 @@ func (h *Hub) postNotify(ctx context.Context, r NotifyRoute, evType, id string, 
 		msg = "hub: notification not delivered before the hub stopped"
 	}
 	slog.Warn(msg, "route", r.ID, "type", evType, "webhook_id", id, "err", EgressErr(lastErr))
-}
-
-// endNotifyDispatch is EndDispatch for a notification, except that it gives up
-// notifyReleaseGrace after attempt ends: EndDispatch would wait 5 s for a held
-// write lock while the hub stops. The next start releases a claim left behind
-// (New).
-func (h *Hub) endNotifyDispatch(attempt context.Context, deliveryID string, pushed bool) error {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(attempt))
-	defer cancel()
-	defer context.AfterFunc(attempt, func() { time.AfterFunc(notifyReleaseGrace, cancel) })()
-	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		at := h.nowStr()
-		res, err := tx.ExecContext(ctx, `UPDATE deliveries SET dispatching=dispatching-1 WHERE dly_id=? AND dispatching>0`, deliveryID)
-		if err != nil {
-			return fmt.Errorf("hub: end notification dispatch: %w", err)
-		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
-			return err // not a claimed reaction wake
-		}
-		if pushed {
-			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='pushed',updated_at=? WHERE dly_id=? AND state='queued' AND route_id IS NULL`, at, deliveryID); err != nil {
-				return fmt.Errorf("hub: end notification dispatch: %w", err)
-			}
-		}
-		return supersedeRequeuedReaction(ctx, tx, deliveryID, at)
-	})
 }
 
 func (h *Hub) postNotifyOnce(ctx context.Context, client *http.Client, r NotifyRoute, id string, body []byte) error {
