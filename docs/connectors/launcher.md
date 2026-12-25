@@ -218,7 +218,8 @@ For a workspace that a person has to look at, the launcher's log has one line fo
 
 ```sh
 cd /path/to/workspaces/JOB_ID
-git status --short --ignored --untracked-files=all
+# Also says when a merge, a rebase or "git am" has stopped. Finish or abort it first: changes that it put aside go with the worktree.
+git status --ignored --untracked-files=all
 # Inner repositories. Look in each one with git status, git stash list and git log.
 find . -mindepth 2 -iname .git
 # Submodules. ls -A shows whether the directory of one has files.
