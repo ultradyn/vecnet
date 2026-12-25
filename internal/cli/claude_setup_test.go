@@ -119,7 +119,6 @@ func (f *claudeSetupFixture) app() *app {
 	return &app{ctx: f.t.Context(), stdout: io.Discard, stderr: io.Discard, getenv: f.getenv}
 }
 
-// enrollments reads the durable Claude intent records.
 // storedClaudeBindings reads the registry under its lock, however long a busy
 // machine takes to get there: no command of vecnet reads it this way.
 func storedClaudeBindings(t *testing.T, a *app) ([]claudeBinding, error) {
@@ -133,6 +132,7 @@ func storedClaudeBindings(t *testing.T, a *app) ([]claudeBinding, error) {
 	return doc.Bindings, err
 }
 
+// enrollments reads the durable Claude intent records.
 func (f *claudeSetupFixture) enrollments() []claudeEnrollment {
 	f.t.Helper()
 	records, err := f.app().claudeEnrollments()
