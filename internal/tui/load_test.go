@@ -962,6 +962,83 @@ func TestInboxOpenAlwaysMarks(t *testing.T) {
 	}
 }
 
+// The mark of such an item is tried again when it fails, though the log has
+// nothing new: once per reload or opening, never by itself.
+func TestInboxMarkRetries(t *testing.T) {
+	for _, messages := range []int{5, 0} {
+		for _, again := range []string{"ctrl+l", "reopened"} {
+			t.Run(fmt.Sprintf("%d messages, %s", messages, again), func(t *testing.T) {
+				a := pageSeed(messages, 1)
+				a.inbox.Deliveries = []opapi.InboxDelivery{{DeliveryID: "dly_1", MessageID: "msg_reaction", ThreadID: chatHark, Sender: chatCodex, Kind: "reaction", Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}
+				clock := newClock()
+				_, p := newPageModel(t, a, clock)
+				marks := func() (n int) {
+					for _, id := range a.reads() {
+						if id == chatHark {
+							n++
+						}
+					}
+					return n
+				}
+				retry := func() {
+					if again == "ctrl+l" {
+						p.press("ctrl+l")
+					} else {
+						p.press("]")
+						p.settled()
+						p.press("[")
+					}
+					p.settled()
+				}
+				a.fail("ReadThread", &opclient.Error{Status: 503, Code: "busy", Message: "later"})
+				p.press("1")
+				a.reset()
+				p.press("enter")
+				p.settled()
+				for want := 1; want <= 3; want++ {
+					for range 3 { // a wake, a tick and the slow refresh ask for nothing
+						p.send(chatWakeMsg{})
+						clock.advance(time.Minute)
+						p.send(tickMsg{})
+						p.settled()
+					}
+					if n := marks(); n != want {
+						t.Fatalf("%d marks after %d chances", n, want)
+					}
+					if want == 3 {
+						a.fail("ReadThread", nil)
+					}
+					retry()
+				}
+				retry()
+				if n := marks(); n != 4 {
+					t.Fatalf("%d marks, want none after the one that worked", n)
+				}
+			})
+		}
+	}
+}
+
+// Another item opened while a mark is out is not covered by it.
+func TestInboxOpenDuringAMark(t *testing.T) {
+	a := pageSeed(5, 1)
+	a.inbox.Deliveries = []opapi.InboxDelivery{{DeliveryID: "dly_1", MessageID: "msg_reaction", ThreadID: chatHark, Sender: chatCodex, Kind: "reaction", Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)}}
+	_, p := newPageModel(t, a, newClock())
+	p.press("1")
+	a.reset()
+	release := a.hold("ReadThread")
+	p.press("enter")
+	p.until("the first mark", func() bool { return len(a.reads()) == 1 })
+	p.press("1")
+	p.press("enter")
+	p.idle()
+	release()
+	p.settled()
+	if n := len(a.reads()); n != 2 {
+		t.Fatalf("%d marks for two items", n)
+	}
+}
+
 // What failed to load while the client was still connecting is loaded again
 // once the tail is live, not at the next slow refresh. What loaded is not.
 func TestFirstLiveRetriesFailedLoads(t *testing.T) {

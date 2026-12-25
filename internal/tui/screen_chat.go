@@ -203,6 +203,7 @@ type (
 	chatReadMsg struct {
 		thread string
 		last   string // the newest message when the mark was asked for
+		must   bool   // it was asked for by mustMark
 		marked int
 		err    error
 	}
@@ -235,7 +236,8 @@ type chatScreen struct {
 	// sees one POST per reload rather than a storm.
 	readAsk, readFailed map[string]string
 	// mustMark holds threads opened from the inbox, to mark once whatever the
-	// log shows: the item may be a reaction, which is no message of it.
+	// log shows: the item may be a reaction, which is no message of it. A mark
+	// that fails puts its thread back.
 	mustMark map[string]bool
 	answers  map[string]chatAnswerState
 	prompt   *opapi.OpenApproval // the approval waiting for its digit
@@ -372,7 +374,11 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 	if n := len(st.Messages); n > 0 {
 		last = st.Messages[n-1].MessageID
 	}
-	if !s.mustMark[id] && (last == "" || s.readTo[id] == last || s.readFailed[id] == last) {
+	if failed, ok := s.readFailed[id]; ok && failed == last {
+		return nil
+	}
+	must := s.mustMark[id]
+	if !must && (last == "" || s.readTo[id] == last) {
 		return nil
 	}
 	delete(s.mustMark, id)
@@ -380,7 +386,7 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
 		r, err := api.ReadThread(ctx, id)
-		return chatReadMsg{thread: id, last: last, marked: r.Marked, err: err}
+		return chatReadMsg{thread: id, last: last, must: must, marked: r.Marked, err: err}
 	}
 }
 
@@ -388,6 +394,9 @@ func (s *chatScreen) onRead(msg chatReadMsg, m *Model) tea.Cmd {
 	delete(s.readAsk, msg.thread)
 	if msg.err != nil {
 		s.readFailed[msg.thread] = msg.last
+		if msg.must {
+			s.mustMark[msg.thread] = true
+		}
 		m.Toast("mark read: "+msg.err.Error(), true)
 		return nil
 	}
