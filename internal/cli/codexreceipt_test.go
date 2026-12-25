@@ -268,6 +268,10 @@ func TestCodexReceiptAfterTheStateFileWasMoved(t *testing.T) {
 				}
 				if _, err := os.Stat(path); (err == nil) != (next != "no state file") {
 					t.Fatal("a receipt made or removed a state file", err)
+				} else if err == nil {
+					if s := readHookState(t, path); s.AppCursor != "e1.5" || !slices.Equal(s.Shown, []string{"dly_later"}) || len(s.Displayed)+len(s.Claims)+len(s.Replay) != 0 {
+						t.Fatalf("a receipt without a claim changed the state: %+v", s)
+					}
 				}
 			})
 		}
@@ -277,9 +281,11 @@ func TestCodexReceiptAfterTheStateFileWasMoved(t *testing.T) {
 // In the file that held the claim something is wrong if it is gone.
 func TestCodexReceiptWithoutItsClaimInTheSameFile(t *testing.T) {
 	for name, change := range map[string]func(*hookState){
-		"claim lost":  func(s *hookState) { s.Claims = nil },
-		"handed back": func(s *hookState) { s.Claims, s.Shown, s.Replay = nil, nil, []replayRef{{ID: "dly_claim", After: "e1.0"}} },
-		"other peer":  func(s *hookState) { s.Claims, s.Shown, s.Caller = nil, nil, "peer_B" },
+		"claim lost": func(s *hookState) { s.Claims = nil },
+		"handed back": func(s *hookState) {
+			s.Claims, s.Shown, s.Replay = nil, nil, []replayRef{{ID: "dly_claim", After: "e1.0"}}
+		},
+		"other peer": func(s *hookState) { s.Claims, s.Shown, s.Caller = nil, nil, "peer_B" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newBindFixture(t)
