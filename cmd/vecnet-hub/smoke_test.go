@@ -554,13 +554,15 @@ func waitUntil(t *testing.T, within time.Duration, what string, cond func() bool
 	}
 }
 
-// dotLogin runs the OAuth code flow a ChatGPT dot runs, spending link, and
-// returns an access token.
-func dotLogin(t *testing.T, base, link string) string {
+const dotRedirect = "https://chatgpt.com/connector_platform_oauth_redirect"
+
+// dotConsentForm registers an OAuth client as a ChatGPT dot does and opens the
+// consent form. It returns the form's sealed request, the client and its PKCE
+// verifier.
+func dotConsentForm(t *testing.T, base string) (request, clientID, verifier string) {
 	t.Helper()
-	const redirect = "https://chatgpt.com/connector_platform_oauth_redirect"
 	resp, body := hubDo(t, http.MethodPost, base+"/oauth/register", "", map[string]any{
-		"client_name": "ChatGPT", "redirect_uris": []string{redirect},
+		"client_name": "ChatGPT", "redirect_uris": []string{dotRedirect},
 		"grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"},
 		"token_endpoint_auth_method": "none",
 	})
@@ -570,10 +572,10 @@ func dotLogin(t *testing.T, base, link string) string {
 	if resp.StatusCode != http.StatusCreated || json.Unmarshal(body, &client) != nil {
 		t.Fatalf("register: %d %s", resp.StatusCode, body)
 	}
-	verifier := strings.Repeat("v", 64)
+	verifier = strings.Repeat("v", 64)
 	sum := sha256.Sum256([]byte(verifier))
 	q := url.Values{
-		"response_type": {"code"}, "client_id": {client.ClientID}, "redirect_uri": {redirect},
+		"response_type": {"code"}, "client_id": {client.ClientID}, "redirect_uri": {dotRedirect},
 		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
 		"state": {"s"}, "resource": {base + "/mcp"}, "scope": {"vecnet"},
 	}
@@ -582,6 +584,14 @@ func dotLogin(t *testing.T, base, link string) string {
 	if resp.StatusCode != http.StatusOK || m == nil {
 		t.Fatalf("authorize: %d %s", resp.StatusCode, body)
 	}
+	return html.UnescapeString(m[1]), client.ClientID, verifier
+}
+
+// dotLogin runs the OAuth code flow a ChatGPT dot runs, spending link, and
+// returns an access token.
+func dotLogin(t *testing.T, base, link string) string {
+	t.Helper()
+	request, clientID, verifier := dotConsentForm(t, base)
 	form := func(path string, v url.Values) (*http.Response, []byte) {
 		t.Helper()
 		resp, err := noRedirects.PostForm(base+path, v)
@@ -595,7 +605,7 @@ func dotLogin(t *testing.T, base, link string) string {
 		}
 		return resp, out
 	}
-	resp, body = form("/oauth/authorize", url.Values{"request": {html.UnescapeString(m[1])}, "approve": {"1"}, "link_code": {link}})
+	resp, body := form("/oauth/authorize", url.Values{"request": {request}, "approve": {"1"}, "link_code": {link}})
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("consent: %d %s", resp.StatusCode, body)
 	}
@@ -604,8 +614,8 @@ func dotLogin(t *testing.T, base, link string) string {
 		t.Fatalf("consent redirect = %q, %v", resp.Header.Get("Location"), err)
 	}
 	resp, body = form("/oauth/token", url.Values{
-		"grant_type": {"authorization_code"}, "code": {to.Query().Get("code")}, "client_id": {client.ClientID},
-		"redirect_uri": {redirect}, "code_verifier": {verifier},
+		"grant_type": {"authorization_code"}, "code": {to.Query().Get("code")}, "client_id": {clientID},
+		"redirect_uri": {dotRedirect}, "code_verifier": {verifier},
 	})
 	var tok struct {
 		AccessToken string `json:"access_token"`

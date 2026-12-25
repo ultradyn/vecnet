@@ -4,7 +4,9 @@
 # without user systemd (or with a pre-254 systemd-run) are simulated exactly.
 set -euo pipefail
 
-bb_build2_test_root=$(mktemp -d "${TMPDIR:-/tmp}/vecnet-bb-build2.XXXXXX")
+# Not under /tmp: the TMPDIR cases below mount an empty one over it, which would
+# hide the fakes.
+bb_build2_test_root=$(mktemp -d /var/tmp/vecnet-bb-build2.XXXXXX)
 trap 'rm -rf -- "$bb_build2_test_root"' EXIT
 bb_build2_test_root=$(cd "$bb_build2_test_root" && pwd -P)
 bb_build2_test_bin="$bb_build2_test_root/bin"

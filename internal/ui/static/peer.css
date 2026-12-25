@@ -12,6 +12,8 @@ body[data-route=peer] .va .col{max-width:1120px}
 .pv-acts .btn{display:inline-flex;align-items:center;gap:8px;min-height:34px;padding:6px 13px;text-decoration:none;white-space:nowrap;color:var(--text)}
 .pv-acts .btn.pri{color:#fff}
 .pv-acts .btn .lb{font-weight:600}
+/* Its label holds the peer's name, which may be long: it wraps inside the button. */
+.pv-acts .pv-read-all{white-space:normal;overflow-wrap:anywhere;text-align:start}
 .pv-acts .qt{font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;opacity:.82}
 .pv-acts .ago{font:11px var(--mono);opacity:.72}
 .pv-acts .pr{font:500 10.5px/1 var(--mono);color:var(--widle);border:1px solid #38bdf866;border-radius:4px;padding:3px 5px}

@@ -27,7 +27,8 @@ export function h(tag, attrs, ...kids) {
 // ctx supplies nameOf and kindOf. The tint is a hash of the id, so a peer keeps
 // its colour across renames. With ctx.avatars (avatar-model.js) and
 // ctx.avatarOf(id) naming a hash, the peer's image replaces the letter once
-// its bytes arrive; the letter stays while it loads and whenever it fails.
+// its bytes arrive; the letter stays while it loads and whenever it fails. An
+// element still on the page then takes the image from a later fetch.
 export function avatar(id, ctx) {
   const name = ctx.nameOf(id) || '?', kind = ctx.kindOf(id);
   let x = 0;
@@ -37,15 +38,16 @@ export function avatar(id, ctx) {
   const cache = ctx.avatars, hash = cache && ctx.avatarOf ? ctx.avatarOf(id) : null;
   if (!hash) return el;
   const show = st => {
-    if (st.state !== 'ok') return;
+    if (st.state !== 'ok') {
+      if (st.ready) st.ready.then(() => { if (el.isConnected || st.state === 'loading') show(cache.state(id, hash)); });
+      return;
+    }
     const img = h('img', { src: st.url, alt: '', decoding: 'async', draggable: 'false' });
     img.addEventListener('error', () => { cache.broken(hash); el.classList.remove('pic'); el.textContent = letter; });
     el.classList.add('pic');
     el.replaceChildren(img);
   };
-  const st = cache.state(id, hash);
-  if (st.state === 'loading') st.ready.then(() => show(cache.state(id, hash)));
-  else show(st);
+  show(cache.state(id, hash));
   return el;
 }
 

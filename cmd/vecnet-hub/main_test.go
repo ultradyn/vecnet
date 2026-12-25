@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -469,6 +470,55 @@ func TestShutdownStopsBackgroundWorkBeforeTheLastWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantSeenAtStop(t, db, peers, stopping)
+}
+
+// Refused link codes are audited after their answer. A stop waits for those
+// rows too, here held up by another connection's write lock.
+func TestShutdownWritesRefusedLinkCodes(t *testing.T) {
+	dir := t.TempDir()
+	boot := bootHub(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dir}, noEnv)
+	request, _, _ := dotConsentForm(t, boot.base)
+	db, err := store.Open(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	lock, err := db.BeginTx(context.Background(), nil) // the DSN makes this take the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	const guesses = 3
+	for range guesses {
+		resp, err := noRedirects.PostForm(boot.base+"/oauth/authorize", url.Values{"request": {request}, "approve": {"1"}, "link_code": {"wrong"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusFound {
+			t.Fatal("a wrong link code was accepted")
+		}
+	}
+	// By now a row that waits looks at the lock only every 100 ms. The lock is
+	// free when the stop begins, and everything else in it takes a few ms, so
+	// a stop that forgets the rows closes the store before they are written.
+	time.Sleep(500 * time.Millisecond)
+	// The client can have dialled a connection it never used. Shutdown would
+	// wait 5 s for that one, time enough for forgotten rows to be written.
+	noRedirects.CloseIdleConnections()
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := boot.stop(); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM audit WHERE action = 'dot_link_refused'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != guesses {
+		t.Fatalf("%d dot_link_refused rows after the stop, want %d", rows, guesses)
+	}
 }
 
 func TestRestartRetryFlag(t *testing.T) {

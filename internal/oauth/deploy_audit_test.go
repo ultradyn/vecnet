@@ -7,10 +7,14 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +110,59 @@ func TestAuditLinkCodeGuessesAreLimited(t *testing.T) {
 	typed := " " + strings.ToLower(strings.ReplaceAll(fresh, "-", "")) + " "
 	if resp, _ := attacker.consent(request, typed); resp.StatusCode != http.StatusFound {
 		t.Fatalf("fresh code typed loosely: %d, want 302", resp.StatusCode)
+	}
+}
+
+// The refusal that spends the budget waits 5 s for the write lock at most. When
+// it cannot burn the live codes in that time, its answer still holds: they are
+// dead, also after the operator's next code has ended the lockout.
+func TestLinkCodeLockoutOutlastsTheWriteLock(t *testing.T) {
+	for _, atOnce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("at once %v", atOnce), func(t *testing.T) {
+			t.Parallel()
+			env := testhub.Start(t)
+			b := newBrowser(t, env)
+			peer := newDot(t, env, "dot")
+			old := linkCode(t, env, peer)
+			_, page := b.authorize(b.query(verifierA))
+			request := sealedRequest(t, page)
+
+			release := sync.OnceFunc(auditHoldWriteLock(t, env))
+			defer release()
+			statuses := make([]int, hub.DotLinkFailureBudget)
+			var guesses sync.WaitGroup
+			for i := range statuses {
+				guess := auditGuess(t, old)
+				guesses.Go(func() {
+					resp, _ := b.consent(request, guess)
+					statuses[i] = resp.StatusCode
+				})
+				if !atOnce {
+					guesses.Wait()
+				}
+			}
+			guesses.Wait()
+			slices.Sort(statuses)
+			if last := len(statuses) - 1; statuses[0] != http.StatusBadRequest || statuses[last-1] != http.StatusBadRequest || statuses[last] != http.StatusTooManyRequests {
+				t.Fatalf("answers %v, want one 429 and else 400", statuses)
+			}
+			release()
+
+			env.Now.Advance(time.Millisecond)
+			fresh := linkCode(t, env, peer)
+			if live, err := env.Hub.DotLinkLive(context.Background(), old); err != nil || live {
+				t.Errorf("DotLinkLive of the cancelled code = %v, %v", live, err)
+			}
+			if _, err := env.Hub.ConsumeDotLink(context.Background(), old); !errors.Is(err, hub.ErrDotLink) {
+				t.Errorf("ConsumeDotLink of the cancelled code = %v, want ErrDotLink", err)
+			}
+			if resp, _ := b.consent(request, old); resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("cancelled code: %d, want 400", resp.StatusCode)
+			}
+			if resp, _ := b.consent(request, fresh); resp.StatusCode != http.StatusFound {
+				t.Errorf("fresh code: %d, want 302", resp.StatusCode)
+			}
+		})
 	}
 }
 
