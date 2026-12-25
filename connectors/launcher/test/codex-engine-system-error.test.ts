@@ -179,3 +179,74 @@ test('an error inside the resume guard still leaves the wake a next try', { skip
   await queue(h); await h.tick(2 * minute);
   await eventually(() => starts(h) === 1, 'the wake after the first delay');
 });
+
+test('a delay that goes on while the thread is unloaded still ends in a wake', { skip }, async t => {
+  const h = await harness(t, { status: active }), reset = inHours(h, 2);
+  await queue(h, 'wake_idle'); await fail(h, 'usageLimitExceeded', { primary: window(100, reset) });
+  h.fake.setThread({ id: threadId, status: { type: 'notLoaded' } }); h.fake.notify('thread/closed', { threadId }); await h.sync();
+  await h.tick(10 * minute); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'not_loaded' });
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(second);
+  assert.deepEqual(h.engine.liveness(), failed('usageLimitExceeded', reset));
+  await startsAt(h, reset, 'wake at the reset');
+});
+
+test('a turn made elsewhere while the thread was unloaded clears the state', { skip }, async t => {
+  // A person can resume the thread in a Codex that does not use this app-server.
+  const h = await harness(t, { status: active });
+  await queue(h, 'wake_idle'); await fail(h, 'cyberPolicy');
+  h.fake.setThread({ id: threadId, status: { type: 'notLoaded' } }); h.fake.notify('thread/closed', { threadId }); await h.sync(); await h.tick(minute);
+  h.fake.addTurns(threadId, 1); h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(5 * second);
+  await eventually(() => starts(h) === 1, 'the waiting message goes out');
+});
+
+test('an error that comes while history is read is read as well', { skip }, async t => {
+  let during: (() => void) | undefined;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<any>(m, p, ms);
+    if (m === 'thread/turns/list' && during) {
+      const act = during; during = undefined;
+      Object.assign(result.data[0], { status: 'interrupted', error: null }); act(); await rpc.call('thread/read', { threadId }, ms);
+    }
+    return result;
+  } }) });
+  const turn = 'active'; let notices = 0;
+  during = () => { notices++; h.fake.notifySubscribers(threadId, 'turn/completed', { threadId, turn: { id: turn, status: 'failed' } }); };
+  await fail(h, 'cyberPolicy'); await h.tick(second);
+  assert.equal(notices, 1); assert.deepEqual(h.engine.liveness(), failed('cyberPolicy'), 'without waiting for the heartbeat');
+});
+
+test('a turn that a person interrupts is no failed turn', { skip }, async t => {
+  const h = await harness(t, { status: active });
+  await queue(h, 'wake_idle'); await fail(h, 'cyberPolicy');
+  h.fake.personTurn(threadId); await h.sync(); h.fake.interruptTurn(threadId); await h.sync(); await h.tick(second);
+  await eventually(() => starts(h) === 1);
+});
+
+test('a damaged record or an impossible time does not stop the reports', { skip }, async t => {
+  const h = await harness(t, { status: active });
+  await queue(h, 'wake_idle'); await fail(h, 'serverOverloaded'); await h.engine.stop();
+  const key = h.kv.keys('failed_turn:')[0], saved = JSON.parse(h.kv.get(key)!);
+  assert.deepEqual(Object.keys(saved).sort(), ['retryAt', 'step', 'turnId'], 'no error text and no kind is kept');
+  for (const bad of ['{', 'null', '[]', JSON.stringify({ ...saved, step: -1 }), JSON.stringify({ ...saved, retryAt: 1e300 }), JSON.stringify({ ...saved, key: 7 })]) {
+    h.kv.set(key, bad); await h.restart();
+    const live = h.engine.liveness() as any;
+    assert.equal(live.reason, 'system_error', bad); assert.ok(Date.parse(live.retry_at) - h.clock.now() <= minute, bad);
+    await h.engine.stop();
+  }
+});
+
+test('an old failure that history still shows during the next turn does not outlive that turn', { skip }, async t => {
+  let lag = false, quiet = false;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!quiet || m !== 'turn/completed') fn(m, p); }); },
+    async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
+      const result = await rpc.call<any>(m, p, ms);
+      if (m === 'thread/turns/list' && lag) result.data = [{ id: 'active', status: 'failed', items: [], error: { message: '', codexErrorInfo: 'cyberPolicy' } }];
+      return result;
+    } }) });
+  await fail(h, 'cyberPolicy'); assert.deepEqual(h.engine.liveness(), failed('cyberPolicy'));
+  lag = quiet = true; h.fake.personTurn(threadId); await h.sync(); await queue(h);
+  assert.equal(h.sends().length, 0, 'there is no turn to steer yet'); assert.deepEqual(h.engine.liveness(), { live: true });
+  lag = false; h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(20 * second);
+  await eventually(() => starts(h) === 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});

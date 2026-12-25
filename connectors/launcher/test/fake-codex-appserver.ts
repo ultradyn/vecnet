@@ -24,6 +24,8 @@ export interface FakeCodex {
   /** End the running turn as Codex ends a failed one, with these notices in this
    * order. `limits` is the account/rateLimits/updated that comes before a usage limit. */
   failTurn(threadId: string, codexErrorInfo: unknown, limits?: unknown): void;
+  /** End the running turn as Codex ends one that a person stops. */
+  interruptTurn(threadId: string): void;
   /** Start a turn that another client asked for. */
   personTurn(threadId: string): void;
   /** Capture the next read on the wire until explicitly released. */
@@ -306,6 +308,12 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
       status(t, { type: 'systemError' });
       subscribers(threadId, 'error', { threadId, turnId: turn.id, error, willRetry: false });
       subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });
+    },
+    interruptTurn(threadId) {
+      const t = get(threadId), turn = t.turns.find(x => x.id === t.activeTurnId);
+      if (!turn) throw new Error('no fake turn to interrupt');
+      Object.assign(turn, { status: 'interrupted', completedAt: clock.now() / 1000 }); t.activeTurnId = undefined;
+      status(t, { type: 'idle' }); subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });
     },
     personTurn(threadId) {
       const t = get(threadId);

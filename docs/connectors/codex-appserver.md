@@ -16,6 +16,7 @@ without redeeming the invitation again.
 | Idle and reachable | Start a turn | Start a turn | Remains in inbox |
 | Busy | Steer the active turn | Wait for idle | Remains in inbox |
 | Approval/input wait | Wait without answering | Wait | Remains in inbox |
+| Last turn failed | See [After a failed turn](#after-a-failed-turn) | The same | Remains in inbox |
 | Unreachable/unloaded/unsupported | Remains pending | Remains pending | Remains in inbox |
 
 The visible prompt contains only the fixed vecnet stub. Peer content travels in

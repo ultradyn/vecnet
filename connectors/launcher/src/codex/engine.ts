@@ -60,6 +60,7 @@ const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 6
 const overloaded = -32001;
 /** Another client has the thread loaded. An error does not say who loaded it. */
 const shownLoaded = (s: ReturnType<typeof mapStatus>) => s !== 'not_loaded' && s !== 'unknown' && s !== 'system_error';
+const dateTime = (ms: unknown) => typeof ms === 'number' && !Number.isNaN(new Date(ms).getTime()) ? ms : undefined;
 const isActive = (s: ReturnType<typeof mapStatus>) => s === 'turn_running' || s === 'waiting_approval' || s === 'waiting_input';
 const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_too_large';
 const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
@@ -256,15 +257,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function scheduleFailedRetry() {
     if (!running || failedRetry || failed?.retryAt === undefined || clock.now() >= failed.retryAt) return;
     failedRetry = clock.timer(Math.min(failed.retryAt - clock.now(), 60_000), () => {
-      failedRetry = undefined;
-      if (phase() === 'system_error') scheduleFailedRetry(); else arm(0);
+      failedRetry = undefined; scheduleFailedRetry();
+      if (!failedRetry) arm(0);
     });
   }
   function savedFailure(): FailedTurn | undefined {
     try {
       const r = obj(JSON.parse(kv.get(failedKey) ?? 'null'));
       if (typeof r.turnId === 'string' && Number.isInteger(r.step) && r.step >= 0 && (r.key === undefined || typeof r.key === 'string') &&
-        (r.retryAt === undefined || Number.isFinite(r.retryAt))) return r as FailedTurn;
+        (r.retryAt === undefined || dateTime(r.retryAt) !== undefined)) return r as FailedTurn;
     } catch { /* As if there were none. */ }
     return undefined;
   }
@@ -277,6 +278,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (held) arm(0);
       return;
     }
+    if (isActive(mapStatus(status))) return; // The list does not have the running turn yet.
     const turnId = String(turn.id), { kind, retry } = failure;
     if (failed?.turnId === turnId && failed.kind === kind) { scheduleFailedRetry(); return; }
     const saved = savedFailure(), known = saved?.turnId === turnId;
@@ -393,8 +395,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   /** Whoever turns a push away, or gives up work that was to end in one, must
    * leave something that tries again. Without a subscription that is the next one.
    * A prompt that is answered changes the status, and an unresolved row and a failed
-   * turn have a retry of their own. Any other reason is newer than the last reconcile() and can end
-   * before the next one sees it, as when an expired binding is renewed. */
+   * turn have a retry of their own. Any other reason is newer than the last
+   * reconcile() and can end before the next one sees it, as when an expired binding
+   * is renewed. */
   function pushLater(why = reason()) {
     if (attached && why !== 'waiting_approval' && why !== 'waiting_input' && why !== 'system_error' && why !== 'delivery_unresolved') scheduleDeliveryRetry();
   }
@@ -535,7 +538,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
     if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); }
-    if (s === 'system_error' && before !== s) lookForFailure = true;
+    // An unloaded thread can have had a turn elsewhere.
+    if (before !== s && (s === 'system_error' || before === 'not_loaded')) lookForFailure = true;
     if (s === 'not_loaded') {
       closedEpoch++; attached = false; independentResumeActivity = false;
       if (!attaching) rejectedResume = false;
@@ -565,7 +569,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (schedule && s === 'idle' && before !== 'idle' && (!scanRetry || scanRetryAt > clock.now() + 60_000) && unresolved().some(r => !unreadable.has(r.key))) {
       scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; scheduleScanRetry();
     }
-    if (schedule && (s === 'idle' || ((before !== s || recovering) && s === 'turn_running'))) arm(0);
+    if (schedule && (phase() === 'idle' || ((before !== s || recovering) && s === 'turn_running'))) arm(0);
   }
   /** For a newer status, which makes the read that ends a recovery needless. */
   function cancelCompletionRecovery() {
@@ -728,8 +732,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     if (r && r !== 'waiting_approval' && r !== 'waiting_input' && r !== 'system_error') { await unsubscribe(); return; }
     if (lookForFailure && r === 'system_error') {
-      try { await latest(); lookForFailure = false; }
-      catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
+      lookForFailure = false; // A notice during the read asks for another one.
+      try { await latest(); }
+      catch { lookForFailure = true; log.warn('codex_engine_operation_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
     }
     if (!attached) {
       if (!allowLoad) return;
@@ -776,10 +781,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!Array.isArray(result.data)) return undefined;
     observeTurn(result.data[0]); return result.data[0];
   }
-  const turnTime = (at: unknown): number | undefined => {
-    const ms = typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : NaN;
-    return Number.isFinite(ms) ? ms : undefined;
-  };
+  const turnTime = (at: unknown) => dateTime(typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : undefined);
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
   const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
     if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
