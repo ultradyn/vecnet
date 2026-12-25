@@ -175,6 +175,9 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 		return nil, e
 	}
 	defer f.Close()
+	return readLimited(f, limit)
+}
+func readLimited(f *os.File, limit int64) ([]byte, error) {
 	st, e := f.Stat()
 	if e != nil {
 		return nil, e
@@ -358,34 +361,88 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 	}
 	return damaged || repairAllowed, syncDir(root(home))
 }
+
+// walkPrivate checks a private tree and calls visit for each file and directory in
+// it, and for the tree itself, with "" as its name. Each entry is opened from its
+// parent's handle: opening by path starts at the drive root every time. No handle
+// is open after the return, because the caller may move the tree next.
+func walkPrivate(ctx context.Context, path string, limit int, tooMany string, visit func(name string, f *os.File, directory bool) error) error {
+	dir, e := platform.OpenDir(path)
+	if e != nil {
+		return e
+	}
+	entries := 0
+	count := func() error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		if entries++; entries > limit {
+			return errors.New(tooMany)
+		}
+		return nil
+	}
+	var walk func(dir *os.File, name string) error
+	walk = func(dir *os.File, name string) error {
+		defer dir.Close()
+		if e := count(); e != nil {
+			return e
+		}
+		if e := platform.CheckFile(dir, true, true); e != nil {
+			return e
+		}
+		if e := visit(name, dir, true); e != nil {
+			return e
+		}
+		for {
+			// In batches, so that the limit ends a huge directory early.
+			batch, e := dir.ReadDir(256)
+			if e != nil && e != io.EOF {
+				return e
+			}
+			for _, d := range batch {
+				name := filepath.Join(name, d.Name())
+				if d.IsDir() {
+					child, e := platform.OpenWindowsDirAt(dir, d.Name())
+					if e != nil {
+						return e
+					}
+					if e = walk(child, name); e != nil {
+						return e
+					}
+					continue
+				}
+				if e := count(); e != nil {
+					return e
+				}
+				// OpenAt checks the file, and refuses a link.
+				f, e := platform.OpenAt(dir, d.Name(), os.O_RDONLY, 0)
+				if e != nil {
+					return e
+				}
+				e = visit(name, f, false)
+				f.Close()
+				if e != nil {
+					return e
+				}
+			}
+			if e == io.EOF || len(batch) == 0 {
+				return nil
+			}
+		}
+	}
+	return walk(dir, "")
+}
 func verifyRelease(ctx context.Context, release string, files map[string][]byte) error {
-	seen, entries := 0, 0
-	e := filepath.WalkDir(release, func(path string, d fs.DirEntry, e error) error {
-		if ce := ctx.Err(); ce != nil {
-			return ce
-		}
-		if e != nil {
-			return e
-		}
-		entries++
-		if entries > len(files)*4+32 {
-			return errors.New("too many runtime integrity entries; repair required")
-		}
-		if e = platform.CheckPath(path, d.IsDir(), true); e != nil {
-			return e
-		}
-		if d.IsDir() {
+	seen := 0
+	e := walkPrivate(ctx, release, len(files)*4+32, "too many runtime integrity entries; repair required", func(name string, f *os.File, directory bool) error {
+		if directory {
 			return nil
 		}
-		rel, e := filepath.Rel(release, path)
-		if e != nil {
-			return e
-		}
-		expected, ok := files[filepath.ToSlash(rel)]
+		expected, ok := files[filepath.ToSlash(name)]
 		if !ok {
 			return errors.New("unexpected staged runtime asset")
 		}
-		b, e := readPrivate(path, int64(len(expected)))
+		b, e := readLimited(f, int64(len(expected)))
 		if e != nil {
 			return e
 		}
@@ -403,20 +460,8 @@ func verifyRelease(ctx context.Context, release string, files map[string][]byte)
 	}
 	return nil
 }
+
+// Refuse reparse points and hard links even while preserving an unknown tree.
 func safeBackupTree(ctx context.Context, path string) error {
-	entries := 0
-	return filepath.WalkDir(path, func(p string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if e = ctx.Err(); e != nil {
-			return e
-		}
-		entries++
-		if entries > 100000 {
-			return errors.New("managed release backup inspection limit exceeded")
-		}
-		// Refuse reparse points/hard links even while preserving an unknown tree.
-		return platform.CheckPath(p, d.IsDir(), true)
-	})
+	return walkPrivate(ctx, path, 100000, "managed release backup inspection limit exceeded", func(string, *os.File, bool) error { return nil })
 }

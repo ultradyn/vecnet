@@ -902,3 +902,90 @@ func TestWindowsRefusedNodeIsNamed(t *testing.T) {
 		t.Fatalf("found %q, error %v", found, e)
 	}
 }
+
+// The walk reports each kind of damage and leaves no handle open: staging moves
+// the release right after it.
+func TestWindowsReleaseWalk(t *testing.T) {
+	files := map[string][]byte{"vecnet.exe": []byte("cli"), "a/b/c/deep.ts": []byte("deep"), "a/b/side.ts": []byte("side")}
+	share := func(t *testing.T, path string) {
+		t.Helper()
+		sd, e := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+		if e != nil {
+			t.Fatal(e)
+		}
+		acl, _, e := sd.DACL()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
+	put := func(t *testing.T, path, text string) {
+		t.Helper()
+		if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			t.Fatal(e)
+		}
+		if e := atomicWrite(path, []byte(text), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, tc := range []struct {
+		name, want string
+		movable    bool
+		damage     func(t *testing.T, release string)
+	}{
+		{"intact", "", true, func(*testing.T, string) {}},
+		{"empty directory", "", true, func(t *testing.T, r string) {
+			if e := platform.MkdirAll(filepath.Join(r, "a/empty"), 0700); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"modified", "modified", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/b/c/deep.ts"), "DEEP") }},
+		{"longer", "limit", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/b/c/deep.ts"), "deeper") }},
+		{"missing", "incomplete", true, func(t *testing.T, r string) {
+			if e := os.Remove(filepath.Join(r, "a/b/side.ts")); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"unexpected", "unexpected", true, func(t *testing.T, r string) { put(t, filepath.Join(r, "a/other.ts"), "") }},
+		{"too many", "too many", true, func(t *testing.T, r string) {
+			for i := range len(files)*4 + 32 {
+				if e := platform.MkdirAll(filepath.Join(r, "a", fmt.Sprint(i)), 0700); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}},
+		{"hard link", "single-link", false, func(t *testing.T, r string) {
+			if e := os.Link(filepath.Join(r, "vecnet.exe"), filepath.Join(filepath.Dir(r), "alias")); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"shared file", "another Windows user", false, func(t *testing.T, r string) { share(t, filepath.Join(r, "a/b/side.ts")) }},
+		{"shared directory", "another Windows user", false, func(t *testing.T, r string) { share(t, filepath.Join(r, "a/b/c")) }},
+		{"shared release", "another Windows user", false, func(t *testing.T, r string) { share(t, r) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := filepath.Join(t.TempDir(), "root", "release")
+			for name, text := range files {
+				put(t, filepath.Join(release, name), string(text))
+			}
+			tc.damage(t, release)
+			e := verifyRelease(context.Background(), release, files)
+			if (e == nil) != (tc.want == "") || e != nil && !strings.Contains(e.Error(), tc.want) {
+				t.Errorf("verification: %v, want %q", e, tc.want)
+			}
+			if e = safeBackupTree(context.Background(), release); (e == nil) != tc.movable {
+				t.Errorf("backup check: %v", e)
+			}
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			if e := errors.Join(verifyRelease(canceled, release, files), safeBackupTree(canceled, release)); !errors.Is(e, context.Canceled) {
+				t.Errorf("canceled: %v", e)
+			}
+			if e = os.Rename(release, release+".moved"); e != nil {
+				t.Errorf("a handle was left open: %v", e)
+			}
+		})
+	}
+}
