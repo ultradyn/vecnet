@@ -93,6 +93,26 @@ func TestBareRunRefusedForAgents(t *testing.T) {
 	}
 }
 
+// An unset shell variable in --net "$P" must not turn the run into the operator's.
+func TestEmptyNetIsNoBareRun(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	u := operatorSetup(t, env, aSec, `operator_profile = "op"`)
+	u.env["VECNET_HUMAN"] = "1"
+	for _, args := range [][]string{
+		{"--net", "", "whoami"},
+		{"whoami", "--net="},
+		{"--net", "agent", "--net", "", "whoami"},
+	} {
+		if code, out, errs := u.run(args...); code != 1 || out != "" || !strings.Contains(errs, "--net") {
+			t.Errorf("%q = %d %q %q, want a usage error that names --net", args, code, out, errs)
+		}
+	}
+	if out := u.mustRun("whoami"); !strings.Contains(out, "operator") {
+		t.Fatalf("a bare run without --net: %q", out)
+	}
+}
+
 func TestBareHumanSendsAsOperatorCLI(t *testing.T) {
 	env := testhub.Start(t)
 	_, aSec := env.NewPeer("session", "A")
