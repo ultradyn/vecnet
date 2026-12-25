@@ -400,6 +400,25 @@ test('a cancel whose settle fails behind the end of a wait sends none of the inp
   assert.equal(s.sends.length, 0); s.handle.settle = settle; s.clock.advance(30_000); await tick();
   assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0);
 });
+for (const name of ['fails', 'gets no answer'] as const) {
+  test(`a cancel whose interrupt ${name} ends the wait of a long text at once, and none of the input behind the text is sent`, async t => {
+    const s = await waitingUpload(t), real = s.handle.interrupt; let tries = 0, answer = () => {}; await s.emit(s.event('long')); await s.lane.handleMessage(s.message('go on'));
+    s.handle.interrupt = async () => { tries++; if (name === 'fails') throw new Error('unreachable'); await new Promise<void>(resolve => { answer = resolve; }); };
+    void s.lane.cancel('req').catch(() => {}); await tick(); const sent = s.turns(); answer(); assert.equal(tries, 1); assert.equal(sent.length, 1); assert.match(sent[0].content.text, notAttached);
+    if (name === 'gets no answer') return;
+    s.others[0].leave(); for (let n = 0; n < 12; n++) { s.clock.advance(1000); await tick(); }
+    assert.ok(tries > 3); assert.equal(s.sends.length, 0); assert.deepEqual(s.statuses(), []);
+    s.handle.interrupt = real; s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0); assert.equal(s.turns().length, 1);
+  });
+}
+test('a cancel sends none of the input behind a long text whose turn the ledger does not take at first', async t => {
+  const s = await waitingUpload(t), record = s.ledger.recordTurn, interrupt = s.handle.interrupt; await s.emit(s.event('long')); await s.lane.handleMessage(s.message('go on'));
+  s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  s.ledger.recordTurn = () => { s.ledger.recordTurn = record; throw new Error('disk full'); };
+  await s.lane.cancel('req'); for (let n = 0; n < 4; n++) { s.clock.advance(1000); await tick(); }
+  assert.equal(s.turns().length, 1); assert.equal(s.sends.length, 0);
+  s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0);
+});
 test('a turn that cannot be recorded when its long text gets its place gives the place back, and is tried again', async t => {
   const s = await waitingUpload(t), record = s.ledger.recordTurn, inputs = s.ledger.inputs; let fail = true;
   s.ledger.recordTurn = (...args) => { if (fail) throw new Error('disk full'); return record(...args); };

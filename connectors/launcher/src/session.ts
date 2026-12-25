@@ -288,7 +288,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function flush(mode: SendMode) {
     // While the launcher stops nothing new goes to the backend: the input stays for the next start.
-    if (recovering || blocked(mode) || deps.stopping?.aborted) return;
+    // Nor does it while a cancel is tried again.
+    if (recovering || blocked(mode) || deps.stopping?.aborted || store.get('cancel')) return;
     const buffered = ledger.inputs(jobId, ['buffered']).filter(row => {
       if (mode === 'start') return true;
       // Holds join the next non-hold turn batch, including a native queue,
@@ -338,7 +339,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let result: SettleResult;
     try { result = handle ? await handle.settle(mode) : { workspaceKept: true }; }
     catch (error) {
-      if (cut && !store.get('cancel')) scheduleRecovery(); // Input that waited behind the text is sent after all.
+      if (cut) scheduleRecovery(); // Input that waited behind the text is sent after all.
       throw error;
     }
     let pushed = false;
@@ -632,6 +633,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (stopped || job().state === 'ended' || !store.get('cancel')) return;
     cancelRetry?.cancel(); cancelRetry = undefined;
     try {
+      await endWait(); // The reply does not wait for a backend that cannot be reached.
       await handle?.interrupt('cancel');
       await end('cancel', 'cancel');
       store.delete('cancel');
