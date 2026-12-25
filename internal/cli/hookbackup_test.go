@@ -432,6 +432,34 @@ func TestCodexHookRollbackReachesTheFirstBackupAfterAnInterruption(t *testing.T)
 	}
 }
 
+// A process can also end after it saved a backup and before it wrote the hooks.
+// No installation starts from the result in that backup, so nothing leads through it.
+func TestCodexHookRollbackPassesABackupWithoutItsInstallation(t *testing.T) {
+	path := hookBackupChain(t, hookBackupUserFile, 1, 9)
+	abandoned := hookBackups(t, migrationHome(path))[1]
+	raw, err := os.ReadFile(abandoned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(hookBackupPreimage(t, abandoned)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hookBackupInstalls(t, path, 2, 3, 4, 5)
+	// It ended before it deleted backups too, so the next one has two to delete.
+	if err := cliFixtureWriteFile(abandoned, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	hookBackupInstalls(t, path, 6)
+	backups := hookBackupsNewestFirst(t, path)
+	if len(backups) != 5 {
+		t.Fatalf("backups: %v", backups)
+	}
+	if refused := hookBackupRollBack(t, path, backups...); len(refused) != 0 {
+		t.Errorf("refused: %v", refused)
+	}
+	hookBackupRequire(t, path, hookBackupUserFile)
+}
+
 // A process that ends while it writes a backup leaves a copy of the hooks file.
 func TestCodexHookBackupLeftoverIsRemoved(t *testing.T) {
 	path := hookBackupChain(t, hookBackupUserFile, 1)

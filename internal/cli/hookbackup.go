@@ -245,10 +245,10 @@ func (a *app) pruneCodexHookBackups(target string) {
 	if err != nil || len(backups) <= hookNewestBackups {
 		return
 	}
-	newest := backups[len(backups)-hookNewestBackups:]
-	reached := codexHookRollbackEnd(dir, newest)
+	older, newest := backups[:len(backups)-hookNewestBackups], backups[len(backups)-hookNewestBackups:]
 	firstName, first := "", codexHookBackup{}
-	for _, file := range backups[:len(backups)-hookNewestBackups] {
+	var unneeded []hookBackupFile
+	for _, file := range older {
 		backup, err := readCodexHookBackup(dir, file.name)
 		if err != nil {
 			continue
@@ -257,30 +257,37 @@ func (a *app) pruneCodexHookBackups(target string) {
 			firstName, first = file.name, backup
 			continue
 		}
-		// A rollback accepts only the result of its own installation. If backup is
-		// what led back to the first, the first must accept backup's result instead,
-		// before backup is gone. The newest can also lead there without it.
-		if firstName != "" && hookDigest(backup.Before) == first.AfterSHA256 && reached != first.AfterSHA256 && reached != hookDigest(first.Before) {
-			first.AfterSHA256 = backup.AfterSHA256
-			raw, err := json.MarshalIndent(first, "", "  ")
-			if err != nil || writeCodexHookBackup(dir, firstName, target, raw) != nil {
-				return
-			}
+		unneeded = append(unneeded, file)
+	}
+	// A rollback accepts only the result of its own installation. If the way from
+	// the newest back to the first leads through backups that go now, the first must
+	// accept the result at which the newest end, before the others are gone.
+	if end := codexHookRollbackEnd(dir, newest, "", ""); firstName != "" && end != first.AfterSHA256 && end != hookDigest(first.Before) &&
+		codexHookRollbackEnd(dir, unneeded, end, first.AfterSHA256) == first.AfterSHA256 {
+		first.AfterSHA256 = end
+		raw, err := json.MarshalIndent(first, "", "  ")
+		if err != nil || writeCodexHookBackup(dir, firstName, target, raw) != nil {
+			return
 		}
+	}
+	for _, file := range unneeded {
 		_ = os.Remove(filepath.Join(dir.Name(), file.name))
 	}
 }
 
-// codexHookRollbackEnd returns the digest of the file after a rollback of each of
-// backups that fits, the newest first.
-func codexHookRollbackEnd(dir *os.File, backups []hookBackupFile) string {
-	digest := ""
+// codexHookRollbackEnd follows a rollback of each of backups that fits, the newest
+// first, and returns the digest of the file after it. It begins with a file of
+// digest from, or with the result of the newest, and ends early at digest to.
+func codexHookRollbackEnd(dir *os.File, backups []hookBackupFile, from, to string) string {
 	for _, file := range slices.Backward(backups) {
-		if backup, err := readCodexHookBackup(dir, file.name); err == nil && (digest == "" || backup.AfterSHA256 == digest) {
-			digest = hookDigest(backup.Before)
+		if from != "" && from == to {
+			break
+		}
+		if backup, err := readCodexHookBackup(dir, file.name); err == nil && (from == "" || backup.AfterSHA256 == from) {
+			from = hookDigest(backup.Before)
 		}
 	}
-	return digest
+	return from
 }
 
 func readCodexHookBackup(dir *os.File, name string) (codexHookBackup, error) {
