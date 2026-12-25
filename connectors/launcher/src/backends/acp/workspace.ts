@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { cleanupGit, removeWorktree, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, hasMount, removeWorktree, unsavedWork, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -69,10 +69,14 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
 /** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays.
  * begun: Git was asked before to remove it, so changes can be the rest of that. begin() saves this first, for a launcher that ends meanwhile. */
 export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext, begun: boolean, begin: () => void): Promise<{ removed: boolean; reason?: string; path?: string }> {
-  const kept = (reason: string) => begun ? { removed: false, reason: 'removal_failed', path: ws.path } : { removed: false, reason };
+  // A mount is named also then: a person who deletes what a failed removal left would empty it.
+  const kept = (reason: string) => begun && reason !== 'mounted_directory' ? { removed: false, reason: 'removal_failed', path: ws.path } : { removed: false, reason };
   if (ws.mode === 'project-root') return kept('project_root_retained');
   let real: string;
-  try { real = await realpath(ws.path); }
+  try {
+    if (await hasMount(ws.path)) return kept('mounted_directory');
+    real = await realpath(ws.path);
+  }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { removed: false, reason: 'missing_workspace_metadata' } : kept('workspace_unverifiable'); }
   if (ws.path !== join(root, jobId) || real !== ws.path) return kept('workspace_mismatch');
   if (ws.mode === 'temp') {

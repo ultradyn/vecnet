@@ -1,6 +1,6 @@
-import { lstat, mkdtemp, opendir, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, opendir, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path';
 import type { PluginContext } from './backend.ts';
 
 const windows = process.platform === 'win32';
@@ -27,6 +27,22 @@ export function cleanupGit(ctx: PluginContext, cwd: string) {
 }
 type Git = ReturnType<typeof cleanupGit>;
 
+/** Whether another file system or directory is mounted at the workspace or below it: a removal would empty that too. Every backend
+ * asks this before anything else. It touches nothing in the workspace, because a mount that hangs would hold up every later look. */
+export async function hasMount(workspace: string): Promise<boolean> {
+  const mountinfo = await readFile('/proc/self/mountinfo').catch(() => undefined); // Only Linux has it. The walk compares devices.
+  return !!mountinfo && mountedIn(mountinfo, join(await realpath(dirname(workspace)), basename(workspace)));
+}
+
+/** Compares bytes, one to a character: a mount point need not be UTF-8. */
+export function mountedIn(mountinfo: Buffer, path: string): boolean {
+  const at = Buffer.from(path).toString('latin1');
+  return mountinfo.toString('latin1').split('\n').some(line => {
+    const point = line.split(' ')[4]?.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+    return point === at || !!point?.startsWith(at + sep);
+  });
+}
+
 /** Why removing the worktree of a finished job would delete work: undefined when all that is in it is in its last commit or
  * ignored by Git. Every backend asks this right before it removes one. Throws when it cannot be told: then the workspace stays. */
 export async function unsavedWork(ctx: PluginContext, workspace: string): Promise<string | undefined> {
@@ -36,20 +52,21 @@ export async function unsavedWork(ctx: PluginContext, workspace: string): Promis
   const common = relative(await realpath(workspace), await realpath(resolve(workspace, await git(['rev-parse', '--git-common-dir']))));
   if (common !== '..' && !common.startsWith('..' + sep) && !isAbsolute(common)) return 'nested_repository';
   if (await hasSubmoduleFiles(git, workspace)) return 'submodule_not_empty';
-  if (await hasInnerRepository(workspace)) return 'nested_repository';
+  const other = await holdsOther(workspace);
+  if (other) return other;
   if (await differsFromCommit(git)) return 'files_hidden_from_status';
 }
 
-/** Whether a temporary workspace holds nothing but the launcher's own first commit. Its repository goes with it, so commits, a
- * stash, ignored files and what its other worktrees and submodules keep there count as well. */
-export async function isUntouched(ctx: PluginContext, workspace: string): Promise<boolean> {
-  const names = await readdir(workspace), dotGit = join(workspace, '.git');
-  if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return false;
+/** The same for a temporary workspace: undefined when it holds nothing but the launcher's own first commit. Its repository goes with
+ * it, so commits, a stash, ignored files and what its other worktrees and submodules keep there count as well. */
+export async function unsavedInTemporary(ctx: PluginContext, workspace: string): Promise<string | undefined> {
+  const names = await readdir(workspace), dotGit = join(workspace, '.git'), full = 'temp_workspace_not_empty';
+  if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return full;
   const git = cleanupGit(ctx, workspace);
-  if (!await isTop(git, workspace) || await hasChanges(git, workspace)) return false;
-  if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return false;
-  for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return false;
-  return true;
+  if (!await isTop(git, workspace) || await hasChanges(git, workspace)) return full;
+  if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return full;
+  for (const kept of ['worktrees', 'modules']) if ((await readdir(join(dotGit, kept)).catch(none)).length) return full;
+  return holdsOther(workspace);
 }
 
 /** Never forces: Git looks for changes once more itself. */
@@ -96,19 +113,20 @@ async function hasSubmoduleFiles(git: Git, workspace: string): Promise<boolean> 
   return false;
 }
 
-/** Whether a repository or another worktree lies anywhere below the workspace, in ignored directories too: whatever has a .git. */
-async function hasInnerRepository(workspace: string): Promise<boolean> {
+/** Whether a repository or another worktree lies anywhere below the workspace, in ignored directories too: whatever has a .git. Or
+ * another file system, whose files a removal would delete as well. */
+async function holdsOther(workspace: string): Promise<string | undefined> {
+  const { dev } = await lstat(dirname(workspace)); // Of the parent, so that a mount at the workspace itself shows too.
   const root = Buffer.from(toNamespacedPath(workspace)), slash = Buffer.from(sep), open = [root];
   // To open "directory/." takes the right to enter it. Without that Git only warns that it cannot look at the files there.
   const itself = Buffer.from(windows ? '' : '/.');
   for (let dir = open.pop(); dir; dir = open.pop()) {
+    if ((await lstat(dir)).dev !== dev) return 'mounted_directory';
     // In parts, so that a directory with very many names does not hold up the launcher. Names are bytes: they need not be UTF-8.
     for await (const entry of await opendir(Buffer.concat([dir, itself]), { encoding: 'buffer' as BufferEncoding, bufferSize: 256 })) {
       const bytes = entry.name as unknown as Buffer, name = bytes.toString('latin1');
-      if (dir === root && name === '.git') continue;
-      if (name.toLowerCase() === '.git') return true;
+      if (name.toLowerCase() === '.git' && !(dir === root && name === '.git')) return 'nested_repository';
       if (entry.isDirectory()) open.push(Buffer.concat([dir, slash, bytes]));
     }
   }
-  return false;
 }

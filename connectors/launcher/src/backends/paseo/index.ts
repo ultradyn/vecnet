@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, definePlugin, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
+import { basename, join, resolve, relative, isAbsolute } from 'node:path';
+import { cleanupGit, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -133,6 +133,7 @@ class PaseoBackend implements Backend {
     const workspace = ref.extra?.workspace, branch = ref.extra?.branch;
     if (typeof workspace !== 'string' || typeof branch !== 'string' || !branch.startsWith('launch/')) return { removed: false, reason: 'missing_workspace_metadata' };
     try {
+      if (await hasMount(workspace)) return { removed: false, reason: 'mounted_directory' };
       const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
       // The job can have ended here while its settle kept failing. Without an answer from the bridge the agent may still run.
@@ -141,10 +142,11 @@ class PaseoBackend implements Backend {
       const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
-      const records = (await git(['worktree', 'list', '--porcelain'])).split('\n\n');
-      for (const record of records) {
-        const lines = record.split('\n');
-        if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
+      // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
+      const own = basename(await git(['rev-parse', '--git-dir'])), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
+      for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {
+        // Fails when that one is on no branch.
+        if (await git(['symbolic-ref', '--quiet', `${other}/HEAD`]).catch(() => '') === `refs/heads/${branch}`) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
       const unsaved = await unsavedWork(this.ctx, ws);
       if (unsaved) return { removed: false, reason: unsaved };

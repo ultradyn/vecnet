@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
+import { standInMounts } from '../fixtures/mounts.ts';
 import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
@@ -255,6 +256,16 @@ test('cleanup refuses a branch checked out in another worktree', async t => {
   await access(join(h.ws,h.spec.jobId)); await access(elsewhere);
 });
 
+test('cleanup does not look into the other worktrees, of which one can lie on a mount that hangs, and still knows their branches', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), exec=h.ctx.exec; await h.ended();
+  await h.git('worktree','add','--detach',join(h.root,'loose')); await h.git('worktree','add','-b','side',join(h.root,'side'));
+  // "git worktree list" looks into each of them, and then not even SIGKILL ends it. Here it fails instead.
+  h.ctx.exec=async(argv,opts)=>argv.includes('list')?{code:-1,stdout:'',stderr:''}:exec(argv,opts);
+  const clean=()=>b.cleanupWorkspace!(s.ref);
+  await h.git('checkout','--ignore-other-worktrees','launch/job_test'); assert.deepEqual(await clean(),{removed:false,reason:'branch_checked_out_elsewhere'});
+  await h.git('checkout','main'); assert.deepEqual(await clean(),{removed:true});
+});
+
 test('cleanup keeps a workspace while another worktree lies in an ignored directory of it', async t => {
   const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), side=join(ws,'.worktrees','side'); await h.ended();
   await writeFile(join(h.repo,'.git','info','exclude'),'.worktrees/\n'); await h.git('worktree','add','-b','side',side);
@@ -285,6 +296,15 @@ test('cleanup keeps a clean workspace while its agent is listed and live, by id 
   h.ctx.exec=exec; await access(join(ws,'file'));
   h.state.agents=[{id:s.ref.id,name:h.spec.tag,status:'exited',archived:false},{id:'a2',name:`${h.spec.tag}_other job`,status:'running',archived:false}]; await h.save();
   assert.deepEqual(await clean(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('cleanup keeps a workspace with a mount at or below it, and looks for one before it touches anything there', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
+  const mounts=[ws], touched=standInMounts(t,mounts); h.calls.length=0;
+  for (const at of [ws,join(ws,'ignored','data')]) {
+    mounts[0]=at; assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'}); assert.deepEqual([h.calls,touched(ws)],[[],[]]);
+  }
+  mounts.pop(); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
 });
 
 test('a removal gets ten minutes, and one that fails is reported with its path', async t => {

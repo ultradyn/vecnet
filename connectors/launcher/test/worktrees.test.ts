@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink as link, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import type { PluginContext } from '../src/backend.ts';
-import { removeWorktree, unsavedWork } from '../src/worktrees.ts';
+import { hasMount, mountedIn, removeWorktree, unsavedInTemporary, unsavedWork } from '../src/worktrees.ts';
+import { standInMounts } from './fixtures/mounts.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 
 const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always'];
@@ -208,6 +209,33 @@ test('a Git command that fails is an error, whichever it is', async t => {
     await assert.rejects(unsavedWork(ctx, f.job), /git operation failed/, f.calls[failing].argv.join(' '));
   }
   await assert.rejects(unsavedWork(f.ctx, join(f.dir, 'missing')));
+});
+
+test('the mounts at or below a workspace are found by their bytes, whatever their names', () => {
+  const root = join(sep, 'my jobs'), job = join(root, 'job_one'), written = (path: string) => path.replaceAll('/', windows ? '\\134' : '/');
+  // The fourth field is the place in the other file system, the fifth is the mount point.
+  const line = (point: string) => Buffer.from(`438 282 0:104 ${written('/my\\040jobs/job_one')} ${written(point)} rw,nosuid shared:226 master:2 - ext4 /dev/x rw\n`, 'latin1');
+  for (const [point, found] of [
+    ['/my\\040jobs/job_one', true], ['/my\\040jobs/job_one/a\\040b\\011\\012', true], ['/my\\040jobs/job_one/caf\xe9', true],
+    ['/', false], ['/my\\040jobs', false], ['/my\\040jobs/job_on', false], ['/my\\040jobs/job_one-side', false], ['/my\\040jobs/job_one\\040b', false], ['/my\\134040jobs/job_one', false],
+  ] as const) assert.equal(mountedIn(Buffer.concat([line('/proc'), line(point), line('/sys')]), job), found, point);
+  assert.equal(mountedIn(line('/my\\040jobs/caf\xc3\xa9/ignored'), join(root, 'caf\u00e9')), true); assert.equal(mountedIn(Buffer.alloc(0), job), false);
+});
+
+test('a mount is found through a link above the workspace, and a workspace that is gone has none', async t => {
+  const f = await lab(t), mounts = [join(f.job, 'data')]; await symlink(join(f.dir, 'jobs'), join(f.dir, 'alias')); standInMounts(t, mounts);
+  assert.equal(await hasMount(join(f.dir, 'alias', 'job_one')), true); assert.equal(await hasMount(join(f.dir, 'jobs', 'job_two')), false);
+});
+
+test('without a list of mounts, a directory on another device keeps the workspace, and nothing is read in it', async t => {
+  const f = await lab(t), data = join(f.job, 'ignored', 'data'); await mkdir(join(data, '.git'), { recursive: true }); await silent(f);
+  const elsewhere = [data], touched = standInMounts(t, undefined, elsewhere);
+  assert.equal(await f.check(), 'mounted_directory'); assert.deepEqual(touched(data).filter(path => path !== data), []);
+  elsewhere[0] = f.job; assert.equal(await f.check(), 'mounted_directory', 'the workspace itself');
+  await rm(data, { recursive: true }); elsewhere.pop(); assert.equal(await f.check(), undefined);
+  // A temporary workspace is deleted with its repository.
+  const temp = join(f.dir, 'jobs', 'job_temp'); await f.git('init', temp); await f.git('-C', temp, 'commit', '--allow-empty', '-m', 'first'); assert.equal(await unsavedInTemporary(f.ctx, temp), undefined);
+  for (const at of [join(temp, '.git', 'info'), temp]) { elsewhere[0] = at; assert.equal(await unsavedInTemporary(f.ctx, temp), 'mounted_directory', at); }
 });
 
 const closed = { skip: windows || process.getuid?.() === 0 ? 'no directory is closed for this user' : false };

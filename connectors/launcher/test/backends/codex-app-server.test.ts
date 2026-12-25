@@ -30,6 +30,7 @@ import { threadDelivery } from '../fixtures.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
+import { standInMounts } from '../fixtures/mounts.ts';
 
 const timeout = { timeout: 10000 };
 const input = (ids = ['delivery-1', 'delivery-2']): TurnInput => ({ items: ids.map((deliveryId, i) => ({
@@ -271,6 +272,19 @@ test('a removal gets ten minutes, and one that fails is reported with its path',
   assert.deepEqual(limits, [600000]);
   await f.git('-C', f.repo, 'worktree', 'unlock', path); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
 });
+
+for (const mode of ['worktree', 'temp'] as const) {
+  test(`cleanup keeps a ${mode} workspace with a mount at or below it, and looks for one before it touches anything there`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t); if (mode === 'temp') f.config.workspace_root = await persistentScratchRoot(t);
+    const backend = await f.create(), handle = await backend.launch(f.spec('mount', mode === 'temp' ? { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}), f.hooks);
+    const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+    const mounts = [path], touched = standInMounts(t, mounts); f.calls.length = 0;
+    for (const at of [path, join(path, '.git', 'data')]) {
+      mounts[0] = at; assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'mounted_directory' }); assert.deepEqual([f.calls, touched(path)], [[], []]);
+    }
+    mounts.pop(); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+  });
+}
 
 test('cleanup does not take the repository around a temporary workspace for its own', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);

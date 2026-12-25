@@ -202,6 +202,7 @@ ACP, native Codex and Paseo jobs work in a directory of their own, named after t
 
 - **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a file that differs from the last commit although `git status` does not show it (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
 - **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit: commits, a stash, ignored files and another worktree of it keep it.
+- A workspace stays while another file system or directory is mounted at it or below it, because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
 - An existing project root is never touched.
 - A workspace stays while its session may still run: an ACP session that was open when the launcher stopped, a Codex thread that is not settled, and a Paseo agent that the bridge lists as live or cannot be asked about.
 
@@ -212,6 +213,7 @@ These limits are accepted:
 - With `core.fileMode=false` a changed file mode alone does not count.
 - A commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
 - Something that is written between the check and the removal can be lost.
+- On a system without `/proc/self/mountinfo` a mount in a workspace that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or the launcher restarts.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
 For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first. `git status` shows neither an inner repository in an ignored directory, nor files in the directory of a submodule, nor a changed file that Git was told not to check, and `worktree remove` can delete them without a question:

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { cleanupGit, definePlugin, isUntouched, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -481,11 +481,15 @@ export default definePlugin<CodexConfig>({
         if (o.workspaceMode === 'project-root') return { removed: false, reason: 'project_root_retained' };
         if (!o.settled && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
         let workspace: string;
-        try { workspace = await realpath(o.workspace); }
+        try {
+          if (await hasMount(o.workspace)) return { removed: false, reason: 'mounted_directory' };
+          workspace = await realpath(o.workspace);
+        }
         catch { return { removed: false, reason: 'missing_workspace_metadata' }; }
         if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
         if (o.workspaceMode === 'temp') {
-          if (!await isUntouched(ctx, workspace)) return { removed: false, reason: 'temp_workspace_not_empty', path: workspace };
+          const unsaved = await unsavedInTemporary(ctx, workspace);
+          if (unsaved) return { removed: false, reason: unsaved, path: workspace };
           try { await rm(workspace, { recursive: true }); return { removed: true }; }
           catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
         }

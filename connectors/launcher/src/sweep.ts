@@ -14,6 +14,7 @@ const orphanHooks: SessionHooks = {
 const byHand: Record<string, string> = {
   temp_workspace_not_empty: 'temporary workspace is not empty and stays; look for files, commits and a stash in it, then remove it by hand when you no longer need them',
   removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
+  mounted_directory: 'workspace has another file system or directory mounted in it and stays; unmount it, and the next look decides again',
   nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
   submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
   files_hidden_from_status: 'workspace has changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',

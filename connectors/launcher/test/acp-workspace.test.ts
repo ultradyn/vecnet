@@ -19,6 +19,7 @@ import { allocate, workspaceRoot } from '../src/backends/acp/workspace.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import { symlink } from './fixtures/platform.ts';
 import { acpTestDir } from './fixtures/acp-test-root.ts';
+import { standInMounts } from './fixtures/mounts.ts';
 
 const base = 'a'.repeat(40);
 test('workspace allocation owns worktree creation; root mode never changes branch/files; temp needs no alias repo', async t => {
@@ -315,6 +316,19 @@ test('a removal that failed is reported with its path, also when the launcher en
   assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: true });
   assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: false, reason: 'missing_workspace_metadata' });
 });
+
+for (const mode of ['worktree', 'temp'] as const) for (const below of [[], ['ignored', 'data']]) {
+  test(`cleanupWorkspace keeps a ${mode} workspace with a mount ${below.length ? 'below' : 'at'} it, and looks for one before it touches anything there`, async t => {
+    const f = await cleanupLab(t), h = await f.launch('job_mount', mode), path = join(f.root, 'job_mount'), exec = f.ctx.exec, calls: string[][] = []; await h.settle('requested');
+    const mounts = [join(path, ...below)], touched = standInMounts(t, mounts); f.ctx.exec = (argv, opts) => { calls.push(argv); return exec(argv, opts); };
+    const kept = { removed: false, reason: 'mounted_directory' };
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), kept); assert.deepEqual([calls, touched(path)], [[], []]);
+    // By hand, "removal_failed" would tell a person to delete what is left.
+    f.ctx.store.set('session:vl-job_mount', JSON.stringify({ ...JSON.parse(f.ctx.store.get('session:vl-job_mount')!), removing: true }));
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), kept, 'also after a removal that failed');
+    mounts.pop(); assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
+  });
+}
 
 test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {
   const f = await cleanupLab(t);
