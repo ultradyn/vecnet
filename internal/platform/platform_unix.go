@@ -89,9 +89,23 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 func SyncDir(f *os.File) error      { return f.Sync() }
 func Replace(old, new string) error { return os.Rename(old, new) }
 
-// ReplaceIf has a limit and a check for Windows only: here an open file does
-// not stop a rename over it, so nothing is waited for.
+// ReplaceIf is Replace with a check, for a file that other programs write too. It
+// runs right before the rename, and its error keeps new as it is. While it returns
+// ErrChanging it is asked again, up to limit. Nothing else is waited for: here an
+// open file does not stop a rename over it.
 func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
+	const pause = 5 * time.Millisecond
+	for check != nil {
+		e := check()
+		if e == nil {
+			break
+		}
+		if !errors.Is(e, ErrChanging) || limit <= 0 {
+			return e
+		}
+		time.Sleep(pause)
+		limit -= pause
+	}
 	return os.Rename(old, new)
 }
 
@@ -107,7 +121,8 @@ func Busy(e error) bool { return false }
 func Open(path string) (*os.File, error)   { return os.Open(path) }
 func ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
-// ReadSettled serves a check of ReplaceIf, which runs on Windows only.
+// ReadSettled serves a check of ReplaceIf. Only Windows can tell that a program
+// still has the file open for writing.
 func ReadSettled(path string) ([]byte, error) { return os.ReadFile(path) }
 
 func Background(cmd *exec.Cmd) {}

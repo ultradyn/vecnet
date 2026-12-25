@@ -395,3 +395,47 @@ func TestEnrolReserveLastsForTheRequest(t *testing.T) {
 		t.Fatalf("still there: %v", files)
 	}
 }
+
+// Another program can save the config while the hub answers. Neither its edit nor
+// the new secret can be had again.
+func TestEnrolKeepsEditMadeDuringRequest(t *testing.T) {
+	const added = enrolOldProfile + "[profiles.added]\nhub = \"http://hub\"\nsecret = \"vn_peer_DO_NOT_PRINT_added\"\n"
+	for name, tc := range map[string]struct {
+		edited string
+		aside  bool // that version is kept as a file as well
+	}{
+		"another profile": {added, false},
+		"same profile":    {strings.Replace(added, "PRINT_old", "PRINT_newer", 1), true},
+		"damaged":         {"[profiles.p\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, enrolOldProfile)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := cliFixtureWriteFile(path, []byte(tc.edited), 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"peer_id":"peer_00000000000000000000000001","secret":"vn_peer_DO_NOT_PRINT_1","name":"x"}`)
+			}))
+			t.Cleanup(srv.Close)
+			code, out, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+			cfg, err := loadConfig(path)
+			if code != 0 || err != nil || cfg.Profiles["p"].Secret != "vn_peer_DO_NOT_PRINT_1" || strings.Contains(out+errs, "DO_NOT_PRINT") {
+				t.Fatalf("exit %d, output %q %q: %v", code, out, errs, err)
+			}
+			if name != "damaged" && cfg.Profiles["added"].Secret != "vn_peer_DO_NOT_PRINT_added" {
+				t.Error("the edit is gone from the config")
+			}
+			aside, err := filepath.Glob(path + ".edited-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.aside {
+				if len(aside) != 0 {
+					t.Errorf("kept aside: %v", aside)
+				}
+			} else if len(aside) != 1 || string(pinRead(t, aside[0])) != tc.edited || !strings.Contains(errs, filepath.Base(aside[0])) {
+				t.Errorf("the edit is not kept: %v, stderr %q", aside, errs)
+			}
+		})
+	}
+}
