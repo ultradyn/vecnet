@@ -127,11 +127,28 @@ export function finishPermissions(draft: PermissionDraft, ctx: PermissionContext
     if (inRaw && r.unsure) unsure.raw = true;
     return r.text;
   }
+  /** Two keys can read the same once redacted, or on the card. Each keeps its entry: the later one gets a number, and never the name of another key. */
+  function scrubKeys(keys: string[]): string[] {
+    const look = (key: string) => block(JSON.stringify(key)), taken = new Set<string>(), next = new Map<string,number>();
+    const kept = keys.map(key=>{
+      const text = scrubText(key,true), free = text === key && !taken.has(look(key));
+      if (free) taken.add(look(key));
+      return { text, free };
+    });
+    return kept.map(({ text, free })=>{
+      if (free) return text;
+      const as = look(text);
+      let name = text, n = next.get(as) ?? 1;
+      while (taken.has(look(name))) name = `${text} (${++n})`;
+      next.set(as,n); taken.add(look(name)); p.redacted = true; return name;
+    });
+  }
   function scrub(value: unknown, inRaw = false): unknown {
     if (typeof value === 'string') return scrubText(value,inRaw);
     if (Array.isArray(value)) return value.map(v=>scrub(v,inRaw));
     if (!value || typeof value !== 'object') return value;
-    return Object.fromEntries(Object.entries(value).map(([key,v])=>[scrubText(key,inRaw),scrub(v,inRaw)]));
+    const keys = Object.keys(value), names = inRaw ? scrubKeys(keys) : keys;
+    return Object.fromEntries(Object.values(value).map((v,i)=>[names[i],scrub(v,inRaw)]));
   }
   const { command, ...rest } = JSON.parse(JSON.stringify(p)) as LaunchPermission;
   if (command?.line !== undefined) {

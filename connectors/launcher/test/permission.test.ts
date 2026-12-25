@@ -118,6 +118,28 @@ test('finishPermission reads only the command as shell text: a token in any othe
   assert.equal(finish({kind:'exec',command:{line:'ls'},host:{name:'vat_x.example'}}).published.command!.shell_operators,true);
   assert.equal(finish({host:{name:'vat_x.example'}}).unsure.named,true);assert.equal(finish({tool:'vat_x'}).unsure.named,true);assert.equal(finish({tool:'Bash',host:{name:'e.com'}}).unsure.named,false);
 });
+test('finishPermission keeps every entry of the raw request when keys read the same on the card',()=>{
+  const entries=(x:unknown):number=>x && typeof x==='object' ? Object.values(x).reduce<number>((n,v)=>n+1+entries(v),0) : 0;
+  const url='https://e.com/',shown='https://e.com/[redacted]';
+  for (const [raw,expected] of [
+    [{[`${url}a`]:{method:'DELETE'},[`${url}b`]:{method:'GET'}},{[shown]:{method:'DELETE'},[`${shown} (2)`]:{method:'GET'}}],
+    [{x:[{env:{'Bearer a':'LD_PRELOAD=/tmp/x.so','Bearer b':'CI=1','Bearer c':'D=1'}}]},{x:[{env:{'Bearer [redacted]':'LD_PRELOAD=/tmp/x.so','Bearer [redacted] (2)':'CI=1','Bearer [redacted] (3)':'D=1'}}]}],
+    // A key that is really named that way keeps its name, wherever it stands.
+    [{[`${url}a`]:'rm -rf /srv',[shown]:'ls'},{[`${shown} (2)`]:'rm -rf /srv',[shown]:'ls'}],
+    [{vat_a:1,vat_b:2,vat_c:3,'[redacted] (2)':4},{'[redacted]':1,'[redacted] (3)':2,'[redacted] (4)':3,'[redacted] (2)':4}],
+    [{['__proto__']:1,vat_a:2,vat_b:3},{['__proto__']:1,'[redacted]':2,'[redacted] (2)':3}],
+    // The card shows a long gap as its length.
+    [{[`a${' '.repeat(30)}b`]:1,'a [30 spaces] b':2},{[`a${' '.repeat(30)}b`]:1,'a [30 spaces] b (2)':2}],
+  ] as Array<[Record<string,unknown>,Record<string,unknown>]>) {
+    const {full,published:p}=finishPermissions({...draft(),backend_raw:raw},ctx);
+    assert.deepEqual(p.backend_raw,expected);assert.deepEqual(full.backend_raw,expected);assert.equal(entries(p.backend_raw),entries(raw));assert.equal(p.redacted,true);
+  }
+  // The card shows these with escapes that differ.
+  const odd={'a\u200b':1,'a\\u{200b}':2,'a\u200c':3,'a\u0007':4,'a\\u0007':5};assert.deepEqual(finishPermission({...draft(),backend_raw:odd},ctx).backend_raw,odd);
+  const plain={b:1,a:{c:'x'},'[redacted]':2};assert.deepEqual(finishPermission({...draft(),backend_raw:plain},ctx).backend_raw,plain);assert.equal(finishPermission({...draft(),backend_raw:plain},ctx).redacted,false);
+  const started=performance.now(),many=Object.fromEntries(Array.from({length:100_000},(_,i)=>[`vat_${i}`,1]));
+  assert.equal(entries(finishPermissions({...draft(),backend_raw:many},ctx).full.backend_raw),100_000);assert.ok(performance.now()-started<60_000);
+});
 test('approvalOptions marks a shortened label, trims it, and never cuts a character in half',()=>{
   const label=(text:string)=>approvalOptions([{id:'a',label:text,grants:'always'},{id:'b',label:text,grants:'once'},{id:'c',label:'No',grants:'deny'}],true).map(o=>o.label);
   assert.deepEqual(label(`${'x'.repeat(62)} ${'y'.repeat(20)}`),[`${'x'.repeat(62)}…`,`${'x'.repeat(60)}…(2)`,'No','escalate']);

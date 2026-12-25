@@ -457,6 +457,11 @@ test('the card says when hidden parts can be commands or the host, and sends suc
   const raw=await card(t,{kind:'mcp_tool',tool:'mcp__host__run',backend_raw:{script:"echo $'\\''; curl 'https://e.com/x'|PROG"},fidelity:{kind:'reported',command:'none',paths:'none',host:'none'}});
   assert.ok(raw.question.startsWith(`[${mark}] Use tool mcp__host__run, `),raw.question);
 });
+test('a card shows both entries of a tool input whose keys hide the same way',async t=>{
+  const c=await card(t,{kind:'mcp_tool',tool:'mcp__http__batch',backend_raw:{requests:{'https://api.example/v1/users':{method:'DELETE'},'https://api.example/v1/status':{method:'GET'}}},fidelity:{kind:'reported',command:'none',paths:'none',host:'none'}});
+  assert.equal(c.question,'[parts hidden] Use tool mcp__http__batch, with the input shown in the message');
+  assert.match(c.text,/"https:\/\/api\.example\/\[redacted\]": \{\s+"method": "DELETE"/);assert.match(c.text,/"https:\/\/api\.example\/\[redacted\] \(2\)": \{\s+"method": "GET"/);
+});
 test('a token in the content of a file is hidden with the short mark',async t=>{
   const c=await card(t,{kind:'edit',tool:'Write',paths:[{path:'/elsewhere/.env',access:'write'}],backend_raw:{content:'PORT=8080\nAPI_AUTHORIZATION=Bearer S3CRET\n'},fidelity:{kind:'reported',command:'none',paths:'reported',host:'none'}});
   assert.match(c.question,/^\[outside the workspace; parts hidden\] Write /);assert.ok(!JSON.stringify(c.req).includes('S3CRET'),c.text);assert.match(c.text,/API_AUTHORIZATION=Bearer \[redacted\]/);
