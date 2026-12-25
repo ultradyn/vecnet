@@ -16,8 +16,12 @@ import (
 	_ "modernc.org/sqlite" // registers the "sqlite" driver (pure Go, CGO_ENABLED=0)
 )
 
-// DB is the hub's single database handle.
-type DB struct{ *sql.DB }
+// DB is the hub's single database handle. Without a gate, as in &DB{DB: db}, its
+// writes wait for each other in SQLite.
+type DB struct {
+	*sql.DB
+	gate *gate
+}
 
 // dsnParams are applied to every pooled connection. _txlock=immediate makes
 // every BeginTx without the ReadOnly option a BEGIN IMMEDIATE: database/sql
@@ -52,7 +56,7 @@ func parseSynchronous(value string) (string, error) {
 	}
 }
 
-// maxOpenConns bounds the pool; writers serialise on the SQLite write lock anyway.
+// maxOpenConns bounds the pool. One write at a time takes a connection (gate).
 const maxOpenConns = 4
 
 // uriPathEscaper percent-encodes the characters that would otherwise end the
@@ -105,7 +109,7 @@ func open(path, sync string) (*DB, error) {
 		sqldb.Close()
 		return nil, err
 	}
-	db := &DB{sqldb}
+	db := &DB{sqldb, newGate()}
 	if err := db.initializeEventRetention(context.Background()); err != nil {
 		sqldb.Close()
 		return nil, err
@@ -137,12 +141,15 @@ func initializeEmpty(path string) error {
 
 // Tx runs fn inside one transaction (BEGIN IMMEDIATE via the DSN). It commits
 // when fn returns nil and rolls back when fn returns an error or panics; a
-// panic is re-raised after the rollback.
+// panic is re-raised after the rollback. Writes start in the order they came;
+// one that cannot start within maxWriteWait returns ErrBusy. fn must write
+// through tx only: a write through db would wait for fn.
 func (db *DB) Tx(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, end, err := db.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin: %w", err)
 	}
+	defer end()
 	committed := false
 	defer func() {
 		if !committed {

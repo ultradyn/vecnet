@@ -1,0 +1,384 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func gateDB(t *testing.T) (db *DB, path string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "hub.db")
+	db, err := OpenWithSynchronous(path, "normal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, path
+}
+
+func addCounter(ctx context.Context, tx *sql.Tx, name string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO counters(name, value) VALUES (?, 1)`, name)
+	return err
+}
+
+func gateCounters(t *testing.T, db *DB) (names []string) {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM counters ORDER BY rowid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// holdWrite starts a write that keeps the lock until release is called.
+func holdWrite(t *testing.T, db *DB) (release func()) {
+	t.Helper()
+	held, let, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- db.Tx(context.Background(), func(*sql.Tx) error {
+			close(held)
+			<-let
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("held write: %v", err)
+	}
+	return func() {
+		t.Helper()
+		close(let)
+		if err := <-done; err != nil {
+			t.Errorf("held write: %v", err)
+		}
+	}
+}
+
+// foreignLock takes the write lock as another process would.
+func foreignLock(t *testing.T, path string) (release func()) {
+	t.Helper()
+	other, err := sql.Open("sqlite", "file:"+uriPathEscaper.Replace(path)+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = func() { _ = tx.Rollback(); other.Close() }
+	t.Cleanup(release)
+	return release
+}
+
+func waitWaiting(t *testing.T, db *DB, n int) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() != n; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d writes wait, want %d", db.WritesWaiting(), n)
+		}
+	}
+}
+
+func TestQueuedWritesLeaveReadsTheirConnections(t *testing.T) {
+	ctx := t.Context()
+	db, _ := gateDB(t)
+	release := holdWrite(t, db)
+	const queued = maxOpenConns + 1
+	done := make(chan error, queued)
+	for i := range queued {
+		go func() {
+			name := fmt.Sprint(i)
+			if i%2 == 0 {
+				_, err := db.ExecContext(ctx, `INSERT INTO counters(name, value) VALUES (?, 1)`, name)
+				done <- err
+				return
+			}
+			done <- db.Tx(ctx, func(tx *sql.Tx) error { return addCounter(ctx, tx, name) })
+		}()
+	}
+	waitWaiting(t, db, queued)
+	if n := db.Stats().InUse; n != 1 {
+		t.Errorf("%d connections in use, want the one of the held write", n)
+	}
+	read, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var n int
+	if err := db.QueryRowContext(read, `SELECT count(*) FROM counters`).Scan(&n); err != nil {
+		t.Errorf("read beside %d queued writes: %v", queued, err)
+	}
+	if err := db.ReadTx(read, func(tx *sql.Tx) error { return tx.QueryRow(`SELECT count(*) FROM counters`).Scan(&n) }); err != nil {
+		t.Errorf("ReadTx beside %d queued writes: %v", queued, err)
+	}
+	release()
+	for range queued {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := gateCounters(t, db); len(got) != queued {
+		t.Errorf("stored %v, want %d writes", got, queued)
+	}
+}
+
+func TestWritesStartInTheOrderTheyCame(t *testing.T) {
+	ctx := t.Context()
+	db, _ := gateDB(t)
+	release := holdWrite(t, db)
+	var want []string
+	done := make(chan error)
+	for i := range 20 {
+		name := fmt.Sprintf("w%02d", i)
+		want = append(want, name)
+		go func() {
+			if i%2 == 0 {
+				_, err := db.ExecContext(ctx, `INSERT INTO counters(name, value) VALUES (?, 1)`, name)
+				done <- err
+				return
+			}
+			done <- db.Tx(ctx, func(tx *sql.Tx) error { return addCounter(ctx, tx, name) })
+		}()
+		waitWaiting(t, db, i+1)
+	}
+	release()
+	for range want {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := gateCounters(t, db); !reflect.DeepEqual(got, want) {
+		t.Errorf("stored in the order %v, want %v", got, want)
+	}
+}
+
+// Every way a write can fail to start. Nothing is stored, and the next write
+// starts at once.
+func TestAWriteThatCannotStart(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	busyCode := func(err error) bool { return sqliteBusy(err) }
+	for name, tc := range map[string]struct {
+		block  func(t *testing.T, db *DB, path string) (release func())
+		busy   time.Duration // busy_timeout, when not the ordinary one
+		cancel bool
+		want   error
+		is     func(error) bool
+	}{
+		"behind this process's writes": {block: func(t *testing.T, db *DB, _ string) func() { return holdWrite(t, db) }, want: ErrBusy},
+		"cancelled behind them":        {block: func(t *testing.T, db *DB, _ string) func() { return holdWrite(t, db) }, cancel: true, want: context.Canceled},
+		"another process has the lock": {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, busy: 50 * time.Millisecond, want: ErrBusy, is: busyCode},
+		"it has it for longer":         {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, want: ErrBusy},
+		"cancelled while it has it":    {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, cancel: true, want: context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, path := gateDB(t)
+			if tc.busy > 0 {
+				db.SetMaxOpenConns(1)
+				if _, err := db.Exec(fmt.Sprintf(`PRAGMA busy_timeout=%d`, tc.busy.Milliseconds())); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release := tc.block(t, db, path)
+			db.gate.wait = wait
+			if tc.cancel {
+				db.gate.wait = time.Hour
+			}
+			for name, write := range map[string]func(context.Context) error{
+				"Tx": func(ctx context.Context) error {
+					return db.Tx(ctx, func(tx *sql.Tx) error { t.Error("the transaction started"); return nil })
+				},
+				"ExecContext": func(ctx context.Context) error {
+					res, err := db.ExecContext(ctx, `INSERT INTO counters(name, value) VALUES ('x', 1)`)
+					if res != nil {
+						t.Errorf("result %v with error %v", res, err)
+					}
+					return err
+				},
+			} {
+				ctx, cancel := context.WithCancel(t.Context())
+				if tc.cancel {
+					time.AfterFunc(wait, cancel)
+				}
+				start := time.Now()
+				err := write(ctx)
+				cancel()
+				if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != (tc.want == ErrBusy) || tc.is != nil && !tc.is(err) {
+					t.Errorf("%s: %v, want %v", name, err, tc.want)
+				}
+				if took := time.Since(start); took > 4*time.Second {
+					t.Errorf("%s gave up after %v", name, took)
+				}
+			}
+			if n := db.WritesWaiting(); n != 0 {
+				t.Errorf("%d writes still wait", n)
+			}
+			release()
+			db.gate.wait = maxWriteWait
+			if _, err := db.ExecContext(t.Context(), `INSERT INTO counters(name, value) VALUES ('next', 1)`); err != nil {
+				t.Errorf("next write: %v", err)
+			}
+			if got := gateCounters(t, db); !reflect.DeepEqual(got, []string{"next"}) {
+				t.Errorf("stored %v, want only the next write", got)
+			}
+		})
+	}
+}
+
+func TestAStartedWriteHasNoLimit(t *testing.T) {
+	db, _ := gateDB(t)
+	db.gate.wait = 200 * time.Millisecond
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		time.Sleep(3 * db.gate.wait)
+		return addCounter(t.Context(), tx, "slow")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := gateCounters(t, db); len(got) != 1 {
+		t.Errorf("stored %v", got)
+	}
+}
+
+func TestAFailedWriteGivesItsTurnBack(t *testing.T) {
+	db, _ := gateDB(t)
+	db.gate.wait = 5 * time.Second
+	boom := errors.New("boom")
+	if err := db.Tx(t.Context(), func(*sql.Tx) error { return boom }); !errors.Is(err, boom) {
+		t.Errorf("Tx = %v, want boom", err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("Tx swallowed the panic")
+			}
+		}()
+		_ = db.Tx(t.Context(), func(*sql.Tx) error { panic("boom") })
+	}()
+	if res, err := db.ExecContext(t.Context(), `INSERT INTO no_such_table VALUES (1)`); err == nil || res != nil {
+		t.Errorf("ExecContext = %v, %v", res, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	if err := db.Tx(ctx, func(*sql.Tx) error { cancel(); return ctx.Err() }); !errors.Is(err, context.Canceled) {
+		t.Errorf("Tx = %v, want canceled", err)
+	}
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error { return addCounter(t.Context(), tx, "next") }); err != nil {
+		t.Errorf("next write: %v", err)
+	}
+}
+
+func TestADBWithoutAGateWrites(t *testing.T) {
+	gated, _ := gateDB(t)
+	db := &DB{DB: gated.DB}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO counters(name, value) VALUES ('exec', 1)`); err != nil {
+		t.Error(err)
+	}
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error { return addCounter(t.Context(), tx, "tx") }); err != nil {
+		t.Error(err)
+	}
+	end, ok := db.TryWrite()
+	if !ok {
+		t.Fatal("TryWrite refused without a gate")
+	}
+	end()
+	if db.WritesWaiting() != 0 || db.SinceWrite() < time.Hour {
+		t.Errorf("waiting %d, since %v", db.WritesWaiting(), db.SinceWrite())
+	}
+}
+
+func TestTryWriteYieldsToEveryWrite(t *testing.T) {
+	db, _ := gateDB(t)
+	release := holdWrite(t, db)
+	if _, ok := db.TryWrite(); ok {
+		t.Error("took the turn beside a write")
+	}
+	release()
+	end, ok := db.TryWrite()
+	if !ok {
+		t.Fatal("refused without a write")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(context.Background(), `INSERT INTO counters(name, value) VALUES ('x', 1)`)
+		done <- err
+	}()
+	waitWaiting(t, db, 1)
+	end()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+// The end of a stop tells by this whether a write waits for another process.
+func TestSinceWriteKnowsWhoseWriteItIs(t *testing.T) {
+	db, path := gateDB(t)
+	const pause = 100 * time.Millisecond
+	release := holdWrite(t, db)
+	time.Sleep(pause)
+	if d := db.SinceWrite(); d != 0 {
+		t.Errorf("%v during a write of this process", d)
+	}
+	release()
+	if d := db.SinceWrite(); d > 10*time.Second {
+		t.Errorf("%v just after it", d)
+	}
+	unlock := foreignLock(t, path)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- db.Tx(ctx, func(*sql.Tx) error { return nil }) }()
+	for db.Stats().InUse == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(pause)
+	if d := db.SinceWrite(); d < pause/2 {
+		t.Errorf("%v while a write waits for another process's lock", d)
+	}
+	cancel()
+	<-done
+	unlock()
+}
+
+func TestCheckNestingNamesAWriteInsideATransaction(t *testing.T) {
+	db, _ := gateDB(t)
+	db.CheckNesting()
+	for name, write := range map[string]func() error{
+		"Tx":          func() error { return db.Tx(t.Context(), func(*sql.Tx) error { return nil }) },
+		"ExecContext": func() error { return db.SetMeta(t.Context(), "k", "v") },
+	} {
+		func() {
+			defer func() {
+				if msg := fmt.Sprint(recover()); !strings.Contains(msg, "inside a transaction") {
+					t.Errorf("%s inside a transaction: %s", name, msg)
+				}
+			}()
+			_ = db.Tx(t.Context(), func(*sql.Tx) error { return write() })
+		}()
+		if err := write(); err != nil {
+			t.Errorf("%s after it: %v", name, err)
+		}
+	}
+	// Another goroutine's write waits its turn as ever.
+	release := holdWrite(t, db)
+	done := make(chan error, 1)
+	go func() { done <- db.SetMeta(context.Background(), "k", "w") }()
+	waitWaiting(t, db, 1)
+	release()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}

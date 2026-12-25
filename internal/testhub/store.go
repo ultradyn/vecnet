@@ -78,6 +78,7 @@ func OpenFixtureStore(t *testing.T, path string) *store.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.CheckNesting()
 	t.Cleanup(func() { closeUnsynced(db) })
 	return db
 }
@@ -90,6 +91,6 @@ func closeUnsynced(db *store.DB) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	db.SetMaxOpenConns(1)
-	_, _ = db.ExecContext(ctx, `PRAGMA synchronous=OFF`)
+	_, _ = db.DB.ExecContext(ctx, `PRAGMA synchronous=OFF`) // does nothing in a transaction
 	db.Close()
 }

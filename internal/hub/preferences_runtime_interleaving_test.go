@@ -13,6 +13,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/prefs"
+	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -92,14 +93,16 @@ func (tx runtimeTx) Rollback() error {
 }
 func runtimeInterposeSQL(t *testing.T, env *testhub.Env, hooks runtimeSQLHooks) {
 	t.Helper()
-	original := env.Hub.DB.DB
+	original := *env.Hub.DB
 	// Match store.Open's transaction mode and pragmas on every connection.
 	dsn := "file:" + filepath.Join(env.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(runtimeConnector{driver: original.Driver(), dsn: dsn, hooks: hooks})
 	wrapped.SetMaxOpenConns(4)
-	// Retain the shared *store.DB: Preferences, Log and the hub use this pool.
-	env.Hub.DB.DB = wrapped
-	t.Cleanup(func() { wrapped.Close(); env.Hub.DB.DB = original })
+	// Retain the shared *store.DB: Preferences, Log and the hub use this pool. It
+	// goes without the writers' turns: a commit hook stands for the moment after a
+	// write, and other writes run in it, but the turn is given back only later.
+	*env.Hub.DB = store.DB{DB: wrapped}
+	t.Cleanup(func() { wrapped.Close(); *env.Hub.DB = original })
 }
 
 // Return only once the patch is durable but Current is still the old revision.

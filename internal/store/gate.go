@@ -1,0 +1,200 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+// maxWriteWait bounds how long a write waits to start: for its turn, and then
+// for a lock that another process holds.
+const maxWriteWait = 10 * time.Second
+
+// ErrBusy is a write that waited too long to start, behind this process's other
+// writes or for a lock that another process holds. Its transaction did not
+// start, so it stored nothing.
+var ErrBusy = errors.New("the database is busy")
+
+// gate gives this process's writes their turns, first come, first served. A
+// write that waits here has no connection, so reads keep the rest of the pool;
+// SQLite's own wait takes one, and serves whoever polls at the right moment. A
+// nil gate lets everyone through.
+type gate struct {
+	turn chan struct{} // full while a write has the turn; blocked senders are served in order
+	wait time.Duration
+
+	mu      sync.Mutex // guards the rest
+	waiting int
+	locked  bool      // the write that has the turn has the write lock too
+	idle    time.Time // when this process last gave the write lock back
+
+	nesting bool   // see CheckNesting
+	holder  string // with nesting, the goroutine that has the turn
+}
+
+func newGate() *gate { return &gate{turn: make(chan struct{}, 1), wait: maxWriteWait} }
+
+// enter waits for the turn until ctx ends. leave gives it back.
+func (g *gate) enter(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	if g.nesting && g.holder == goroutine() {
+		g.mu.Unlock()
+		panic("store: a write inside a transaction would wait for itself; use the transaction")
+	}
+	g.waiting++
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.waiting--
+		g.mu.Unlock()
+	}()
+	select {
+	case g.turn <- struct{}{}:
+		g.entered()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *gate) entered() {
+	if g.nesting {
+		g.mu.Lock()
+		g.holder = goroutine()
+		g.mu.Unlock()
+	}
+}
+
+func (g *gate) gotLock() {
+	if g != nil {
+		g.mu.Lock()
+		g.locked = true
+		g.mu.Unlock()
+	}
+}
+
+func (g *gate) leave() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.locked {
+		g.locked, g.idle = false, time.Now()
+	}
+	g.holder = ""
+	g.mu.Unlock()
+	<-g.turn
+}
+
+// goroutine names the calling goroutine, such as "goroutine 18".
+func goroutine() string {
+	var b [40]byte
+	name, _, _ := strings.Cut(string(b[:runtime.Stack(b[:], false)]), " [")
+	return name
+}
+
+// begin starts a write transaction. The caller calls end once tx is over.
+func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
+	wait := maxWriteWait
+	if db.gate != nil {
+		wait = db.gate.wait
+	}
+	// Not a deadline: tx ends with this context, however long it may take by then.
+	starting, cancel := context.WithCancelCause(ctx)
+	limit := time.AfterFunc(wait, func() { cancel(ErrBusy) })
+	defer limit.Stop()
+	end = func() { cancel(nil) }
+	if err = db.gate.enter(starting); err == nil {
+		end = func() { cancel(nil); db.gate.leave() }
+		tx, err = db.BeginTx(starting, nil)
+		if !limit.Stop() && err == nil { // too late by a moment: starting has ended, or is about to
+			_ = tx.Rollback()
+			err = ErrBusy
+		}
+	}
+	if err != nil {
+		if context.Cause(starting) == ErrBusy {
+			err = ErrBusy
+		} else if sqliteBusy(err) {
+			err = fmt.Errorf("%w: %w", ErrBusy, err)
+		}
+		end()
+		return nil, nil, err
+	}
+	db.gate.gotLock()
+	return tx, end, nil
+}
+
+func sqliteBusy(err error) bool {
+	var code interface{ Code() int }
+	return errors.As(err, &code) && code.Code()&255 == 5 // SQLITE_BUSY
+}
+
+// ExecContext runs one write in a transaction of its own, in turn with the
+// others (Tx). The embedded sql.DB's other methods do not wait for a turn: use
+// them to read, and for a statement that cannot run in a transaction.
+func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (res sql.Result, err error) {
+	err = db.Tx(ctx, func(tx *sql.Tx) (err error) {
+		res, err = tx.ExecContext(ctx, query, args...)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// TryWrite takes the turn if no write has it or waits for it, for maintenance
+// that yields to every other write. The caller begins its own transaction,
+// without waiting for the lock, and calls end once that is over.
+func (db *DB) TryWrite() (end func(), ok bool) {
+	if db.gate == nil {
+		return func() {}, true
+	}
+	select {
+	case db.gate.turn <- struct{}{}:
+		db.gate.entered()
+		db.gate.gotLock()
+		return db.gate.leave, true
+	default:
+		return nil, false
+	}
+}
+
+// WritesWaiting is how many writes wait for their turn.
+func (db *DB) WritesWaiting() int {
+	if db.gate == nil {
+		return 0
+	}
+	db.gate.mu.Lock()
+	defer db.gate.mu.Unlock()
+	return db.gate.waiting
+}
+
+// SinceWrite is how long this process has been without the write lock, 0 while
+// it has it. While it grows, a write that waits does so for another process.
+func (db *DB) SinceWrite() time.Duration {
+	if db.gate == nil {
+		return math.MaxInt64
+	}
+	db.gate.mu.Lock()
+	defer db.gate.mu.Unlock()
+	if db.gate.locked {
+		return 0
+	}
+	return time.Since(db.gate.idle)
+}
+
+// CheckNesting makes a write from inside a Tx callback panic at once, instead of
+// waiting for itself until ErrBusy. It costs a stack trace for every write, so
+// only tests ask for it.
+func (db *DB) CheckNesting() { db.gate.nesting = true }

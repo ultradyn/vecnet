@@ -189,7 +189,8 @@ func TestRefusedLinkCodesLeaveTheLastConnection(t *testing.T) {
 			}()
 			for start := time.Now(); time.Since(start) < 500*time.Millisecond; time.Sleep(time.Millisecond) {
 				read, cancel := context.WithTimeout(ctx, 2*time.Second)
-				_, err := env.Hub.DB.ExecContext(read, `SELECT 1`)
+				var one int
+				err := env.Hub.DB.QueryRowContext(read, `SELECT 1`).Scan(&one)
 				cancel()
 				if err != nil {
 					t.Fatalf("a read got no connection: %v", err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // DirectoryEntry is one peer's public directory fields (PROTOCOL §8). It
@@ -507,7 +508,7 @@ func (h *Hub) DrainStreams() {
 // write, after the server has stopped: a restart resets "connected" but cannot
 // know when the streams ended, and the idle sweep, the send warning and the call
 // window all count from last_seen. Nothing repeats this write, so it waits for a
-// held write lock until ctx ends, past the store's busy timeout.
+// held write lock until ctx ends, however long the store lets a write wait.
 func (h *Hub) EndStreams(ctx context.Context) error {
 	for {
 		err := h.own.tx(ctx, h.DB, func(tx *sql.Tx) error {
@@ -526,8 +527,7 @@ func (h *Hub) EndStreams(ctx context.Context) error {
 		if err == nil {
 			return nil
 		}
-		var code interface{ Code() int }
-		if ctx.Err() != nil || !errors.As(err, &code) || code.Code()&255 != 5 { // SQLITE_BUSY
+		if ctx.Err() != nil || !errors.Is(err, store.ErrBusy) {
 			return fmt.Errorf("hub: end streams: %w", err)
 		}
 	}
