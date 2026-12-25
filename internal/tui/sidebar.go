@@ -39,12 +39,13 @@ type sidePage struct {
 	Next    bool
 }
 
-// sideRow is one sidebar row, the same fields the web row carries.
+// sideRow is one sidebar row, the same fields the web row carries, and LastAt,
+// the time Active counts from.
 type sideRow struct {
-	ID, Href, Title, People, Count, Active, Tip, UnreadText string
-	Untitled                                                bool
-	Unread                                                  int
-	IDs                                                     []string
+	ID, Href, Title, People, Count, Active, Tip, UnreadText, LastAt string
+	Untitled                                                        bool
+	Unread                                                          int
+	IDs                                                             []string
 }
 
 // sideList is yourThreads or otherThreads: state, placeholder note, rows,
@@ -281,7 +282,7 @@ func threadRow(r sideSrc, me string, nameOf func(string) string, now int64, unre
 	return sideRow{
 		ID: t.ID, Href: "#thread/" + t.ID, Title: title, Untitled: untitled,
 		People: people, Count: count, Unread: unread, UnreadText: unreadLabel(unread),
-		Active: ago(r.LastMessageAt, now), Tip: strings.Join(tipParts, "\n"), IDs: rowIDs,
+		Active: ago(r.LastMessageAt, now), LastAt: r.LastMessageAt, Tip: strings.Join(tipParts, "\n"), IDs: rowIDs,
 	}
 }
 

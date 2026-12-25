@@ -167,6 +167,7 @@ func (m *Model) render() string {
 	banner := ""
 	if !small {
 		banner = viewNotices(m.th, m.notices(), m.HubNow(), m.loc, w)
+		m.redrawNotices()
 	}
 	if banner != "" {
 		bodyH--
@@ -277,6 +278,9 @@ func (m *Model) viewTop(w int) string {
 			}
 			right := strings.Join(shown, sep) + sep
 			if rw := lipgloss.Width(right); leftW+headerGap+rw <= w {
+				if keep[4] {
+					m.redrawNextTick()
+				}
 				return leftPlain + gap(w-leftW-rw) + right, true
 			}
 		}
@@ -520,7 +524,12 @@ func (m *Model) viewCommandLine(w int) string {
 // at first, then, when the hub is slow, names what it is still waiting on.
 func (m *Model) viewFirstLoad(w, h int) string {
 	line := "connecting to " + hubHost(m.Hub)
-	if waited := m.Now().Sub(m.started); waited >= firstLoadPatience {
+	started := m.started.Add(m.hubOffset)
+	waited := m.HubNow().Sub(started)
+	if waited < firstLoadPatience {
+		m.redrawOn(started.Add(firstLoadPatience))
+	} else {
+		m.redrawStep(started, time.Second)
 		var pending []string
 		for _, key := range allKeys {
 			if m.first[key] {
@@ -546,14 +555,8 @@ func activeNotice(n envelope.HubNotice, now time.Time) bool {
 	return err != nil || now.Before(exp)
 }
 
-// viewNotices is the one-row banner under the top bar, or "" with no active
-// notice: "! MOVING 02:00 -> vecnet.xk.io  Moving to Fly tonight  (+1 more)".
-// It shows the most important notice and counts the rest. The message is
-// operator text, rendered like peer text: cleaned, flattened to ASCII so every
-// cell width is exact, and cut before the count is.
-func viewNotices(th *theme.Theme, ns []envelope.HubNotice, now time.Time, loc *time.Location, w int) string {
-	var shown *envelope.HubNotice
-	active := 0
+// shownNotice is the most important active notice, and how many are active.
+func shownNotice(ns []envelope.HubNotice, now time.Time) (shown *envelope.HubNotice, active int) {
 	for i := range ns {
 		n := &ns[i]
 		if hubnotice.ValidateNotice(*n, true) != nil || !activeNotice(*n, now) {
@@ -564,6 +567,49 @@ func viewNotices(th *theme.Theme, ns []envelope.HubNotice, now time.Time, loc *t
 			shown = n
 		}
 	}
+	return shown, active
+}
+
+// redrawNotices notes when the banner next changes: a notice expires, the
+// shown one's relative time moves on, or its date starts or stops being today.
+func (m *Model) redrawNotices() {
+	ns, now := m.notices(), m.HubNow()
+	for _, n := range ns {
+		if exp, err := envelope.ParseTime(n.ExpiresAt); err == nil && now.Before(exp) {
+			m.redrawOn(exp)
+		}
+	}
+	shown, _ := shownNotice(ns, now)
+	if shown == nil {
+		return
+	}
+	at, err := envelope.ParseTime(shown.At)
+	if err != nil {
+		return
+	}
+	y, month, day := now.In(m.loc).Date()
+	m.redrawOn(time.Date(y, month, day+1, 0, 0, 0, 0, m.loc))
+	switch d := at.Sub(now).Abs(); { // as relTime, which rounds all but minutes
+	case d < time.Second:
+		m.redrawOn(at.Add(time.Second))
+	case d < time.Minute:
+		m.redrawNextTick()
+	case d < time.Hour:
+		m.redrawStep(at, time.Minute)
+	case d < 24*time.Hour:
+		m.redrawStep(at, 30*time.Minute)
+	default:
+		m.redrawStep(at, 12*time.Hour)
+	}
+}
+
+// viewNotices is the one-row banner under the top bar, or "" with no active
+// notice: "! MOVING 02:00 -> vecnet.xk.io  Moving to Fly tonight  (+1 more)".
+// It shows the most important notice and counts the rest. The message is
+// operator text, rendered like peer text: cleaned, flattened to ASCII so every
+// cell width is exact, and cut before the count is.
+func viewNotices(th *theme.Theme, ns []envelope.HubNotice, now time.Time, loc *time.Location, w int) string {
+	shown, active := shownNotice(ns, now)
 	if shown == nil || w <= 0 {
 		return ""
 	}

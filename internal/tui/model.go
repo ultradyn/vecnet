@@ -131,6 +131,13 @@ type Model struct {
 	fatal       error
 	moved       envelope.HubNotice // the move behind ConnMoved, if the hub said where
 
+	// The last frame, empty once a message may have changed it; see redraw.go.
+	frame    string
+	frameAt  time.Time // the time of the frame being drawn, zero outside one
+	drawnAt  time.Time // when frame was drawn
+	redrawAt time.Time // when a text in frame next changes by itself; zero is never
+	drawn    int       // frames drawn so far
+
 	// Load bookkeeping; see data.go.
 	inflight  map[string]bool
 	dirty     map[string]bool
@@ -209,12 +216,18 @@ func (m *Model) shown() shown {
 // Update routes one message. What changes the shell's state reaches no screen
 // by itself, so a change is followed by a chatWakeMsg.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	before := m.shown()
+	before, toast := m.shown(), m.toast
 	cmd := m.route(msg)
 	if m.shown() != before {
 		cmd = tea.Batch(cmd, m.broadcast(chatWakeMsg{}))
 	}
-	return m, tea.Batch(cmd, m.loadShownRows())
+	rows := m.loadShownRows()
+	// A tick changes nothing on screen but the toast it ends and what the time
+	// changes, which the frame itself knows.
+	if _, tick := msg.(tickMsg); !tick || m.toast != toast || rows != nil {
+		m.frame = ""
+	}
+	return m, tea.Batch(cmd, rows)
 }
 
 // route handles one message. Shell messages stop here; anything else reaches
@@ -275,7 +288,7 @@ func (m *Model) active() Screen {
 // View draws the full-screen frame. It sets no frame background or
 // foreground: the terminal's own show everywhere but the fills (design C2).
 func (m *Model) View() tea.View {
-	v := tea.NewView(m.render())
+	v := tea.NewView(m.content())
 	v.AltScreen = true
 	if m.mouse {
 		v.MouseMode = tea.MouseModeCellMotion
@@ -283,9 +296,9 @@ func (m *Model) View() tea.View {
 	return v
 }
 
-// HubNow is the hub's clock: m.Now() plus the offset from the last snapshot's
+// HubNow is the hub's clock: the client's plus the offset from the last snapshot's
 // now. Countdowns use it, because the client's clock may be minutes out.
-func (m *Model) HubNow() time.Time { return m.Now().Add(m.hubOffset) }
+func (m *Model) HubNow() time.Time { return m.now().Add(m.hubOffset) }
 
 // inboxKnown reports whether an inbox has ever loaded. Until then its empty
 // lists and zero counts say nothing. The hub puts now in every snapshot.

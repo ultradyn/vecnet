@@ -508,6 +508,7 @@ func inboxLeft(a opapi.OpenApproval, m *Model) (string, bool) {
 	case !m.HubNow().Before(at):
 		return "expired", true
 	}
+	m.redrawNextTick()
 	return inboxCountdown(at.Sub(m.HubNow())), false
 }
 

@@ -279,6 +279,15 @@ func subsCell(m *Model, row opapi.Subscription, col int) (string, theme.Role) {
 		return Clean(row.Health), theme.Health(row.Health)
 	case subsColExpires:
 		text := subsExpires(row.ExpiresAt, m.HubNow())
+		if row.ExpiresAt != nil {
+			if at, err := envelope.ParseTime(*row.ExpiresAt); err == nil {
+				unit := spanUnit(at.Sub(m.HubNow()), 48*time.Hour)
+				if unit == time.Hour { // subsSpan shows the minutes beside it
+					unit = time.Minute
+				}
+				m.redrawStep(at, unit)
+			}
+		}
 		switch {
 		case row.ExpiresAt == nil:
 			return text, theme.Dim

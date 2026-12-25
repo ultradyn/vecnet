@@ -1416,7 +1416,14 @@ func (s *chatScreen) onAnswered(msg chatAnsweredMsg, m *Model) tea.Cmd {
 // chatExpired reads the deadline against the hub's clock (Review Focus 3).
 func chatExpired(m *Model, at string) bool {
 	t, err := envelope.ParseTime(at)
-	return err == nil && !m.HubNow().Before(t)
+	if err != nil {
+		return false
+	}
+	gone := !m.HubNow().Before(t)
+	if !gone {
+		m.redrawOn(t)
+	}
+	return gone
 }
 
 // chatSpill is a spilled message's full-text attachment: the hub appends it
@@ -1671,6 +1678,9 @@ func (s *chatScreen) viewChips(m *Model, w int) string {
 	var b strings.Builder
 	used := 0
 	for i := range d.atts {
+		if d.atts[i].state == chatAttUploading { // its progress sends no message
+			m.redrawNextTick()
+		}
 		text := d.atts[i].chip(chatChipNameMax)
 		sep := ""
 		if i > 0 {
@@ -2195,6 +2205,7 @@ func (l *chatLog) countdown(at string) string {
 	if err != nil {
 		return ""
 	}
+	l.m.redrawStep(t, time.Minute)
 	left := t.Sub(l.m.HubNow())
 	text := fmt.Sprintf("%dm", int(left.Minutes()))
 	if left >= time.Hour {

@@ -3,11 +3,13 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/opapi"
 	"github.com/XertroV/vecnet/internal/tui/theme"
 )
@@ -182,7 +184,12 @@ func (s *chatScreen) listLines(m *Model, w int) []chatListLine {
 			on := r.ID == m.CurrentThread
 			lines = append(lines,
 				chatListLine{draw: func() string { return sideTitleLine(th, r, w, on) }, id: r.ID},
-				chatListLine{draw: func() string { return sideMetaLine(th, r, w, on) }, id: r.ID},
+				chatListLine{draw: func() string {
+					if at, err := envelope.ParseTime(r.LastAt); err == nil {
+						m.redrawAge(at.Truncate(time.Millisecond), 24*time.Hour)
+					}
+					return sideMetaLine(th, r, w, on)
+				}, id: r.ID},
 			)
 		}
 	}

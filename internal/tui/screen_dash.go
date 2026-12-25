@@ -776,6 +776,7 @@ func dashAge(m *Model, ts string) string {
 	if err != nil {
 		return ""
 	}
+	m.redrawAge(t, 48*time.Hour)
 	return dashSpan(m.HubNow().Sub(t))
 }
 
@@ -1009,7 +1010,11 @@ func dashBlockedNote(m *Model, b opapi.BlockedThread) string {
 	note := []string{fmt.Sprintf("attempt %d", b.Attempt), fmt.Sprintf("%d waiting", b.Waiting)}
 	if b.NextAttemptAt != nil {
 		if t, err := envelope.ParseTime(*b.NextAttemptAt); err == nil {
-			note = append(note, "next "+dashSpan(t.Sub(m.HubNow())))
+			left := t.Sub(m.HubNow())
+			if left > 0 {
+				m.redrawStep(t, spanUnit(left, 48*time.Hour))
+			}
+			note = append(note, "next "+dashSpan(left))
 		}
 	}
 	if b.LastStatus != nil {
