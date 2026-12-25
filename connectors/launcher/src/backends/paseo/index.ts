@@ -144,7 +144,7 @@ class PaseoBackend implements Backend {
         const lines = record.split('\n');
         if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
-      if (await hasNestedWorktree(args => this.bridge.git(args), ws, ws)) return { removed: false, reason: 'nested_worktree' };
+      if (await hasNestedWorktree(ws)) return { removed: false, reason: 'nested_worktree' };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
       await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);
       return { removed: true };

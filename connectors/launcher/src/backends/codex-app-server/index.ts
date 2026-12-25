@@ -487,7 +487,7 @@ export default definePlugin<CodexConfig>({
         if (await git(['-C', workspace, 'status', '--porcelain'])) return { removed: false, reason: 'dirty_workspace' };
         if (await git(['-C', workspace, 'branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
         await git(['-C', o.workspaceMode === 'temp' ? workspace : o.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
-        if (await hasNestedWorktree(git, workspace, workspace)) return { removed: false, reason: 'nested_worktree' };
+        if (await hasNestedWorktree(workspace)) return { removed: false, reason: 'nested_worktree' };
         if (o.workspaceMode === 'temp') await rm(workspace, { recursive: true });
         else await git(['-C', o.repo, 'worktree', 'remove', '--', workspace]);
         return { removed: true };

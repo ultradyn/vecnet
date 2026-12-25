@@ -3,7 +3,11 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -131,8 +135,10 @@ function execLab(t: TestContext) {
 }
 // These wait without letting the event loop run: for a file, and for a child that has ended and that Node has not seen yet.
 const until = (done: () => boolean) => { for (let i = 0; !done(); i++) { assert.ok(i < 3000, 'nothing happened'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } };
-const ended = (pid: number) => spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z');
+const state = (pid: number) => (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
+const ended = (pid: number) => state(pid).startsWith('Z');
 const groups = { skip: process.platform === 'win32' ? 'no process groups' : false };
+const states = { skip: groups.skip || (state(process.pid) ? false : '"ps" shows no process states') };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test('exec ends at its time limit although a process that left the group still holds its output', groups, async t => {
@@ -149,7 +155,7 @@ test('exec keeps the answer of a command that ended before the limit and left su
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
 
-test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', groups, async t => {
+test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', states, async t => {
   const f = execLab(t), running = f.start('process.exit(0);');
   until(() => existsSync(f.pids)); until(() => ended(Number(readFileSync(f.pids, 'utf8').split(' ')[0])));
   f.clock.advance(1000); await f.started(); // exec has seen neither the output nor the exit.
@@ -157,7 +163,7 @@ test('exec keeps the answer of a command that ended in time when the launcher st
 });
 
 const unread = { code: -1, stdout: '', stderr: '' };
-for (const [what, answer] of [['limit', { code: 0, stdout: ' M work.txt\n', stderr: '' }], ['abort', unread], ['abort in the next turn', unread]] as const) test(`exec gives no good code without the output when its ${what} comes between the exit and the output`, groups, async t => {
+for (const [what, answer] of [['limit', { code: 0, stdout: ' M work.txt\n', stderr: '' }], ['abort', unread], ['abort in the next turn', unread]] as const) test(`exec gives no good code without the output when its ${what} comes between the exit and the output`, states, async t => {
   const f = execLab(t), go = join(f.dir, 'go'), pid = join(f.dir, 'pid'), wrote = join(f.dir, 'wrote'), stop = new AbortController();
   const running = f.ctx.exec(['/bin/sh', '-c', 'echo $$ > "$2"; while [ ! -e "$1" ]; do sleep 0.01; done; echo " M work.txt"', 'sh', go, pid], { timeoutMs: 1000, signal: stop.signal });
   // One poll of the loop returns the end of another child and a readable pipe. The pipe comes first, and in its callback the
@@ -187,9 +193,48 @@ test('exec refuses, and the launcher goes on, when no file descriptor is left fo
     const clock = { now: () => 0, sleep: async () => {}, timer: () => ({ cancel() {} }) }, log = { info() {}, warn() {}, error() {} };
     const ctx = pluginContext({ host: 'h', log, ledger: openLedger(':memory:', clock), id: 'fake', clock });
     try { for (;;) openSync('/dev/null'); } catch {}
-    const said = await ctx.exec(['/bin/true'], { timeoutMs: 1000 }).then(() => 'ran', error => error.message);
-    setTimeout(() => console.log(said), 50);`], { cwd: tmp(t), encoding: 'utf8', timeout: 60_000 });
-  assert.equal(run.stdout, 'exec failed\n', run.stderr);
+    const run = signal => ctx.exec(['/bin/true'], { timeoutMs: 1000, signal }).then(() => 'ran', error => error.message), stop = new AbortController();
+    const said = [run(), run(stop.signal)]; stop.abort();
+    const all = await Promise.all(said); setTimeout(() => console.log(all.join()), 50);`], { cwd: tmp(t), encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.stdout, 'exec failed,exec failed\n', run.stderr);
+});
+
+// A child whose events the test sends itself. Its output stays open, as when a helper holds it.
+function childLab(t: TestContext) {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null });
+  let open = 2; for (const s of [child.stdout, child.stderr]) s.once('close', () => { if (!--open) child.emit('close', child.exitCode); });
+  const mocked = t.mock.method(childProcess, 'spawn', () => child); syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  return { child, exit() { child.exitCode = 0; child.emit('exit', 0, null); } };
+}
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+// Node reads at most 2 MiB of a pipe in one turn of the loop, so with large pipes the output comes in for many turns after the exit.
+for (const what of ['limit', 'abort']) test(`exec gives a good code only with the whole output when its ${what} comes while the output of an ended command is read`, async t => {
+  const codes: number[] = [];
+  for (let at = 0; at < 20; at++) await t.test(`${at} turns after the exit`, async t => {
+    const f = execLab(t), { child, exit } = childLab(t), stop = new AbortController();
+    const running = f.ctx.exec(['command'], { timeoutMs: 1000, signal: stop.signal });
+    exit();
+    for (let i = 0; i < 40; i++) {
+      if (i === at) if (what === 'limit') f.clock.advance(1000); else stop.abort();
+      if (i < 8 && !child.stdout.destroyed) child[i % 2 ? 'stderr' : 'stdout'].write(String(i));
+      await turn();
+    }
+    const { code, stdout, stderr } = await running; codes.push(code);
+    if (code === 0) assert.deepEqual([stdout, stderr], ['0246', '1357']); else assert.equal(code, -1);
+  });
+  // At the limit the rest is waited for, and an abort ends the command at once.
+  assert.deepEqual(codes, what === 'limit' ? Array(20).fill(0) : [...Array(codes.indexOf(0)).fill(-1), ...Array(20 - codes.indexOf(0)).fill(0)]);
+  if (what === 'abort') assert.ok(codes.indexOf(0) >= 8 && codes.indexOf(0) <= 12, `good from turn ${codes.indexOf(0)}`);
+});
+
+test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
+  const f = execLab(t), { child, exit } = childLab(t), running = f.ctx.exec(['command'], { timeoutMs: 1000 });
+  child.stdout.write('answer'); exit();
+  for (let i = 0; i < 10; i++) await turn();
+  child.stdout.write(Buffer.alloc(16 * 1024 * 1024));
+  assert.equal((await running).code, -1);
 });
 
 test('exec fails a command that writes more than 16 MiB, and takes 16 MiB', async t => {

@@ -86,10 +86,12 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           cut ||= !drained;
           terminateProcess(child, 'SIGKILL', true);
           // A process that left the group can still hold these, and 'close' would wait for it.
-          child.stdout.destroy(); child.stderr.destroy();
+          child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
         };
-        // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first.
-        const timer = a.clock.timer(opts.timeoutMs, () => turns(3, () => { if (!settled) kill(); }));
+        // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first,
+        // and what an ended command has written is read to its end.
+        const limit = (): void => turns(3, () => { if (settled) return; if (child.exitCode !== null && !drained) limit(); else kill(); });
+        const timer = a.clock.timer(opts.timeoutMs, limit);
         const abort = () => kill();
         opts.signal?.addEventListener('abort', abort, { once: true });
         function finish(fn: () => void) {
@@ -106,8 +108,10 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         // Never surface spawn errors verbatim: they can quote argv.
         child.on('error', () => finish(() => reject(new Error('exec failed'))));
         if (!child.stdout) return; // No file descriptor was left for the pipes, and 'error' follows.
-        // Node can see the exit before it reads the output. One full turn later it has read what the pipes hold.
-        child.on('exit', () => turns(2, () => { drained = true; }));
+        // Node can see the exit before it reads the output, and it reads only a part of a large one in each turn. A full turn
+        // in which nothing came in shows that the pipes are empty.
+        const drain = (): void => { const before = size; turns(2, () => { if (size === before) drained = true; else drain(); }); };
+        child.on('exit', drain);
         child.stdout.on('data', collect(out));
         child.stderr.on('data', collect(err));
         child.on('close', code => finish(() => resolve({

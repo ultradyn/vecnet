@@ -271,6 +271,17 @@ test('cleanupWorkspace keeps a worktree with a changed file marked skip-worktree
   assert.equal(await readFile(name, 'utf8'), 'two\n');
 });
 
+test('cleanupWorkspace keeps a worktree with a changed file marked skip-worktree, whatever its name', { skip: process.platform === 'win32' ? 'the file system takes no such names' : false }, async t => {
+  for (const [i, name] of ['tab\there', 'line\nbreak', '"quoted"', 'back\\slash \\303', 'caf\u00e9 \u{1f600}', 'zz ends with a space '].entries()) {
+    const f = await cleanupLab(t), job = `job_name${i}`, h = await f.launch(job, 'worktree'), path = join(f.root, job), file = join(path, name);
+    await writeFile(file, 'one\n'); await f.git(path, 'add', '.'); await f.git(path, 'commit', '-m', 'name'); await h.settle('requested');
+    await f.git(path, 'update-index', '--skip-worktree', '--', name); await writeFile(file, 'two\n');
+    assert.equal(await f.git(path, 'status', '--porcelain'), '');
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'files_hidden_from_status' }, JSON.stringify(name));
+    await unlink(file); assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true }, JSON.stringify(name) + ' is absent');
+  }
+});
+
 test('cleanupWorkspace runs no program that the repository names for the file monitor, and no hook', async t => {
   const f = await cleanupLab(t), h = await f.launch('job_monitor', 'worktree'), path = join(f.root, 'job_monitor'), ran = async () => (await readdir(f.dir)).includes('monitor-ran');
   await h.settle('requested');

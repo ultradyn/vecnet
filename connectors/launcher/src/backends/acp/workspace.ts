@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { hasNestedWorktree, onDisk, userHome } from '../../backend.ts';
+import { hasNestedWorktree, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -19,7 +19,7 @@ export function workspaceRoot(configured?: string): string {
 export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal, timeoutMs = 60000): Promise<string> {
   const r = await ctx.exec(['git', ...args], { timeoutMs, signal });
   if (r.code !== 0) throw new Error('acp_workspace_git_failed');
-  return r.stdout.trim();
+  return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
 }
 async function prospectiveCanonical(path: string): Promise<string> {
   try { return await realpath(path); }
@@ -71,11 +71,18 @@ const REMOVE_MS = 10 * 60000;
 /** Whether a file is marked assume-unchanged (small letter) or skip-worktree (S): "git status" does not say that it changed.
  * A sparse checkout puts the second mark on every file it leaves out, so an absent one does not count. */
 async function hidesFiles(run: (args: string[]) => Promise<string>, path: string): Promise<boolean> {
-  for (const line of (await run(['-C', path, 'ls-files', '-v', '-z'])).split('\0')) {
+  // The output is read as UTF-8, which a name need not be. Quoted, it is plain ASCII with every byte.
+  for (const line of (await run(['-c', 'core.quotePath=true', '-C', path, 'ls-files', '-v'])).split('\n')) {
     if (/^[a-z] /.test(line)) return true;
-    if (line.startsWith('S ')) for (const file of await onDisk(join(path, line.slice(2)))) if (await there(file)) return true;
+    if (line.startsWith('S ') && await there(Buffer.concat([Buffer.from(join(path, '/')), unquote(line.slice(2))]))) return true;
   }
   return false;
+}
+const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' };
+/** The bytes of a name that Git put in quotes. */
+function unquote(name: string): Buffer {
+  if (!name.startsWith('"')) return Buffer.from(name);
+  return Buffer.from(name.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, c: string) => c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : escapes[c] ?? c), 'latin1');
 }
 /** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays.
  * begun: Git was asked before to remove it, so changes can be the rest of that. begin() saves this first, for a launcher that ends meanwhile. */
@@ -102,7 +109,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     // Both options override Git configuration that hides files; "worktree remove" checks again, but follows that configuration.
     if (await run(['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
     if (await hidesFiles(run, ws.path)) return kept('files_hidden_from_status');
-    if (await hasNestedWorktree(run, repo, ws.path)) return kept('nested_worktree');
+    if (await hasNestedWorktree(ws.path)) return kept('nested_worktree');
     begin(); begun = true;
     await run(['-C', repo, 'worktree', 'remove', '--', ws.path], REMOVE_MS);
     return { removed: true };
