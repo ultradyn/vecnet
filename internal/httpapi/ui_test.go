@@ -70,7 +70,10 @@ import (
 // Lists that keep focus, depth and armed buttons across live updates (dom.js
 // redraw and keepFocus) add about 10 KB on merge, 832,292 bytes in all; both fit
 // the same 816 KiB cap.
-const uiMaxBytes = 816 << 10
+// Raised to 832 KiB on 2026-12-25 for time limits on hub requests, hidden tabs
+// that hold no connection and the new-version line; next 16 KiB boundary, all
+// files still counted.
+const uiMaxBytes = 832 << 10
 
 var (
 	scriptTag   = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)

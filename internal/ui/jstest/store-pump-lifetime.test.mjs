@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createApi } from '../static/api.js';
 import { createStore } from '../static/store.js';
 
 function deferred() {
@@ -88,8 +89,8 @@ test('completed batch waits release abort bookkeeping before each resumed poll',
     [`load:${i + 1}`, `ack:${cursor}`, `poll:${cursor}`])]);
   assert.deepEqual(h.polls.slice(1).map(p => p.after), cursors);
   assert.ok(h.polls.slice(1).every(p => p.wait === 25));
-  assert.deepEqual(h.polls.slice(1).map(p => p.listeners), cursors.map(() => 0),
-    'completed waits must release abort listeners before polling again');
+  assert.deepEqual(h.polls.map(p => p.listeners), h.polls.map(() => 1),
+    'a poll has its own abort listener and none that an earlier wait or poll left');
   assert.equal(h.signal.aborted, false);
   assert.equal(h.listeners(), 0);
 });
@@ -135,7 +136,7 @@ for (const status of [404, 503]) {
     }
     assert.deepEqual(h.sleeps.map(s => s.listeners), h.sleeps.map(() => 0),
       'a completed failed load must release abort listeners before backoff');
-    assert.equal(h.polls[1].listeners, 0, 'error settlement must clean up before polling');
+    assert.equal(h.polls[1].listeners, 1, 'error settlement must clean up before polling');
     assert.equal(h.signal.aborted, false);
     assert.equal(h.listeners(), 0);
   });
@@ -151,7 +152,7 @@ test('a cursor reset releases its completed reload wait before resuming events',
   assert.deepEqual(h.acks, []);
   assert.deepEqual(h.sleeps, []);
   assert.equal(h.polls[1].after, 'e4.0');
-  assert.equal(h.polls[1].listeners, 0);
+  assert.equal(h.polls[1].listeners, 1);
   assert.equal(h.signal.aborted, false);
   assert.equal(h.listeners(), 0);
 });
@@ -229,3 +230,72 @@ for (const reset of [false, true]) {
       }
     });
 }
+
+// A request on a dead link: it settles only when its signal aborts.
+const parked = signal => new Promise((resolve, reject) => {
+  const stop = () => reject(Object.assign(new Error('request aborted'), { status: 0, code: 'aborted' }));
+  if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+});
+
+test('a poll that never answers is given up 20 s after its wait, shown as an outage and asked again', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { controller, signal, listeners } = observedController();
+  t.after(() => controller.abort());
+  const polls = [], sleeps = [], conns = [];
+  const store = createStore({ random: () => 0.5, sleep: async ms => { sleeps.push(ms); }, api: {
+    events: ({ signal, ...query }) => {
+      polls.push(query);
+      return polls.length === 2 ? Promise.resolve({ events: [], next_cursor: 'e1.1' }) : parked(signal);
+    },
+  } });
+  store.onConn(state => conns.push(state));
+  const running = store.pump(signal);
+  await until(() => polls.length === 1);
+  t.mock.timers.tick(19999);
+  await turn();
+  assert.equal(polls.length, 1);
+  t.mock.timers.tick(1); // the first poll does not wait: 0 + 20 s
+  await until(() => polls.length === 3);
+  assert.deepEqual(conns, ['reconnecting', 'live']);
+  t.mock.timers.tick(44999);
+  await turn();
+  assert.equal(polls.length, 3);
+  t.mock.timers.tick(1);
+  await until(() => polls.length === 4);
+  assert.deepEqual(polls, [{ wait: 0 }, { wait: 0 }, { after: 'e1.1', wait: 25 }, { after: 'e1.1', wait: 25 }]);
+  assert.deepEqual(conns, ['reconnecting', 'live', 'reconnecting']);
+  assert.deepEqual(sleeps, [1000, 1000]);
+  assert.equal(listeners(), 1);
+  controller.abort();
+  await running;
+  assert.equal(listeners(), 0);
+  assert.equal(store.conn(), 'stopped');
+});
+
+test('a snapshot that never answers holds the ack only until its own limit', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const asked = [];
+  let loads = 0;
+  const json = body => new Response(JSON.stringify(body), { status: 200 });
+  const api = createApi({ secret: 's', fetch: async (url, init) => {
+    asked.push(url);
+    if (url === '/v1/ack') return new Response(null, { status: 204 });
+    if (url === '/v1/peers') return ++loads === 1 ? parked(init.signal).catch(() => { throw new DOMException('stopped', 'AbortError'); }) : json({ peers: [] });
+    return asked.filter(u => u.startsWith('/v1/events')).length === 1 ? json(batch('e1.1')) : parked(init.signal);
+  } });
+  const store = createStore({ api, random: () => 0.5, sleep: async () => {} });
+  const peers = store.resource('peers', () => api.peers());
+  const running = store.pump(controller.signal);
+  await until(() => loads === 1);
+  t.mock.timers.tick(74999);
+  await turn();
+  assert.ok(!asked.includes('/v1/ack'));
+  t.mock.timers.tick(1);
+  await until(() => asked.includes('/v1/ack'));
+  assert.equal(loads, 2);
+  assert.deepEqual(peers.get(), { peers: [] });
+  controller.abort();
+  await running;
+});

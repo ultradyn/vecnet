@@ -1,8 +1,9 @@
 // Cached views, the event pump and the hub clock. No DOM: covered by node.
-import { retryDelay } from './connection-model.js';
+import { deadline, retryDelay } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
-const WAIT = 25, BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
+const WAIT = 25, LATE = 20; // seconds: a poll's wait, and how long past it the hub may take
+const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
 const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
 const RECEIPT_GAP = 250; // receipts for one message come one by one
 
@@ -277,7 +278,12 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           gap = 0;
           if (aborted()) break;
         }
-        const page = await api.events(first ? { wait: 0, signal } : { after, wait: WAIT, signal });
+        // A poll on a dead connection ends too: its abort is an error with
+        // status 0, which the catch below takes for an outage.
+        const query = first ? { wait: 0 } : { after, wait: WAIT };
+        const limit = deadline((query.wait + LATE) * 1000, signal);
+        let page;
+        try { page = await api.events({ ...query, signal: limit.signal }); } finally { limit.done(); }
         if (aborted()) break;
         if (page === null) break; // 204: peer disabled
         first = false;
