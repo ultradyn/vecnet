@@ -373,16 +373,17 @@ func denyRights(t *testing.T, path string) (deny func(rights string)) {
 // that. A file in the middle of a replacement is refused with the same error.
 func TestMissingRightsReturnAtOnce(t *testing.T) {
 	next, target := busyFiles(t)
-	// The right to delete a file also comes from its directory. Wine knows only
-	// the right to write, and replaces without asking for any unless a reader is there.
-	denyFile, denyDir := denyRights(t, target), denyRights(t, filepath.Dir(target))
-	denyDir("0x00000040")  // FILE_DELETE_CHILD
-	denyFile("0x00010156") // DELETE and every write
+	// Wine replaces without asking for any right unless a reader is there.
 	reader, e := os.Open(target)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer reader.Close()
+	// The right to delete a file also comes from its directory. Wine knows only the
+	// rights to read and write, and shows a file without the second as read-only.
+	denyFile, denyDir := denyRights(t, target), denyRights(t, filepath.Dir(target))
+	denyDir("0x00000040")  // FILE_DELETE_CHILD
+	denyFile("0x00010089") // DELETE and every read
 	waits := onBusy(t, func(int) {})
 	for name, e := range map[string]error{"Replace": Replace(next, target), "Replaceable": Replaceable(target)} {
 		if !errors.Is(e, os.ErrPermission) || Busy(e) || !strings.Contains(e.Error(), target) {
