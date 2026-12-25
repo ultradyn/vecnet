@@ -171,6 +171,8 @@ The first-run count uses `at least ` when 500 events or more follow the last ack
 (+2 more not shown yet: they arrive with your next turn, or run vecnet --net P inbox)
 ```
 
+When the hook stopped before the end of the log and knows of no message left over, the footer says `further messages may wait` in place of a number.
+
 Every command in the hook's text names its profile (`--net P`, plus `--as <peer>` under `--as`), so an agent on a non-default profile acts as the hook's identity. When `VECNET_CONFIG` is set explicitly, the header adds `Commands need the same VECNET_CONFIG (<file>).` with only the file's basename (§13.9).
 
 The hook's state remembers the hub and the authenticated peer it was built for. If the profile is pointed at another hub or peer, the next run discards the old cursor and shown ids and starts with the first-run summary; rotating the same peer's credential keeps its place (§13.9).

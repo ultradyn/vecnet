@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -24,7 +25,7 @@ func TestHookAppServerReadsPastPagesWithoutAWake(t *testing.T) {
 	if got.Again || got.More != 0 {
 		t.Fatalf("last page: %q", out)
 	}
-	if want := []string{"e1.0 32", "e1.32 32", "e1.64 32"}; !slices.Equal(f.asked, want) {
+	if want := []string{"e1.0 32", "e1.32 128"}; !slices.Equal(f.asked, want) {
 		t.Fatalf("polls=%q, want %q", f.asked, want)
 	}
 	if got, out, _ = f.run(t, "c2", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
@@ -43,8 +44,8 @@ func TestHookAppServerAsksForAnotherClaimWhenTimeRunsShort(t *testing.T) {
 		return false
 	})
 	got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
-	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || f.state(t).AppCursor != "e1.32" {
-		t.Fatalf("output=%q state=%+v", out, f.state(t))
+	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || f.state(t).AppCursor != "e1.32" || len(f.asked) != 1 {
+		t.Fatalf("output=%q state=%+v polls=%q", out, f.state(t), f.asked)
 	}
 	f.answerWith(nil)
 	got, _, _ = f.run(t, "c2", "wake")
@@ -90,8 +91,12 @@ func TestHookAppServerReplaysAcrossPages(t *testing.T) {
 	if got, out, _ := f.run(t, "c1", "wake"); len(got.Deliveries) != 0 || got.Again || len(f.state(t).Replay) != 3 {
 		t.Fatalf("output=%q state=%+v", out, f.state(t))
 	}
+	f.answerWith(nil)
 	got, out, _ := f.run(t, "c2", "wake,wake_idle")
 	appHookIDs(t, got, want...)
+	if !slices.Equal(f.asked, []string{"e1.0", "e1.120 32"}) {
+		t.Fatalf("polls=%q, want one for all that waited and one for what is new", f.asked)
+	}
 	if s := f.state(t); got.More != 0 || got.Again || len(s.Replay) != 0 || len(s.Claims) != 3 {
 		t.Fatalf("output=%q state=%+v", out, s)
 	}
@@ -163,13 +168,24 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	})
 }
 
-// A replay page that fails after another was read takes nothing back.
-func TestHookAppServerKeepsReplayedMessagesWhenALaterReplayFails(t *testing.T) {
+// farApart is a fixture with two messages that waited for the turn to end, more than
+// a page apart, and a newer wake.
+func farApart(t *testing.T) *appHookFixture {
 	f := newAppHookFixture(t)
-	for i := range 80 {
-		f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%40 == 0], "text", "")
+	for i := range hookPageLimit + 40 {
+		f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%hookPageLimit == 0], "text", "")
 	}
-	f.run(t, "c1", "wake")
+	for f.state(t).AppCursor != "e1.540" {
+		f.run(t, "c1", "wake")
+	}
+	f.add(t, "wake", "new", "")
+	return f
+}
+
+// A replay page that fails after another was read takes nothing back, and no newer
+// message overtakes the one it was to bring.
+func TestHookAppServerKeepsReplayedMessagesWhenALaterReplayFails(t *testing.T) {
+	f := farApart(t)
 	f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
 		if n == 2 {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -178,11 +194,175 @@ func TestHookAppServerKeepsReplayedMessagesWhenALaterReplayFails(t *testing.T) {
 	})
 	got, out, _ := f.run(t, "c2", "wake,wake_idle")
 	appHookIDs(t, got, "dly_1")
-	if s := f.state(t); got.More != 1 || got.Retry || len(s.Claims) != 1 || len(s.Replay) != 1 {
+	if s := f.state(t); got.More != 1 || !got.Again || got.Retry || len(s.Claims) != 1 || len(s.Replay) != 1 || s.AppCursor != "e1.540" {
 		t.Fatalf("output=%q state=%+v", out, s)
 	}
 	got, _, _ = f.run(t, "c3", "wake,wake_idle")
-	appHookIDs(t, got, "dly_41")
+	appHookIDs(t, got, "dly_501", "dly_541")
+}
+
+// The time for reading is over after the first replay page.
+func TestHookAppServerLeavesLaterReplaysToTheNextClaim(t *testing.T) {
+	f := farApart(t)
+	f.answerWith(func(int, http.ResponseWriter, *http.Request) bool {
+		time.Sleep(700 * time.Millisecond)
+		return false
+	})
+	got, out := f.runCut(t, 500*time.Millisecond, "c2", "wake,wake_idle")
+	appHookIDs(t, got, "dly_1")
+	if s := f.state(t); !got.Again || got.More != 1 || len(f.asked) != 1 || s.AppCursor != "e1.540" || len(s.Replay) != 1 {
+		t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+	}
+	f.answerWith(nil)
+	got, _, _ = f.run(t, "c3", "wake,wake_idle")
+	appHookIDs(t, got, "dly_501", "dly_541")
+}
+
+// A slow link brings a part of what waits. The rest still comes before anything newer.
+func TestHookAppServerNoNewerMessageBeforeOneThatWaits(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range 4 {
+		f.add(t, "wake_idle", "when idle", "")
+	}
+	f.run(t, "c1", "wake")
+	f.add(t, "wake", "new", "")
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			hookPartOf(w, r, f.events, 2)
+		}
+		return n == 1
+	})
+	got, out := f.runCut(t, 500*time.Millisecond, "c2", "wake,wake_idle")
+	appHookIDs(t, got, "dly_1", "dly_2")
+	if s := f.state(t); !got.Again || got.More != 2 || len(f.asked) != 1 || s.AppCursor != "e1.4" || len(s.Replay) != 2 {
+		t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+	}
+	f.answerWith(nil)
+	got, _, _ = f.run(t, "c3", "wake,wake_idle")
+	appHookIDs(t, got, "dly_3", "dly_4", "dly_5")
+}
+
+// Every answer takes as long as over a distant hub. Whatever a claim has time for,
+// it takes the messages in the order of the log.
+func TestHookAppServerKeepsLogOrderWhenAnswersAreSlow(t *testing.T) {
+	for _, delay := range []time.Duration{200, 220, 260, 400} {
+		t.Run(fmt.Sprint(int(delay)), func(t *testing.T) {
+			f := newAppHookFixture(t)
+			var want []string
+			for i := range 240 {
+				f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%40 == 0], "text", "")
+				if i%40 == 0 {
+					want = append(want, fmt.Sprintf("dly_%d", i+1))
+				}
+			}
+			for f.state(t).AppCursor != "e1.240" {
+				f.run(t, "c1", "wake")
+			}
+			f.add(t, "wake", "new", "")
+			want = append(want, "dly_241")
+			f.answerWith(func(int, http.ResponseWriter, *http.Request) bool {
+				time.Sleep(2 * delay * time.Millisecond) // of twice the product's time
+				return false
+			})
+			setHookBudget(t, 2*hookBudgetProduct)
+			var got []string
+			for n := 0; len(got) < len(want) && n < 10; n++ {
+				nonce := fmt.Sprintf("slow_%d", n)
+				out, _ := runHook(t, f.env, f.claimArgs(nonce, "wake,wake_idle")...)
+				if out == "" { // the engine gives such a claim back
+					f.releaseOutput(t, nonce)
+					continue
+				}
+				var claim appHookOutput
+				if err := json.Unmarshal([]byte(out), &claim); err != nil {
+					t.Fatalf("%q: %v", out, err)
+				}
+				got = append(got, claim.Deliveries...)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("messages came as %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// The read of the newer messages stops while there is time to save the claims.
+func TestHookAppServerLeavesTimeToSave(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake_idle", "when idle", "")
+	f.run(t, "c1", "wake")
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 2 {
+			hookPartOf(w, r, nil, -1)
+		}
+		return n == 2
+	})
+	previous := hookSaveShare
+	t.Cleanup(func() { hookSaveShare = previous })
+	hookSaveShare = 0.9 // of 20 s, where a read may otherwise take 13 s
+	awaitHookWorkers(t)
+	start := time.Now()
+	out, _ := runHook(t, f.env, f.claimArgs("c2", "wake,wake_idle")...)
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(out, `"dly_1"`) || !strings.Contains(out, `"again":true`) {
+		t.Fatalf("output=%q after %s", out, took)
+	}
+}
+
+// A reference that the log does not hold must not hold back the others for good.
+func TestHookAppServerGoesOnPastAReferenceTheLogDoesNotHold(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range 3 {
+		f.add(t, "wake_idle", "text", "")
+	}
+	f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.2","replay":[{"ID":"dly_lost","After":"e1.0","Priority":"wake"},{"ID":"dly_2","After":"e1.1","Priority":"wake_idle"}]}`)
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			hookPartOf(w, r, f.events, 2)
+		}
+		return n == 1
+	})
+	got, _ := f.runCut(t, 500*time.Millisecond, "c1", "wake,wake_idle")
+	appHookIDs(t, got, "dly_2")
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 1 {
+			hookPartOf(w, r, f.events, 1)
+		}
+		return n == 1
+	})
+	got, _ = f.runCut(t, 500*time.Millisecond, "c2", "wake,wake_idle")
+	appHookIDs(t, got, "dly_3")
+}
+
+// A claim that got nowhere must not ask for another: the engine would repeat it
+// without a pause.
+func TestHookAppServerHubThatRepeatsAPage(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range hookPollLimit {
+		f.add(t, "hold", "later", "")
+	}
+	f.answerWith(func(_ int, w http.ResponseWriter, _ *http.Request) bool {
+		hookPage(w, f.events, "e1.32")
+		return true
+	})
+	f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.32","shown":[]}`)
+	got, out, _ := f.run(t, "c1", "wake")
+	if got.Again || got.Retry || len(got.Deliveries) != 0 || len(f.asked) != 1 || f.state(t).AppCursor != "e1.32" {
+		t.Fatalf("output=%q state=%+v polls=%q", out, f.state(t), f.asked)
+	}
+}
+
+// Receipts between the messages do not spread them over several turns.
+func TestHookAppServerGathersMessagesFromSeveralPages(t *testing.T) {
+	f := newAppHookFixture(t)
+	var want []string
+	for i := range hookMaxItems * 13 {
+		f.add(t, map[bool]string{true: "wake", false: "hold"}[i%13 == 12], "text", "")
+		if i%13 == 12 {
+			want = append(want, fmt.Sprintf("dly_%d", i+1))
+		}
+	}
+	got, _, _ := f.run(t, "c1", "wake")
+	appHookIDs(t, got, want...)
 }
 
 // The same for the read of new messages that follows the replay.

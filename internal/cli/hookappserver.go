@@ -108,7 +108,7 @@ func (a *app) appServerBound(s *hookState) {
 // An app-server claim is durable before it is printed: the caller's nonce
 // lets its crash-recovery ledger release even a claim whose output was lost.
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
-	hasTime := hookHasTime(a.ctx)
+	readTime := newHookReadTime(a.ctx)
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
 	// The engine disables a refused binding until it has a new generation, which
@@ -255,21 +255,22 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		hubFailed = e != nil && !hookPurged(e)
 		return page, e
 	}
-	read := func(after string, limit int, patient bool) (hookEvents, error) {
-		return polled(a.hookPoll(c, after, limit, patient))
-	}
 	claimed := []envelope.Event{}
+	read := func(r hookRead) (hookEvents, error) {
+		r.by = readTime.save
+		return polled(a.hookPoll(c, r))
+	}
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
 		if s.AppCursor == "" {
 			body, e := a.poll(c, "head", 0)
-			head, e := polled(newHookEvents(body, 0), e)
+			head, e := polled(newHookEvents(body), e)
 			if e != nil {
 				return e
 			}
-			page, e := read("", 0, false)
+			page, e := read(hookRead{})
 			if e != nil && !hookPurged(e) {
 				return e
 			}
@@ -347,39 +348,65 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			e := json.Unmarshal(ev.Data, &d)
 			return string(d.Message.Priority), e
 		}
-		// Each replay poll starts at the exact predecessor of the first eligible
-		// reference that is still open, so what lies between two of them is not read.
-		replayPurged, replayCut := false, false
-		for replayed := (map[string]bool{}); !replayCut; {
-			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) && !replayed[r.After] })
-			if i < 0 || len(replayed) > 0 && !hasTime() {
+		// The waiting references come before any newer message. One poll from the
+		// exact predecessor of the first finds them all, unless more than a page lies
+		// between them or some of the cursors are purged.
+		open := func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
+		finish := func(again bool) error {
+			for _, r := range s.Replay {
+				if open(r) {
+					more[r.ID] = true
+				}
+			}
+			out.More, out.Again = len(more), again
+			a.appServerBound(s)
+			if len(claimed) > 0 {
+				a.rememberEvents(ch, claimed)
+			}
+			return a.ctx.Err()
+		}
+		waiting := false // a reference is left for the next claim
+		for tried := (map[string]bool{}); !waiting; {
+			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
+			if i < 0 {
 				break
 			}
-			r := s.Replay[i]
-			replayed[r.After] = true
-			page, e := read(r.After, hookPollLimit, len(out.Deliveries) == 0)
+			if len(tried) > 0 && !readTime.more() {
+				waiting = true
+				break
+			}
+			first := s.Replay[i].After
+			tried[first] = true
+			unseen := map[string]bool{}
+			for _, r := range s.Replay {
+				if open(r) {
+					unseen[r.ID] = true
+				}
+			}
+			page, e := read(hookRead{after: first, patient: len(claimed) == 0, enough: func(id string) bool {
+				delete(unseen, id)
+				return len(unseen) == 0
+			}})
 			if hookPurged(e) {
-				replayPurged = true
-				s.Replay = slices.DeleteFunc(s.Replay, func(ref replayRef) bool {
-					if ref.After != r.After {
+				s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool {
+					if r.After != first {
 						return false
 					}
-					fmt.Fprintf(a.stderr, "vecnet: app-server: replay cursor purged; dropping %s (still in inbox)\n", hookSafeID(ref.ID))
+					fmt.Fprintf(a.stderr, "vecnet: app-server: replay cursor purged; dropping %s (still in inbox)\n", hookSafeID(r.ID))
 					return true
 				})
-				break
+				continue
 			}
 			if hubFailed && len(claimed) > 0 {
-				break // what was read is kept; the rest is counted in more
+				waiting = true // what was read is kept
+				break
 			}
 			if e != nil {
 				return e
 			}
-			after := r.After
+			after := first
 			for i, ev := range page.Events {
-				delivery := page.ids[i]
-				replay := ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(ref replayRef) bool { return ref.ID == delivery && allowed[ref.Priority] })
-				if replay && !s.has(delivery) {
+				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(r) }) {
 					p, e := priorityOf(ev)
 					if e != nil {
 						return e
@@ -389,14 +416,25 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 						if e != nil {
 							return e
 						}
-						replayCut = replayCut || !ok
+						if !ok {
+							waiting = true
+							break
+						}
 					}
 				}
 				after = ev.Cursor
 			}
+			// The first reference is the first event. If another came there, no claim
+			// will find it, and it must not hold back the others for good.
+			lost := len(page.Events) > 0 && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.After == first && open(r) })
+			waiting = waiting || page.cut && !lost && slices.ContainsFunc(s.Replay, open)
 		}
-		after := s.AppCursor
-		page, e := read(after, hookPollLimit, len(out.Deliveries) == 0)
+		// Saving the claims comes before a look at the newer messages.
+		if waiting || len(claimed) > 0 && !readTime.more() {
+			return finish(true)
+		}
+		after, size := s.AppCursor, hookPollLimit
+		page, e := read(hookRead{after: after, limit: size, patient: len(claimed) == 0})
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
@@ -406,7 +444,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return a.ctx.Err()
 			}
 			after = oldest
-			page, e = read(after, hookPollLimit, len(out.Deliveries) == 0)
+			page, e = read(hookRead{after: after, limit: size, patient: len(claimed) == 0})
 			if e != nil && !hubFailed && !hookPurged(e) {
 				return e // the binding changed
 			}
@@ -419,11 +457,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if e != nil && !(hubFailed && len(claimed) > 0) {
 			return e
 		}
-		// A failed read leaves an empty page, and the engine asks again.
-		out.Again = hubFailed
+		again := hubFailed // a failed read leaves an empty page
 		cut := false
 		for e == nil {
-			start := after
+			start, before := after, len(claimed)
 			for i, ev := range page.Events {
 				if a.ctx.Err() != nil {
 					return a.ctx.Err()
@@ -458,11 +495,14 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				break
 			}
 			s.AppCursor = page.NextCursor
-			if len(out.Deliveries) > 0 || !page.more || page.NextCursor == start || !hasTime() {
+			if page.NextCursor == start && !page.cut {
+				page.more = false // a full page that leads nowhere: another claim would get it too
+			}
+			if page.cut || len(claimed) == hookMaxItems || !page.more || !readTime.more() {
 				break
 			}
-			after = page.NextCursor
-			next, e := read(after, hookPollLimit, false)
+			after, size = page.NextCursor, hookNextLimit(size, len(claimed) > before)
+			next, e := read(hookRead{after: after, limit: size})
 			if hubFailed || hookPurged(e) {
 				break // the place is saved; the engine asks again
 			}
@@ -471,18 +511,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			page = next
 		}
-		for _, r := range s.Replay {
-			if allowed[r.Priority] && !s.has(r.ID) {
-				more[r.ID] = true
-			}
-		}
-		out.More = len(more)
-		out.Again = out.Again || !cut && page.more || replayPurged && len(more) > 0
-		a.appServerBound(s)
-		if len(claimed) > 0 {
-			a.rememberEvents(ch, claimed)
-		}
-		return a.ctx.Err()
+		return finish(again || !cut && page.more)
 	})
 	if err != nil {
 		// A save that failed may still have replaced the state file. Without

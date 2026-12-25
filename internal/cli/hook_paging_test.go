@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -108,12 +112,17 @@ func TestHookPollTime(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
-	if !hookHasTime(ctx)() || !hookHasTime(t.Context())() {
+	run := newHookReadTime(ctx)
+	if !run.more() || !newHookReadTime(t.Context()).more() {
 		t.Fatal("no time at the start of a run")
+	}
+	end, _ := ctx.Deadline()
+	if last, save := end.Sub(run.last).Round(time.Minute), end.Sub(run.save).Round(time.Minute); last != 20*time.Minute || save != 12*time.Minute {
+		t.Fatalf("the last read of an hour starts %s and ends %s before the end, want 20 and 12 minutes", last, save)
 	}
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Hour))
 	defer cancel()
-	if hookHasTime(expired)() {
+	if newHookReadTime(expired).more() {
 		t.Fatal("time left in an expired run")
 	}
 }
@@ -160,7 +169,7 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		if ctx := contextOf(t, out); !strings.Contains(ctx, "behind two pages") || strings.Contains(ctx, "not shown yet") {
 			t.Fatalf("context=%q", ctx)
 		}
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 32", "e1.64 32"}) || readHookState(t, path).PollCursor != "e1.71" {
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128"}) || readHookState(t, path).PollCursor != "e1.71" {
 			t.Fatalf("polls=%q state=%+v", got, readHookState(t, path))
 		}
 	})
@@ -183,7 +192,7 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 			t.Fatalf("context=%q", ctx)
 		}
 		// The check before the ack reads everything since the last one.
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 32", ""}) || !slices.Equal(h.acks, []string{"e1.41"}) {
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", ""}) || !slices.Equal(h.acks, []string{"e1.41"}) {
 			t.Fatalf("polls=%q acks=%q", got, h.acks)
 		}
 	})
@@ -197,25 +206,45 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		}
 	})
 	t.Run("nothing new", func(t *testing.T) {
-		h := (&pagingHub{}).receipts(64)
+		h := (&pagingHub{}).receipts(160)
 		env, path := hookFixture(t, h.serve)
 		seedHook(t, path, "e1.0")
 		out, _ := runHook(t, env, "--event", "user-prompt")
-		if s := readHookState(t, path); out != "" || s.PollCursor != "e1.64" || len(h.asked()) != 3 {
+		if s := readHookState(t, path); out != "" || s.PollCursor != "e1.160" || len(h.asked()) != 3 {
 			t.Fatalf("out=%q state=%+v polls=%q", out, s, h.asked())
 		}
 	})
+	t.Run("larger pages until there is news", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(700).deliveries(1, "one").receipts(40).deliveries(1, "two")
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 2 {
+			t.Fatalf("context=%q", ctx)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", "e1.160 500", "e1.660 500"}) {
+			t.Fatalf("polls=%q", got)
+		}
+		h = (&pagingHub{}).receipts(100).deliveries(1, "one").receipts(60).deliveries(1, "two")
+		env, path = hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		runHook(t, env, "--event", "user-prompt")
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", "e1.160 32"}) {
+			t.Fatalf("polls=%q, want a small page after one with a message", got)
+		}
+	})
 	t.Run("a hub that repeats itself", func(t *testing.T) {
-		h := (&pagingHub{}).receipts(32)
-		h.answer = func(_ int, w http.ResponseWriter, _ *http.Request) bool {
-			hookPage(w, h.events, "e1.32")
+		h := (&pagingHub{}).receipts(hookPageLimit)
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			limit := r.URL.Query().Get("limit")
+			hookPage(w, h.page("e1.0", limit), h.next("e1.0", limit))
 			return true
 		}
 		env, path := hookFixture(t, h.serve)
 		seedHook(t, path, "e1.0")
 		runHook(t, env, "--event", "user-prompt")
-		if got := h.asked(); len(got) != 2 {
-			t.Fatalf("%d polls, want the second to end it", len(got))
+		if got := h.asked(); len(got) != 4 {
+			t.Fatalf("polls=%q, want the first one without progress to end it", got)
 		}
 	})
 }
@@ -468,4 +497,256 @@ func TestHookShowsWhatArrived(t *testing.T) {
 			t.Fatalf("out=%q", out)
 		}
 	})
+}
+
+// hookHubAt moves profile p of a fixture to another address.
+func hookHubAt(t *testing.T, env map[string]string, url string) {
+	t.Helper()
+	raw, err := os.ReadFile(env["VECNET_CONFIG"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(env["VECNET_CONFIG"], []byte(strings.ReplaceAll(string(raw), hookFixtureHub(t, env), url)), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hookOverTLS puts the fixture's hub behind HTTPS with HTTP/1.1.
+func hookOverTLS(t *testing.T, env map[string]string, h http.HandlerFunc) (url string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("the request came over %s, want HTTP/1.1", r.Proto)
+		}
+		if r.URL.Path == "/v1/peers/me" {
+			fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_test"}`)
+			return
+		}
+		h(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	previous := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	hookHubAt(t, env, srv.URL)
+	return srv.URL
+}
+
+// The hub sends a page as one HTTP chunk. A read that stops inside it gets the
+// last bytes together with the error, and the next one an error of the closed
+// connection. Neither is a failure of the hub.
+func TestHookKeepsWhatArrivedOfOneChunk(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		for _, first := range []bool{true, false} {
+			for _, whole := range []int{3, 20} {
+				t.Run(fmt.Sprintf("tls=%t first=%t whole=%d", tls, first, whole), func(t *testing.T) {
+					h := (&pagingHub{}).deliveries(30, "text")
+					h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+						if first && n == 1 {
+							return false
+						}
+						raw, _ := json.Marshal(pollBody{Events: h.events, NextCursor: "e1.30"})
+						part, _ := json.Marshal(pollBody{Events: h.events[:whole]})
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return true
+						}
+						defer conn.Close()
+						fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s", len(raw), raw[:len(part)+20])
+						_, _ = conn.Read(make([]byte, 1)) // until the client gives up
+						return true
+					}
+					env, path := hookFixture(t, h.serve)
+					if tls {
+						hookOverTLS(t, env, h.serve)
+					}
+					if !first {
+						seedHook(t, path, "e1.0")
+					}
+					wait := 500 * time.Millisecond
+					if first {
+						wait = 2 * time.Second // what is counted must arrive before it
+					}
+					endHookPollsAfter(t, wait)
+					out, _ := runHook(t, env, "--event", "user-prompt")
+					want, cursor := fmt.Sprintf("at least %d unacked", whole), "e1.30"
+					if !first {
+						shown := min(whole, hookMaxItems)
+						want, cursor = fmt.Sprintf("vecnet: %d new message(s)", shown), fmt.Sprintf("e1.%d", shown)
+					}
+					if s := readHookState(t, path); !strings.Contains(out, want) || s.PollCursor != cursor {
+						t.Fatalf("out=%q cursor=%q, want %q and %s", out, s.PollCursor, want, cursor)
+					}
+				})
+			}
+		}
+	}
+}
+
+// slowLink forwards to a server and lets the answers through at a rate that a
+// large page does not fit in.
+func slowLink(t *testing.T, to string, bytesPerSecond int) (addr string) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			in, err := l.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", to)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(out, in); out.Close() }()
+			go func() {
+				defer in.Close()
+				buf := make([]byte, max(bytesPerSecond/50, 1))
+				for {
+					n, err := out.Read(buf)
+					if _, werr := in.Write(buf[:n]); err != nil || werr != nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestHookProgressOverASlowLink(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		for _, first := range []bool{true, false} {
+			t.Run(fmt.Sprintf("tls=%t first=%t", tls, first), func(t *testing.T) {
+				h := (&pagingHub{old: true}).deliveries(400, strings.Repeat("x", 4000))
+				h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+					after, limit := r.URL.Query().Get("after"), r.URL.Query().Get("limit")
+					raw, _ := json.Marshal(pollBody{Events: h.page(after, limit), NextCursor: h.next(after, limit)})
+					_, _ = w.Write(raw) // in one write, as the hub does
+					return true
+				}
+				env, path := hookFixture(t, h.serve)
+				url, scheme := hookFixtureHub(t, env), "http://"
+				if tls {
+					url, scheme = hookOverTLS(t, env, h.serve), "https://"
+				}
+				hookHubAt(t, env, scheme+slowLink(t, strings.TrimPrefix(url, scheme), 200_000))
+				if !first {
+					seedHook(t, path, "e1.0")
+				}
+				endHookPollsAfter(t, 500*time.Millisecond)
+				out, _ := runHook(t, env, "--event", "user-prompt")
+				if s := readHookState(t, path); out == "" || s.PollCursor == "" || s.PollCursor == "e1.0" {
+					t.Fatalf("out=%q cursor=%q, want what arrived", out, s.PollCursor)
+				}
+			})
+		}
+	}
+}
+
+// Receipts between the messages do not spread them over several prompts.
+func TestHookGathersMessagesFromSeveralPages(t *testing.T) {
+	for _, receipts := range []int{7, 12, 31} {
+		t.Run(fmt.Sprint(receipts), func(t *testing.T) {
+			h := &pagingHub{}
+			for range hookMaxItems {
+				h.receipts(receipts).deliveries(1, "text")
+			}
+			env, path := hookFixture(t, h.serve)
+			seedHook(t, path, "e1.0")
+			out, _ := runHook(t, env, "--event", "user-prompt")
+			ctx := contextOf(t, out)
+			if strings.Count(ctx, "delivery=dly_") != hookMaxItems {
+				t.Fatalf("context=%q polls=%q", ctx, h.asked())
+			}
+			if s := readHookState(t, path); s.PollCursor != fmt.Sprintf("e1.%d", len(h.events)) || len(s.Displayed) != hookMaxItems {
+				t.Fatalf("state=%+v", s)
+			}
+		})
+	}
+}
+
+// A run that ends before the log does says so, also when it has no number.
+func TestHookSaysThatMoreMayWait(t *testing.T) {
+	const footer = "\n(further messages may wait: they arrive with your next turn, or run vecnet --net p inbox)"
+	run := func(t *testing.T, h *pagingHub) string {
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		return contextOf(t, out)
+	}
+	t.Run("eight shown at the end of a page", func(t *testing.T) {
+		ctx := run(t, (&pagingHub{}).receipts(24).deliveries(8, "text").receipts(1))
+		if strings.Count(ctx, "delivery=dly_") != 8 || !strings.HasSuffix(ctx, footer) {
+			t.Fatalf("context=%q", ctx)
+		}
+	})
+	t.Run("the next page fails", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(31).deliveries(5, "text")
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}
+			return n == 2
+		}
+		if ctx := run(t, h); strings.Count(ctx, "delivery=dly_") != 1 || !strings.HasSuffix(ctx, footer) {
+			t.Fatalf("context=%q", ctx)
+		}
+	})
+	t.Run("the end of the log", func(t *testing.T) {
+		if ctx := run(t, (&pagingHub{}).receipts(24).deliveries(7, "text")); !strings.HasSuffix(ctx, "</vecnet-inbox>") {
+			t.Fatalf("context=%q", ctx)
+		}
+	})
+	t.Run("the tool is named too", func(t *testing.T) {
+		h := newHookHintMCP("p", "", "", "vecnet-p")
+		if ctx := hookContext(h, []hookItem{{}}, 0, true); !strings.HasSuffix(ctx, "or run vecnet --net p inbox, or the vecnet_inbox tool (MCP server vecnet-p))") {
+			t.Fatalf("context=%q", ctx)
+		}
+	})
+}
+
+// The line under the messages can grow with a later page. What is written still
+// fits in one atomic write.
+func TestHookOutputFitsWhateverALaterPageAdds(t *testing.T) {
+	var h *pagingHub
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) { h.serve(w, r) })
+	run := func(n int) (size, shown int) {
+		// Three messages of a fixed size and one of n characters end the first page.
+		h = (&pagingHub{}).receipts(28).deliveries(3, strings.Repeat(`"`, 180)).deliveries(1, strings.Repeat("x", n)).deliveries(200, strings.Repeat(`"`, 300))
+		seedState(t, path, hookState{PollCursor: "e1.0"})
+		a := &app{ctx: t.Context(), stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return env[k] }, inHook: true}
+		a.hookRun([]string{"--event", "user-prompt"}, hookNow, hookAfterPoll, func(data []byte) error {
+			size, shown = len(data), strings.Count(string(data), "delivery=dly_")
+			return nil
+		}, hookPipeAtomicBytes)
+		return size, shown
+	}
+	// The longest fourth message that is shown.
+	low, high := 0, hookTextRunes
+	if _, shown := run(low); shown != 4 {
+		t.Fatalf("%d messages shown, want the fixture to hold four", shown)
+	}
+	if _, shown := run(high); shown != 3 {
+		t.Fatalf("%d messages shown, want the fixture to reach the limit", shown)
+	}
+	for low+1 < high {
+		if mid := (low + high) / 2; func() bool { _, shown := run(mid); return shown == 4 }() {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	for n := low - 10; n <= low; n++ {
+		if size, shown := run(n); size > hookPipeAtomicBytes || shown != 4 {
+			t.Errorf("%d characters: %d messages in %d bytes, want 4 within %d", n, shown, size, hookPipeAtomicBytes)
+		}
+	}
 }
