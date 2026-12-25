@@ -234,6 +234,23 @@ test('temp with temporary alias creates a fresh Git repo and empty initial commi
   assert.equal(await f.git('-C', f.repo, 'rev-parse', 'HEAD'), f.head);
 });
 
+for (const workspaceMode of ['worktree', 'temp'] as const) test(`cleanup keeps a ${workspaceMode} workspace while another worktree lies in an ignored directory of it`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), temp = workspaceMode === 'temp';
+  if (temp) f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('outer', { workspaceMode, ...(temp ? { project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}) }), f.hooks);
+  const workspace = String(handle.ref.extra!.workspace), side = join(workspace, '.worktrees', 'side');
+  await writeFile(join(workspace, 'kept.txt'), 'committed\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'agent work');
+  await writeFile(join(temp ? workspace : f.repo, '.git', 'info', 'exclude'), '.worktrees/\n');
+  await f.git('-C', workspace, 'worktree', 'add', '-b', 'side', side);
+  await writeFile(join(side, 'kept.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
+  await handle.settle('requested'); assert.ok(backend.cleanupWorkspace);
+  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: false, reason: 'nested_worktree' });
+  assert.equal(await readFile(join(side, 'kept.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
+  await f.git('-C', workspace, 'worktree', 'remove', '--force', side);
+  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: true });
+  await assert.rejects(stat(workspace), { code: 'ENOENT' });
+});
+
 test('invalid workspace modes and scratch-metadata combinations reject before Git or workspace mutation', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   const choices: [LaunchSpec['workspaceMode'], boolean][] = [

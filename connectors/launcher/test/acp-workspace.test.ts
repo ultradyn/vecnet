@@ -170,6 +170,19 @@ for (const [name, reason, change] of [
   });
 }
 
+test('cleanupWorkspace keeps a worktree while another one lies in an ignored directory of it', async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_outer', 'worktree'), path = join(f.root, 'job_outer'), side = join(path, '.worktrees', 'side');
+  await h.settle('requested');
+  await writeFile(join(f.repo, '.git', 'info', 'exclude'), '.worktrees/\n'); await f.git(path, 'worktree', 'add', '-b', 'side', side);
+  await writeFile(join(side, 'tracked.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
+  assert.equal(await f.git(path, 'status', '--porcelain'), '');
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'nested_worktree' });
+  assert.equal(await readFile(join(side, 'tracked.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
+  await f.git(f.repo, 'worktree', 'remove', '--force', side);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
+  assert.equal(await f.there('job_outer'), false);
+});
+
 test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {
   const f = await cleanupLab(t);
   const project = await f.launch('job_root', 'project-root'), tree = await f.launch('job_tree', 'worktree'), full = await f.launch('job_full', 'temp'), empty = await f.launch('job_empty', 'temp');

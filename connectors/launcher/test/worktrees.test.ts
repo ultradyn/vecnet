@@ -1,0 +1,52 @@
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { hasNestedWorktree } from '../src/worktrees.ts';
+import { removeTree, symlink } from './fixtures/platform.ts';
+
+// A repository with one job worktree, and the function that a backend would pass.
+async function lab(t: TestContext) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'vecnet-worktrees-'))); t.after(() => removeTree(dir));
+  const repo = join(dir, 'repo'), job = join(dir, 'jobs', 'job_one');
+  const git = (args: string[]) => new Promise<string>((resolve, reject) => {
+    execFile('git', args, { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+  });
+  await git(['init', '-b', 'master', repo]);
+  await git(['-C', repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture']);
+  await git(['-C', repo, 'worktree', 'add', '-b', 'launch/job_one', job]);
+  const add = (path: string, branch: string) => git(['-C', repo, 'worktree', 'add', '-b', branch, path]);
+  return { dir, repo, job, git, add };
+}
+
+test('only another worktree below the workspace counts as nested', async t => {
+  const f = await lab(t);
+  await f.add(join(f.dir, 'jobs', 'job_one-side'), 'beside'); await f.add(join(f.dir, 'jobs', '..job'), 'dots');
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
+  await f.add(join(f.job, '..side'), 'below');
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), true);
+  assert.equal(await hasNestedWorktree(f.git, f.job, f.job), true, 'any worktree of the repository can answer');
+  assert.equal(await hasNestedWorktree(f.git, f.repo, join(f.dir, 'jobs', 'job_one-side')), false);
+});
+
+test('a nested worktree that Git knows by a path through a link counts, and one whose directory is gone does not', async t => {
+  const f = await lab(t), outside = join(f.dir, 'outside'), inside = join(f.job, 'moved');
+  await f.add(join(outside, 'side'), 'side');
+  await rename(outside, inside); await symlink(inside, outside);
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), true);
+  await rm(inside, { recursive: true });
+  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes('side'));
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
+});
+
+test('Git without "worktree list -z" is asked again without it, and a list that cannot be read is an error', async t => {
+  const f = await lab(t), old = (args: string[]) => args.includes('-z') ? Promise.reject(new Error('usage')) : f.git(args);
+  assert.equal(await hasNestedWorktree(old, f.repo, f.job), false);
+  await f.add(join(f.job, 'side'), 'side');
+  assert.equal(await hasNestedWorktree(old, f.repo, f.job), true);
+  await assert.rejects(hasNestedWorktree(f.git, join(f.dir, 'missing'), f.job));
+  await assert.rejects(hasNestedWorktree(() => Promise.reject(new Error('timed out')), f.repo, f.job), /timed out/);
+});

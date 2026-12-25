@@ -88,7 +88,7 @@ ACP stdio sessions remain attached to the launcher process. Hub reconnect preser
 
 Each ACP job works in its own directory `<workspace_root>/<job id>`. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago:
 
-- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree. Everything else stays: uncommitted or untracked files, another branch, a locked worktree, submodules.
+- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone in an ignored directory. Everything else stays: uncommitted or untracked files, another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it.
 - A temporary directory is removed only when it is empty. One with files stays, and the launcher's log names it once (`temporary workspace is not empty and stays`).
 - An existing project root is never touched.
 - The workspace of a session that was open when the launcher stopped stays too, because the launcher cannot prove that its agent has ended.
@@ -199,7 +199,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `limits.max_sessions` / `max_open_sessions` | 6 / 24 | Running (unparked) and open sessions on this launcher |
 | `limits.max_idle_wrapup_ms` | 8h | Largest `input.idle.wrapup_after` a requester may ask for |
 | `limits.max_session_lifetime_ms` | 72h | Hard bound on a session, whatever `expires_at` says |
-| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if clean and its branch exists; for ACP see [Workspaces of finished ACP jobs](#workspaces-of-finished-acp-jobs)) |
+| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if it is clean, its branch exists and no other worktree of the repository lies inside it; for ACP see [Workspaces of finished ACP jobs](#workspaces-of-finished-acp-jobs)) |
 | `policies.default` | backends `t3`, `paseo`; every mode; **no projects**; 3 running, 12 open, 30 launches/hour | The ceiling for every requester without its own entry |
 | `policies.<peer_…\|prn_…>` | inherits `default` per field | A ceiling for one peer, or for every peer a principal created (keyed on the hub-set `created_by`) |
 | `approvals.parent_expires_ms` | 15m | How long the requester has to answer a permission prompt |

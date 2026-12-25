@@ -1,7 +1,7 @@
 import { mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { userHome } from '../../backend.ts';
+import { hasNestedWorktree, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -81,6 +81,7 @@ export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: P
     await git(ctx, ['-C', ws.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + ws.branch]);
     // Both options override Git configuration that hides files; "worktree remove" checks again, but follows that configuration.
     if (await git(ctx, ['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
+    if (await hasNestedWorktree(args => git(ctx, args), ws.repo, ws.path)) return kept('nested_worktree');
     await git(ctx, ['-C', ws.repo, 'worktree', 'remove', '--', ws.path]);
     return { removed: true };
   } catch { return kept('workspace_unverifiable'); }

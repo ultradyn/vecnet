@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
-import { definePlugin, localPlatform } from '../../backend.ts';
+import { definePlugin, hasNestedWorktree, localPlatform } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -144,6 +144,7 @@ class PaseoBackend implements Backend {
         const lines = record.split('\n');
         if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
+      if (await hasNestedWorktree(args => this.bridge.git(args), ws, ws)) return { removed: false, reason: 'nested_worktree' };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
       await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);
       return { removed: true };
