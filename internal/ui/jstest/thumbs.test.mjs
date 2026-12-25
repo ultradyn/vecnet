@@ -603,11 +603,12 @@ test('a large image has the time a slow line needs, and drawing it does not coun
 });
 
 // slowLine is a hub whose images are all of one size, on a line that the fetches
-// under way share. second() is what it carries in one, at rate KiB.
-function slowLine(size, rate) {
+// under way share. second() is what it carries in one, at rate KiB. It ends a
+// download that is not done after cutAfter seconds.
+function slowLine(size, rate, cutAfter = Infinity) {
   const live = new Set(), api = { calls: 0 };
   api.blob = (s, id, { signal }) => new Promise((resolve, reject) => {
-    const f = { left: size, resolve };
+    const f = { left: size, resolve, reject, age: 0 };
     api.calls++;
     live.add(f);
     signal.addEventListener('abort', () => { live.delete(f); reject(lost(0)); });
@@ -615,6 +616,7 @@ function slowLine(size, rate) {
   api.second = () => {
     const share = rate * 1024 / live.size;
     for (const f of [...live]) if ((f.left -= share) <= 0) { live.delete(f); f.resolve(new Blob(['png'], { type: 'image/png' })); }
+    for (const f of [...live]) if (++f.age >= cutAfter) { live.delete(f); f.reject(lost(0)); }
   };
   return api;
 }
@@ -634,6 +636,25 @@ for (const [rate, fetches] of [[32, 4], [16, 8], [8, 12]]) {
       await settle();
     }
     assert.equal(missing(), 0, 'images still missing after 30 minutes');
+    assert.equal(api.calls, fetches);
+  });
+}
+
+// The hub ends every download after 10 minutes.
+for (const [rate, shown, fetches] of [[48, 4, 8], [12, 0, 8]]) {
+  test('four images of 10 MiB on a line of ' + rate + ' KiB/s: ' + shown + ' arrive, in ' + fetches + ' fetches', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const api = slowLine(THUMB_MAX, rate, 600), near = ['a', 'b', 'c', 'd'].map(c => [att(c, { size: THUMB_MAX })]);
+    const cache = createThumbCache({ api, URL: fakeURL(), shrink: async () => small() });
+    made.push(cache);
+    cache.request(near);
+    for (let s = 0; s < 7200; s++) {
+      api.second();
+      await settle();
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.deepEqual(near.map(([a]) => cache.state(a).state), Array(4).fill(shown ? 'ok' : 'chip'));
     assert.equal(api.calls, fetches);
   });
 }

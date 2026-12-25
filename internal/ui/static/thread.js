@@ -356,13 +356,13 @@ export function mount(root, ctx) {
     }
   }
 
-  // keptReply is what stays of a reply without its box. One that may have landed
-  // keeps its key, target and priority, so sending it again unchanged is the
-  // same send. Without its files it is another reply, and its banner says so
-  // (once: lost) until it is sent.
+  // keptReply is what stays of a reply without its box. One that failed keeps its
+  // target and priority, and one that may have landed its key as well, so sending
+  // it again unchanged is the same send. Without its files it is another reply,
+  // and its banner says so (once: lost) until it is sent.
   function keptReply({ text, files, replyTo, prio, prioManual }, pending, banner) {
     if (files.length) return { text, banner: banner && !banner.lost ? { ...banner, text: sentence(banner.text) + FILES_GONE, lost: true } : banner };
-    return { text, banner, ...(pending && { pending, replyTo, prio, prioManual }) };
+    return { text, banner, pending, ...((pending || banner) && { sent: { replyTo, prio, prioManual } }) };
   }
 
   // failedLate: the view closed, or other text took the box, while this reply was
@@ -375,10 +375,10 @@ export function mount(root, ctx) {
     takeFailed();
   }
 
-  function restore({ text, banner = null, pending = null, replyTo, prio, prioManual }) {
+  function restore({ text, banner = null, pending = null, sent }) {
     const ta = comp.querySelector('textarea');
     ta.value = text;
-    Object.assign(S, { banner, pending }, pending && { replyTo, prio, prioManual });
+    Object.assign(S, { banner, pending }, sent);
     syncPriority(); counter(ta); gate();
   }
 

@@ -187,6 +187,9 @@ test('an answer that will not change is not asked for again', async t => {
   t.mock.timers.tick(600000);
   await settle();
   for (const c of ['a', 'b', 'c', 'd']) assert.equal(cache.state('p', sha(c)).state, 'failed', c);
+  // Asking is what has one fetched again, when its timer runs out.
+  t.mock.timers.tick(600000);
+  await settle();
   assert.equal(api.calls.length, 4);
 });
 

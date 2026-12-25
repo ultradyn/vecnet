@@ -1190,6 +1190,31 @@ for (const [what, err] of [['a lost answer', refused(0, 'network')], ['a refusal
   });
 }
 
+for (const [way, late] of [['after leaving', first => first.leave()], ['under other text', first => first.write('Newer.')]]) {
+  for (const [what, err] of [['a lost answer', refused(0, 'network')], ['a refusal', refused(422, 'recipient_disabled')]]) {
+    test('a reply that fails ' + way + ' with ' + what + ' comes back with its own target and priority', async t => {
+      const { v, sends, first, open, settle } = await replies(t);
+      v.node(1).querySelector('[data-focus="reply"]').click();
+      first.root.querySelector('.seg').querySelectorAll('button').find(b => b.textContent === 'wake_idle').click();
+      first.write('For the first.');
+      first.send();
+      late(first);
+      sends[0].reject(err);
+      await settle();
+      let back = first;
+      if (way === 'after leaving') back = await open();
+      else { back.write(''); back.leave(); back = await open(); }
+      assert.equal(back.text(), 'For the first.');
+      assert.match(back.target(), /body 1/);
+      assert.equal(back.prio(), 'wake_idle');
+      back.send();
+      assert.equal(sends[1].body.in_reply_to, 'msg_1');
+      assert.equal(sends[1].body.priority, 'wake_idle');
+      assert.equal(sends[1].body.idempotency_key === sends[0].body.idempotency_key, err.status === 0);
+    });
+  }
+}
+
 test('a target chosen while a reply is in flight does not take over its unchanged text when it fails', async t => {
   const { v, sends, first, settle } = await replies(t);
   const replyTo = n => v.node(n).querySelector('[data-focus="reply"]').click();
