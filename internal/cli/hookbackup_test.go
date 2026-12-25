@@ -328,6 +328,7 @@ func TestCodexHookRollbackReachesTheFirstBackup(t *testing.T) {
 		{"ten paths, no file before", "", paths, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := hookBackupChain(t, tc.before, tc.installs...)
 			backups := hookBackupsNewestFirst(t, path)
 			if len(backups) != 5 {
@@ -360,7 +361,8 @@ func TestCodexHookRollbackReachesTheFirstBackupAfterAStepBack(t *testing.T) {
 
 // Rolling back must not lose what somebody wrote into the file.
 func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
-	edit := func(path string) string {
+	edit := func(t *testing.T, path string) string {
+		t.Helper()
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -374,12 +376,13 @@ func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
 	const installs = 7 // two of the backups between the first and the newest four go
 	for _, at := range []int{1, 2, 3, installs} {
 		t.Run(fmt.Sprintf("after %d of %d", at, installs), func(t *testing.T) {
+			t.Parallel()
 			path := hookBackupChain(t, hookBackupUserFile)
 			edited := ""
 			for i := 1; i <= installs; i++ {
 				hookBackupInstalls(t, path, i)
 				if i == at {
-					edited = edit(path)
+					edited = edit(t, path)
 				}
 			}
 			if refused := hookBackupRollBack(t, path, hookBackupsNewestFirst(t, path)...); len(refused) == 0 {
@@ -401,6 +404,7 @@ func TestCodexHookRollbackKeepsAnEdit(t *testing.T) {
 func TestCodexHookRollbackReachesTheFirstBackupAfterAnInterruption(t *testing.T) {
 	for _, again := range []bool{false, true} {
 		t.Run(fmt.Sprintf("installed again %v", again), func(t *testing.T) {
+			t.Parallel()
 			path := hookBackupChain(t, hookBackupUserFile, 1, 2, 3, 4, 5)
 			second := hookBackups(t, migrationHome(path))[1]
 			raw, err := os.ReadFile(second)
