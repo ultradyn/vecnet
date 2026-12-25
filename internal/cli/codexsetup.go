@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"time"
 
@@ -185,8 +186,10 @@ type codexConnectorStatus struct {
 		Generation string `json:"generation"`
 		State      string `json:"state"`
 		Liveness   struct {
-			Live   bool   `json:"live"`
-			Reason string `json:"reason"`
+			Live    bool   `json:"live"`
+			Reason  string `json:"reason"`
+			Error   string `json:"error"`
+			RetryAt string `json:"retry_at"`
 		} `json:"liveness"`
 	} `json:"bindings"`
 }
@@ -305,8 +308,11 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		case !row.Liveness.Live:
 			delivery, reason = "unavailable", "connector is not ready or the exact owner is not live"
 			switch row.Liveness.Reason {
-			case "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved":
+			case "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error":
 				reason = "exact owner is not live: " + row.Liveness.Reason
+			}
+			if row.Liveness.Reason == "system_error" {
+				reason += codexFailedTurn(row.Liveness.Error, row.Liveness.RetryAt)
 			}
 		default:
 			delivery, reason = "unavailable", "connector is not ready or the exact owner is not live"
@@ -316,6 +322,20 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		return "unavailable", "conflicting connector status rows"
 	}
 	return delivery, reason
+}
+
+var codexErrorKind = regexp.MustCompile(`^[A-Za-z]{1,64}$`)
+
+// codexFailedTurn says what happens next after the failed turn of a thread.
+func codexFailedTurn(kind, retryAt string) string {
+	text := ""
+	if codexErrorKind.MatchString(kind) {
+		text = " (" + kind + ")"
+	}
+	if at, err := time.Parse(time.RFC3339, retryAt); err == nil {
+		return text + "; vecnet tries again at " + at.UTC().Format(time.RFC3339) + " if messages wait"
+	}
+	return text + "; waiting messages stay queued until someone starts a turn in the thread"
 }
 
 // Enforce private regular files as well as the binding reader's inode-owner
