@@ -1,5 +1,5 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. ACP workspace, ACP backend and worktrees files, 2026-12-25: estimates, not measured on a runner. Local whole-file runs, and for Windows the times of the one older test with a real Git in run 51782746122 (0.08 s on Linux, 0.9 s on Windows ARM).",
   "profiles": {
     "linux": {
       "connectors/hub-client/test/client.test.ts": {
@@ -9,10 +9,13 @@
         "seconds": 0.503
       },
       "connectors/launcher/test/acp-backend.test.ts": {
-        "seconds": 2.872
+        "seconds": 5
+      },
+      "connectors/launcher/test/worktrees.test.ts": {
+        "seconds": 1.2
       },
       "connectors/launcher/test/acp-workspace.test.ts": {
-        "seconds": 0.572
+        "seconds": 4
       },
       "connectors/launcher/test/boundary.test.ts": {
         "seconds": 0.566
@@ -182,10 +185,13 @@
         "seconds": 0.504
       },
       "connectors/launcher/test/acp-backend.test.ts": {
-        "seconds": 12.73
+        "seconds": 16
+      },
+      "connectors/launcher/test/worktrees.test.ts": {
+        "seconds": 5
       },
       "connectors/launcher/test/acp-workspace.test.ts": {
-        "seconds": 1.667
+        "seconds": 30
       },
       "connectors/launcher/test/boundary.test.ts": {
         "seconds": 0.579
