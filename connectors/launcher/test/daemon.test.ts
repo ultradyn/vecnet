@@ -231,6 +231,22 @@ for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'h
   });
 }
 
+test('a reply over the hub\'s daily quota for long text holds its own job only; the other job\'s reply and receipt go out', async t => {
+  const h = await harness(t);
+  const held = await launched(h), other = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  h.hub.failNext('/v1/messages', 429, { error: { code: 'upload_quota_exceeded', message: 'quota', details: { field: 'content.text', retry_after_seconds: 1200 } } }, { 'Retry-After': '1200' });
+  h.backend.finishTurn(held.jobId, 'long reply');
+  await until(() => h.log.entries.some(e => e.msg === 'outbox rate limited'), 'the refusal');
+  h.backend.finishTurn(other.jobId, 'short reply');
+  await until(() => h.receipts().some(r => r.delivery_id === other.d.delivery_id), 'the other job\'s receipt'); await settle();
+  assert.deepEqual(h.replies().map(r => r.content.text), ['long reply', 'short reply']);
+  assert.equal(h.receipts().some(r => r.delivery_id === held.d.delivery_id), false, 'the receipt stays behind its reply');
+  h.clock.advance(1_200_000);
+  await until(() => h.receipts().some(r => r.delivery_id === held.d.delivery_id), 'the held job\'s receipt');
+  assert.deepEqual(h.replies(held.thread).map(r => r.content.text), ['long reply', 'long reply']);
+});
+
 const MARGIN = 5 * 60_000, DAY = 86_400_000;
 /** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
 async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000) { h.clock.advance(ms); await settle(20); }
@@ -238,6 +254,8 @@ async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000) { h.clo
 test('jobs that cannot be reattached end as outcome_unknown before their deadline and free their slots; a late session is still settled', async t => {
   const h = await harness(t);
   const jobs = [await launched(h), await launched(h), await launched(h)];
+  // A status not yet acknowledged would be sent again after the crash.
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
   const reattach = h.backend.reattach.bind(h.backend);
   h.backend.reattach = async () => { throw new Error('fake backend unreachable'); };
   await h.restart();

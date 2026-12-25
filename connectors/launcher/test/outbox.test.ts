@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { delivery, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import type { HubApi } from '../../hub-client/src/ports.ts';
 import type { SendRequest } from '../../hub-client/src/wire.ts';
@@ -193,4 +193,106 @@ test('outbox: a 403, a 404 and another 410 are about the message: the row fails 
     assert.deepEqual(calls, ['first', 'second']); assert.deepEqual(rejected, [`first ${code}`]); assert.deepEqual(l.pendingOutbox(10, 0), []);
     assert.deepEqual(log.entries, [{ level: 'warn', msg: 'outbox rejected', meta: { status, code, key: 'first', tag: 'job_one' } }]);
   }
+});
+
+/** A hub that answers 429 to the keys in `limits`, once for each entry, and takes everything else. */
+function limitingHub(limits: Record<string, HubError[]>) {
+  const calls: string[] = [];
+  const answer = (key: string) => { calls.push(key); const err = limits[key]?.shift(); if (err) throw err; };
+  return { calls, async send(req: SendRequest) { answer(req.idempotency_key); return response(); }, async receipt(req: { delivery_id: string }) { answer(req.delivery_id); } };
+}
+const inThread = (key: string, thread: string): SendRequest => ({ ...request(key), thread_id: thread });
+function admitted(l: ReturnType<typeof openLedger>, deliveryId: string, threadId: string) {
+  const d = delivery({ delivery_id: deliveryId });
+  l.admit({ deliveryId, cursor: 'e1.1', threadId, messageId: d.message.message_id, sender: d.message.sender, delivery: d, receivedAt: 0 });
+}
+
+for (const [name, details, wait] of [['quota for its long text', { field: 'content.text' }, 3_600_000], ['named thread', { thread_id: 'thr_a' }, 5000], ['named recipient', { recipient: 'peer_a' }, 5000]] as const) {
+  test(`outbox: a 429 about one post (${name}) holds only its thread, receipts included, in order and across a restart`, async t => {
+    const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+    admitted(l, 'dly_a', 'thr_a'); admitted(l, 'dly_b', 'thr_b');
+    const hub = limitingHub({ a1: [new HubError(429, 'limited', details, wait)] });
+    let o = createOutbox({ledger: l, clock, log, hub});
+    o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('receipt', 'ra', {delivery_id: 'dly_a', state: 'processed'}, 'job_a');
+    o.enqueue('send', 'b1', inThread('b1', 'thr_b'), 'job_b'); o.enqueue('receipt', 'rb', {delivery_id: 'dly_b', state: 'processed'}, 'ingress');
+    o.enqueue('send', 'a2', inThread('a2', 'thr_a'), 'job_a');
+    let stop = new AbortController(), running = o.run(stop.signal); await flush();
+    assert.deepEqual(hub.calls, ['a1', 'b1', 'dly_b']);
+    assert.deepEqual(log.entries, [{ level: 'warn', msg: 'outbox rate limited', meta: { code: 'limited', holds: 'thread', wait_ms: wait, key: 'a1', tag: 'job_a' } }]);
+    o.enqueue('send', 'b2', inThread('b2', 'thr_b'), 'job_b'); await flush();
+    assert.deepEqual(hub.calls.slice(3), ['b2']);
+    stop.abort(); await running;
+    o = createOutbox({ledger: l, clock, log, hub}); stop = new AbortController(); running = o.run(stop.signal);
+    clock.advance(wait - 1); o.kick(); await flush(); assert.equal(hub.calls.length, 4);
+    clock.advance(1); await flush(); assert.deepEqual(hub.calls.slice(4), ['a1', 'dly_a', 'a2']);
+    assert.deepEqual(l.pendingOutbox(10, clock.now()), []); stop.abort(); await running;
+  });
+}
+
+test('outbox: a refused receipt from the ingress names the job of its thread', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  l.createJob(jobRow()); admitted(l, 'dly_one', 'thr_job_one');
+  const o = createOutbox({ledger: l, clock, log, hub: {async send() { return response(); }, async receipt() { throw new HubError(403, 'not_recipient'); }}});
+  o.enqueue('receipt', 'vl.rc.dly_one.processed', {delivery_id: 'dly_one', state: 'processed'}, 'ingress');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush(); stop.abort(); await running;
+  assert.deepEqual(log.entries, [{ level: 'warn', msg: 'outbox rejected', meta: { status: 403, code: 'not_recipient', key: 'vl.rc.dly_one.processed', tag: 'ingress', jobId: 'job_one' } }]);
+});
+
+test('outbox: a 429 between two 401 answers does not end the outage in the log', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  const answers = [new HubError(401, 'unauthenticated'), new HubError(429, 'client_rate_limited', { retry_after_seconds: 5 }, 5000), new HubError(401, 'unauthenticated')];
+  let calls = 0;
+  const o = createOutbox({ledger: l, clock, log, hub: {async send() { calls++; const err = answers.shift(); if (err) throw err; return response(); }, async receipt() {}}});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  for (let n = 0; n < 3; n++) { clock.advance(60_000); await flush(); }
+  assert.equal(calls, 4); assert.deepEqual(l.pendingOutbox(10, clock.now()), []);
+  assert.deepEqual(log.entries.map(e => e.msg), ['outbox blocked', 'outbox rate limited']);
+  stop.abort(); await running;
+});
+
+test('outbox: the hourly limit on new threads holds posts that open a thread, and no other', async t => {
+  const clock = fakeClock(100), l = openLedger(':memory:', clock); t.after(() => l.close());
+  const hub = limitingHub({ open1: [new HubError(429, 'rate_limited', { limit: 'threads_per_hour', max: 20, retry_after_seconds: 1800 }, 1_800_000)] });
+  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub});
+  o.enqueue('send', 'open1', request('open1'), 'job_a'); o.enqueue('send', 'open2', request('open2'), 'job_b'); o.enqueue('send', 'reply', inThread('reply', 'thr_a'), 'job_a');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  assert.deepEqual(hub.calls, ['open1', 'reply'], 'the second opener is not tried against a spent limit');
+  clock.advance(1_800_000); await flush(); assert.deepEqual(hub.calls.slice(2), ['open1', 'open2']);
+  stop.abort(); await running;
+});
+
+test('outbox: a limit on the credential holds every post until it ends', async t => {
+  const clock = fakeClock(100), l = openLedger(':memory:', clock), log = memoryLog(); t.after(() => l.close());
+  admitted(l, 'dly_b', 'thr_b');
+  const hub = limitingHub({ a1: [new HubError(429, 'rate_limited', { limit: 'sends_per_min', max: 60, retry_after_seconds: 20 }, 20_000)] });
+  const o = createOutbox({ledger: l, clock, log, hub});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('send', 'b1', inThread('b1', 'thr_b'), 'job_b'); o.enqueue('receipt', 'rb', {delivery_id: 'dly_b', state: 'processed'}, 'job_b');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  clock.advance(19_999); o.kick(); await flush(); assert.deepEqual(hub.calls, ['a1']);
+  assert.equal(log.entries[0].meta!.holds, 'everything');
+  clock.advance(1); await flush(); assert.deepEqual(hub.calls, ['a1', 'a1', 'b1', 'dly_b']);
+  stop.abort(); await running;
+});
+
+test('outbox: a 429 without Retry-After is asked again after 1, 2, 4 seconds and so on, at most a minute apart', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock); t.after(() => l.close());
+  const at: number[] = [];
+  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send() { at.push(clock.now()); throw new HubError(429, 'rate_limited'); }, async receipt() {}}});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  while (at.length < 9) { clock.advance(1000); await flush(); }
+  assert.deepEqual(at.slice(1).map((n, i) => n - at[i]), [1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]);
+  stop.abort(); await running;
+});
+
+test('outbox: an unreachable hub still holds every thread, so nothing is asked twice at once', async t => {
+  const clock = fakeClock(), l = openLedger(':memory:', clock); t.after(() => l.close());
+  const calls: string[] = []; let down = true;
+  const o = createOutbox({ledger: l, clock, log: memoryLog(), hub: {async send(req) { calls.push(req.idempotency_key); if (down) throw new HubError(503, 'unavailable', {}, 90_000); return response(); }, async receipt() {}}});
+  o.enqueue('send', 'a1', inThread('a1', 'thr_a'), 'job_a'); o.enqueue('send', 'b1', inThread('b1', 'thr_b'), 'job_b');
+  const stop = new AbortController(), running = o.run(stop.signal); await flush();
+  clock.advance(89_999); await flush(); assert.deepEqual(calls, ['a1']);
+  down = false; clock.advance(1); await flush(); assert.deepEqual(calls, ['a1', 'a1', 'b1']);
+  stop.abort(); await running;
 });

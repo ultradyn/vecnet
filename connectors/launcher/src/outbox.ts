@@ -18,15 +18,28 @@ export function connectionRefused(err: HubError): boolean {
   return err.status === 401 || (err.status === 410 && err.code === 'hub_moved');
 }
 
+/**
+ * Whether a 429 is about this post and not about the credential: it names the
+ * post's thread, recipient or text, or it is the hourly limit on new threads,
+ * which refuses only a post that opens one (PROTOCOL 16.2).
+ */
+function limitsOnlyThisPost(row: OutboxRow, err: HubError): boolean {
+  const d = err.details;
+  if (typeof d.thread_id === 'string' || typeof d.recipient === 'string' || d.field === 'content.text') return true;
+  return d.limit === 'threads_per_hour' && row.kind === 'send' && (row.payload as SendRequest).thread_id === undefined;
+}
+
 export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 'receipt'>; clock: Clock; log: Log }): Outbox {
   const { ledger, hub, clock, log } = deps;
   const sent: Array<(row: OutboxRow, res: unknown) => void> = [];
   const rejected: Array<(row: OutboxRow, err: HubError) => void> = [];
   let running: Promise<void> | undefined;
   let wake: (() => void) | undefined;
-  // While the hub refuses the connection, nothing is sent before blockedUntil.
-  // Not stored: a restart with a corrected credential sends at once.
+  // While the hub takes nothing from this credential, or cannot be reached,
+  // nothing is sent before blockedUntil. It is not stored, so a restart with a
+  // corrected credential sends at once.
   let blocked = false, blockedUntil = 0;
+  const limited = new Set<number>(); // Rows whose 429 is already logged.
   function kick() { wake?.(); }
   function wait(ms: number | undefined, signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -71,18 +84,59 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
     });
     return true;
   }
+  // Rows of one thread go out in order; so do all posts that open a thread.
+  function threadOf(row: OutboxRow): string {
+    if (row.kind === 'send') return (row.payload as SendRequest).thread_id ?? '';
+    const { delivery_id: id } = row.payload as ReceiptBody;
+    return ledger.deliveryThread(id) ?? id;
+  }
+  /** The oldest row that may go now, else when the next one may. A deferred row holds the later rows of its thread. */
+  function next(): { row?: OutboxRow; dueAt?: number } {
+    for (let limit = 1; ; limit *= 4) {
+      const rows = ledger.pendingOutbox(limit, Number.MAX_SAFE_INTEGER), held = new Set<string>();
+      let dueAt: number | undefined;
+      for (const row of rows) {
+        const thread = threadOf(row);
+        if (held.has(thread)) continue;
+        if (row.notBefore <= clock.now()) return { row };
+        held.add(thread); dueAt = Math.min(dueAt ?? Infinity, row.notBefore);
+      }
+      if (rows.length < limit) return { dueAt };
+    }
+  }
+  /** Names a row in the log. A receipt from the ingress has no job in its tag, so its thread gives it. */
+  function named(row: OutboxRow): Record<string, unknown> {
+    const job = row.tag.startsWith('job_') ? undefined : ledger.jobByThread(threadOf(row));
+    return { key: row.key, tag: row.tag, ...(job ? { jobId: job.jobId } : {}) };
+  }
+  function defer(row: OutboxRow, ms: number, everything: boolean): void {
+    const until = clock.now() + ms;
+    ledger.deferOutbox(row.id, until);
+    if (everything) blockedUntil = until;
+  }
+  function rateLimited(row: OutboxRow, err: HubError): void {
+    const everything = !limitsOnlyThisPost(row, err);
+    const ms = err.retryAfterMs === undefined ? Math.min(60_000, 1000 * 2 ** Math.min(row.attempts, 6)) : Math.max(1000, err.retryAfterMs);
+    if (!limited.has(row.id)) {
+      limited.add(row.id);
+      log.warn('outbox rate limited', { code: err.code, holds: everything ? 'everything' : threadOf(row) ? 'thread' : 'new threads', wait_ms: ms, ...named(row) });
+    }
+    defer(row, ms, everything);
+  }
   async function drain(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       if (blockedUntil > clock.now()) { await wait(blockedUntil - clock.now(), signal); continue; }
-      // Read the oldest pending row even if deferred, so a newer ready row cannot overtake it.
-      const row = ledger.pendingOutbox(1, Number.MAX_SAFE_INTEGER)[0];
-      if (!row) { await wait(undefined, signal); continue; }
-      if (row.notBefore > clock.now()) { await wait(row.notBefore - clock.now(), signal); continue; }
-      let result: unknown;
+      const { row, dueAt } = next();
+      if (!row) { await wait(dueAt === undefined ? undefined : dueAt - clock.now(), signal); continue; }
+      let result: unknown, limit: HubError | undefined;
       try {
-        result = await retryHub<unknown>(() => row.kind === 'send'
+        // A 429 leaves the retry loop at once: other threads may still go.
+        result = await retryHub<unknown>(() => (row.kind === 'send'
           ? hub.send(row.payload as SendRequest, signal)
-          : hub.receipt(row.payload as ReceiptBody, signal), { attempts: 8, clock, signal, maxWaitMs: 60_000 });
+          : hub.receipt(row.payload as ReceiptBody, signal)).catch((err: unknown) => {
+            if (!(err instanceof HubError) || err.status !== 429) throw err;
+            limit = err;
+          }), { attempts: 8, clock, signal, maxWaitMs: 60_000 });
       } catch (err) {
         if (signal.aborted) return;
         if (err instanceof HubError) {
@@ -93,15 +147,15 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
           }
           if (err.code === 'stale_sequence' && err.status === 409 && resequence(row, err)) continue;
           if (err.retryable) {
-            ledger.deferOutbox(row.id, clock.now() + Math.max(1000, err.retryAfterMs ?? 1000));
+            defer(row, Math.max(1000, err.retryAfterMs ?? 1000), true);
             continue;
           }
           if (err.status >= 400 && err.status < 500) {
-            blocked = false;
+            blocked = false; limited.delete(row.id);
             ledger.tx(() => {
               ledger.markOutbox(row.id, 'failed');
-              if (err.status === 409 && err.code === 'idempotency_conflict') log.error('outbox key collision', { key: row.key, tag: row.tag });
-              else log.warn('outbox rejected', { status: err.status, code: err.code, key: row.key, tag: row.tag });
+              if (err.status === 409 && err.code === 'idempotency_conflict') log.error('outbox key collision', named(row));
+              else log.warn('outbox rejected', { status: err.status, code: err.code, ...named(row) });
               for (const fn of rejected) fn({ ...row, state: 'failed', attempts: row.attempts + 1 }, err);
             });
             continue;
@@ -109,10 +163,11 @@ export function createOutbox(deps: { ledger: Ledger; hub: Pick<HubApi, 'send' | 
         }
         // Unknown transport failures remain durable; never expose exception messages or request bodies.
         log.warn('outbox retry deferred', { tag: row.tag });
-        ledger.deferOutbox(row.id, clock.now() + 60_000);
+        defer(row, 60_000, true);
         continue;
       }
-      blocked = false;
+      if (limit) { rateLimited(row, limit); continue; }
+      blocked = false; limited.delete(row.id);
       ledger.tx(() => {
         ledger.markOutbox(row.id, 'sent', result);
         for (const fn of sent) fn({ ...row, state: 'sent', result, attempts: row.attempts + 1 }, result);
