@@ -58,6 +58,11 @@ export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type:
   };
 }
 
+// How long an input may stay without proof that the agent got it, in time in
+// which the backend answered. A longer gap than the step was sleep, not waiting.
+const UNCONFIRMED_MS = 600_000, UNCONFIRMED_STEP_MS = 60_000;
+const unresolved = (error: unknown): error is Error & { cursor?: string } => error instanceof Error && error.message === 'input_unresolved';
+
 export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const { ledger, outbox, clock, log } = deps;
   const jobId = initial.jobId;
@@ -115,6 +120,29 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       void serial(reconcile).catch(scheduleRecovery);
     });
   }
+  // Kept in memory: after a restart the backend gets the whole time again.
+  const unconfirmed = new Map<string, { waited: number; since?: number }>();
+  /** Counts the time between two answers of a backend that cannot tell whether
+   * an input arrived. True when that has taken too long. */
+  function waitedOut(key: string, error: unknown): boolean {
+    const wait = unconfirmed.get(key) ?? { waited: 0 }, now = clock.now();
+    if (!unresolved(error)) { wait.since = undefined; return false; }
+    if (wait.since !== undefined) wait.waited += Math.min(now - wait.since, UNCONFIRMED_STEP_MS);
+    wait.since = now; unconfirmed.set(key, wait);
+    if (wait.waited < UNCONFIRMED_MS) return false;
+    unconfirmed.delete(key); return true;
+  }
+  /** Inside a transaction: fails inputs that may not have arrived, with one note to the requester. */
+  function failUnconfirmed(key: string, rows: InputRow[], what: string) {
+    const current = job(), id = `vl.nt.${jobId}.unconfirmed.${key}`;
+    outbox.enqueue('send', id, { idempotency_key: id, kind: 'message', thread_id: current.threadId, in_reply_to: current.launchMessageId,
+      recipients: [current.requester], priority: 'wake_idle', content: { text: `${what} may not have reached the agent: the send got no answer, ` +
+        'and for 10 minutes the launcher could not find out what became of it. If it is still needed, send it again.' } }, jobId);
+    for (const row of rows) receipt(row.deliveryId, 'failed', 'unconfirmed');
+    ledger.markInputs(rows.map(r => r.deliveryId), { state: 'failed' });
+    log.warn('session input stayed unconfirmed', { jobId, inputs: rows.length });
+  }
+  const awaitingNow = () => ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '') ? '1' : '0';
   const cap = Math.min(MAX_TURN_INPUT_BYTES, deps.caps.maxInputBytes ?? Infinity);
   // Each continuation must fit its quote prefix plus one four-byte UTF-8 character.
   if (!Number.isSafeInteger(cap) || cap < 6) throw new Error('invalid backend input cap');
@@ -173,8 +201,15 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // A deterministic pre-dispatch refusal is not uncertain backend I/O:
       // retrying the same batch would block the lane forever.
       if (error instanceof Error && error.message === 'input_too_large') { await rejectTooLarge(rows, mode, replay); return; }
+      if (waitedOut(batchId, error)) {
+        ledger.tx(() => { failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`); store.set('awaitingTurn', awaitingNow()); });
+        // After a restart the lane may wait for the turn of this input. None comes.
+        if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
+        return; // reconcile goes on with the next input.
+      }
       scheduleRecovery(); throw error;
     }
+    unconfirmed.delete(batchId);
     sendGeneration++;
     ledger.tx(() => {
       // A steer may race a backend turn boundary. Native starts also need
@@ -195,8 +230,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // rest go back to the buffer. A single input that still does not fit fails
   // with input_too_large, and dispatch continues with the next.
   async function rejectTooLarge(rows: InputRow[], mode: SendMode, replay: boolean) {
-    const kind = job().sessionKind ?? '';
-    const awaiting = ['turn_running', 'waiting_approval', 'starting'].includes(kind) ? '1' : '0';
+    const awaiting = awaitingNow();
     if (rows.length > 1) {
       const first = rows[0];
       ledger.tx(() => {
@@ -414,6 +448,18 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       void wait.then(done);
     });
   }
+  /** Goes on without launch instructions that may not have arrived. */
+  async function skipLaunchPrompt(cursor: string) {
+    if (!handle || stopped || job().state === 'ended') return;
+    const busy = ['turn_running', 'waiting_approval'].includes(handle.state().kind);
+    ledger.tx(() => {
+      failUnconfirmed('launch', ledger.inputs(jobId, ['sent']).filter(r => r.messageId === job().launchMessageId), 'The launch instructions');
+      ledger.updateJob(jobId, { turnCursor: cursor, ...(busy ? {} : { sessionKind: 'idle' as const }) });
+      store.set('awaitingTurn', awaitingNow());
+    });
+    recovering = false;
+    if (!busy) await drive();
+  }
   function startPump() {
     if (!handle || pump || stopped || job().state === 'ended') return;
     streamRetry?.cancel(); streamRetry = undefined;
@@ -431,8 +477,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         }
         if (signal.aborted) break;
       }
-    })().catch(() => {
-      if (!signal.aborted) { failed = true; log.warn('session turn stream failed; retrying', { jobId }); }
+    })().catch(async error => {
+      if (signal.aborted) return;
+      failed = true; log.warn('session turn stream failed; retrying', { jobId });
+      if (waitedOut('launch', error) && unresolved(error) && error.cursor) await serial(() => skipLaunchPrompt(error.cursor!)).catch(() => {});
     }).finally(() => {
       pump = undefined;
       if (signal.aborted || stopped || job().state === 'ended') return;

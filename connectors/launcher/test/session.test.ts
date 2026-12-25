@@ -771,6 +771,46 @@ test('a backend input_too_large refusal fails just that input, splits its batch 
   const next=s.message('later');await s.lane.handleMessage(next);
   assert.deepEqual(s.sends.at(-1)!.input.items.map(i=>i.deliveryId),[next.delivery_id]);
 });
+/** A lane whose first send is lost. `answer` is what the backend says each time the lane asks about it. */
+async function lostSend(t: TestContext) {
+  const s=await setup(t),send=s.handle.send.bind(s.handle),state={answer:'input_unresolved',asked:0};
+  s.handle.send=async(input,mode)=>{ if(!input.items.some(i=>i.text.includes('LOST'))) return send(input,mode); if(state.asked++) throw new Error(state.answer); throw new Error('connection_closed'); };
+  const lost=s.message('LOST'),later=s.message('later');
+  await assert.rejects(s.lane.handleMessage(lost));assert.equal(await s.lane.handleMessage(later),'buffered');
+  return {...s,state,lost,later,notes:()=>s.replies().filter(r=>r.idempotency_key.includes('.unconfirmed.')),
+    async pass(ms:number){for(let left=ms;left>0;left-=5000){s.clock.advance(Math.min(left,5000));await tick();}}};
+}
+test('an input that stays unconfirmed for 10 minutes fails with one note, and later input moves on',async t=>{
+  const s=await lostSend(t);await s.pass(9.5*60_000);
+  assert.equal(s.notes().length,0);assert.equal(s.receipts().length,0);assert.equal(s.sends.length,0);
+  await s.pass(90_000);
+  const [note]=s.notes();assert.ok(note);assert.deepEqual(note.recipients,['req']);assert.equal(note.in_reply_to,'msg_launch');
+  assert.ok(note.content.text.includes(s.lost.message.message_id));assert.match(note.content.text,/may not have reached the agent/);
+  assert.deepEqual(s.receipts(),[{delivery_id:s.lost.delivery_id,state:'failed',note:'unconfirmed'}]);
+  assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[s.later.delivery_id]]);
+  const asked=s.state.asked;await s.pass(120_000);assert.equal(s.state.asked,asked);assert.equal(s.notes().length,1);
+});
+test('time in which the backend could not be reached, and time before a restart, does not count toward the 10 minutes',async t=>{
+  const s=await lostSend(t);await s.pass(8*60_000);
+  s.state.answer='unreachable';await s.pass(60*60_000);s.state.answer='input_unresolved';await s.pass(60_000);assert.equal(s.notes().length,0);
+  await s.lane.stop();
+  const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());next.attach(s.handle);await tick();
+  await s.pass(9*60_000);assert.equal(s.notes().length,0);assert.equal(s.receipts().length,0);
+  await s.pass(2*60_000);assert.equal(s.notes().length,1);assert.equal(s.sends.length,1);
+});
+test('launch instructions that stay unconfirmed for 10 minutes fail with one note, and the session goes on without them',async t=>{
+  const s=await setup(t,{attach:false}),turns=s.handle.turns.bind(s.handle),from:Array<string|undefined>=[];
+  s.ledger.addInput({deliveryId:'dly_launch',jobId:s.job.jobId,messageId:'msg_launch',sender:'req',text:'',priority:'wake',createdAt:100});
+  s.ledger.markInputs(['dly_launch'],{state:'sent',mode:'start',turnSeq:0});s.ledger.updateJob(s.job.jobId,{sessionKind:'turn_running'});
+  s.handle.turns=(after,signal)=>{from.push(after?.value);if(after?.value!=='without') return (async function*(){throw Object.assign(new Error('input_unresolved'),{cursor:'without'});})();return turns({value:'0'},signal);};
+  s.lane.attach(s.handle);await tick();const later=s.message('later');assert.equal(await s.lane.handleMessage(later),'buffered');
+  const pass=async(ms:number)=>{for(let left=ms;left>0;left-=5000){s.clock.advance(5000);await tick();}};
+  await pass(9.5*60_000);assert.equal(s.receipts().length,0);await pass(90_000);
+  const notes=s.replies().filter(r=>r.idempotency_key.includes('.unconfirmed.'));assert.equal(notes.length,1);assert.match(notes[0].content.text,/launch instructions may not have reached the agent/);
+  assert.deepEqual(s.receipts(),[{delivery_id:'dly_launch',state:'failed',note:'unconfirmed'}]);
+  assert.equal(from.at(-1),'without');assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[later.delivery_id]]);
+  await s.emit(finished());assert.ok(s.receipts().some(r=>r.delivery_id===later.delivery_id&&r.state==='processed'));
+});
 test('a transient interrupt failure during a requester cancel retries on the Clock until the job is cancelled',async t=>{
   const s=await setup(t);
   let failures=2;const interrupt=s.handle.interrupt.bind(s.handle);

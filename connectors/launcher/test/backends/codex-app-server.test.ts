@@ -553,18 +553,36 @@ test('accepted initial turn with a lost response is reconciled from its receipt 
   assert.equal(f.owned().initialSending, false);
 });
 
-test('missing initial receipt refuses another send even across repeated restarts', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+test('launch instructions that Codex never took are sent once more after a restart', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   f.daemon.failNext('turn/start', 'drop');
   await assert.rejects(backend.launch(f.spec(), f.hooks), error => error instanceof CodexRpcError && error.ambiguous);
+  const thread = [...f.daemon.threads.values()][0];
   for (let i = 0; i < 2; i++) {
     const restarted = await f.create(), ref = await restarted.findByTag(f.spec().tag); assert.ok(ref);
     const attached = await restarted.reattach(ref, f.hooks); assert.notEqual(attached.found, 'none');
     if (attached.found === 'none') throw new Error('missing thread');
-    await assert.rejects(attached.handle.turns()[Symbol.asyncIterator]().next(), /initial input receipt unresolved/);
+    const rows = take(attached.handle, 1);
+    await until(() => thread.turns.length === 1, 'the prompt'); if (!i) f.daemon.complete(thread.turns[0].id, [final('started')]);
+    assert.deepEqual(texts(await rows), ['started']);
     f.daemon.disconnect();
   }
-  assert.equal(f.methods('turn/start').length, 1); assert.equal(f.owned().initialSending, true);
+  assert.equal(f.methods('turn/start').length, 2); assert.equal(thread.turns.length, 1); assert.equal(f.owned().initialSending, false);
+});
+
+test('a session goes on without launch instructions that stay unconfirmed, and never sends them later', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create();
+  f.daemon.failNext('turn/start', 'drop'); await assert.rejects(backend.launch(f.spec(), f.hooks));
+  const thread = [...f.daemon.threads.values()][0]; thread.status = { type: 'active', activeFlags: [] };
+  const ref = await backend.findByTag(f.spec().tag); assert.ok(ref);
+  const attached = await backend.reattach(ref, f.hooks); if (attached.found === 'none') throw new Error('missing thread');
+  let cursor = '';
+  await assert.rejects(attached.handle.turns()[Symbol.asyncIterator]().next(), (error: any) => { cursor = error.cursor; return error.message === 'input_unresolved'; });
+  thread.status = { type: 'idle' }; store(f, ref.id, ['later']);
+  const [row] = await take(attached.handle, 1, { value: cursor }); assert.deepEqual(texts([row]), ['answer later']);
+  const resumed = await f.restart(attached.handle), abort = new AbortController(); f.ctx.sleep = async () => { abort.abort(); };
+  for await (const extra of resumed.handle.turns(row.cursor, abort.signal)) assert.fail(JSON.stringify(extra));
+  assert.equal(f.methods('turn/start').length, 1);
 });
 
 test('restart before initial dispatch resumes saved instructions when turn polling begins', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
@@ -647,9 +665,67 @@ test('definite start rejection clears reservations while ambiguous rejection ret
   const ambiguous = f.methods('turn/start').at(-1)!.params.clientUserMessageId;
   assert.equal(f.store.get('sending:' + ambiguous), handle.ref.id);
   assert.deepEqual(JSON.parse(f.store.get('consumed:' + ambiguous)!), ['ambiguous-no-receipt']);
+  // Codex never took it: another connection finds the thread idle and no trace of the input.
   const resumed = await f.restart(handle), count = f.methods('turn/start').length;
-  await assert.rejects(resumed.handle.send(input(['ambiguous-no-receipt']), 'start'), /receipt unresolved/);
-  assert.equal(f.methods('turn/start').length, count);
+  const again = await resumed.handle.send(input(['ambiguous-no-receipt']), 'start');
+  assert.deepEqual(await resumed.handle.send(input(['ambiguous-no-receipt']), 'start'), again);
+  assert.equal(f.methods('turn/start').length, count + 1);
+  const thread = f.daemon.threads.get(handle.ref.id)!;
+  assert.deepEqual(thread.turns.filter(turn => turn.items.some(item => item.clientId === ambiguous)).map(turn => turn.id), [again.turnId]);
+});
+
+test('a lost input is not sent again on the connection that carried it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+  f.daemon.complete(thread.turns[0].id, [final('initial')]);
+  // No usable reply on a connection that stays open: Codex may still take the input.
+  f.daemon.nextResponse('turn/start', () => ({}));
+  await assert.rejects(handle.send(input(['late']), 'start')); thread.turns.pop(); thread.status = { type: 'idle' };
+  for (let i = 0; i < 2; i++) await assert.rejects(handle.send(input(['late']), 'start'), /^Error: input_unresolved$/);
+  assert.equal(f.methods('turn/start').length, 2); assert.equal(f.daemon.connections(), 1);
+  f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection');
+  assert.ok((await handle.send(input(['late']), 'start')).turnId); assert.equal(f.methods('turn/start').length, 3);
+});
+
+for (const doubt of ['a turn in progress', 'a thread that is not idle', 'a turn that is too large to read', 'an unreadable history'] as const) {
+  test(`a lost input is not sent again while there is ${doubt}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+    f.daemon.complete(thread.turns[0].id, [final('initial')]);
+    f.daemon.failNext('turn/start', 'drop'); await assert.rejects(handle.send(input(['lost']), 'start'));
+    if (doubt === 'a turn in progress') thread.turns.push({ id: 'other', status: 'inProgress', items: [] });
+    if (doubt === 'a thread that is not idle') thread.status = { type: 'active', activeFlags: [] };
+    if (doubt === 'a turn that is too large to read') f.daemon.setTurnSize(thread.turns[0].id, 65 * 1024 * 1024);
+    if (doubt === 'an unreadable history') f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
+    await assert.rejects(handle.send(input(['lost']), 'start'), /^Error: input_unresolved$/); assert.equal(f.methods('turn/start').length, 2);
+    if (doubt === 'a turn in progress') thread.turns.pop();
+    thread.status = { type: 'idle' }; f.daemon.setTurnSize(thread.turns[0].id, 0); f.daemon.setMethodUnavailable('thread/turns/list');
+    assert.ok((await handle.send(input(['lost']), 'start')).turnId); assert.equal(f.methods('turn/start').length, 3);
+  });
+}
+
+test('an input lost with the connection is delivered by the real lane, and the next input follows it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), h = await launchHarness(t, f), handle = await h.backend().launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+  h.deps.ledger.updateJob(h.job().jobId, { state: 'running', sessionRef: handle.ref });
+  f.daemon.complete(thread.turns[0].id, [final('initial')]);
+  const lane = createLane(h.job(), {
+    ledger: h.deps.ledger, outbox: createOutbox({ ledger: h.deps.ledger, clock: f.clock, log: f.log, hub: { async send() { throw new Error('no real hub'); }, async receipt() {} } }),
+    jobs: h.deps.jobs, clock: f.clock, log: f.log, self: 'peer_launcher', caps: await h.backend().capabilities(),
+    dir: { name: id => id, isOperator: () => false, operatorPeerId: () => undefined },
+    hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } },
+    async deliver() { return { pushed: false }; }, onActivity() {}, onEnded() {},
+  });
+  try {
+    lane.attach(handle); await until(() => h.job().turns === 1, 'the first turn');
+    f.daemon.failNext('turn/start', 'drop');
+    const first = threadDelivery(h.job().threadId, h.job().requester, 'first', 'wake'), second = threadDelivery(h.job().threadId, h.job().requester, 'second', 'wake_idle');
+    await assert.rejects(lane.handleMessage(first)); assert.equal(await lane.handleMessage(second), 'buffered');
+    for (let i = 0; i < 2; i++) {
+      await until(() => { f.clock.advance(1000); return thread.turns.length === i + 2; }, `input ${i + 1}`);
+      f.daemon.complete(thread.turns[i + 1].id, [final(`done ${i + 1}`)]);
+    }
+    await until(() => { f.clock.advance(1000); return h.job().turns === 3; }, 'both turns');
+    assert.deepEqual(h.deps.ledger.inputs(h.job().jobId, ['consumed']).map(row => row.deliveryId), [first.delivery_id, second.delivery_id]);
+    assert.equal(f.methods('turn/start').length, 4);
+  } finally { await lane.stop(); }
 });
 
 test('definite initial rejection permits exactly one accepted retry after restart', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
