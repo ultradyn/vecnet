@@ -247,6 +247,86 @@ func (a *app) followFailure(err error) (bool, error) {
 	if !ok {
 		return true, &relocationError{Code: "relocation_unverified", Reason: "hub returned an invalid moving notice"}
 	}
-	_, e = a.follow(a.ctx, name, p, n)
+	if a.sentName == "" { // the command does not use connect
+		a.sentName, a.sentAs = name, p
+	}
+	if a.credentialChanged(name, p) {
+		return true, errCredentialChanged
+	}
+	if _, e = a.follow(a.ctx, name, p, n); e != nil {
+		// Of several commands that meet a move together only one can make it.
+		pause := func(d time.Duration) bool { return sleepCtx(a.ctx, d) }
+		if _, moved, _ := a.movedByOther(name, a.sentAs.Secret, a.sentAs.Hub, a.sentAs.HubPubkey, &n, pause); moved {
+			return true, nil
+		}
+	}
 	return true, e
+}
+
+var errCredentialChanged = &relocationError{Code: "relocation_unverified", Reason: "the profile's credential changed while the command ran; retry the command"}
+
+// credentialChanged reports that p is not the credential the command has used.
+func (a *app) credentialChanged(name string, p Profile) bool {
+	return name != a.sentName || p.Secret != a.sentAs.Secret
+}
+
+// movedByOther reports that another vecnet process made a move of the profile
+// name away from the hub base, and returns the profile as it is now: it names the
+// recorded destination, holds the recorded pin (which is pin, unless that is "")
+// and still has secret. With n, it is the move that n announces, and that pin
+// signed n. An error means that the files could not be read.
+func (a *app) movedByOther(name, secret, base, pin string, n *envelope.HubNotice, pause func(time.Duration) bool) (Profile, bool, error) {
+	from, err := hubid.NormalizeURL(base)
+	if err != nil {
+		return Profile{}, false, nil
+	}
+	for again := true; ; again = false {
+		current, p, r, locked, err := a.readFollowed()
+		if err != nil {
+			return Profile{}, false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
+		}
+		hub, err := hubid.NormalizeURL(p.Hub)
+		if err != nil || hub == from || current != name || p.Secret != secret {
+			return Profile{}, false, nil
+		}
+		if m := r.LastMove; m != nil && m.From == from && m.To == hub && r.Hub == hub &&
+			r.Pubkey != "" && (p.HubPubkey == "" || p.HubPubkey == r.Pubkey) && (pin == "" || pin == r.Pubkey) {
+			return p, n == nil || announcedMove(*n, *m, r.Pubkey), nil
+		}
+		// Without the lock this may be the moment between the two saves of a follow.
+		if locked || !again || !pause(watchMinBackoff) {
+			return Profile{}, false, nil
+		}
+	}
+}
+
+// announcedMove reports that m records the move that n announces, and that pin
+// signed n.
+func announcedMove(n envelope.HubNotice, m moveRecord, pin string) bool {
+	from, e1 := hubid.NormalizeURL(n.Hub)
+	to, e2 := hubid.NormalizeURL(n.NewURL)
+	return e1 == nil && e2 == nil && from == m.From && to == m.To && n.NoticeID == m.NoticeID && hubid.VerifyNotice(pin, n) == nil
+}
+
+// readFollowed reads the profile and its pin record under the pins lock, which
+// follow holds while it writes both. A process that may not take the lock reads
+// them without it.
+func (a *app) readFollowed() (name string, p Profile, r pinRecord, locked bool, err error) {
+	var profErr error
+	err = a.updatePins(func(records map[string]pinRecord) error {
+		_, name, p, profErr = a.profileSelection()
+		r = records[name]
+		return errPinsReadOnly
+	})
+	if errors.Is(err, errPinsReadOnly) {
+		return name, p, r, true, profErr
+	}
+	if heldByOther(err) {
+		return name, p, r, false, err
+	}
+	if _, name, p, err = a.profileSelection(); err != nil {
+		return name, p, r, false, err
+	}
+	records, err := a.savedPins()
+	return name, p, records[name], false, err
 }

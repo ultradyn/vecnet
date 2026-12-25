@@ -1977,9 +1977,15 @@ A profile on an alias of the hub's `public_url` never follows (check 1 below): r
 4. its `issued_at` is later than the last move this profile followed (`LastMove.IssuedAt`), so a replayed notice is refused;
 5. `new_url` serves an identity whose `public_url` equals `new_url`, which signs a fresh client challenge, with a key equal to the pin or endorsed by it one generation back.
 
-Any failure is exit 1 `relocation_unverified` with the reason.
+Any failure is exit 1 `relocation_unverified` with the reason, unless another vecnet process has made the same move meanwhile. Several commands and watches can meet one move together, and only one of them can make it; the others go on at the new hub without following again. A command or a `watch` takes the move over only when, read together under the pins lock:
+- the profile's `hub` equals the notice's `new_url` and its `secret` is the one it used so far;
+- `LastMove` names that notice (`NoticeID`) with the same `From` and `To`;
+- the sidecar record belongs to that hub, its `Pubkey` is set, and neither the profile's `hub_pubkey` nor a pin known before differs from it;
+- the notice's `sig` verifies against that `Pubkey`.
 
-**Config edits.** A follow rewrites `hub` and `hub_pubkey` in every profile whose normalised hub is the old hub and whose effective pin is the verified pin, and no other profile. The edit is line-level: comments, order and unknown keys survive. It refuses multi-line strings, duplicate tables or keys and implicit profile tables, re-decodes the result and compares it with the intended change before an atomic replace, and first writes the original to `config.toml.bak`. It runs under the config and pins locks, and is refused (retry the command) when either changed during verification. The sidecar records `LastMove {From, To, NoticeID, IssuedAt}`. The CLI prints `profile <P> now uses <url> (key <fingerprint> verified)`.
+A `watch` that finds the profile moved when it reconnects has no notice yet and applies the other conditions. A command that runs again after a move is refused (retry the command) when the profile's credential has changed since its first attempt, so that it never acts as another peer.
+
+**Config edits.** A follow rewrites `hub` and `hub_pubkey` in every profile whose normalised hub is the old hub and whose effective pin is the verified pin, and no other profile. The edit is line-level: comments, order and unknown keys survive. It refuses multi-line strings, duplicate tables or keys and implicit profile tables, re-decodes the result and compares it with the intended change before an atomic replace, and first writes the original to `config.toml.bak`. It runs under the config and pins locks, and is refused (retry the command) when either changed during verification other than by the same move. The sidecar records `LastMove {From, To, NoticeID, IssuedAt}`. The CLI prints `profile <P> now uses <url> (key <fingerprint> verified)`.
 
 **Manual commands.** `profile show` prints the profile, hub, pin fingerprint and how it was pinned, and the last move. `profile pin` verifies the hub with no pin and records its key; if a different key was pinned it refuses with `hub_identity_changed` unless `--accept` equals the served fingerprint (an `--accept` that does not match is also `hub_identity_changed`). `profile repoint URL` needs a pin, verifies `URL` as step 5 above, then rewrites `hub`; `--force` skips verification and drops the pin, so the next command pins by first use.
 

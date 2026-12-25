@@ -426,6 +426,7 @@ func TestFollowNoticeOmitsHubURL(t *testing.T) {
 						ctx: context.Background(), stdout: &out, stderr: &errs, json: mode.json,
 						getenv: func(k string) string { return env[k] },
 					},
+					c:    newClient("https://"+redactHost, "secret"),
 					name: "p", profile: Profile{Hub: "https://" + redactHost, HubPubkey: key.Pubkey()},
 					forMonitor: mode.monitor,
 				}

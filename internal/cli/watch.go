@@ -825,65 +825,16 @@ var errPinsReadOnly = errors.New("pins read only")
 var errPinsUnreadable = errors.New("saved hub keys cannot be read")
 
 // adoptFollowed accepts a move another vecnet process already made for this
-// profile (Decision 6 rewrites every profile on the hub): the config names
-// the recorded destination, pins.json records a move from the hub this watch
-// uses (for n, that very notice) with the pin this watch last verified, and
-// the secret is unchanged. The watch then switches hubs; the next
-// verifyConnection proves the new hub against the pin before any bearer use.
-// An error means that the files could not be read.
+// profile (Decision 6 rewrites every profile on the hub), for n that very notice,
+// if the pin is the one this watch last verified and the secret is unchanged. The
+// watch then switches hubs; the next verifyConnection proves the new hub against
+// the pin before any bearer use. An error means that the files could not be read.
 func (w *watcher) adoptFollowed(n *envelope.HubNotice) (bool, error) {
-	for again := true; ; again = false {
-		name, p, r, locked, err := w.readFollowed()
-		if err != nil {
-			return false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
-		}
-		if name != w.name || p.Secret != w.c.secret {
-			return false, nil
-		}
-		hub, e1 := hubid.NormalizeURL(p.Hub)
-		from, e2 := hubid.NormalizeURL(w.c.base)
-		if e1 != nil || e2 != nil || hub == from {
-			return false, nil
-		}
-		m := r.LastMove
-		if m != nil && m.From == from && m.To == hub && r.Hub == hub && r.Pubkey != "" && (w.pin == "" || r.Pubkey == w.pin) {
-			if n != nil {
-				next, e := hubid.NormalizeURL(n.NewURL)
-				if e != nil || next != hub || m.NoticeID != n.NoticeID {
-					return false, nil
-				}
-			}
-			w.switchHub(p.Hub)
-			return true, nil
-		}
-		// Without the lock this may be the moment between the two saves of a follow.
-		if locked || !again || !w.pause(watchMinBackoff) {
-			return false, nil
-		}
+	p, moved, err := w.a.movedByOther(w.name, w.c.secret, w.c.base, w.pin, n, w.pause)
+	if moved {
+		w.switchHub(p.Hub)
 	}
-}
-
-// readFollowed reads the profile and its pin record under the pins lock, which
-// follow holds while it writes both. A watch that may not take the lock reads
-// them without it.
-func (w *watcher) readFollowed() (name string, p Profile, r pinRecord, locked bool, err error) {
-	var profErr error
-	err = w.a.updatePins(func(records map[string]pinRecord) error {
-		_, name, p, profErr = w.a.profileSelection()
-		r = records[name]
-		return errPinsReadOnly
-	})
-	if errors.Is(err, errPinsReadOnly) {
-		return name, p, r, true, profErr
-	}
-	if heldByOther(err) {
-		return name, p, r, false, err
-	}
-	if _, name, p, err = w.a.profileSelection(); err != nil {
-		return name, p, r, false, err
-	}
-	records, err := w.a.savedPins()
-	return name, p, records[name], false, err
+	return moved, err
 }
 
 // switchHub points the watch at a followed hub. Names, notices and the hook
