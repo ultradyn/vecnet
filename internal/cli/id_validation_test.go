@@ -295,7 +295,7 @@ func idFixtureHub(t *testing.T, handler http.HandlerFunc) map[string]string {
 	t.Helper()
 	key := testIdentityKey(t, "1")
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/hub/identity" {
 			sig, _ := key.SignChallenge(srv.URL, r.URL.Query().Get("challenge"))
 			_ = json.NewEncoder(w).Encode(envelope.HubIdentity{Pubkey: key.Pubkey(), PublicURL: srv.URL, ChallengeSig: sig})

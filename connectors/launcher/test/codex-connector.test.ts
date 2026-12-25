@@ -603,7 +603,9 @@ test('a send that an earlier binding left open is listed in the status and does 
     method: 'turn/steer', attemptTurnId: 'gone', priorTurnId: null, acceptedAt: T, state: 'pending' }));
   ledger.close();
   s.writeBindings([s.binding(id, 1, { generation: 'e'.repeat(32) })]);
-  s.start(); await eventually(() => s.subscribed(id), 'the new binding is live'); await s.reload();
+  // The server knows the subscription before the client has its answer: wait for the watch that follows.
+  const watches = () => readFileSync(s.trace, 'utf8').split('\n').filter(line => line === '--net p1 watch --json').length, before = watches();
+  s.start(); await eventually(() => s.subscribed(id) && watches() > before, 'the new binding is live'); await s.reload();
   assert.deepEqual([status().generation, status().liveness, status().set_aside], ['e'.repeat(32), { live: true }, ['dly_old']]);
   assert.equal(s.logged('codex_recovery_quarantined').length, 0);
 });

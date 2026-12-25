@@ -44,7 +44,7 @@ func hookFixture(t *testing.T, h http.HandlerFunc) (map[string]string, string) {
 func hookFixtureRaw(t *testing.T, h http.HandlerFunc) (map[string]string, string) {
 	t.Helper()
 	env := hookTestEnv(t)
-	srv := httptest.NewServer(h)
+	srv := httptest.NewServer(OwnRequests(t, h))
 	t.Cleanup(srv.Close)
 	if err := cliFixtureMkdirAll(filepath.Dir(env["VECNET_CONFIG"]), 0700); err != nil {
 		t.Fatal(err)

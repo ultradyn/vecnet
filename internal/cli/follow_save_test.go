@@ -42,7 +42,7 @@ func newMovingHubs(t *testing.T) *movingHubs {
 	h := &movingHubs{verify: func(bool) {}, gone: func() {}, answered: func() {}}
 	serve := func(first bool) string {
 		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv = ownPathServer(t, "/hub", func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/v1/hub/identity":
 				h.verify(first)
@@ -70,7 +70,7 @@ func newMovingHubs(t *testing.T) *movingHubs {
 				}
 				fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_A","peers":[{"peer_id":"peer_A","kind":"launcher"}],"events":[],"next_cursor":"e1.0","notices":[]}`)
 			}
-		}))
+		})
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
