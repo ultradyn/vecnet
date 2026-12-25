@@ -1812,8 +1812,10 @@ func TestMsgCommand(t *testing.T) {
 		claude, code, review := live("peer_03c", "claude"), live("peer_04c", "Claude Code"), live("peer_05c", "claude code review")
 		grok, reviewer, off := live("peer_01g", "grok"), live("peer_02g", "grok reviewer"), live("peer_08c", "claude")
 		off.Disabled = true
-		gone := code
+		gone, paused := code, review
 		gone.ArchivedAt = chatTitle(chatAt(5, 0))
+		paused.Disabled = true
+		old := live("peer_09c", "claude-old")
 		for _, tc := range []struct {
 			name     string
 			peers    []opapi.PeerRow
@@ -1827,10 +1829,17 @@ func TestMsgCommand(t *testing.T) {
 			{name: "every name the words spell", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c), Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "the line ends with the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude code", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "two of the first word's name", peers: []opapi.PeerRow{claude, live("peer_06c", "Claude"), code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c), Claude (peer_06c)"},
-			{name: "a disabled peer's name is the first word", peers: []opapi.PeerRow{off, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_08c)"},
+			{name: "a disabled peer's name is the first word", peers: []opapi.PeerRow{off, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_08c, disabled)"},
 			{name: "the first word is nobody's name", peers: []opapi.PeerRow{code, review}, line: "msg claude code hi", why: "ambiguous prefix claude: Claude Code (peer_04c), claude code review (peer_05c)"},
 			{name: "a name with two spaces", peers: []opapi.PeerRow{claude, live("peer_07c", "claude  code")}, line: "msg claude code hi", why: "ambiguous name claude: claude  code (peer_07c), claude (peer_03c)"},
-			{name: "a longer name that is archived", peers: []opapi.PeerRow{claude, gone}, line: "msg claude code hi", to: "peer_03c", text: "code hi"},
+			{name: "a longer name that is archived", peers: []opapi.PeerRow{claude, gone}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c, archived), claude (peer_03c)"},
+			{name: "a longer name that is disabled", peers: []opapi.PeerRow{paused, claude}, line: "msg claude code review hi", why: "ambiguous name claude: claude code review (peer_05c, disabled), claude (peer_03c)"},
+			{name: "both names are retired", peers: []opapi.PeerRow{off, gone}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c, archived), claude (peer_08c, disabled)"},
+			{name: "an archived name whose first word starts another", peers: []opapi.PeerRow{old, gone}, line: "msg claude code hi", why: "ambiguous prefix claude: Claude Code (peer_04c, archived), claude-old (peer_09c)"},
+			{name: "an archived name alone", peers: []opapi.PeerRow{gone}, line: "msg claude code hi", why: "no peer matches claude; a disabled or archived peer needs its full id"},
+			{name: "no longer name", peers: []opapi.PeerRow{claude}, line: "msg claude code hi", to: "peer_03c", text: "code hi"},
+			{name: "other text beside an archived longer name", peers: []opapi.PeerRow{claude, gone}, line: "msg claude hello", to: "peer_03c", text: "hello"},
+			{name: "a full id beside an archived longer name", peers: []opapi.PeerRow{claude, gone}, line: "msg peer_03c code hi", to: "peer_03c", text: "code hi"},
 			{name: "other text", peers: []opapi.PeerRow{claude, code, review}, line: "msg claude hello", to: "peer_03c", text: "hello"},
 			{name: "text that only starts like the name", peers: []opapi.PeerRow{claude, code}, line: "msg claude codes well", to: "peer_03c", text: "codes well"},
 			{name: "a line shorter than the name", peers: []opapi.PeerRow{claude, review}, line: "msg claude code", to: "peer_03c", text: "code"},
@@ -1864,6 +1873,10 @@ func TestMsgCommand(t *testing.T) {
 		run(t, m, p, "claude", "code", "hello")
 		p.until("the line to reopen", func() bool { return m.Mode == ModeCommand })
 		wantFrame(t, plainAt(t, m, 80, 24), "claude code ("+id+")")
+		m.Data.Peers[1].ArchivedAt = chatTitle(chatAt(5, 0))
+		p.press("enter")
+		p.until("the reason to change", func() bool { return strings.Contains(chatOf(m).msgErr, "archived") })
+		wantFrame(t, plainAt(t, m, 80, 24), "claude code ("+id+", archived)")
 	})
 	t.Run("a retired peer's id can be read at 80 columns", func(t *testing.T) {
 		_, m, p := chatOpen(t)

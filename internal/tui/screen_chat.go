@@ -1029,7 +1029,8 @@ func (s *chatScreen) commandDetach(m *Model, args []string) tea.Cmd {
 // Names ignore case. A disabled or archived peer answers only to its full id,
 // and its exact name is refused rather than read as a prefix, which could send
 // the text to somebody else. So could a name with a space, because the line is
-// split there: a name is refused when it and the next words spell a longer one.
+// split there: a word is refused when it and the next ones spell a longer name,
+// also that of a disabled or archived peer.
 func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 	arg := words[0]
 	lower, line := strings.ToLower(arg), strings.ToLower(strings.Join(words, " "))+" "
@@ -1041,7 +1042,7 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 		}
 		gone := row.Disabled || row.ArchivedAt != nil
 		has := strings.ToLower(strings.Join(strings.Fields(Clean(row.Peer.Name)), " "))
-		if !gone && has != lower && strings.HasPrefix(line, has+" ") {
+		if has != lower && strings.HasPrefix(line, has+" ") {
 			longer = append(longer, row)
 		}
 		switch {
@@ -1056,18 +1057,27 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 			prefixed = append(prefixed, row)
 		}
 	}
-	list := func(rows []opapi.PeerRow, sep string, text func(opapi.Peer) string) string {
+	list := func(rows []opapi.PeerRow, sep string, text func(opapi.PeerRow) string) string {
 		out := make([]string, len(rows))
 		for i, row := range rows {
-			out[i] = text(row.Peer)
+			out[i] = text(row)
 		}
 		return strings.Join(out, sep)
 	}
 	// The longest first: it is the likeliest one, and the row is cut at the
 	// terminal's width.
 	slices.SortStableFunc(longer, func(a, b opapi.PeerRow) int { return len(b.Peer.Name) - len(a.Peer.Name) })
-	bare := func(p opapi.Peer) string { return Clean(p.Name) }
-	withID := func(p opapi.Peer) string { return Clean(p.Name) + " (" + p.PeerID + ")" }
+	bare := func(r opapi.PeerRow) string { return Clean(r.Peer.Name) }
+	withID := func(r opapi.PeerRow) string {
+		state := ""
+		switch {
+		case r.ArchivedAt != nil:
+			state = ", archived"
+		case r.Disabled:
+			state = ", disabled"
+		}
+		return Clean(r.Peer.Name) + " (" + r.Peer.PeerID + state + ")"
+	}
 	named := exact
 	if len(named) == 0 {
 		named = retired
@@ -1082,9 +1092,13 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 	case len(retired) > 0:
 		// The id comes early and the name not at all: the row is cut at the
 		// terminal's width, and no screen shows an id to copy.
-		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(p opapi.Peer) string { return p.PeerID })
-	case len(prefixed) > 1 && len(longer) > 0:
-		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", withID)
+		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(r opapi.PeerRow) string { return r.Peer.PeerID })
+	case len(prefixed) > 0 && len(longer) > 0:
+		// prefixed holds the longer names too, but not the retired ones.
+		spelled := slices.DeleteFunc(longer, func(r opapi.PeerRow) bool { return !r.Disabled && r.ArchivedAt == nil })
+		if all := append(spelled, prefixed...); len(all) > 1 {
+			return "", "", "ambiguous prefix " + arg + ": " + list(all, ", ", withID)
+		}
 	case len(prefixed) > 1:
 		return "", "", "ambiguous prefix " + arg + ": " + list(prefixed, ", ", bare)
 	case len(prefixed) == 0 && len(hidden) > 0:
