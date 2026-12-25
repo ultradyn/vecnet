@@ -29,6 +29,19 @@ const allowed: ReadonlySet<string> = new Set<AllowedMethod>([
 ]);
 // One real turn exceeded 27 MB, and receipt recovery must read whole turns.
 export const messageLimit = 64 * 1024 * 1024;
+let wholeRead: Promise<unknown> = Promise.resolve();
+/** Reads that can reach the limit share this process's memory, so they run one
+ * at a time. Return only what must outlive the read. An abort ends the wait at
+ * once, but a read that has begun keeps the others out until it has ended. */
+export function readInTurn<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const leave = () => reject(signal.reason);
+    if (signal.aborted) { leave(); return; }
+    signal.addEventListener('abort', leave, { once: true });
+    wholeRead = wholeRead.then(() => signal.aborted ? undefined : read().then(resolve, reject))
+      .finally(() => signal.removeEventListener('abort', leave));
+  });
+}
 /** The request that an oversized message answers. Codex writes a result's id
  * first, so only that request has to fail. Without one the message may be a
  * receipt or an approval: close, so that recovery runs. */

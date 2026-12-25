@@ -6,9 +6,11 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import plugin from '../../src/backends/codex-app-server/index.ts';
 import type { CodexConfig } from '../../src/backends/codex-app-server/index.ts';
-import { CodexRpcError, openCodexRpc } from '../../src/backends/codex-app-server/rpc.ts';
+import { CodexRpcError, openCodexRpc, readInTurn } from '../../src/backends/codex-app-server/rpc.ts';
 import { openLedger } from '../../src/ledger.ts';
 import { parseConfig } from '../../src/config.ts';
 import { createOutbox } from '../../src/outbox.ts';
@@ -407,6 +409,77 @@ test('a page that is too large is read one turn at a time, and one turn over the
   assert.equal('outcome' in rows[6].event && rows[6].event.outcome, 'completed');
   assert.equal(f.daemon.connections(), 1);
 });
+
+test('whole reads run one at a time: an abort leaves the queue at once, and a failed read lets the next one go', async () => {
+  const log: string[] = [], ends: (() => void)[] = [], quit = new AbortController(), begun = new AbortController(), on = new AbortController().signal;
+  const read = (name: string, signal: AbortSignal, fail = false) => readInTurn(async () => {
+    log.push(name); await new Promise<void>(resolve => { ends.push(resolve); }); if (fail) throw new Error(name); return name;
+  }, signal);
+  const first = assert.rejects(read('first', on, true), /first/), second = assert.rejects(read('second', begun.signal), /AbortError/);
+  const left = assert.rejects(read('left', quit.signal), /AbortError/), last = read('last', on);
+  quit.abort(); await left; assert.deepEqual(log, ['first']);
+  ends[0](); await first; await until(() => log.length === 2, 'the second read');
+  // This one has begun, so its reply still comes: the next read waits for it.
+  begun.abort(); await second; await settle(20); assert.deepEqual(log, ['first', 'second']);
+  ends[1](); await until(() => ends.length === 3, 'the last read'); ends[2](); assert.equal(await last, 'last');
+  await assert.rejects(read('late', quit.signal), /AbortError/); assert.equal(log.length, 3);
+});
+
+test('sessions that read whole turns together have one page on its way and none left behind', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handles: SessionHandle[] = [];
+  for (const name of ['one', 'two', 'three']) {
+    const handle = await backend.launch(f.spec(name), f.hooks); handles.push(handle);
+    f.daemon.threads.get(handle.ref.id)!.turns.length = 0; store(f, handle.ref.id, ['a', 'b', 'c'].map(turn => name + turn));
+  }
+  f.daemon.setPageSize(1); setFlagsFromString('--expose-gc');
+  const gc: () => void = runInNewContext('gc'), parse = JSON.parse, pages: WeakRef<object>[] = [], onTheirWay: number[] = [], alive: number[] = [];
+  const whole = () => f.methods('thread/turns/list').filter(r => r.params.itemsView === 'full').length;
+  // By hand: a mock would keep every page it returned.
+  t.after(() => { JSON.parse = parse; });
+  JSON.parse = (text: string) => {
+    const value = parse(text);
+    if (Array.isArray(value?.result?.data) && value.result.data[0]?.items && !value.result.data[0].itemsView) {
+      onTheirWay.push(whole() - pages.length); pages.push(new WeakRef(value.result.data));
+      setImmediate(() => { gc(); alive.push(pages.filter(page => page.deref()).length); });
+    }
+    return value;
+  };
+  assert.deepEqual((await Promise.all(handles.map(handle => take(handle, 3)))).map(rows => texts(rows).length), [3, 3, 3]);
+  await settle(); assert.equal(pages.length, 9); assert.deepEqual(onTheirWay, pages.map(() => 1)); assert.ok(Math.max(...alive) <= 1, String(alive));
+});
+
+test('a settled session leaves the queue of whole reads', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks);
+  let release!: () => void; const other = readInTurn(() => new Promise<void>(resolve => { release = resolve; }), new AbortController().signal);
+  f.daemon.threads.get(handle.ref.id)!.turns[0].status = 'completed';
+  const next = handle.turns()[Symbol.asyncIterator]().next(); await handle.settle('requested');
+  assert.deepEqual(await next, { done: true, value: undefined }); release(); await other;
+});
+
+test('long results are handed on a few at a time, and one over the attachment limit is cut', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), id = handle.ref.id, thread = f.daemon.threads.get(id)!;
+  thread.turns.length = 0; store(f, id, ['a', 'b', 'c', 'd']);
+  const mib = 1024 * 1024; for (const [i, size] of [5, 26, 1, 1].entries()) thread.turns[i].items = [final('\u00e9'.repeat(size * mib / 2))];
+  const rows = await take(handle, 4), sizes = texts(rows).map(text => Buffer.byteLength(String(text)));
+  assert.deepEqual(rows.map(row => 'turnId' in row.event && row.event.turnId), ['a', 'b', 'c', 'd']);
+  assert.deepEqual([sizes[0], sizes[2], sizes[3]], [5 * mib, mib, mib]);
+  assert.ok(sizes[1] <= 25 * mib); assert.match(String(texts(rows)[1]).slice(-60), /^\u00e9+\n\[truncated: 27262976 bytes\]$/);
+});
+
+for (const [name, tries] of [['a page', 1], ['one turn', 3]] as const) {
+  test(`${name} whose whole read takes too long is ${tries > 1 ? 'reported without its text after three tries' : 'read one turn at a time'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+    thread.turns.length = 0; store(f, handle.ref.id, tries > 1 ? ['a'] : ['a', 'b']);
+    const whole = () => f.methods('thread/turns/list').filter(r => r.params.itemsView === 'full').map(r => r.params.limit);
+    const summary = f.daemon.holdNextResponse('thread/turns/list'), slow = Array.from({ length: tries }, () => f.daemon.holdNextResponse('thread/turns/list'));
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const rows = take(handle, tries > 1 ? 1 : 2); await summary.received; summary.release();
+    for (const read of slow) { await read.received; t.mock.timers.tick(14_999); await new Promise(setImmediate); t.mock.timers.tick(1); }
+    const got = texts(await rows); t.mock.timers.reset(); for (const read of slow) read.release();
+    if (tries > 1) assert.match(String(got[0]), /too large to read/); else assert.deepEqual(got, ['answer a', 'answer b']);
+    assert.deepEqual(whole(), tries > 1 ? [1, 1, 1] : [2, 1, 1]); assert.equal(f.daemon.connections(), 1);
+  });
+}
 
 test('the backend connection fails only the request whose reply is over the limit', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id;

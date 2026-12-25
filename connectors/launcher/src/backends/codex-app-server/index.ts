@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
 import { definePlugin, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
-import { openCodexRpc, CodexRpcError } from './rpc.ts';
+import { openCodexRpc, readInTurn, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
 
 export interface CodexConfig {
@@ -17,6 +17,15 @@ type Obj = Record<string, any>;
 const obj = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
 class EffectivePolicyRefusal extends Error {}
+// The hub takes attachments up to 25 MiB, and redaction can add to a text.
+const textLimit = 24 * 1024 * 1024, keptText = 8 * 1024 * 1024;
+function attachable(text: string): string {
+  const size = Buffer.byteLength(text);
+  if (size <= textLimit) return text;
+  const data = Buffer.from(text); // A copy: a slice would keep all of the text in memory.
+  let end = textLimit; while ((data[end] & 0xc0) === 0x80) end--;
+  return data.toString('utf8', 0, end) + `\n[truncated: ${size} bytes]`;
+}
 interface Owned {
   tag: string; workspace: string; repo: string; branch: string; preset: string; mode: PermissionMode;
   phase?: 'allocated' | 'start-dispatched' | 'identified' | 'settled';
@@ -102,26 +111,40 @@ export default definePlugin<CodexConfig>({
       return { turns: r.data, next: typeof r.nextCursor === 'string' ? r.nextCursor : undefined };
     }
     /** The newest turns, newest first, in the default summary view: ids and
-     * status are exact, but it hides steered input and all tool output. */
-    const recentTurns = (id: string) => turnPage(id, { limit: 5 });
+     * status are exact, but it hides steered input and all tool output. It holds
+     * the answers, so long ones can make even this page too large. */
+    async function recentTurns(id: string) {
+      const page = await turnPage(id, { limit: 5 }).catch(e => {
+        if (e instanceof CodexRpcError && e.message === 'response_too_large') return turnPage(id, { limit: 1 });
+        throw e;
+      });
+      return { turns: page.turns.map(t => ({ id: t.id as string, status: t.status })), next: page.next };
+    }
     const activeTurn = async (id: string) => (await recentTurns(id)).turns.find(t => t.status === 'inProgress');
-    /** Every turn with all its items, newest first. One that is too large to
-     * read comes in the summary view, marked tooLarge. */
-    async function* wholeTurns(id: string, limit = 5): AsyncGenerator<Obj> {
-      let cursor: string | undefined;
+    /** What pick keeps of every whole turn, newest first. A turn that cannot be
+     * read whole comes in the summary view, as unread: one over the limit, and
+     * with slowTries one that ran into the time limit that often. */
+    async function* wholeTurns<T extends { id: string }>(id: string, pick: (turn: Obj, unread: boolean) => T, stop: AbortSignal,
+      { limit = 5, slowTries = 0 } = {}): AsyncGenerator<T> {
+      let cursor: string | undefined, slow = 0;
       const cursors = new Set<string>(), seen = new Set<string>();
+      // Picks before the next page is read: only what pick returns stays in memory.
+      const read = (params: Obj, unread: boolean) => readInTurn(async () => {
+        const page = await turnPage(id, { ...params, ...(cursor ? { cursor } : {}) });
+        return { turns: page.turns.map(turn => pick(turn, unread)), next: page.next };
+      }, stop);
       for (;;) {
-        const at = cursor ? { cursor } : {};
-        let page: Awaited<ReturnType<typeof turnPage>>;
-        try { page = await turnPage(id, { limit, itemsView: 'full', ...at }); }
+        let page: Awaited<ReturnType<typeof read>>;
+        try { page = await read({ limit, itemsView: 'full' }, false); }
         catch (e) {
           const why = e instanceof CodexRpcError ? e.message : '';
           // Turns that are too large or too slow together may each be read alone.
           if (limit > 1 && (why === 'response_too_large' || why === 'response_timeout')) { limit = 1; continue; }
-          if (why !== 'response_too_large') throw e;
-          page = await turnPage(id, { limit: 1, ...at });
-          for (const turn of page.turns) turn.tooLarge = true;
+          if (why === 'response_timeout' && ++slow < slowTries) continue;
+          if (why !== 'response_too_large' && !(why === 'response_timeout' && slowTries)) throw e;
+          page = await read({ limit: 1 }, true);
         }
+        slow = 0;
         for (const turn of page.turns) if (!seen.has(turn.id)) { seen.add(turn.id); yield turn; }
         cursor = page.next;
         if (!cursor) return;
@@ -131,29 +154,33 @@ export default definePlugin<CodexConfig>({
       }
     }
     const holds = (turn: Obj, clientId: string) => Array.isArray(turn.items) && turn.items.some((i: Obj) => i.type === 'userMessage' && i.clientId === clientId);
+    function finishedTurn(turn: Obj, unread: boolean) {
+      const items: Obj[] = Array.isArray(turn.items) ? turn.items : [];
+      const messages = items.filter(i => i.type === 'agentMessage'), finals = messages.filter(i => i.phase === 'final_answer');
+      return { id: turn.id as string, status: turn.status, completedAt: turn.completedAt,
+        inputs: items.flatMap(i => i.type === 'userMessage' && i.clientId ? [i.clientId as string] : []),
+        text: unread ? 'This turn finished, but its result was too large to read. Ask the agent for a short summary.' :
+          attachable((finals.length ? finals : messages.slice(-1)).map(i => i.text).join('\n')) };
+    }
     /** The finished turns after the cursor, oldest first. Whole turns are read
-     * only when there is one, and no further back than needed. */
-    async function finishedTurns(id: string, last?: string) {
-      const recent = await recentTurns(id);
+     * only when there is one, and no further back than needed. With long texts
+     * it returns only the oldest, and more: ask again from the last of them. */
+    async function finishedTurns(id: string, stop: AbortSignal, last?: string) {
+      const recent = await readInTurn(() => recentTurns(id), stop);
       const at = last ? recent.turns.findIndex(t => t.id === last) : recent.next ? -1 : recent.turns.length;
-      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return [];
-      const oldest = recent.turns[at - 1]?.id, turns = [];
-      let reached = !last;
-      for await (const turn of wholeTurns(id, at > 0 ? at : undefined)) {
+      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return { turns: [], more: false };
+      const oldest = recent.turns[at - 1]?.id, turns: ReturnType<typeof finishedTurn>[] = [];
+      let reached = !last, more = false, kept = 0;
+      for await (const turn of wholeTurns(id, finishedTurn, stop, { slowTries: 3, ...(at > 0 ? { limit: at } : {}) })) {
         if (turn.id === last) { reached = true; break; }
-        const items: Obj[] = Array.isArray(turn.items) ? turn.items : [];
-        const messages = items.filter(i => i.type === 'agentMessage'), finals = messages.filter(i => i.phase === 'final_answer');
-        // Keeps the text alone: many whole turns could fill the memory.
-        turns.push({ id: turn.id as string, status: turn.status, completedAt: turn.completedAt,
-          inputs: items.flatMap(i => i.type === 'userMessage' && i.clientId ? [i.clientId as string] : []),
-          text: turn.tooLarge ? 'This turn finished, but its result was too large to read. Ask the agent for a short summary.' :
-            (finals.length ? finals : messages.slice(-1)).map(i => i.text).join('\n') });
+        turns.push(turn); kept += turn.text.length;
+        while (kept > keptText && turns.length > 1) { kept -= turns.shift()!.text.length; more = true; }
         if (turn.id === oldest) { reached = true; break; }
       }
       if (!reached) throw new Error('Codex turn history gap');
       turns.reverse();
       const running = turns.findIndex(t => t.status === 'inProgress');
-      return running < 0 ? turns : turns.slice(0, running);
+      return { turns: running < 0 ? turns : turns.slice(0, running), more: more && running !== 0 };
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
@@ -231,6 +258,7 @@ export default definePlugin<CodexConfig>({
       private changes = new Map<string, Obj[]>();
       /** Each ends the wait of one turns() loop. */
       private wakes = new Set<() => void>();
+      private closed = new AbortController();
       constructor(o: Owned, hooks: SessionHooks) { this.o = o; this.ref = ref(o); this.hooks = hooks; this.subscribedTo = undefined; }
       /** Subscribes on r, unless Codex already did at the start of the thread, and
        * checks the policy it reports. Meanwhile arriving requests wait for this. */
@@ -253,6 +281,8 @@ export default definePlugin<CodexConfig>({
       async checkAttached() { if (!this.o.parked) await this.ensure(); }
       state(): SessionState { return this.current; }
       disconnected() { for (const c of this.pending.values()) c.abort(); this.pending.clear(); this.subscribedTo = undefined; this.verified = false; this.wake(); }
+      /** Ends the reads of a settled session, also while they wait for their turn. */
+      close() { this.closed.abort(); handles.delete(this.ref.id); }
       private wake() { for (const fn of this.wakes) fn(); }
       private forgetChanges(drop: (turnId: string) => boolean) { for (const key of this.changes.keys()) if (drop(key.slice(0, key.indexOf(':')))) this.changes.delete(key); }
       update(t: Obj) {
@@ -287,15 +317,16 @@ export default definePlugin<CodexConfig>({
       /** The turn that took an input whose send got no usable answer. Undefined
        * proves that Codex did not take it and will not take it later, so it can
        * be sent again. Throws input_unresolved when Codex answers without proof. */
-      private async takenBy(clientId: string): Promise<Obj | undefined> {
+      private async takenBy(clientId: string): Promise<{ id: string } | undefined> {
         try {
           await this.ensure();
           // On the connection that carried it, Codex may still get to it.
           let absent = !unanswered.has(clientId), newest: string | undefined;
-          for await (const turn of wholeTurns(this.ref.id)) {
-            if (holds(turn, clientId)) return turn;
+          const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
+          for await (const turn of wholeTurns(this.ref.id, look, this.closed.signal)) {
+            if (turn.held) return turn;
             newest ??= turn.id;
-            if (turn.status === 'inProgress' || turn.tooLarge) absent = false;
+            if (turn.doubt) absent = false;
           }
           if (absent && obj((await this.refresh()).status).type === 'idle' && (await recentTurns(this.ref.id)).turns[0]?.id === newest) return;
         } catch (e) { if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); /* Throws when Codex cannot be reached. */ }
@@ -308,12 +339,11 @@ export default definePlugin<CodexConfig>({
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(clientId); refused(); } throw e; }
       }
       /** The files of a change whose announcement this process did not see. */
-      private async recordedChanges(turnId: unknown, itemId: unknown): Promise<Obj[] | undefined> {
+      private async recordedChanges(turnId: unknown, itemId: unknown, stop: AbortSignal): Promise<Obj[] | undefined> {
+        const look = (turn: Obj) => ({ id: turn.id as string,
+          changes: turn.id === turnId && Array.isArray(turn.items) ? turn.items.find((i: Obj) => i.type === 'fileChange' && i.id === itemId)?.changes : undefined });
         // The turn that asks is still running, so it is the newest.
-        for await (const turn of wholeTurns(this.ref.id, 1)) {
-          const item = turn.id === turnId && Array.isArray(turn.items) ? turn.items.find((i: Obj) => i.type === 'fileChange' && i.id === itemId) : undefined;
-          return Array.isArray(item?.changes) ? item.changes : undefined;
-        }
+        for await (const { changes } of wholeTurns(this.ref.id, look, stop, { limit: 1 })) return Array.isArray(changes) ? changes : undefined;
       }
       async request(id: number | string, method: string, p: Obj, r: CodexRpc) {
         const key = String(id); if (this.pending.has(id)) return;
@@ -340,7 +370,7 @@ export default definePlugin<CodexConfig>({
             const validPath = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && !v.includes('\0');
             let sessionScope = false;
             if (edit) {
-              const changes = this.changes.get(String(p.turnId) + ':' + p.itemId) ?? await this.recordedChanges(p.turnId, p.itemId).catch(() => undefined) ?? [];
+              const changes = this.changes.get(String(p.turnId) + ':' + p.itemId) ?? await this.recordedChanges(p.turnId, p.itemId, controller.signal).catch(() => undefined) ?? [];
               if (controller.signal.aborted) return;
               if (p.grantRoot != null) {
                 if (!validPath(p.grantRoot) || !isAbsolute(p.grantRoot)) throw new Error('Invalid Codex grant root');
@@ -439,7 +469,7 @@ export default definePlugin<CodexConfig>({
         }
         // A completion or a lost connection ends the wait. The interval is for a
         // notice that never came: a parked session gets none.
-        const interval = config.poll_ms ?? 10_000;
+        const interval = config.poll_ms ?? 10_000, stop = signal ? AbortSignal.any([signal, this.closed.signal]) : this.closed.signal;
         let news = new AbortController();
         const wake = () => news.abort();
         this.wakes.add(wake); signal?.addEventListener('abort', wake);
@@ -447,7 +477,9 @@ export default definePlugin<CodexConfig>({
           for (let woken = false; !signal?.aborted && !this.o.settled; woken = news.signal.aborted) {
             news = new AbortController(); // Before the read: a notice during it counts.
             await this.ensure(false);
-            for (const turn of await finishedTurns(this.ref.id, last)) {
+            const finished = await finishedTurns(this.ref.id, stop, last).catch(e => { if (stop.aborted) return; throw e; });
+            if (!finished) return;
+            for (const turn of finished.turns) {
               if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
               last = turn.id; this.forgetChanges(id => id === turn.id);
               yield { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
@@ -455,6 +487,7 @@ export default definePlugin<CodexConfig>({
                 outcome: turn.status, finalText: turn.text,
                 consumed: turn.inputs.flatMap(id => JSON.parse(ctx.store.get('consumed:' + id) ?? '[]') as string[]) } };
             }
+            if (finished.more) continue;
             // The notice can come before the history shows its turn: look again soon.
             try { await ctx.sleep(woken ? Math.min(1000, interval) : interval, news.signal); }
             catch { if (signal?.aborted) return; if (!news.signal.aborted) throw new Error('Codex polling interrupted'); }
@@ -478,7 +511,7 @@ export default definePlugin<CodexConfig>({
           await call('thread/archive', { threadId: this.ref.id });
           this.o.settled = true; this.o.phase = 'settled'; save(this.o);
           for (const c of this.pending.values()) c.abort();
-          handles.delete(this.ref.id); this.current = { kind: 'ended', reason: 'settled', resumable: false };
+          this.close(); this.current = { kind: 'ended', reason: 'settled', resumable: false };
         }
         let headSha: string | undefined;
         try { headSha = await git(['-C', this.o.workspace, 'rev-parse', 'HEAD']); } catch { /* workspace retained */ }
@@ -578,7 +611,7 @@ export default definePlugin<CodexConfig>({
         }
         await call('thread/archive', { threadId: o.id });
         save({ ...o, settled: true, phase: 'settled' });
-        handles.get(o.id)?.disconnected(); handles.delete(o.id);
+        const h = handles.get(o.id); h?.disconnected(); h?.close();
       },
       async findByTag(tag) { const o = owned().find(x => x.tag === tag && !x.settled); if (!o) return null; const found = await recover(o); return found ? ref(found) : null; },
       async listOwned() {
