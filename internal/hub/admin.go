@@ -692,6 +692,26 @@ func (h *Hub) SetPeerArchived(ctx context.Context, peerID string, archived bool)
 	return nil
 }
 
+// endPeerAccessTx ends every way into peerID: its bearers, its unused enrolment
+// tokens and link codes, its OAuth login and what its bearer subscribed. After
+// commit, log the subscriptions it returns.
+func (h *Hub) endPeerAccessTx(ctx context.Context, tx *sql.Tx, peerID string, at time.Time) (PausedSubscriptions, error) {
+	now := envelope.FormatTime(at)
+	for _, q := range []string{
+		`UPDATE credentials SET revoked_at=? WHERE subject_id=? AND revoked_at IS NULL`,
+		`UPDATE enrol_tokens SET used_at=? WHERE peer_id=? AND used_at IS NULL`,
+		`UPDATE dot_links SET used_at=? WHERE peer_id=? AND used_at IS NULL`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, now, peerID); err != nil {
+			return nil, fmt.Errorf("hub: end peer access: %w", err)
+		}
+	}
+	if err := h.RetireOAuthPrincipalTx(ctx, tx, peerID, at); err != nil {
+		return nil, err
+	}
+	return h.pauseBearerSubscriptions(ctx, tx, peerID)
+}
+
 // setPeerArchivedTx is shared by manual archival and the idle sweep. The caller
 // owns the transaction, and after commit logs the subscriptions it paused and
 // notifies directory and peer readers.
@@ -718,32 +738,26 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 		if err := invalidateGrokbotWakes(ctx, tx, "", peerID, now, !archived); err != nil {
 			return err
 		}
+		// A peer that an older hub left archived and enabled may hold credentials
+		// from after its archive, and unarchive revives none.
+		if archived || !disabled {
+			var err error
+			if paused, err = h.endPeerAccessTx(ctx, tx, peerID, atTime); err != nil {
+				return err
+			}
+		}
 		if archived {
 			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=?, disabled=1 WHERE peer_id=?`, now, peerID); err != nil {
 				return fmt.Errorf("hub: archive peer: %w", err)
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE credentials SET revoked_at=? WHERE subject_id=? AND revoked_at IS NULL`, now, peerID); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE enrol_tokens SET used_at=? WHERE peer_id=? AND used_at IS NULL`, now, peerID); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE dot_links SET used_at=? WHERE peer_id=? AND used_at IS NULL`, now, peerID); err != nil {
-				return err
-			}
-			if err := h.RetireOAuthPrincipalTx(ctx, tx, peerID, atTime); err != nil {
-				return err
-			}
-			var err error
-			if paused, err = h.pauseBearerSubscriptions(ctx, tx, peerID); err != nil {
-				return err
-			}
-			if err := h.DirectoryUpdated(ctx, tx, peerID, "removed", nil); err != nil {
-				return err
-			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=NULL, disabled=1, enrolled_at='',unarchived_at=? WHERE peer_id=?`, now, peerID); err != nil {
 				return fmt.Errorf("hub: unarchive peer: %w", err)
+			}
+		}
+		if archived || !disabled {
+			if err := h.DirectoryUpdated(ctx, tx, peerID, "removed", nil); err != nil {
+				return err
 			}
 		}
 		action := "peer_unarchive"

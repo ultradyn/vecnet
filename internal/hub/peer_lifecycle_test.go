@@ -68,3 +68,22 @@ func TestArchiveAgainRepairsEnabledPeer(t *testing.T) {
 		t.Fatalf("peer_archive audits = %d, then %d; want 1 and 1", audits, n)
 	}
 }
+
+// Unarchive revives no credential, also none that the peer got while an older hub
+// had it archived and enabled at once.
+func TestUnarchiveEnabledPeerEndsItsAccess(t *testing.T) {
+	env, _, _ := provisionSetup(t, 2, 60)
+	ctx := context.Background()
+	peer, secret := env.NewPeer("session", "archived and enabled")
+	archiveExec(t, env, `UPDATE peers SET archived_at = '2026-11-01T00:00:00.000Z' WHERE peer_id = ?`, peer)
+	if err := env.Hub.SetPeerArchived(ctx, peer, false); err != nil {
+		t.Fatal(err)
+	}
+	provisionDirectoryEvent(t, env, env.OperatorPeer, peer, "removed", 1)
+	if err := env.Hub.SetPeerDisabled(ctx, peer, false); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil); resp.StatusCode != 401 {
+		t.Fatalf("the credential works again after unarchive and enable: %d", resp.StatusCode)
+	}
+}
