@@ -14,7 +14,7 @@ import type { HubApi } from '../../hub-client/src/ports.ts';
 import { cursorPurgedHook, DaemonError, RECOVERY_EXIT, startDaemon, startFailure } from '../src/daemon.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import { createFakeBackend } from './fake-backend.ts';
-import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
+import { failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
@@ -423,6 +423,33 @@ test('a finished job that an earlier version left running gives its slot back at
   await tick(h); await until(() => h.backend.sessions()[0].settles === 1, 'the settled session'); await settle();
   assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
   h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.reattachPending], ['ended', false]); });
+});
+
+test('while the ledger takes no write at all the outbox sends nothing again: the hub forgets a key after a day', async t => {
+  const h = await harness(t), { d, jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  const heal = failWrites(h, 'UPDATE ON outbox'), healKv = failWrites(h, 'INSERT ON kv', "NEW.key = 'outbox.retried'");
+  h.backend.finishTurn(jobId, 'the result');
+  const lines = () => h.log.entries.filter(e => e.msg === 'outbox failed; trying again').length;
+  for (let n = 1; n <= 4; n++) { await until(() => lines() === n, `failure ${n}`); await tick(h); }
+  assert.equal(h.replies(thread).length, 1);
+  heal(); healKv();
+  await tick(h); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.equal(h.replies(thread).length, 2); assert.equal(h.replies(thread)[0].idempotency_key, h.replies(thread)[1].idempotency_key);
+});
+
+test('a ledger write that fails in the outbox does not end it: the posts go out once the ledger takes writes again', async t => {
+  const h = await harness(t), { d, jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  const heal = failWrites(h, 'UPDATE ON outbox');
+  h.backend.finishTurn(jobId, 'the result');
+  const lines = () => h.log.entries.filter(e => e.msg === 'outbox failed; trying again').length;
+  await until(() => lines() === 1, 'the failed write');
+  await tick(h); await until(() => lines() === 2, 'the second try');
+  heal();
+  await tick(h); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+  assert.equal(new Set(h.replies(thread).map(r => r.idempotency_key)).size, 1, 'each try has the same key, so the hub posts one reply');
+  assert.deepEqual(h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER)), []);
 });
 
 test('an unattached job also ends in time when its reattach hangs, and at once when the launcher starts in the last minute', async t => {
