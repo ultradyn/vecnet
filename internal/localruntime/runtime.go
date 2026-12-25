@@ -76,6 +76,7 @@ func (e *KeptError) Error() string {
 const unitName = "vecnet-codex-delivery.service"
 const manifestName = "manifest.json"
 const pendingName = "pending.json"
+const unitBackups = "unit-backups"
 
 type manifest struct {
 	Schema   int    `json:"schema"`
@@ -391,7 +392,13 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	unit := makeUnit(home, o.Node, release)
 	desired.UnitHash = sum(unit)
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
-	repaired, e := stage(ctx, home, release, files, repairAllowed, func() error { return writeManifest(home, pendingName, desired) })
+	recordPending := func() error {
+		if e := backUpUnit(home, current, unit); e != nil {
+			return e
+		}
+		return writeManifest(home, pendingName, desired)
+	}
+	repaired, e := stage(ctx, home, release, files, repairAllowed, recordPending)
 	if e != nil {
 		return Result{}, e
 	}
@@ -400,19 +407,10 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		r.BinarySHA256 = sum(binary)
 		return r, nil
 	}
-	if e = writeManifest(home, pendingName, desired); e != nil {
+	if e = recordPending(); e != nil {
 		return Result{}, e
 	}
 	if string(current) != string(unit) {
-		if len(current) > 0 {
-			backup := filepath.Join(root(home), "unit-backups", sum(current)+".service")
-			if e = mkdirSafe(home, filepath.Dir(backup), 0700); e != nil {
-				return Result{}, e
-			}
-			if e = atomicWrite(backup, current, 0600); e != nil {
-				return Result{}, e
-			}
-		}
 		if e = mkdirSafe(home, filepath.Dir(desired.Unit), 0755); e != nil {
 			return Result{}, e
 		}
@@ -477,13 +475,19 @@ func releaseDigest(version string, files map[string][]byte) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
+type assetTree struct {
+	files  fs.FS
+	prefix string
+}
+
+// connectorAssets are the connector files of a release. Tests of many upgrades
+// replace them, because staging the real ones takes most of the time.
+var connectorAssets = []assetTree{{connectors.Launcher, "connectors/launcher/"}, {connectors.HubClient, "connectors/"}}
+
 func distribution(binary []byte) (map[string][]byte, error) {
 	files := map[string][]byte{platform.Exe("vecnet"): binary}
 	addPlatformAssets(files)
-	for _, source := range []struct {
-		files  fs.FS
-		prefix string
-	}{{connectors.Launcher, "connectors/launcher/"}, {connectors.HubClient, "connectors/"}} {
+	for _, source := range connectorAssets {
 		e := fs.WalkDir(source.files, ".", func(p string, d fs.DirEntry, e error) error {
 			if e != nil {
 				return e
@@ -642,6 +646,32 @@ func readUnit(home string) ([]byte, error) {
 	}
 	return os.ReadFile(p)
 }
+
+// backUpUnit saves the recognized unit that next replaces. It comes before
+// pending.json is overwritten, which can be the only record of that unit: the
+// upgrade may stop before it writes its own.
+func backUpUnit(home string, unit, next []byte) error {
+	if len(unit) == 0 || string(unit) == string(next) {
+		return nil
+	}
+	dir := filepath.Join(root(home), unitBackups)
+	if e := mkdirSafe(home, dir, 0700); e != nil {
+		return e
+	}
+	return atomicWrite(filepath.Join(dir, sum(unit)+unitBackupSuffix), unit, 0600)
+}
+
+// backedUp recognizes a unit that backUpUnit saved. Callers ask only while an
+// activation is unfinished: at other times a unit that no manifest names was put
+// there by somebody else, even if it is an earlier one of ours.
+func backedUp(home string, unit []byte) bool {
+	dir := filepath.Join(root(home), unitBackups)
+	if checkPath(home, dir) != nil {
+		return false
+	}
+	saved, e := readPrivate(filepath.Join(dir, sum(unit)+unitBackupSuffix), 64<<10)
+	return e == nil && string(saved) == string(unit)
+}
 func acceptUnit(home string, b []byte, old, pending *manifest) error {
 	if len(b) == 0 {
 		return nil
@@ -651,7 +681,7 @@ func acceptUnit(home string, b []byte, old, pending *manifest) error {
 			return nil
 		}
 	}
-	if legacyUnit(home, b) {
+	if legacyUnit(home, b) || pending != nil && backedUp(home, b) {
 		return nil
 	}
 	return fmt.Errorf("custom or modified managed delivery unit %s; refusing replacement. Once that file is moved away, `vecnet repair` installs the managed unit", unitPath(home))

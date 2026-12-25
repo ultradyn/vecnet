@@ -186,7 +186,8 @@ func sameTask(raw []byte, task windowsTask) bool {
 // acceptTask recognizes the scheduled task by what vecnet recorded about it: the
 // definition file, when a manifest names its hash. After a failed registration that
 // file is one release ahead of the task, and it can be missing, so what this build
-// generates for the manifests counts as well.
+// generates for the manifests counts as well. While an activation is unfinished, so
+// does a saved definition, whose manifest a later upgrade may have replaced.
 func acceptTask(state taskState, home string, unit []byte, old, pending *manifest) error {
 	if !state.Exists {
 		return nil
@@ -203,7 +204,46 @@ func acceptTask(state taskState, home string, unit []byte, old, pending *manifes
 			return nil
 		}
 	}
+	if pending != nil {
+		if known, e := taskBackedUp(home, state.Definition); known || e != nil {
+			return e
+		}
+	}
 	return customTask(home)
+}
+
+// taskBackedUp finds the scheduled task among the definitions that backUpUnit
+// saved. See backedUp for when to ask.
+func taskBackedUp(home string, task windowsTask) (bool, error) {
+	sid, e := windowsSID()
+	if e != nil {
+		return false, e
+	}
+	if task.SID != sid || task.Name != taskName(home, sid) || filepath.Dir(task.Directory) != root(home) || !validHash(filepath.Base(task.Directory)) {
+		return false, nil
+	}
+	dir := filepath.Join(root(home), unitBackups)
+	if e = checkPath(home, dir); e != nil {
+		return false, e
+	}
+	entries, e := os.ReadDir(dir)
+	if errors.Is(e, os.ErrNotExist) {
+		return false, nil
+	}
+	if e != nil {
+		return false, e
+	}
+	for _, entry := range entries {
+		hash, ok := strings.CutSuffix(entry.Name(), unitBackupSuffix)
+		if !ok {
+			continue
+		}
+		raw, e := readPrivate(filepath.Join(dir, entry.Name()), 64<<10)
+		if e == nil && sum(raw) == hash && sameTask(raw, task) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // customTask names both places, because either can hold what was not recognized.

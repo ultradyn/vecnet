@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const unitBackupSuffix = ".task.json"
+
 func windowsHome(home string) (string, error) {
 	if home == "" || !filepath.IsAbs(home) || unsafeWindowsPath(home) {
 		return "", errors.New("runtime requires an absolute local Windows HOME")

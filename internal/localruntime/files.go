@@ -15,6 +15,8 @@ import (
 	"strings"
 )
 
+const unitBackupSuffix = ".service"
+
 // checkPath never follows symlinks below HOME, including existing ancestors of
 // missing paths. Existing shared-readable parents are allowed; writable ones are not.
 func checkPath(home, path string) error {
@@ -136,26 +138,28 @@ func optionalManifest(home, name string) (*manifest, error) {
 	}
 	return &m, nil
 }
+func readPrivate(path string, limit int64) ([]byte, error) {
+	st, e := os.Lstat(path)
+	if e != nil {
+		return nil, e
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("unsafe runtime file %s", path)
+	}
+	if e = owned(st); e != nil {
+		return nil, e
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("invalid size of runtime file %s", path)
+	}
+	return os.ReadFile(path)
+}
 func readManifest(home, name string) (manifest, error) {
 	var m manifest
 	if e := checkPath(home, root(home)); e != nil {
 		return m, e
 	}
-	p := filepath.Join(root(home), name)
-	st, e := os.Lstat(p)
-	if e != nil {
-		return m, e
-	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
-		return m, errors.New("unsafe runtime manifest")
-	}
-	if e = owned(st); e != nil {
-		return m, e
-	}
-	if st.Size() > 64*1024 {
-		return m, errors.New("invalid runtime manifest size")
-	}
-	b, e := os.ReadFile(p)
+	b, e := readPrivate(filepath.Join(root(home), name), 64<<10)
 	if e != nil {
 		return m, e
 	}

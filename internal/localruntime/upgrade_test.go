@@ -12,12 +12,19 @@ import (
 	"github.com/XertroV/vecnet/internal/localruntime"
 )
 
+// upgradeFixture is fixture with a small release, for tests of several upgrades.
+func upgradeFixture(t *testing.T) (localruntime.Options, *host) {
+	t.Helper()
+	localruntime.StageFewAssets(t)
+	return fixture(t)
+}
+
 func slowerStop(unit string) string {
 	return strings.Replace(unit, "TimeoutStopSec=45", "TimeoutStopSec=60", 1)
 }
 
 func TestUpgradeAcrossUnitTemplateChange(t *testing.T) {
-	o, h := fixture(t)
+	o, h := upgradeFixture(t)
 	old := ensure(t, o)
 	localruntime.ChangeUnitTemplate(t, slowerStop)
 	if r, e := localruntime.Read(o.Home); e != nil || r.Version != "v1" {
@@ -47,7 +54,7 @@ func TestUpgradeAcrossUnitTemplateChange(t *testing.T) {
 }
 
 func TestStandaloneUnitIsAdoptedAfterTemplateChange(t *testing.T) {
-	o, _ := fixture(t)
+	o, _ := upgradeFixture(t)
 	localruntime.ChangeUnitTemplate(t, slowerStop)
 	unit := filepath.Join(o.Home, ".config/systemd/user/vecnet-codex-delivery.service")
 	write(t, unit, standaloneUnit(o.Home))
@@ -58,7 +65,7 @@ func TestStandaloneUnitIsAdoptedAfterTemplateChange(t *testing.T) {
 
 func TestManifestWithMalformedUnitHashIsRefused(t *testing.T) {
 	for _, hash := range []string{"", "abc", strings.Repeat("z", 64), strings.Repeat("a", 66)} {
-		o, _ := fixture(t)
+		o, _ := upgradeFixture(t)
 		r := ensure(t, o)
 		manifest := filepath.Join(filepath.Dir(r.Release), "manifest.json")
 		text := string(read(t, manifest))
@@ -69,5 +76,79 @@ func TestManifestWithMalformedUnitHashIsRefused(t *testing.T) {
 		if _, e := localruntime.Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "manifest") {
 			t.Fatalf("unit hash %q accepted: %v", hash, e)
 		}
+	}
+}
+
+// One upgrade fails after it wrote its unit, and the next one stops before that.
+// The unit on disk then belongs to neither manifest, but is still vecnet's own.
+func TestUpgradeRecoversAfterTwoInterruptions(t *testing.T) {
+	for _, stopped := range []string{"before pending.json", "after pending.json"} {
+		t.Run(stopped, func(t *testing.T) {
+			o, h := upgradeFixture(t)
+			root := filepath.Join(o.Home, ".local/share/vecnet-codex")
+			unit := ensure(t, o).Unit
+			next := func(version string) localruntime.Options {
+				o := o
+				o.Version = version
+				return o
+			}
+			h.restartErr = true
+			if _, e := localruntime.Ensure(context.Background(), next("v2")); e == nil {
+				t.Fatal("failed restart accepted")
+			}
+			h.restartErr = false
+			left := read(t, unit)
+
+			var restore func() error
+			if stopped == "before pending.json" {
+				backups := filepath.Join(root, "unit-backups")
+				if e := os.Rename(backups, backups+".aside"); e != nil {
+					t.Fatal(e)
+				}
+				write(t, backups, "in the way")
+				restore = func() error { return os.Rename(backups+".aside", backups) }
+			} else {
+				if os.Geteuid() == 0 {
+					t.Skip("root writes into a read-only directory")
+				}
+				if e := os.Chmod(filepath.Dir(unit), 0500); e != nil {
+					t.Fatal(e)
+				}
+				restore = func() error { return os.Chmod(filepath.Dir(unit), 0700) }
+			}
+			if _, e := localruntime.Ensure(context.Background(), next("v3")); e == nil {
+				t.Fatal("upgrade was not interrupted")
+			}
+			if stopped == "before pending.json" {
+				if e := os.Remove(filepath.Join(root, "unit-backups")); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if e := restore(); e != nil {
+				t.Fatal(e)
+			}
+			if string(read(t, unit)) != string(left) {
+				t.Fatal("interrupted upgrade replaced the unit")
+			}
+
+			for _, version := range []string{"v1", "v2", "v3", "v4"} {
+				if _, e := localruntime.Preview(context.Background(), next(version)); e != nil {
+					t.Errorf("%s: %v", version, e)
+				}
+			}
+			write(t, unit, string(left)+"Environment=EDITED=1\n")
+			if _, e := localruntime.Ensure(context.Background(), next("v3")); e == nil || !strings.Contains(e.Error(), unit) {
+				t.Errorf("edited unit: %v", e)
+			}
+			write(t, unit, string(left))
+			if r := ensure(t, next("v4")); !r.Changed || r.Version != "v4" {
+				t.Fatalf("not recovered: %+v", r)
+			}
+			// With nothing unfinished, another unit is somebody's choice, even an old one of ours.
+			write(t, unit, string(left))
+			if _, e := localruntime.Ensure(context.Background(), next("v4")); e == nil {
+				t.Error("a unit put back by hand was replaced")
+			}
+		})
 	}
 }

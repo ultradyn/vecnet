@@ -332,6 +332,9 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	// Persist intent BEFORE stopping or replacing live paths. In particular a
 	// same-version repair must not be mistaken for a successfully activated release.
+	if e = backUpUnit(o.Home, current, unit); e != nil {
+		return Result{}, e
+	}
 	if e = writeManifest(o.Home, pendingName, desired); e != nil {
 		return Result{}, e
 	}
@@ -354,15 +357,6 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	restart = restart || repaired
 	if string(current) != string(unit) {
-		if len(current) > 0 {
-			backup := filepath.Join(root(o.Home), "unit-backups", sum(current)+".task.json")
-			if e = mkdirSafe(o.Home, filepath.Dir(backup), 0700); e != nil {
-				return Result{}, e
-			}
-			if e = atomicWrite(backup, current, 0600); e != nil {
-				return Result{}, e
-			}
-		}
 		if e = atomicWrite(desired.Unit, unit, 0600); e != nil {
 			return Result{}, e
 		}
@@ -458,7 +452,7 @@ func inspectWindowsMetadata(home string, state taskState) (*manifest, *manifest,
 		return nil, nil, nil, e
 	}
 	if len(b) > 0 {
-		recognized := false
+		recognized := pending != nil && backedUp(home, b)
 		for _, m := range []*manifest{old, pending} {
 			if m != nil && sum(b) == m.UnitHash {
 				recognized = true

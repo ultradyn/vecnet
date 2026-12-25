@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -670,6 +671,14 @@ func TestWindowsPendingReadConflictsWithCommitHandle(t *testing.T) {
 	}
 }
 
+// windowsUpgradeFixture is windowsFixture with a small release, for tests of
+// several upgrades.
+func windowsUpgradeFixture(t *testing.T) (Options, *windowsTestHost) {
+	t.Helper()
+	StageFewAssets(t)
+	return windowsFixture(t)
+}
+
 // changeWindowsTemplate makes the running build generate a different task, as a
 // later release may, until the test ends.
 func changeWindowsTemplate(t *testing.T) {
@@ -686,7 +695,7 @@ func changeWindowsTemplate(t *testing.T) {
 	t.Cleanup(func() { windowsDefinition = before })
 }
 func TestWindowsUpgradeAcrossTemplateChange(t *testing.T) {
-	o, h := windowsFixture(t)
+	o, h := windowsUpgradeFixture(t)
 	old := ensureWindowsTest(t, o)
 	changeWindowsTemplate(t)
 	if r, e := Read(o.Home); e != nil || r.Version != "v1" {
@@ -710,7 +719,7 @@ func TestWindowsUpgradeAcrossTemplateChange(t *testing.T) {
 // One failed registration leaves the definition file ahead of the task, and the
 // file can be missing. Both recover, but an edited task is still refused.
 func TestWindowsTaskRecognition(t *testing.T) {
-	o, h := windowsFixture(t)
+	o, h := windowsUpgradeFixture(t)
 	ensureWindowsTest(t, o)
 	o.Version = "v2"
 	h.fail = "register"
@@ -735,5 +744,48 @@ func TestWindowsTaskRecognition(t *testing.T) {
 		if op != "inspect" {
 			t.Fatalf("refused call changed the scheduler: %s", op)
 		}
+	}
+}
+
+// Two upgrades in a row stop half way. The task or its definition file then
+// belongs to neither manifest, but is still vecnet's own.
+func TestWindowsUpgradeRecoversAfterInterruptions(t *testing.T) {
+	for _, steps := range [][]string{{"start", "register"}, {"start", "stop"}, {"register", "stop"}, {"start", "register", "stop", "register"}} {
+		t.Run(strings.Join(steps, ","), func(t *testing.T) {
+			o, h := windowsUpgradeFixture(t)
+			ensureWindowsTest(t, o)
+			// The template changes as well, so no definition can be generated again.
+			changeWindowsTemplate(t)
+			for i, step := range steps {
+				o.Version = fmt.Sprintf("v%d", i+2)
+				h.fail = step
+				if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), step) {
+					t.Fatalf("%s was not interrupted at %s: %v", o.Version, step, e)
+				}
+				h.fail = ""
+				h.task.State = 4 // the next logon starts the task
+			}
+			for _, version := range []string{"v1", "v2", o.Version, "v9"} {
+				next := o
+				next.Version = version
+				if _, e := Preview(context.Background(), next); e != nil {
+					t.Errorf("%s: %v", version, e)
+				}
+			}
+			definition := h.task.Definition
+			h.task.Definition.Arguments += " -Edited"
+			if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "custom or modified") {
+				t.Errorf("edited task: %v", e)
+			}
+			h.task.Definition = definition
+			o.Version = "v9"
+			if r := ensureWindowsTest(t, o); !r.Changed || r.Version != "v9" {
+				t.Fatalf("not recovered: %+v", r)
+			}
+			h.task.Definition = definition
+			if _, e := Ensure(context.Background(), o); e == nil {
+				t.Error("a task put back by hand was replaced")
+			}
+		})
 	}
 }
