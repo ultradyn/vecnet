@@ -2,6 +2,7 @@ package events_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"slices"
@@ -280,4 +281,49 @@ func TestRowDroppedMidDrainNotPosted(t *testing.T) {
 		t.Fatalf("Step sent %d, want 1", n)
 	}
 	wantPosts(t, cb, 1)
+}
+
+// A subscription gives up its slot for the time its callback takes, and for
+// nothing else: many that write to the database at once would hold up the hub's
+// own writes.
+func TestOnlyTheCallbackFreesTheSlot(t *testing.T) {
+	env := testhub.Start(t)
+	dot, _ := env.NewPeer("dot", "d")
+	_, sender := env.NewPeer("session", "s")
+	cb := testhub.NewCallback(t)
+	subscribe(t, env, cb, dot, nil, time.Time{})
+	w := env.Events
+	answered := make(chan int, 1)
+	var held *sql.Tx // the write lock, taken before the answer goes out
+	cb.OnPost(func(n int, _ http.ResponseWriter) {
+		if n == 1 {
+			var err error
+			if held, err = env.Hub.DB.BeginTx(context.Background(), nil); err != nil {
+				t.Error(err)
+			}
+			answered <- w.Waiting()
+		}
+	})
+	send(t, env, sender, dot, "one", "wake", "x")
+	done := make(chan error, 1)
+	go func() { _, err := w.Step(context.Background()); done <- err }()
+	if n := <-answered; n != 1 {
+		t.Errorf("%d subscriptions wait during the POST, want 1", n)
+	}
+	if held == nil {
+		t.FailNow()
+	}
+	// The outcome cannot be stored yet, so the subscription is still served.
+	for end := time.Now().Add(2 * time.Second); w.Waiting() != 0 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if waiting, all := w.Waiting(), w.InFlight(); waiting != 0 || all != 1 {
+		t.Errorf("while the outcome is stored %d of %d wait for a callback, want 0 of 1", waiting, all)
+	}
+	if err := held.Rollback(); err != nil {
+		t.Error(err)
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 }

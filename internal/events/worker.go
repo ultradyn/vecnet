@@ -39,10 +39,11 @@ const (
 	// this long, so a slow callback yields before the end of its batch.
 	drainBudget = ClientTimeout
 	// slotHold is how long a subscription that Run serves counts against
-	// stepParallel once it has read its log, a page of whole events. After that
-	// it is waiting for its callback, and its slot goes to the next one, up to
-	// maxInFlight in all. It is under DefaultInterval, so the next pass finds the
-	// slot free.
+	// stepParallel while it waits for its callback. After that its slot goes to
+	// the next one, up to maxInFlight in all, until the answer comes: the work
+	// between two POSTs writes to the store, and many doing it at once would hold
+	// up the hub's own writes. It is under DefaultInterval, so the next pass finds
+	// the slot free.
 	slotHold    = 500 * time.Millisecond
 	maxInFlight = 64
 
@@ -77,7 +78,7 @@ type Worker struct {
 	mu   sync.Mutex // one Step at a time
 
 	// flight holds the subscriptions being served, by Run or by Step, and when
-	// each began to send: zero while it reads its log. The outbox has no claim of
+	// its POST began: zero while it waits for none. The outbox has no claim of
 	// its own: two drains of one subscription would POST the same row twice.
 	flightMu sync.Mutex
 	flight   map[string]time.Time
@@ -119,11 +120,18 @@ func (w *Worker) begin(id string) bool {
 	return true
 }
 
-// sending notes that id has read its log.
+// sending notes that id waits for its callback from now on.
 func (w *Worker) sending(id string) {
 	w.flightMu.Lock()
 	defer w.flightMu.Unlock()
 	w.flight[id] = time.Now()
+}
+
+// answered notes that id works on its own again.
+func (w *Worker) answered(id string) {
+	w.flightMu.Lock()
+	defer w.flightMu.Unlock()
+	w.flight[id] = time.Time{}
 }
 
 func (w *Worker) end(id string) {
@@ -247,7 +255,6 @@ func (w *Worker) serve(ctx context.Context, s Subscription) (int, error) {
 	if err := w.tail(ctx, s); err != nil {
 		return 0, err
 	}
-	w.sending(s.ID)
 	return w.drain(ctx, s)
 }
 
@@ -505,7 +512,9 @@ func (w *Worker) drain(ctx context.Context, sub Subscription) (int, error) {
 		}
 		attemptStarted := time.Now()
 		observation := hub.RouteAttemptObservation{RouteID: s.ID, DeliveryID: r.eventID, Kind: "events", BodyBytes: len(r.body)}
+		w.sending(s.ID)
 		status, retryAfter, netErr := w.post(ctx, s, r, &observation)
+		w.answered(s.ID)
 		observation.HTTPStatus, observation.NetError = status, netErr
 		result, reason := "delivered", ""
 		retry, dead := false, false
