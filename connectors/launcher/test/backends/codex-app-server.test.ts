@@ -234,40 +234,62 @@ test('temp with temporary alias creates a fresh Git repo and empty initial commi
   assert.equal(await f.git('-C', f.repo, 'rev-parse', 'HEAD'), f.head);
 });
 
-for (const workspaceMode of ['worktree', 'temp'] as const) test(`cleanup keeps a ${workspaceMode} workspace while another worktree lies in an ignored directory of it`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
-  const f = await fixture(t), temp = workspaceMode === 'temp';
-  if (temp) f.config.workspace_root = await persistentScratchRoot(t);
-  const backend = await f.create(), handle = await backend.launch(f.spec('outer', { workspaceMode, ...(temp ? { project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}) }), f.hooks);
+test('cleanup keeps a worktree while another one lies in an ignored directory of it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('outer'), f.hooks);
   const workspace = String(handle.ref.extra!.workspace), side = join(workspace, '.worktrees', 'side');
-  await writeFile(join(workspace, 'kept.txt'), 'committed\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'agent work');
-  await writeFile(join(temp ? workspace : f.repo, '.git', 'info', 'exclude'), '.worktrees/\n');
+  await writeFile(join(f.repo, '.git', 'info', 'exclude'), '.worktrees/\n');
   await f.git('-C', workspace, 'worktree', 'add', '-b', 'side', side);
-  await writeFile(join(side, 'kept.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
+  await writeFile(join(side, 'tracked.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
   await handle.settle('requested'); assert.ok(backend.cleanupWorkspace);
   assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: false, reason: 'nested_worktree' });
-  assert.equal(await readFile(join(side, 'kept.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
+  assert.equal(await readFile(join(side, 'tracked.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
   await f.git('-C', workspace, 'worktree', 'remove', '--force', side);
   assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: true });
   await assert.rejects(stat(workspace), { code: 'ENOENT' });
 });
 
-for (const workspaceMode of ['worktree', 'temp'] as const) test(`cleanup keeps a ${workspaceMode} workspace with work that "git status" does not show`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
-  const f = await fixture(t), temp = workspaceMode === 'temp';
-  if (temp) f.config.workspace_root = await persistentScratchRoot(t);
-  const backend = await f.create(), handle = await backend.launch(f.spec('hidden', { workspaceMode, ...(temp ? { project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}) }), f.hooks);
+test('cleanup keeps a worktree with work that "git status" does not show', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('hidden'), f.hooks);
   const workspace = String(handle.ref.extra!.workspace), clean = () => backend.cleanupWorkspace!(handle.ref);
-  await writeFile(join(workspace, 'kept.txt'), 'committed\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'agent work');
   await handle.settle('requested');
   await f.git('-C', workspace, 'config', 'status.showUntrackedFiles', 'no'); await writeFile(join(workspace, 'new.txt'), 'uncommitted\n');
   assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
   assert.deepEqual(await clean(), { removed: false, reason: 'dirty_workspace' });
-  await rm(join(workspace, 'new.txt')); await f.git('-C', workspace, 'update-index', '--assume-unchanged', 'kept.txt'); await writeFile(join(workspace, 'kept.txt'), 'changed\n');
+  await rm(join(workspace, 'new.txt')); await f.git('-C', workspace, 'update-index', '--assume-unchanged', 'tracked.txt'); await writeFile(join(workspace, 'tracked.txt'), 'changed\n');
   assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
   assert.deepEqual(await clean(), { removed: false, reason: 'files_hidden_from_status' });
-  assert.equal(await readFile(join(workspace, 'kept.txt'), 'utf8'), 'changed\n');
-  await f.git('-C', workspace, 'update-index', '--no-assume-unchanged', 'kept.txt'); await f.git('-C', workspace, 'checkout', '--', 'kept.txt');
+  assert.equal(await readFile(join(workspace, 'tracked.txt'), 'utf8'), 'changed\n');
+  await f.git('-C', workspace, 'update-index', '--no-assume-unchanged', 'tracked.txt'); await f.git('-C', workspace, 'checkout', '--', 'tracked.txt');
   assert.deepEqual(await clean(), { removed: true });
 });
+
+// The whole repository goes with a temporary workspace, so only one with nothing in it may go.
+for (const [name, change] of [
+  ['an untracked file', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }],
+  ['a file that Git ignores', async (f, ws) => { await writeFile(join(ws, '.git', 'info', 'exclude'), 'out.log\n'); await writeFile(join(ws, 'out.log'), 'work\n'); }],
+  ['a commit whose files are gone again', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'rm', '-q', 'new.txt'); await f.git('-C', ws, 'commit', '-m', 'gone'); }],
+  ['a commit that only the reflog knows', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'reset', '--hard', 'HEAD~1'); }],
+  ['a stash', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'stash', '-u'); }],
+  ['a staged file that is gone', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }],
+  ['a worktree elsewhere', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); }],
+  ['its repository in another directory', async (f, ws) => { await f.git('-C', ws, 'init', '--separate-git-dir', join(ws, '..', 'elsewhere')); }],
+  ['a commit in a submodule that was taken out again', async (f, ws) => {
+    await f.git('-C', ws, '-c', 'protocol.file.allow=always', 'submodule', 'add', f.repo, 'lib'); await f.git('-C', join(ws, 'lib'), 'commit', '--allow-empty', '-m', 'only here');
+    await f.git('-C', ws, 'rm', '--cached', '-f', 'lib', '.gitmodules'); for (const path of ['lib', '.gitmodules']) await rm(join(ws, path), { recursive: true });
+  }],
+] as Array<[string, (f: Awaited<ReturnType<typeof fixture>>, workspace: string) => Promise<void>]>) {
+  test(`cleanup keeps a temporary workspace with ${name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t); f.config.workspace_root = await persistentScratchRoot(t);
+    const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+    const path = String(handle.ref.extra!.workspace);
+    await handle.settle('requested'); await change(f, path);
+    assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'temp_workspace_not_empty', path });
+    assert.ok(await stat(join(path, '.git')));
+  });
+}
+async function commitFile(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
+  await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'work');
+}
 
 test('invalid workspace modes and scratch-metadata combinations reject before Git or workspace mutation', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();

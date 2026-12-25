@@ -1,5 +1,38 @@
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { PluginContext } from './backend.ts';
+
+// Reading every file of a large tree, or deleting it, takes minutes on a busy disk.
+const LONG_MS = 10 * 60000;
+// The agent could write the repository's configuration: run no hook and no file monitor that it names, believe no cache, and tell
+// names apart by case where the file system does. Git has no such switch for a clean filter.
+const options = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.untrackedCache=false', 'core.splitIndex=false', 'index.sparse=false',
+  ...(process.platform === 'win32' ? [] : ['core.ignoreCase=false'])].flatMap(option => ['-c', option]);
+// Each option overrides configuration that hides files. Without the locks Git does not write to the index.
+const status = ['--no-optional-locks', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none'];
+
+/** Git as every cleanup runs it in a workspace. Throws unless it succeeds. */
+export function cleanupGit(ctx: PluginContext, workspace: string) {
+  return async (args: string[], timeoutMs = 60000, env?: Record<string, string>): Promise<string> => {
+    const r = await ctx.exec(['git', ...options, '-C', workspace, ...args], { timeoutMs, env });
+    if (r.code !== 0) throw new Error('workspace git operation failed');
+    return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
+  };
+}
+
+/** Whether a temporary workspace holds nothing but the launcher's own first commit. Its repository goes with it, so commits, a
+ * stash, ignored files and what its other worktrees and submodules keep there count as well. */
+export async function isUntouched(ctx: PluginContext, workspace: string): Promise<boolean> {
+  const names = await readdir(workspace), dotGit = join(workspace, '.git');
+  if (names.length !== 1 || names[0] !== '.git' || !(await lstat(dotGit)).isDirectory()) return false;
+  const git = cleanupGit(ctx, workspace);
+  if (resolve(await git(['rev-parse', '--show-toplevel'])) !== workspace || await git(status, LONG_MS)) return false;
+  if (await git(['rev-list', '--all', '--reflog', '--count']) !== '1') return false;
+  for (const kept of ['worktrees', 'modules']) {
+    if ((await readdir(join(dotGit, kept)).catch(error => { if (gone(error)) return []; throw error; })).length) return false;
+  }
+  return true;
+}
 
 const gone = (error: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes(String((error as NodeJS.ErrnoException).code));
 // A path need not be UTF-8. As latin1 text it keeps every byte, and the functions of node:path work on it.
