@@ -481,8 +481,10 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     receipt: (deliveryId, state) => post('/v1/receipts', { body: { delivery_id: deliveryId, state } }),
     activity,
     // signal ends a parked long-poll: at sign-out, or when the pump, which
-    // knows how long it asked the hub to wait, gives up on it.
-    events: ({ after, wait, signal } = {}) => get('/v1/events' + query({ after, wait }), { signal, limit: false }),
+    // knows how long it asked the hub to wait, gives up on it. detail=refs
+    // leaves out what an event says and keeps what it touched, all the page
+    // reads; a hub from before it sends whole events (PROTOCOL §2.3).
+    events: ({ after, wait, signal } = {}) => get('/v1/events' + query({ after, wait, detail: 'refs' }), { signal, limit: false }),
     ack: cursor => post('/v1/ack', { body: { cursor } }),
     send: body => post('/v1/messages', { body, headers: { 'X-Vecnet-Ingress': 'operator_ui' } }),
     react: body => post('/v1/reactions', { body, headers: { 'X-Vecnet-Ingress': 'operator_ui' } }),

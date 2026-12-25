@@ -139,8 +139,8 @@ test('every method calls its route with the secret only in the header', async ()
     [() => api.matrix('thr_1', { after: 'msg_1', limit: 10 }), 'GET', '/v1/admin/threads/thr_1/deliveries?after=msg_1&limit=10'],
     [() => api.readThread('thr_1'), 'POST', '/v1/admin/threads/thr_1/read'],
     [() => api.receipt('dly_1', 'read'), 'POST', '/v1/receipts'],
-    [() => api.events({ wait: 0 }), 'GET', '/v1/events?wait=0'],
-    [() => api.events({ after: 'e1.2', wait: 25 }), 'GET', '/v1/events?after=e1.2&wait=25'],
+    [() => api.events({ wait: 0 }), 'GET', '/v1/events?wait=0&detail=refs'],
+    [() => api.events({ after: 'e1.2', wait: 25 }), 'GET', '/v1/events?after=e1.2&wait=25&detail=refs'],
     [() => api.ack('e1.2'), 'POST', '/v1/ack'],
     [() => api.send({ content: { text: 'hi' } }), 'POST', '/v1/messages'],
     [() => api.presence('idle', '2026-11-02T00:00:00.000Z'), 'POST', '/v1/presence'],
@@ -216,7 +216,7 @@ test('events passes the abort signal; an aborted fetch is status 0, code aborted
   const { api, calls } = harness(() => { throw new DOMException('stopped', 'AbortError'); });
   const error = await api.events({ wait: 25, signal: controller.signal }).catch(e => e);
   assert.equal(calls[0].init.signal, controller.signal);
-  assert.equal(calls[0].url, '/v1/events?wait=25');
+  assert.equal(calls[0].url, '/v1/events?wait=25&detail=refs');
   assert.equal(error.status, 0);
   assert.equal(error.code, 'aborted');
 });
