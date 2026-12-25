@@ -149,6 +149,9 @@ export async function startFakeNativeCodex(dir: string) {
         thread: snapshot(t, method === 'thread/read' ? params.includeTurns === true : params.excludeTurns !== true) }); return;
     }
     if (method === 'thread/turns/list') {
+      if (rejectZeroInputResumes && t.turns.length === 0) {
+        error(-32600, `thread ${t.id} is not materialized yet; thread/turns/list is unavailable before first user message`); return;
+      }
       const offset = params.cursor ? Number(String(params.cursor).replace('native-page:', '')) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) { error(-32602, 'bad cursor'); return; }
       const all = [...t.turns].reverse(), limit = Math.min(params.limit ?? 100, pageSize);

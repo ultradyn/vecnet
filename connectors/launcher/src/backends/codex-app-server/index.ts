@@ -605,7 +605,9 @@ export default definePlugin<CodexConfig>({
           if (reason) {
             let proof: Owned | undefined;
             try { proof = cleanupOwner(r); } catch { /* No cleanup authority. */ }
-            if (proof && !proof.settled && !proof.initialSent && !proof.initialSending && error instanceof Error) {
+            // Without a rollout Codex holds no turn, so a lost send did not arrive.
+            const unsent = proof && !proof.initialSent && (!proof.initialSending || reason === 'no_rollout' && !unanswered.has(proof.tag + '-initial'));
+            if (proof && !proof.settled && unsent && error instanceof Error) {
               Object.defineProperty(error, OWNED_LAUNCH_REFUSAL, { value: { ref: ref(proof), reason } });
             }
           }
@@ -619,7 +621,10 @@ export default definePlugin<CodexConfig>({
         // to read). Archive that exact recorded id directly. An uncertain input
         // dispatch instead requires history and interruption before archiving.
         if (o.initialSent || o.initialSending) {
-          const active = await activeTurn(o.id);
+          const active = await activeTurn(o.id).catch(e => {
+            if (e instanceof CodexRpcError && e.message.startsWith(`thread ${o.id} is not materialized yet`)) return; // No turn yet.
+            throw e;
+          });
           if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
         }
         await call('thread/archive', { threadId: o.id });

@@ -659,6 +659,26 @@ test('launch instructions that Codex never took are sent once more after a resta
   assert.equal(f.methods('turn/start').length, 2); assert.equal(thread.turns.length, 1); assert.equal(f.owned().initialSending, false);
 });
 
+for (const refusal of ['no rollout', 'another error'] as const) {
+  test(`launch instructions lost with the launcher: a resume refused with ${refusal} ${refusal === 'no rollout' ? 'ends the job and says so' : 'leaves it pending'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), h = await launchHarness(t, f); f.daemon.rejectZeroInputResume(true);
+    // The launcher dies in the first turn/start, before it records a failure.
+    h.deps.ledger.updateJob(h.job().jobId, { state: 'launching' }); f.daemon.failNext('turn/start', 'drop');
+    await assert.rejects(h.backend().launch(f.spec(), f.hooks)); assert.equal(h.owned().initialSending, true);
+    await h.restart();
+    if (refusal === 'another error') f.daemon.setMethodUnavailable('thread/resume', { code: -32600, message: 'thread is locked' });
+    const [result] = await reattachAll(h.deps), thread = [...f.daemon.threads.values()][0];
+    const reports = h.deps.ledger.pendingOutbox(100, f.clock.now()).map(row => row.payload as SendRequest).filter(row => row.kind === 'job_status').map(row => row.job_status!);
+    if (refusal === 'another error') {
+      assert.equal(result.outcome, 'unreachable'); assert.equal(h.job().terminal, null); assert.equal(thread.archived, false);
+    } else {
+      assert.equal(result.outcome, 'lost'); assert.equal(h.job().terminal, 'failed'); assert.equal(thread.archived, true);
+      assert.deepEqual(reports.at(-1)!.output, { error: 'backend_error', reason: 'the launch instructions never reached Codex; launch again if the work is still needed', settled_orphan: true });
+    }
+    assert.equal(f.methods('turn/start').length, 1); assert.equal(thread.turns.length, 0);
+  });
+}
+
 test('a session goes on without launch instructions that stay unconfirmed, and never sends them later', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create();
   f.daemon.failNext('turn/start', 'drop'); await assert.rejects(backend.launch(f.spec(), f.hooks));
