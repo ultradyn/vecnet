@@ -113,7 +113,7 @@ test('a row with a missing config or home is set aside, and its reservation stil
     assert.equal(s.state, 'ok', gone);
     if (s.state !== 'ok') return;
     assert.deepEqual(s.bindings.map(b => b.threadId), [first.thread_id], gone);
-    assert.deepEqual(s.unusable.map(row => [row.binding.threadId, row.missing]), [[broken.thread_id, what]], gone);
+    assert.deepEqual(s.unusable, [{ threadId: broken.thread_id, missing: what }], gone);
     for (const [why, conflict] of [
       ['recipient', { ...first, caller: broken.caller }],
       ['thread', { ...first, codex_home: broken.codex_home, thread_id: broken.thread_id }],

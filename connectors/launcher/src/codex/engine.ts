@@ -131,12 +131,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const setAside = new Map<string, InflightRow>();
   /** Of those, the ones whose message is in the thread, and the ones that Go has no proof for. */
   const arrived = new Set<string>(), unproven = new Set<string>(), carriedOver = new Set<string>(), unsettledLogged = new Set<string>();
-  let searchedBack = false;
+  let searchedTo: unknown; // The newest turn that findArrived() has seen.
   const ownersKey = 'owners:' + JSON.stringify([owner.configPath, owner.codexHome, owner.threadId]);
   /** Only an owner that the authority file has named before can have ended. A row of
    * any other one, or a file that cannot be read, is left for parseRow() to quarantine. */
   function recallEarlierBindings() {
-    setAside.clear(); searchedBack = false;
+    setAside.clear(); searchedTo = undefined;
     if (ownershipChanged || !ownsBinding()) return;
     let owners: Owner[] = [];
     try { owners = (JSON.parse(kv.get(ownersKey) ?? '[]') as unknown[]).filter(validOwner); } catch { /* Start a new list. */ }
@@ -163,22 +163,26 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     kv.delete('diagnostic:unresolved:' + key.slice('inflight:'.length)); kv.delete(key);
     setAside.delete(key); arrived.delete(key); unproven.delete(key);
   }
-  /** The thread can be many turns further by now. Look as far back as scan() does,
-   * once; after that the newest turns are enough. */
+  /** The thread can be many turns further by now, so look as far back as scan()
+   * does, but read no turn again that an earlier look has read. */
   async function findArrived() {
-    let open = [...setAside].filter(([key]) => !arrived.has(key)), cursor: string | undefined, limit = 5;
+    let open = [...setAside].filter(([key]) => !arrived.has(key)), cursor: string | undefined, limit = 5, newest: unknown;
     try {
-      for (let turns = 0; open.length && turns < (searchedBack ? 5 : 100); turns += limit) {
+      for (let turns = 0, seen = false; open.length && !seen && turns < 100; turns += limit) {
         const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
         if (!Array.isArray(result.data)) return;
-        for (const turn of result.data) open = open.filter(([key, r]) => {
-          if (holds(turn, r.key)) arrived.add(key);
-          return !arrived.has(key) && turn.id !== (r.attemptTurnId ?? r.priorTurnId); // No older turn can hold it.
-        });
+        newest ??= result.data[0]?.id;
+        for (const turn of result.data) {
+          open = open.filter(([key, r]) => {
+            if (holds(turn, r.key)) arrived.add(key);
+            return !arrived.has(key) && turn.id !== (r.attemptTurnId ?? r.priorTurnId); // No older turn can hold it.
+          });
+          if (turn.id === searchedTo) seen = true;
+        }
         if (typeof result.nextCursor !== 'string') break;
         cursor = result.nextCursor;
       }
-      searchedBack = true;
+      searchedTo = newest ?? searchedTo;
     } catch { /* The next connection looks again. */ }
   }
   /** The accepted claim that Go keeps of an ended binding proves the receipt. Without

@@ -5,10 +5,10 @@ import { PrivateFileError, readPrivateFileSync } from '../private-files.ts';
 import type { Environment } from '../../../hub-client/src/platform.ts';
 
 export type FileState = { state: 'absent' | 'refused' | 'invalid' | 'unlocatable'; reason?: string }
-  | { state: 'ok'; bindings: Binding[]; unusable: UnusableBinding[] };
+  | { state: 'ok'; bindings: Binding[]; unusable: UnusableBinding[]; stored: Binding[] };
 /** A row whose config or home is not there now. Nothing may run for it, but it
  * still reserves its recipient, thread and delivery state. */
-export type UnusableBinding = { binding: Binding; missing: 'config' | 'codex_home' };
+export type UnusableBinding = { threadId: string; missing: 'config' | 'codex_home' };
 const maxBytes = 1_048_576, maxBindings = 1024;
 const threadPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -54,7 +54,7 @@ function present(path: string, kind: 'isFile' | 'isDirectory'): boolean {
   try { return statSync(path)[kind](); } catch { return false; }
 }
 
-function parseRow(x: unknown): { binding: Binding; stateDir: string; missing?: UnusableBinding['missing'] } | undefined {
+function parseRow(x: unknown): { binding: Binding; stored: Binding; stateDir: string; missing?: UnusableBinding['missing'] } | undefined {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return;
   const r = x as Record<string, unknown>;
   const { profile, hub, caller, config_path: config, codex_home: home, thread_id: thread,
@@ -71,10 +71,11 @@ function parseRow(x: unknown): { binding: Binding; stateDir: string; missing?: U
   if (attended !== undefined && typeof attended !== 'boolean') return;
   const configPath = resolvedPath(config), codexHome = resolvedPath(home);
   const missing = !present(configPath, 'isFile') ? 'config' : !present(codexHome, 'isDirectory') ? 'codex_home' : undefined;
-  // As in the CLI: the state is beside the config path as it was bound, not beside what a symlink there leads to.
-  return { missing, stateDir: resolvedPath(dirname(config)), binding: { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
+  const binding: Binding = { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
     threadId: thread, createdAt, expiresAt, attended: attended === true, origin: 'explicit',
-    ...(typeof idle === 'number' && idle > 0 ? { idleDormantMs: Math.round(idle * 3_600_000) } : {}) } };
+    ...(typeof idle === 'number' && idle > 0 ? { idleDormantMs: Math.round(idle * 3_600_000) } : {}) };
+  // As in the CLI: the state is beside the config path as it was bound, not beside what a symlink there leads to.
+  return { missing, binding, stored: { ...binding, configPath: resolve(config), codexHome: resolve(home) }, stateDir: resolvedPath(dirname(config)) };
 }
 
 /** JSON.parse validates syntax, but silently keeps the last duplicate property.
@@ -103,7 +104,8 @@ function parseAuthorityJSON(raw: string): unknown {
   return value;
 }
 
-/** A single malformed or conflicting row invalidates the authority; never choose a
+/** `stored` is every row with its paths as they are written, wherever they lead now.
+ * A single malformed or conflicting row invalidates the authority; never choose a
  * winner by file order. A row whose paths are gone is only set aside. */
 export function readBindings(path: string | undefined, euid: number, env?: Environment, noFollow = false): FileState {
   if (path === undefined) return { state: 'unlocatable' };
@@ -118,7 +120,7 @@ export function readBindings(path: string | undefined, euid: number, env?: Envir
   try { file = parseAuthorityJSON(raw); } catch { return { state: 'invalid', reason: 'json' }; }
   const f = file as { version?: unknown; bindings?: unknown };
   if (!f || typeof f !== 'object' || f.version !== 1 || !Array.isArray(f.bindings) || f.bindings.length > maxBindings) return { state: 'invalid', reason: 'shape' };
-  const bindings: Binding[] = [], unusable: UnusableBinding[] = [], recipients = new Set<string>(), threads = new Set<string>(), profiles = new Set<string>();
+  const bindings: Binding[] = [], unusable: UnusableBinding[] = [], stored: Binding[] = [], recipients = new Set<string>(), threads = new Set<string>(), profiles = new Set<string>();
   for (const row of f.bindings) {
     const parsed = parseRow(row);
     if (!parsed) return { state: 'invalid', reason: 'binding' };
@@ -127,7 +129,8 @@ export function readBindings(path: string | undefined, euid: number, env?: Envir
     const profile = JSON.stringify([stateDir, b.profile, b.as ?? '']);
     if (recipients.has(recipient) || threads.has(thread) || profiles.has(profile)) return { state: 'invalid', reason: 'conflict' };
     recipients.add(recipient); threads.add(thread); profiles.add(profile);
-    if (missing) unusable.push({ binding: b, missing }); else bindings.push(b);
+    stored.push(parsed.stored);
+    if (missing) unusable.push({ threadId: b.threadId, missing }); else bindings.push(b);
   }
-  return { state: 'ok', bindings, unusable };
+  return { state: 'ok', bindings, unusable, stored };
 }

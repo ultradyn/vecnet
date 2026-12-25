@@ -40,13 +40,13 @@ export function authorityPath(env: Record<string, string>): string | undefined {
     return expected;
   } catch { return; }
 }
-/** A row whose config or home is away still names its owner: the path can come back.
- * It admits nothing meanwhile, because the engine and Go check the paths too. */
+/** A row whose config or home is away, or leads elsewhere, still names its owner: the
+ * path can come back. Go admits nothing meanwhile. */
 export function verifyOwner(env: Record<string, string>, owner: Owner, euid: number, now: number): boolean {
   const path = authorityPath(env);
   if (!path || !validOwner(owner)) return false;
   const file = readBindings(path, euid, env);
-  return file.state === 'ok' && [...file.bindings, ...file.unusable.map(row => row.binding)].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now);
+  return file.state === 'ok' && [...file.bindings, ...file.stored].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now);
 }
 export function ownerArgs(b: Owner): string[] {
   return ['--thread', b.threadId, '--codex-home', b.codexHome, '--expect-generation', b.generation ?? '', '--expect-hub', b.hub, '--expect-caller', b.caller];

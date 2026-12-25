@@ -1613,6 +1613,17 @@ test('a Codex home that became a symlink loop reads as unverified, not as an err
   assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
 
+// Go refuses a binding whose path leads elsewhere, and says to try again.
+for (const what of ['codexHome', 'configPath'] as const) test(`a binding whose ${what} is a symlink to another place for a moment goes on once it is back`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), path = h.binding[what]!;
+  renameSync(path, path + '.away'); symlinkSync(path + '.away', path); beside(h, { expired: true });
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); await h.tick(1000);
+  assert.equal(h.sends().length, 0);
+  unlinkSync(path); renameSync(path + '.away', path); beside(h, {}); await connected(h, 20);
+  assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake(); await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
 // The thread went on while nothing was bound.
 for (const turns of [7, 98, 101]) test(`the receipt of an ended binding is ${turns < 100 ? 'found' : 'not looked for'} ${turns} turns back`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
@@ -1628,6 +1639,18 @@ for (const turns of [7, 98, 101]) test(`the receipt of an ended binding is ${tur
   const looked = reads(); h.disconnect(); await connected(h, 5);
   assert.equal(h.opens > 2, true); assert.equal(reads() - looked, turns < 100 ? 0 : 1, 'a reconnect reads only what is new');
   await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']);
+});
+
+test('the receipt of an ended binding is found although many turns ran during a disconnect', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let away = false;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => { if (away) { rpc.close(); throw new CodexRpcError(-1, 'unreachable'); } return rpc; } });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
+  await rebind(h); await h.restart(); assert.deepEqual(h.engine.setAside(), ['w1']);
+  away = true; h.disconnect(); await h.sync();
+  h.fake.recordLater(sent.key, h.clock.now()); h.clock.advance(1);
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); h.fake.addTurns(threadId, 12);
+  away = false; await connected(h, 20);
+  assert.deepEqual(h.engine.setAside(), []); assert.equal(endedSettles(h).length, 1);
 });
 
 // A steer into a turn that was aborted never gets its receipt.
