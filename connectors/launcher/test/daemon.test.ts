@@ -570,18 +570,40 @@ for (const [name, on, reply] of [['the write after a send', 'UPDATE ON outbox', 
   });
 }
 
-test('a long turn that cannot be recorded for 5 minutes is not uploaded every second, and is posted once when the ledger takes it', async t => {
+test('a long turn that cannot be recorded for 5 minutes is uploaded once, and is posted once when the ledger takes it', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h);
   await settle(); // The start of the turn is read.
   const heal = failWrites(h, 'INSERT ON turns'), uploads = () => h.hub.requests.filter(r => r.method === 'PUT' && r.path === '/v1/blobs').length;
-  h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
-  await until(() => uploads() === 1, 'the first upload');
-  for (let s = 0; s < 300; s++) await tick(h, 1000, 5);
-  assert.ok(uploads() >= 5 && uploads() <= 20, `${uploads()} uploads`); assert.deepEqual(h.replies(thread), []);
-  await settle(); heal(); await tick(h); // No upload is under way: the clock would jump over its limit.
+  const before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => uploads() === 1, 'the first upload'); await settle();
+  for (let s = 0; s < 300; s++) await tick(h, 1000, 2);
+  assert.equal(uploads(), 1); assert.deepEqual(h.replies(thread), []);
+  heal(); await tick(h, 1000);
   await until(() => h.replies(thread).length > 0, 'the reply'); await tick(h); await settle();
-  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']);
+  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']); assert.equal(uploads(), 1);
+  assert.deepEqual(h.log.entries.slice(before).map(e => e.msg).filter(m => m !== 'turn consumed mismatch'), ['session turn stream failed; retrying', 'session turn stream goes on']);
 });
+
+for (const [what, rows] of [['the requester settles', [[10, 1], [40, 5], [100, 20]]], ['the requester cancels', [[10, 2], [40, 20]]],
+  ['the job is settled for its deadline', [[45, 10], [100, 20]]], ['the launcher stops, and its backend loses the session', [[10, 2], [40, 10]]]] as const) {
+  for (const [down, after] of rows) test(`a turn that the ledger did not take for ${down} s is posted although ${what} ${after} s after it works again`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    if (/deadline/.test(what)) { h.clock.advance(DAY - 5 * 60_000 - (down + after) * 1000); await settle(); }
+    const heal = failWrites(h, 'INSERT ON turns'); h.backend.finishTurn(jobId, 'the finished result'); await settle(20);
+    for (let s = 0; s < down; s++) await tick(h, 1000, 2);
+    assert.deepEqual(h.replies(thread), []); heal();
+    for (let s = 0; s < after; s++) await tick(h, 1000, 3);
+    const m = message(thread, REQUESTER, 'end');
+    if (/settles$/.test(what)) m.message.metadata['launch.control'] = 'settle';
+    else Object.assign(m.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (/requester/.test(what)) await h.push('delivery', m);
+    if (/stops/.test(what)) { await h.daemon.stop(); h.backend.lose(jobId); await h.restart(); }
+    await until(() => h.statuses(jobId).length === 3, 'the final status'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the finished result']);
+    // A stop can cut off the answer to the receipt, which then goes out again as it was.
+    assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => `${r.state} ${r.note}`))], ['processed undefined']);
+  });
+}
 
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);

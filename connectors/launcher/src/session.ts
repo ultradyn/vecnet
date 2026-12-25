@@ -39,6 +39,8 @@ export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
 const UPLOAD_RETRY_MS = 30_000;
 /** The reply waits this long for the upload at most, tries included. */
 const UPLOAD_LIMIT_MS = 60_000;
+/** The hub deletes an upload that no message names after a day. */
+const UPLOAD_LIFE_MS = 86_400_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
@@ -86,13 +88,15 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let held = false;
   let fence: { promise: Promise<void>; release(): void } | undefined;
   let recovery: ReturnType<Clock['timer']> | undefined, recoveryAttempts = 0;
-  let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0;
+  let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0, streamBroken = false;
+  // The finished upload of a turn that is not recorded yet, for the next reading of that turn.
+  let uploaded: { turnId: string; sha256: string; until: number; attachment: NonNullable<SendRequest['attachments']>[number] } | undefined;
   let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0;
   const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
   const job = () => ledger.job(jobId)!;
-  function serial<T>(fn: () => Promise<T> | T): Promise<T> {
+  function serial<T>(fn: () => Promise<T> | T, quiet = false): Promise<T> {
     const work = chain.then(fn).catch(() => {
-      log.warn('session lane operation failed', { jobId });
+      if (!quiet) log.warn('session lane operation failed', { jobId });
       throw new Error('session lane operation failed');
     });
     chain = work.catch(() => {});
@@ -329,9 +333,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const consumed = inputs.filter(r => !continuing.includes(r));
       const ids = consumed.map(r => r.deliveryId);
       let reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText);
+      const sha256 = reply.fullText === undefined ? '' : createHash('sha256').update(reply.fullText).digest('hex');
+      if (uploaded && (uploaded.turnId !== ev.turnId || uploaded.sha256 !== sha256 || !(clock.now() < uploaded.until))) uploaded = undefined;
+      let unattached = false;
       // Upload outside the synchronous transaction. A crash here may orphan a
       // content-addressed blob, but can never publish a reply without its turn row.
-      if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
+      if (uploaded) reply.req.attachments = [uploaded.attachment];
+      else if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
         const alarm = clock.timer(UPLOAD_LIMIT_MS, () => limit.abort());
         const signal = controller ? AbortSignal.any([controller.signal, limit.signal]) : limit.signal;
@@ -350,8 +358,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           }
           if (blob.retention_class) attachment.retention_class = blob.retention_class;
           reply.req.attachments = [attachment];
+          const ends = Math.min(began + UPLOAD_LIFE_MS, blob.expires_at ? Date.parse(blob.expires_at) : Infinity);
+          uploaded = { turnId: ev.turnId, sha256, until: ends - 60_000, attachment };
         } catch {
-          log.warn('turn text attachment upload failed', { jobId });
+          unattached = true;
           reply = turnReply(current, n, ev, consumed.map(r => r.messageId), redactText, false);
         } finally { alarm.cancel(); }
       }
@@ -370,6 +380,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         }
         ledger.updateJob(jobId, { turnCursor: cursor });
       });
+      uploaded = undefined;
+      if (unattached) log.warn('turn text attachment upload failed', { jobId });
       held = false;
       const w = wrapup();
       if (fresh && w?.state === 'sent') {
@@ -437,17 +449,22 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     pump = (async () => {
       for await (const item of next.turns(job().turnCursor ? { value: job().turnCursor! } : undefined, signal)) {
         if (signal.aborted) break;
-        let wait = await serial(() => event(item.event, item.cursor.value));
+        streamAttempts = 0; // Also for an event that cannot be recorded: a job that ends before it is read again loses it.
+        let wait = await serial(() => event(item.event, item.cursor.value), true);
         while (wait && !signal.aborted) {
           // Fenced: re-run this same completion once its batch is reconciled.
           await untilReleased(wait.released, signal);
-          wait = await serial(() => event(item.event, item.cursor.value));
+          wait = await serial(() => event(item.event, item.cursor.value), true);
         }
         if (signal.aborted) break;
-        streamAttempts = 0; // Only now: an event that cannot be recorded is read again, and its text uploaded again.
+        if (streamBroken) log.info('session turn stream goes on', { jobId });
+        streamBroken = false;
       }
     })().catch(() => {
-      if (!signal.aborted) { failed = true; log.warn('session turn stream failed; retrying', { jobId }); }
+      if (signal.aborted) return;
+      failed = true;
+      if (!streamBroken) log.warn('session turn stream failed; retrying', { jobId });
+      streamBroken = true; // One line until an event is handled again: it can fail every second for hours.
     }).finally(() => {
       pump = undefined;
       if (signal.aborted || stopped || job().state === 'ended') return;

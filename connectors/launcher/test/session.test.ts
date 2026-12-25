@@ -144,6 +144,61 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
   });
 }
+/** A lane that reads a finished long turn again every second, because the ledger does not take it before `heal()`. */
+async function unrecorded(t: TestContext, ref: () => Partial<BlobRef> = () => ({})) {
+  const s = await setup(t), record = s.ledger.recordTurn, turns = s.handle.turns.bind(s.handle), texts: string[] = [];
+  let change = (ev: TurnEvent) => ev;
+  s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  s.handle.turns = async function* (after, signal) { for await (const item of turns(after, signal)) yield { ...item, event: change(item.event) }; };
+  s.deps.hub.putBlob = async bytes => { texts.push(Buffer.from(bytes).toString()); return { sha256: String(texts.length).repeat(64), size: bytes.length, ...ref() }; };
+  await s.emit(finished('long', 'x'.repeat(100 * 1024))); assert.equal(texts.length, 1);
+  return { ...s, texts, from(fn: (ev: Extract<TurnEvent, { type: 'turn_finished' }>) => TurnEvent) { change = ev => ev.type === 'turn_finished' ? fn(ev) : ev; },
+    async pass(seconds: number) { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } },
+    async heal() { s.ledger.recordTurn = record; s.clock.advance(1000); await tick(); } };
+}
+test('a turn that the ledger does not take is read again every second with the same upload, and the log has one line for it', async t => {
+  const s = await unrecorded(t); let reads = 0; s.from(ev => { reads++; return ev; });
+  await s.pass(30); assert.equal(reads, 30); assert.equal(s.texts.length, 1); assert.deepEqual(s.rows(), []);
+  await s.heal(); assert.equal(s.texts.length, 1);
+  assert.deepEqual(s.replies().map(r => r.attachments), [[{ sha256: '1'.repeat(64), size: 100 * 1024, media_type: 'text/markdown', name: 'turn-1.md' }]]);
+  assert.deepEqual(s.log.entries.map(e => [e.level, e.msg, e.meta]), [['warn', 'session turn stream failed; retrying', { jobId: 'job_one' }], ['info', 'session turn stream goes on', { jobId: 'job_one' }]]);
+});
+for (const [name, change] of [['another text', { finalText: 'y'.repeat(100 * 1024) }], ['another turn', { turnId: 'other' }]] as const) {
+  test(`an upload is not used for ${name}`, async t => {
+    const s = await unrecorded(t); s.from(ev => ({ ...ev, ...change }));
+    await s.pass(5); assert.equal(s.texts.length, 2); await s.heal();
+    assert.equal(s.texts[1][0], 'finalText' in change ? 'y' : 'x'); assert.equal(s.texts.length, 2);
+    assert.deepEqual(s.replies().map(r => [r.content.text[0], r.metadata!['launch.turn_id'], r.attachments![0].sha256]), [[s.texts[1][0], 'turnId' in change ? 'other' : 'long', '2'.repeat(64)]]);
+  });
+}
+test('an upload that expires in less than a minute is not used', async t => {
+  let now = () => 0; const ends = () => new Date(now() + 90_000).toISOString();
+  const s = await unrecorded(t, () => ({ blob_id: 'blo_1', retention_class: '1h', expires_at: ends() })); now = s.clock.now;
+  await s.pass(29); assert.equal(s.texts.length, 1);
+  await s.pass(1); assert.equal(s.texts.length, 2);
+  const last = ends(); await s.pass(10); await s.heal();
+  assert.equal(s.texts.length, 2); assert.equal(s.replies()[0].attachments![0].expires_at, last);
+});
+test('an upload without an end is not used after a day: the hub deletes one that no message names', async t => {
+  const s = await unrecorded(t); s.clock.advance(86_338_000); await tick(); assert.equal(s.texts.length, 1);
+  await s.pass(3); assert.equal(s.texts.length, 2);
+  await s.heal(); assert.equal(s.replies()[0].attachments![0].sha256, '2'.repeat(64));
+});
+for (const back of [true, false]) {
+  test(`an upload that failed is tried again while the ledger does not take the turn (the hub ${back ? 'takes it in the end' : 'keeps refusing it'})`, async t => {
+    const s = await setup(t), record = s.ledger.recordTurn; let calls = 0, refuse = true;
+    s.ledger.recordTurn = () => { throw new Error('disk full'); };
+    s.deps.hub.putBlob = async bytes => { calls++; if (refuse) throw new HubError(413, 'too_large'); return { sha256: 'a'.repeat(64), size: bytes.length }; };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024)));
+    for (let n = 0; n < 9; n++) { s.clock.advance(1000); await tick(); }
+    assert.equal(calls, 10); assert.deepEqual(s.rows(), []);
+    refuse = !back; s.clock.advance(1000); await tick(); s.clock.advance(1000); await tick();
+    assert.equal(calls, back ? 11 : 12); s.ledger.recordTurn = record; s.clock.advance(1000); await tick();
+    assert.equal(s.replies().length, 1); assert.deepEqual(s.replies()[0].attachments?.map(a => a.name), back ? ['turn-1.md'] : undefined);
+    assert.match(s.replies()[0].content.text, back ? /; full text attached\]$/ : /the full text could not be attached\]$/);
+    assert.deepEqual(s.log.entries.map(e => e.msg), ['session turn stream failed; retrying', ...(back ? [] : ['turn text attachment upload failed']), 'session turn stream goes on']);
+  });
+}
 test('launch.consumed over 100 ids is capped with launch.consumed_truncated',async t=>{
   const s=await setup(t);const ids=Array.from({length:103},(_,i)=>`msg_${i}`);const r=turnReply(s.job,1,finished(),ids,redactText).req;assert.deepEqual(r.metadata!['launch.consumed'],ids.slice(0,100));assert.equal(r.metadata!['launch.consumed_truncated'],3);
 });
