@@ -9,6 +9,7 @@
 // (blob_id, sha256, size, class, deadline), never URLs.
 import { mediaTypeOf } from './attach-model.js';
 import { hashFile, toHex } from './blob-hash.js';
+import { deadline } from './connection-model.js';
 
 export class APIError extends Error {
   // status 0 means the hub was never reached.
@@ -29,6 +30,11 @@ function query(params) {
   const text = q.toString();
   return text ? '?' + text : '';
 }
+
+// How long a JSON call may take, body included. It is over the hub's own 60 s
+// write limit, so the page does not give up on an answer that is on its way,
+// which may hold a secret the hub shows once.
+const LIMIT_S = 75;
 
 const seg = encodeURIComponent;
 const UNREADABLE = 'unreadable reply from the hub';
@@ -160,9 +166,24 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     return err;
   }
 
+  // A call that runs out of time is a lost network, not 'aborted', which
+  // callers take for a cancel. limit: false leaves the time to the caller; a
+  // blob's bytes take as long as they take.
+  async function request(method, path, { signal, limit = true, ...options } = {}) {
+    if (!limit || options.read === 'blob') return exchange(method, path, { signal, ...options });
+    const own = deadline(LIMIT_S * 1000, signal);
+    try {
+      return await exchange(method, path, { signal: own.signal, ...options });
+    } catch (e) {
+      throw own.late() && e.code === 'aborted' ? new APIError(0, 'network', 'no answer from the hub within ' + LIMIT_S + ' s') : e;
+    } finally {
+      own.done();
+    }
+  }
+
   // meta: resolve to { status, etag, body } so a caller can use the ETag; a
   // 304 (If-None-Match matched) resolves to { status: 304, etag, body: null }.
-  async function request(method, path, { body, headers, signal, read = 'json', meta = false } = {}) {
+  async function exchange(method, path, { body, headers, signal, read = 'json', meta = false }) {
     const hd = { Authorization: 'Bearer ' + secret, Accept: 'application/json', ...headers };
     if (body !== undefined) hd['Content-Type'] = 'application/json';
     let r;
@@ -311,7 +332,8 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     phase('uploading');
     await putDirect(cap.url, headers, new Blob([h.bytes]), { signal, onProgress: onProgress && ((loaded, total) => onProgress(loaded, total, 'uploading')) });
     phase('verifying');
-    const r = await post('/v1/blobs/uploads/' + seg(g.blob_id) + '/complete', { body: {}, signal });
+    // No limit: the hub reads the object back from storage first.
+    const r = await post('/v1/blobs/uploads/' + seg(g.blob_id) + '/complete', { body: {}, signal, limit: false });
     if (!r || r.blob_id !== g.blob_id || r.sha256 !== h.hex || r.size !== size || !verifiedRef(h.hex, r)) throw untrusted('an unverified completion');
     return refFields(r);
   }
@@ -457,9 +479,12 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     },
     // One delivery's receipt (PROTOCOL §2.5): the thread view posts 'read'.
     receipt: (deliveryId, state) => post('/v1/receipts', { body: { delivery_id: deliveryId, state } }),
-    // signal lets a sign-out end a parked long-poll at once.
     activity,
-    events: ({ after, wait, signal } = {}) => get('/v1/events' + query({ after, wait }), { signal }),
+    // signal ends a parked long-poll: at sign-out, or when the pump, which
+    // knows how long it asked the hub to wait, gives up on it. detail=refs
+    // leaves out what an event says and keeps what it touched, all the page
+    // reads; a hub from before it sends whole events (PROTOCOL §2.3).
+    events: ({ after, wait, signal } = {}) => get('/v1/events' + query({ after, wait, detail: 'refs' }), { signal, limit: false }),
     ack: cursor => post('/v1/ack', { body: { cursor } }),
     send: body => post('/v1/messages', { body, headers: { 'X-Vecnet-Ingress': 'operator_ui' } }),
     react: body => post('/v1/reactions', { body, headers: { 'X-Vecnet-Ingress': 'operator_ui' } }),
