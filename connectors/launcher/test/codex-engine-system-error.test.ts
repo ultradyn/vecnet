@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { threadId, minute, hour, harness, active, eventually, ambiguousAfterAccept } from './codex-engine-harness.ts';
+import { mkdirSync, rmdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { threadId, minute, hour, harness, active, eventually, ambiguousAfterAccept, deliveryGuards } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
+import type { CodexRpc } from '../src/codex/rpc.ts';
 
 const skip = process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts';
 const day = 24 * hour, second = 1000;
@@ -253,4 +256,31 @@ test('an old failure that history still shows during the next turn does not outl
   assert.equal(h.sends().length, 0, 'there is no turn to steer yet'); assert.deepEqual(h.engine.liveness(), { live: true });
   lag = false; h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(20 * second);
   await eventually(() => starts(h) === 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+/** Something that runs before a request goes out, or after its answer. */
+type Hook = { before?(m: AllowedMethod, p: any, rpc: CodexRpc): void; after?(m: AllowedMethod, result: any, rpc: CodexRpc): void; notice?(m: string): void };
+const wrapped = (hook: Hook) => (rpc: CodexRpc): CodexRpc => ({ ...rpc,
+  onNotification(fn) { rpc.onNotification((m, p) => { fn(m, p); hook.notice?.(m); }); },
+  async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
+    hook.before?.(m, p, rpc); const result = await rpc.call<T>(m, p, ms); hook.after?.(m, result, rpc); return result;
+  } });
+async function unload(h: RecoveryHarness) {
+  h.fake.setThread({ id: threadId, status: { type: 'notLoaded' } }); h.fake.notify('thread/closed', { threadId }); await h.sync();
+}
+async function idle(h: RecoveryHarness) { h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(second); }
+
+for (const held of ['claim', 'guard'] as const) test(`a refusal that comes and goes while the ${held} runs stops the wake`, { skip }, async t => {
+  // After too many denials Codex calls the thread idle again, so the status does not tell.
+  let ended = 0;
+  const h = await harness(t, { wrap: wrapped({ notice: m => { if (m === 'turn/completed') ended++; } }) });
+  const gate = join(dirname(h.binding.configPath!), 'gate'), lock = h.plan.trace + '.lock';
+  if (held === 'claim') { h.plan.hookGate = gate; h.save(); } else mkdirSync(lock);
+  const runs = () => held === 'claim' ? h.records().filter(r => r.hookClaimed).length : deliveryGuards(h).length, before = runs();
+  const wake = queue(h); await eventually(() => runs() > before, `${held} runs`);
+  h.fake.personTurn(threadId); h.fake.interruptTurn(threadId, 'tooManyDenials'); await eventually(() => ended === 1);
+  if (held === 'claim') writeFileSync(gate, 'open'); else rmdirSync(lock);
+  await wake; for (const ms of [20 * second, minute, hour]) await h.tick(ms);
+  assert.equal(h.sends().length, 0); assert.deepEqual(h.engine.liveness(), failed('tooManyDenials')); assert.deepEqual(h.rows(), []);
+  h.fake.personTurn(threadId); await h.sync(); await h.tick(second); await eventually(() => h.sends().length === 1, 'released for the next turn');
 });

@@ -125,7 +125,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // One record for each thread: a restart must not begin the delays again.
   const failedKey = 'failed_turn:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
   let failed: FailedTurn | undefined, failedRetry: { cancel(): void } | undefined, lookForFailure = false;
-  let turnEpoch = 0, limitReset: number | undefined;
+  let turnEpoch = 0, readEpoch = 0, limitReset: number | undefined;
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -779,7 +779,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const epoch = turnEpoch, result = await call('thread/turns/list', { threadId: b.threadId, limit: 1 });
     if (epoch !== turnEpoch) return latest(); // Another turn began, and this answer may not have it.
     if (!Array.isArray(result.data)) return undefined;
-    observeTurn(result.data[0]); return result.data[0];
+    observeTurn(result.data[0]); readEpoch = epoch; return result.data[0];
   }
   const turnTime = (at: unknown) => dateTime(typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : undefined);
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
@@ -910,7 +910,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         log.warn('codex_guard_failed', { threadId: b.threadId });
         await verifyAdmission(true); await releaseInflight(r); scheduleDeliveryRetry(); return;
       }
-      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid()) {
+      // A turn that came and went meanwhile can have been refused, so read history again.
+      if (!running || !liveness().live || proofBlocksDelivery() || !guard.valid() || (r.method === 'turn/start' && readEpoch !== turnEpoch)) {
         // The release settles this attempt itself when the guard is already gone.
         try { await guard.finish('rejected'); } catch { log.warn('codex_guard_failed', { threadId: b.threadId }); }
         await releaseInflight(r); scheduleDeliveryRetry(); return;
