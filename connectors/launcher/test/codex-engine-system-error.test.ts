@@ -663,7 +663,10 @@ test('messages that wait at the due time are what this turn brings', { skip }, a
 
 test('it ends 24 hours after the first failure, and a new message still goes out', { skip }, async t => {
   const h = await harness(t); await wokenThenFails(h, 'serverOverloaded'); const from = h.clock.now(); let at = from;
-  while (h.clock.now() < from + 2 * day) { const n = starts(h); await h.tick(5 * minute); if (starts(h) > n) { at = h.clock.now(); await fail(h, 'serverOverloaded'); } }
+  while (h.clock.now() < from + 2 * day) { // From one try to the next: steps of five minutes take half a minute in all.
+    const n = starts(h), now = h.engine.liveness() as any, due = Date.parse(now.retry_at) - h.clock.now();
+    await h.tick(now.live ? hour : due > 0 ? due + second : 5 * minute); if (starts(h) > n) { at = h.clock.now(); await fail(h, 'serverOverloaded'); }
+  }
   assert.ok(at - from > 22 * hour && at - from <= day + 5 * minute, `the last after ${(at - from) / hour} hours`); assert.deepEqual(h.engine.liveness(), { live: true });
   const n = starts(h); await queue(h); await eventually(() => starts(h) === n + 1); assert.equal(carried(h).length, 2);
   await fail(h, 'serverOverloaded'); await startsAt(h, later(h, 60), 'its own failed turn is followed up too'); asks(h);

@@ -1,7 +1,11 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. codex-engine-system-error, 2026-12-26: an estimate, 61 s locally beside 129 s for codex-engine-4 (112 s here), split by registration into two even halves. On Windows its tests are skipped.",
   "profiles": {
     "linux": {
+      "connectors/launcher/test/codex-engine-system-error.test.ts": {
+        "seconds": 54,
+        "shards": 2
+      },
       "connectors/hub-client/test/client.test.ts": {
         "seconds": 0.599
       },
@@ -175,6 +179,9 @@
       }
     },
     "windows": {
+      "connectors/launcher/test/codex-engine-system-error.test.ts": {
+        "seconds": 0.52
+      },
       "connectors/hub-client/test/client.test.ts": {
         "seconds": 0.776
       },
