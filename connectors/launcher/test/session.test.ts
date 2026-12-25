@@ -144,6 +144,23 @@ for (const [name, upload] of [['is repeated', async () => { throw new HubError(5
     assert.match(s.replies()[0].content.text, /the full text could not be attached\]$/);
   });
 }
+test('two turns that end before the job is settled for its deadline are both posted, whatever the upload of the first one does', async t => {
+  const lost: string[] = [], late: string[] = [], margin = 5000;
+  for (const answers of [true, false]) for (const back of [3, 8, 15, 25]) for (const before of [5, 10, 15, 20, 30]) {
+    const s = await setup(t), settleAt = s.job.deadlineAt - margin, end = settleAt - before * 1000; s.deps.deadlineMarginMs = margin;
+    s.clock.timer(settleAt - s.clock.now(), () => void s.lane.settle('wrapup', 'deadline')); s.clock.advance(end - s.clock.now());
+    s.deps.hub.putBlob = async (bytes, _type, signal) => {
+      if (s.clock.now() < end + back * 1000) { if (!answers) await s.clock.sleep(300_000, signal); throw new HubError(503, 'unavailable'); }
+      return { sha256: 'a'.repeat(64), size: bytes.length };
+    };
+    await s.emit(finished('long', 'x'.repeat(100 * 1024))); await s.emit(finished('second'));
+    let posted = 0; const name = `${answers ? 'refused' : 'no answer'} for ${back} s, ${before} s before`;
+    for (let n = 0; n < 500 && !s.statuses().length; n++) { s.clock.advance(250); await tick(); if (!posted && s.replies().length) posted = s.clock.now(); }
+    if (s.replies().length !== 2) lost.push(name); if (posted > settleAt - (before > 8 ? 5000 : 2000)) late.push(name);
+    assert.deepEqual(s.statuses().map(r => r.state), ['succeeded']);
+  }
+  assert.deepEqual([lost, late], [[], []]);
+});
 /** A lane that reads a finished long turn again every second, because the ledger does not take it before `heal()`. */
 async function unrecorded(t: TestContext, ref: () => Partial<BlobRef> = () => ({})) {
   const s = await setup(t), record = s.ledger.recordTurn, turns = s.handle.turns.bind(s.handle), texts: string[] = [];

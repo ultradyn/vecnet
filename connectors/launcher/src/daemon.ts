@@ -337,7 +337,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
-        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver,
+        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms,
         onActivity: id => idle.touch(id), onEnded: ended,
       });
       lanes.set(jobId, lane);

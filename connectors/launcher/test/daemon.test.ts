@@ -605,6 +605,32 @@ for (const [what, rows] of [['the requester settles', [[10, 1], [40, 5], [100, 2
   });
 }
 
+/** For a harness made after it: every upload is refused, or gets no answer. Returns how many there were. */
+function failUploads(t: TestContext, answer: 'refused' | 'unanswered'): () => number {
+  const real = globalThis.fetch; let uploads = 0;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => {
+    if (init?.method !== 'PUT') return real(url, init);
+    uploads++;
+    if (answer === 'refused') return Promise.resolve(new Response('{"error":{"code":"blob_unavailable"}}', { status: 503 }));
+    return new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+  };
+  return () => uploads;
+}
+for (const answer of ['refused', 'unanswered'] as const) for (const margin of [1, 20, 30]) for (const before of [5, 20]) {
+  test(`the reply is out before the deadline although its upload is ${answer} (margin ${margin} s, the turn ends ${before} s before it)`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t, { cfg: { idle: { settle_opaque_ms: '1h', settle_observable_ms: '2h', deadline_margin_ms: `${margin}s` } } });
+    const { jobId, thread } = await launched(h);
+    await settle(); h.clock.advance(DAY - (margin + before) * 1000); await settle();
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result');
+    let left = 0;
+    for (let n = 0; n < 2 * (before + 40) && h.statuses(jobId).length < 3; n++) { if (!h.replies(thread).length) left = T0 + DAY - h.clock.now(); await tick(h, 500, 5); }
+    assert.ok(left > margin * 1000, `${left} ms left`); await until(() => h.statuses(jobId).length === 3, 'the final status');
+    assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[1]?.content.text, 'the second result');
+  });
+}
+
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');

@@ -250,7 +250,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
 - A backend that asks for approval only in its own UI (T3's ask mode, Paseo permission waits) cannot be answered through vecnet: you get one note per turn saying the agent is waiting there.
 - If you do not answer in time (default 15 minutes) the prompt resolves to the backend's deny option, or escalates if the launcher is configured to. An operator prompt's expiry always denies.
 
-**Controls.** Send a message with `metadata["launch.control"]` set to `"interrupt"` (stop the running turn, keep the session), `"settle"` (end now; `succeeded {ended: "settled"}`) or `"extend"` (reset the idle clock once). Only you and the operator can; anyone else's control is ignored with `not_relayed`.
+**Controls.** Send a message with `metadata["launch.control"]` set to `"interrupt"` (stop the running turn, keep the session), `"settle"` (end now; `succeeded {ended: "settled"}`) or `"extend"` (reset the idle clock once). Only you and the operator can; anyone else's control is ignored with `not_relayed`. A `settle` that arrives while the full text of a long reply is uploaded can end the session before the launcher has read a second turn that was started in the backend itself; that turn is then not reported.
 
 **Cancel.** Post `kind: "job_status"` with `job_status {job_id, sequence: 1, state: "cancelled"}`, in reply to the launch message. The launcher interrupts, settles and reports `cancelled {branch, head_sha, workspace_kept}`. Your `sequence` is not the job's and is never refused as stale (§5.6).
 

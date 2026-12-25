@@ -18,6 +18,8 @@ export type EndReason = 'idle_wrapup' | 'settled' | 'deadline' | 'requester_reti
 export interface LaneDeps {
   ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Pick<Directory, 'name' | 'isOperator' | 'operatorPeerId'>;
   hub: Pick<HubApi, 'fetchBlob' | 'putBlob'>; clock: Clock; log: Log; self: string; caps: BackendCapabilities;
+  /** How long before its deadline a job is settled. */
+  deadlineMarginMs?: number;
   deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }>;
   onActivity(jobId: string): void; onEnded(jobId: string): void;
 }
@@ -39,6 +41,8 @@ export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
 const UPLOAD_RETRY_MS = 30_000;
 /** The reply waits this long for the upload at most, tries included. */
 const UPLOAD_LIMIT_MS = 60_000;
+/** It ends this long before the job is settled for its deadline, so that a turn behind it is still read, but has UPLOAD_LEAST_MS. */
+const UPLOAD_SPARE_MS = 5000, UPLOAD_LEAST_MS = 3000;
 /** The hub deletes an upload that no message names after a day. */
 const UPLOAD_LIFE_MS = 86_400_000;
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24);
@@ -341,7 +345,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (uploaded) reply.req.attachments = [uploaded.attachment];
       else if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         const bytes = Buffer.from(reply.fullText), began = clock.now(), limit = new AbortController();
-        const alarm = clock.timer(UPLOAD_LIMIT_MS, () => limit.abort());
+        const spare = current.deadlineAt - (deps.deadlineMarginMs ?? 0) - UPLOAD_SPARE_MS - began;
+        const alarm = clock.timer(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare)), () => limit.abort());
         const signal = controller ? AbortSignal.any([controller.signal, limit.signal]) : limit.signal;
         try {
           // The lane and the reply wait for this. The tries outlast a restart of the hub.
