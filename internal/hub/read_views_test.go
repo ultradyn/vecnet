@@ -46,6 +46,8 @@ func TestReadViewsNeedNoWriteLock(t *testing.T) {
 		"Principals":              func() (any, error) { return env.Hub.Principals(ctx) },
 		"OnboardingStatus":        func() (any, error) { return env.Hub.OnboardingStatus(ctx, op, onboard.RequestID) },
 		"OnboardingDigestMatches": func() (any, error) { return env.Hub.OnboardingDigestMatches(ctx, op, normalized) },
+		"PeerPrincipal":           func() (any, error) { return env.Hub.PeerPrincipal(ctx, peer) },
+		"OnboardReplay":           func() (any, error) { return env.Hub.OnboardReplay(ctx, op, normalized) },
 	}
 	want := map[string]any{}
 	for name, view := range views {

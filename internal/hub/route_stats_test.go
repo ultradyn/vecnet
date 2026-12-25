@@ -729,13 +729,13 @@ func (r *t2ReadRows) Next(dest []driver.Value) error {
 
 func t2Interpose(t *testing.T, e *testhub.Env, p *t2ReadProbe) *sql.DB {
 	t.Helper()
-	original := e.Hub.DB.DB
+	original := *e.Hub.DB
 	dsn := "file:" + filepath.Join(e.Hub.Cfg.DataDir, "hub.db") + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	wrapped := sql.OpenDB(t2ReadConnector{base: original.Driver(), dsn: dsn, p: p})
 	wrapped.SetMaxOpenConns(4)
-	e.Hub.DB.DB = wrapped
-	t.Cleanup(func() { wrapped.Close(); e.Hub.DB.DB = original })
-	return original
+	e.Hub.DB.DB, e.Hub.DB.Writer = wrapped, nil // writes go through it too
+	t.Cleanup(func() { wrapped.Close(); e.Hub.DB.DB, e.Hub.DB.Writer = original.DB, original.Writer })
+	return original.DB
 }
 
 func t2Released(t *testing.T, db *sql.DB, p *t2ReadProbe) {

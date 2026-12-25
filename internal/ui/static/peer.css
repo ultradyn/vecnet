@@ -81,7 +81,7 @@ body[data-route=peer] .va .col{max-width:1120px}
 .pv-routes .btn.sm{min-height:28px;padding:3px 10px;font-size:12px;white-space:nowrap}
 .pv-routes .btn.bad{color:var(--bad)}
 .pv-routes .btn.armed{border-color:var(--bad)}
-.pv-rt-missing{margin:4px 0 12px;padding:10px 14px;border:1px solid #fbbf2455;border-left:3px solid var(--wake);border-radius:8px;background:#fbbf240d;font-size:13px;line-height:1.55;color:var(--muted)}
+.pv-rt-missing,.pv-rt-wait{margin:4px 0 12px;padding:10px 14px;border:1px solid #fbbf2455;border-left:3px solid var(--wake);border-radius:8px;background:#fbbf240d;font-size:13px;line-height:1.55;color:var(--muted)}
 .pv-rt-missing b{color:var(--text);font-weight:600}
 .pv-rt-acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
 .pv-rt-form{margin-top:14px;padding:12px 16px 14px;border:1px solid var(--line);border-radius:9px;background:#0c1120}

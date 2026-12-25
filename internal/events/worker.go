@@ -676,11 +676,6 @@ func (w *Worker) record(ctx context.Context, s Subscription, r outboxRow, status
 		if err := w.Store.settle(ctx, s.ID, r.eventID, "", status, now); err != nil {
 			return false, true, err
 		}
-		if strings.HasPrefix(r.eventID, deliveryPrefix) {
-			if err := w.Hub.AcceptEventPush(ctx, r.eventID, now); err != nil {
-				return true, true, err
-			}
-		}
 		return true, false, nil
 	case netErr == nil && (status == http.StatusGone || status == http.StatusRequestEntityTooLarge):
 		return false, false, w.Store.settle(ctx, s.ID, r.eventID, "http_"+strconv.Itoa(status), status, now)

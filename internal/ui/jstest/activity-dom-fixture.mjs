@@ -14,7 +14,7 @@ function detach(node) {
 }
 function classList(el) {
   const has = () => el.className.split(/\s+/).filter(Boolean), set = cs => { el.className = [...new Set(cs)].join(' '); };
-  return { contains: c => has().includes(c), add: (...cs) => set([...has(), ...cs]), remove: (...cs) => set(has().filter(c => !cs.includes(c))), toggle: (c, on = !has().includes(c)) => set([...has().filter(x => x !== c), ...(on ? [c] : [])]) };
+  return { [Symbol.iterator]: () => has()[Symbol.iterator](), contains: c => has().includes(c), add: (...cs) => set([...has(), ...cs]), remove: (...cs) => set(has().filter(c => !cs.includes(c))), toggle: (c, on = !has().includes(c)) => set([...has().filter(x => x !== c), ...(on ? [c] : [])]) };
 }
 export class El {
   constructor(tag, ns = null) { this.tag = tag; this.namespaceURI = ns; this.attrs = {}; this.kids = []; this.on = {}; this.className = ''; this.parentNode = null; }
@@ -42,9 +42,22 @@ export class El {
   focus() { if (!this.disabled) document.activeElement = this; }
   getBoundingClientRect() { return { left: 0, width: 240 }; }
   contains(el) { return el === this || this.children.some(k => k.contains(el)); }
-  // Simple selectors and comma lists of them: tag, .class, #id, [attribute].
+  get dataset() { return Object.fromEntries(Object.entries(this.attrs).filter(([k]) => k.startsWith('data-')).map(([k, v]) => [k.slice(5).replace(/-(.)/g, (_, c) => c.toUpperCase()), v])); }
+  set dataset(v) { Object.defineProperty(this, 'dataset', { value: v }); }
+  // Comma lists of selectors made of tag, .class, #id, [attribute] and
+  // [attribute=value], also one inside another ("ul li").
   // As in a browser, :focus-visible is the focus of someone at the keyboard.
-  matches(s) { return s.split(',').map(x => x.trim()).some(x => x === ':focus-visible' ? document.activeElement === this && !document.pointer : x[0] === '.' ? this.className.split(/\s+/).includes(x.slice(1)) : x[0] === '#' ? this.attrs.id === x.slice(1) : x[0] === '[' ? Object.hasOwn(this.attrs, x.slice(1, -1)) : this.tag === x); }
+  matches(s) {
+    const one = x => x === ':focus-visible' ? document.activeElement === this && !document.pointer
+      : x.match(/^[\w-]+|[.#][\w-]+|\[[^\]]+\]/g).every(p => {
+        if (p[0] === '.') return this.className.split(/\s+/).includes(p.slice(1));
+        if (p[0] === '#') return this.attrs.id === p.slice(1);
+        if (p[0] !== '[') return this.tag === p;
+        const [name, value] = p.slice(1, -1).split('=');
+        return Object.hasOwn(this.attrs, name) && (value === undefined || this.attrs[name] === value.replaceAll('"', ''));
+      });
+    return s.split(',').some(x => { const path = x.trim().split(/\s+/), own = path.pop(); return one(own) && (!path.length || !!this.parentNode?.closest(path.join(' '))); });
+  }
   closest(s) { for (let e = this; e; e = e.parentNode) if (e.matches(s)) return e; return null; }
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
   querySelectorAll(s) { return this.children.flatMap(k => [...(k.matches(s) ? [k] : []), ...k.querySelectorAll(s)]); }

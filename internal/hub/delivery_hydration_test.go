@@ -163,7 +163,7 @@ func TestDeliveryReferenceClaimFailureIsAtomic(t *testing.T) {
 			guardExec(t, env, `UPDATE deliveries SET body_sha256=? WHERE event_seq=10`, badHash)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			env.Hub.DB.SetMaxOpenConns(1) // hydration must use the claim's transaction
+			env.OneConnection(t) // hydration must use the claim's transaction
 			due, err := env.Hub.ClaimDue(ctx, env.Now.Now(), 100)
 			var storage *eventpayload.StorageError
 			if !errors.As(err, &storage) || len(due) != 0 {

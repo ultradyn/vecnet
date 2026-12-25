@@ -6,7 +6,7 @@ import { assert, cleanBuild, run, withDemo } from './lib.mjs';
 import { withTui } from './tmux.mjs';
 
 // A valid 1x1 PNG, built into this test rather than committed as a fixture file.
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
 
 try {
   await withDemo({}, async ctx => {

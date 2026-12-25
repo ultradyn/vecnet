@@ -329,6 +329,9 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	// From here on setup only reads, and other config changes wait only 2s.
 	configUnlock()
 	warning := worker.temporaryHooksWarning(settings)
+	if worker.codexHooksRolledBack(settings) {
+		warning = rolledBackHooks(settings)
+	}
 	if warning != "" {
 		a.warn("%s", warning)
 	}

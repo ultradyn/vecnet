@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -570,6 +571,70 @@ func TestBackfillCapacityWALLocksAndFull(t *testing.T) {
 		p := slice(t, env.Hub, hub.BackfillLimits{})
 		if p.PausedReason != "lock_pressure" {
 			t.Fatalf("lock pressure: %+v", p)
+		}
+	})
+	t.Run("a_write_has_the_turn", func(t *testing.T) {
+		env, _ := backfillEnv(t)
+		// Taken on another goroutine, as a write's would be, and before SQLite's lock.
+		turn := func() (end func()) {
+			t.Helper()
+			took := make(chan func(), 1)
+			go func() {
+				end, _ := env.Hub.DB.TryWrite(context.Background())
+				took <- end
+			}()
+			if end = <-took; end == nil {
+				t.Fatal("the turn is taken")
+			}
+			return end
+		}
+		end := turn()
+		p := slice(t, env.Hub, hub.BackfillLimits{})
+		if p.PausedReason != "lock_pressure" || p.Processed != 0 {
+			t.Errorf("beside a write that goes on: %+v", p)
+		}
+		start := time.Now()
+		for range 10 { // each would wait for 1 s
+			ctx, stop := context.WithCancel(context.Background())
+			time.AfterFunc(20*time.Millisecond, stop)
+			if p, err := env.Hub.BackfillDeliverySlice(ctx, hub.BackfillLimits{}); !errors.Is(err, context.Canceled) || p.Processed != 0 {
+				t.Errorf("a stop while it waits: %+v, %v", p, err)
+			}
+		}
+		if took := time.Since(start); took > 6*time.Second {
+			t.Errorf("held up 10 stops for %v", took)
+		}
+		time.AfterFunc(50*time.Millisecond, end)
+		if p := slice(t, env.Hub, hub.BackfillLimits{}); p.PausedReason != "" || p.Processed == 0 {
+			t.Errorf("behind a write that ends: %+v", p)
+		}
+		turn()() // the slice has given it back
+	})
+	t.Run("writes_never_stop", func(t *testing.T) {
+		env, _ := backfillEnv(t)
+		ctx, stop := context.WithCancel(context.Background())
+		var writers sync.WaitGroup
+		defer func() { stop(); writers.Wait() }()
+		for range 4 {
+			writers.Go(func() {
+				for ctx.Err() == nil {
+					if err := env.Hub.DB.Tx(ctx, func(*sql.Tx) error { time.Sleep(5 * time.Millisecond); return nil }); err != nil && ctx.Err() == nil {
+						t.Error(err)
+					}
+				}
+			})
+		}
+		for env.Hub.DB.WritesWaiting() < 3 {
+			time.Sleep(time.Millisecond)
+		}
+		converted, paused := 0, map[string]int{}
+		for range 20 {
+			p := slice(t, env.Hub, hub.BackfillLimits{Rows: 1})
+			converted += p.Converted
+			paused[p.PausedReason]++
+		}
+		if converted == 0 {
+			t.Errorf("no slice converted a row beside steady writes: %v", paused)
 		}
 	})
 	t.Run("sqlite_full", func(t *testing.T) {
