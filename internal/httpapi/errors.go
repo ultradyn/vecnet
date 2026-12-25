@@ -48,8 +48,8 @@ func writeErr(w http.ResponseWriter, status int, code, msg string, details map[s
 // eventlog.ErrCursorPurged → 409 cursor_purged with details.oldest_cursor;
 // *envelope.SchemaError → 400 invalid_body with details.path;
 // auth.ErrUnauthenticated → 401 unauthenticated; *http.MaxBytesError → 413
-// payload_too_large; store.ErrBusy → 503 storage_busy; anything else → 500 internal, logged, with a body that
-// says only "internal".
+// payload_too_large; store.ErrBusy → 503 storage_busy; anything else → 500
+// internal, logged, with a body that says only "internal".
 func writeError(w http.ResponseWriter, err error) {
 	var apiErr *hub.APIError
 	var schemaErr *envelope.SchemaError

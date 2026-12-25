@@ -177,7 +177,7 @@ func (db *DB) TryWrite() (end func(), ok bool) {
 	}
 }
 
-// WritesWaiting is how many writes wait for their turn.
+// WritesWaiting is how many writes wait for their turn. Tests order writes by it.
 func (db *DB) WritesWaiting() int {
 	if db.gate == nil {
 		return 0
