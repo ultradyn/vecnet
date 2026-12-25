@@ -612,6 +612,8 @@ test('the card points out a label that refuses although its answer allows, and n
   for (const [label,refuses] of [
     // Behind a number, a key, "please" or "always".
     ['1. No',true],['2) Deny',true],['3. No, and tell it what to do differently',true],['[n] No',true],['(b) Reject',true],['n) No',true],['Please cancel',true],['Please deny',true],['1. Please deny',true],['Always deny',true],['Please always deny',true],['✗ Deny',true],['10. Cancel',true],
+    // The launcher's own answer that asks the operator has this name.
+    ['Escalate',true],['Escalate to operator',true],['2. Escalate',true],['Allow npm run escalate',false],
     // Further on only a plain verb counts, behind a comma.
     ["Don't ask again, and deny",true],['Yes, deny it',true],['Skip this, and reject',true],['OK, abort',true],
     ['Yes, no need to ask again',false],['I approve, no changes',false],['Yes, and never ask again',false],['Yes, not only once',false],['Yes, stop asking',false],

@@ -233,7 +233,7 @@ const LASTING: Partial<Record<Grant, { applies: string; said: RegExp }>> = {
 };
 // Further on in a label these words can belong to the command that it names, as in --no-verify. Behind a comma only the verbs
 // count: "Yes, no need to ask again" allows. A number or a key, as in "1. No" and "[n] No", can stand in front.
-const DENIES = /^\W*(?:\d+\W+|\w[\])}.:]\W*)?(?:(?:please|always) ){0,2}(?:deny|reject|decline|refuse|cancel|no|never|not|stop|block|abort)\b|, (?:and )?(?:deny|reject|decline|refuse|cancel|block|abort)\b|\b(?:do not|don['’]?t)\b(?! (?:ask|prompt)\b)/i;
+const DENIES = /^\W*(?:\d+\W+|\w[\])}.:]\W*)?(?:(?:please|always) ){0,2}(?:deny|reject|decline|refuse|cancel|no|never|not|stop|block|abort|escalate)\b|, (?:and )?(?:deny|reject|decline|refuse|cancel|block|abort)\b|\b(?:do not|don['’]?t)\b(?! (?:ask|prompt)\b)/i;
 const saysGrant = (label: string, said: RegExp) => said.test(label) && !DENIES.test(label) && !/\b(?:once|only|not)\b/i.test(label);
 /** Labels for the list in brackets, or their number: one with other characters could pass for the end of that list. */
 function named(labels: string[], max: number): string {
@@ -283,7 +283,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   // reported call without a command does. A field named command does not mean
   // that the tool runs it. Otherwise the raw request is there when it fits.
   const moreInput = inputUnread && (full.kind === 'network' || full.kind === 'edit');
-  const toolFirst = full.kind === 'mcp_tool' || moreInput || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
+  const toolFirst = full.kind === 'mcp_tool' || moreInput || (inputUnread && full.kind === 'other' && paths.length > 0) || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
   const rawNeeded = toolFirst || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
   const unsureParts = unsure.named || (rawNeeded && unsure.raw) || offered.some(o=>redactShownText(o.label).unsure);
   let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),

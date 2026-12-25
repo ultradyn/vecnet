@@ -242,6 +242,12 @@ test('a bearer value behind an escaped space stays hidden',()=>{
   ] as const) assert.deepEqual(redactCommandText(command),{text:shown,changed:true,unsure},command);
   assert.deepEqual(redactArguments(['bash','-lc','curl -H Authorization:\\ Bearer\\ S3CRET x']),{argv:['bash','-lc','curl -H Authorization:\\ Bearer\\ [redacted] x'],changed:true,unsure:true});
   assert.equal(redactShownText('curl -H Authorization:\\ Bearer\\ S3CRET').text,'curl -H Authorization:\\ Bearer\\ [redacted]');
+  // More than one space, and a line that goes on.
+  for (const [command,shown] of [
+    ['curl -H Authorization:\\ Bearer\\ \\ S3CRET https://e.example','curl -H Authorization:\\ Bearer\\ \\ [redacted] https://e.example'],
+    ['curl -H "Authorization: Bearer \\\nS3CRET" https://e.example','curl -H "Authorization: Bearer \\\n[redacted]" https://e.example'],
+    ['curl -H Authorization:\\ Bearer\\ \\\nS3CRET https://e.example','curl -H Authorization:\\ Bearer\\ \\\n[redacted] https://e.example'],
+  ] as const) { const r=redactCommandText(command);assert.deepEqual([r.text,r.changed],[shown,true],command);assert.equal(redactShownText(command).text,shown); }
   // Behind Bearer without a space stands no value.
   for (const command of ['cd C:\\Bearer\\S3CRET','rg bearer\\b src']) assert.equal(redactCommandText(command).changed,false,command);
 });

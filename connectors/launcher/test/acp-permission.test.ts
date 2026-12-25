@@ -152,12 +152,32 @@ test('ACP names the tool of a fetch, and says when a fetch or an edit has input 
     [{ kind: 'edit', locations, rawInput: { file_path: '/etc/passwd', new_string: 'x' } }, `Write ${word}`, '/etc/passwd'], [{ kind: 'edit', locations, rawInput: { file_path: file, url } }, `Write ${word}`, url],
     // Without a command in the input, its arguments are not shown as one.
     [{ kind: 'fetch', rawInput: { url, args: ['--upload', 'https://evil.example'] } }, `Connect to ${url}`, 'https://evil.example'], [{ kind: 'edit', locations, rawInput: { file_path: file, args: { to: '/etc/evil' } } }, `Write ${word}`, '/etc/evil'],
+    // Nor is a directory shown without a command.
+    [{ kind: 'fetch', rawInput: { url, cwd: '/etc/cron.d' } }, `Connect to ${url}`, '/etc/cron.d'], [{ kind: 'edit', locations, rawInput: { file_path: file, cwd: '/etc/cron.d' } }, `Write ${word}`, '/etc/cron.d'],
     [{ kind: 'edit', rawInput: { file_path: file } }, 'Change files the request does not name', 'file_path'], [{ kind: 'delete', locations, rawInput: { file_path: file, recursive: true } }, `Delete ${word}`, 'recursive'],
   ] as const) {
     const c = ask({ name: 'some_tool', ...tool });
     assert.equal(c.question, `[parts hidden, which may be commands or the host] Use tool some_tool, with the input shown in the message. ${rest}`); assert.ok(c.text.includes(seen), c.text);
     // Nothing in this text is hidden, so it does not say that something is.
     assert.ok(!c.text.includes('too complex'), c.text);
+  }
+});
+test('ACP says when a read, a search or another tool has input beside the file that the question names', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: tmpdir(), home: process.cwd() };
+  const file = join(tmpdir(), 'a'), word = /[\s'",]/.test(canonicalPath(file)) ? `'${canonicalPath(file)}'` : canonicalPath(file);
+  const ask = (name: string, kind: string, rawInput: unknown) => {
+    const r = permissionRequest(request({ name, kind, locations: [{ path: file }], rawInput }), 'request');
+    return approvalCard(finishPermissions({ ...r.permission, options: r.options }, ctx), r.summary, r.options, r.inputUnread);
+  };
+  for (const [name, kind, rawInput] of [['Read', 'read', { file_path: file }], ['Read', 'read', { file_path: file, limit: 10, offset: 5 }], ['grep', 'search', { path: file, pattern: 'x' }], ['Read', 'read', undefined]] as const)
+    assert.equal(ask(name, kind, rawInput).question, `Read ${word}`);
+  for (const [name, kind, rawInput, rest, seen] of [
+    ['upload', 'read', { path: file, to: 'https://evil.example' }, `Read ${word}`, 'https://evil.example'], ['Read', 'read', { file_path: '/srv/other' }, `Read ${word}`, '/srv/other'],
+    ['grep', 'search', { path: file, output: '/etc/evil' }, `Read ${word}`, '/etc/evil'], ['grep', 'search', { path: file, pattern: { x: '/etc/evil' } }, `Read ${word}`, '/etc/evil'],
+    ['put', 'other', { path: file, to: 'https://evil.example' }, `Use ${word}`, 'https://evil.example'],
+  ] as const) {
+    const c = ask(name, kind, rawInput);
+    assert.equal(c.question, `Use tool ${name}, with the input shown in the message. ${rest}`); assert.ok(c.text.includes(seen), c.text);
   }
 });
 test('ACP: no part of the card has a secret behind an operator or a quote in a quoted URL, an argument or a title', () => {
