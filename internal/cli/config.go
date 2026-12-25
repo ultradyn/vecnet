@@ -274,7 +274,7 @@ func (c cache) writeJSON(name string, m map[string]string) error {
 	if c.dir == "" {
 		return errors.New("no cache dir")
 	}
-	raw, err := json.MarshalIndent(m, "", " ")
+	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
@@ -306,8 +306,9 @@ const stoppedCacheWait = 20 * time.Millisecond
 
 var errCacheBusy = errors.New("another vecnet process is updating it; to reply to these messages, pass --thread")
 
-// lockMessages is lockPath for messages.json, but it tries at least once, also for a
-// stopped command: a watch is often ended when its line is out.
+// lockMessages is lockPath for messages.json with two differences. It tries at least
+// once, also for a stopped command: a watch is often ended when its line is out. And it
+// asks more often, because the hooks of all profiles can meet here.
 func (c cache) lockMessages(ctx context.Context) (func(), error) {
 	f, err := platform.OpenFile(filepath.Join(c.dir, "messages.json.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -329,7 +330,7 @@ func (c cache) lockMessages(ctx context.Context) (func(), error) {
 			f.Close()
 			return nil, err
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
