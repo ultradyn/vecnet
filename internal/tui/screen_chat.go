@@ -1033,17 +1033,23 @@ func (s *chatScreen) commandDetach(m *Model, args []string) tea.Cmd {
 // also that of a disabled or archived peer.
 func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 	arg := words[0]
+	retiredRow := func(r opapi.PeerRow) bool { return r.Disabled || r.ArchivedAt != nil }
+	spelled := func(r opapi.PeerRow) string {
+		return strings.ToLower(strings.Join(strings.Fields(Clean(r.Peer.Name)), " "))
+	}
 	lower, line := strings.ToLower(arg), strings.ToLower(strings.Join(words, " "))+" "
 	var exact, longer, retired, prefixed, hidden []opapi.PeerRow
+	live := map[string]bool{} // the names in longer that a peer in use has
 	for _, row := range peers {
 		// An agent may pick a name that is spelled as another peer's id.
 		if row.Peer.PeerID == arg {
 			return arg, Clean(row.Peer.Name), ""
 		}
-		gone := row.Disabled || row.ArchivedAt != nil
-		has := strings.ToLower(strings.Join(strings.Fields(Clean(row.Peer.Name)), " "))
+		gone := retiredRow(row)
+		has := spelled(row)
 		if has != lower && strings.HasPrefix(line, has+" ") {
 			longer = append(longer, row)
+			live[has] = live[has] || !gone
 		}
 		switch {
 		case has == lower && gone:
@@ -1064,6 +1070,8 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 		}
 		return strings.Join(out, sep)
 	}
+	// As with an exact name, one that a retired peer had too is the live peer's.
+	longer = slices.DeleteFunc(longer, func(r opapi.PeerRow) bool { return retiredRow(r) && live[spelled(r)] })
 	// The longest first: it is the likeliest one, and the row is cut at the
 	// terminal's width.
 	slices.SortStableFunc(longer, func(a, b opapi.PeerRow) int { return len(b.Peer.Name) - len(a.Peer.Name) })
@@ -1095,8 +1103,8 @@ func chatPeerFor(peers []opapi.PeerRow, words []string) (id, name, why string) {
 		return "", "", "disabled or archived peer: use its full id " + list(retired, " or ", func(r opapi.PeerRow) string { return r.Peer.PeerID })
 	case len(prefixed) > 0 && len(longer) > 0:
 		// prefixed holds the longer names too, but not the retired ones.
-		spelled := slices.DeleteFunc(longer, func(r opapi.PeerRow) bool { return !r.Disabled && r.ArchivedAt == nil })
-		if all := append(spelled, prefixed...); len(all) > 1 {
+		gone := slices.DeleteFunc(longer, func(r opapi.PeerRow) bool { return !retiredRow(r) })
+		if all := append(gone, prefixed...); len(all) > 1 {
 			return "", "", "ambiguous prefix " + arg + ": " + list(all, ", ", withID)
 		}
 	case len(prefixed) > 1:

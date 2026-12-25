@@ -1815,7 +1815,8 @@ func TestMsgCommand(t *testing.T) {
 		gone, paused := code, review
 		gone.ArchivedAt = chatTitle(chatAt(5, 0))
 		paused.Disabled = true
-		old := live("peer_09c", "claude-old")
+		old, former := live("peer_09c", "claude-old"), live("peer_10c", "claude code")
+		former.ArchivedAt = gone.ArchivedAt
 		for _, tc := range []struct {
 			name     string
 			peers    []opapi.PeerRow
@@ -1837,6 +1838,8 @@ func TestMsgCommand(t *testing.T) {
 			{name: "both names are retired", peers: []opapi.PeerRow{off, gone}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c, archived), claude (peer_08c, disabled)"},
 			{name: "an archived name whose first word starts another", peers: []opapi.PeerRow{old, gone}, line: "msg claude code hi", why: "ambiguous prefix claude: Claude Code (peer_04c, archived), claude-old (peer_09c)"},
 			{name: "an archived name alone", peers: []opapi.PeerRow{gone}, line: "msg claude code hi", why: "no peer matches claude; a disabled or archived peer needs its full id"},
+			{name: "an archived peer had the longer name too", peers: []opapi.PeerRow{former, code}, line: "msg claude code hi", to: "peer_04c", text: "code hi"},
+			{name: "an archived peer had the longer name too, beside its first word", peers: []opapi.PeerRow{former, claude, code}, line: "msg claude code hi", why: "ambiguous name claude: Claude Code (peer_04c), claude (peer_03c)"},
 			{name: "no longer name", peers: []opapi.PeerRow{claude}, line: "msg claude code hi", to: "peer_03c", text: "code hi"},
 			{name: "other text beside an archived longer name", peers: []opapi.PeerRow{claude, gone}, line: "msg claude hello", to: "peer_03c", text: "hello"},
 			{name: "a full id beside an archived longer name", peers: []opapi.PeerRow{claude, gone}, line: "msg peer_03c code hi", to: "peer_03c", text: "code hi"},
