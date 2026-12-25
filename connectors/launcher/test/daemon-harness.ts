@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { mkdtempSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
@@ -154,6 +155,14 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
     },
   };
   return h;
+}
+
+/** Makes the launcher's own writes fail, from a second connection; returns what makes them work again. */
+export function failWrites(h: Harness, on: string, when = '1'): () => void {
+  const name = `injected_${on.replace(/\W+/g, '_')}`;
+  const change = (sql: string) => { const db = new DatabaseSync(join(h.dir, 'ledger.sqlite')); try { db.exec(`PRAGMA busy_timeout = 5000; ${sql}`); } finally { db.close(); } };
+  change(`CREATE TRIGGER ${name} BEFORE ${on} WHEN ${when} BEGIN SELECT RAISE(ABORT, 'injected'); END`);
+  return () => change(`DROP TRIGGER ${name}`);
 }
 
 /** Push a launch and wait for its accepted and running reports. */

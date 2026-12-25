@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
-import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import { failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
@@ -127,9 +127,9 @@ test('unknown sender: the directory refreshes once, then a just-created bot laun
     directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
     directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
     directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
-    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'pagchat-bot', created_by: 'prn_01JD3Q2K8M4N6P8R0T2V4X6Z8A' }),
+    directoryEntry({ peer_id: NEW_BOT, name: 'new bot', kind: 'pagchat-bot', created_by: 'prn_01JD3Q2K8M4N6P8R0T2V4X6Z8A' }),
   ]);
-  const d = launch(h.clock.now()); d.message.sender = bot;
+  const d = launch(h.clock.now()); d.message.sender = NEW_BOT;
   const jobId = d.message.metadata['vecnet.job_id'] as string;
   await h.push('delivery', d);
   await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'bot launch running');
@@ -204,6 +204,19 @@ test('a directory read refused for good, or a Retry-After beyond ten minutes, is
     assert.equal((h.statuses(jobId)[0].output as { error: string }).error, 'directory_unavailable');
   }
   assert.equal(h.launches(), 0);
+});
+
+test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {
+  const h = await harness(t);
+  const { jobId, thread } = await launched(h);
+  const failed = () => h.log.entries.filter(e => e.msg === 'ingress row failed').map(e => e.meta);
+  let heal = failWrites(h, 'INSERT ON jobs');
+  const d = launch(h.clock.now()); await h.push('delivery', d);
+  await until(() => failed().length === 1, 'the failed launch'); heal();
+  heal = failWrites(h, 'INSERT ON inputs');
+  const m = message(thread, REQUESTER, 'please continue'); await h.push('delivery', m);
+  await until(() => failed().length === 2, 'the failed follow-up'); heal();
+  assert.deepEqual(failed(), [{ deliveryId: d.delivery_id, jobId: d.message.metadata['vecnet.job_id'], code: 'internal_error' }, { deliveryId: m.delivery_id, jobId, code: 'internal_error' }]);
 });
 
 test('a stop while a launch waits for the directory leaves it queued; the next start launches it once', async t => {

@@ -54,6 +54,15 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     });
   }
   function done(row: IngressRow) { ledger.finishIngress(row.deliveryId, 'done'); }
+  /** Names a row in the log, with its job when that can be read. */
+  function named(row: IngressRow): Record<string, unknown> {
+    let jobId: string | undefined;
+    try {
+      const id = row.delivery.message.metadata['vecnet.job_id'];
+      jobId = typeof id === 'string' && JOB_ID.test(id) ? id : ledger.jobByThread(row.threadId)?.jobId;
+    } catch { /* The line goes out without the job. */ }
+    return { deliveryId: row.deliveryId, ...(jobId ? { jobId } : {}) };
+  }
   function failureText(f: Failure) { return `failed: ${f.error}${f.reason ? ` (${f.reason})` : ''}`; }
 
   // A refusal without a job row of its own: the thread already belongs to
@@ -221,13 +230,13 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     catch (err) {
       const code = err instanceof HubError ? err.code : 'internal_error';
       // Never log the error or the body: either can quote message text.
-      log.warn('ingress row failed', { deliveryId: row.deliveryId, code });
+      log.warn('ingress row failed', { ...named(row), code });
       try {
         ledger.tx(() => {
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
-      } catch { log.warn('ingress row failure not recorded', { deliveryId: row.deliveryId }); }
+      } catch { log.warn('ingress row failure not recorded', named(row)); }
     }
     try { deps.changed?.(); } catch { /* presence is best effort */ }
   }
