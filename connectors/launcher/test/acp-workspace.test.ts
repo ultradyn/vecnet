@@ -131,7 +131,7 @@ async function cleanupLab(t: TestContext) {
     project: workspaceMode === 'temp' ? { alias: 'temporary', repoRoot: '', baseRef: '', scratch: true } : { alias: 'repo', repoRoot: repo, baseRef: 'master' }, branch: `launch/${jobId}`, env: {}, attachments: [] });
   const launch = async (...args: Parameters<typeof spec>) => { const h = await backend.launch(spec(...args), hooks); handles.push(h); return h; };
   const there = async (jobId: string) => (await readdir(root)).includes(jobId);
-  return { dir, repo, root, clock, log, ledger, ctx, config, backend, handles, launch, git, there };
+  return { dir, repo, root, clock, log, ledger, ctx, config, backend, handles, spec, launch, git, there };
 }
 
 test('cleanupWorkspace removes the clean worktree of a settled job and keeps its branch', async t => {
@@ -180,6 +180,46 @@ for (const [name, reason, change] of [
     assert.equal(await f.there('job_keep'), true);
   });
 }
+
+// Without that proof the agent may still run in the workspace.
+for (const [name, state, removed] of [
+  ['lost, the end of its process not proved', { phase: 'lost' }, false],
+  ['lost, the end of its process proved', { phase: 'lost', exitConfirmed: true }, true],
+  ['still at its start', { phase: 'intent' }, false],
+] as const) {
+  test(`cleanupWorkspace ${removed ? 'removes' : 'keeps'} the clean worktree of a session that is ${name}`, async t => {
+    const f = await cleanupLab(t), h = await f.launch('job_state', 'worktree'), key = 'session:vl-job_state';
+    await h.settle('requested');
+    const { exitConfirmed: _, ...record } = JSON.parse(f.ctx.store.get(key)!);
+    f.ctx.store.set(key, JSON.stringify({ ...record, ...state }));
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), removed ? { removed } : { removed, reason: 'session_not_settled' });
+    assert.equal(await f.there('job_state'), !removed);
+  });
+}
+
+test('cleanupWorkspace knows the worktree of a launch whose "git worktree add" failed after it wrote files', async t => {
+  const f = await cleanupLab(t), ref = (jobId: string): SessionRef => ({ backend: 'acp', host: 'test-host', id: '', extra: { tag: `vl-${jobId}` } });
+  // A checkout hook of the repository that fails leaves a complete one.
+  await writeFile(join(f.repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await assert.rejects(f.launch('job_hook', 'worktree'), /acp_launch_failed/);
+  assert.equal(await f.there('job_hook'), true);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(ref('job_hook')), { removed: true });
+  assert.equal(await f.there('job_hook'), false); assert.ok(await f.git(f.repo, 'rev-parse', 'refs/heads/launch/job_hook'));
+  // Git was stopped before it wrote the files: no longer clean, so it stays.
+  const add = (change: (argv: string[]) => string[] | undefined): PluginContext => ({ ...f.ctx, exec: async (argv, opts) => {
+    if (!argv.includes('add')) return f.ctx.exec(argv, opts);
+    const changed = change(argv); if (changed) await f.ctx.exec(changed, opts);
+    return { code: -1, stdout: '', stderr: '' };
+  } });
+  const spec = f.spec('job_part', 'worktree'), part = await plugin.create(f.config, add(argv => argv.flatMap(a => a === 'add' ? ['add', '--no-checkout'] : [a])));
+  await assert.rejects(part.launch(spec, hooks), /acp_launch_failed/);
+  assert.deepEqual(await part.cleanupWorkspace!(ref('job_part')), { removed: false, reason: 'dirty_workspace' });
+  assert.equal(await f.there('job_part'), true);
+  // Nothing was written.
+  const none = await plugin.create(f.config, add(() => undefined));
+  await assert.rejects(none.launch(f.spec('job_none', 'worktree'), hooks), /acp_launch_failed/);
+  assert.deepEqual(await none.cleanupWorkspace!(ref('job_none')), { removed: false, reason: 'missing_workspace_metadata' });
+});
 
 test('cleanupWorkspace keeps a worktree while another one lies in an ignored directory of it', async t => {
   const f = await cleanupLab(t), h = await f.launch('job_outer', 'worktree'), path = join(f.root, 'job_outer'), side = join(path, '.worktrees', 'side');

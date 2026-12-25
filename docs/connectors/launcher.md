@@ -88,7 +88,7 @@ ACP stdio sessions remain attached to the launcher process. Hub reconnect preser
 
 Each ACP job works in its own directory `<workspace_root>/<job id>`. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago:
 
-- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone in an ignored directory. A commit that the agent made on a detached `HEAD` and put on no branch is not looked for: Git deletes it some time after the worktree has gone. Everything else stays: uncommitted or untracked files, a file marked `assume-unchanged` or `skip-worktree` (Git does not say whether it changed), another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it. When Git was asked to remove a worktree and did not finish or refused, the launcher's log names it once (`workspace could not be removed and stays`).
+- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree, also a separate clone or a worktree of another repository in an ignored directory. A commit that the agent made on a detached `HEAD` and put on no branch is not looked for: Git deletes it some time after the worktree has gone. Everything else stays: uncommitted or untracked files, a file marked `assume-unchanged` or `skip-worktree` (Git does not say whether it changed), another branch, a locked worktree, submodules, and a worktree with another worktree of the same repository inside it. The launcher knows an inner worktree by the path in `git worktree list`: move one with `git worktree move`, because after a plain `mv` it is not found and goes too. A checkout that Git could not finish stays as well. When Git was asked to remove a worktree and did not finish or refused, the launcher's log names it once (`workspace could not be removed and stays`).
 - A temporary directory is removed only when it is empty. One with files stays, and the launcher's log names it once (`temporary workspace is not empty and stays`).
 - An existing project root is never touched.
 - The workspace of a session that was open when the launcher stopped stays too, because the launcher cannot prove that its agent has ended.
@@ -102,7 +102,7 @@ git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
 git -C /absolute/repository branch -d launch/JOB_ID
 ```
 
-`worktree remove` refuses when there are uncommitted files; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. The last command deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
+`worktree remove` refuses when there are uncommitted files; `--force` discards them. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git branch -d` deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
 
 ## Set up Antigravity (`agy`) through ACP
 
@@ -311,7 +311,7 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`.
 3. `just ln-run check --config …` must show `paseo` healthy with its presets; then restart the unit.
 
-A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms`, only if it is clean and its branch is present.
+A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms`, only if it is clean, its branch is present and no other worktree of the repository lies inside it.
 
 **Build boxes x-tuf, x-p35, x-tall**, one at a time (coordinator-only):
 1. Clone `t3-bridge` unmodified. Pairing an auto token there is Max's step; no shared token is touched.

@@ -1,8 +1,9 @@
 import { writePrivate, makePublicReadable, makeOwnerPrivate } from './fixtures/platform.ts';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
@@ -109,6 +110,47 @@ test('pluginContext: exec scrubs VECNET_* and *_API_KEY from the child env; reda
   ctx.log.warn('note', { token: 'Bearer zzz', detail: 'Bearer zzz' });
   assert.doesNotMatch(log.text(), /zzz/);
   assert.equal(ctx.host, 'xsm');
+});
+
+// One command that starts a helper outside its process group, which keeps the output open, as a Git filter can.
+function execLab(t: TestContext) {
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids');
+  t.after(() => ledger.close());
+  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const start = (then: string) => ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
+    const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    fs.writeSync(1, 'answer'); fs.writeFileSync(${JSON.stringify(pids + '.new')}, process.pid + ' ' + helper.pid); fs.renameSync(${JSON.stringify(pids + '.new')}, ${JSON.stringify(pids)}); ${then}`], { timeoutMs: 1000 });
+  const started = async () => {
+    while (!existsSync(pids)) await new Promise(resolve => setTimeout(resolve, 10));
+    const [command, helper] = readFileSync(pids, 'utf8').split(' ').map(Number);
+    t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* has ended */ } });
+    return command;
+  };
+  return { clock, pids, start, started };
+}
+const groups = { skip: process.platform === 'win32' ? 'no process groups' : false };
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('exec ends at its time limit although a process that left the group still holds its output', groups, async t => {
+  const f = execLab(t), running = f.start('setTimeout(() => {}, 20000);');
+  await f.started(); const from = performance.now(); f.clock.advance(1000);
+  assert.equal((await running).code, -1);
+  assert.ok(performance.now() - from < 10_000, 'it waited for the helper');
+});
+
+test('exec keeps the answer of a command that ended before the limit and left such a process behind', groups, async t => {
+  const f = execLab(t), running = f.start('process.exit(0);'), command = await f.started();
+  while (alive(command)) await new Promise(resolve => setTimeout(resolve, 10));
+  f.clock.advance(1000);
+  assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
+});
+
+test('exec does not call a command good when its limit comes before its output was read, as after a suspend', groups, async t => {
+  const f = execLab(t), running = f.start('process.exit(0);'), pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  // Nothing here lets the event loop run, so exec sees neither the output nor the exit.
+  for (let i = 0; i < 3000 && !existsSync(f.pids); i++) pause(10);
+  pause(300); f.clock.advance(1000); await f.started();
+  assert.equal((await running).code, -1);
 });
 
 test('pluginContext.sleep runs on the daemon Clock, never a real timer', async t => {

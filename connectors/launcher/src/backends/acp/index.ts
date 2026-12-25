@@ -124,7 +124,7 @@ class AcpBackend implements Backend {
     this.save(owned); // Crash fence is durable BEFORE allocation, spawn or session/new.
     let rpc: AcpRpc | undefined, spawnAttempted = false;
     try {
-      owned.workspace = await allocate(spec, this.root, this.ctx, signal); this.save(owned);
+      owned.workspace = await allocate(spec, this.root, this.ctx, signal, ws => { owned.workspace = ws; this.save(owned); }); this.save(owned);
       const preset = this.config.presets[spec.preset];
       if (signal?.aborted) throw new Error('acp_launch_aborted');
       spawnAttempted = true;

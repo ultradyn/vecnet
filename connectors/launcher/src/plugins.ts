@@ -77,8 +77,14 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { ...command, env, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
-        let size = 0, settled = false;
-        const kill = () => { terminateProcess(child, 'SIGKILL', true); };
+        let size = 0, settled = false, cut = false;
+        const kill = () => {
+          // Unless its end was seen before, its output may not have been read, so it must not count as a success.
+          cut ||= child.exitCode === null;
+          terminateProcess(child, 'SIGKILL', true);
+          // A process that left the group can still hold these, and 'close' would wait for it.
+          child.stdout.destroy(); child.stderr.destroy();
+        };
         const timer = a.clock.timer(opts.timeoutMs, kill);
         const abort = () => kill();
         opts.signal?.addEventListener('abort', abort, { once: true });
@@ -89,7 +95,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         function collect(into: Buffer[]) {
           return (chunk: Buffer) => {
             size += chunk.length;
-            if (size > MAX_EXEC_OUTPUT) { kill(); return; }
+            if (size > MAX_EXEC_OUTPUT) { cut = true; kill(); return; }
             into.push(chunk);
           };
         }
@@ -98,7 +104,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         // Never surface spawn errors verbatim: they can quote argv.
         child.on('error', () => finish(() => reject(new Error('exec failed'))));
         child.on('close', code => finish(() => resolve({
-          code: code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
+          code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
         })));
         child.stdin.on('error', () => { /* the child may exit before reading stdin */ });
         child.stdin.end(opts.stdin ?? '');

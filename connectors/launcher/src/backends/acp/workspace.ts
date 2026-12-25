@@ -30,7 +30,8 @@ async function prospectiveCanonical(path: string): Promise<string> {
     return join(await prospectiveCanonical(parent), basename(path));
   }
 }
-export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginContext, signal?: AbortSignal): Promise<Workspace> {
+/** intend() gets the worktree before Git makes it: a "worktree add" that fails can leave files, and cleanup needs to know them. */
+export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginContext, signal?: AbortSignal, intend?: (ws: Workspace) => void): Promise<Workspace> {
   const mode = spec.workspaceMode ?? 'worktree';
   if (!workspaceModes.includes(mode)) throw new Error('acp_workspace_mode_unsupported');
   if (!/^job_[A-Za-z0-9_]+$/.test(spec.jobId)) throw new Error('acp_invalid_job');
@@ -58,8 +59,10 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   }
   const repo = await realpath(spec.project.repoRoot), branch = `launch/${spec.jobId}`;
   const base = await git(ctx, ['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${spec.project.baseRef}^{commit}`], signal);
+  const ws: Workspace = { mode, path, repo, branch };
+  intend?.(ws);
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
-  return { mode, path, repo, branch };
+  return ws;
 }
 // A large ignored tree on a busy disk takes minutes to delete.
 const REMOVE_MS = 10 * 60000;
