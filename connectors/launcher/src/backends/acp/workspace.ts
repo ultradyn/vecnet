@@ -1,4 +1,4 @@
-import { mkdir, realpath } from 'node:fs/promises';
+import { mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
 import { userHome } from '../../backend.ts';
@@ -60,4 +60,28 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   const base = await git(ctx, ['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${spec.project.baseRef}^{commit}`], signal);
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
   return { mode, path, repo, branch };
+}
+/** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays. */
+export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext): Promise<{ removed: boolean; reason?: string }> {
+  const kept = (reason: string) => ({ removed: false, reason });
+  if (ws.mode === 'project-root') return kept('project_root_retained');
+  let real: string;
+  try { real = await realpath(ws.path); }
+  catch (error) { return kept((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable'); }
+  if (ws.path !== join(root, jobId) || real !== ws.path) return kept('workspace_mismatch');
+  if (ws.mode === 'temp') {
+    // Not a repository, so nothing tells an agent's output from leftovers: only an empty directory goes.
+    try { await rmdir(ws.path); return { removed: true }; }
+    catch (error) { return kept(['ENOTEMPTY', 'EEXIST'].includes(String((error as NodeJS.ErrnoException).code)) ? 'temp_workspace_not_empty' : 'workspace_unverifiable'); }
+  }
+  if (!ws.repo || !ws.branch) return kept('missing_workspace_metadata');
+  try {
+    if (resolve(await git(ctx, ['-C', ws.path, 'rev-parse', '--show-toplevel'])) !== ws.path) return kept('workspace_mismatch');
+    if (await git(ctx, ['-C', ws.path, 'branch', '--show-current']) !== ws.branch) return kept('branch_mismatch');
+    await git(ctx, ['-C', ws.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + ws.branch]);
+    // Both options override Git configuration that hides files; "worktree remove" checks again, but follows that configuration.
+    if (await git(ctx, ['-C', ws.path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) return kept('dirty_workspace');
+    await git(ctx, ['-C', ws.repo, 'worktree', 'remove', '--', ws.path]);
+    return { removed: true };
+  } catch { return kept('workspace_unverifiable'); }
 }

@@ -75,3 +75,20 @@ test('a launch that failed before any session existed still has its worktree rec
   await sweep(sweepDeps);
   assert.equal(seen.length,1,'a reclaimed tag-only workspace is not retried');
 });
+
+test('workspaces are reclaimed although the backend cannot list its sessions, and a kept temporary one is logged once', async t => {
+  const {deps,clock,job,backend,ledger} = setup(t), log = deps.log as ReturnType<typeof memoryLog>;
+  const caps = await backend.capabilities(); backend.capabilities = async () => ({...caps,workspace:'launcher-dir'});
+  await startLaunch(job(),deps); deps.jobs.report(job().jobId,'succeeded'); clock.advance(604800001);
+  backend.listOwned = async () => { throw new Error('acp_ownership_unknown'); };
+  const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')};
+  const before = log.entries.length;
+  for (const [reason,lines] of [['dirty_workspace',0],['temp_workspace_not_empty',1],['temp_workspace_not_empty',1]] as const) {
+    backend.cleanupWorkspace = async () => ({removed:false,reason});
+    assert.deepEqual((await sweep(sweepDeps)).skipped.map(s => s.reason),['unreachable',reason]);
+    assert.equal(log.entries.length-before,lines);
+  }
+  assert.ok(JSON.stringify(log.entries.at(-1)).includes('/repo'));
+  backend.cleanupWorkspace = async () => ({removed:true});
+  const report = await sweep(sweepDeps); assert.deepEqual(report.workspacesRemoved,['/repo']); assert.deepEqual(report.settled,[]);
+});

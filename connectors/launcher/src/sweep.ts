@@ -15,7 +15,7 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
   for (const backend of deps.backends.values()) {
     let refs: SessionRef[];
     try { refs = await backend.listOwned(); }
-    catch { report.skipped.push({reason:'unreachable'}); continue; }
+    catch { report.skipped.push({reason:'unreachable'}); refs = []; } // Workspaces of ended jobs do not depend on the list.
     for (const ref of refs) {
       const tag = ref.extra?.tag;
       if (typeof tag !== 'string' || !tag.startsWith('vl-')) { report.skipped.push({ref,reason:'untagged'}); continue; }
@@ -61,6 +61,13 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
         const result = await backend.cleanupWorkspace(ref);
         if (result.removed) report.workspacesRemoved.push(path);
         else report.skipped.push({ref,path,reason:result.reason ?? 'kept'});
+        if (result.reason === 'temp_workspace_not_empty') {
+          const named = deps.ledger.kv('sweep:workspace-named');
+          if (!named.get(job.jobId)) {
+            deps.log.info('temporary workspace is not empty and stays; remove it by hand when you no longer need it',{jobId:job.jobId,path});
+            named.set(job.jobId,'1');
+          }
+        }
         // Without a ref there is nothing else to retry once the plugin has no worktree for the tag.
         if (!job.ref && (result.removed || result.reason === 'missing_workspace_metadata')) done.set(job.jobId,'1');
       } catch { report.skipped.push({ref,path,reason:'unreachable'}); }

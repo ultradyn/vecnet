@@ -84,6 +84,26 @@ Repeat `--acp-arg=VALUE` for exact, ordered argv entries, for example `--acp-arg
 
 ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
 
+### Workspaces of finished ACP jobs
+
+Each ACP job works in its own directory `<workspace_root>/<job id>`. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago:
+
+- A worktree is removed when it is clean, still has `launch/<job id>` checked out and that branch exists. The branch always stays. Files that Git ignores do not count as changes and go with the worktree. Everything else stays: uncommitted or untracked files, another branch, a locked worktree, submodules.
+- A temporary directory is removed only when it is empty. One with files stays, and the launcher's log names it once (`temporary workspace is not empty and stays`).
+- An existing project root is never touched.
+- The workspace of a session that was open when the launcher stopped stays too, because the launcher cannot prove that its agent has ended.
+
+To remove a worktree by hand, look at what is in it first:
+
+```sh
+git -C /absolute/repository worktree list
+git -C /path/to/workspaces/JOB_ID status --short --ignored
+git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID
+git -C /absolute/repository branch -d launch/JOB_ID
+```
+
+`worktree remove` refuses when there are uncommitted files; `--force` discards them. The last command deletes the branch too and refuses when its commits are not merged; leave it out to keep them. For a temporary directory, check `ls -A /path/to/workspaces/JOB_ID`, then run `rm -r /path/to/workspaces/JOB_ID`. In both cases make sure that no agent still works there.
+
 ## Set up Antigravity (`agy`) through ACP
 
 The same ACP backend also runs Google's Antigravity CLI, qualified at version 1.5.13 (`agy acp` speaks ACP v1 and advertises modes `default`, `accept-edits` and `plan`). This is the launcher-owned path; a user-driven interactive `agy` session instead uses the workspace-hook connector in [Connecting Antigravity](agy.md). Pass the absolute agy path as the command and its `acp` subcommand as a repeated argument:
@@ -179,7 +199,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `limits.max_sessions` / `max_open_sessions` | 6 / 24 | Running (unparked) and open sessions on this launcher |
 | `limits.max_idle_wrapup_ms` | 8h | Largest `input.idle.wrapup_after` a requester may ask for |
 | `limits.max_session_lifetime_ms` | 72h | Hard bound on a session, whatever `expires_at` says |
-| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if clean and its branch exists) |
+| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if clean and its branch exists; for ACP see [Workspaces of finished ACP jobs](#workspaces-of-finished-acp-jobs)) |
 | `policies.default` | backends `t3`, `paseo`; every mode; **no projects**; 3 running, 12 open, 30 launches/hour | The ceiling for every requester without its own entry |
 | `policies.<peer_…\|prn_…>` | inherits `default` per field | A ceiling for one peer, or for every peer a principal created (keyed on the hub-set `created_by`) |
 | `approvals.parent_expires_ms` | 15m | How long the requester has to answer a permission prompt |

@@ -1,9 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import type { TestContext } from 'node:test';
+import { mkdir, writeFile, readFile, rename, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
-import type { PluginContext } from '../src/backend.ts';
+import { fileURLToPath } from 'node:url';
+import type { PluginContext, SessionHandle, SessionHooks, SessionRef } from '../src/backend.ts';
+import plugin from '../src/backends/acp/index.ts';
+import { openLedger } from '../src/ledger.ts';
+import { createOutbox } from '../src/outbox.ts';
+import { createJobReporter } from '../src/jobs.ts';
+import { parseConfig } from '../src/config.ts';
+import { startLaunch } from '../src/launch.ts';
+import type { LaunchDeps } from '../src/launch.ts';
+import { sweep } from '../src/sweep.ts';
+import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { allocate, workspaceRoot } from '../src/backends/acp/workspace.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import { symlink } from './fixtures/platform.ts';
@@ -88,4 +99,128 @@ test('scratch flag, not alias spelling, gates temp and ordinary modes; canonical
   await assert.rejects(allocate({ ...scratch, jobId: 'job_forbidden' }, '/tmp/acp-must-not-create-this-root', ctx), /tmp/);
   const link = join(dir, 'to-system-temp'); await symlink('/tmp', link);
   await assert.rejects(allocate({ ...scratch, jobId: 'job_forbidden' }, join(link, 'acp-must-not-create-this-root'), ctx), /tmp/);
+});
+
+
+const hooks: SessionHooks = { onEvent() {}, async onPermissionRequest(r) { return { optionId: r.defaultOnExpiry, decidedBy: 'expired' }; }, async onQuestion() { return { answers: {}, answeredBy: 'timeout' }; } };
+const DAY = 86400000;
+// The real backend, launcher ledger and Git, with the fake agent.
+async function cleanupLab(t: TestContext) {
+  const handles: SessionHandle[] = [];
+  const dir = await acpTestDir(t, 'vecnet-acp-cleanup-', async () => { for (const h of handles) await h.settle('cancel'); });
+  const repo = join(dir, 'repo'), root = join(dir, 'jobs'), clock = fakeClock(Date.parse('2026-11-08T00:00:00Z')), log = memoryLog(), ledger = openLedger(':memory:', clock);
+  t.after(() => ledger.close());
+  const exec: PluginContext['exec'] = argv => new Promise(resolve => {
+    execFile(argv[0], argv.slice(1), { timeout: 30000, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } },
+      (error, stdout, stderr) => resolve({ code: error ? Number(error.code) || 1 : 0, stdout, stderr }));
+  });
+  const git = async (cwd: string, ...args: string[]) => {
+    const r = await exec(['git', '-C', cwd, '-c', 'user.name=ACP fixture', '-c', 'user.email=acp@example.invalid', '-c', 'commit.gpgsign=false', ...args], { timeoutMs: 1 });
+    assert.equal(r.code, 0, `git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim();
+  };
+  await mkdir(repo); await git(repo, 'init', '-b', 'master');
+  await writeFile(join(repo, 'tracked.txt'), 'one\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'fixture');
+  const ctx: PluginContext = { host: 'test-host', now: () => new Date(clock.now()), log, store: ledger.kv('plugin:acp'), redact: s => s, exec,
+    sleep: (ms, signal) => new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, ms); signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
+    }), checkRoute: async () => { throw new Error('no routes'); }, readSecretFile: async () => { throw new Error('no auth'); } };
+  const preset = (scenario: string) => ({ provider: 'fixture', mode_id: 'ask', argv: [process.execPath, fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), scenario] });
+  const config = { workspace_root: root, request_timeout_ms: 20000, presets: { hold: preset('hold'), refused: preset('no-mode') } };
+  const backend = await plugin.create(config, ctx);
+  const spec = (jobId: string, workspaceMode: 'worktree' | 'project-root' | 'temp', preset = 'hold'): AcpLaunchSpec => ({ jobId, tag: `vl-${jobId}`, title: 'test', prompt: 'hello', preset, permissionMode: 'ask', workspaceMode,
+    project: workspaceMode === 'temp' ? { alias: 'temporary', repoRoot: '', baseRef: '', scratch: true } : { alias: 'repo', repoRoot: repo, baseRef: 'master' }, branch: `launch/${jobId}`, env: {}, attachments: [] });
+  const launch = async (...args: Parameters<typeof spec>) => { const h = await backend.launch(spec(...args), hooks); handles.push(h); return h; };
+  const there = async (jobId: string) => (await readdir(root)).includes(jobId);
+  return { dir, repo, root, clock, log, ledger, ctx, config, backend, handles, launch, git, there };
+}
+
+test('cleanupWorkspace removes the clean worktree of a settled job and keeps its branch', async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_done', 'worktree'), path = join(f.root, 'job_done');
+  await writeFile(join(path, 'result.txt'), 'work'); await f.git(path, 'add', '.'); await f.git(path, 'commit', '-m', 'agent work');
+  const sha = await f.git(path, 'rev-parse', 'HEAD');
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'session_not_settled' });
+  await h.settle('requested');
+  for (const wrong of [{ host: 'foreign' }, { backend: 'paseo' }, { id: 'foreign-session' }, { extra: { tag: 'vl-job_other' } }, { extra: {} }]) {
+    assert.equal((await f.backend.cleanupWorkspace!({ ...h.ref, ...wrong })).removed, false, JSON.stringify(wrong));
+  }
+  // A later launcher process cleans up from the record alone.
+  const later = await plugin.create(f.config, f.ctx);
+  assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: true });
+  assert.equal(await f.there('job_done'), false);
+  assert.equal(await f.git(f.repo, 'rev-parse', 'refs/heads/launch/job_done'), sha);
+  assert.equal((await f.git(f.repo, 'worktree', 'list', '--porcelain')).includes('job_done'), false);
+  assert.deepEqual(await later.cleanupWorkspace!(h.ref), { removed: false, reason: 'missing_workspace_metadata' });
+});
+
+for (const [name, reason, change] of [
+  ['an untracked file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); }],
+  ['an untracked file that the Git configuration hides', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'notes.txt'), 'x'); await f.git(f.repo, 'config', 'status.showUntrackedFiles', 'no'); }],
+  ['a changed file', 'dirty_workspace', async (f, path) => { await writeFile(join(path, 'tracked.txt'), 'two\n'); }],
+  ['another branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '-c', 'elsewhere'); }],
+  ['commits on no branch', 'branch_mismatch', async (f, path) => { await f.git(path, 'switch', '--detach'); await f.git(path, 'commit', '--allow-empty', '-m', 'loose'); }],
+  ['a deleted branch', 'workspace_unverifiable', async f => { await f.git(f.repo, 'update-ref', '-d', 'refs/heads/launch/job_keep'); }],
+  ['a lock', 'workspace_unverifiable', async (f, path) => { await f.git(f.repo, 'worktree', 'lock', path); }],
+  ['a link in its place', 'workspace_mismatch', async (f, path) => { await rename(path, join(f.dir, 'moved')); await symlink(join(f.dir, 'moved'), path); }],
+] as Array<[string, string, (f: Awaited<ReturnType<typeof cleanupLab>>, path: string) => Promise<void>]>) {
+  test(`cleanupWorkspace keeps a worktree with ${name}`, async t => {
+    const f = await cleanupLab(t), h = await f.launch('job_keep', 'worktree'), path = join(f.root, 'job_keep');
+    await h.settle('requested'); await change(f, path);
+    assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason });
+    assert.equal(await f.there('job_keep'), true);
+  });
+}
+
+test('cleanupWorkspace never touches a project root, another workspace root or a temporary directory with files', async t => {
+  const f = await cleanupLab(t);
+  const project = await f.launch('job_root', 'project-root'), tree = await f.launch('job_tree', 'worktree'), full = await f.launch('job_full', 'temp'), empty = await f.launch('job_empty', 'temp');
+  await writeFile(join(f.root, 'job_full', 'report.txt'), 'output');
+  for (const h of [project, tree, full, empty]) await h.settle('requested');
+  assert.deepEqual(await f.backend.cleanupWorkspace!(project.ref), { removed: false, reason: 'project_root_retained' });
+  assert.equal(await readFile(join(f.repo, 'tracked.txt'), 'utf8'), 'one\n');
+  const moved = await plugin.create({ ...f.config, workspace_root: join(f.dir, 'other') }, f.ctx);
+  assert.deepEqual(await moved.cleanupWorkspace!(tree.ref), { removed: false, reason: 'workspace_mismatch' });
+  assert.deepEqual(await f.backend.cleanupWorkspace!(full.ref), { removed: false, reason: 'temp_workspace_not_empty' });
+  assert.equal(await readFile(join(f.root, 'job_full', 'report.txt'), 'utf8'), 'output');
+  const path = join(f.root, 'job_empty'), elsewhere = join(f.dir, 'elsewhere');
+  await rename(path, elsewhere); await symlink(elsewhere, path);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(empty.ref), { removed: false, reason: 'workspace_mismatch' });
+  await unlink(path); await rename(elsewhere, path);
+  assert.deepEqual(await f.backend.cleanupWorkspace!(empty.ref), { removed: true });
+  assert.deepEqual((await readdir(f.root)).sort(), ['job_full', 'job_tree']);
+});
+
+test('the sweep reclaims ACP workspaces after retention, also after a failed launch and beside a session an earlier launcher left open', async t => {
+  const f = await cleanupLab(t), { ledger, clock, log } = f;
+  const outbox = createOutbox({ ledger, clock, log, hub: { async send() { throw new Error('no hub'); }, async receipt() {} } }), jobs = createJobReporter({ ledger, outbox });
+  const cfg = parseConfig({ host: 'test-host', hub: { url: 'http://127.0.0.1:9', credential_file: '/synthetic' }, state_dir: f.dir, backends: [], projects: {} });
+  const deps: LaunchDeps = { ledger, jobs, backends: new Map([['acp', f.backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg,
+    projects: job => job.project === 'temporary' ? { alias: 'temporary', repoRoot: '', baseRef: '', scratch: true } : { alias: 'repo', repoRoot: f.repo, baseRef: 'master' } };
+  const start = async (jobId: string, preset: string, project = 'repo') => {
+    ledger.createJob({ jobId, threadId: `thr_${jobId}`, launchMessageId: 'msg_launch', requester: 'peer_parent', policyKey: 'default', backend: 'acp', preset, permissionMode: 'ask', project, title: 'Cleanup', instructions: 'synthetic',
+      input: { backend: 'acp', project, preset, permission_mode: 'ask', ...(project === 'temporary' ? { workspace_mode: 'temp' as const } : {}) }, tag: `vl-${jobId}`, state: 'accepted', sessionRef: null, sessionKind: null, turnCursor: null, branch: null, workspace: null,
+      lastActivityAt: clock.now(), parkedAt: null, deadlineAt: clock.now() + DAY, createdAt: clock.now() });
+    let done = false; const pending = startLaunch(ledger.job(jobId)!, deps).finally(() => { done = true; });
+    while (!done) { await new Promise(resolve => setTimeout(resolve, 5)); clock.advance(30000); }
+    const result = await pending; if (result.ok) f.handles.push(result.handle); return result;
+  };
+  for (const [jobId, project] of [['job_tree', 'repo'], ['job_full', 'temporary'], ['job_empty', 'temporary']] as const) {
+    const r = await start(jobId, 'hold', project); assert.ok(r.ok, jobId);
+    if (jobId === 'job_full') await writeFile(join(f.root, jobId, 'report.txt'), 'output');
+    await r.handle.settle('requested'); jobs.report(jobId, 'succeeded');
+  }
+  assert.equal((await start('job_failed', 'refused')).ok, false);
+  assert.ok((await start('job_open', 'hold')).ok);
+  assert.deepEqual((await readdir(f.root)).sort(), ['job_empty', 'job_failed', 'job_full', 'job_open', 'job_tree']);
+  // A new launcher process: the open session belongs to the old one, so listOwned cannot answer.
+  const later = await plugin.create(f.config, f.ctx); await assert.rejects(later.listOwned(), /ownership_unknown/);
+  const sweepDeps = { ...deps, backends: new Map([['acp', later]]), graceMs: DAY, retentionMs: 7 * DAY, firstSeen: ledger.kv('sweep') };
+  assert.deepEqual((await sweep(sweepDeps)).workspacesRemoved, []);
+  clock.advance(7 * DAY + 1);
+  const report = await sweep(sweepDeps);
+  assert.deepEqual(report.workspacesRemoved.sort(), [join(f.root, 'job_empty'), join(f.root, 'job_tree'), 'vl-job_failed'].sort());
+  assert.ok(report.skipped.some(s => s.reason === 'unreachable' && !s.ref));
+  await sweep(sweepDeps);
+  assert.deepEqual((await readdir(f.root)).sort(), ['job_full', 'job_open']);
+  for (const jobId of ['job_tree', 'job_failed']) assert.ok(await f.git(f.repo, 'rev-parse', `refs/heads/launch/${jobId}`));
+  assert.deepEqual(log.entries.filter(e => e.meta?.path !== undefined).map(e => e.meta), [{ jobId: 'job_full', path: join(f.root, 'job_full') }], 'the log names the kept directory once');
 });

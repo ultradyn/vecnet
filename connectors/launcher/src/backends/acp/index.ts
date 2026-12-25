@@ -7,7 +7,7 @@ import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginCo
 import { AcpRpc, object } from './rpc.ts';
 import type { RpcId } from './rpc.ts';
 import { CANCEL_OPTION, permissionRequest } from './permission.ts';
-import { allocate, workspaceModes, workspaceRoot } from './workspace.ts';
+import { allocate, reclaim, workspaceModes, workspaceRoot } from './workspace.ts';
 import type { AcpLaunchSpec, Workspace } from './workspace.ts';
 
 export interface AcpPreset {
@@ -177,6 +177,14 @@ class AcpBackend implements Backend {
       live.push(h.ref);
     }
     return live;
+  }
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string }> {
+    if (ref.backend !== 'acp' || ref.host !== this.ctx.host) return { removed: false, reason: 'foreign_session' };
+    const o = typeof ref.extra?.tag === 'string' ? this.saved(ref.extra.tag) : undefined;
+    // A launch that failed has no session id in the ledger job, only its tag.
+    if (!o?.workspace || o.host !== this.ctx.host || ref.id && ref.id !== o.id) return { removed: false, reason: 'missing_workspace_metadata' };
+    if (o.phase !== 'settled' && !(o.phase === 'lost' && (o.exitConfirmed || o.noProcessConfirmed))) return { removed: false, reason: 'session_not_settled' };
+    return reclaim(o.workspace, o.jobId, this.root, this.ctx);
   }
 }
 
