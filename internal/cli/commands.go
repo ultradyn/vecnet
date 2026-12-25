@@ -40,6 +40,7 @@ import (
 	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/inboxview"
 	"github.com/XertroV/vecnet/internal/opapi"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Exit codes.
@@ -783,8 +784,8 @@ func (a *app) cmdEnrol(args []string) error {
 	if taken && defaulted {
 		return usageErr(fmt.Sprintf("enrol: profile %q already exists in %s; pass --profile to choose another", name, path))
 	}
-	if err := configWritable(path); err != nil {
-		return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
+	if err := platform.Replaceable(path); err != nil {
+		return enrolUnwritable(err)
 	}
 	// The hub issued the old secret once as well, so it is kept before anything
 	// can replace it, and dropped again when nothing did.
@@ -844,9 +845,7 @@ func (a *app) cmdEnrol(args []string) error {
 	if display != "" {
 		req["name"] = display
 	}
-	c := newClient(hubURL, "")
-	c.allowHTTP = insecure || a.getenv(insecureEnv) == "1"
-	if err := c.do(a.ctx, http.MethodPost, "/v1/enrol", nil, req, &out); err != nil {
+	cancelSetup := func() {
 		if intent != nil {
 			intent.State = "canceled"
 			intent.Reason = "enrollment request did not commit credentials; use a fresh or still-valid invitation"
@@ -863,6 +862,18 @@ func (a *app) cmdEnrol(args []string) error {
 				fmt.Fprintf(a.stderr, "vecnet: could not record canceled claude setup: %v\n", e)
 			}
 		}
+	}
+	// The last step before the request: the backup and the intents use space too.
+	release, err := reserveForEnrol(path, cfg)
+	if err != nil {
+		cancelSetup()
+		return enrolUnwritable(err)
+	}
+	defer release()
+	c := newClient(hubURL, "")
+	c.allowHTTP = insecure || a.getenv(insecureEnv) == "1"
+	if err := c.do(a.ctx, http.MethodPost, "/v1/enrol", nil, req, &out); err != nil {
+		cancelSetup()
 		// "unauthenticated" alone reads as a revoked invite; say what else
 		// it covers and how to get a fresh one.
 		var he *hubError
@@ -904,6 +915,7 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentHub = claudeIntent.Hub
 		enrolled.EnrollmentCaller = out.PeerID
 	}
+	release()
 	aside, err := saveEnrolled(path, raw, cfg, name, enrolled)
 	keep = err == nil
 	if err != nil {
@@ -962,6 +974,10 @@ func (a *app) cmdEnrol(args []string) error {
 		fmt.Fprintf(a.stdout, "display name %s; use --net %s on every vecnet command\n", out.Name, name)
 	}
 	return nil
+}
+
+func enrolUnwritable(err error) error {
+	return fmt.Errorf("enrol: the config cannot be written; invitation was not redeemed: %w", err)
 }
 
 const enrolUnauthHint = "the token may be mistyped, already used, re-issued or expired; ask the operator for a fresh invite (vecnet peer invite <peer>)"

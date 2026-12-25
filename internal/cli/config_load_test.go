@@ -11,8 +11,11 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Only what the decoder refuses is a parse error. A file that cannot be read
@@ -217,7 +220,7 @@ func TestEnrolDoesNotQuoteReplacedProfile(t *testing.T) {
 
 func TestEnrolNeedsBackupBeforeRedeeming(t *testing.T) {
 	path, env := pinTestEnv(t, enrolOldProfile)
-	// The config could be written a moment before, so only the backup is refused.
+	// The lock is taken by then, so only the backup is refused.
 	saved := enrolBackupTime
 	enrolBackupTime = func() time.Time { readOnlyDir(t, filepath.Dir(path)); return time.Now() }
 	t.Cleanup(func() { enrolBackupTime = saved })
@@ -267,5 +270,128 @@ func TestEnrolNamesBackupItCannotDelete(t *testing.T) {
 	files := enrolBackupsOf(t, path)
 	if code != 2 || len(files) != 1 || !strings.Contains(errs, files[0]) || !strings.Contains(errs, "live credential") {
 		t.Fatalf("exit %d, backups %v, stderr %q", code, files, errs)
+	}
+}
+
+// fullDisk makes the directory of path a disk of size bytes for everything that
+// an enrolment writes there.
+func fullDisk(t *testing.T, path string, size int) {
+	t.Helper()
+	dir, write := filepath.Dir(path), writeSynced
+	t.Cleanup(func() { writeSynced = write })
+	writeSynced = func(f *os.File, raw []byte) error {
+		used := len(raw)
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			t.Error(err)
+		}
+		for _, file := range files {
+			if info, err := file.Info(); err == nil && info.Mode().IsRegular() {
+				used += int(info.Size())
+			}
+		}
+		if used > size {
+			f.Close()
+			return &os.PathError{Op: "write", Path: f.Name(), Err: syscall.ENOSPC}
+		}
+		return write(f, raw)
+	}
+}
+
+// Whatever space is left, an invitation is redeemed only when the new secret can
+// be saved. The backup must not use up what the save needs.
+func TestEnrolReservesSpaceBeforeRedeeming(t *testing.T) {
+	const full = "no space left on device"
+	other := strings.ReplaceAll(enrolOldProfile, "profiles.p", "profiles.other")
+	// What the reserve takes. The save fits only once that is given back.
+	reserve := func(config string) int {
+		cfg, err := parseConfig("", []byte(config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encodeConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw) + enrolProfileRoom
+	}
+	for name, tc := range map[string]struct {
+		config string
+		free   int
+		want   string // in the refusal, or "" when the enrolment goes through
+	}{
+		"no space for the backup":     {enrolOldProfile, len(enrolOldProfile) - 1, "backed up; invitation was not redeemed"},
+		"space for the backup only":   {enrolOldProfile, len(enrolOldProfile), "written; invitation was not redeemed"},
+		"a byte short":                {enrolOldProfile, len(enrolOldProfile) + reserve(enrolOldProfile) - 1, "written; invitation was not redeemed"},
+		"space for both":              {enrolOldProfile, len(enrolOldProfile) + reserve(enrolOldProfile), ""},
+		"new profile, no space":       {other, 0, "written; invitation was not redeemed"},
+		"new profile, a byte short":   {other, reserve(other) - 1, "written; invitation was not redeemed"},
+		"new profile, space for that": {other, reserve(other), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, tc.config)
+			hub, requests := enrolHub(t, http.StatusOK)
+			fullDisk(t, path, len(tc.config)+tc.free)
+			code, _, errs := pinRun(env, "enrol", "--hub", hub, "--token", "vn_enrol_tok", "--profile", "p")
+			if left, err := os.ReadDir(filepath.Dir(path)); err != nil {
+				t.Fatal(err)
+			} else {
+				for _, file := range left {
+					if strings.Contains(file.Name(), "reserve") || tc.want != "" && strings.HasSuffix(file.Name(), ".bak") {
+						t.Errorf("left behind: %s", file.Name())
+					}
+				}
+			}
+			if tc.want != "" {
+				if code != 1 || requests.Load() != 0 || !strings.Contains(errs, tc.want) || !strings.Contains(errs, full) || strings.Contains(errs, "DO_NOT_PRINT") {
+					t.Fatalf("exit %d, %d requests, stderr %q", code, requests.Load(), errs)
+				}
+				if string(pinRead(t, path)) != tc.config {
+					t.Fatal("the config changed")
+				}
+				return
+			}
+			cfg, err := loadConfig(path)
+			if code != 0 || err != nil || cfg.Profiles["p"].Secret != "vn_peer_DO_NOT_PRINT_1" {
+				t.Fatalf("exit %d, stderr %q: %v", code, errs, err)
+			}
+		})
+	}
+}
+
+// The reserve stays during the request. One that a killed enrolment left behind
+// goes with the next.
+func TestEnrolReserveLastsForTheRequest(t *testing.T) {
+	path, env := pinTestEnv(t, enrolOldProfile)
+	if err := cliFixtureWriteFile(path+".enrol-reserve-old", []byte("left behind"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reserves := func() []string {
+		files, err := filepath.Glob(path + ".enrol-reserve-*")
+		if err != nil {
+			t.Error(err)
+		}
+		return files
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer w.WriteHeader(http.StatusUnauthorized)
+		files := reserves()
+		if len(files) != 1 {
+			t.Errorf("reserves: %v", files)
+			return
+		}
+		if info, err := os.Stat(files[0]); err != nil || info.Size() < int64(len(enrolOldProfile)+enrolProfileRoom) {
+			t.Errorf("too little is reserved: %v", err)
+		}
+		if err := platform.PrivateFile(files[0]); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	if code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p"); code != 2 {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	if files := reserves(); len(files) != 0 {
+		t.Fatalf("still there: %v", files)
 	}
 }

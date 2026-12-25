@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -113,11 +116,19 @@ func parseConfig(path string, raw []byte) (Config, error) {
 
 // saveConfig writes c to path (mode 0600, directory 0700) atomically.
 func saveConfig(path string, c Config) error {
+	raw, err := encodeConfig(c)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw)
+}
+
+func encodeConfig(c Config) ([]byte, error) {
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(c); err != nil {
-		return fmt.Errorf("encode config: %w", err)
+		return nil, fmt.Errorf("encode config: %w", err)
 	}
-	return writeFileAtomic(path, b.Bytes())
+	return b.Bytes(), nil
 }
 
 // profile returns the profile called name, which callers have already
@@ -361,21 +372,6 @@ var enrolRewritten = func() {}
 // process has open: the hub issues the secret once. Tests shorten it.
 var enrolSaveLimit = 10 * time.Second
 
-// configWritable finds out before an invitation is redeemed whether the config
-// can be saved. A file that is only busy now does not count against it.
-func configWritable(path string) error {
-	if err := platform.Replaceable(path); err != nil {
-		return err
-	}
-	f, err := platform.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	f.Close()
-	_ = os.Remove(f.Name()) // a virus scanner can hold a new file open on Windows
-	return nil
-}
-
 // saveConfigDurable is the enrollment commit boundary. Other config and cache
 // writers retain their existing semantics.
 func saveConfigDurable(path string, c Config) error {
@@ -422,14 +418,17 @@ func saveConfigDurableIf(path string, c Config, check func(rewrite func(Config) 
 
 // writeConfigTo writes c to f durably and closes it.
 func writeConfigTo(f *os.File, c Config) error {
-	var b bytes.Buffer
-	err := toml.NewEncoder(&b).Encode(c)
+	raw, err := encodeConfig(c)
 	if err != nil {
-		err = fmt.Errorf("encode config: %w", err)
+		f.Close()
+		return err
 	}
-	if err == nil {
-		_, err = f.Write(b.Bytes())
-	}
+	return writeSynced(f, raw)
+}
+
+// writeSynced writes raw to f durably and closes it. Tests replace it.
+var writeSynced = func(f *os.File, raw []byte) error {
+	_, err := f.Write(raw)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -437,6 +436,43 @@ func writeConfigTo(f *os.File, c Config) error {
 		err = closeErr
 	}
 	return err
+}
+
+// enrolProfileRoom is more than one profile takes in the config.
+const enrolProfileRoom = 4 << 10
+
+// reserveForEnrol takes the disk space that c, the config at path, needs with one
+// more profile. An invitation is redeemed only while it is held, and release gives
+// it to the save.
+func reserveForEnrol(path string, c Config) (release func(), err error) {
+	raw, err := encodeConfig(c)
+	if err != nil {
+		return nil, err
+	}
+	// A file system that compresses would store zeros without using the space.
+	space := make([]byte, len(raw)+enrolProfileRoom)
+	if _, err := rand.Read(space); err != nil {
+		return nil, err
+	}
+	dir, prefix := filepath.Dir(path), filepath.Base(path)+".enrol-reserve-"
+	// The caller holds the config lock, so these are of enrolments that were killed.
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, old := range files {
+		if strings.HasPrefix(old.Name(), prefix) {
+			os.Remove(filepath.Join(dir, old.Name()))
+		}
+	}
+	f, err := platform.CreateTemp(dir, prefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeNewFile(f, space); err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() { os.Remove(f.Name()) }), nil
 }
 
 // enrolBackupTime names the backups of an enrolment. Tests replace it.
@@ -473,15 +509,9 @@ func backupForEnrol(path string, raw []byte) (string, error) {
 	}
 }
 
-// writeNewFile writes raw to f durably and closes it. A failure leaves no file.
+// writeNewFile is writeSynced for a file that a failure must not leave behind.
 func writeNewFile(f *os.File, raw []byte) error {
-	_, err := f.Write(raw)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+	err := writeSynced(f, raw)
 	if err != nil {
 		os.Remove(f.Name())
 	}

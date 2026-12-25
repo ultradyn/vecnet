@@ -361,6 +361,31 @@ func TestEnrollmentRequiresIntentPersistenceBeforeRedemption(t *testing.T) {
 	}
 }
 
+// An intent that no invitation was redeemed for must not wait for credentials.
+func TestEnrollmentCanceledWhenConfigHasNoSpace(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	f.env["CODEX_THREAD_ID"] = bindT1
+	before := pinRead(t, f.env["VECNET_CONFIG"])
+	fullDisk(t, f.env["VECNET_CONFIG"], 2*len(before))
+	hub, requests := enrolHub(t, http.StatusOK)
+	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }}
+	err := a.cmdEnrol([]string{"--hub", hub, "--token", "invitation", "--profile", "p"})
+	if err == nil || !strings.Contains(err.Error(), "invitation was not redeemed") || requests.Load() != 0 || !bytes.Equal(before, pinRead(t, f.env["VECNET_CONFIG"])) {
+		t.Fatalf("%d requests: %v", requests.Load(), err)
+	}
+	if records, err := a.localEnrollments(); err != nil || len(records) != 1 || records[0].State != "canceled" {
+		t.Fatalf("%#v %v", records, err)
+	}
+	if files := enrolBackupsOf(t, f.env["VECNET_CONFIG"]); len(files) != 0 {
+		t.Fatalf("backups: %v", files)
+	}
+}
+
 // Simulate the single config commit independently of progress writes, as after
 // interruption immediately following credential persistence.
 // prepareEnrollmentFixture saves an intent for a test about what follows. On a
