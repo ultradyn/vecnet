@@ -18,6 +18,8 @@ import { createJobReporter } from '../src/jobs.ts';
 import { createLane, turnReply } from '../src/session.ts';
 import type { LaneDeps } from '../src/session.ts';
 import { redactText } from '../src/redact.ts';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import type { BackendCapabilities, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, SettleMode } from '../src/backend.ts';
 import { threadDelivery } from './fixtures.ts';
 import { createFakeBackend } from './fake-backend.ts';
@@ -789,6 +791,16 @@ test('an input that stays unconfirmed for 10 minutes fails with one note, and la
   assert.deepEqual(s.receipts(),[{delivery_id:s.lost.delivery_id,state:'failed',note:'unconfirmed'}]);
   assert.deepEqual(s.sends.map(x=>x.input.items.map(i=>i.deliveryId)),[[s.later.delivery_id]]);
   const asked=s.state.asked;await s.pass(120_000);assert.equal(s.state.asked,asked);assert.equal(s.notes().length,1);
+});
+test('a long answer is not held as a string while it uploads',async t=>{
+  // One such character makes a string take two bytes for each of its characters.
+  const s=await setup(t),mib=1024*1024,data=Buffer.concat([Buffer.alloc(8*mib,'x'),Buffer.from('\u2713')]);let begun!:()=>void,finish!:()=>void;
+  const uploading=new Promise<void>(resolve=>{begun=resolve;}),held=new Promise<void>(resolve=>{finish=resolve;});
+  s.deps.hub.putBlob=async bytes=>{begun();await held;return {sha256:'a'.repeat(64),size:bytes.length};};
+  setFlagsFromString('--expose-gc');const gc:()=>void=runInNewContext('gc'),heap=()=>{gc();gc();return process.memoryUsage().heapUsed/mib;};
+  const before=heap();s.publish({...finished('long'),get finalText(){return data.toString();}});await uploading;await tick();
+  const during=heap();finish();assert.ok(during-before<4,`${before} MiB, then ${during} MiB`);
+  while(!s.replies().length) await tick();assert.equal(s.replies()[0].attachments![0].size,data.length);
 });
 test('after a restart nothing waits for the turn of an input that was given up',async t=>{
   const s=await setup(t),lost=s.message('LOST'),next=s.message('next'),send=s.handle.send.bind(s.handle);

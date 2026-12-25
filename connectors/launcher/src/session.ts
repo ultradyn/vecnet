@@ -42,7 +42,7 @@ function prefix(s: string, bytes: number): string {
   while (end > 0 && end < data.length && (data[end] & 0xc0) === 0x80) end--;
   return data.subarray(0, end).toString('utf8');
 }
-export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText): { req: SendRequest; fullText?: string } {
+export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type: 'turn_finished' }>, consumed: string[], redact: typeof redactText): { req: SendRequest; fullText?: Buffer } {
   const full = redact(ev.finalText).text;
   const size = Buffer.byteLength(full), cap = 60 * 1024;
   const marker = `\n[truncated: ${size} bytes; full text attached]`;
@@ -54,7 +54,7 @@ export function turnReply(job: JobRow, n: number, ev: Extract<TurnEvent, { type:
         'launch.consumed': consumed.slice(0, 100), ...(consumed.length > 100 ? { 'launch.consumed_truncated': consumed.length - 100 } : {}),
         ...(job.backend === 'paseo' ? { 'launch.final_text': 'best_effort' } : {}),
       },
-    }, ...(size > cap ? { fullText: full } : {}),
+    }, ...(size > cap ? { fullText: Buffer.from(full) } : {}),
   };
 }
 
@@ -363,7 +363,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // content-addressed blob, but can never publish a reply without its turn row.
       if (!store.get(`turn:${hash(ev.turnId)}`) && reply.fullText !== undefined) {
         try {
-          const blob = await deps.hub.putBlob(Buffer.from(reply.fullText), 'text/markdown', controller?.signal);
+          const blob = await deps.hub.putBlob(reply.fullText, 'text/markdown', controller?.signal);
           // SendRequest attachments omit server-owned proof. sha256_verified and integrity stay on the BlobRef only.
           const attachment: NonNullable<SendRequest['attachments']>[number] = {
             sha256: blob.sha256, size: blob.size, media_type: 'text/markdown', name: `turn-${n}.md`,
