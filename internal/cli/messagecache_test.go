@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -134,6 +135,24 @@ func TestRememberMessagesWithBusyLock(t *testing.T) {
 	}
 }
 
+// The end of the command ends the wait for the lock, not the write.
+func TestRememberMessagesOfStoppedCommand(t *testing.T) {
+	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := ch.rememberMessages(ctx, map[string]string{"msg_a": "thr_a"}); err != nil {
+		t.Fatalf("nobody holds the lock: %v", err)
+	}
+	if thread, _ := ch.threadOf("msg_a"); thread != "thr_a" {
+		t.Fatalf("thread %q", thread)
+	}
+	setMessageCacheWait(t, time.Hour) // a stopped command must not use it
+	holdMessageCache(t, ch.dir)
+	if err := ch.rememberMessages(ctx, map[string]string{"msg_b": "thr_b"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a busy cache: %v", err)
+	}
+}
+
 // What another process adds while this one waits for the lock is kept.
 func TestRememberMessagesReadsAgainUnderLock(t *testing.T) {
 	setMessageCacheWait(t, time.Minute)
@@ -198,6 +217,64 @@ func TestWatchGoesOnWithBusyMessageCache(t *testing.T) {
 			}
 			if got := errs.String(); !strings.Contains(got, "warning: message cache: ") || !strings.Contains(got, "--thread") {
 				t.Fatalf("stderr = %q", got)
+			}
+		})
+	}
+}
+
+// stopOutput stops the watch as soon as text is out.
+type stopOutput struct {
+	hookWatchOutput
+	text string
+	stop func()
+}
+
+func (o *stopOutput) Write(p []byte) (int, error) {
+	n, err := o.hookWatchOutput.Write(p)
+	if strings.Contains(string(p), o.text) {
+		o.stop()
+	}
+	return n, err
+}
+
+// A reader often stops the watch when it sees the line, and then replies to it.
+func TestReplyAfterWatchStoppedAtItsLine(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
+			f := newDisplayFixture(t)
+			getenv := func(k string) string { return f.env[k] }
+			dir, err := cacheDir(getenv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if busy {
+				holdMessageCache(t, dir)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			out, errs := &stopOutput{text: "live delivery", stop: cancel}, new(hookWatchOutput)
+			done := make(chan int, 1)
+			go func() {
+				done <- RunContext(ctx, []string{"watch", "--for-monitor", "--since", "e1.0"}, strings.NewReader(""), out, errs, getenv)
+			}()
+			select {
+			case stream := <-f.open:
+				stream.frames <- []envelope.Event{hookSchemaEvent("live delivery")}
+			case code := <-done:
+				t.Fatalf("exit %d: %s", code, errs.String())
+			}
+			if code := <-done; code != 0 || strings.Count(out.String(), "live delivery") != 1 || errs.String() != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
+			}
+			if s := readHookState(t, f.path); len(s.Displayed) != 1 {
+				t.Fatalf("displayed = %q", s.Displayed)
+			}
+			if busy {
+				return
+			}
+			var reply, replyErrs bytes.Buffer
+			if code := RunContext(t.Context(), []string{"--net", "p", "reply", "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV", "answer", "--hold"}, strings.NewReader(""), &reply, &replyErrs, getenv); code != 0 || !strings.Contains(reply.String(), "msg_reply") {
+				t.Fatalf("reply: exit %d, stdout %q, stderr %q", code, reply.String(), replyErrs.String())
 			}
 		})
 	}

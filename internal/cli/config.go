@@ -301,7 +301,37 @@ func (c cache) threadOf(messageID string) (string, bool) {
 // hook waits here inside its state transaction. Tests change it.
 var messageCacheWait = 250 * time.Millisecond
 
+// stoppedCacheWait is what remains of that wait when the command is being stopped.
+const stoppedCacheWait = 20 * time.Millisecond
+
 var errCacheBusy = errors.New("another vecnet process is updating it; to reply to these messages, pass --thread")
+
+// lockMessages is lockPath for messages.json, but it tries at least once, also for a
+// stopped command: a watch is often ended when its line is out.
+func (c cache) lockMessages(ctx context.Context) (func(), error) {
+	f, err := platform.OpenFile(filepath.Join(c.dir, "messages.json.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	end, stopped := time.Now().Add(messageCacheWait), false
+	for {
+		ok, err := platform.TryLock(f)
+		if ok {
+			return func() { platform.Unlock(f); f.Close() }, nil
+		}
+		if !stopped && ctx.Err() != nil {
+			stopped, end = true, time.Now().Add(min(stoppedCacheWait, time.Until(end)))
+		}
+		if err == nil && !time.Now().Before(end) {
+			err = cmp.Or(ctx.Err(), errCacheBusy)
+		}
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // rememberMessages records message_id → thread_id pairs. Every process of the
 // user shares the file, so it is read again under the lock and written back whole.
@@ -328,12 +358,7 @@ func (c cache) rememberMessages(ctx context.Context, pairs map[string]string) er
 	if err := platform.MkdirAll(c.dir, 0o700); err != nil {
 		return err
 	}
-	wait, cancel := context.WithTimeout(ctx, messageCacheWait)
-	defer cancel()
-	unlock, err := lockPath(wait, filepath.Join(c.dir, "messages.json.lock"))
-	if errors.Is(err, errStateBusy) {
-		return cmp.Or(ctx.Err(), errCacheBusy)
-	}
+	unlock, err := c.lockMessages(ctx)
 	if err != nil {
 		return err
 	}
