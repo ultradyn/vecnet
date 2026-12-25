@@ -1,8 +1,11 @@
 package hub
 
 import (
+	"context"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
+	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/store"
 )
 
@@ -52,4 +55,9 @@ func (h *Hub) OutcomesWaiting() int {
 func (h *Hub) HoldReachWrites() (release func()) {
 	h.reachTurn.Lock()
 	return h.reachTurn.Unlock
+}
+
+// OnboardReplay answers a repeated onboarding request from its receipt.
+func (h *Hub) OnboardReplay(ctx context.Context, c auth.Caller, n onboarding.Normalized) (onboarding.SubmitResult, error) {
+	return h.onboardReplay(ctx, c, n)
 }
