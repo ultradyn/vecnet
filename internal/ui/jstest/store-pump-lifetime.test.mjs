@@ -4,6 +4,7 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { createApi } from '../static/api.js';
 import { createStore } from '../static/store.js';
+import { fakeTab } from './tab-fixture.mjs';
 
 function deferred() {
   let resolve;
@@ -299,6 +300,110 @@ test('a snapshot that never answers holds the ack only until its own limit', { t
   assert.equal(loads, 2);
   assert.deepEqual(peers.get(), { peers: [] });
   controller.abort();
+  await running;
+});
+
+// A store in a tab that can be hidden. Polls with a wait park; others answer
+// from script, or with nothing new. Time is the mocked setTimeout's.
+function tabbed(t, { script = [], hidden = false } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const observed = observedController(), tab = fakeTab(hidden);
+  t.after(() => observed.controller.abort());
+  const h = { ...observed, tab, polls: [], acks: [], conns: [], open: 0 };
+  h.store = createStore({ tab, random: () => 0.5, api: {
+    async events({ signal, ...query }) {
+      h.polls.push(query);
+      h.open++;
+      try {
+        if (query.wait) return await parked(signal);
+        const step = script.length ? script.shift() : null;
+        if (step instanceof Error) throw step;
+        return step || { events: [], next_cursor: query.after || 'e1.0' };
+      } finally { h.open--; }
+    },
+    async ack(cursor) { h.acks.push(cursor); },
+  } });
+  h.store.onConn(state => h.conns.push(state));
+  h.pass = async ms => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i++) await turn(); };
+  return h;
+}
+
+test('a hidden tab holds no poll: it asks every 45 s without waiting, and long-polls again once shown', { timeout: 5000 }, async t => {
+  const h = tabbed(t, { script: [null, batch('e1.1'), null] });
+  let loads = 0;
+  h.store.resource('peers', async () => ++loads);
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  assert.deepEqual(h.polls, [{ wait: 0 }, { after: 'e1.0', wait: 25 }]);
+  assert.equal(h.open, 1);
+
+  h.tab.set(true);
+  await h.pass(0);
+  assert.equal(h.open, 0, 'the parked poll ended');
+  await h.pass(44999);
+  assert.equal(h.polls.length, 2);
+  await h.pass(1);
+  // An event is still shown and acknowledged, so the title follows.
+  assert.deepEqual(h.polls.slice(2), [{ after: 'e1.0', wait: 0 }]);
+  assert.equal(loads, 1);
+  assert.deepEqual(h.acks, ['e1.1']);
+  await h.pass(45000);
+  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.1', wait: 0 }]);
+  assert.equal(h.open, 0);
+
+  h.tab.set(false);
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(4), [{ after: 'e1.1', wait: 25 }]);
+  assert.equal(h.open, 1);
+  assert.deepEqual(h.conns, ['live'], 'hiding a tab is no outage');
+  assert.equal(h.listeners(), 1);
+  h.controller.abort();
+  await running;
+  assert.equal(h.tab.watchers(), 0);
+  assert.equal(h.listeners(), 0);
+});
+
+test('a tab opened in the background polls once at the start', { timeout: 5000 }, async t => {
+  const h = tabbed(t, { hidden: true });
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  assert.deepEqual(h.polls, [{ wait: 0 }]);
+  assert.equal(h.store.conn(), 'live');
+  await h.pass(45000);
+  assert.deepEqual(h.polls.slice(1), [{ after: 'e1.0', wait: 0 }]);
+  h.controller.abort();
+  await running;
+});
+
+test('hiding and showing a tab at once polls again without an outage', { timeout: 5000 }, async t => {
+  const h = tabbed(t);
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  h.tab.set(true);
+  h.tab.set(false);
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(1), Array(2).fill({ after: 'e1.0', wait: 25 }));
+  assert.deepEqual(h.conns, ['live']);
+  h.controller.abort();
+  await running;
+});
+
+test('a hidden tab keeps its 45 s through an outage, and one shown again asks the hub at once', { timeout: 5000 }, async t => {
+  const down = () => error(503);
+  const h = tabbed(t, { hidden: true, script: [null, down(), down(), down(), null] });
+  const running = h.store.pump(h.signal);
+  await h.pass(0);
+  await h.pass(45000);
+  assert.equal(h.store.conn(), 'reconnecting');
+  await h.pass(1000); // the backoff
+  await h.pass(44999);
+  assert.equal(h.polls.length, 2);
+  await h.pass(1);
+  assert.equal(h.polls.length, 3);
+  h.tab.set(false); // during a backoff of 2 s
+  await h.pass(0);
+  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.0', wait: 25 }]);
+  h.controller.abort();
   await running;
 });
 

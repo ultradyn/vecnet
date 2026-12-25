@@ -14,7 +14,7 @@ import { showBuildInfo } from './build-info.js';
 import { createUpdate } from './update.js';
 import { avatarHash, createAvatarCache } from './avatar-model.js';
 import * as compose from './compose.js';
-import { connectionState } from './connection-model.js';
+import { connectionState, tabOf } from './connection-model.js';
 import * as dash from './dash.js';
 import * as threadsBrowse from './threads.js';
 import { h, peerLink, toast } from './dom.js';
@@ -289,12 +289,13 @@ function start(secret) {
     onUnauthorized: () => { if (session === s) signOut('The hub rejected that secret.'); },
     now: () => hubClock(),
   });
-  const store = createStore({ api });
+  const tab = tabOf(document);
+  const store = createStore({ api, tab });
   hubClock = () => store.hubNow();
-  // The operator activity feed (PROTOCOL §2.13): one stream per tab, shared
+  // The operator activity feed (PROTOCOL §2.13): one stream per shown tab, shared
   // by the sidebar and the dashboard. Activity in threads the operator is not
   // in reaches it only this way.
-  const activity = createActivity({ api, signal: stop.signal });
+  const activity = createActivity({ api, tab, signal: stop.signal });
   const notices = createNotices({ api, store, root: $('notices'), onPhase: () => renderConn(store, activity, notices) });
   // Hub update indicator: a sidebar card when npm has a newer vecnet.
   const update = createUpdate({ api, root: $('hub-update'), toast });

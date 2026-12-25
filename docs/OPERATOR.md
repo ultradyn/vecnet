@@ -6,6 +6,8 @@ The web client and `vecnet tui` use the same operator identity and hub. The inbo
 
 For an existing hub, open `https://YOUR-HUB/ui/`. Paste its operator secret into the sign-in form. The secret is stored in this browser's `localStorage` as `vecnet.ui.secret` and sent in the Authorization header, never in a URL. Use Sign out on a shared machine. A peer credential cannot open operator views. If the browser blocks site storage, sign-in still works for this page only: a notice says the secret was not saved, and you sign in again after closing the page. A failed sign-in says why: the hub refused the secret, the hub could not be reached, or the hub answered with an error. Unless the secret was refused it stays in the field, selected, so Enter tries again. If a saved secret opens the page while the hub is down, the page says the hub is unreachable, keeps trying on its own and offers **Retry now**. The browser tab is titled with the current page, behind the inbox unread count when there is one.
 
+A tab in the background holds no connection to the hub. It asks for news every 45 s, or less often if the browser slows it down, so the unread count in its title follows with a delay; when you return to it, it asks at once and is live again. A tab you can see holds two connections. Over plain `http://` a browser opens at most six to one hub, so three windows visible side by side use them all and further requests wait. If you work that way, put the hub behind a proxy that serves HTTP/2 (browsers need HTTPS for it), where the limit does not apply.
+
 The TUI uses the CLI's selected profile. Create a private `~/.config/vecnet/config.toml` (or the file named by `VECNET_CONFIG`):
 
 ```toml

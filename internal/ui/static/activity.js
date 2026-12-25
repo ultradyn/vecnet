@@ -2,24 +2,16 @@
 // opens it and screens subscribe. Events are { type, data }: `ready` on every
 // (re)connect and `resync` after a gap mean "refetch"; `message` and `thread`
 // carry metadata to fold in (activity-model.js). The feed is lossy and
-// unreplayed, so a broken or silent connection is simply reopened.
+// unreplayed, so a broken or silent connection is simply reopened, and a hidden
+// tab holds none.
 import { createSSEParser } from './activity-model.js';
-import { retryDelay } from './connection-model.js';
+import { retryDelay, SHOWN, waitFor } from './connection-model.js';
 
 const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
 // Three missed hub heartbeats (15 s, PROTOCOL §2.3) and the stream is dead.
 const SILENT_MS = 45000;
 
-function waitFor(ms, signal) {
-  return new Promise(resolve => {
-    if (signal.aborted) { resolve(); return; }
-    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener('abort', done);
-  });
-}
-
-export function createActivity({ api, signal, sleep = waitFor, random = Math.random }) {
+export function createActivity({ api, signal, sleep = waitFor, random = Math.random, tab = SHOWN }) {
   const subs = new Set(), connWatchers = new Set(), restartWatchers = new Set();
   let state = 'connecting';
   const setConn = next => {
@@ -35,14 +27,21 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
   async function loop() {
     let backoff = BACKOFF_FIRST;
     while (!signal.aborted) {
+      if (tab.hidden()) {
+        setConn('paused');
+        await waitFor(null, signal, tab);
+        if (!tab.hidden()) setConn('connecting');
+        continue;
+      }
       const conn = new AbortController();
-      let reader, watchdog, restarting = false, restartMs = null;
+      let reader, watchdog, restarting = false, restartMs = null, hid = false;
       const cut = () => {
         conn.abort();
         // Also release a pending read when the response ignores fetch's signal.
         if (reader) reader.cancel().catch(() => {});
       };
       signal.addEventListener('abort', cut, { once: true });
+      const off = tab.onChange(() => { if (tab.hidden()) { hid = true; cut(); } });
       const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(cut, SILENT_MS); };
       try {
         const r = await api.activity({ signal: conn.signal });
@@ -88,6 +87,7 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
       } finally {
         clearTimeout(watchdog);
         signal.removeEventListener('abort', cut);
+        off();
         conn.abort();
         if (reader) {
           try { await reader.cancel(); } catch { /* the transport already ended */ }
@@ -101,8 +101,9 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
         backoff = BACKOFF_FIRST;
         continue;
       }
+      if (hid) continue;
       setConn('reconnecting');
-      await sleep(retryDelay(backoff, random), signal);
+      await sleep(retryDelay(backoff, random), signal, tab);
       backoff = Math.min(backoff * 2, BACKOFF_MAX);
     }
   }

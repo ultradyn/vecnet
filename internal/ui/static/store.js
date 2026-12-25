@@ -1,8 +1,9 @@
 // Cached views, the event pump and the hub clock. No DOM: covered by node.
-import { deadline, retryDelay } from './connection-model.js';
+import { deadline, retryDelay, SHOWN, waitFor } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
 const WAIT = 25, LATE = 20; // seconds: a poll's wait, and how long past it the hub may take
+const HIDDEN_MS = 45000; // between the polls of a hidden tab
 const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
 const BACKLOG_PAGES = 20; // read before what they touched is shown and acked
 const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
@@ -44,16 +45,7 @@ export function tagsFor(ev) {
   return thread ? [...THREAD_TAGS[type], 'thread:' + thread] : [];
 }
 
-function waitFor(ms, signal) {
-  return new Promise(resolve => {
-    if (signal && signal.aborted) { resolve(); return; }
-    const done = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', done); resolve(); };
-    const timer = setTimeout(done, ms);
-    if (signal) signal.addEventListener('abort', done);
-  });
-}
-
-export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random }) {
+export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random, tab = SHOWN }) {
   const live = new Set();       // resources invalidation reaches
   const inflight = new Set();   // running load cycles
   const connWatchers = new Set();
@@ -327,13 +319,27 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           gap = 0;
           if (aborted()) break;
         }
+        if (!first && !batch.size && tab.hidden()) {
+          await sleep(HIDDEN_MS, signal, tab);
+          if (aborted()) break;
+        }
         // A poll on a dead connection ends too: its abort is an error with
-        // status 0, which the catch below takes for an outage.
-        const query = first ? { wait: 0 } : { after, wait: batch.size ? 0 : WAIT };
+        // status 0, which the catch below takes for an outage. One that ends
+        // because the tab was hidden is not.
+        const query = first ? { wait: 0 } : { after, wait: batch.size || tab.hidden() ? 0 : WAIT };
         const limit = deadline((query.wait + LATE) * 1000, signal);
-        let page;
-        try { page = await api.events({ ...query, signal: limit.signal }); } finally { limit.done(); }
+        let page, hid = false;
+        const off = tab.onChange(() => { if (query.wait && tab.hidden()) { hid = true; limit.stop(); } });
+        try {
+          page = await api.events({ ...query, signal: limit.signal });
+        } catch (e) {
+          if (!hid || e.status) throw e;
+        } finally {
+          off();
+          limit.done();
+        }
         if (aborted()) break;
+        if (page === undefined) continue;
         if (page === null) break; // 204: peer disabled
         first = false;
         backoff = BACKOFF_FIRST;
@@ -382,7 +388,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           if (owed) unshown = { rs: unpaid() };
           owed = undefined;
         }
-        await sleep(retryDelay(backoff, random), signal);
+        await sleep(retryDelay(backoff, random), signal, tab);
         // Inside a restart's grace, failures do not grow the backoff.
         backoff = now() < quietUntil ? BACKOFF_FIRST : Math.min(backoff * 2, BACKOFF_MAX);
       }
