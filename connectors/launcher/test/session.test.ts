@@ -115,6 +115,13 @@ for (const [seconds, away] of [[5, new HubError(503, 'unavailable')], [15, new H
     assert.deepEqual(s.replies()[0].attachments?.map(a => a.name), ['turn-1.md']);
   });
 }
+test('the time limit of an upload does not outlive it: its timer would hold the text', async t => {
+  const s = await setup(t), timer = s.clock.timer, open = new Set<object>();
+  s.clock.timer = (ms, fn) => { const entry = timer(ms, () => { open.delete(entry); fn(); }), cancel = entry.cancel; open.add(entry); entry.cancel = () => { open.delete(entry); cancel(); }; return entry; };
+  await s.emit(finished('taken', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 1); assert.equal(open.size, 0);
+  s.deps.hub.putBlob = async () => { throw new HubError(401, 'unauthenticated'); };
+  await s.emit(finished('refused', 'x'.repeat(100 * 1024))); assert.equal(s.replies().length, 2); assert.equal(open.size, 0);
+});
 test('an upload that never answers holds the reply for 60 s, tries included', async t => {
   const s = await setup(t); let calls = 0;
   s.deps.hub.putBlob = async (_bytes, _type, signal) => { if (++calls === 1) throw new HubError(503, 'unavailable'); await s.clock.sleep(300_000, signal); throw new Error('unreachable'); };
