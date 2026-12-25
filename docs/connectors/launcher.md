@@ -213,7 +213,7 @@ These limits are accepted:
 - With `core.fileMode=false` a changed file mode alone does not count.
 - A commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
 - Something that is written between the check and the removal can be lost.
-- On a system without `/proc/self/mountinfo` a mount in a workspace that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or the launcher restarts.
+- On a system without `/proc/self/mountinfo` a mount in a workspace that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
 For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first: `git status` alone does not show all that `worktree remove` can delete without a question. In a worktree:

@@ -6,7 +6,8 @@ import { sep } from 'node:path';
 const watched = ['access', 'lstat', 'open', 'opendir', 'readdir', 'readFile', 'readlink', 'realpath', 'rm', 'rmdir', 'stat'] as const;
 
 /** Stands in for the kernel's list of mounts: one at each of these points, or no such list, as on a system without /proc.
- * What is at or below a path in elsewhere belongs to another file system. Answers which functions were called for a path or for what is below it. */
+ * What is at or below a path in elsewhere belongs to another file system. Answers which functions were called for a path or for
+ * what is below it. */
 export function standInMounts(t: TestContext, points: string[] | undefined, elsewhere: string[] = []): (path: string) => string[] {
   const asked: Array<{ name: string; path: string }> = [], within = (path: string, dir: string) => path === dir || path.startsWith(dir + sep);
   const mocks = watched.map(name => {
@@ -19,7 +20,7 @@ export function standInMounts(t: TestContext, points: string[] | undefined, else
       }
       asked.push({ name, path });
       const answer = await Reflect.apply(real, fsPromises, args);
-      if (name === 'lstat' && elsewhere.some(dir => within(path, dir))) (answer as { dev: number }).dev += 1;
+      if (name === 'lstat' && elsewhere.some(dir => within(path, dir))) (answer as { dev: number }).dev = -1; // One more would be lost in the large numbers of Windows.
       return answer;
     });
   });
