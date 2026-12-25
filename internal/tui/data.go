@@ -158,7 +158,7 @@ func (m *Model) Reload(tags ...string) tea.Cmd {
 
 // upToDate reports whether an opened thread holds everything the hub has told
 // this client of: its last load landed, no other is running, and the tail is
-// live. The hub's read mark covers the whole thread, so it waits for this.
+// live. The read mark waits for this: it says that the newest message was shown.
 func (m *Model) upToDate(id string) bool {
 	key := threadPrefix + id
 	st := m.Data.Thread[id]

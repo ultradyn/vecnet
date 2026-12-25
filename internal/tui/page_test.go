@@ -22,6 +22,9 @@ type pageAPI struct {
 	badHistory bool // every page is the first one again
 	// gates holds the history page after a message until its channel closes.
 	gates map[string]chan struct{}
+	marks []opapi.ReadThreadQuery
+	// onRead runs as a mark reaches the hub, before it is handled.
+	onRead func()
 }
 
 type pageQuery struct {
@@ -153,11 +156,22 @@ func (a *pageAPI) Inbox(ctx context.Context, q opapi.InboxQuery) (opapi.Inbox, e
 	return out, err
 }
 
-func (a *pageAPI) ReadThread(ctx context.Context, id string) (opapi.ReadResult, error) {
+// ReadThread leaves unread, as the hub does, what came after the newest message
+// that the mark names.
+func (a *pageAPI) ReadThread(ctx context.Context, id string, q opapi.ReadThreadQuery) (opapi.ReadResult, error) {
+	if a.onRead != nil {
+		a.onRead()
+	}
 	a.cmu.Lock()
 	a.readIDs = append(a.readIDs, id)
-	marked := a.unread[id]
-	a.unread[id] = 0
+	a.marks = append(a.marks, q)
+	later := 0
+	if q.Through != "" {
+		msgs := a.byID[id].messages
+		later = len(msgs) - 1 - slices.IndexFunc(msgs, func(m envelope.Message) bool { return m.MessageID == q.Through })
+	}
+	marked := max(a.unread[id]-later, 0)
+	a.unread[id] -= marked
 	a.cmu.Unlock()
 	return opapi.ReadResult{Marked: marked}, a.hit(ctx, "ReadThread")
 }
@@ -172,7 +186,7 @@ func (a *pageAPI) requests() (map[string]int, []pageQuery) {
 
 func (a *pageAPI) reset() {
 	a.cmu.Lock()
-	a.history, a.matrix, a.readIDs = nil, nil, nil
+	a.history, a.matrix, a.readIDs, a.marks = nil, nil, nil, nil
 	a.cmu.Unlock()
 	a.fakeAPI.reset()
 }

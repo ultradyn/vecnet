@@ -1224,6 +1224,77 @@ func TestInboxOpenAlwaysMarks(t *testing.T) {
 	}
 }
 
+// A message that reaches the hub after the mark was decided on is not marked by
+// it: an operator who leaves the thread at that moment finds it unread.
+func TestMarkLeavesWhatCameAfter(t *testing.T) {
+	a := pageSeed(5, 0)
+	m, p := newPageModel(t, a, newClock())
+	a.reset()
+	a.onRead = sync.OnceFunc(func() { a.arrive(chatHark, 7) })
+	unread := func() int {
+		a.cmu.Lock()
+		defer a.cmu.Unlock()
+		return a.unread[chatHark]
+	}
+	a.arrive(chatHark, 6)
+	release := a.hold("ReadThread")
+	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+	p.until("the mark", func() bool { return a.count("ReadThread") == 1 })
+	p.press("3")
+	release()
+	p.settled()
+	if n := unread(); len(a.reads()) != 1 || n != 1 || newestHeld(m, chatHark) != pageID(7) {
+		t.Fatalf("%d marks, %d unread, newest held %s: want the seventh loaded and unread", len(a.reads()), n, newestHeld(m, chatHark))
+	}
+	p.press("2")
+	p.settled()
+	if n := unread(); len(a.reads()) != 2 || n != 0 {
+		t.Fatalf("%d marks, %d unread once it shows", len(a.reads()), n)
+	}
+}
+
+// A mark names the log's newest message and, for a reaction that woke the
+// operator, the newest delivery that the inbox lists: also one whose load began
+// with the event that brought the message.
+func TestMarkNamesWhatWasShown(t *testing.T) {
+	marks := func(a *pageAPI) []opapi.ReadThreadQuery {
+		a.cmu.Lock()
+		defer a.cmu.Unlock()
+		return slices.Clone(a.marks)
+	}
+	listed := func(ids ...string) (out []opapi.InboxDelivery) {
+		for _, id := range ids {
+			out = append(out, opapi.InboxDelivery{DeliveryID: id, MessageID: "msg_reaction", ThreadID: chatHark, Sender: chatCodex, Kind: "reaction", Priority: "wake", Section: "woke", State: "accepted", CreatedAt: chatAt(7, 0)})
+		}
+		return out
+	}
+	a := pageSeed(5, 0)
+	a.inbox.Deliveries = listed("dly_1")
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	a.inbox.Deliveries = listed("dly_2", "dly_1")
+	a.arrive(chatHark, 6)
+	release := a.hold("Inbox")
+	p.run(m.startLoads([]string{"inbox", threadPrefix + chatHark}, nil))
+	p.until("the message", func() bool { return newestHeld(m, chatHark) == pageID(6) && m.upToDate(chatHark) })
+	if got := marks(a); len(got) != 0 {
+		t.Fatalf("marked %+v while the inbox was loading", got)
+	}
+	release()
+	p.settled()
+	if got, want := marks(a), []opapi.ReadThreadQuery{{Through: pageID(6), UnlistedThrough: "dly_2"}}; !slices.Equal(got, want) {
+		t.Fatalf("marks %+v, want %+v", got, want)
+	}
+	// With nothing in the inbox only the log's.
+	a.inbox.Deliveries = nil
+	a.arrive(chatHark, 7)
+	p.run(m.startLoads([]string{"inbox", threadPrefix + chatHark}, nil))
+	p.settled()
+	if got := marks(a); len(got) != 2 || got[1] != (opapi.ReadThreadQuery{Through: pageID(7)}) {
+		t.Fatalf("marks %+v, want the last through %s only", got, pageID(7))
+	}
+}
+
 // The mark of such an item is tried again when it fails, though the log has
 // nothing new: once per reload or opening, never by itself.
 func TestInboxMarkRetries(t *testing.T) {

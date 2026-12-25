@@ -390,11 +390,21 @@ func (s *chatScreen) sync(m *Model) tea.Cmd {
 	if !must && (last == "" || s.readTo[id] == last) {
 		return nil
 	}
+	if m.inflight["inbox"] {
+		return nil // it may list a reaction that came with the newest message
+	}
 	delete(s.mustMark, id)
+	q := opapi.ReadThreadQuery{Through: last}
+	if listed := m.Data.Inbox.Deliveries; len(listed) > 0 { // newest first
+		q.UnlistedThrough = listed[0].DeliveryID
+	}
+	if q == (opapi.ReadThreadQuery{}) {
+		return nil // nothing was shown, and without a bound the hub marks everything
+	}
 	s.readAsk[id] = last
 	api, ctx := m.API, m.ctx
 	return func() tea.Msg {
-		r, err := api.ReadThread(ctx, id)
+		r, err := api.ReadThread(ctx, id, q)
 		return chatReadMsg{thread: id, last: last, must: must, marked: r.Marked, err: err}
 	}
 }

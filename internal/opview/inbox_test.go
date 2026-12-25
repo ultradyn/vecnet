@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,7 +328,7 @@ func TestMarkThreadRead(t *testing.T) {
 	}
 	r := opview.New(env.Hub)
 	for _, want := range []int{2, 0} {
-		got, err := r.MarkThreadRead(context.Background(), caller(t, env), first.ThreadID)
+		got, err := r.MarkThreadRead(context.Background(), caller(t, env), first.ThreadID, opapi.ReadThreadQuery{})
 		if err != nil || got.Marked != want {
 			t.Fatalf("MarkThreadRead = %+v, %v; want %d", got, err, want)
 		}
@@ -359,9 +360,119 @@ func TestMarkThreadRead(t *testing.T) {
 	}
 	// An existing thread with no operator delivery is valid and marks nothing.
 	foreign := send(t, env, secret, body("foreign", "hold", other))
-	got, err := r.MarkThreadRead(context.Background(), caller(t, env), foreign.ThreadID)
+	got, err := r.MarkThreadRead(context.Background(), caller(t, env), foreign.ThreadID, opapi.ReadThreadQuery{})
 	if err != nil || got.Marked != 0 {
 		t.Fatalf("foreign thread = %+v, %v", got, err)
+	}
+}
+
+// A mark that names what the caller has shown leaves a later message unread: it
+// may have arrived while the mark was on its way.
+func TestMarkThreadReadThrough(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "Sender")
+	first := send(t, env, secret, body("first", "hold", env.OperatorPeer))
+	next := func(key string) hub.SendResponse {
+		t.Helper()
+		b := body(key, "hold", env.OperatorPeer)
+		b["thread_id"] = first.ThreadID
+		return send(t, env, secret, b)
+	}
+	second, third := next("second"), next("third")
+	elsewhere := send(t, env, secret, body("elsewhere", "hold", env.OperatorPeer))
+	mark := func(query string) (int, string) {
+		t.Helper()
+		resp, raw := env.Do(env.OperatorSecret, "POST", "/v1/admin/threads/"+first.ThreadID+"/read"+query, nil)
+		return resp.StatusCode, strings.TrimSpace(string(raw))
+	}
+	unread := func() []string {
+		t.Helper()
+		return deliveryIDs(inbox(t, env, opapi.InboxQuery{UnreadOnly: true}).Deliveries)
+	}
+	for _, tc := range []struct{ query, code string }{
+		{"?through=", "invalid_value"}, {"?through=thr_x", "invalid_value"},
+		{"?through=" + elsewhere.MessageID, "not_in_thread"}, {"?through=" + ids.New(ids.Msg), "not_in_thread"},
+		{"?unlisted_through=" + second.MessageID, "invalid_value"},
+	} {
+		if status, raw := mark(tc.query); status != 422 || !strings.Contains(raw, `"`+tc.code+`"`) {
+			t.Errorf("%s = %d %s, want 422 %s", tc.query, status, raw, tc.code)
+		}
+	}
+	if got := unread(); len(got) != 4 {
+		t.Fatalf("a refused mark read something: %v unread", got)
+	}
+	if status, raw := mark("?through=" + second.MessageID); status != 200 || raw != `{"marked":2}` {
+		t.Fatalf("through the second: %d %s", status, raw)
+	}
+	if got, want := unread(), []string{elsewhere.Deliveries[0].DeliveryID, third.Deliveries[0].DeliveryID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unread %v, want %v", got, want)
+	}
+	// An older one than what is read already changes nothing.
+	if status, raw := mark("?through=" + first.MessageID); status != 200 || raw != `{"marked":0}` {
+		t.Fatalf("through the first: %d %s", status, raw)
+	}
+	if status, raw := mark("?through=" + third.MessageID); status != 200 || raw != `{"marked":1}` {
+		t.Fatalf("through the third: %d %s", status, raw)
+	}
+	// History has dropped the message that is named, as its sweep does.
+	fourth := next("fourth")
+	threadExecFixture(t, env, `INSERT INTO message_history_locators(msg_id,thr_id,seq,expired_at) SELECT msg_id,thr_id,seq,created_at FROM messages WHERE msg_id=?`, third.MessageID)
+	threadExecFixture(t, env, `DELETE FROM deliveries WHERE msg_id=?`, third.MessageID)
+	threadExecFixture(t, env, `DELETE FROM messages WHERE msg_id=?`, third.MessageID)
+	if status, raw := mark("?through=" + third.MessageID); status != 200 || raw != `{"marked":0}` {
+		t.Fatalf("through one that expired: %d %s", status, raw)
+	}
+	if got := unread(); !slices.Contains(got, fourth.Deliveries[0].DeliveryID) {
+		t.Fatalf("unread %v, want the fourth among them", got)
+	}
+	if status, raw := mark(""); status != 200 || raw != `{"marked":1}` {
+		t.Fatalf("the whole thread: %d %s", status, raw)
+	}
+	if got, want := unread(), []string{elsewhere.Deliveries[0].DeliveryID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unread %v, want %v", got, want)
+	}
+}
+
+// A reaction that woke the operator has a delivery and is in no log, so a mark
+// bounds it by the newest delivery that the inbox listed.
+func TestMarkThreadReadUnlisted(t *testing.T) {
+	env := testhub.Start(t)
+	_, secret := env.NewPeer("session", "Sender")
+	first := send(t, env, secret, body("first", "hold", env.OperatorPeer))
+	next := func(key string) hub.SendResponse {
+		t.Helper()
+		b := body(key, "hold", env.OperatorPeer)
+		b["thread_id"] = first.ThreadID
+		return send(t, env, secret, b)
+	}
+	react := func(key string) hub.SendResponse {
+		t.Helper()
+		sent := next(key)
+		threadExecFixture(t, env, `UPDATE messages SET kind='reaction',body=json_set(body,'$.kind','reaction','$.reaction',json_object('target',?,'emoji','✅')) WHERE msg_id=?`, first.MessageID, sent.MessageID)
+		return sent
+	}
+	delivery := func(r hub.SendResponse) string { return r.Deliveries[0].DeliveryID }
+	seen, plain, late := react("seen"), next("plain"), react("late")
+	for _, tc := range []struct {
+		name string
+		q    opapi.ReadThreadQuery
+		left []string
+	}{
+		{"the log only", opapi.ReadThreadQuery{Through: first.MessageID}, []string{delivery(late), delivery(plain), delivery(seen)}},
+		{"what the inbox listed", opapi.ReadThreadQuery{Through: first.MessageID, UnlistedThrough: delivery(plain)}, []string{delivery(late), delivery(plain)}},
+		{"no log", opapi.ReadThreadQuery{UnlistedThrough: delivery(late)}, []string{delivery(plain)}},
+	} {
+		if _, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), first.ThreadID, tc.q); err != nil {
+			t.Fatal(err)
+		}
+		if got := deliveryIDs(inbox(t, env, opapi.InboxQuery{UnreadOnly: true}).Deliveries); !reflect.DeepEqual(got, tc.left) {
+			t.Fatalf("%s: unread %v, want %v", tc.name, got, tc.left)
+		}
+	}
+	threadExecFixture(t, env, `UPDATE messages SET history_expired_at=created_at WHERE msg_id=?`, plain.MessageID)
+	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), first.ThreadID, opapi.ReadThreadQuery{UnlistedThrough: delivery(plain)})
+	if err != nil || got.Marked != 1 {
+		t.Fatalf("one that history has expired: %+v, %v", got, err)
 	}
 }
 
@@ -391,7 +502,7 @@ func TestMarkThreadReadConcurrent(t *testing.T) {
 	for range clients {
 		go func() {
 			<-start
-			got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), c, threadID)
+			got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), c, threadID, opapi.ReadThreadQuery{})
 			results <- result{got.Marked, err}
 		}()
 	}
@@ -438,7 +549,7 @@ func TestMarkThreadReadConcurrent(t *testing.T) {
 	if total != deliveries {
 		t.Errorf("total marked across %d overlapping calls = %d, want %d", clients, total, deliveries)
 	}
-	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), c, threadID)
+	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), c, threadID, opapi.ReadThreadQuery{})
 	if err != nil || got.Marked != 0 {
 		t.Errorf("repeat after concurrent reads = %+v, %v; want marked 0", got, err)
 	}
@@ -458,7 +569,7 @@ func TestInboxHidesSuperseded(t *testing.T) {
 			t.Errorf("superseded inbox=%+v", got)
 		}
 	}
-	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), sent.ThreadID)
+	got, err := opview.New(env.Hub).MarkThreadRead(context.Background(), caller(t, env), sent.ThreadID, opapi.ReadThreadQuery{})
 	if err != nil || got.Marked != 0 {
 		t.Errorf("mark read=%+v err=%v", got, err)
 	}
@@ -596,7 +707,7 @@ func TestInboxUnreadByThread(t *testing.T) {
 	}
 
 	// Reading a thread drops it from the map; the rest are untouched.
-	if res, err := opview.New(env.Hub).MarkThreadRead(ctx, caller(t, env), a.ThreadID); err != nil || res.Marked != 2 {
+	if res, err := opview.New(env.Hub).MarkThreadRead(ctx, caller(t, env), a.ThreadID, opapi.ReadThreadQuery{}); err != nil || res.Marked != 2 {
 		t.Fatalf("MarkThreadRead = %+v, %v", res, err)
 	}
 	got = inbox(t, env, opapi.InboxQuery{})
