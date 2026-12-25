@@ -59,11 +59,15 @@ type ThreadState struct {
 	Matrix     opapi.Matrix
 	Loading    bool
 
-	// rewind is one past the oldest held message to fetch again, because its
+	// rewind is one past the oldest message to fetch again, because its
 	// reactions changed (0: none). A load takes it into taken when it starts,
 	// so what a newer event sets is left for the next load, and gives it back
 	// if it fails.
 	rewind, taken int
+	// unheld holds the messages whose reactions changed before they were held.
+	// The load running at that moment may bring one as it was, and then has it
+	// fetched again. A load that starts later reads it as it is.
+	unheld map[string]bool
 	// more is set while the hub has messages after the last load's: it stopped
 	// at maxPages, and the load that goes on from there has not finished.
 	more bool
@@ -660,7 +664,7 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 	if st.rewind > 0 {
 		from = st.rewind - 1
 	}
-	st.taken, st.rewind = st.rewind, 0
+	st.taken, st.rewind, st.unheld = st.rewind, 0, nil
 	st.asked, st.ask = st.ask, nil
 	if st.fresh == nil {
 		st.fresh = map[string]bool{}
@@ -739,6 +743,9 @@ func (m *Model) fetchThread(key, id string) tea.Cmd {
 				}
 				held[msg.MessageID] = len(st.Messages)
 				st.Messages = append(st.Messages, msg)
+				if st.unheld[msg.MessageID] {
+					st.rewindFrom(len(st.Messages))
+				}
 			}
 			st.mergeRows(matrix)
 			for id := range want { // also one the hub has no row for
@@ -1028,8 +1035,8 @@ func (m *Model) onTailAck() tea.Cmd {
 	return m.startLoads(tags, nil)
 }
 
-// rewindTo marks a held message whose reactions changed, so the thread's next
-// load fetches it again with its new reactions.
+// rewindTo marks a message whose reactions changed, so the thread's next load
+// fetches it again with its new reactions.
 func (m *Model) rewindTo(threadID, messageID string) {
 	st := m.Data.Thread[threadID]
 	if st == nil {
@@ -1037,15 +1044,20 @@ func (m *Model) rewindTo(threadID, messageID string) {
 	}
 	i := slices.IndexFunc(st.Messages, func(msg envelope.Message) bool { return msg.MessageID == messageID })
 	if i < 0 {
+		if st.unheld == nil {
+			st.unheld = map[string]bool{}
+		}
+		st.unheld[messageID] = true
 		return
 	}
 	st.rewindFrom(i + 1)
 }
 
-// rewindAll marks every message held for a thread, for a change that does not
-// say which message it touched.
+// rewindAll marks every message of a thread, for a change that does not say
+// which message it touched. That includes those a running load is bringing, so
+// it marks a thread that holds none yet too.
 func (m *Model) rewindAll(threadID string) {
-	if st := m.Data.Thread[threadID]; st != nil && len(st.Messages) > 0 {
+	if st := m.Data.Thread[threadID]; st != nil {
 		st.rewindFrom(1)
 	}
 }

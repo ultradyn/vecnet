@@ -622,16 +622,11 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 	const capped = maxPages * pageLimit
 	a := pageSeed(capped+500, 0)
 	m, p, batch := pageTail(t, a)
-	react := func(i int) {
-		a.cmu.Lock()
-		a.byID[chatHark].messages[i-1].Reactions = []envelope.ReactionGroup{{Emoji: rxUp, Peers: []string{chatCodex}}}
-		a.cmu.Unlock()
-	}
 	has := func(i int) bool { return len(m.Data.Thread[chatHark].Messages[i-1].Reactions) == 1 }
 	event := envelope.Event{Cursor: "e9", Type: "operator_view", Data: json.RawMessage(`{"reason":"reaction","thread_id":"` + chatHark + `"}`)}
 
-	react(1)
-	react(capped + 300)
+	a.react(1)
+	a.react(capped + 300)
 	counts, _ := batch(opclient.Batch{Cursor: "e9", Events: []envelope.Event{event}})
 	if !has(1) || !has(capped+300) || counts["History"] < maxPages+3 {
 		t.Fatalf("acked after %v; reactions shown: first %v, past the cap %v", counts, has(1), has(capped+300))
@@ -642,8 +637,8 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 	m.rewindAll(chatHark)
 	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
 	p.until("the page past the cap", func() bool { return a.asked(capped) })
-	react(5)
-	react(capped + 400)
+	a.react(5)
+	a.react(capped + 400)
 	m.rewindTo(chatHark, pageID(5))
 	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
 	release()
@@ -653,6 +648,181 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 	}
 	if st := m.Data.Thread[chatHark]; st.rewind != 0 || st.more || len(st.Messages) != capped+500 {
 		t.Fatalf("rewind %d, more %v, %d messages", st.rewind, st.more, len(st.Messages))
+	}
+}
+
+// react puts one reaction on message i of the hark thread on the hub.
+func (a *pageAPI) react(i int) {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	a.byID[chatHark].messages[i-1].Reactions = []envelope.ReactionGroup{{Emoji: rxUp, Peers: []string{chatCodex}}}
+}
+
+func reactionBatch(message string) opclient.Batch {
+	return opclient.Batch{Cursor: "e9", Events: []envelope.Event{{Cursor: "e9", Type: "reaction", Data: json.RawMessage(`{"thread_id":"` + chatHark + `","message_id":"` + message + `"}`)}}}
+}
+
+// A load can have read a message's history page, and not have landed, when a
+// reaction to that message is announced. The event is acked only once the
+// reaction shows, though the message was not held when it came.
+func TestReactionToAMessageStillLoading(t *testing.T) {
+	const capped = maxPages * pageLimit
+	delivered := opclient.Batch{Cursor: "e8", Events: []envelope.Event{deliveryEvent(t, "e8", chatHark)}}
+	both := opclient.Batch{Cursor: "e9", Events: append(slices.Clone(delivered.Events), reactionBatch(pageID(6)).Events...)}
+	reset := opclient.Batch{Cursor: "e9", Reset: true}
+	for _, tt := range []struct {
+		name          string
+		held, hub, on int            // messages held before the load and on the hub, and the one reacted to
+		first         opclient.Batch // starts the load, else a key does
+		batch         opclient.Batch
+	}{
+		{"new message, two batches", 5, 6, 6, delivered, reactionBatch(pageID(6))},
+		{"new message, one batch during ctrl+l", 5, 6, 6, opclient.Batch{}, both},
+		{"first open, reaction", 0, 5, 3, opclient.Batch{}, reactionBatch(pageID(3))},
+		{"first open, operator_view", 0, 5, 3, opclient.Batch{}, viewBatch("reaction")},
+		{"first open, cursor reset", 0, 5, 3, opclient.Batch{}, reset},
+		{"capped load, reaction", 0, capped + 300, capped - 500, opclient.Batch{}, reactionBatch(pageID(capped - 500))},
+		{"capped load, operator_view", 0, capped + 300, capped - 500, opclient.Batch{}, viewBatch("reaction")},
+		{"capped load, past the cap", 0, capped + 300, capped + 200, opclient.Batch{}, reactionBatch(pageID(capped + 200))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := pageSeed(tt.held, 0)
+			m := newTestModel(t, a, newClock())
+			p := newPump(t, m)
+			p.run(m.Init())
+			p.until("first load", func() bool { return !m.firstLoading() && m.Conn == ConnLive })
+			p.settled()
+			if tt.held > 0 {
+				p.press("2")
+				p.settled()
+			}
+			for i := tt.held + 1; i <= tt.hub; i++ {
+				a.append(chatHark, i)
+			}
+			a.reset()
+			release := a.hold("Matrix") // a load asks for rows once it has its history
+			switch {
+			case len(tt.first.Events) > 0:
+				p.run(m.onTailBatch(tailBatchMsg{batch: tt.first, ack: make(chan error, 1)}))
+			case tt.held > 0:
+				p.press("ctrl+l")
+			default:
+				p.press("2")
+			}
+			p.until("the row request", func() bool { return a.count("Matrix") == 1 })
+			a.react(tt.on)
+			ack := make(chan error, 1)
+			p.run(m.onTailBatch(tailBatchMsg{batch: tt.batch, ack: ack}))
+			if len(ack) != 0 {
+				t.Fatal("acked while the load runs")
+			}
+			release()
+			p.until("the ack", func() bool { return len(ack) == 1 })
+			st := m.Data.Thread[chatHark]
+			if err := <-ack; err != nil || len(st.Messages) != tt.hub || len(st.Messages[tt.on-1].Reactions) != 1 {
+				t.Fatalf("ack %v with %d of %d messages held", err, len(st.Messages), tt.hub)
+			}
+			p.settled()
+			if st.rewind != 0 || st.more || len(m.inflight) != 0 {
+				t.Fatalf("rewind %d, more %v, in flight %v at rest", st.rewind, st.more, m.inflight)
+			}
+		})
+	}
+}
+
+// With no load running, the one an event starts reads the message as it is by
+// then, so nothing is fetched twice for a reaction that comes with it.
+func TestReactionWithItsMessageLoadsOnce(t *testing.T) {
+	a := pageSeed(5, 0)
+	_, p, batch := pageTail(t, a)
+	a.append(chatHark, 6)
+	a.react(6)
+	batch(opclient.Batch{Cursor: "e9", Events: append([]envelope.Event{deliveryEvent(t, "e8", chatHark)}, reactionBatch(pageID(6)).Events...)})
+	p.settled()
+	p.press("ctrl+l")
+	p.settled()
+	want := []pageQuery{{chatHark, pageID(5), pageLimit}, {chatHark, pageID(6), pageLimit}}
+	if !slices.Equal(a.history, want) {
+		t.Fatalf("history requests %v, want %v", a.history, want)
+	}
+}
+
+// The load that fetches a reacted message again can fail. The next one still
+// goes back for it: no event tells the operator of their own reaction.
+func TestReactionSurvivesAFailedLoad(t *testing.T) {
+	a := pageSeed(5, 0)
+	m, p := newPageModel(t, a, newClock())
+	a.fail("History", &opclient.Error{Status: 500, Code: "internal", Message: "no"})
+	a.react(2)
+	p.send(chatReactedMsg{thread: chatHark, message: pageID(2), emoji: rxUp, op: "add"})
+	p.settled()
+	shown := func() bool { return len(m.Data.Thread[chatHark].Messages[1].Reactions) == 1 }
+	if shown() || m.Data.Errs[threadPrefix+chatHark] == nil {
+		t.Fatal("the load did not fail")
+	}
+	a.fail("History", nil)
+	p.press("ctrl+l")
+	p.settled()
+	if !shown() {
+		t.Fatal("the reaction is missing after a good load")
+	}
+}
+
+// A reaction can name a message the hub does not list. Its event costs one
+// load, which fetches nothing held again, however many of them come.
+func TestReactionToAMessageNeverListed(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		messages int
+		bad      bool // the hub gives its first page for ever
+		message  string
+	}{
+		{"deleted", 5, false, "msg_gone"},
+		{"in an empty thread", 0, false, "msg_gone"},
+		{"past the last page the hub gives", 300, true, pageID(250)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := pageSeed(tt.messages, 0)
+			a.badHistory = tt.bad
+			m, p := newPageModel(t, a, newClock())
+			deliver := func() {
+				t.Helper()
+				ack := make(chan error, 1)
+				p.run(m.onTailBatch(tailBatchMsg{batch: reactionBatch(tt.message), ack: ack}))
+				p.until("the ack", func() bool { return len(ack) == 1 })
+				p.settled()
+				if err := <-ack; err != nil || len(m.inflight) != 0 {
+					t.Fatalf("ack %v, in flight %v", err, m.inflight)
+				}
+			}
+			for i := range 3 {
+				a.reset()
+				deliver()
+				newest := ""
+				if tt.messages > 0 {
+					newest = newestHeld(m, chatHark)
+				}
+				if n := a.count("Thread"); n != 1 || a.history[0].after != newest {
+					t.Fatalf("event %d started %d loads, the first after %q, want one after %q", i, n, a.history[0].after, newest)
+				}
+			}
+			// One that comes while a load runs has that load followed by one more.
+			a.reset()
+			release := a.hold("Matrix")
+			p.press("ctrl+l")
+			if tt.messages > 0 && !tt.bad {
+				a.react(1) // nothing says so, and it must not be fetched for the other
+			}
+			p.until("the history", func() bool { return a.count("History") > 0 })
+			release() // its result waits for the pump, which deliver runs
+			deliver()
+			if n := a.count("Thread"); n != 2 {
+				t.Fatalf("an event during a load made %d loads, want 2", n)
+			}
+			if st := m.Data.Thread[chatHark]; !tt.bad && tt.messages > 0 && len(st.Messages[0].Reactions) != 0 {
+				t.Fatal("held messages were fetched again for a message the hub does not list")
+			}
+		})
 	}
 }
 
