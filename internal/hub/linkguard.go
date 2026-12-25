@@ -33,11 +33,13 @@ const (
 )
 
 // linkGuard is the hub's in-memory count of refused link codes. A restart
-// forgets it, which costs nothing: a lockout's burned codes stay burned.
+// forgets it, which costs little: burned codes stay burned, and a code that is
+// only in cancelled lives for at most the rest of its DotLinkTTL.
 type linkGuard struct {
 	mu          sync.Mutex
 	failures    []time.Time
 	lockedUntil time.Time
+	cancelled   string // codes with an expires_at up to this are dead: a lockout could not write their burn
 
 	ended     bool               // EndLinkWrites ran; guarded by mu
 	writes    sync.WaitGroup     // audit rows being written after the answer
@@ -47,11 +49,19 @@ type linkGuard struct {
 }
 
 // unlock ends a lockout and forgets the refusals: the operator has issued a
-// fresh code.
+// fresh code. Older codes that are cancelled stay so.
 func (g *linkGuard) unlock() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.failures, g.lockedUntil = nil, time.Time{}
+}
+
+// cancelledTo is the last expires_at of the codes that a lockout cancelled but
+// could not burn, "" when there are none.
+func (g *linkGuard) cancelledTo() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cancelled
 }
 
 // DotLinkLocked reports how long link codes stay refused; 0 when none of
@@ -68,7 +78,8 @@ func (h *Hub) DotLinkLocked() time.Duration {
 
 // DotLinkFailed records one refused link code and returns how long link codes
 // are now locked out (0 while the budget lasts). The refusal that spends the
-// budget burns every live code in the same transaction as its audit row.
+// budget burns every live code in the same transaction as its audit row; when
+// that fails, the guard itself keeps those codes dead.
 func (h *Hub) DotLinkFailed() time.Duration {
 	now := h.Now()
 	g := &h.linkGuard
@@ -103,6 +114,9 @@ func (h *Hub) DotLinkFailed() time.Duration {
 		// by it. It waits on the write lock once per budget, not per guess.
 		if err := h.recordLinkFailure(context.Background(), now, n, lock, until); err != nil {
 			slog.Error("hub: link-code lockout", "err", err)
+			g.mu.Lock()
+			g.cancelled = max(g.cancelled, envelope.FormatTime(now.Add(DotLinkTTL)))
+			g.mu.Unlock()
 		}
 		return DotLinkLockout
 	}

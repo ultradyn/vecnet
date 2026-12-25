@@ -1792,7 +1792,7 @@ The hub may be reachable from the whole internet (Fly, `docs/DEPLOY.md`). Invita
 **Format.** A link code is 12 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (31 symbols, no `I L O 0 1`): 31^12, about 2^59.4. The hub shows it in groups of four joined by `-`, as `ABCD-EFGH-JKMN`. When it is typed back, case, hyphens and whitespace are ignored. Only the SHA-256 of the 12 characters, ungrouped, is stored. It is valid for 10 minutes and usable once (section 4.5).
 
 **Failure budget.** Each link code refused on the consent form (`POST /oauth/authorize` with a non-empty `link_code` and no valid consent cookie) counts against one hub-wide budget: **20 refusals within 10 minutes**, across all clients. The refusal that spends the budget:
-1. burns every live link code issued so far (marks it used), in one transaction with its audit row, before it answers;
+1. burns every live link code issued so far (marks it used), in one transaction with its audit row, before it answers. If that write fails, for example because the database stays locked for 5 s, the hub refuses those codes from memory instead, until it restarts; the log then has the error, and the audit rows of this refusal and of the lockout are missing;
 2. starts a **lockout of 10 minutes**, during which every `POST /oauth/authorize` without a valid consent cookie is answered **429** with `Retry-After` and the consent form saying that every link code was cancelled. Codes are not looked up during a lockout, not even the right one.
 
 Issuing a new code (`POST /v1/admin/dot-links`) ends the lockout and resets the count. A returning principal with a valid consent cookie is never locked out. The count and the lockout are in memory; a restart forgets them, and burned codes stay burned.

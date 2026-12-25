@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -173,4 +174,71 @@ func TestEndLinkWritesEndsAtItsDeadline(t *testing.T) {
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("returned after %s", d)
 	}
+}
+
+// newLinkCode is a fresh link code for a new dot peer.
+func newLinkCode(t *testing.T, env *testhub.Env, name string) string {
+	t.Helper()
+	peer, _, err := env.Hub.AddPeer(context.Background(), "dot", name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := env.Hub.DotLink(context.Background(), peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
+// wantLinkCode checks that both the read and the spend take code, or that both
+// refuse it.
+func wantLinkCode(t *testing.T, env *testhub.Env, what, code string, works bool) {
+	t.Helper()
+	if live, err := env.Hub.DotLinkLive(context.Background(), code); err != nil || live != works {
+		t.Errorf("%s: DotLinkLive = %v, %v, want %v", what, live, err, works)
+	}
+	_, err := env.Hub.ConsumeDotLink(context.Background(), code)
+	if works && err != nil || !works && !errors.Is(err, hub.ErrDotLink) {
+		t.Errorf("%s: ConsumeDotLink = %v, want it to work: %v", what, err, works)
+	}
+}
+
+func spendLinkBudget(t *testing.T, env *testhub.Env) {
+	t.Helper()
+	for i := range hub.DotLinkFailureBudget {
+		if locked := env.Hub.DotLinkFailed() > 0; locked != (i == hub.DotLinkFailureBudget-1) {
+			t.Fatalf("refusal %d: locked out = %v", i+1, locked)
+		}
+	}
+}
+
+// A lockout whose burn cannot be written still cancels the codes, and the next
+// code, which ends the lockout, does not bring them back. Neither does another
+// such lockout after the clock was set back.
+func TestLinkLockoutCancelsCodesItCannotBurn(t *testing.T) {
+	env := testhub.Start(t)
+	old, other := newLinkCode(t, env, "old"), newLinkCode(t, env, "other")
+	if _, err := env.Hub.DB.Exec(`CREATE TRIGGER reject_lockout BEFORE INSERT ON audit WHEN NEW.action = 'dot_link_lockout' BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	spendLinkBudget(t, env)
+	env.Now.Advance(time.Millisecond)
+	fresh := newLinkCode(t, env, "fresh")
+	wantLinkCode(t, env, "old code after a fresh one", old, false)
+	wantLinkCode(t, env, "fresh code", fresh, true)
+
+	env.Now.Advance(-time.Minute)
+	spendLinkBudget(t, env)
+	wantLinkCode(t, env, "old code after a lockout with an earlier clock", other, false)
+}
+
+// A burn that is written leaves nothing in memory: a code issued in the same
+// step of the clock works.
+func TestLinkLockoutSparesTheNextCode(t *testing.T) {
+	env := testhub.Start(t)
+	old := newLinkCode(t, env, "old")
+	spendLinkBudget(t, env)
+	fresh := newLinkCode(t, env, "fresh")
+	wantLinkCode(t, env, "old code", old, false)
+	wantLinkCode(t, env, "fresh code", fresh, true)
 }
