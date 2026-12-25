@@ -12,6 +12,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/testhub"
 	"modernc.org/sqlite"
 )
@@ -309,6 +310,15 @@ func spendLinkBudget(t *testing.T, env *testhub.Env) {
 func TestLinkLockoutCancelsCodesItCannotBurn(t *testing.T) {
 	env := testhub.Start(t)
 	old, other := newLinkCode(t, env, "old"), newLinkCode(t, env, "other")
+	op := operatorCaller(t, env)
+	mustOnboard(t, env, op, onboardReq("dot", "cancelled", map[string]any{"name": "Cancelled"}))
+	wantState := func(what, id, want string) {
+		t.Helper()
+		if got, err := env.Hub.OnboardingStatus(context.Background(), op, id); err != nil || got.AuthState != want {
+			t.Errorf("%s: auth_state = %q, %v, want %q", what, got.AuthState, err, want)
+		}
+	}
+	wantState("before the lockout", "cancelled", onboarding.AuthPending)
 	if _, err := env.Hub.DB.Exec(`CREATE TRIGGER reject_lockout BEFORE INSERT ON audit WHEN NEW.action = 'dot_link_lockout' BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -317,6 +327,9 @@ func TestLinkLockoutCancelsCodesItCannotBurn(t *testing.T) {
 	fresh := newLinkCode(t, env, "fresh")
 	wantLinkCode(t, env, "old code after a fresh one", old, false)
 	wantLinkCode(t, env, "fresh code", fresh, true)
+	mustOnboard(t, env, op, onboardReq("dot", "fresh", map[string]any{"name": "Fresh peer"}))
+	wantState("a cancelled code", "cancelled", onboarding.AuthUnlinked)
+	wantState("a code issued after the lockout", "fresh", onboarding.AuthPending)
 
 	env.Now.Advance(-time.Minute)
 	spendLinkBudget(t, env)
