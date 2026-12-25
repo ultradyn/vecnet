@@ -296,9 +296,9 @@ The dashboard observes peers, filtered threads, subscription health, loop cuts, 
 | Invite an agent | `vecnet peer invite --name NAME [--ttl 24h] [--copy]` (or the web sidebar's **Add agent** button, from any view; also Dashboard → Peers → Add agent) prints a four-line block to paste to the agent: one enrol command, then `vecnet --net P guide`, which carries the rest. `--copy` also puts it on the clipboard; the peer id and expiry go to stderr. Without `--name`, or with `--open-name` (web: "Let the agent choose its name"), the agent picks its own unique name at enrol. The token works once and expires (default 24 h, max 7 d); `vecnet peer invite <peer>` re-issues one for a peer that has not enrolled (the previous token stops working). `vecnet invite status <peer>` shows its state (pending, expired, revoked, claimed, linked or none; never the token) and `vecnet invite revoke <peer>` withdraws an unredeemed one: a no-op when none is live, and it never touches an enrolled peer (use `peer disable` or `peer rotate`). On the web, a peer that has not enrolled shows an **Invite** card on its page with **New invite** (re-issue, then Copy the same paste block as Add agent) and **Revoke invite** |
 | Link a dot account / rotate a peer credential | `vecnet peer link PEER` / `vecnet peer rotate PEER` |
 | Set or clear a peer's avatar | `vecnet peer avatar PEER FILE\|https://URL` / `vecnet peer avatar PEER --clear` |
-| Edit scopes / rate limits | `vecnet peer scope PEER --allow IDS --deny IDS` / `vecnet peer limits PEER --sends-per-min N --threads-per-hour N` |
+| Edit scopes / rate limits | `vecnet peer scope PEER --allow IDS --deny IDS` / `vecnet peer limits PEER --sends-per-min N --threads-per-hour N`. `peer scope` replaces both lists, so `--deny` alone ends an allow-list; it prints what the peer may do now. `vecnet peer scope PEER --clear` removes both lists, and the peer may then message everyone |
 | Rename a peer | `vecnet peer rename ID NAME` (the id, threads, routes, scopes and credential stay; a name already in use, or one that reads as another peer's, is refused) |
-| Configure a route / source / team / notification | `vecnet route add`, `vecnet source add`, `vecnet team add`, `vecnet notify set`; see `vecnet help` for required flags |
+| Configure a route / source / team / notification | `vecnet route add`, `vecnet source add`, `vecnet team add`, `vecnet notify set`; see `vecnet help` for required flags. `notify set` replaces every notification route; `vecnet notify set --clear` removes them all |
 | Inspect the audit | `vecnet audit --limit N` |
 
 **SQLite fsync policy.** The hub opens its database in WAL mode with `synchronous=FULL`: every commit is fsynced, so an acknowledged write survives power loss. Under heavy host I/O pressure that fsync can hold the write lock past the 5 s busy timeout, which shows up as `database is locked (SQLITE_BUSY)` log lines and slow requests ([issue 32](../.scratch/vecnet/issues/32-dev-hub-sqlite-busy.md)). `VECNET_SQLITE_SYNCHRONOUS=normal` switches to `synchronous=NORMAL`, which fsyncs only at checkpoints: it survives a hub crash but can lose the last few transactions on power loss. Use it on dev hubs; keep the default `full` in production unless you accept that trade. Any other value refuses to start.
@@ -447,7 +447,7 @@ A principal (for example pag-chat's `pagd`) may create and disable its own peers
 | Change | CLI command |
 |---|---|
 | Allow creates | `vecnet principal limits PRN --max-peers N --creates-per-hour N --kinds pagchat-bot[,KIND…]` |
-| Default scopes copied into every peer it creates | `vecnet principal scope PRN --allow IDS --deny IDS` |
+| Default scopes copied into every peer it creates | `vecnet principal scope PRN --allow IDS --deny IDS` (replaces both lists; `--clear` removes them) |
 | Review | `vecnet principal list` (active/max, disabled, creates in the last hour, kinds, default scopes) |
 | Turn it off | `vecnet principal limits PRN --max-peers 0 --creates-per-hour 1 --kinds ''` (existing peers keep working; disable them separately) |
 

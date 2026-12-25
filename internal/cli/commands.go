@@ -143,7 +143,8 @@ admin (operator credential):
   notice list | clear (ID | --kind K)
   principal add --name N
   principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K]
-  principal scope <prn> [--allow IDS] [--deny IDS]
+  principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
+       default scopes for peers it creates later; replaces both lists, as peer scope does
   principal list
   peer add --kind K --name N [--principal PRN]
   peer invite [--name N [--open-name]] [--kind K] [--principal PRN] [--ttl 24h] [--profile P] [--copy]
@@ -170,7 +171,9 @@ admin (operator credential):
        safe onboarding status; queued is not connected
   peer avatar <peer> (FILE|https://URL|--clear)       set or clear any peer's avatar
   peer rotate <peer>
-  peer scope <peer> [--allow IDS] [--deny IDS]        IDS: comma-separated or repeated
+  peer scope <peer> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
+       IDS: comma-separated or repeated; replaces both lists, so --deny alone ends an allow-list;
+       --clear removes both: the peer may then message everyone
   peer limits <peer> --sends-per-min N --threads-per-hour N
   peer rename <id> <name>
   peer disable <id> | peer enable <id> | peer archive <id> | peer unarchive <id>
@@ -187,7 +190,8 @@ admin (operator credential):
   team add --name N [--members IDS]
   team list | team members <id> --add IDS         adds only; IDS: comma-separated or repeated
   dead-letters list | dead-letters retry <dly> | dead-letters discard <dly>
-  notify set --url URL --filter F [--url URL --filter F]…
+  notify set (--url URL --filter F [--url URL --filter F]…|--clear)
+       replaces every notification route; --clear removes them all
   diag mcp [--peer ID] [--method M] [--limit N] [--follow]
   audit [--limit N]
   prefs list | prefs get KEY | prefs set KEY VALUE [--preview] [--apply-existing]
@@ -2222,11 +2226,11 @@ func (a *app) emitObject(out map[string]any, keys ...string) error {
 }
 
 func (a *app) cmdPrincipal(args []string) error {
-	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> [--allow IDS] [--deny IDS] | principal list"
+	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list"
 	specs := map[string]map[string]flagKind{
 		"add":    {"name": strFlag},
 		"limits": {"max-peers": strFlag, "creates-per-hour": strFlag, "kinds": strFlag},
-		"scope":  {"allow": multiFlag, "deny": multiFlag},
+		"scope":  {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
 		"list":   {},
 	}
 	// Parse the complete slice so flag values cannot be mistaken for a
@@ -2293,11 +2297,14 @@ func (a *app) cmdPrincipal(args []string) error {
 		if len(o.pos) != 1 {
 			return usageErr(usage)
 		}
-		body := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+		body, err := scopeLists("principal scope", o)
+		if err != nil {
+			return err
+		}
 		if err := a.call(http.MethodPut, "/v1/admin/principals/"+pathEscape(o.pos[0])+"/default-scopes", body, nil); err != nil {
 			return err
 		}
-		return a.ok("scopes set for " + o.pos[0])
+		return a.ok("scopes set for " + o.pos[0] + ": " + scopeSummary(body, "peers it creates later may message"))
 	case "list":
 		if len(o.pos) != 0 {
 			return usageErr(usage)
@@ -2333,6 +2340,52 @@ func (a *app) principalRows() ([]opapi.PrincipalRow, error) {
 		body.Principals = []opapi.PrincipalRow{}
 	}
 	return body.Principals, nil
+}
+
+// scopeLists returns the --allow and --deny lists of cmd. The hub replaces both,
+// and two empty lists let a peer message everyone, so an unset shell variable or
+// a bare command must not send them: only --clear does.
+func scopeLists(cmd string, o opts) (map[string][]string, error) {
+	lists := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+	given := false
+	for _, name := range []string{"allow", "deny"} {
+		if !o.has(name) {
+			continue
+		}
+		given = true
+		if len(lists[name]) == 0 {
+			return nil, usageErr(fmt.Sprintf("%s: --%s names no id; nothing was changed (to remove both lists, pass --clear alone)", cmd, name))
+		}
+	}
+	switch {
+	case given && o.has("clear"):
+		return nil, usageErr(cmd + ": --clear removes both lists; pass it without --allow and --deny")
+	case !given && !o.has("clear"):
+		return nil, usageErr(cmd + ": pass --allow IDS, --deny IDS or both, or --clear to remove both lists; nothing was changed")
+	}
+	return lists, nil
+}
+
+// scopeSummary says what lists now permit; may names who they apply to.
+func scopeSummary(lists map[string][]string, may string) string {
+	count := func(ids []string) int { // as the hub stores them, each id once
+		seen := map[string]bool{}
+		for _, id := range ids {
+			seen[id] = true
+		}
+		return len(seen)
+	}
+	allow, deny := count(lists["allow"]), count(lists["deny"])
+	whom := "everyone"
+	switch {
+	case allow > 0 && deny > 0:
+		whom = "only the allowed, never the denied"
+	case allow > 0:
+		whom = "only the allowed"
+	case deny > 0:
+		whom = "everyone except the denied"
+	}
+	return fmt.Sprintf("allow %d deny %d: %s %s", allow, deny, may, whom)
 }
 
 func (a *app) cmdPeer(args []string) error {
@@ -2389,11 +2442,14 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		return a.emitObject(out, "secret")
 	case sub == "scope" && len(o.pos) == 2:
-		body := map[string][]string{"allow": o.list("allow"), "deny": o.list("deny")}
+		body, err := scopeLists("peer scope", o)
+		if err != nil {
+			return err
+		}
 		if err := a.call(http.MethodPut, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/scopes", body, nil); err != nil {
 			return err
 		}
-		return a.ok("scopes set for " + o.pos[1])
+		return a.ok("scopes set for " + o.pos[1] + ": " + scopeSummary(body, "may message"))
 	case sub == "limits" && len(o.pos) == 2:
 		perMin, err1 := strconv.Atoi(o.str("sends-per-min"))
 		perHour, err2 := strconv.Atoi(o.str("threads-per-hour"))
@@ -2421,7 +2477,7 @@ func (a *app) cmdPeer(args []string) error {
 		return a.ok(verb + " " + o.pos[1])
 	}
 	return usageErr("usage: vecnet peer add --kind K --name N [--principal PRN] | peer invite [--name N] [--ttl 24h] | peer move <peer> --principal PRN | " +
-		"peer link <peer> | peer avatar <peer> (FILE|URL|--clear) | peer rotate <peer> | peer scope <peer> [--allow IDS] [--deny IDS] | peer limits <peer> --sends-per-min N --threads-per-hour N | " +
+		"peer link <peer> | peer avatar <peer> (FILE|URL|--clear) | peer rotate <peer> | peer scope <peer> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | peer limits <peer> --sends-per-min N --threads-per-hour N | " +
 		"peer rename <id> <name> | peer disable <id> | peer enable <id> | peer archive <id> | peer unarchive <id>")
 }
 
@@ -2644,13 +2700,19 @@ func (a *app) cmdDeadLetters(args []string) error {
 }
 
 func (a *app) cmdNotify(args []string) error {
-	o, err := parseFlags("notify", args, map[string]flagKind{"url": multiFlag, "filter": multiFlag})
+	o, err := parseFlags("notify", args, map[string]flagKind{"url": multiFlag, "filter": multiFlag, "clear": boolFlag})
 	if err != nil {
 		return err
 	}
 	urls, filters := o.all("url"), o.all("filter")
 	if len(o.pos) != 1 || o.pos[0] != "set" || len(urls) != len(filters) {
-		return usageErr("usage: vecnet notify set --url URL --filter F [--url URL --filter F]… (one --filter per --url)")
+		return usageErr("usage: vecnet notify set (--url URL --filter F [--url URL --filter F]…|--clear) (one --filter per --url)")
+	}
+	switch {
+	case o.has("clear") && len(urls) > 0:
+		return usageErr("notify set: --clear removes every route; pass it without --url and --filter")
+	case !o.has("clear") && len(o.list("url")) == 0:
+		return usageErr("notify set: pass --url URL --filter F, or --clear to remove every route; nothing was changed")
 	}
 	routes := make([]map[string]string, len(urls))
 	for i := range urls {
