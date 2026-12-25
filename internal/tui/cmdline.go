@@ -220,7 +220,7 @@ func usage(m *Model, name string) tea.Cmd {
 // command must send nothing.
 func refuseStopped(m *Model) bool {
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 	}
 	return m.stopped()
 }
@@ -321,7 +321,7 @@ func runPrefs(m *Model, args []string) tea.Cmd {
 	m.prefsOn = true
 	m.Help = false
 	if m.stopped() {
-		m.Toast(m.Conn+": restart with a valid profile", true)
+		m.Toast(m.Conn+": "+m.restartHow(), true)
 		return nil
 	}
 	return m.Reload("prefs")

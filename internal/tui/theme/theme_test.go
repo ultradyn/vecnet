@@ -283,7 +283,7 @@ func TestStateMaps(t *testing.T) {
 	for state, want := range map[string]theme.Role{"queued": theme.Muted, "pushed": theme.Info, "accepted": theme.Indigo, "processed": theme.Success, "read": theme.Text, "failed": theme.Error, "dead_letter": theme.Error, "expired": theme.Muted, "zz": theme.Muted} {
 		check("receipt "+state, theme.Receipt(state), want)
 	}
-	for state, want := range map[string]theme.Role{"live": theme.Success, "connecting": theme.Warn, "reconnecting": theme.Warn, "restarting": theme.Warn, "credential rejected": theme.Error, "operator disabled": theme.Error} {
+	for state, want := range map[string]theme.Role{"live": theme.Success, "connecting": theme.Warn, "reconnecting": theme.Warn, "restarting": theme.Warn, "credential rejected": theme.Error, "operator disabled": theme.Error, "hub moved": theme.Error} {
 		check("conn "+state, theme.Conn(state), want)
 	}
 	for state, want := range map[string]theme.Role{"working": theme.Text, "idle": theme.Muted, "blocked": theme.Warn, "offline": theme.Dim, "": theme.Dim} {

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -146,6 +147,52 @@ func TestPrefsGoldens(t *testing.T) {
 			t.Fatalf("unavailable frame:\n%s", frame)
 		}
 	})
+}
+
+// Settings only a newer hub has are counted under the list, not dropped
+// without a word, and the list still scrolls to its last row above the note.
+func TestPrefsNotesUnknownSettings(t *testing.T) {
+	const row = `{"key":"agents.new_mode","type":"enum","value":"fast","source":"default","origin":"","default":"slow"}`
+	withRow := func(snap prefs.Snapshot) prefs.Snapshot {
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const open = `"preferences":[`
+		sep := ","
+		if len(snap.Descriptors()) == 0 {
+			sep = ""
+		}
+		var out prefs.Snapshot
+		if err := json.Unmarshal([]byte(strings.Replace(string(raw), open, open+row+sep, 1)), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const note = "1 setting needs a newer vecnet"
+	for name, snap := range map[string]prefs.Snapshot{"some": prefsSample(t), "all": prefsRegistrySnapshot(t), "none": prefsSnap(t, map[string]prefs.Effective{}, nil)} {
+		t.Run(name, func(t *testing.T) {
+			f := seeded()
+			f.prefs = withRow(snap)
+			m, p := prefsOpen(t, f)
+			frame := plainAt(t, m, 80, 24)
+			assertFrame(t, frame, 80, 24)
+			if !strings.Contains(frame, note) {
+				t.Fatalf("no note:\n%s", frame)
+			}
+			rows := prefRows(m.Data.Prefs)
+			if len(rows) == 0 {
+				return
+			}
+			for range rows {
+				p.press("j")
+			}
+			frame = plainAt(t, m, 80, 24)
+			if last := "> " + rows[len(rows)-1].Key; !strings.Contains(frame, last) || !strings.Contains(frame, note) {
+				t.Fatalf("frame lacks %q or the note:\n%s", last, frame)
+			}
+		})
+	}
 }
 
 func TestPrefsUnavailableForbidden(t *testing.T) {

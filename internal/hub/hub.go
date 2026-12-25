@@ -160,6 +160,9 @@ type Hub struct {
 	// EgressPolicy().Client(AvatarFetchTimeout). Tests swap in a client
 	// that trusts their TLS server.
 	AvatarClient *http.Client
+	// AvatarWait is how long an avatar set waits for each of its places; 0
+	// means DefaultAvatarWait.
+	AvatarWait time.Duration
 	// NotifyRetry is the wait before each retry of a failed notification;
 	// nil means DefaultNotifyRetry (3 retries over 30 s).
 	NotifyRetry []time.Duration

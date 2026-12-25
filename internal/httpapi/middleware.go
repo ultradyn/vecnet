@@ -45,6 +45,9 @@ func limitBody(next http.Handler) http.Handler {
 			limit = avatarLimit // an avatar image may be up to 2 MiB (PROTOCOL §8.1)
 		}
 		if r.ContentLength > limit {
+			if isAvatarUpload(r) && isAvatarURL(r) {
+				limit = MaxBodyBytes // what holdAvatarBody allows this form
+			}
 			writeError(w, &http.MaxBytesError{Limit: limit})
 			return
 		}

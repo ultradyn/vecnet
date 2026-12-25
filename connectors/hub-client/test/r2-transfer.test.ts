@@ -488,3 +488,80 @@ test('the 31st mint returns blob_url_rate_limited and no URL', async t => {
   await assert.rejects(client.fetchBlob({ sha256: ref.sha256, blob_id: ref.blob_id! }, { maxBytes: 2 }), e => e instanceof HubError && e.code === 'blob_url_rate_limited' && e.retryAfterMs === 2000 && e.details.retry_after_seconds === 2 && !String(e).includes('X-Amz-') && !JSON.stringify(e.details).includes('http'));
   assert.equal(hub.s3Requests.filter(r => r.method === 'GET').length, s3Gets);
 });
+
+// Answers each completion from the queue, then with the finished reference.
+function busyHub(clock: ReturnType<typeof fakeClock>, answers: Array<() => Response>, grants: Array<() => Response> = []) {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const { fetchImpl, seen } = scripted(url => {
+    if (url.pathname === '/v1/blob-capabilities') return json(caps());
+    if (url.pathname === '/v1/blobs/uploads') return grants.shift()?.() ?? json({
+      blob_id: blobID, sha256: sha, size: bytes.length, retention_class: '1d', expires_at: '2026-11-07T00:00:00.000Z',
+      upload: { method: 'PUT', url: `${origin}/o`, headers: uploadHeaders, expires_at: '2026-11-06T00:05:00.000Z' },
+      complete_url: `/v1/blobs/uploads/${blobID}/complete`,
+    }, 201);
+    if (url.pathname.endsWith('/complete')) return answers.shift()?.() ?? json(proof(sha, bytes.length));
+    return new Response(null, { status: 200 });
+  });
+  const client = createHubClient({ baseUrl: 'http://hub.invalid', credential: 'hub-bearer-secret', fetch: fetchImpl, clock });
+  const sent = (method: string, end: string) => seen.filter(call => call.method === method && new URL(call.url).pathname.endsWith(end)).length;
+  return {
+    upload: (signal?: AbortSignal) => client.putBlob(bytes, 'text/plain', signal),
+    counts: () => ({ grants: sent('POST', '/uploads'), puts: sent('PUT', '/o'), completes: sent('POST', '/complete') }),
+  };
+}
+const busy = (seconds?: number, code = 'upload_busy') => () => json({ error: { code, message: code, details: seconds === undefined ? {} : { retry_after_seconds: seconds } } }, 429, seconds === undefined ? {} : { 'Retry-After': String(seconds) });
+const settle = () => new Promise(resolve => setImmediate(resolve));
+async function until(done: () => boolean, what: string) {
+  for (let i = 0; !done(); i++) { assert.ok(i < 1000, `never happened: ${what}`); await settle(); }
+}
+
+test('a busy completion is asked again without a second grant or PUT', async () => {
+  const clock = fakeClock(startedAt);
+  const hub = busyHub(clock, [busy(), busy(7)]);
+  const ref = hub.upload();
+  await until(() => hub.counts().completes === 1, 'the first completion');
+  for (const [wait, completes] of [[1000, 2], [7000, 3]] as const) {
+    for (let i = 0; i < 5; i++) await settle();
+    clock.advance(wait - 1);
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(hub.counts().completes, completes - 1, `asked again before ${wait} ms`);
+    clock.advance(1);
+    await until(() => hub.counts().completes === completes, `completion ${completes}`);
+  }
+  assert.equal((await ref).blob_id, blobID);
+  assert.deepEqual(hub.counts(), { grants: 1, puts: 1, completes: 3 });
+});
+
+test('a completion that stays busy ends with upload_busy before the grant does', async () => {
+  const clock = fakeClock(startedAt);
+  const hub = busyHub(clock, Array.from({ length: 9 }, () => busy(100)));
+  const refused = assert.rejects(hub.upload(), e => e instanceof HubError && e.status === 429 && e.code === 'upload_busy');
+  for (let n = 1; n <= 2; n++) {
+    await until(() => hub.counts().completes === n, `completion ${n}`);
+    for (let i = 0; i < 5; i++) await settle();
+    clock.advance(100_000);
+  }
+  await refused; // The next try would fall on the grant's end, 300 s after it was issued.
+  assert.deepEqual(hub.counts(), { grants: 1, puts: 1, completes: 3 });
+});
+
+test('aborting ends the wait for a busy completion', async () => {
+  const hub = busyHub(fakeClock(startedAt), [busy(100)]);
+  const gone = new AbortController();
+  const refused = assert.rejects(hub.upload(gone.signal), e => e instanceof HubError && e.code === 'network_error');
+  await until(() => hub.counts().completes === 1, 'the first completion');
+  for (let i = 0; i < 5; i++) await settle();
+  gone.abort();
+  await refused;
+  assert.equal(hub.counts().completes, 1);
+});
+
+test('other refusals, and upload_busy for a grant, are not retried', async () => {
+  const limited = busyHub(fakeClock(startedAt), [busy(1, 'rate_limited')]);
+  await assert.rejects(limited.upload(), e => e instanceof HubError && e.code === 'rate_limited');
+  assert.deepEqual(limited.counts(), { grants: 1, puts: 1, completes: 1 });
+  const full = busyHub(fakeClock(startedAt), [], [busy(1)]);
+  await assert.rejects(full.upload(), e => e instanceof HubError && e.code === 'upload_busy');
+  assert.deepEqual(full.counts(), { grants: 1, puts: 0, completes: 0 });
+});
