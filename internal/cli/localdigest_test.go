@@ -367,7 +367,7 @@ func localDigestWrite(t *testing.T, path string, raw []byte, mode os.FileMode) {
 // What an enrollment or a repair installs and records is the file itself.
 func TestOnlyLocalStartupUsesSavedDigest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a, _, _ := localRegistryFixture(t)
+		a, _, home := localRegistryFixture(t)
 		cli := newLocalDigestCLI(t, "dev")
 		if _, err := a.observeLocalProject("v1", time.Now()); err != nil {
 			t.Fatal(err)
@@ -392,6 +392,17 @@ func TestOnlyLocalStartupUsesSavedDigest(t *testing.T) {
 		// Repair read the file, so what it found replaces the wrong digest.
 		if entries := a.localDigests(); len(entries) != 1 || entries[0].SHA256 != cli.digest() {
 			t.Fatalf("%#v", entries)
+		}
+		before, err := localRepairFileIdentity(localDigestFile(home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli.start()
+		if err := a.cmdLocalRepair(nil); err != nil || cli.reads != 1 {
+			t.Fatalf("repair read the executable %d times: %v", cli.reads, err)
+		}
+		if after, err := localRepairFileIdentity(localDigestFile(home)); err != nil || !os.SameFile(before, after) {
+			t.Fatalf("repair saved an unchanged digest again: %v", err)
 		}
 	})
 }

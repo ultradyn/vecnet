@@ -67,9 +67,10 @@ for this OS user. The inventory records canonical roots, Git/worktree identity
 when available, first/last use, observed CLI version, managed artifact paths and
 successfully applied versions/hashes, migration progress and pending/deferred
 work. The recorded last use and directory can be ten minutes old, because repeated
-use of an unchanged project writes them no more often than that. Path aliases deduplicate; separate worktrees and non-Git directories remain
-supported. It contains no credentials or message bodies and grants no delivery
-ownership. Merely observing a directory does not install hooks there.
+use of an unchanged project writes them no more often than that. Path aliases
+deduplicate; separate worktrees and non-Git directories remain supported. It
+contains no credentials or message bodies and grants no delivery ownership. Merely
+observing a directory does not install hooks there.
 
 First ordinary use after an update to a newer release, by npm or direct binary
 replacement, schedules background maintenance with bounded startup work. This

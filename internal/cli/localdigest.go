@@ -31,7 +31,8 @@ type localDigestEntry struct {
 	SHA256   string `json:"sha256"`
 }
 
-// Seams of the digest tests.
+// Seams of the digest tests. Tests point localExecutable at files that do not
+// exist, so it cannot serve here.
 var (
 	localDigestExecutable = os.Executable
 	localDigestCopy       = io.Copy
