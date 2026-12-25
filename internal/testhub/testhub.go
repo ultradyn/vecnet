@@ -113,6 +113,7 @@ func StartFull(t *testing.T, cfgFn func(*hub.Config)) *Env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.CheckNesting()
 	return startDB(t, db, dir, &FakeClock{t: time.Now().UTC().Truncate(time.Millisecond)}, cfgFn, nil)
 }
 
@@ -122,7 +123,7 @@ func (e *Env) CloneDB(t *testing.T) *Env {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hub.db")
-	if _, err := e.Hub.DB.ExecContext(context.Background(), `VACUUM INTO ?`, path); err != nil {
+	if _, err := e.Hub.DB.Exec(`VACUUM INTO ?`, path); err != nil {
 		t.Fatalf("testhub: clone database: %v", err)
 	}
 	db := OpenFixtureStore(t, path)

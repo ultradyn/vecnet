@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -228,7 +227,6 @@ func TestRuntimeStatusPrincipalReportRacesIdleSweep(t *testing.T) {
 	if err := env.Hub.DB.QueryRow(`SELECT prn_id FROM peers WHERE peer_id=?`, p).Scan(&prn); err != nil {
 		t.Fatal(err)
 	}
-	env.Hub.DB.SetMaxOpenConns(1)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	env.Hub.Now = func() time.Time { once.Do(func() { close(entered); <-release }); return env.Now.Now() }
@@ -237,14 +235,9 @@ func TestRuntimeStatusPrincipalReportRacesIdleSweep(t *testing.T) {
 		reportDone <- env.Hub.SetRuntimeStatus(ctx, auth.Caller{Kind: "principal", PrincipalID: prn}, p, hub.RuntimeStatusReport{Runtime: "codex", State: "idle", Delivery: "ready", TTLSeconds: 60})
 	}()
 	<-entered // The report holds the writer before committing fresh activity.
-	waits := env.Hub.DB.Stats().WaitCount
 	sweepDone := make(chan error, 1)
 	go func() { _, err := env.Hub.ArchiveIdlePeers(ctx, env.Now.Now()); sweepDone <- err }()
-	deadline := time.Now().Add(5 * time.Second)
-	for env.Hub.DB.Stats().WaitCount == waits && time.Now().Before(deadline) {
-		runtime.Gosched()
-	}
-	if env.Hub.DB.Stats().WaitCount == waits {
+	if !writesWait(env.Hub.DB, 1) {
 		close(release)
 		t.Fatal("sweep never queued")
 	}

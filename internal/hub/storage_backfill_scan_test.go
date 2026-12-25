@@ -134,7 +134,7 @@ func TestBackfillSparseAndEmptyEligibilityUsesBoundedScan(t *testing.T) {
 		h := env.Hub
 		// One connection without fsync for the whole test: it otherwise flushes
 		// about 270 MB, which holds up every test sharing the disk.
-		h.DB.SetMaxOpenConns(1)
+		env.OneConnection(t)
 		if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +203,7 @@ func TestBackfillDeliveryHashLookupUsesEventSeqIndex(t *testing.T) {
 		env, fs := backfillEnv(t)
 		h := env.Hub
 		// Without fsync, as above: the larger queue is a 25 MB flush.
-		h.DB.SetMaxOpenConns(1)
+		env.OneConnection(t)
 		if _, err := h.DB.Exec(`PRAGMA synchronous=OFF`); err != nil {
 			t.Fatal(err)
 		}

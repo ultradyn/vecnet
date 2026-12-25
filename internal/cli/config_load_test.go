@@ -60,7 +60,7 @@ func TestLoadConfigTellsReadFromParseErrors(t *testing.T) {
 func TestRememberMessagesKeepsUnreadableCache(t *testing.T) {
 	ch := cache{dir: t.TempDir()}
 	path := filepath.Join(ch.dir, "messages.json")
-	remember := func(id string) error { return ch.rememberMessages(map[string]string{id: "thr_" + id}) }
+	remember := func(id string) error { return ch.rememberMessages(t.Context(), map[string]string{id: "thr_" + id}) }
 	if err := remember("a"); err != nil {
 		t.Fatal(err)
 	}

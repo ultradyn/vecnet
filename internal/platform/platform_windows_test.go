@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,5 +170,45 @@ func TestOpenDirectoryPinsNamespace(t *testing.T) {
 	defer f.Close()
 	if e = os.Rename(parent, parent+"-moved"); e == nil {
 		t.Fatal("ancestor could be renamed while leaf was open")
+	}
+}
+
+func TestSharedKernelLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "shared.lock")
+	if e := MkdirAll(filepath.Dir(path), 0700); e != nil {
+		t.Fatal(e)
+	}
+	open := func() *os.File {
+		f, e := OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	a, b, c := open(), open(), open()
+	releaseA, e := LockShared(t.Context(), a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	releaseB, e := LockShared(t.Context(), b)
+	if e != nil {
+		t.Fatalf("second shared holder: %v", e)
+	}
+	releaseA()
+	if ok, e := TryLock(c); ok || e != nil {
+		t.Fatalf("exclusive beside a shared holder: %v %v", ok, e)
+	}
+	releaseB()
+	if ok, e := TryLock(c); !ok || e != nil {
+		t.Fatalf("exclusive after the shared holders: %v %v", ok, e)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if release, e := LockShared(ctx, a); !errors.Is(e, context.DeadlineExceeded) {
+		if e == nil {
+			release()
+		}
+		t.Fatalf("shared beside an exclusive holder: %v", e)
 	}
 }

@@ -755,7 +755,7 @@ func TestMigration0022UpgradesFrom0021(t *testing.T) {
 }
 
 // Explicit per-database policy must neither mutate process environment nor leak
-// NORMAL to other stores. Pin all four connections to catch one-connection PRAGMA
+// NORMAL to other stores. Pin every connection to catch one-connection PRAGMA
 // overrides which silently leave new pooled connections at FULL.
 func TestOpenExplicitSynchronousIsPoolWideAndIsolated(t *testing.T) {
 	t.Parallel()
@@ -785,6 +785,10 @@ func TestOpenExplicitSynchronousIsPoolWideAndIsolated(t *testing.T) {
 			}
 			for _, conn := range conns {
 				conn.Close()
+			}
+			var got int
+			if err := db.Writer.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&got); err != nil || got != tc.want {
+				t.Fatalf("policy=%s for writes: got=%d want=%d err=%v", tc.mode, got, tc.want, err)
 			}
 			if err := db.SetMeta(ctx, "fixture", "independent"); err != nil {
 				t.Fatal(err)

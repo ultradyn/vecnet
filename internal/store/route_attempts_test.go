@@ -404,7 +404,7 @@ func a1bDB(t *testing.T) *DB {
 	if _, err := Migrate(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
-	return &DB{db}
+	return &DB{DB: db}
 }
 
 func a1bSeed(t *testing.T, db *DB, route, at string, n, offset int) {

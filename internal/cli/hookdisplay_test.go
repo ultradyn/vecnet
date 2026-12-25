@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 func TestDisplayProofDoesNotReleaseClaims(t *testing.T) {
@@ -52,7 +53,7 @@ func TestDisplayTrimKeepsHookDelivering(t *testing.T) {
 			seedState(t, path, seed)
 			// One more display outside the hook drops the hook's own id.
 			if via == "monitor" {
-				if err := (stateFile{path}).displayFor(t.Context(), &id, "dly_2", false, func() error { return nil }); err != nil {
+				if err := (stateFile{path}).displayFor(t.Context(), &id, "dly_2", false, func() error { return nil }, platform.Replace); err != nil {
 					t.Fatal(err)
 				}
 			} else if code, errs := runDisplayInbox(t, env, io.Discard, "inbox"); code != 0 {
@@ -95,11 +96,11 @@ func TestDisplayCommitFailureCannotRetryOutput(t *testing.T) {
 			return err
 		}
 		return cliFixtureMkdir(path, 0700) // fail the state rename after successful output
-	})
+	}, platform.Replace)
 	if !errors.Is(err, errWatchOutput) || called != 1 {
 		t.Fatalf("post-output failure was retryable: %v %d", err, called)
 	}
-	err = f.displayFor(t.Context(), &id, "printed", false, func() error { called++; return nil })
+	err = f.displayFor(t.Context(), &id, "printed", false, func() error { called++; return nil }, platform.Replace)
 	if !errors.Is(err, errDisplayDeferred) || called != 1 {
 		t.Fatalf("uncertain proof retried stdout: %v %d", err, called)
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubid"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // readOnlyDir makes dir unwritable until the test ends.
@@ -344,7 +345,7 @@ func TestDisplayCommitFailureNamesItsCause(t *testing.T) {
 	err := f.displayFor(t.Context(), &id, "dly_1", false, func() error {
 		readOnlyDir(t, filepath.Dir(path))
 		return nil
-	})
+	}, platform.Replace)
 	if !errors.Is(err, errWatchOutput) || errors.Is(err, errDisplayDeferred) {
 		t.Fatalf("error = %v", err)
 	}

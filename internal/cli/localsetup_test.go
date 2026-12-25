@@ -732,6 +732,8 @@ func TestEnrollmentFreshRecipientConvergesWithConnectorStatus(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"peer_id": "peer_A", "secret": "vn_peer_saved"})
 		case "/v1/peers/me":
 			json.NewEncoder(w).Encode(map[string]string{"kind": "peer", "peer_id": "peer_A"})
+		case "/v1/events":
+			hookPage(w, nil, "e1.0")
 		default:
 			http.NotFound(w, r)
 		}

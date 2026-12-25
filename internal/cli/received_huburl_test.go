@@ -167,7 +167,7 @@ func TestReceivedEventPagesBeforeEffects(t *testing.T) {
 						}))
 						defer srv.Close()
 						a, out, errs, ch := receivedApp(t, srv.URL, strings.HasSuffix(mode, "json"))
-						if err := ch.rememberMessages(map[string]string{"msg_held": "thr_held"}); err != nil {
+						if err := ch.rememberMessages(t.Context(), map[string]string{"msg_held": "thr_held"}); err != nil {
 							t.Fatal(err)
 						}
 						before, _ := os.ReadFile(filepath.Join(ch.dir, "messages.json"))
@@ -179,7 +179,7 @@ func TestReceivedEventPagesBeforeEffects(t *testing.T) {
 							a.getenv = env
 							dir, _ := cacheDir(env)
 							ch = cache{dir: dir}
-							ch.rememberMessages(map[string]string{"msg_held": "thr_held"})
+							ch.rememberMessages(t.Context(), map[string]string{"msg_held": "thr_held"})
 							before, _ = os.ReadFile(filepath.Join(ch.dir, "messages.json"))
 							err = a.cmdInbox([]string{"--ack", "--limit", "1"})
 						} else {

@@ -209,6 +209,8 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 		{"lost, then a disabled sender", []func(http.ResponseWriter){lost, refuse(403, "forbidden")}, 2, true},
 		{"lost, then a limited client", []func(http.ResponseWriter){lost, refuse(429, "client_rate_limited")}, 2, true},
 		{"lost, then an internal error", []func(http.ResponseWriter){lost, refuse(500, "internal")}, 2, true},
+		{"busy database", []func(http.ResponseWriter){refuse(503, "storage_busy"), refuse(503, "storage_busy")}, 2, false},
+		{"lost, then a busy database", []func(http.ResponseWriter){lost, refuse(503, "storage_busy")}, 2, true},
 		{"gateway status twice", []func(http.ResponseWriter){gateway(502), gateway(504)}, 2, true},
 		{"gateway status, then lost", []func(http.ResponseWriter){gateway(503), lost}, 3, true},
 		{"unreadable success", []func(http.ResponseWriter){func(w http.ResponseWriter) { io.WriteString(w, "<html>ok</html>") }}, 2, true},

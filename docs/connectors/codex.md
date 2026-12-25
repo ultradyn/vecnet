@@ -151,7 +151,7 @@ newer release. Forgetting removes only the inventory
 entry: it does not uninstall files, revoke credentials, unbind sessions, erase
 recovery state or cancel separately saved enrollment intent. Ordinary use may
 register that directory again. Repair and upgrades never hand off ownership or
-renew expired bindings. Custom content, backups and recovery state remain intact.
+renew expired bindings. Custom content and recovery state remain intact.
 
 ## Shared hooks and migration
 
@@ -167,6 +167,42 @@ The preview shows the proposed migration. Only identifiable vecnet-owned command
 handlers are replaced. Foreign/custom shell commands remain unchanged and require
 manual inspection. A saved backup permits rollback only while the current file
 matches the installed result, so rollback cannot overwrite subsequent edits.
+
+Each installation that changes the file saves a backup in the private directory
+`~/.local/state/vecnet/projects` and prints its path. vecnet keeps the newest four
+backups of a hooks file and the first one that holds something of your own, or, while
+there is none, the first one from before vecnet's handlers were in the file. It deletes
+the others. Handlers of a vecnet executable with another name, installed with `--bin`,
+do not count as your own. A backup is a base64 copy of the file as it was,
+so it holds any token in it. Without a home directory, or when that directory is not
+private, the installer does not write and says why.
+
+To go back further than one installation, roll back the kept backups one after
+another, newest first. After an interrupted installation the first one can fit
+earlier than its turn, so try it after each step, also after one that is refused. If
+the first one is refused, for example because the file was edited or version 0.2.8
+installed hooks in between, its `before` field still holds the file as it was, in
+base64.
+
+Backups stay when you delete the project, with any token in them. To remove those you
+no longer need, look at the `hook-backup-*.json` files in
+`~/.local/state/vecnet/projects`: `target` in each one names its hooks file.
+
+A rollback lasts. It takes the file out of every project in the inventory, and
+automatic maintenance, `vecnet repair` and enrollment leave the file alone from then
+on, also after you edit it. `vecnet repair` names such files. To install the hooks
+again, run `vecnet hook install --client codex --settings PATH --write` for that file;
+`vecnet codex setup` that you run yourself does it too.
+Processes of versions up to 0.2.8 do not know about it and can still install hooks
+again, so replace them before you roll back.
+
+Versions up to 0.2.8 wrote each backup beside the hooks file, as
+`hooks.json.vecnet-backup-*`. The installer leaves those alone and prints how many
+there are. Delete them once you no longer need them. A lock file,
+`hooks.json.vecnet.lock`, still appears there. To keep all of these out of git, list
+`.codex/hooks.json*` in `.git/info/exclude`; `.codex/hooks.json` matches only the
+hooks file.
+
 Review user-level hooks, nested projects, and neighboring worktrees too: Codex loads
 matching hooks from multiple config layers. Never assume one project file replaces
 another layer. New or changed hook definitions require trust review in `/hooks`;
@@ -184,7 +220,8 @@ and pi sessions started from a Codex shell inherit its variables but keep their
 own delivery: their hooks prove their own session. Even without a
 client marker, lifecycle hooks and `hook rebind` cannot use a registered Codex
 recipient (including aliases) or its delivery-state file. They take the same
-ownership lock through output, commit and automatic acknowledgement. Expiry does
+ownership lock through output, commit and automatic acknowledgement; hooks share
+it with each other, and bindings do not change while one runs. Expiry does
 not give a legacy hook ownership. For an unregistered recipient, an unmarked
 custom hook remains indistinguishable from an older Claude hook; review custom
 handlers before migration is complete.
@@ -205,6 +242,23 @@ peer with `--as PEER_ID`; the hub must support the scoped
 `recipient_id` cannot verify that principal binding. Credential rotation is
 supported when the authenticated caller and recipient remain the same.
 
+A binding whose config file or Codex home was deleted, cannot be read, or now leads
+elsewhere through a symlink, gets no automatic delivery until the path is back. Other
+bindings and the hooks of other profiles go on. The binding still reserves its
+recipient, also after expiry. `vecnet codex bindings` shows what is wrong with it and
+the command that removes it, which works with the directory gone:
+
+```sh
+vecnet codex unbind --thread UUID --codex-home DIR
+```
+
+While the config file of a binding is in place, only that config can remove it: set
+`VECNET_CONFIG` to the path that the message names. `unbind` is refused while the last
+send of the binding is unresolved: restore the path, so that the connector can look for
+the message in the thread. `unbind --thread` fails if no binding matches. A malformed
+bindings file, or two bindings for one recipient, thread or delivery-state file, still
+stops all automatic delivery.
+
 Renewal keeps the owner generation. Moving to a different conversation requires
 an addressed compare-and-swap:
 
@@ -223,9 +277,10 @@ remove state files to hide duplicates. `hook rebind`'s next-hook window is not a
 Codex recovery mechanism.
 
 A send that Codex accepted stays claimed until the connector records its
-exact-thread receipt, and only the binding that made the claim can record it. If
-that binding ends first, through `codex unbind` or a handoff, nothing releases the
-claim: not a new binding, `codex status` or reading the inbox. A profile that then
+exact-thread receipt. If the binding that made the claim ends first, through
+`codex unbind` or a handoff, only the connector can still record it, once the same
+Codex thread has a binding again and shows the message in its newest 100 turns.
+`codex status` or reading the inbox does not release the claim. A profile that then
 moves to Claude Code, agy or pi stays paused, and its hook says on stderr that
 `profile P is paused: delivery dly_… is still claimed for Codex`. To end the pause,
 check with `vecnet codex bindings` that the profile is no longer bound, then move

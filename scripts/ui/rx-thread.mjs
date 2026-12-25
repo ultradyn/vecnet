@@ -113,8 +113,13 @@ try {
     assert(label(CHECK)[1] === 'check, wakes if idle' && label(CHECK)[2] === 'wake_idle', 'check is not marked wake_idle: ' + label(CHECK));
     assert(label(PLUS)[1] === '+1, no wake' && label(PLUS)[2] === 'hold', '+1 is not marked hold: ' + label(PLUS));
     assert(label(EYES)[1] === 'eyes, remove yours', 'the own 👀 is not marked as yours: ' + label(EYES));
-    const pb = await picker.boundingBox(), bb = await btn.boundingBox();
-    assert(Math.abs(pb.x - bb.x) < 2 && (pb.y >= bb.y + bb.height || pb.y + pb.height <= bb.y), 'the picker is not beside the button: ' + JSON.stringify({ pb, bb }));
+    // Both in one step: each redraw of the thread puts a new button in, and one
+    // that is gone by the time it is measured has no box.
+    const { pb, bb } = await page.evaluate(id => {
+      const box = el => { const { x, y, width, height } = el.getBoundingClientRect(); return { x, y, width, height }; };
+      return { pb: box(document.querySelector('.rx-pick')), bb: box(document.getElementById('rx-btn-' + id)) };
+    }, target);
+    assert(bb.width > 0 && Math.abs(pb.x - bb.x) < 2 && (pb.y >= bb.y + bb.height || pb.y + pb.height <= bb.y), 'the picker is not beside the button: ' + JSON.stringify({ pb, bb }));
 
     // A peer reacts while the picker is open: the thread rebuilds, the picker
     // stays open with focus kept, and the new chip appears.

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 func TestHookLegacyReservationBlocksAckUntilProof(t *testing.T) {
@@ -119,7 +120,7 @@ func TestMonitorEmptyLegacyStateBootstrapsFirstDisplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	printed := 0
-	if err := f.displayFor(t.Context(), &id, "dly_first", false, func() error { printed++; return nil }); err != nil {
+	if err := f.displayFor(t.Context(), &id, "dly_first", false, func() error { printed++; return nil }, platform.Replace); err != nil {
 		t.Fatal(err)
 	}
 	s := readHookState(t, path)

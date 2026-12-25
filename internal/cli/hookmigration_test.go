@@ -6,15 +6,31 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
+// migrationHome is the home directory of migrationRun for a settings path.
+func migrationHome(settings string) string {
+	return filepath.Join(filepath.Dir(settings), "home")
+}
+
+// migrationRun installs into the target that follows --settings, the first argument.
 func migrationRun(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
+	home := migrationHome(args[1])
+	if err := cliFixtureMkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
 	var out, errs bytes.Buffer
-	a := &app{ctx: context.Background(), stdout: &out, stderr: &errs, getenv: func(string) string { return "" }}
-	err := a.cmdHookInstall(append([]string{"--client", "codex", "--bin", "vecnet"}, args...))
+	a := &app{ctx: context.Background(), stdout: &out, stderr: &errs, getenv: func(k string) string {
+		return map[string]string{"HOME": home}[k]
+	}}
+	if !slices.Contains(args, "--bin") {
+		args = append(args, "--bin", "vecnet")
+	}
+	err := a.cmdHookInstall(append([]string{"--client", "codex"}, args...))
 	return out.String(), errs.String(), err
 }
 
@@ -58,7 +74,7 @@ func TestCodexHookMigrationOwnedAndCustom(t *testing.T) {
 	if !bytes.Equal(got, again) {
 		t.Fatal("not idempotent")
 	}
-	backups, _ := filepath.Glob(path + ".vecnet-backup-*")
+	backups := hookBackups(t, migrationHome(path))
 	if len(backups) != 1 {
 		t.Fatalf("backups=%v", backups)
 	}
@@ -87,7 +103,7 @@ func TestCodexHookMigrationRollbackNewFile(t *testing.T) {
 	if _, _, err := migrationRun(t, "--settings", path, "--write"); err != nil {
 		t.Fatal(err)
 	}
-	backups, _ := filepath.Glob(path + ".vecnet-backup-*")
+	backups := hookBackups(t, migrationHome(path))
 	if len(backups) != 1 {
 		t.Fatal(backups)
 	}

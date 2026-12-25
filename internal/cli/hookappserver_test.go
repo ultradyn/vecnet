@@ -668,7 +668,7 @@ func TestHookAppServerStateFailureAsksForRetry(t *testing.T) {
 	f.seed(t, `{"poll_cursor":"e1.0","poll_cursor":"e1.0","app_cursor":"e1.0","shown":[]}`)
 	before := f.bytes(t)
 	got, out, _ := f.run(t, "c1", "wake")
-	if !got.Retry || got.Refused != "" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
+	if !got.Retry || got.Refused != "state_damaged" || len(got.Deliveries) != 0 || !bytes.Equal(before, f.bytes(t)) {
 		t.Fatalf("output=%q, state changed=%v", out, !bytes.Equal(before, f.bytes(t)))
 	}
 	f.seed(t, string(good))

@@ -15,11 +15,10 @@ def unit_quote(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
 
 
-def atomic_copy(source, target, mode):
+def atomic_copy(source, target, mode, backup=True):
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() or target.is_symlink():
-        backup = target.with_name(target.name + '.before-codex-' + str(time.time_ns()))
-        shutil.copy2(target, backup)
+    if backup and (target.exists() or target.is_symlink()):
+        shutil.copy2(target, target.with_name(target.name + '.before-codex-' + str(time.time_ns())))
     fd, temporary = tempfile.mkstemp(dir=target.parent)
     try:
         with os.fdopen(fd, 'wb') as output:
@@ -31,6 +30,15 @@ def atomic_copy(source, target, mode):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def stage(source, target, mode):
+    # A release directory belongs to one build, which can be running from it.
+    # Copy only what an interrupted run left missing or incomplete.
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == source.read_bytes():
+        os.chmod(target, mode)
+    else:
+        atomic_copy(source, target, mode, backup=False)
 
 
 def main():
@@ -68,11 +76,8 @@ def main():
     release = home / '.local/share/vecnet-codex' / digest.hexdigest()[:20]
     release.mkdir(parents=True, exist_ok=True, mode=0o700)
     for path in sources:
-        target = release / path.relative_to(root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-    shutil.copy2(binary, release / 'vecnet')
-    os.chmod(release / 'vecnet', 0o700)
+        stage(path, release / path.relative_to(root), path.stat().st_mode & 0o777)
+    stage(binary, release / 'vecnet', 0o700)
     env = {
         'HOME': str(home), 'VECNET_BIN': str(release / 'vecnet'),
         'PATH': str(node.parent) + ':/usr/local/bin:/usr/bin:/bin',

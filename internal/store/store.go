@@ -16,8 +16,16 @@ import (
 	_ "modernc.org/sqlite" // registers the "sqlite" driver (pure Go, CGO_ENABLED=0)
 )
 
-// DB is the hub's single database handle.
-type DB struct{ *sql.DB }
+// DB is the hub's single database handle. Without a gate, as in &DB{DB: db}, its
+// writes wait for each other in SQLite.
+type DB struct {
+	*sql.DB // for reads
+
+	// Writer has the one connection for writes. Tx and ExecContext use it, in turn;
+	// nothing else may. Without it they take a connection from DB.
+	Writer *sql.DB
+	gate   *gate
+}
 
 // dsnParams are applied to every pooled connection. _txlock=immediate makes
 // every BeginTx without the ReadOnly option a BEGIN IMMEDIATE: database/sql
@@ -52,7 +60,9 @@ func parseSynchronous(value string) (string, error) {
 	}
 }
 
-// maxOpenConns bounds the pool; writers serialise on the SQLite write lock anyway.
+// maxOpenConns bounds the connections for reads, which maintenance and the
+// backfill use too. Writes have one of their own: the pool gives a free connection
+// to a random waiter, so a write would draw lots with every read that waits.
 const maxOpenConns = 4
 
 // uriPathEscaper percent-encodes the characters that would otherwise end the
@@ -105,12 +115,27 @@ func open(path, sync string) (*DB, error) {
 		sqldb.Close()
 		return nil, err
 	}
-	db := &DB{sqldb}
-	if err := db.initializeEventRetention(context.Background()); err != nil {
+	writer, err := sql.Open("sqlite", dsn)
+	if err != nil {
 		sqldb.Close()
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	db := &DB{DB: sqldb, Writer: writer, gate: newGate()}
+	if err := db.initializeEventRetention(context.Background()); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// Close closes the connections for reads and the one for writes.
+func (db *DB) Close() error {
+	if db.Writer == nil {
+		return db.DB.Close()
+	}
+	return errors.Join(db.Writer.Close(), db.DB.Close())
 }
 
 func initializeEmpty(path string) error {
@@ -137,16 +162,19 @@ func initializeEmpty(path string) error {
 
 // Tx runs fn inside one transaction (BEGIN IMMEDIATE via the DSN). It commits
 // when fn returns nil and rolls back when fn returns an error or panics; a
-// panic is re-raised after the rollback.
+// panic is re-raised after the rollback. Writes start in the order they came;
+// one that cannot start within maxWriteWait returns ErrBusy. fn must write
+// through tx only: a write through db would wait for fn.
 func (db *DB) Tx(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, end, err := db.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin: %w", err)
 	}
+	defer end()
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback()
+			db.rollback(tx)
 		}
 	}()
 	if err := fn(tx); err != nil {
