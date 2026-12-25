@@ -443,6 +443,11 @@ export function createApi({ secret, fetch = globalThis.fetch, onUnauthorized = (
     reissueInvite: (peerId, ttl) => post('/v1/admin/peers/' + seg(peerId) + '/enrol-token', { body: ttl ? { enrol_ttl_seconds: ttl } : undefined }),
     revokeInvite: peerId => request('DELETE', '/v1/admin/peers/' + seg(peerId) + '/enrol-token'),
     peerLifecycle: (peerId, action) => post('/v1/admin/peers/' + seg(peerId) + '/' + action),
+    // Machines that report their sessions (PROTOCOL §§2.12, 2.13). The invite's
+    // answer carries the one-time token, for the copy dialog only.
+    hosts: ({ signal } = {}) => get('/v1/admin/hosts', { signal }),
+    host: (id, { signal } = {}) => get('/v1/admin/hosts/' + seg(id), { signal }),
+    createHostInvite: ({ signal } = {}) => post('/v1/admin/hosts/invites', { signal }),
     principals: () => get('/v1/admin/principals'),
     routes: () => get('/v1/admin/routes'),
     // Push routes (PROTOCOL §2.12): add answers {route_id, whsec?} (a whsec_

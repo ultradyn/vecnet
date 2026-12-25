@@ -103,11 +103,14 @@ export interface SettleResult {
 
 export interface PermissionRequest {
   requestId: string;                           // backend's id
-  summary: string;                             // one line, <= 512 chars: becomes approval_request.question
+  summary: string;                             // one line: shown with the details; the question is built from permission
   permission: PermissionDraft;                // machine-readable; section 3.5. The plugin fills it, the daemon validates and redacts it
   options: Array<{ id: string; label: string; grants: Grant }>; // backend options; the daemon may append "escalate"
   defaultOnExpiry: string;                     // option id: the deny/cancel option
+  inputUnread?: boolean;                       // the tool's input has fields that permission does not show outside backend_raw
 }
+/** A permission request nobody was asked about. The message is a fixed code, never request content, so it can be logged. */
+export class PermissionRefused extends Error {}
 export type Grant = "once" | "session" | "always" | "deny" | "deny_always" | "cancel";
 export interface PermissionDecision { optionId: string; reason?: string; decidedBy: string /* peer_ id, or "expired" */ }
 
@@ -200,11 +203,13 @@ export interface LaunchPermission {
     argv?: string[];               // only when the backend supplies argv; never synthesised
     line?: string;                 // the command string as the backend gave it
     cwd?: string;
-    shell_operators: boolean;      // launcher-computed: line contains ; | & && || $( ` > < etc., so it is not one argv
+    shell_operators: boolean;      // launcher-computed: line or an argv word contains ; | & ` > < ( ) or a line break, so it is not
+                                   // one argv; also true when a hidden part may be more than a secret, and when neither line nor argv
+                                   // is given, because the command could not be read
   };
   paths?: Array<{
     path: string;                  // absolute, after realpath where it exists
-    access: "read" | "write" | "delete" | "move";
+    access: "read" | "write" | "delete" | "move"; // "write" also when the backend does not say what the tool does with the path
     in_workspace: boolean;         // launcher-computed against the session's workspace root
   }>;
   host?: { name: string; protocol?: string; port?: number };

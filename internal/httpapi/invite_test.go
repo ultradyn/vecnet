@@ -48,7 +48,7 @@ func TestAddPeerEnrolTTL(t *testing.T) {
 		t.Fatalf("default enrol_expires_at = %q, want %q", def.EnrolExpiresAt, want)
 	}
 	adminDo(t, env, "POST", "/v1/admin/peers", map[string]any{"kind": "session", "name": "c", "enrol_ttl_seconds": 7 * 86400}, http.StatusCreated)
-	for _, bad := range []any{0, 59, 7*86400 + 1, -5} {
+	for _, bad := range []any{0, 59, 7*86400 + 1, -5, 18446747673} { // the last one is an hour if the nanoseconds wrap around
 		resp, raw := env.Do(env.OperatorSecret, "POST", "/v1/admin/peers", map[string]any{"kind": "session", "name": "x", "enrol_ttl_seconds": bad})
 		mustErr(t, resp, raw, http.StatusUnprocessableEntity, "invalid_value")
 	}

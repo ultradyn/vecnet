@@ -29,6 +29,7 @@ const (
 	Apr  Prefix = "apr"
 	Src  Prefix = "src"
 	Ntc  Prefix = "ntc"
+	Host Prefix = "host"
 	Blo  Prefix = "blo" // random object identity; no timestamp or authority
 )
 
@@ -37,7 +38,7 @@ var ErrBadID = errors.New("ids: malformed id")
 
 var known = map[Prefix]bool{
 	Msg: true, Dly: true, Thr: true, Peer: true, Prn: true,
-	Team: true, Grp: true, Job: true, Apr: true, Src: true, Ntc: true, Blo: true,
+	Team: true, Grp: true, Job: true, Apr: true, Src: true, Ntc: true, Host: true, Blo: true,
 }
 
 var (

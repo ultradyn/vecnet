@@ -49,7 +49,8 @@ user, SYSTEM and Administrators. Windows' synthetic `0600`/`0700` mode bits are
 not treated as security. Existing unsafe files, foreign owners, hard-linked
 private files, network paths and reparse-point state directories are refused,
 not silently granted trust or rewritten. Keep private state on a local NTFS
-volume. Locks are held by Windows kernel handles and release on process death;
+volume. `config.toml` must be on a local disk too: on a mapped network drive
+`enrol`, profile edits and following a hub move are refused. Locks are held by Windows kernel handles and release on process death;
 a lock file's age never authorizes stealing it.
 
 ## Connect a Codex root

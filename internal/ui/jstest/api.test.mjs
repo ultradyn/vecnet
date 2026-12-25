@@ -159,6 +159,9 @@ test('every method calls its route with the secret only in the header', async ()
     [() => api.agentAdd({ kind: 'session', spec_version: '2026-11-06', request_id: 'req_1', inputs: { name: 'a' } }), 'POST', '/v1/admin/agents'],
     [() => api.onboardingStatus('req/1'), 'GET', '/v1/admin/agents/onboarding/req%2F1'],
     [() => api.hubIdentity(), 'GET', '/v1/hub/identity'],
+    [() => api.hosts(), 'GET', '/v1/admin/hosts'],
+    [() => api.host('host/1'), 'GET', '/v1/admin/hosts/host%2F1'],
+    [() => api.createHostInvite(), 'POST', '/v1/admin/hosts/invites'],
   ];
   for (const [call, method, url] of table) {
     await call();
@@ -311,6 +314,13 @@ test('dotLink asks for a link code for one peer, in the body', async () => {
   const { api, calls } = harness();
   await api.dotLink('peer_dot');
   assert.deepEqual(JSON.parse(calls.at(-1).init.body), { peer_id: 'peer_dot' });
+});
+
+test('the host reads and the host invite end with the caller\'s signal', async () => {
+  const controller = new AbortController(), { api } = harness(parked);
+  const running = [api.hosts, options => api.host('host_1', options), api.createHostInvite].map(call => call({ signal: controller.signal }).catch(e => e.code));
+  controller.abort();
+  assert.deepEqual(await Promise.all(running), ['aborted', 'aborted', 'aborted']);
 });
 
 test('agent kinds, submit and status use the operator routes and an abort signal', async () => {

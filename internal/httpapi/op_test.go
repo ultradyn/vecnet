@@ -21,6 +21,7 @@ func TestOpRoutesOperatorOnly(t *testing.T) {
 		{"GET", "/v1/admin/threads"}, {"GET", "/v1/admin/threads/" + msg.ThreadID},
 		{"GET", "/v1/admin/threads/" + msg.ThreadID + "/deliveries"}, {"GET", "/v1/admin/peers"},
 		{"GET", "/v1/admin/loop-cuts"}, {"GET", "/v1/admin/delivery-health"},
+		{"GET", "/v1/admin/hosts"},
 	}
 	for _, path := range paths {
 		t.Run(path.method+path.path, func(t *testing.T) {
