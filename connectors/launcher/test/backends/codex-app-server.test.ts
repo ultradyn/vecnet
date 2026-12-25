@@ -27,6 +27,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
+import { until } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -36,6 +37,8 @@ const input = (ids = ['delivery-1', 'delivery-2']): TurnInput => ({ items: ids.m
   deliveryId, messageId: `message-${i}`, from: 'peer-requester', text: `Follow-up ${i}`, attachments: [],
 })) });
 const final = (text: string) => ({ type: 'agentMessage', phase: 'final_answer', text });
+/** Codex announces a change with its files. The approval request names only the item. */
+const fileChange = (id: string, path: string) => ({ id, type: 'fileChange', status: 'inProgress', changes: [{ path, kind: { type: 'update' }, diff: '+x' }] });
 
 async function persistentScratchRoot(t: TestContext) {
   const root = await mkdtemp(join(fileURLToPath(new URL('../../', import.meta.url)), '.native-scratch-'));
@@ -703,7 +706,9 @@ test('only owned thread requests reach typed hooks or receive protocol replies',
   const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
   const command = { threadId: handle.ref.id, command: 'git status', cwd: handle.ref.extra!.workspace, reason: 'inspect changes' };
   const own = f.daemon.serverRequest('item/commandExecution/requestApproval', command);
-  const edit = f.daemon.serverRequest('item/fileChange/requestApproval', { threadId: handle.ref.id, grantRoot: handle.ref.extra!.workspace });
+  const turnId = f.daemon.threads.get(handle.ref.id)!.turns[0].id, change = fileChange('edit', join(String(handle.ref.extra!.workspace), 'tracked.txt'));
+  f.daemon.notify('item/started', { threadId: handle.ref.id, turnId, item: change });
+  const edit = f.daemon.serverRequest('item/fileChange/requestApproval', { threadId: handle.ref.id, turnId, itemId: change.id, grantRoot: handle.ref.extra!.workspace });
   const question = f.daemon.serverRequest('item/tool/requestUserInput', { threadId: handle.ref.id,
     questions: [{ id: 'choice', header: 'Color', question: 'Which color?', isOther: true, isSecret: false,
       options: [{ label: 'Blue', description: 'Use blue' }] }] });
@@ -1425,7 +1430,10 @@ for (const kind of ['outside-grant-root', 'sensitive-file-change', 'moved-sensit
       let method = 'item/fileChange/requestApproval';
       const params: Record<string, any> = { threadId, turnId, itemId: 'approval-item' };
       const path = kind === 'outside-grant-root' ? join(s.f.dir, 'outside-workspace') : join(s.f.daemon.home, '.ssh', 'config');
-      if (kind === 'outside-grant-root') params.grantRoot = path;
+      if (kind === 'outside-grant-root') {
+        params.grantRoot = path;
+        s.f.daemon.notify('item/started', { threadId, turnId, item: fileChange(params.itemId, join(path, 'new.txt')) });
+      }
       else if (kind === 'sensitive-file-change' || kind === 'moved-sensitive-file') s.f.daemon.notify('item/started', { threadId, turnId,
         item: { id: params.itemId, type: 'fileChange', status: 'inProgress', changes: [{
           path: kind === 'moved-sensitive-file' ? join(String(s.handle.ref.extra!.workspace), 'tracked.txt') : path,
@@ -1452,6 +1460,92 @@ for (const kind of ['outside-grant-root', 'sensitive-file-change', 'moved-sensit
       await s.decide(prompt);
       assert.deepEqual(s.f.daemon.replies.filter(reply => reply.id === requestId), [{ id: requestId, result: { decision: 'accept' } }]);
     } finally { s.finish(); }
+  });
+}
+
+/** Codex keeps an open request over a lost connection and sends it again right behind the next resume reply. */
+async function replayHarness(t: TestContext, kind: 'command' | 'files' | 'question') {
+  const s = await nativeRoutingHarness(t, {}), threadId = s.handle.ref.id, thread = s.f.daemon.threads.get(threadId)!, turnId = thread.turns[0].id;
+  s.f.daemon.setReplayPending(true);
+  const file = join(String(s.handle.ref.extra!.workspace), 'tracked.txt');
+  const item = fileChange('asked-item', file);
+  if (kind === 'files') s.f.daemon.notify('item/started', { threadId, turnId, item });
+  const id = kind === 'question'
+    ? s.f.daemon.serverRequest('item/tool/requestUserInput', { threadId, turnId, itemId: item.id, questions: [{ id: 'choice', question: 'Which color?', isOther: true, isSecret: false }] })
+    : s.f.daemon.serverRequest(kind === 'files' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
+      { threadId, turnId, itemId: item.id, ...(kind === 'command' ? { command: 'git push' } : {}) });
+  await s.drain();
+  const sends = () => s.h.deps.ledger.pendingOutbox(1000, s.f.clock.now()).filter(row => row.kind === 'send').map(row => row.payload as SendRequest);
+  const cards = () => kind === 'question' ? sends().filter(row => parseQuestion(row.metadata)) : s.prompts();
+  const replies = () => s.f.daemon.replies.filter(reply => reply.id === id).map(reply => reply.result);
+  return { ...s, id, item, file, thread, turnId, sends, cards, replies,
+    async answer(card: SendRequest) {
+      if (kind !== 'question') { await s.decide(card, s.h.job().requester); return; }
+      const reply = threadDelivery(card.thread_id!, s.h.job().requester, 'Blue', 'wake');
+      reply.message.in_reply_to = s.deliverQuestion(card).message_id;
+      assert.equal(await s.bridge.handleThreadReply(reply), 'consumed'); await s.drain();
+    },
+    /** What the daemon does at its start: abandon the open rows, then attach with a new backend. */
+    async restart() {
+      s.f.daemon.disconnect(); s.bridge.abandonAll(s.hooksJobId, 'restart');
+      const result = await (await s.f.create()).reattach(s.handle.ref, s.hooks);
+      if (result.found === 'none') throw new Error('owned session missing');
+      return result.handle;
+    } };
+}
+for (const kind of ['command', 'files', 'question'] as const) for (const seam of ['reconnect', 'restart'] as const) {
+  test(`an open ${kind} request is asked again after a ${seam}, and the new answer counts`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await replayHarness(t, kind);
+    try {
+      const [old] = s.cards(); assert.ok(old);
+      if (seam === 'reconnect') { s.f.daemon.disconnect(); await assert.doesNotReject(s.handle.activity().catch(() => s.handle.activity())); }
+      else { s.thread.turns[0].items.push(s.item); await s.restart(); }
+      await until(() => s.cards().length === 2, 'the new card');
+      assert.deepEqual(s.replies(), []);
+      const next = s.cards()[1]; assert.notEqual(next.idempotency_key, old.idempotency_key);
+      if (kind === 'files') assert.deepEqual((next.metadata!['launch.permission'] as LaunchPermission).paths?.map(p => p.path), [s.file]);
+      await s.answer(next);
+      await until(() => s.replies().length > 0, 'the reply');
+      assert.deepEqual(s.replies(), [kind === 'question' ? { answers: { choice: { answers: ['Blue'] } } } : { decision: 'accept' }]);
+    } finally { s.finish(); }
+  });
+}
+
+test('a replayed file change that the thread does not record is denied, and the requester is told', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await replayHarness(t, 'files');
+  try {
+    assert.equal(s.cards().length, 1); await s.restart();
+    await until(() => s.replies().length > 0, 'the reply');
+    assert.deepEqual(s.replies(), [{ decision: 'decline' }]); assert.equal(s.cards().length, 1);
+    assert.equal(s.sends().filter(row => /which files/.test(row.content.text)).length, 1);
+  } finally { s.finish(); }
+});
+
+test('the files of a change are forgotten when its turn ends', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await replayHarness(t, 'files');
+  try {
+    s.f.daemon.complete(s.turnId, []); await s.drain();
+    const id = s.f.daemon.serverRequest('item/fileChange/requestApproval', { threadId: s.handle.ref.id, turnId: s.turnId, itemId: s.item.id, reason: 'late' });
+    await until(() => s.f.daemon.replies.some(reply => reply.id === id), 'the reply');
+    assert.deepEqual(s.f.daemon.replies.find(reply => reply.id === id)?.result, { decision: 'decline' }); assert.equal(s.cards().length, 1);
+  } finally { s.finish(); }
+});
+
+for (const outcome of ['policy refused', 'resume refused', 'connection closed'] as const) {
+  test(`a request that waits for the policy check ends with it: ${outcome}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id;
+    f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection');
+    if (outcome === 'policy refused') f.daemon.threads.get(threadId)!.effective!.approvalPolicy = 'never';
+    if (outcome === 'resume refused') f.daemon.failNext('thread/resume', { code: -32000, message: 'no' });
+    const resume = f.daemon.holdNextResponse('thread/resume'), attached = assert.rejects(handle.activity()); await resume.received;
+    const id = f.daemon.serverRequest('item/commandExecution/requestApproval', { threadId, command: 'git push' });
+    if (outcome === 'connection closed') f.daemon.disconnect(); else resume.release();
+    await attached;
+    if (outcome !== 'connection closed') await until(() => f.daemon.replies.length > 0, 'the reply');
+    assert.deepEqual(f.daemon.replies, outcome === 'connection closed' ? [] : [{ id, result: { decision: 'decline' } }]);
+    assert.equal(f.permissions.length, 0);
+    f.daemon.threads.get(threadId)!.effective!.approvalPolicy = 'on-request';
+    assert.equal((await handle.activity()).openApprovals, 0);
   });
 }
 
@@ -1497,6 +1591,7 @@ test('native reused RPC id cannot replay a prior requester grant onto a changed 
     const threadId=s.handle.ref.id,turnId=s.f.daemon.threads.get(threadId)!.turns[0].id;
     const method='item/fileChange/requestApproval';
     const initial={threadId,turnId,itemId:'first-file-approval',grantRoot:String(s.handle.ref.extra!.workspace)};
+    for (const item of ['first-file-approval','second-file-approval']) s.f.daemon.notify('item/started',{threadId,turnId,item:fileChange(item,join(initial.grantRoot,'tracked.txt'))});
     const id=s.f.daemon.serverRequest(method,initial);await s.drain();
     const first=s.prompts()[0];assert.ok(first);assert.deepEqual(first.recipients,[s.h.job().requester]);
     await s.decide(first,s.h.job().requester);
@@ -1521,6 +1616,7 @@ test('fix3 unchanged native wire replay binds approval to canonical scope after 
     const threadId = s.handle.ref.id, turnId = s.f.daemon.threads.get(threadId)!.turns[0].id;
     const method = 'item/fileChange/requestApproval';
     const raw = Object.freeze({ threadId, turnId, itemId: 'unchanged-file-item', grantRoot: link });
+    s.f.daemon.notify('item/started', { threadId, turnId, item: fileChange(raw.itemId, join(String(s.handle.ref.extra!.workspace), 'tracked.txt')) });
     const id = s.f.daemon.serverRequest(method, raw); await s.drain();
     const first = s.prompts()[0]; assert.ok(first);
     assert.deepEqual(first.recipients, [s.h.job().requester]);

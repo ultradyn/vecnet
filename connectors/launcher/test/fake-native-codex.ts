@@ -90,20 +90,22 @@ export async function startFakeNativeCodex(dir: string) {
     const method = message.method, params = message.params ?? {};
     requests.push({ method, params, connection: peer.connection });
     const fail = failures.get(method)?.shift() ?? unavailable.get(method);
+    const deliver = (reply: Params) => {
+      const hold = responseHolds.get(method)?.shift();
+      if (hold) { hold.reached(); void hold.ready.then(() => peer.send(reply)); }
+      else peer.send(reply);
+    };
     const respond = (result: Params) => {
       if (fail === 'accept-drop') peer.socket.destroy();
       else {
-        const reply = { id: message.id, result: responses.get(method)?.shift()?.(structuredClone(result)) ?? structuredClone(result) };
-        const hold = responseHolds.get(method)?.shift();
-        if (hold) { hold.reached(); void hold.ready.then(() => peer.send(reply)); }
-        else peer.send(reply);
+        deliver({ id: message.id, result: responses.get(method)?.shift()?.(structuredClone(result)) ?? structuredClone(result) });
         // Codex replays a thread's open requests right behind the resume reply.
         if (replayPending && method === 'thread/resume') for (const request of serverRequests) {
           if (request.params.threadId === params.threadId && !replies.some(r => r.id === request.id)) peer.send(request);
         }
       }
     };
-    const error = (code: number, text: string) => peer.send({ id: message.id, error: { code, message: text } });
+    const error = (code: number, text: string) => deliver({ id: message.id, error: { code, message: text } });
     if (fail === 'drop') { peer.socket.destroy(); return; }
     if (typeof fail === 'object') { error(fail.code, fail.message); return; }
     if (method === 'initialize') { respond({ userAgent: 'codex-tui/0.166.0 (native fake)' }); return; }
@@ -257,6 +259,7 @@ export async function startFakeNativeCodex(dir: string) {
     setTurnSize(id: string, bytes: number) { sizes.set(id, bytes); },
     setReplayPending(value: boolean) { replayPending = value; },
     connections: () => connection,
+    peers: () => peers.size,
     disconnect() { for (const p of peers) p.socket.destroy(); },
     serverRequest(method: string, params: Params, reusedId?: number | string) {
       const id = reusedId ?? ++requestId;

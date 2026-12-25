@@ -208,7 +208,10 @@ export default definePlugin<CodexConfig>({
       const h = new NativeSession(o, hooks);
       // Register before subscribing, since outstanding server requests replay during resume.
       handles.set(o.id, h);
-      try { const r = await call(o.parked ? 'thread/read' : 'thread/resume', o.parked ? { threadId: o.id, includeTurns: false } : { threadId: o.id, excludeTurns: true }); if (!o.parked) await h.verify(r); h.update(obj(r.thread)); return h; }
+      try {
+        h.update(o.parked ? obj((await call('thread/read', { threadId: o.id, includeTurns: false })).thread) : await h.subscribe(await rpc()));
+        return h;
+      }
       catch (e) { handles.delete(o.id); throw e; }
     }
 
@@ -222,15 +225,35 @@ export default definePlugin<CodexConfig>({
       private pending = new Map<number | string, AbortController>();
       private subscribedTo?: CodexRpc;
       private verified = false;
+      private checking?: { on: CodexRpc; done: Promise<Obj> };
+      /** The files of each change that Codex announced, until its turn ends. Its
+       * approval request does not name them, also not when it is replayed. */
       private changes = new Map<string, Obj[]>();
       /** Each ends the wait of one turns() loop. */
       private wakes = new Set<() => void>();
       constructor(o: Owned, hooks: SessionHooks) { this.o = o; this.ref = ref(o); this.hooks = hooks; this.subscribedTo = undefined; }
-      async verify(result: Obj) { await validateEffective(this.o, result); this.verified = true; this.subscribedTo = connection; }
+      /** Subscribes on r, unless Codex already did at the start of the thread, and
+       * checks the policy it reports. Meanwhile arriving requests wait for this. */
+      subscribe(r: CodexRpc, started?: Obj): Promise<Obj> {
+        if (this.checking?.on === r) return this.checking.done;
+        const check = async () => {
+          this.verified = false;
+          const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
+          await validateEffective(this.o, result);
+          if (connection !== r) throw new CodexRpcError(-1, 'connection_closed', true);
+          this.verified = true; this.subscribedTo = r;
+          return obj(result.thread);
+        };
+        const checking = this.checking = { on: r, done: check() };
+        const end = () => { if (this.checking === checking) this.checking = undefined; };
+        void checking.done.then(end, end);
+        return checking.done;
+      }
       async checkAttached() { if (!this.o.parked) await this.ensure(); }
       state(): SessionState { return this.current; }
-      disconnected() { for (const c of this.pending.values()) c.abort(); this.pending.clear(); this.subscribedTo = undefined; this.verified = false; this.changes.clear(); this.wake(); }
+      disconnected() { for (const c of this.pending.values()) c.abort(); this.pending.clear(); this.subscribedTo = undefined; this.verified = false; this.wake(); }
       private wake() { for (const fn of this.wakes) fn(); }
+      private forgetChanges(drop: (turnId: string) => boolean) { for (const key of this.changes.keys()) if (drop(key.slice(0, key.indexOf(':')))) this.changes.delete(key); }
       update(t: Obj) {
         const s = obj(t.status);
         if (s.type === 'active') {
@@ -246,26 +269,31 @@ export default definePlugin<CodexConfig>({
         const item = obj(p.item);
         if (method === 'item/started' && item.type === 'fileChange' && typeof item.id === 'string' && Array.isArray(item.changes)) this.changes.set(String(p.turnId) + ':' + item.id, item.changes);
         if (method === 'thread/status/changed') this.update({ status: p.status });
-        if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
-        if (method === 'turn/completed') { this.activeTurn = undefined; this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake(); }
+        if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
+        if (method === 'turn/completed') { this.activeTurn = undefined; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake(); }
       }
       private async ensure(unpark = true) {
         if (this.o.parked && !unpark) return;
-        const r = await rpc();
-        if (r !== this.subscribedTo) {
-          this.verified = false;
-          const result = await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
-          await this.verify(result);
-          if (this.o.parked) { this.o.parked = false; save(this.o); }
-          this.subscribedTo = r; this.update(obj(result.thread));
-        }
+        const r = await rpc(), thread = r === this.subscribedTo ? undefined : await this.subscribe(r);
         if (this.o.parked) { this.o.parked = false; save(this.o); }
+        if (thread) this.update(thread);
       }
       private async refresh() { await this.ensure(false); const r = await call('thread/read', { threadId: this.ref.id, includeTurns: false }); this.update(obj(r.thread)); }
+      /** The files of a change whose announcement this process did not see. */
+      private async recordedChanges(turnId: unknown, itemId: unknown): Promise<Obj[] | undefined> {
+        // The turn that asks is still running, so it is the newest.
+        for await (const turn of wholeTurns(this.ref.id, 1)) {
+          const item = turn.id === turnId && Array.isArray(turn.items) ? turn.items.find((i: Obj) => i.type === 'fileChange' && i.id === itemId) : undefined;
+          return Array.isArray(item?.changes) ? item.changes : undefined;
+        }
+      }
       async request(id: number | string, method: string, p: Obj, r: CodexRpc) {
         const key = String(id); if (this.pending.has(id)) return;
         const controller = new AbortController(); this.pending.set(id, controller);
         try {
+          // Codex replays open requests right behind its resume reply. One that
+          // gets no answer, because that reply was lost, is replayed again.
+          if (!this.verified && await this.checking?.done.then(() => false, e => e instanceof CodexRpcError && e.ambiguous) || controller.signal.aborted) return;
           if (!this.verified) { r.respond(id, method === 'item/tool/requestUserInput' ? { answers: {} } : { decision: 'decline' }); return; }
           if (method === 'item/tool/requestUserInput') {
             const questions = (Array.isArray(p.questions) ? p.questions : []).map((q: Obj) => ({ id: String(q.id), header: q.header, text: String(q.question ?? ''),
@@ -284,12 +312,14 @@ export default definePlugin<CodexConfig>({
             const validPath = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && !v.includes('\0');
             let sessionScope = false;
             if (edit) {
+              const changes = this.changes.get(String(p.turnId) + ':' + p.itemId) ?? await this.recordedChanges(p.turnId, p.itemId).catch(() => undefined) ?? [];
+              if (controller.signal.aborted) return;
               if (p.grantRoot != null) {
                 if (!validPath(p.grantRoot) || !isAbsolute(p.grantRoot)) throw new Error('Invalid Codex grant root');
-                paths.push({ path: p.grantRoot, access: 'write' }); sessionScope = true;
+                if (changes.length) paths.push({ path: p.grantRoot, access: 'write' });
+                sessionScope = true;
               }
-              const changes = this.changes.get(String(p.turnId) + ':' + p.itemId);
-              for (const change of changes ?? []) {
+              for (const change of changes) {
                 const kind = obj(change.kind);
                 if (!validPath(change.path) || !['add', 'delete', 'update'].includes(kind.type)) throw new Error('Invalid Codex file change');
                 paths.push({ path: change.path, access: kind.type === 'delete' ? 'delete' : kind.move_path != null ? 'move' : 'write' });
@@ -298,7 +328,6 @@ export default definePlugin<CodexConfig>({
                   paths.push({ path: kind.move_path, access: 'move' });
                 }
               }
-              if (!paths.length) throw new Error('Codex file approval scope unavailable');
             } else if (p.additionalPermissions != null) {
               // This request would grant capabilities beyond the normalized
               // command/network scope; refuse until they can be represented.
@@ -316,7 +345,8 @@ export default definePlugin<CodexConfig>({
             // parent-bridge decision for the earlier wire id.
             const approvalId = key + ':' + createHash('sha256').update(JSON.stringify([method, permission])).digest('hex');
             const decision = await this.hooks.onPermissionRequest({ requestId: approvalId, summary: edit ? 'Codex requests file changes' : 'Codex requests command execution', permission, options, defaultOnExpiry: 'decline' }, controller.signal);
-            r.respond(id, { decision: decision.optionId === 'accept' ? 'accept' : 'decline' });
+            // Without its files the request was only reported, so no answer can allow it.
+            r.respond(id, { decision: decision.optionId === 'accept' && (!edit || paths.length) ? 'accept' : 'decline' });
           } else { r.respond(id, { decision: 'decline' }); ctx.log.warn('codex_launcher_request_refused', { method }); }
         } catch { try { r.respond(id, method === 'item/tool/requestUserInput' ? { answers: {} } : { decision: 'decline' }); } catch { /* connection closed */ } }
         finally { if (this.pending.get(id) === controller) this.pending.delete(id); }
@@ -392,7 +422,7 @@ export default definePlugin<CodexConfig>({
             await this.ensure(false);
             for (const turn of await finishedTurns(this.ref.id, last)) {
               if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
-              last = turn.id;
+              last = turn.id; this.forgetChanges(id => id === turn.id);
               yield { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
                 at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
                 outcome: turn.status, finalText: turn.text,
@@ -472,10 +502,10 @@ export default definePlugin<CodexConfig>({
           await git(['-C', workspace, '-c', 'user.name=vecnet launcher', '-c', 'user.email=launcher@localhost', 'commit', '--allow-empty', '-m', 'Initialize temporary launcher workspace'], signal);
         } else { o.branch = await git(['-C', repo, 'branch', '--show-current']); save(o); }
         o.phase = 'start-dispatched'; save(o);
-        let result: Obj;
-        try { result = await call('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
+        let result: Obj, r: CodexRpc;
+        try { r = await rpc(); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
           config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } },
-          ephemeral: false, runtimeWorkspaceRoots: [workspace] }); }
+          ephemeral: false, runtimeWorkspaceRoots: [workspace] }, 15000); }
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { o.phase = 'allocated'; save(o); } throw e; }
         if (typeof obj(result.thread).id !== 'string') throw new Error('Codex returned no thread id');
         o.id = result.thread.id; o.phase = 'identified';
@@ -483,7 +513,7 @@ export default definePlugin<CodexConfig>({
         o.provider = typeof result.modelProvider === 'string' ? result.modelProvider : result.thread.modelProvider;
         o.effort = typeof result.reasoningEffort === 'string' ? result.reasoningEffort : preset.effort;
         save(o);
-        const h = new NativeSession(o, hooks); handles.set(o.id!, h); await h.verify(result); h.update(result.thread);
+        const h = new NativeSession(o, hooks); handles.set(o.id!, h); h.update(await h.subscribe(r, result));
         await call('thread/name/set', { threadId: o.id, name: spec.title });
         await h.startInitial(); return h;
       },

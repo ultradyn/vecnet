@@ -730,13 +730,73 @@ test('a reply to a closed card says what became of the request',async t=>{
   };
   const lost=' Your reply was not passed on.';
   assert.equal(await text(s=>s.clock.advance(900000)),`The request had expired, so the launcher had already denied it.${lost}`);
-  assert.equal(await text(s=>s.bridge.abandonAll(s.job.jobId,'restart')),`The turn that asked had ended or the launcher had restarted, so the request was already denied.${lost}`);
+  assert.equal(await text(s=>s.bridge.abandonAll(s.job.jobId,'restart')),`The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.${lost}`);
   const escalate=async (s:Setup,req:SendRequest)=>{ await s.bridge.handleApprovalResponse(s.response(req,'escalate'));return s.prompts()[0]; };
   assert.equal(await text(escalate),`The operator has been asked to answer this request.${lost}`);
   assert.equal(await text(async(s,req)=>{ const operator=await escalate(s,req);s.deliverSend(operator);await s.bridge.handleApprovalResponse(s.response(operator,'Allow once','peer_operator')); }),`This request was already answered.${lost}`);
   // The operator's card is the one that counts, also when nobody answered it.
   assert.equal(await text(async(s,req)=>{ await escalate(s,req);s.clock.advance(s.cfg.approvals.operator_expires_ms); }),`The request had expired, so the launcher had already denied it.${lost}`);
   assert.equal(await text((s,_,reply)=>{ const override=structuredClone(reply);override.delivery_id='dly_override';override.message.sender='peer_operator';override.message.metadata={'launch.decision':'Deny'};return s.bridge.handleThreadReply(override); }),`This request was already answered.${lost}`);
+});
+const replacedNotes=(s:Setup)=>s.sends().filter(r=>r.idempotency_key.startsWith('vl.nt.replaced.'));
+const cards=(s:Setup)=>s.sends().filter(r=>r.metadata?.['launch.question']);
+for (const how of ['a dropped connection','a restart'] as const) test(`an approval left open by ${how} is asked again when it is replayed, and its old card says so`,async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),old=s.prompts()[0],sent=s.deliverSend(old);
+  if (how==='a restart') s.bridge.abandonAll(s.job.jobId,'restart');else controller.abort();
+  assert.equal((await first).optionId,'deny');assert.equal(replacedNotes(s).length,0);
+  let answered=false;const again=s.hooks.onPermissionRequest(permission(),signal());void again.then(()=>{answered=true;});
+  const next=s.prompts()[0];assert.ok(next,'the replay opens a card');
+  assert.notEqual(next.approval_request!.approval_id,old.approval_request!.approval_id);assert.notEqual(next.idempotency_key,old.idempotency_key);
+  const [note]=replacedNotes(s);assert.equal(replacedNotes(s).length,1);
+  assert.equal(note.thread_id,sent.thread_id);assert.equal(note.in_reply_to,sent.message_id);assert.deepEqual(note.recipients,['peer_parent']);assert.match(note.content.text,/asked again in a newer message/);
+  await s.bridge.handleApprovalResponse(s.response(old,'Allow once'));assert.equal(answered,false);
+  assert.match(lateNotes(s)[0].content.text,/^Your answer was not applied\. .*asked again in a newer message/);assert.doesNotMatch(lateNotes(s)[0].content.text,/denied/);
+  // The same replay once more joins the card that is open.
+  const joined=s.hooks.onPermissionRequest(permission(),signal());assert.equal(s.prompts().length,1);
+  s.deliverSend(next);await s.bridge.handleApprovalResponse(s.response(next,'Allow once'));
+  assert.equal((await again).optionId,'allow-once');assert.equal((await joined).optionId,'allow-once');
+  // A decided one is never asked again.
+  assert.equal((await s.hooks.onPermissionRequest(permission(),signal())).optionId,'allow-once');assert.equal(s.prompts().length,0);
+});
+test('an expired approval is not asked again',async t=>{
+  const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal());s.deliverSend(s.prompts()[0]);s.clock.advance(900000);assert.equal((await pending).optionId,'deny');
+  assert.equal((await s.hooks.onPermissionRequest(permission(),signal())).optionId,'deny');assert.equal(s.prompts().length,0);assert.equal(replacedNotes(s).length,0);
+});
+test('an approval that was abandoned before its card went out gets the note once the card is out',async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),old=s.prompts()[0];controller.abort();await first;
+  const again=s.hooks.onPermissionRequest(permission(),signal());assert.equal(replacedNotes(s).length,0);
+  const sent=s.deliverSend(old);assert.equal(replacedNotes(s).length,1);assert.equal(replacedNotes(s)[0].in_reply_to,sent.message_id);
+  s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
+});
+test('an escalated approval is replayed from the start, and both old cards say so',async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),parent=s.prompts()[0];s.deliverSend(parent);
+  await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0];s.deliverSend(operator);controller.abort();await first;
+  const again=s.hooks.onPermissionRequest(permission(),signal());assert.deepEqual(s.prompts().map(r=>r.recipients),[['peer_parent']]);
+  assert.deepEqual(replacedNotes(s).map(r=>[r.recipients,r.thread_id]),[[['peer_parent'],'thr_job'],[['peer_operator'],'thr_operator']]);
+  s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
+});
+test('a question left open by a dropped connection is asked again with a fresh id, without a timeout note',async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onQuestion(question(),controller.signal),old=cards(s)[0],reply=s.reply(old,'Green');
+  controller.abort();await first;
+  const oldId=parseQuestion(old.metadata)!.question_id;assert.equal(s.ledger.question(oldId)?.state,'abandoned');
+  assert.equal(s.sends().filter(r=>r.content.text===timeoutAnswer).length,0);
+  const again=s.hooks.onQuestion(question(),signal()),next=cards(s)[0];assert.ok(next,'the replay opens a card');
+  assert.notEqual(parseQuestion(next.metadata)!.question_id,oldId);assert.notEqual(next.idempotency_key,old.idempotency_key);
+  const [note]=replacedNotes(s);assert.equal(note.in_reply_to,reply.message.in_reply_to);assert.deepEqual(note.recipients,['peer_parent']);assert.match(note.content.text,/asked again in a newer message/);
+  await s.bridge.handleThreadReply(reply);assert.equal(s.bridge.open(s.job.jobId).questions,1);
+  assert.match(lateNotes(s)[0].content.text,/asked again in a newer message/);
+  await s.bridge.handleThreadReply(s.reply(next,'Blue'));assert.deepEqual((await again).answers,{color:'Blue'});
+  // The second drop and replay after an answer changes nothing.
+  assert.equal((await s.hooks.onQuestion(question(),signal())).answeredBy,'timeout');assert.equal(cards(s).length,0);
+});
+test('a question that ran out of time is not asked again',async t=>{
+  const s=setup(t),pending=s.hooks.onQuestion(question(),signal());s.deliverSend(cards(s)[0]);s.clock.advance(1800000);await pending;
+  assert.equal(s.ledger.openQuestions().length,0);assert.deepEqual((await s.hooks.onQuestion(question(),signal())).answers,{color:timeoutAnswer});assert.equal(cards(s).length,0);
+});
+test('a file change without its files is refused with a note and no card',t=>{
+  const s=setup(t),p=permission();p.permission.paths=[];
+  assert.throws(()=>s.hooks.onPermissionRequest(p,signal()),/files unknown/);
+  assert.equal(s.prompts().length,0);assert.equal(s.sends().length,1);assert.match(s.sends()[0].content.text,/which files/);assert.deepEqual(s.sends()[0].recipients,['peer_parent']);
 });
 test('a different answer to a decided card gets the note, and an escalation that arrives twice does not',async t=>{
   const s=setup(t),pending=s.hooks.onPermissionRequest(permission(),signal()),req=s.prompts()[0];s.deliverSend(req);
