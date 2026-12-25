@@ -259,9 +259,9 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 		"profile": {config, config + "# mine\n", "another program changed the config file", func(_ *testing.T, path string, _ func(string) string) (string, error) {
 			return "", editProfiles(path, map[string]map[string]string{"p": {"hub": "http://new"}})
 		}},
-		"claude hooks": {"{}", `{"mine":true}`, "another program changed", install("claude")},
+		"claude hooks": {"{}", `{"mine":true}`, "", install("claude")},
 		"codex hooks":  {"{}", `{"mine":true}`, "settings drift", install("codex")},
-		"agy hooks":    {"{}", `{"mine":{"enabled":true}}`, "another program changed", install("agy")},
+		"agy hooks":    {"{}", `{"mine":{"enabled":true}}`, "", install("agy")},
 		"pi extension": {piExtensionMarker + "\n", piExtensionMarker + "\n// mine\n", "another program changed", install("pi")},
 		"launcher file": {"old", "mine", "launcher publication changed", func(_ *testing.T, path string, _ func(string) string) (string, error) {
 			root, err := launcherOpenDir(filepath.Dir(path), filepath.Dir(path), false)
@@ -284,6 +284,12 @@ func TestEditMadeWhileWaitingIsKept(t *testing.T) {
 			}
 			editWhileWaiting(t, path, c.edited)
 			said, err := c.save(t, path, env)
+			if c.want == "" { // merged with the edit
+				if got := string(pinRead(t, path)); err != nil || !strings.Contains(got, `"mine"`) || !strings.Contains(got, "--profile p") {
+					t.Errorf("error = %v, output %q, content %s", err, said, got)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("error = %v, output %q", err, said)
 			}

@@ -439,13 +439,18 @@ func (a *app) cmdHookInstall(args []string) error {
 		a.agyAdvice(mcp)
 		return nil
 	}
-	if raw, err := platform.ReadFile(path); err == nil {
+	warnOthers := func(raw []byte) {
 		if others := otherHookProfiles(raw, profile); len(others) > 0 {
 			also := ""
 			if mcp != "" {
 				also = "; every session there also sees each registered vecnet MCP server's tools"
 			}
 			a.warn("%s already has vecnet hooks for profile(s) %s; every Claude Code session that reads it runs all of them. Session binding keeps each profile's deliveries in one session, and a session that runs several profiles' hooks binds none of them until its agent runs `vecnet hook rebind --profile P` (PROTOCOL §13.9). Launch each session with its own profile, e.g. VECNET_PROFILE=%s claude, so the other profiles' hooks stay silent there%s", path, strings.Join(others, ", "), profile, also)
+		}
+	}
+	if !o.has("write") {
+		if raw, err := platform.ReadFile(path); err == nil {
+			warnOthers(raw)
 		}
 	}
 	a.warnNestedCheckouts(path)
@@ -480,39 +485,18 @@ func (a *app) cmdHookInstall(args []string) error {
 			return err
 		}
 	}
-	target, err := platform.Canonical(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		// Do not replace a dangling symlink with an ordinary file.
-		if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return err
-		}
-		target = path
-	}
-	mode := os.FileMode(0644)
-	existing, err := platform.ReadFile(target)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err == nil {
-		info, err := os.Stat(target)
-		if err != nil {
-			return err
-		}
-		mode = info.Mode()
-	}
-	merged, changed, err := mergeHooks(existing, bin, profile, o.has("auto-ack"), mcp, claudeHookEvents)
+	var before []byte
+	changed, err := a.updateHookSettings(path, func(existing []byte) ([]byte, bool, error) {
+		before = existing
+		return mergeHooks(existing, bin, profile, o.has("auto-ack"), mcp, claudeHookEvents)
+	})
 	if err != nil {
 		return err
 	}
+	warnOthers(before)
 	if !changed {
 		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
 	} else {
-		if err := writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing)); err != nil {
-			return err
-		}
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
 	}
 	if register != nil {
@@ -846,6 +830,9 @@ func symlinkSettingsRefused(p, what, escape string) error {
 	return fmt.Errorf("hook install: %s is a symlink to %s; the default target is only %s, so rerun with --settings %s to write through it", p, resolved, what, escape)
 }
 
+// hookBeforeReplace lets a test change the file just before it is replaced.
+var hookBeforeReplace func()
+
 // Settings have different permissions from secret config and shown-state,
 // so do not use writeFileAtomic (which always writes 0600) here. The check is
 // platform.ReplaceIf's: the client and editors write these files too.
@@ -870,14 +857,73 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if hookBeforeReplace != nil {
+		hookBeforeReplace()
+	}
+	if runtime.GOOS != "windows" && check != nil {
+		if err := check(); err != nil { // ReplaceIf does this on Windows only
+			return err
+		}
+	}
 	return platform.ReplaceIf(f.Name(), path, platform.BusyLimit, check)
 }
+
+// readHookSettings returns the content of target, nil when it is missing, and the
+// mode for its replacement.
+func readHookSettings(target string) ([]byte, os.FileMode, error) {
+	raw, err := platform.ReadFile(target)
+	if errors.Is(err, os.ErrNotExist) {
+		if runtime.GOOS == "windows" {
+			return nil, 0666, nil
+		}
+		return nil, 0644, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, 0, err
+	}
+	return raw, info.Mode().Perm(), nil
+}
+
+// updateHookSettings merges into the settings file at path and holds its lock from
+// before the read until after the write. Only vecnet knows that lock: a change that
+// another program saves meanwhile is merged too, but only once.
+func (a *app) updateHookSettings(path string, merge func(existing []byte) ([]byte, bool, error)) (bool, error) {
+	target, err := hookTarget(path)
+	if err != nil {
+		return false, err
+	}
+	unlock, err := a.lockHookTarget(target)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	for again := false; ; again = true {
+		existing, mode, err := readHookSettings(target)
+		if err != nil {
+			return false, err
+		}
+		merged, changed, err := merge(existing)
+		if err != nil || !changed {
+			return false, err
+		}
+		err = writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing))
+		if again || !errors.Is(err, errSettingsEdited) {
+			return err == nil, err
+		}
+	}
+}
+
+var errSettingsEdited = errors.New("another program changed the file meanwhile")
 
 // unchangedSettings refuses to replace target, given as path, once it is not
 // what was read any more; existing is nil when it was missing.
 func unchangedSettings(target, path string, existing []byte) func() error {
 	return platform.Unchanged(target, existing, existing != nil,
-		fmt.Errorf("hook install: another program changed %s meanwhile, so it was left as it is; run the command again", path))
+		fmt.Errorf("hook install: %w, so %s was left as it is; run the command again", errSettingsEdited, path))
 }
 
 // Objects retain source-ordered raw keys; scalars retain their original
@@ -1341,24 +1387,13 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 			return err
 		}
 	}
-	before, err := platform.ReadFile(target)
-	existed := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	before, mode, err := readHookSettings(target)
+	if err != nil {
 		return err
 	}
+	existed := before != nil
 	if expected != "" && (!existed || hookDigest(before) != expected) {
 		return errors.New("hook repair deferred: settings changed before migration acquired its lock")
-	}
-	mode := os.FileMode(0644)
-	if runtime.GOOS == "windows" {
-		mode = 0666
-	}
-	if existed {
-		st, e := os.Stat(target)
-		if e != nil {
-			return e
-		}
-		mode = st.Mode().Perm()
 	}
 	var after []byte
 	remove := false

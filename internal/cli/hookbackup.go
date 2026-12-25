@@ -23,6 +23,9 @@ import (
 const hookNewestBackups = 4
 
 func hookStateName(kind, target string) string {
+	if runtime.GOOS == "windows" {
+		target = strings.ToLower(target) // a missing file has no spelling of its own yet
+	}
 	return "hook-" + kind + "-" + hookDigest([]byte(target))[:32]
 }
 
