@@ -1192,6 +1192,33 @@ func TestPeerScopeKeepsListsWithoutClear(t *testing.T) {
 	restricted.mustRun("send", env.OperatorPeer, "hi", "--hold")
 }
 
+// A flag that a peer subcommand does not use must not look as if it had been
+// applied: the new peer would be able to message everyone.
+func TestPeerRefusesScopeFlagsElsewhere(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	peer, _ := env.NewPeer("session", "present")
+	before := rowCountCLI(t, env, `SELECT count(*) FROM peers`)
+	add := []string{"peer", "add", "--kind", "session", "--name", "limited"}
+	for _, args := range [][]string{
+		append(add[:len(add):len(add)], "--allow", env.OperatorPeer),
+		append(add[:len(add):len(add)], "--deny", env.OperatorPeer),
+		append(add[:len(add):len(add)], "--clear"),
+		{"peer", "invite", "--name", "limited", "--allow", env.OperatorPeer},
+		{"peer", "rename", peer, "renamed", "--deny", env.OperatorPeer},
+		{"peer", "avatar", peer, "--clear", "--allow", env.OperatorPeer},
+	} {
+		code, out, errs := op.run(args...)
+		if code != 1 || out != "" || !strings.Contains(errs, "peer scope") {
+			t.Errorf("%q = %d %q %q, want a usage error that names peer scope", args, code, out, errs)
+		}
+	}
+	if n := rowCountCLI(t, env, `SELECT count(*) FROM peers`); n != before {
+		t.Fatalf("%d peers were added", n-before)
+	}
+	op.mustRun("peer", "avatar", peer, "--clear")
+}
+
 func TestPrincipalScopeKeepsListsWithoutClear(t *testing.T) {
 	env := testhub.Start(t)
 	op := profileUser(t, env.URL, env.OperatorSecret)

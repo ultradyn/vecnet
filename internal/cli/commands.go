@@ -2462,6 +2462,13 @@ func (a *app) cmdPeer(args []string) error {
 	if len(o.pos) > 0 {
 		sub = o.pos[0]
 	}
+	// Ignored without a word, these would leave a peer unrestricted that the
+	// operator believes to be restricted.
+	for _, name := range []string{"allow", "deny", "clear"} {
+		if o.has(name) && sub != "scope" && !(name == "clear" && sub == "avatar") {
+			return usageErr("peer: --" + name + " sets no scopes here and nothing was done; use `vecnet peer scope <peer>` for an existing peer")
+		}
+	}
 	switch {
 	case sub == "invite":
 		return a.peerInvite(o)
