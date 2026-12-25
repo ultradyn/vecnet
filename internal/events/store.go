@@ -63,7 +63,8 @@ const (
 	PausedDeliveryFailed = "delivery_failed"
 	PausedUnauthorized   = "unauthorized"
 	// PausedCredentialRotated is set when the bearer that subscribed is
-	// rotated; the holder of the new one subscribes again.
+	// rotated, or ended by a link code or an archive; the holder of the new
+	// credential subscribes again.
 	PausedCredentialRotated = hub.PausedCredentialRotated
 	// PausedOperator is the operator's stop. A re-subscribe, which clears every
 	// other reason, leaves it in place.

@@ -2115,6 +2115,9 @@ stopped peer were left out, the position would pass its waiting messages and the
 would not arrive after the enable. To end this for one peer, move it to another
 principal (`peer move`); to end it for the whole principal, replace its credential
 with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
+A `blob_url` that the peer was sent before the stop is refused while the peer is
+stopped. It works again after the enable, also after an archive, until it expires
+(section 11), and opens only that one file.
 
 A hub up to 0.2.8 left the OAuth login bound when it archived a peer. The upgrade
 ends such a login, unless it was used again since that archive and the peer was
