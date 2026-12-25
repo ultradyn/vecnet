@@ -396,3 +396,78 @@ func IsReparse(path string) (bool, error) {
 	}
 	return attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
 }
+
+// CancelTree makes the end of cmd's context stop the processes cmd started as
+// well. By itself os/exec stops only cmd: git on Windows is a launcher that
+// starts the real git and waits, so the real one would run on and keep its
+// working directory from being deleted. Call it before cmd starts; cmd must
+// come from exec.CommandContext.
+func CancelTree(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		var killed error
+		// The handle keeps cmd's process id from being given to another process
+		// until its children have been looked up.
+		err := cmd.Process.WithHandle(func(h uintptr) {
+			killed = cmd.Process.Kill()
+			killChildren(windows.Handle(h), uint32(cmd.Process.Pid))
+		})
+		if err != nil {
+			return cmd.Process.Kill()
+		}
+		return killed
+	}
+}
+
+// killChildren waits for pid, whose open handle is parent and which has been
+// told to end, and then ends every process below it. What cannot be looked at
+// or ended is left alone.
+func killChildren(parent windows.Handle, pid uint32) {
+	born, ok := processBorn(parent)
+	if !ok {
+		return
+	}
+	// Ending a process takes a moment, and until then it may start another.
+	_, _ = windows.WaitForSingleObject(parent, 1000)
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ParentProcessID == pid {
+			killChild(entry.ProcessID, pid, born)
+		}
+	}
+}
+
+// killChild ends pid and what is below it if it is a child of parent, which
+// started at born. Windows reuses process ids, so the snapshot's word is not
+// enough: the open process has to name the parent itself, and a child that is
+// older than its parent belonged to an earlier process with the same id.
+func killChild(pid, parent uint32, born int64) {
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	var info windows.PROCESS_BASIC_INFORMATION
+	if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) != nil ||
+		info.InheritedFromUniqueProcessId != uintptr(parent) {
+		return
+	}
+	if at, ok := processBorn(h); !ok || at < born {
+		return
+	}
+	_ = windows.TerminateProcess(h, 1)
+	killChildren(h, pid)
+}
+
+// processBorn is when the process started, in nanoseconds.
+func processBorn(h windows.Handle) (int64, bool) {
+	var created, exited, kernel, user windows.Filetime
+	if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return 0, false
+	}
+	return created.Nanoseconds(), true
+}

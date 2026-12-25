@@ -110,3 +110,40 @@ func TestClipboardWindowsUTF16PreservesUnicode(t *testing.T) {
 		t.Fatalf("clipboard Unicode changed: %q %v", got, err)
 	}
 }
+
+// Git for Windows installs git.exe as a launcher for the real git. When a
+// probe's time is up, the real one must end too: it runs in the project, and
+// Windows does not delete a directory that a process works in.
+func TestGitProbeEndsTheLaunchedGit(t *testing.T) {
+	tools, project := t.TempDir(), filepath.Join(t.TempDir(), "project")
+	if err := cliFixtureMkdirAll(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(tools, "real git runs")
+	cliFixtureProgram(t, tools, "git", "", cliFixtureProgramSpec{Kind: "git-launcher", Marker: marker})
+	t.Setenv("PATH", tools)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	started := make(chan bool, 1)
+	go func() {
+		defer cancel()
+		for ctx.Err() == nil {
+			if _, err := os.Stat(marker); err == nil {
+				started <- true
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		started <- false
+	}()
+	out, err := gitProbe(ctx, "-C", project, "rev-parse", "--show-toplevel").Output()
+	if !<-started {
+		t.Fatalf("the launcher never started the real git: %q %v", out, err)
+	}
+	if err == nil {
+		t.Fatalf("a cancelled probe succeeded: %q", out)
+	}
+	if err := os.Remove(project); err != nil {
+		t.Fatalf("the project is still in use after the probe ended: %v", err)
+	}
+}
