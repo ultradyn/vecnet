@@ -19,6 +19,12 @@ Keep the file private (`chmod 600 ~/.config/vecnet/config.toml`). Start `vecnet 
 
 `vecnet enrol --profile NAME` over a profile that already holds a credential replaces that credential. The config from before is first written to `config.toml.enrol-<time>.bak` beside the config (mode 0600, a new file each time); if that fails, the invitation is not redeemed. `enrol` then names the replaced peer and the file. A hub shows a secret only once, so the file can hold the only copy, and the credentials in it stay live: delete it when you no longer need them, or rotate the peer (`vecnet peer rotate PEER`).
 
+`config.toml` may be a link, for example into a dotfiles directory: `enrol`, `profile pin`, `profile repoint` and a followed hub move change the real file and keep the link. Their backups (`config.toml.bak` and `config.toml.enrol-<time>.bak`), which hold the secrets of every profile, and the lock file are then made beside the real file, under its name. If that directory is a git repository, keep them out of it with this line in its `.gitignore` (use the real file's name if it is another one), and remember that the config itself holds the same secrets:
+
+```gitignore
+*config.toml.*
+```
+
 The TUI's colours follow the terminal ([design](design/tui-color.md)). It uses truecolor when `COLORTERM` is `truecolor` or `24bit`, otherwise 256 or 16 colours as `TERM` allows; inside tmux, `set -ga update-environment COLORTERM` passes truecolor through. A non-empty `NO_COLOR` turns colour off and keeps bold, reverse video, the `>` marker and the heavy border of the focused pane. The TUI keeps the terminal's own background and asks the terminal whether it is dark or light; `VECNET_TUI_BG=dark` or `VECNET_TUI_BG=light` answers for a terminal that does not say. Unread is amber and red means an error.
 
 ### Bare `vecnet` is yours, not your agents'

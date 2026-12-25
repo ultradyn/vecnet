@@ -26,8 +26,14 @@ func editProfiles(path string, edits map[string]map[string]string) error {
 }
 
 // editProfilesIf checks a caller's snapshot after re-reading under the config
-// lock, before creating a backup or changing any bytes.
+// lock, before creating a backup or changing any bytes. When path is a link, the
+// real file is locked, backed up and replaced, as enrol does: the link stays, and
+// the two exclude each other.
 func editProfilesIf(path string, edits map[string]map[string]string, check func(Config) error) error {
+	path, err := canonicalLocalSetupPath(path)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	unlock, err := lockPath(ctx, path+".lock")
