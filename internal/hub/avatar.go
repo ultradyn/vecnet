@@ -49,9 +49,10 @@ const (
 	// uploaded or fetched, the hub holds at once.
 	MaxAvatarImages = 8
 	// DefaultAvatarWait is how long an avatar set waits for each place it
-	// needs: for the body, for a fetched image and for the decode. All three
-	// and a fetch end well within the server's 60 s to answer.
-	DefaultAvatarWait = 10 * time.Second
+	// needs. An answer after the server's 60 s write timeout is lost, and the
+	// slowest set takes 30 s to send its body, then waits for a place to
+	// fetch, fetches for AvatarFetchTimeout and waits for its decode.
+	DefaultAvatarWait = 8 * time.Second
 	// avatarRetrySeconds is the hint of avatarBusy.
 	avatarRetrySeconds = 5
 )

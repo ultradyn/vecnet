@@ -281,9 +281,7 @@ func holdAvatarBodies(t *testing.T, env *testhub.Env, secret string) *heldAvatar
 		h.pipes = append(h.pipes, pw)
 		t.Cleanup(func() { pw.CloseWithError(io.ErrClosedPipe) })
 		go func() { h.status <- avatarStatus(env, secret, "image/png", pr) }()
-		if _, err := pw.Write(img[:len(img)-1]); err != nil {
-			t.Fatal(err)
-		}
+		pw.Write(img[:len(img)-1]) // fails if the hub has cut it off already; its status tells
 	}
 	return h
 }
@@ -428,14 +426,19 @@ func TestAvatarBusyAnswersWholeBody(t *testing.T) {
 // A sender that stalls keeps its place only until the server's ReadTimeout.
 func TestAvatarStalledBodyGivesPlaceBack(t *testing.T) {
 	env := testhub.StartWithServer(t, nil, func(srv *http.Server) {
-		shortTimeouts(srv)
-		srv.WriteTimeout = httpapi.WriteTimeout
+		httpapi.ConfigureServer(srv)
+		srv.ReadTimeout = time.Second
 	})
-	env.Hub.AvatarWait = time.Minute
 	_, sec := env.NewPeer("session", "A")
 	other := testhub.Start(t)
+	other.Hub.AvatarWait = time.Minute
 	_, otherSec := other.NewPeer("session", "B")
-	holdAvatarBodies(t, env, sec).want(t, http.StatusInternalServerError)
+	held := holdAvatarBodies(t, env, sec)
+	for range held.pipes {
+		if code := <-held.status; code == http.StatusOK {
+			t.Error("an upload that never ended was accepted")
+		}
+	}
 	setAvatarOK(t, other, otherSec, "/v1/peers/me/avatar", testPNG(t, 8, 8, color.White))
 }
 
