@@ -18,6 +18,7 @@
 // reload or an unrelated notify never disarms a Confirm button.
 import { confirmButton, copyText, h, idCopy, idText, setText, toast } from './dom.js';
 import { ROUTE_KINDS, routeError, routeForm, routeSetup, unverifiedRoute } from './peer-model.js';
+import { mayPush, subscriptionItems } from './subs-model.js';
 
 const KIND_LABEL = { http: 'Webhook (signed)', grokbot: 'Grok Bot routine' };
 const URL_HINT = {
@@ -28,7 +29,7 @@ const BUSY = 'aria-disabled';
 
 let seq = 0;
 
-// routesSection returns { el, draw(facts, routes, error), openAdd(),
+// routesSection returns { el, draw(facts, routes, error, subs), openAdd(),
 // unmount }. o: { api, id, time(iso), reload() }.
 export function routesSection(o) {
   const uid = 'pvr' + (++seq);
@@ -45,7 +46,7 @@ export function routesSection(o) {
   const formBox = h('div', { class: 'pv-rt-form', hidden: true });
   const el = h('section', { class: 'dash-sec pv-routes', id: 'pv-routes' }, heading, callout, waits, body, addRow, formBox, msg, err, fresh);
 
-  let facts = null, routes = null, loadErr = null, setup = { editable: false, missing: false, suggest: 'http', canAdd: false };
+  let facts = null, routes = null, loadErr = null, subscribed = true, setup = { editable: false, missing: false, suggest: 'http', canAdd: false };
   let editing = undefined; // undefined: no form; null: Add; else the route being edited
   let busy = '', gone = false, tableKey = null;
   const secrets = new Map(); // route id → the box that shows its secret
@@ -267,11 +268,13 @@ export function routesSection(o) {
     body.replaceChildren(...kids);
   }
 
+  // A subscription pushes whatever the state of the peer's route.
   function waitText({ route, sure, instead }) {
-    const name = route.host || route.id;
+    if (!route) return 'A route of this peer is not verified. If the hub uses it, nothing is pushed through it: verify it or remove it.';
+    const name = route.host || route.id, start = 'to start pushes' + (subscribed ? ' through it' : '');
     return (sure ? `The route in use, ${name}, is not verified, so ` : `The peer's newest own route, ${name}, is not verified. Unless a newer one was removed since, it is the route in use, and `)
-      + `new messages are not pushed: they wait ${facts.kind === 'grokbot' ? 'undelivered' : 'until the peer pulls them'}. `
-      + (route.via === 'peer' ? 'Press Verify to start pushes' : `It is the principal's: run vecnet route verify ${route.id} to start pushes`)
+      + (subscribed ? 'nothing is pushed through this route. ' : `new messages are not pushed: they wait ${facts.kind === 'grokbot' ? 'undelivered' : 'until the peer pulls them'}. `)
+      + (route.via === 'peer' ? `Press Verify ${start}` : `It is the principal's: run vecnet route verify ${route.id} ${start}`)
       + (instead ? `, or remove it to use the ${instead === 'peer' ? 'older' : 'principal\'s'} route.` : '.');
   }
 
@@ -321,12 +324,14 @@ export function routesSection(o) {
 
   return {
     el,
-    // draw(facts, routes, error): routes is peerRoutes' list, or null before
-    // it loads; error is the routes read's error, if any.
-    draw(f, list, error) {
+    // draw(facts, routes, error, subs): routes is peerRoutes' list, or null
+    // before it loads; error is the routes read's error, if any; subs is every
+    // subscription, or nothing before they load.
+    draw(f, list, error, subs) {
       facts = f;
       routes = list;
       loadErr = error || null;
+      subscribed = !subs || subscriptionItems(subs, o.id).some(mayPush);
       setup = routeSetup(facts, routes);
       // An edited route that went away closes its form; an Add form closes
       // once Add is no longer offered (a route appeared elsewhere), so it

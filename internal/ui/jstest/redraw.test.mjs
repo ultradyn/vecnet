@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount as mountDash } from '../static/dash.js';
 import { mount as mountPeer } from '../static/peer.js';
+import { routesSection } from '../static/peer-routes.js';
 import { openMatrix } from '../static/matrix.js';
 import { createStore } from '../static/store.js';
 import { El, installDom, peer } from './activity-dom-fixture.mjs';
@@ -271,6 +272,34 @@ test('the Routes section says that nothing is pushed while the route in use is n
       'The route in use, route_p.example, is not verified, so ' + waits + 'It is the principal\'s: run vecnet route verify route_p to start pushes.');
     data.peers[0].peer.kind = 'grokbot';
     assert.match(await show([{ ...listed('route_g', AT), kind: 'grokbot' }, listed('route_a', null)]), /new messages are not pushed: they wait undelivered\. /);
+  });
+});
+
+test('the Routes section says no more than is true of the route when a subscription may push', async () => {
+  const extra = { peerId: 'peer_a', inboxHead: { get: () => null, subscribe: () => () => {} }, recoveryStorage: null };
+  await page(mountPeer, extra, async ({ root, api, reload }) => {
+    const listed = (id, verified_at) => ({ route_id: id, owner_kind: 'peer', owner_id: 'peer_a', kind: 'http', host: id + '.example', verified_at, created_at: AT });
+    const sub = (health, peer_id = 'peer_a') => ({ sub_id: 'sub_' + health, peer_id, url: 'hooks.example', health });
+    let subs = [], routes = [listed('route_a', null)];
+    api.routes = async () => ({ routes });
+    api.subscriptions = async () => subs;
+    const show = async list => { subs = list; await reload(); return root.querySelector('.pv-rt-wait').textContent; };
+    const all = 'The route in use, route_a.example, is not verified, so new messages are not pushed: they wait until the peer pulls them. Press Verify to start pushes.';
+    const only = 'The route in use, route_a.example, is not verified, so nothing is pushed through this route. Press Verify to start pushes through it.';
+    assert.equal(await show([]), all);
+    for (const health of ['ok', 'late', 'failing', 'a state of a later hub']) assert.equal(await show([sub('expired'), sub(health)]), only, health);
+    for (const health of ['unverified', 'expired', 'paused_operator', 'paused_auth']) assert.equal(await show([sub(health)]), all, health);
+    assert.equal(await show([sub('ok', 'peer_b')]), all, 'the subscription of another peer');
+    const early = routesSection({ api, id: 'peer_a', time: String, reload() {} });
+    early.draw({ id: 'peer_a', kind: 'session' }, [{ id: 'route_a', via: 'peer', kind: 'http', host: 'route_a.example', verified: null }], null, null);
+    assert.equal(early.el.querySelector('.pv-rt-wait').textContent, only, 'the subscriptions have not loaded');
+
+    routes = [listed('route_a', AT), listed('route_b', null)];
+    assert.equal(await show([sub('ok')]), 'The peer\'s newest own route, route_b.example, is not verified. Unless a newer one was removed since, it is the route in use, and '
+      + 'nothing is pushed through this route. Press Verify to start pushes through it, or remove it to use the older route.');
+    // Which one is in use is not known: true with a subscription and without.
+    routes = [listed('route_a', null), listed('route_b', AT)];
+    for (const list of [[], [sub('ok')]]) assert.equal(await show(list), 'A route of this peer is not verified. If the hub uses it, nothing is pushed through it: verify it or remove it.');
   });
 });
 

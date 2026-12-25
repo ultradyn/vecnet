@@ -46,7 +46,7 @@ test('routeSetup: the operator, a source, or no row: nothing to edit', () => {
 // removal of a newer one can put another back.
 test('unverifiedRoute: the route in use when nothing is pushed through it', () => {
   const r = (id, verified, via = 'peer', kind = 'http') => ({ id, via, kind, verified: verified ? '2026-11-01T00:00:00Z' : null });
-  const of = (routes, extra, kind = 'session') => { const got = unverifiedRoute(facts(kind, extra), routes); return got && [got.route.id, got.sure, got.instead]; };
+  const of = (routes, extra, kind = 'session') => { const got = unverifiedRoute(facts(kind, extra), routes); return got && (got.route ? [got.route.id, got.sure, got.instead] : 'one of them'); };
   assert.deepEqual(of([r('a', false)]), ['a', true, '']);
   assert.deepEqual(of([r('a', true), r('b', false)]), ['b', false, 'peer'], 'an older verified route does not push meanwhile');
   assert.deepEqual(of([r('a', false), r('b', false)]), ['b', false, '']);
@@ -57,10 +57,15 @@ test('unverifiedRoute: the route in use when nothing is pushed through it', () =
   assert.deepEqual(of([r('p', true, 'principal'), r('a', false), r('b', false)]), ['b', false, '']);
   assert.deepEqual(of([r('p', false, 'principal')]), ['p', true, '']);
   assert.deepEqual(of([r('g', true, 'peer', 'grokbot'), r('a', false)], {}, 'grokbot'), ['a', false, 'peer']);
+  // After a, b and c, none verified, and the removal of c the hub is on a: Verify
+  // on b then changes nothing.
+  assert.equal(of([r('a', false), r('b', true)]), 'one of them');
+  assert.equal(of([r('a', true), r('b', false), r('c', true)]), 'one of them');
+  assert.equal(of([r('a', true), r('b', true)]), null);
 
   for (const [why, routes, extra] of [
     ['no route', []], ['not loaded', null], ['verified', [r('a', true)]],
-    ['only an older one is unverified', [r('a', false), r('b', true)]],
+    ['only its principal\'s is unverified', [r('p', false, 'principal'), r('a', true)]],
     ['which of its principal\'s is in use is not known', [r('p', false, 'principal'), r('q', true, 'principal')]],
     ['nothing is pushed to a disabled peer', [r('a', false)], { disabled: true }],
     ['nor to an archived one', [r('a', false)], { archivedAt: '2026-11-15T00:00:00Z' }],

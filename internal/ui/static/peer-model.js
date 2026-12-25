@@ -253,11 +253,13 @@ export function routeSetup(facts, routes) {
 // own, else the oldest of its own, else its principal's. So with several, sure is
 // false: it is the newest unless a newer one was removed. instead is whose
 // verified route takes over if this one is removed: 'peer', 'principal' or ''.
+// route is null when the newest is verified and an older one, which may be the
+// one in use, is not.
 export function unverifiedRoute(facts, routes) {
   const setup = routeSetup(facts, routes);
   if (!setup.editable || setup.missing || facts.disabled || facts.archivedAt || !Array.isArray(routes)) return null;
   const own = routes.filter(r => r.via === 'peer'), route = own.at(-1) || (routes.length === 1 ? routes[0] : null);
-  if (!route || route.verified) return null;
+  if (!route || route.verified) return own.some(r => !r.verified) ? { route: null, sure: false, instead: '' } : null;
   const others = own.slice(0, -1), inherited = own.length ? routes.filter(r => r.via !== 'peer') : [];
   const instead = others.some(r => r.verified) ? 'peer' : !others.length && inherited[0]?.verified ? 'principal' : '';
   const sure = !others.length && routes.at(-1) === route;
