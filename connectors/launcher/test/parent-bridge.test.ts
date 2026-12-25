@@ -786,8 +786,17 @@ test('a question left open by a dropped connection is asked again with a fresh i
   await s.bridge.handleThreadReply(reply);assert.equal(s.bridge.open(s.job.jobId).questions,1);
   assert.match(lateNotes(s)[0].content.text,/asked again in a newer message/);
   await s.bridge.handleThreadReply(s.reply(next,'Blue'));assert.deepEqual((await again).answers,{color:'Blue'});
-  // The second drop and replay after an answer changes nothing.
-  assert.equal((await s.hooks.onQuestion(question(),signal())).answeredBy,'timeout');assert.equal(cards(s).length,0);
+  // The connection took that answer with it: the replay gets the same one, without a new card.
+  assert.deepEqual(await s.hooks.onQuestion(question(),signal()),{answers:{color:'Blue'},answeredBy:'peer_parent'});assert.equal(cards(s).length,0);
+});
+test('an answer to a question that lost its connection and was not asked again yet gets a note',async t=>{
+  const s=setup(t),controller=new AbortController(),first=s.hooks.onQuestion(question(),controller.signal),reply=s.reply(cards(s)[0],'Blue');
+  controller.abort();await first;await s.bridge.handleThreadReply(reply);
+  assert.deepEqual(lateNotes(s).map(r=>[r.recipients,r.content.text]),[[['peer_parent'],'Your answer was not applied. The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.']]);
+  assert.deepEqual(s.receipt(reply),{delivery_id:reply.delivery_id,state:'processed'});
+  // The lost answer is not used for the replay: the requester was told so.
+  const again=s.hooks.onQuestion(question(),signal());assert.equal(cards(s).length,1);
+  await s.bridge.handleThreadReply(s.reply(cards(s)[0],'Green'));assert.deepEqual((await again).answers,{color:'Green'});
 });
 test('a question that ran out of time is not asked again',async t=>{
   const s=setup(t),pending=s.hooks.onQuestion(question(),signal());s.deliverSend(cards(s)[0]);s.clock.advance(1800000);await pending;

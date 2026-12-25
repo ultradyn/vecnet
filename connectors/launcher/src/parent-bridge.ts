@@ -120,7 +120,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   function finishQuestion(row: QuestionRow, answer: QuestionAnswer, state: QuestionRow['state']) {
     if (ledger.question(row.questionId)?.state !== 'open') return;
-    ledger.updateQuestion(row.questionId,{state,answeredBy:answer.answeredBy});
+    ledger.updateQuestion(row.questionId,{state,answeredBy:answer.answeredBy,...(state==='answered' ? {answers:answer.answers} : {})});
     questions.get(row.questionId)?.finish(answer);
     questions.delete(row.questionId);
   }
@@ -140,6 +140,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       const live = questions.get(`q.${name}`); if (live) return live.promise;
       const prior = ledger.question(`q.${name}`);
       if (!prior) break;
+      if (prior.answers) return Promise.resolve({answers:prior.answers,answeredBy:prior.answeredBy!});
       if (prior.state !== 'abandoned') return Promise.resolve(questionAnswer(prior,TIMEOUT));
       abandoned = prior;name = `${job.jobId}.${hash(request.requestId)}.${n}`;
     }
@@ -372,10 +373,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     return row.decidedBy===sender && row.options.some(o=>o.optionId===row.decision && o.label===label);
   }
   /** Why a closed card takes no answer, when nobody had answered it. */
-  function unanswered(row: ApprovalRow): string | undefined {
+  function unanswered(row: ApprovalRow | QuestionRow): string | undefined {
     if (row.state==='expired') return 'The request had expired, so the launcher had already denied it.';
     if (row.state!=='abandoned') return;
-    return kv.get(`replaced.${row.approvalId}`) ? `${ASKED_AGAIN} Please answer that one.` :
+    return kv.get(`replaced.${card(row).id}`) ? `${ASKED_AGAIN} Please answer that one.` :
       'The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.';
   }
   /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */
@@ -456,7 +457,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
         if (!job || d.message.thread_id!==job.threadId) return 'unrelated';
         if (!authorized(job,d.message.sender)) {receipt(d,'not_relayed');return 'consumed';}
         if (q.state!=='open') {
-          if (kv.get(`replaced.${q.questionId}`)) answerLost(q,d,'late',`Your answer was not applied. ${ASKED_AGAIN} Please answer that one.`);
+          const why=unanswered(q);
+          if (why) answerLost(q,d,'late',`Your answer was not applied. ${why}`);
           else receipt(d);
           return 'consumed';
         }

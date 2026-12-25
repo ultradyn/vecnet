@@ -1615,11 +1615,11 @@ for (const change of ['question-id', 'text', 'header', 'option-label', 'option-d
       assert.equal(prompts().length, 1); assert.equal(s.bridge.open(s.hooksJobId).questions, 1);
       await answer(first, 'Blue');
       assert.deepEqual(s.f.daemon.replies, [{ id, result: { answers: { 'choice-A': { answers: ['Blue'] } } } }]);
-      // Completed identical replay dedupes to the existing closed bridge row;
-      // it must not publish a second question or replay the old human answer.
+      // Completed identical replay dedupes to the existing closed bridge row:
+      // it gets the same answer again and publishes no second question.
       s.f.daemon.serverRequest(method, structuredClone(a), id); await s.drain();
       assert.equal(prompts().length, 0);
-      assert.deepEqual(s.f.daemon.replies.at(-1), { id, result: { answers: { 'choice-A': { answers: [questionTimeout] } } } });
+      assert.deepEqual(s.f.daemon.replies.slice(1), [{ id, result: { answers: { 'choice-A': { answers: ['Blue'] } } } }]);
       const b = structuredClone(a);
       if (change === 'question-id' || change === 'reconnect') b.questions[0].id = 'choice-B';
       if (change === 'text') b.questions[0].question = 'Choose the next color';
@@ -1768,6 +1768,16 @@ for (const kind of ['command', 'files', 'question'] as const) for (const seam of
     } finally { s.finish(); }
   });
 }
+
+test('an answered question whose reply is lost with the connection is replayed with that answer', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await replayHarness(t, 'question');
+  try {
+    const [card] = s.cards(); await s.answer(card); await until(() => s.replies().length === 1, 'the first reply');
+    s.f.daemon.replies.length = 0; s.f.daemon.disconnect(); await until(() => !s.f.daemon.peers(), 'the lost connection');
+    await s.handle.activity(); await until(() => s.replies().length > 0, 'the reply to the replay');
+    assert.deepEqual(s.replies(), [{ answers: { choice: { answers: ['Blue'] } } }]); assert.equal(s.cards().length, 0, 'no new card');
+  } finally { s.finish(); }
+});
 
 test('a replayed file change that the thread does not record is denied, and the requester is told', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await replayHarness(t, 'files');
