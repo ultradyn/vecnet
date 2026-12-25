@@ -575,7 +575,7 @@ test('a long turn that cannot be recorded for 5 minutes is uploaded once, and is
   await settle(); // The start of the turn is read.
   const heal = failWrites(h, 'INSERT ON turns'), uploads = () => h.hub.requests.filter(r => r.method === 'PUT' && r.path === '/v1/blobs').length;
   const before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
-  await until(() => uploads() === 1, 'the first upload'); await settle();
+  await until(() => h.log.entries.length > before, 'the first failure'); // The hub has answered: from here the clock may move.
   for (let s = 0; s < 300; s++) await tick(h, 1000, 2);
   assert.equal(uploads(), 1); assert.deepEqual(h.replies(thread), []);
   heal(); await tick(h, 1000);
@@ -610,6 +610,8 @@ function failUploads(t: TestContext, answer: 'refused' | 'unanswered'): () => nu
   const real = globalThis.fetch; let uploads = 0;
   t.after(() => { globalThis.fetch = real; });
   globalThis.fetch = (url, init) => {
+    // No request of an upload reaches the hub, so none is under way while the clock moves.
+    if (new URL(String(url)).pathname === '/v1/blob-capabilities') return Promise.resolve(new Response('{}', { status: 404 }));
     if (init?.method !== 'PUT') return real(url, init);
     uploads++;
     if (answer === 'refused') return Promise.resolve(new Response('{"error":{"code":"blob_unavailable"}}', { status: 503 }));
@@ -625,7 +627,11 @@ for (const answer of ['refused', 'unanswered'] as const) for (const margin of [1
     h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
     h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result');
     let left = 0;
-    for (let n = 0; n < 2 * (before + 40) && h.statuses(jobId).length < 3; n++) { if (!h.replies(thread).length) left = T0 + DAY - h.clock.now(); await tick(h, 500, 5); }
+    for (let n = 0; n < 2 * (before + 40) && h.statuses(jobId).length < 3; n++) {
+      await tick(h, 500, 5);
+      if (left || !h.log.entries.some(e => e.msg === 'turn text attachment upload failed')) continue;
+      left = T0 + DAY - h.clock.now(); await until(() => h.replies(thread).length > 0, 'the reply');
+    }
     assert.ok(left > margin * 1000, `${left} ms left`); await until(() => h.statuses(jobId).length === 3, 'the final status');
     assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[1]?.content.text, 'the second result');
   });
