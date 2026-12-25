@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -83,6 +85,44 @@ func writeCodexDurable(path string, raw []byte) error {
 		return err
 	}
 	return syncCodexDirectories(dir)
+}
+
+// tempSweeps holds when this process last swept each directory.
+var tempSweeps struct {
+	sync.Mutex
+	last map[string]time.Time
+}
+
+// stateTemp is a name that platform.CreateTemp made for the writer of a JSON file.
+var stateTemp = regexp.MustCompile(`^\..+\.json\.[0-9a-f]{24}$`)
+
+// sweepStateTemps removes temporary files that killed writers left in dir, at
+// most once an hour. It holds no lock of the other profiles, so a file has to be a
+// day old: a writer needs its own for a moment only. Errors are ignored, because
+// the write before the sweep has succeeded.
+func sweepStateTemps(dir string, now time.Time) {
+	tempSweeps.Lock()
+	last, swept := tempSweeps.last[dir]
+	due := !swept || now.Sub(last) >= time.Hour
+	if due {
+		if tempSweeps.last == nil {
+			tempSweeps.last = map[string]time.Time{}
+		}
+		tempSweeps.last[dir] = now
+	}
+	tempSweeps.Unlock()
+	if !due {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !stateTemp.MatchString(entry.Name()) {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 // Tests replace it.

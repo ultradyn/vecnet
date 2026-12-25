@@ -352,7 +352,11 @@ func (c cache) rememberMessages(ctx context.Context, pairs map[string]string) er
 			delete(m, k)
 		}
 	}
-	return c.writeJSON("messages.json", m)
+	if err := c.writeJSON("messages.json", m); err != nil {
+		return err
+	}
+	sweepStateTemps(c.dir, time.Now())
+	return nil
 }
 
 // configParseError is a TOML failure that names the file and, when the

@@ -291,7 +291,13 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 			return err
 		}
 	}
-	return write(f.path, raw)
+	if err := write(f.path, raw); err != nil {
+		return err
+	}
+	if strict { // a hook's own write is not slowed down
+		sweepStateTemps(filepath.Dir(f.path), time.Now())
+	}
+	return nil
 }
 
 func stateField(row map[string]json.RawMessage, name string) json.RawMessage {
