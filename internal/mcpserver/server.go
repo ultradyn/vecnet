@@ -51,7 +51,8 @@ const (
 )
 
 // maxSessionsPerCaller bounds one credential's live 2025 sessions; minting
-// past it evicts that caller's least recently used session.
+// past it evicts that caller's least recently used session, and one with an
+// open GET stream only when all of them have one.
 const maxSessionsPerCaller = 64
 
 // Version is serverInfo.version.
@@ -764,7 +765,16 @@ func (s *Server) mint(p Principal, proto string) *Session {
 		}
 	}
 	if len(mine) >= maxSessionsPerCaller {
-		slices.SortFunc(mine, func(a, b *Session) int { return a.lastUsed.Compare(b.lastUsed) })
+		// An open stream is in use though it makes no calls, as in sweepLocked.
+		slices.SortFunc(mine, func(a, b *Session) int {
+			if (a.stream == nil) != (b.stream == nil) {
+				if a.stream == nil {
+					return -1
+				}
+				return 1
+			}
+			return a.lastUsed.Compare(b.lastUsed)
+		})
 		for _, o := range mine[:len(mine)-maxSessionsPerCaller+1] {
 			delete(s.sessions, o.ID)
 			o.dropResources()
