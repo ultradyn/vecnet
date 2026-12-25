@@ -252,7 +252,7 @@ test('a reply over the hub\'s daily quota for long text holds its own job only; 
 
 const MARGIN = 5 * 60_000, DAY = 86_400_000;
 /** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
-async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000) { h.clock.advance(ms); await settle(20); }
+async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000, real = 20) { h.clock.advance(ms); await settle(real); }
 
 test('jobs that cannot be reattached end as outcome_unknown before their deadline and free their slots; a late session is still settled', async t => {
   const h = await harness(t);
@@ -541,6 +541,19 @@ for (const [name, on, reply] of [['the write after a send', 'UPDATE ON outbox', 
     assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
   });
 }
+
+test('a long turn that cannot be recorded for 5 minutes is not uploaded every second, and is posted once when the ledger takes it', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  await settle(); // The start of the turn is read.
+  const heal = failWrites(h, 'INSERT ON turns'), uploads = () => h.hub.requests.filter(r => r.method === 'PUT' && r.path === '/v1/blobs').length;
+  h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => uploads() === 1, 'the first upload');
+  for (let s = 0; s < 300; s++) await tick(h, 1000, 5);
+  assert.ok(uploads() >= 5 && uploads() <= 20, `${uploads()} uploads`); assert.deepEqual(h.replies(thread), []);
+  heal(); await tick(h);
+  await until(() => h.replies(thread).length > 0, 'the reply'); await tick(h); await settle();
+  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']);
+});
 
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);

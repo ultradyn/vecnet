@@ -903,6 +903,12 @@ for (const [kind, times] of [['idle', 1], ['idle', 3], ['turn_running', 1], ['tu
   });
 }
 
+test('a turn stream that breaks after each event it delivered is read again after a second every time', async t => {
+  const s = await setup(t, { attach: false }); let reads = 0;
+  s.handle.turns = async function* () { reads++; yield { cursor: { value: String(reads) }, event: { type: 'progress', turnId: 'turn-1', summary: 'working' } }; throw new Error('stream lost'); };
+  s.lane.attach(s.handle); await tick(); assert.equal(reads, 1);
+  for (let n = 2; n <= 10; n++) { s.clock.advance(1000); await tick(); assert.equal(reads, n); }
+});
 test('a cancel ahead of the attach in the queue: the job stays ended, and the late handle is settled once', async t => {
   const s = await setup(t, { attach: false }), cancelled = s.lane.cancel('req');
   s.lane.attach(s.handle); await cancelled; await tick();

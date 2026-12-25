@@ -437,7 +437,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     pump = (async () => {
       for await (const item of next.turns(job().turnCursor ? { value: job().turnCursor! } : undefined, signal)) {
         if (signal.aborted) break;
-        streamAttempts = 0;
         let wait = await serial(() => event(item.event, item.cursor.value));
         while (wait && !signal.aborted) {
           // Fenced: re-run this same completion once its batch is reconciled.
@@ -445,6 +444,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           wait = await serial(() => event(item.event, item.cursor.value));
         }
         if (signal.aborted) break;
+        streamAttempts = 0; // Only now: an event that cannot be recorded is read again, and its text uploaded again.
       }
     })().catch(() => {
       if (!signal.aborted) { failed = true; log.warn('session turn stream failed; retrying', { jobId }); }
