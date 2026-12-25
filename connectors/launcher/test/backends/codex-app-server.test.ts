@@ -327,7 +327,7 @@ test('history hydrates final answers and consumed deliveries in chronological or
     { type: 'turn_finished', turnId: sent.turnId, at: new Date(1794096000000).toISOString(), outcome: 'completed', finalText: 'final one\nfinal two', consumed: ['delivery-1', 'delivery-2'] },
   ]);
   assert.ok(f.methods('thread/turns/list').some(r => r.params.cursor === 'native-page:1'));
-  assert.ok(f.methods('thread/turns/list').every(r => r.params.itemsView === 'full'));
+  assert.ok(f.methods('thread/turns/list').every(r => r.params.itemsView === 'full' || r.params.limit <= 5));
   const resumed = await f.restart(handle), before = f.methods('turn/start').length;
   assert.deepEqual(await resumed.handle.send(input(), 'start'), sent);
   assert.equal(f.methods('turn/start').length, before);
@@ -337,6 +337,80 @@ test('history hydrates final answers and consumed deliveries in chronological or
   for await (const row of resumed.handle.turns(rows[1].cursor, abort.signal)) replay.push(row);
   assert.deepEqual(replay, []);
   await assert.rejects(resumed.handle.turns({ value: JSON.stringify({ last: 'missing-turn' }) })[Symbol.asyncIterator]().next(), /history gap/);
+});
+
+/** Finished turns that are only in the stored history: nothing announced them. */
+function store(f: Awaited<ReturnType<typeof fixture>>, id: string, names: string[]) {
+  f.daemon.threads.get(id)!.turns.push(...names.map(name => ({ id: name, status: 'completed' as const, completedAt: 1794096000, items: [final('answer ' + name)] })));
+}
+const texts = (rows: Awaited<ReturnType<typeof take>>) => rows.map(row => 'finalText' in row.event && row.event.finalText);
+
+test('a history over 4 MiB stays readable, and its session can be cancelled and settled without a reconnect', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
+  let aborted = false, asked!: () => void;
+  const waiting = new Promise<void>(resolve => { asked = resolve; });
+  const other = await backend.launch(f.spec('other'), { ...f.hooks, onPermissionRequest: (_, signal) => new Promise(() => {
+    signal.addEventListener('abort', () => { aborted = true; }); asked();
+  }) });
+  f.daemon.serverRequest('item/commandExecution/requestApproval', { threadId: other.ref.id, command: 'git push' }); await waiting;
+  const turn = f.daemon.threads.get(handle.ref.id)!.turns[0];
+  turn.items.push({ type: 'commandExecution', aggregatedOutput: 'x'.repeat(5 * 1024 * 1024) }, final('large result'));
+  turn.status = 'completed';
+  assert.deepEqual(texts(await take(handle, 1)), ['large result']);
+  assert.equal((await handle.activity()).turnRunning, false);
+  turn.status = 'inProgress'; await handle.interrupt('requested');
+  assert.deepEqual(f.methods('turn/interrupt').map(r => r.params.turnId), [turn.id]);
+  await handle.settle('requested');
+  assert.equal(f.daemon.threads.get(handle.ref.id)!.archived, true);
+  assert.equal(aborted, false); assert.equal(f.daemon.connections(), 1);
+});
+
+test('status questions read a few turns in the summary view', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
+  assert.equal((await handle.activity()).turnRunning, true);
+  assert.equal((await handle.send(input(['steered']), 'steer')).mode, 'steer');
+  await handle.interrupt('requested');
+  await backend.settleOwned!(handle.ref, 'lost');
+  const reads = f.methods('thread/turns/list').map(r => r.params);
+  assert.equal(reads.length, 4);
+  for (const params of reads) { assert.equal(params.itemsView, undefined); assert.ok(params.limit <= 5); }
+});
+
+test('turns() reads back to its cursor and no further, and reads no whole turn when nothing is new', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), id = handle.ref.id;
+  f.daemon.threads.get(id)!.turns[0].status = 'completed';
+  store(f, id, Array.from({ length: 40 }, (_, i) => `t${i}`));
+  assert.deepEqual(texts(await take(handle, 7, { value: '{"last":"t32"}' })), [33, 34, 35, 36, 37, 38, 39].map(i => `answer t${i}`));
+  const whole = () => f.methods('thread/turns/list').filter(r => r.params.itemsView === 'full').map(r => r.params.limit);
+  assert.deepEqual(whole(), [5, 5]);
+  f.daemon.threads.get(id)!.turns.push({ id: 'running', status: 'inProgress', items: [] });
+  const abort = new AbortController(); f.ctx.sleep = async () => { abort.abort(); };
+  for await (const row of handle.turns({ value: '{"last":"t39"}' }, abort.signal)) assert.fail(JSON.stringify(row));
+  assert.equal(whole().length, 2);
+});
+
+test('a page that is too large is read one turn at a time, and one turn over the limit does not stop the job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), id = handle.ref.id;
+  f.daemon.threads.get(id)!.turns[0].status = 'completed';
+  store(f, id, ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  for (const name of ['b', 'c', 'd', 'e']) f.daemon.setTurnSize(name, 20 * 1024 * 1024);
+  f.daemon.setTurnSize('f', 65 * 1024 * 1024);
+  const rows = await take(handle, 8);
+  assert.deepEqual(rows.map(row => 'turnId' in row.event && row.event.turnId), [f.daemon.threads.get(id)!.turns[0].id, 'a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  assert.deepEqual(texts(rows).slice(1, 6), ['a', 'b', 'c', 'd', 'e'].map(name => `answer ${name}`));
+  assert.match(String(texts(rows)[6]), /too large to read/); assert.equal(texts(rows)[7], 'answer g');
+  assert.equal('outcome' in rows[6].event && rows[6].event.outcome, 'completed');
+  assert.equal(f.daemon.connections(), 1);
+});
+
+test('the backend connection fails only the request whose reply is over the limit', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id;
+  const rpc = await openCodexRpc({ codexHome: f.daemon.home, euid: process.geteuid?.() ?? -1, log: f.log, timeoutMs: 5000 });
+  t.after(() => rpc.close());
+  f.daemon.setTurnSize(f.daemon.threads.get(threadId)!.turns[0].id, 65 * 1024 * 1024);
+  const large = rpc.call('thread/turns/list', { threadId, limit: 1, itemsView: 'full' }, 5000), other = rpc.call('thread/read', { threadId }, 5000);
+  await assert.rejects(large, error => error instanceof CodexRpcError && error.message === 'response_too_large' && error.ambiguous);
+  assert.ok(await other); assert.ok(await rpc.call('thread/read', { threadId }, 5000));
 });
 
 test('restart and reconnect resume owned threads without overriding model or permissions', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

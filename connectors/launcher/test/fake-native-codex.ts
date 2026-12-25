@@ -59,7 +59,8 @@ export async function startFakeNativeCodex(dir: string) {
   let startPolicy: ((policy: Params) => void) | undefined;
   let rejectZeroInputResumes = false;
   let connection = 0, threadId = 0, turnId = 0, requestId = 10000;
-  let listVisible = true, pageSize = 100;
+  let listVisible = true, pageSize = 100, replayPending = false;
+  const sizes = new Map<string, number>();
   let threadPages: Params[] | undefined;
   const snapshot = (t: NativeThread, turns = true) => {
     const { effective: _, ...thread } = t;
@@ -68,6 +69,16 @@ export async function startFakeNativeCodex(dir: string) {
       sessionId: t.id, source: 'appServer', ...thread, turns: turns ? t.turns : [] };
   };
   const effective = (t: NativeThread) => ({ ...t.effective, thread: snapshot(t, false) });
+  /** The default view hides everything between the first input and the answer. */
+  const summary = (turn: NativeTurn) => ({ ...turn, itemsView: 'summary', items: [
+    ...turn.items.filter(i => i.type === 'userMessage').slice(0, 1), ...turn.items.filter(i => i.type === 'agentMessage').slice(-1)] });
+  /** A reply of the stated size, in the real field order, without building its JSON. */
+  function sendLarge(peer: Peer, id: number, bytes: number) {
+    const start = Buffer.from(`{"id":${id},"result":{"data":["`), header = Buffer.alloc(10), part = Buffer.alloc(1024 * 1024, 0x78);
+    header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(bytes), 2);
+    peer.socket.write(Buffer.concat([header, start]));
+    for (let left = bytes - start.length; left > 0; left -= part.length) peer.socket.write(part.subarray(0, Math.min(left, part.length)));
+  }
   function notice(method: string, params: Params) {
     for (const peer of peers) peer.send({ method, params });
   }
@@ -86,6 +97,10 @@ export async function startFakeNativeCodex(dir: string) {
         const hold = responseHolds.get(method)?.shift();
         if (hold) { hold.reached(); void hold.ready.then(() => peer.send(reply)); }
         else peer.send(reply);
+        // Codex replays a thread's open requests right behind the resume reply.
+        if (replayPending && method === 'thread/resume') for (const request of serverRequests) {
+          if (request.params.threadId === params.threadId && !replies.some(r => r.id === request.id)) peer.send(request);
+        }
       }
     };
     const error = (code: number, text: string) => peer.send({ id: message.id, error: { code, message: text } });
@@ -135,7 +150,9 @@ export async function startFakeNativeCodex(dir: string) {
       const offset = params.cursor ? Number(String(params.cursor).replace('native-page:', '')) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) { error(-32602, 'bad cursor'); return; }
       const all = [...t.turns].reverse(), limit = Math.min(params.limit ?? 100, pageSize);
-      respond({ data: all.slice(offset, offset + limit), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
+      const page = all.slice(offset, offset + limit), bytes = page.reduce((sum, turn) => sum + (sizes.get(turn.id) ?? 0), 0);
+      if (params.itemsView === 'full' && bytes > 64 * 1024 * 1024) { sendLarge(peer, message.id, bytes); return; }
+      respond({ data: params.itemsView === 'full' ? page : page.map(summary), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
     }
     if (method === 'turn/start' || method === 'turn/steer') {
       // clientUserMessageId identifies a receipt; the real server does NOT
@@ -236,6 +253,10 @@ export async function startFakeNativeCodex(dir: string) {
       return { received, release };
     },
     setPageSize(value: number) { pageSize = value; },
+    /** The size that whole reads of this turn have on the wire. */
+    setTurnSize(id: string, bytes: number) { sizes.set(id, bytes); },
+    setReplayPending(value: boolean) { replayPending = value; },
+    connections: () => connection,
     disconnect() { for (const p of peers) p.socket.destroy(); },
     serverRequest(method: string, params: Params, reusedId?: number | string) {
       const id = reusedId ?? ++requestId;

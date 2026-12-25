@@ -27,27 +27,44 @@ export class CodexRpcError extends Error {
 const allowed: ReadonlySet<string> = new Set<AllowedMethod>([
   'initialize', 'thread/start', 'thread/name/set', 'thread/list', 'thread/read', 'thread/turns/list', 'thread/resume', 'thread/unsubscribe', 'thread/archive', 'turn/start', 'turn/steer', 'turn/interrupt',
 ]);
+// One real turn exceeded 27 MB, and receipt recovery must read whole turns.
+export const messageLimit = 64 * 1024 * 1024;
+/** The request that an oversized message answers. Codex writes a result's id
+ * first, so only that request has to fail. Without one the message may be a
+ * receipt or an approval: close, so that recovery runs. */
+export function oversizedReply(start: string, lastId: number): number | undefined {
+  const id = Number(/^\{"id":(\d+),"result":/.exec(start)?.[1] ?? NaN);
+  return id <= lastId ? id : undefined;
+}
 type Pending = { resolve(value: unknown): void; reject(error: CodexRpcError): void; timer: ReturnType<typeof setTimeout> };
 
 export async function openCodexRpc(o: { codexHome: string; euid: number; log: Log; timeoutMs: number; env?: NodeJS.ProcessEnv }): Promise<CodexRpc> {
   const log = o.log;
   if (!Number.isFinite(o.timeoutMs) || o.timeoutMs <= 0) throw new RangeError('invalid RPC timeout');
+  const pending = new Map<number, Pending>();
+  let nextId = 0, ended: string | undefined;
+  const limits = { maxMessageBytes: messageLimit, timeoutMs: o.timeoutMs,
+    skipOversized(start: string) {
+      const id = oversizedReply(start, nextId);
+      if (id === undefined) return false;
+      const p = pending.get(id);
+      if (p) { pending.delete(id); clearTimeout(p.timer); p.reject(new CodexRpcError(-1, 'response_too_large', true)); }
+      return true;
+    } };
   let ws;
   if (process.platform === 'win32') {
-    try { ws = await connectControlProxy(o.codexHome, o.env, { maxMessageBytes: 4 * 1024 * 1024, timeoutMs: o.timeoutMs }); }
+    try { ws = await connectControlProxy(o.codexHome, o.env, limits); }
     catch { throw new CodexRpcError(-1, 'unreachable'); }
   } else {
     const checked = verifySocket(socketPathFor(o.codexHome), o.euid);
     if (!checked.ok) {
       const error = new CodexRpcError(-1, 'unreachable'); error.reason = checked.reason; throw error;
     }
-    try { ws = await connectUnixWebSocket(checked.target, { maxMessageBytes: 4 * 1024 * 1024, timeoutMs: o.timeoutMs }); }
+    try { ws = await connectUnixWebSocket(checked.target, limits); }
     catch { throw new CodexRpcError(-1, 'unreachable'); }
   }
-  const pending = new Map<number, Pending>();
   const requests: ((id: number | string, method: string, params: unknown) => void)[] = [];
   const notifications: ((method: string, params: unknown) => void)[] = [], closers: ((why: string) => void)[] = [];
-  let nextId = 0, ended: string | undefined;
   function finish(why: string) {
     if (ended !== undefined) return;
     ended = why;
