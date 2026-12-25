@@ -392,6 +392,21 @@ func TestPeersRowCarriesCreatedBy(t *testing.T) {
 	}
 }
 
+// An unknown date is null in the operator's rows too, never an empty string.
+func TestPeersRowUnknownEnrolledAt(t *testing.T) {
+	env := testhub.Start(t)
+	known, _ := env.NewPeer("session", "known")
+	unknown, _ := env.NewPeer("session", "unknown")
+	dashExec(t, env, `UPDATE peers SET enrolled_at = '' WHERE peer_id = ?`, unknown)
+	rows := peerRows(t, env)
+	if at := rows[known].Peer.EnrolledAt; at == nil || *at == "" {
+		t.Errorf("known enrolled_at = %v", at)
+	}
+	if at := rows[unknown].Peer.EnrolledAt; at != nil {
+		t.Errorf("unknown enrolled_at = %q, want null", *at)
+	}
+}
+
 // PeerRow carries each peer's own scopes and send limits (PROTOCOL §2.13), so
 // the web peer view needs no per-peer request. A source has neither.
 func TestPeersRowCarriesScopesAndLimits(t *testing.T) {

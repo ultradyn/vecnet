@@ -749,7 +749,7 @@ func (h *Hub) setPeerArchivedTx(ctx context.Context, tx *sql.Tx, peerID string, 
 				return fmt.Errorf("hub: archive peer: %w", err)
 			}
 		} else {
-			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=NULL, disabled=1, enrolled_at='',unarchived_at=? WHERE peer_id=?`, now, peerID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE peers SET archived_at=NULL, disabled=1, unarchived_at=? WHERE peer_id=?`, now, peerID); err != nil {
 				return fmt.Errorf("hub: unarchive peer: %w", err)
 			}
 		}

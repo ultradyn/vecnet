@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/XertroV/vecnet/internal/testhub"
 )
 
 // An archived peer comes back through unarchive only. Enabling it would leave a
@@ -95,5 +98,45 @@ func TestUnarchiveEndsAccessGotWhileArchived(t *testing.T) {
 				t.Fatalf("the credential works again after unarchive and enable: %d", resp.StatusCode)
 			}
 		})
+	}
+}
+
+// The date a peer was added survives an archive, and one that is unknown is null
+// rather than an empty string.
+func TestUnarchiveKeepsEnrolledAt(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	peer, _ := env.NewPeer("session", "comes back")
+	enrolledAt := func() *string {
+		t.Helper()
+		dir, err := env.Hub.Directory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range dir {
+			if e.PeerID == peer {
+				return e.EnrolledAt
+			}
+		}
+		t.Fatal("the peer is not in the directory")
+		return nil
+	}
+	before := enrolledAt()
+	env.Now.Advance(time.Hour)
+	for _, step := range []func() error{
+		func() error { return env.Hub.SetPeerArchived(ctx, peer, true) },
+		func() error { return env.Hub.SetPeerArchived(ctx, peer, false) },
+		func() error { return env.Hub.SetPeerDisabled(ctx, peer, false) },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := enrolledAt(); before == nil || after == nil || *after != *before {
+		t.Fatalf("enrolled_at = %v after unarchive, want %v", after, before)
+	}
+	archiveExec(t, env, `UPDATE peers SET enrolled_at = '' WHERE peer_id = ?`, peer)
+	if at := enrolledAt(); at != nil {
+		t.Fatalf("an unknown enrolled_at = %q, want null", *at)
 	}
 }

@@ -2098,7 +2098,8 @@ immediately, and an OAuth login ends whole: its tokens, its unused
 authorization codes, its consent cookie and its binding to the peer, audited as
 `oauth_principal_retire` (actor `hub`), as when a newer link code replaces it. An archived peer is disabled and absent from the
 public directory. Unarchive never revives credentials: it leaves the peer
-disabled and it must receive a new invite before use. Enabling an archived peer
+disabled and it must receive a new invite before use. It keeps `enrolled_at`,
+the time the peer was added; where that is not known the field is `null`. Enabling an archived peer
 is 422 `invalid_value`: unarchive it first. The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
