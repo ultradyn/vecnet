@@ -2,6 +2,7 @@ package avatar_test
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -13,6 +14,7 @@ import (
 	"image/png"
 	"math/rand"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -263,13 +265,21 @@ func pngHeader(w, h uint32) []byte { return pngHeaderDepth(w, h, 8) }
 
 // pngHeaderDepth is pngHeader for an RGBA PNG of the given bit depth.
 func pngHeaderDepth(w, h uint32, depth byte) []byte {
+	return pngFile(w, h, depth, 6, pngChunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}))
+}
+
+// pngFile is a PNG of the given bit depth and colour type with chunks between
+// its header and its end.
+func pngFile(w, h uint32, depth, colour byte, chunks ...[]byte) []byte {
 	var ihdr bytes.Buffer
 	binary.Write(&ihdr, binary.BigEndian, w)
 	binary.Write(&ihdr, binary.BigEndian, h)
-	ihdr.Write([]byte{depth, 6, 0, 0, 0}) // RGBA
+	ihdr.Write([]byte{depth, colour, 0, 0, 0})
 	out := []byte("\x89PNG\r\n\x1a\n")
 	out = append(out, pngChunk("IHDR", ihdr.Bytes())...)
-	out = append(out, pngChunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})...)
+	for _, c := range chunks {
+		out = append(out, c...)
+	}
 	return append(out, pngChunk("IEND", nil)...)
 }
 
@@ -285,6 +295,8 @@ func TestNormalizeRefusesPixelBombs(t *testing.T) {
 		// 16-bit RGBA decodes to 8 bytes a pixel: 9 MP is 72 MiB, over
 		// MaxDecodedBytes though under MaxPixels.
 		"png16 3000x3000": pngHeaderDepth(3000, 3000, 16),
+		// So does 16-bit gray with a transparent colour.
+		"gray16 3000x3000": pngFile(3000, 3000, 16, 0, pngChunk("tRNS", []byte{0, 1}), pngChunk("IDAT", nil)),
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -305,6 +317,43 @@ func TestNormalizeDecodedBudgetIsPerDepth(t *testing.T) {
 	_, err := avatar.Normalize(pngHeaderDepth(3000, 3000, 8))
 	if !errors.Is(err, avatar.ErrInvalid) {
 		t.Fatalf("err = %v; want ErrInvalid (past the header checks)", err)
+	}
+}
+
+// The charge covers the picture that each kind of PNG decodes to, with and
+// without a tRNS chunk, which can make it take more bytes a pixel.
+func TestDecodeBytesCoversPNGKinds(t *testing.T) {
+	const side = 16
+	for _, k := range []struct {
+		colour, depth byte
+		channels      int
+		trns          []byte
+	}{
+		{0, 1, 1, []byte{0, 0}}, {0, 2, 1, []byte{0, 0}}, {0, 4, 1, []byte{0, 0}}, {0, 8, 1, []byte{0, 0}}, {0, 16, 1, []byte{0, 0}},
+		{2, 8, 3, make([]byte, 6)}, {2, 16, 3, make([]byte, 6)},
+		{3, 1, 1, []byte{0}}, {3, 8, 1, []byte{0}},
+		{4, 8, 2, nil}, {4, 16, 2, nil}, {6, 8, 4, nil}, {6, 16, 4, nil},
+	} {
+		var idat bytes.Buffer
+		z := zlib.NewWriter(&idat)
+		z.Write(make([]byte, side*(1+side*k.channels*int(k.depth)/8)))
+		z.Close()
+		chunks := [][]byte{pngChunk("IDAT", idat.Bytes())}
+		if k.trns != nil {
+			chunks = append([][]byte{pngChunk("tRNS", k.trns)}, chunks...)
+		}
+		if k.colour == 3 {
+			chunks = append([][]byte{pngChunk("PLTE", make([]byte, 3))}, chunks...)
+		}
+		data := pngFile(side, side, k.depth, k.colour, chunks...)
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("colour type %d, %d bits: %v", k.colour, k.depth, err)
+		}
+		picture := int64(reflect.ValueOf(img).Elem().FieldByName("Pix").Len())
+		if need, err := avatar.DecodeBytes(data); err != nil || need < picture {
+			t.Errorf("colour type %d, %d bits: charged %d bytes for a %T of %d, err %v", k.colour, k.depth, need, img, picture, err)
+		}
 	}
 }
 

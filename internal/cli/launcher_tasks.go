@@ -275,6 +275,10 @@ func launcherNodeOutput(ctx context.Context, node string) ([]byte, error) {
 	defer release()
 	cmd := exec.CommandContext(ctx, node, "--version")
 	platform.Background(cmd)
+	// A version manager's node.exe starts the real one, which keeps the output
+	// open past the time limit.
+	platform.CancelTree(cmd)
+	cmd.WaitDelay = 100 * time.Millisecond
 	return cmd.Output()
 }
 func (a *app) launcherWindowsCheck(p launcherPaths, m launcherInstall) error {
