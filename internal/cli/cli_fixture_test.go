@@ -107,9 +107,9 @@ func OwnRequests(t *testing.T, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// ownPathServer is a test hub that no client may ask for anything unexpected,
-// "/" without a credential included. Its URL ends in path, which only a client
-// that was given the URL knows; h sees the request without it.
+// ownPathServer is OwnRequests for a hub whose address a client is told. A client
+// may wrongly ask for just that address, and without a path of its own that
+// would be another program's "GET /". h sees the request without path.
 func ownPathServer(t *testing.T, path string, h http.HandlerFunc) *httptest.Server {
 	other := OwnRequests(t, h)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
