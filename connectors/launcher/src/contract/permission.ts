@@ -207,9 +207,9 @@ const VERBS = { delete: 'Delete', move: 'Move', write: 'Write', read: 'Read' };
  * What the person who decides sees: the question, and the message text with the
  * details. full is the redacted request before shortening, and offered are the
  * backend's own options. The question itself says when any part of the request
- * is hidden, or missing from either of them.
+ * is hidden, or missing from either of them. inputUnread as in PermissionRequest.
  */
-export function approvalCard({ full, published, unsure }: FinishedPermission, summary: string, offered: PermissionRequest['options']): { question: string; text: string } {
+export function approvalCard({ full, published, unsure }: FinishedPermission, summary: string, offered: PermissionRequest['options'], inputUnread = false): { question: string; text: string } {
   const { command, host, tool } = full, order = Object.keys(VERBS);
   // The adapter named the paths, but its tool kind does not say what happens to them.
   const accessUnknown = full.fidelity.paths === 'reported' && full.kind !== 'edit';
@@ -240,8 +240,10 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
   const commandText = line === undefined ? '' : block(line), room = TEXT_MAX - RAW_MIN - 512 - utf8([...before,...after].join('\n'));
   const shownCommand = bounded(commandText,Math.max(room - utf8(pathLines),room / 2)), shownPaths = bounded(pathLines,room - utf8(shownCommand));
   // Only the raw request holds the arguments of a tool call, and what a
-  // reported call without a command does. Otherwise it is there when it fits.
-  const rawNeeded = full.kind === 'mcp_tool' || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
+  // reported call without a command does. A field named command does not mean
+  // that the tool runs it. Otherwise the raw request is there when it fits.
+  const toolFirst = full.kind === 'mcp_tool' || (line !== undefined && full.fidelity.kind === 'reported' && (full.kind !== 'exec' || inputUnread));
+  const rawNeeded = toolFirst || (line === undefined && (full.fidelity.kind === 'reported' || (!paths.length && !target)));
   const unsureParts = unsure.command || (rawNeeded && unsure.raw) || offered.some(o=>redactCommandText(o.label).unsure);
   let text = [...(unsureParts ? ['This request is too complex to show safely. A part shown as [redacted] or [host-not-readable] can be a command, an argument or the real host. Only the agent\'s own session has the whole request.'] : []),
     ...(line === undefined ? [] : [fence(shownCommand)]),
@@ -263,7 +265,7 @@ export function approvalCard({ full, published, unsure }: FinishedPermission, su
       const cut = cutMiddle(value,max,'characters',s=>s.length); shortened ||= cut !== value; return cut;
     }
     const say: string[] = [], toolName = () => tool === undefined ? 'a tool the request does not name' : `tool ${brief(shownWord(tool),max)}`;
-    const toolSaid = tool !== undefined && (full.kind === 'mcp_tool' || (full.kind === 'other' && !paths.length && !target && line === undefined));
+    const toolSaid = (toolFirst && (tool !== undefined || line !== undefined)) || (tool !== undefined && full.kind === 'other' && !paths.length && !target && line === undefined);
     if (toolSaid) say.push(`Use ${toolName()}${rawNeeded ? ', with the input shown in the message' : ''}`);
     if (target) say.push(`Connect to ${brief(shownWord(target),max)}`);
     else if (full.kind === 'network') say.push('Use the network, at a host the request does not name');

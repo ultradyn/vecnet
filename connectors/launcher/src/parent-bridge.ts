@@ -270,7 +270,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const abort = () => {
       const row=ledger.approval(live.activeId);if (row) finishApproval(row,row.defaultOnExpiry,'expired','abandoned');
     };
-    const live: LiveApproval = {job,card:approvalCard(finished,redactCommandText(req.summary).text,req.options),route,activeId:id,promise,
+    const live: LiveApproval = {job,card:approvalCard(finished,redactCommandText(req.summary).text,req.options,req.inputUnread),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
     const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
       addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,

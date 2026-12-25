@@ -21,6 +21,16 @@ function commandOf(raw: Record<string, unknown>): { line?: string; argv?: string
   return words(args) ? { argv: [...(words(first) ? first : [first as string]), ...args] } : {};
 }
 
+// Fields of the shell tools of Claude Code and agy that do not change what runs.
+const notes: Record<string, string> = { description: 'string', timeout: 'number', run_in_background: 'boolean', toolSummary: 'string', WaitMsBeforeAsync: 'number' };
+/** Whether a tool's raw input has a field that neither commandOf nor cwd shows. */
+function hasOtherFields(rawInput: unknown): boolean {
+  if (rawInput === undefined || rawInput === null) return false;
+  if (typeof rawInput !== 'object' || Array.isArray(rawInput)) return true;
+  return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', 'args'].includes(key) &&
+    !(key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(notes, key) && typeof value === notes[key]));
+}
+
 /** ACP kind, command and locations are adapter-reported metadata, never a
  * sandbox boundary. Preserve raw params for the daemon's redaction/cap pass. */
 export function permissionRequest(params: unknown, requestId: string): PermissionRequest {
@@ -61,5 +71,5 @@ export function permissionRequest(params: unknown, requestId: string): Permissio
     backend_raw: params, ...(typeof tool.title === 'string' ? { reason: tool.title } : {}),
     fidelity: { kind: 'reported', command: command?.argv ? 'argv' : command?.line !== undefined ? 'line' : 'none', paths: paths.length ? 'reported' : 'none', host: host ? 'reported' : 'none' },
   };
-  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION };
+  return { requestId, summary: 'ACP permission request', permission, options, defaultOnExpiry: CANCEL_OPTION, inputUnread: hasOtherFields(tool.rawInput) };
 }

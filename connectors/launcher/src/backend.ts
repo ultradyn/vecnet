@@ -107,6 +107,7 @@ export interface PermissionRequest {
   permission: PermissionDraft;                // machine-readable; section 3.5. The plugin fills it, the daemon validates and redacts it
   options: Array<{ id: string; label: string; grants: Grant }>; // backend options; the daemon may append "escalate"
   defaultOnExpiry: string;                     // option id: the deny/cancel option
+  inputUnread?: boolean;                       // the tool's input has fields that permission does not show outside backend_raw
 }
 /** A permission request nobody was asked about. The message is a fixed code, never request content, so it can be logged. */
 export class PermissionRefused extends Error {}

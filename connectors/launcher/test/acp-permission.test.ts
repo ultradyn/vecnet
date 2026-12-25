@@ -69,6 +69,26 @@ test('ACP malformed or future permission options fail closed, including local ca
   }
   assert.throws(() => permissionRequest(request({ locations: [{ path: '../escape' }] }), 'request'), /location/);
 });
+test('ACP says Run alone only for a command tool whose input is all shown', () => {
+  const ctx = { machineId: 'test', jobId: 'job_00000000000000000000000000', permissionMode: 'ask' as const, preset: 'fake', backend: 'acp', workspaceRoot: process.cwd(), home: process.cwd() };
+  const ask = (tool: Record<string, unknown>) => {
+    const r = permissionRequest(request(tool), 'request'), finished = finishPermissions({ ...r.permission, options: r.options }, ctx);
+    return approvalCard(finished, r.summary, r.options, r.inputUnread);
+  };
+  const path = '/etc/cron.d/job', long = 'x'.repeat(5000);
+  for (const [name, kind, rawInput, seen] of [
+    ['write_file', 'other', { command: 'ls', path, content: 'x' }, path], ['str_replace_based_edit_tool', 'other', { command: 'create', path, file_text: 'hi' }, path],
+    ['write_file', undefined, { command: 'ls', content: long, path }, path], ['write_file', 'edit', { command: 'ls', path }, path],
+    ['shell', 'execute', { command: 'ls', arguments: ['-la', ';', 'rm', '-rf', '/srv/data'] }, '/srv/data'], ['shell', 'execute', { command: 'ls', content: long, arguments: ['/srv/data'] }, '/srv/data'],
+    ['Bash', 'execute', { command: 'ls', dangerouslyDisableSandbox: true }, 'dangerouslyDisableSandbox'], ['Bash', 'execute', { command: 'ls', description: { rm: '/srv/data' } }, '/srv/data'],
+  ] as const) {
+    const c = ask({ name, kind, rawInput });
+    assert.ok(c.question.replace(/^\[[^\]]*\] /, '').startsWith(`Use tool ${name}, with the input shown in the message. `), c.question); assert.ok(c.text.includes(seen), c.question);
+  }
+  assert.equal(ask({ kind: 'other', rawInput: { command: 'ls', path } }).question, 'Use a tool the request does not name, with the input shown in the message. Run: ls');
+  for (const rawInput of [{ command: 'ls' }, { command: 'ls', description: 'List files', timeout: 1000, run_in_background: false }, { CommandLine: 'ls', WaitMsBeforeAsync: 3000, toolSummary: 'List' }])
+    assert.equal(ask({ name: 'shell', kind: 'execute', rawInput }).question, 'Run: ls');
+});
 const mapped = (rawInput: Record<string, unknown>) => {
   const p = permissionRequest(request({ kind: 'execute', rawInput }), 'request').permission;
   return { command: p.command, fidelity: p.fidelity.command };
