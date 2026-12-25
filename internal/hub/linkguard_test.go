@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -173,6 +174,37 @@ func TestEndLinkWritesEndsAtItsDeadline(t *testing.T) {
 	env.Hub.EndLinkWrites(ctx)
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("returned after %s", d)
+	}
+}
+
+// A row that waited for the write lock still says when the code was refused.
+func TestRefusedLinkRowsCarryTheTimeOfTheRefusal(t *testing.T) {
+	env := testhub.Start(t)
+	at := envelope.FormatTime(env.Now.Now())
+	release := holdWriter(t, env)
+	for range hub.DotLinkFailureBudget - 1 {
+		env.Hub.DotLinkFailed()
+	}
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		env.Hub.DotLinkFailed()
+	}()
+	for env.Hub.DotLinkLocked() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	env.Now.Advance(time.Minute)
+	release()
+	<-answered
+	env.Hub.EndLinkWrites(context.Background())
+	for action, want := range map[string]int{"dot_link_refused": hub.DotLinkFailureBudget, "dot_link_lockout": 1} {
+		var n int
+		if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = ? AND at = ?`, action, at).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != want {
+			t.Errorf("%d %s rows with the time of the refusal, want %d", n, action, want)
+		}
 	}
 }
 

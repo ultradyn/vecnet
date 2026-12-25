@@ -1798,7 +1798,7 @@ The hub may be reachable from the whole internet (Fly, `docs/DEPLOY.md`). Invita
 Issuing a new code (`POST /v1/admin/dot-links`) ends the lockout and resets the count. A returning principal with a valid consent cookie is never locked out. The count and the lockout are in memory; a restart forgets them, and burned codes stay burned.
 
 **Audit.** Actor `hub`; the code itself is never recorded.
-- `dot_link_refused` `{failures_in_window}` for every refusal counted against the budget. It is written after the answer, so a guess never waits on the write lock; a hub that stops writes it first, as far as its shutdown time allows. Its `at` is the time of writing, which a busy database can put seconds after the refusal.
+- `dot_link_refused` `{failures_in_window}` for every refusal counted against the budget. It can be written after the answer, so a guess never waits on the write lock; a hub that stops writes it first, as far as its shutdown time allows.
 - `dot_link_lockout` `{failures, codes_burned, locked_until}` when the budget is spent.
 
 Codes typed during a lockout are refused unread and not audited; the per-client limit (20.2) bounds them. A guesser therefore gets at most 19 wrong codes per issued code before it is burned, a chance of about 20/31^12 ≈ 2×10^-17. The cost is that a sustained guesser can keep linking locked; the operator sees `dot_link_lockout` in `vecnet audit` and issues a fresh code once it stops.

@@ -148,11 +148,11 @@ func (h *Hub) EndLinkWrites(ctx context.Context) {
 	g.writes.Wait()
 }
 
-// recordLinkFailure writes DotLinkFailed's audit rows and, at a lockout,
-// burns the live codes.
+// recordLinkFailure writes DotLinkFailed's audit rows, which carry the time of
+// the refusal, and, at a lockout, burns the live codes.
 func (h *Hub) recordLinkFailure(ctx context.Context, now time.Time, n int, lock bool, until time.Time) error {
 	return h.linkTx(ctx, func(tx *sql.Tx) error {
-		if err := audit.Record(ctx, tx, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": n}); err != nil {
+		if err := audit.RecordAt(ctx, tx, now, "hub", "dot_link_refused", nil, map[string]any{"failures_in_window": n}); err != nil {
 			return err
 		}
 		if !lock {
@@ -169,7 +169,7 @@ func (h *Hub) recordLinkFailure(ctx context.Context, now time.Time, n int, lock 
 		if err != nil {
 			return fmt.Errorf("hub: burn link codes: %w", err)
 		}
-		return audit.Record(ctx, tx, "hub", "dot_link_lockout", nil, map[string]any{
+		return audit.RecordAt(ctx, tx, now, "hub", "dot_link_lockout", nil, map[string]any{
 			"failures": n, "codes_burned": burned, "locked_until": envelope.FormatTime(until),
 		})
 	})
