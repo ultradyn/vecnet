@@ -325,7 +325,7 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 	defer cancel()
 	named, recorded := o.Node, [2]string{}
 	search := func() (string, error) { return findExecutable("node", o.Getenv("PATH")) }
-	use := func(node string) error {
+	use := func(ctx context.Context, node string) error {
 		if !filepath.IsAbs(node) || unsafeString(node) {
 			return errors.New("Node must be an absolute executable path")
 		}
@@ -555,8 +555,19 @@ func runner(o Options) func(context.Context, string, ...string) ([]byte, error) 
 		}
 		c := exec.CommandContext(ctx, name, args...)
 		c.Env = env
-		return c.CombinedOutput()
+		return output(c)
 	}
+}
+
+// output runs c. What c started can outlive it and hold its output open, as behind
+// the node script of a version manager, so the end of the output is not waited for.
+func output(c *exec.Cmd) ([]byte, error) {
+	c.WaitDelay = time.Second
+	b, e := c.CombinedOutput()
+	if errors.Is(e, exec.ErrWaitDelay) {
+		e = nil // c itself has succeeded
+	}
+	return b, e
 }
 func nodeCapabilities(ctx context.Context, o Options) error {
 	b, e := o.Run(ctx, o.Node, "--version")
@@ -592,20 +603,38 @@ func recordedNodes(old, pending *manifest) (nodes [2]string) {
 	return nodes
 }
 
+// recordedNodeLimit is for the probes of all recorded Nodes together. One that
+// hangs must leave time to try the PATH and to start delivery.
+const recordedNodeLimit = 10 * time.Second
+
 // selectNode calls use, which probes a Node, for the one the caller named, or
 // else for the recorded ones and then for the one that search finds. A recorded
 // Node that works comes before PATH, because maintenance runs from shells with
 // different PATHs, and another Node restarts delivery.
-func selectNode(ctx context.Context, named string, recorded [2]string, search func() (string, error), use func(string) error) error {
+func selectNode(ctx context.Context, named string, recorded [2]string, search func() (string, error), use func(context.Context, string) error) error {
+	refused := func(node string, e error) error {
+		if ce := ctx.Err(); ce != nil {
+			e = fmt.Errorf("its check did not finish: %w", ce)
+		}
+		return fmt.Errorf("cannot use %s: %w; to use another Node, set VECNET_NODE to its executable and run `vecnet repair`", node, e)
+	}
 	node := named
 	if node == "" {
-		for _, known := range recorded {
-			if known != "" && executable(known) && use(known) == nil {
+		var known []string
+		for _, n := range recorded {
+			if n != "" && executable(n) {
+				known = append(known, n)
+			}
+		}
+		for _, n := range known {
+			probe, cancel := context.WithTimeout(ctx, recordedNodeLimit/time.Duration(len(known)))
+			e := use(probe, n)
+			cancel()
+			if e == nil {
 				return nil
 			}
-			// A probe that ran out of time says nothing about the Node.
-			if e := ctx.Err(); e != nil {
-				return e
+			if ctx.Err() != nil {
+				return refused(n, e)
 			}
 		}
 		var e error
@@ -613,8 +642,8 @@ func selectNode(ctx context.Context, named string, recorded [2]string, search fu
 			return fmt.Errorf("Node >=22.18 is required: %w; install it on the PATH, or set VECNET_NODE to its executable, and run `vecnet repair`", e)
 		}
 	}
-	if e := use(node); e != nil {
-		return fmt.Errorf("cannot use %s: %w; to use another Node, set VECNET_NODE to its executable and run `vecnet repair`", node, e)
+	if e := use(ctx, node); e != nil {
+		return refused(node, e)
 	}
 	return nil
 }

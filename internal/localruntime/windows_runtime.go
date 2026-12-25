@@ -261,7 +261,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	unpinNode := func() {}
 	defer func() { unpinNode() }()
 	search := func() (string, error) { return findWindowsExecutable("node", o.Getenv("PATH")) }
-	use := func(node string) error {
+	use := func(ctx context.Context, node string) error {
 		if !filepath.IsAbs(node) || unsafeWindowsPath(node) {
 			return errors.New("Node must be an absolute Windows executable path")
 		}

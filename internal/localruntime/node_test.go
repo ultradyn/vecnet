@@ -3,12 +3,15 @@
 package localruntime_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/localruntime"
 )
@@ -109,6 +112,77 @@ func TestUnusableRecordedNodeIsReplacedFromPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A recorded Node that hangs is given up in time to use the one on PATH.
+func TestHangingNodeIsGivenUp(t *testing.T) {
+	h, nodes, _, shell := nodeFixture(t, "applied", "pending", "path")
+	hangs, used := map[string]bool{}, ""
+	from := func(path, named string) localruntime.Options {
+		o, run := shell(path), shell(path).Run
+		o.Node = nodes[named]
+		o.Run = func(ctx context.Context, n string, a ...string) ([]byte, error) {
+			if hangs[n] {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if strings.HasSuffix(n, "node") {
+				used = n
+			}
+			return run(ctx, n, a...)
+		}
+		return o
+	}
+	ensure(t, from("applied", ""))
+	unfinished := func() {
+		h.restartErr = true
+		if _, e := localruntime.Ensure(context.Background(), from("path", "pending")); e == nil {
+			t.Fatal("failed restart accepted")
+		}
+		h.restartErr = false
+	}
+	for _, tc := range []struct {
+		name, hang, named, want string
+		prepare                 func()
+		limit, after            time.Duration
+		failed                  bool
+	}{
+		{name: "applied", hang: "applied", want: "path", after: 10 * time.Second},
+		{name: "every one", hang: "applied path", want: "path", after: 30 * time.Second, failed: true},
+		{name: "the caller has less time", hang: "applied", limit: 3 * time.Second, want: "applied", after: 3 * time.Second, failed: true},
+		{name: "named", hang: "applied", named: "applied", want: "applied", after: 30 * time.Second, failed: true},
+		{name: "applied, not pending", hang: "applied", prepare: unfinished, want: "pending", after: 5 * time.Second},
+		{name: "applied and pending", hang: "applied pending", want: "path", after: 10 * time.Second},
+	} {
+		if tc.prepare != nil {
+			tc.prepare()
+		}
+		clear(hangs)
+		for _, name := range strings.Fields(tc.hang) {
+			hangs[nodes[name]] = true
+		}
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), cmp.Or(tc.limit, time.Hour))
+			defer cancel()
+			start := time.Now()
+			_, e := localruntime.Preview(ctx, from("path", tc.named))
+			if waited := time.Since(start); (waited - tc.after).Abs() > 100*time.Millisecond {
+				t.Errorf("%s: waited %v, want %v", tc.name, waited, tc.after)
+			}
+			if !tc.failed {
+				if e != nil || used != nodes[tc.want] {
+					t.Errorf("%s: used %s: %v", tc.name, used, e)
+				}
+			} else if !errors.Is(e, context.DeadlineExceeded) || !strings.Contains(e.Error(), nodes[tc.want]) || !strings.Contains(e.Error(), "VECNET_NODE") {
+				t.Errorf("%s: %v", tc.name, e)
+			}
+		})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if r := ensure(t, from("path", "")); !r.Changed || !strings.Contains(string(read(t, r.Unit)), nodes["path"]) {
+			t.Errorf("the Node on PATH was not installed: %+v", r)
+		}
+	})
 }
 
 // Another process can change the recorded Node while this one waits for the lock.

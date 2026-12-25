@@ -126,7 +126,7 @@ func windowsRunner(o Options) func(context.Context, string, ...string) ([]byte, 
 		c := exec.CommandContext(ctx, name, args...)
 		c.Env = env
 		c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-		return c.CombinedOutput()
+		return output(c)
 	}
 }
 func encodePowerShell(script string) string {

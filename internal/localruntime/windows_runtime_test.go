@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf16"
 
@@ -823,8 +824,32 @@ func TestWindowsNodeInUseIsKeptWhateverPathSays(t *testing.T) {
 	if _, e := Ensure(context.Background(), o); e == nil || !strings.Contains(e.Error(), "VECNET_NODE") {
 		t.Fatalf("missing Node: %v", e)
 	}
+	type installation struct {
+		task           taskState
+		unit, manifest []byte
+	}
+	recorded := filepath.Join(root(o.Home), manifestName)
+	save := func() (i installation) {
+		t.Helper()
+		var e1, e2 error
+		i.unit, e1 = readPrivate(unitPath(o.Home), 64<<10)
+		i.manifest, e2 = readPrivate(recorded, 64<<10)
+		if e := errors.Join(e1, e2); e != nil {
+			t.Fatal(e)
+		}
+		i.task = h.task
+		return i
+	}
+	put := func(i installation) {
+		t.Helper()
+		if e := errors.Join(atomicWrite(unitPath(o.Home), i.unit, 0600), atomicWrite(recorded, i.manifest, 0600)); e != nil {
+			t.Fatal(e)
+		}
+		h.task = i.task
+	}
 	path = filepath.Dir(first)
 	ensureWindowsTest(t, o)
+	installed := save()
 	path = filepath.Dir(second)
 	o.Automatic = true
 	if ensureWindowsTest(t, o).Changed || !strings.Contains(h.task.Definition.Arguments, windowsQuote(first)) {
@@ -838,6 +863,40 @@ func TestWindowsNodeInUseIsKeptWhateverPathSays(t *testing.T) {
 	if ensureWindowsTest(t, o).Changed {
 		t.Fatal("the named Node was not kept")
 	}
+
+	// Another process installs the second Node while this one waits for the lock.
+	latest := save()
+	put(installed)
+	waiting, done := o, false
+	waiting.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name != first && name != second && !done {
+			done = true
+			put(latest)
+		}
+		return h.run(ctx, name, args...)
+	}
+	if ensureWindowsTest(t, waiting).Changed || !done {
+		t.Fatal("the other process's Node was replaced")
+	}
+
+	// A recorded Node that hangs is given up in time to use the one on PATH.
+	hanging, used := o, ""
+	hanging.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == second {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if name == first {
+			used = name
+		}
+		return h.run(ctx, name, args...)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		if _, e := Preview(context.Background(), hanging); e != nil || used != first || (time.Since(start)-recordedNodeLimit).Abs() > 100*time.Millisecond {
+			t.Errorf("used %q after %v: %v", used, time.Since(start), e)
+		}
+	})
 	if e := os.Remove(second); e != nil {
 		t.Fatal(e)
 	}
