@@ -117,7 +117,7 @@ func TestOpenThreadAfterStopSaysNotLoaded(t *testing.T) {
 // TUI stops there: it says where the hub went and what to run, and retries
 // nothing. The first case starts against such a hub, the rest meet it live.
 func TestStatusHubMoved(t *testing.T) {
-	const run = "run `vecnet --net home profile follow`, then restart the TUI"
+	const run = "hub moved: `vecnet --net home profile follow`, then restart"
 	moved := movingNotice()
 	other := noticeAt("ntc_01JD3S6G8J0M2P4R6T8V0X0009", "maintenance", "Vacuum", 0, "")
 	past := movingNotice()
@@ -182,6 +182,20 @@ func TestStatusHubMoved(t *testing.T) {
 			}
 			if !strings.Contains(m.toast.text, run) || strings.Contains(m.toast.text, "valid profile") {
 				t.Errorf("toast %q", m.toast.text)
+			}
+		})
+	}
+
+	// The last row holds the command and the restart at 80 columns, whatever the
+	// profile's length: the top bar names the state too.
+	for _, n := range []int{4, 25, 26, 36} {
+		t.Run(fmt.Sprintf("a profile name of %d", n), func(t *testing.T) {
+			m, _ := loaded(t, seeded(), newClock())
+			m.Profile = strings.Repeat("p", n)
+			m.onTailDone(opclient.ErrMoved)
+			lines := strings.Split(plainAt(t, m, 80, 24), "\n")
+			if want := "`vecnet --net " + m.Profile + " profile follow`, then restart"; !strings.Contains(lines[len(lines)-1], want) || !strings.Contains(lines[0], "hub moved") {
+				t.Errorf("top bar %q, last row %q", lines[0], lines[len(lines)-1])
 			}
 		})
 	}

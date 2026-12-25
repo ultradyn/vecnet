@@ -515,7 +515,11 @@ func (m *Model) viewCommandLine(w int) string {
 		return fit(th.Fg(theme.Success).Render(m.toast.text), w)
 	}
 	if m.Conn == ConnMoved { // it stays until the restart it asks for
-		return fit(th.Fg(theme.Error).Render(Clean(m.Conn+": "+m.restartHow())), w)
+		how := Clean(m.Conn + ": " + m.restartHow())
+		if lipgloss.Width(how) > w { // the top bar has the state
+			how = Clean(m.restartHow())
+		}
+		return fit(th.Fg(theme.Error).Render(how), w)
 	}
 	return fit(th.Fg(theme.Muted).Render(": command  ? help  Shift+drag selects text"), w)
 }

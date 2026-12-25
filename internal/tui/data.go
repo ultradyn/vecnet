@@ -173,10 +173,11 @@ func (m *Model) stopped() bool {
 	return m.Conn == ConnRejected || m.Conn == ConnDisabled || m.Conn == ConnMoved
 }
 
-// restartHow is what the operator has to do about a stopped client.
+// restartHow is what the operator has to do about a stopped client. It is short
+// because it has to fit an 80-column row with the profile's name in it.
 func (m *Model) restartHow() string {
 	if m.Conn == ConnMoved {
-		return "run `vecnet --net " + m.Profile + " profile follow`, then restart the TUI"
+		return "`vecnet --net " + m.Profile + " profile follow`, then restart"
 	}
 	return "restart with a valid profile"
 }
