@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Golden keys use the engine's JSON.stringify(ownerOf(binding)) encoding.
@@ -110,5 +111,56 @@ func TestCodexReceiptPreservesUnrelatedRecovery(t *testing.T) {
 	raw, _ := os.ReadFile(path)
 	if !json.Valid(raw) {
 		t.Fatal("invalid persisted proof")
+	}
+}
+
+// A message that Codex took although it answered with an error has no send mark.
+// Its receipt must count after expiry too, when guard can no longer make one.
+func TestCodexReceiptOfAnUnmarkedClaim(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	path := f.seedGuardClaim("send1")
+	b := receiptOwner(t, f)
+	f.now = f.now.Add(48 * time.Hour)
+	if code, _, _ := f.run(append([]string{"guard"}, f.guardFlags("send1")...)...); code == 0 {
+		t.Fatal("control: guard took an expired binding")
+	}
+	before, _ := os.ReadFile(path)
+	receipt := []string{"--receipt-key", codexReceiptKey(b, []string{"dly_claim"}), "--delivery-ids", "dly_claim"}
+	other := codexReceiptKey(b, []string{"dly_other"})
+	for name, args := range map[string][]string{
+		"without a receipt": append([]string{"settle", "--unmarked", "--outcome", "accepted"}, f.guardFlags("send1")...),
+		"another claim":     append(append([]string{"settle", "--unmarked", "--outcome", "accepted"}, receipt...), f.guardFlags("send2")...),
+		"other deliveries":  append([]string{"settle", "--unmarked", "--outcome", "accepted", "--receipt-key", other, "--delivery-ids", "dly_other"}, f.guardFlags("send1")...),
+		"guard":             append([]string{"guard", "--unmarked"}, f.guardFlags("send1")...),
+	} {
+		code, _, _ := f.run(args...)
+		if after, _ := os.ReadFile(path); code == 0 || !bytes.Equal(before, after) {
+			t.Fatalf("%s: exit %d", name, code)
+		}
+	}
+	args := append(append([]string{"settle", "--unmarked", "--outcome", "accepted"}, receipt...), f.guardFlags("send1")...)
+	f.ok(args...)
+	if s := readHookState(t, path); len(s.Claims) != 0 || !slices.Contains(s.Displayed, "dly_claim") {
+		t.Fatalf("receipt not recorded: %+v", s)
+	}
+	f.ok(args...) // The answer can be lost.
+}
+
+func TestCodexUnmarkedReceiptRespectsAnotherSendsMark(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	path := f.seedGuardClaim("send1")
+	b := receiptOwner(t, f)
+	if err := codexUpdateState(t.Context(), path, false, func(s *hookState) error {
+		s.Claims = append(s.Claims, claimRef{ID: "dly_two", Claim: "send2", Generation: b.Generation})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.ok(append([]string{"guard"}, f.guardFlags("send1")...)...)
+	args := append([]string{"settle", "--unmarked", "--outcome", "accepted", "--receipt-key", codexReceiptKey(b, []string{"dly_two"}), "--delivery-ids", "dly_two"}, f.guardFlags("send2")...)
+	if code, _, errs := f.run(args...); code == 0 || !strings.Contains(errs, "another claim") {
+		t.Fatalf("exit %d, stderr %q", code, errs)
 	}
 }

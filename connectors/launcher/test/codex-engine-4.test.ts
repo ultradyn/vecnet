@@ -945,6 +945,88 @@ test('a message found in the history is reported while Go cannot settle it, and 
   assert.deepEqual(accepted, ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+// Go gives no guard for an expired binding, so nothing can mark the claim afterwards.
+test('a found message is settled although the binding expired meanwhile', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      if (params.itemsView === 'full' && ++looks === 1) { h.binding.expiresAt = h.clock.now(); h.saveAuthority(); beside(h, { expired: true }); }
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 10);
+  assert.equal(looks, 1); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'expired' });
+  assert.equal(h.rows().length, 0); assert.equal(h.sends().length, 1);
+  const settles = receiptSettles(h).length; await connected(h, 60);
+  assert.equal(settles, 1); assert.equal(receiptSettles(h).length, 1, 'nothing is left to retry');
+});
+
+test('a found message is settled through an older CLI, which needs a guard for it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let recorded = false, looks = 0;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
+      // The send guard fails too, so the claim is left without its mark.
+      if (params.itemsView === 'full' && ++looks === 1) beside(h, { olderCli: true, guardFailure: 'refuse' });
+      return result;
+    },
+    onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });
+  await h.wake(); await connected(h, 5); assert.equal(looks, 1); assert.equal(h.rows().length, 1);
+  beside(h, { olderCli: true }); await connected(h, 20);
+  assert.equal(h.rows().length, 0); assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.deepEqual(receiptSettles(h).slice(-2).map(r => r.argv.includes('--unmarked')), [true, false]);
+});
+
+// A steer's reply is lost and the scan does not find the message, so its claim is
+// released. Codex records the message while that release runs.
+test('a receipt that arrives during the release of an uncertain send does not disable the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let lose = true, done = false;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method === 'turn/steer' && lose) { lose = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+    return result;
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); await connected(h, 4);
+  assert.equal(h.rows()[0].state, 'unresolved');
+  const key = h.rows()[0].key, { set } = h.kv;
+  h.kv.set = (k, v) => { set(k, v); if (!done && k.startsWith('releasing:')) { done = true; h.fake.recordLater(key, h.clock.now()); h.clock.advance(1); } };
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); await connected(h, 70);
+  assert.ok(done); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.rows().length, 0);
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_recovery_quarantined').length, 0);
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
+  assert.ok(sentIds(h).includes('vecnet_w2'));
+});
+
+// As above, but a push was already waiting behind the scan. It claims the same
+// deliveries again, under the same key, before the receipt has its turn.
+test('a receipt for a released send does not disable the binding when its deliveries were claimed again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let lose = true, done = false, notify!: (method: string, params: unknown) => void;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+      const result = await rpc.call<T>(method, params, ms);
+      if (method === 'turn/steer' && lose) { lose = false; rpc.close(); throw new CodexRpcError(-1, 'connection_closed', true); }
+      return result;
+    },
+    onNotification(fn) { notify = fn; rpc.onNotification(fn); } }) });
+  h.fake.withholdNextItem(); await h.wake(); await connected(h, 4);
+  const key = h.rows()[0].key, { set } = h.kv;
+  h.kv.set = (k, v) => {
+    set(k, v); if (done || !k.startsWith('releasing:')) return;
+    done = true; h.fake.withholdNextItem(); h.clock.advance(5000); // The gap after the last send is over.
+    notify('thread/status/changed', { threadId, status: { type: 'idle' } }); h.clock.advance(1);
+    notify('item/started', { threadId, turnId: 'active', item: { type: 'userMessage', clientId: key } });
+  };
+  h.fake.completeTurnOnly(threadId, 'active', { type: 'idle' }); await connected(h, 20);
+  assert.ok(done); assert.equal(h.sends().length, 2, 'the release had already put the wake back');
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.rows()[0].state, 'pending', 'the second send waits for its own receipt');
+  h.fake.recordLater(key, h.clock.now()); h.clock.advance(1); await connected(h, 5);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(h.rows().length, 0);
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_recovery_quarantined').length, 0);
+});
+
 // The found batch starts no turn, so no status change follows it.
 test('a wake_idle that came while a found message was held is sent once the thread is idle', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let recorded = false, looks = 0;
@@ -994,7 +1076,7 @@ test('a receipt that comes after a release was started does not block later wake
   assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
-// No send marker is left, and Go takes no receipt without one.
+// No send marker is left, and the row does not say that Codex accepted the message.
 for (const crash of ['while it looks', 'after the look'] as const) test(`a found message is settled by the next connector if this one crashes ${crash}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let recorded = false, looks = 0, left: [string, string][] = [], claims = '';
   const save = () => { left = h.kv.keys().map(key => [key, h.kv.get(key)!]); claims = readFileSync(h.plan.claims, 'utf8'); };
@@ -1002,7 +1084,7 @@ for (const crash of ['while it looks', 'after the look'] as const) test(`a found
     async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
       const result = await rpc.call<T>(method, params, ms);
       if (method === 'turn/steer' && !recorded) { recorded = true; throw new CodexRpcError(-32603, 'internal error'); }
-      if (params.itemsView === 'full' && ++looks === 1) { beside(h, { guardFailure: 'refuse' }); if (crash === 'while it looks') save(); }
+      if (params.itemsView === 'full' && ++looks === 1) { beside(h, { guardFailure: 'refuse', settleFailure: true }); if (crash === 'while it looks') save(); }
       return result;
     },
     onNotification(fn) { rpc.onNotification((m, p) => { if (!m.startsWith('item/') || looks) fn(m, p); }); } }) });

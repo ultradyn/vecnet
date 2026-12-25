@@ -104,7 +104,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
   const completionRows = new Set<string>();
   const settlementProofs = new Map<string, InflightRow>();
-  const receiptClears = new Map<string, { row: InflightRow; confirmed: boolean }>();
+  const receiptClears = new Map<string, { row: InflightRow; done?: 'accepted' | 'released' }>();
   let settlementRetry: { cancel(): void } | undefined, settlementRetryIndex = 0;
   const children = new Set<ChildProcess>();
   const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>(), unreadable = new Set<string>();
@@ -203,16 +203,19 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       receipts.add(r.key);
       if (!settlementProofs.has(r.key)) settlementProofs.set(r.key, { ...r, owner: { ...owner }, deliveries: [...r.deliveries] });
       const proof = settlementProofs.get(r.key)!;
+      const settleReceipt = (...flags: string[]) => runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
+        '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(','), ...flags], true, 'codex');
       try {
-        if (proof.acceptedAt === null) {
-          // Go takes a receipt only for a claim that a guard has marked, and after
-          // an error or a crash the mark can be missing. If it is there, this
-          // guard fails, and the receipt is enough.
+        // After an error or a crash the claim can lack the mark of a guard, and an
+        // expired binding gets no guard any more.
+        if (proof.acceptedAt !== null) await settleReceipt();
+        else await settleReceipt('--unmarked').catch(async () => {
+          // An older CLI does not know the flag, so mark the claim first. If it has
+          // its mark, this guard fails, and the receipt is enough.
           const guard = await acquireGuard(d.vecnetBin, env, proof.owner!, proof.claim, proof.attempt!, clock).catch(() => undefined);
           await guard?.finish('accepted').catch(() => {});
-        }
-        await runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
-          '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
+          await settleReceipt();
+        });
       } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
     }
     // The row that a retry starts from goes last, in case the ledger fails here.
@@ -222,7 +225,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
     if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
     const pending = receiptClears.get(r.key);
-    if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
+    if (pending && sameProofAttempt(pending.row, r)) pending.done = outcome;
     if (settlementProofs.delete(r.key)) settlementRetryIndex = 0;
     if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; }
   }
@@ -614,15 +617,19 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (parseRow('inflight:' + key)) {
         receipts.add(key);
         const r = JSON.parse(kv.get('inflight:' + key)!) as InflightRow;
-        if (r.state !== 'sending' && !receiptClears.has(key)) {
-          const pending = { row: r, confirmed: false }; receiptClears.set(key, pending);
+        const queued = receiptClears.get(key);
+        // A released attempt does not stand in for a newer one of the same key.
+        if (r.state !== 'sending' && (!queued || queued.done === 'released')) {
+          const pending: { row: InflightRow; done?: 'accepted' | 'released' } = { row: r }; receiptClears.set(key, pending);
           enqueue(async () => {
             try {
               // A history scan ahead of this queued receipt can confirm the
-              // same attempt. Only that exact successful retirement is stale.
-              if (pending.confirmed) {
+              // same attempt. Only that exact successful retirement is stale. It
+              // can also find nothing and release the attempt just before the
+              // message arrives: then its deliveries may be claimed again already.
+              if (pending.done === 'accepted') {
                 if (kv.get('inflight:' + key) !== undefined) { quarantine('inflight:' + key); return; }
-              } else await clear(r);
+              } else if (!pending.done) await clear(r);
               await verifyWatch(); arm(0);
             } finally { if (receiptClears.get(key) === pending) receiptClears.delete(key); }
           });

@@ -255,7 +255,7 @@ func (a *app) codexClaimEligible(b codexBinding, nonce string) error {
 // survives a lost response or connector crash; an ambiguous send blocks handoff
 // until exact-thread receipt recovery settles it. EOF is deliberately ambiguous.
 func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool) error {
-	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag})
+	o, err := parseFlags("codex guard", args, map[string]flagKind{"thread": strFlag, "codex-home": strFlag, "expect-generation": strFlag, "expect-hub": strFlag, "expect-caller": strFlag, "claim": strFlag, "attempt": strFlag, "outcome": strFlag, "receipt-key": strFlag, "delivery-ids": strFlag, "unmarked": boolFlag})
 	if err != nil {
 		return err
 	}
@@ -268,6 +268,9 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 	receipt := o.has("receipt-key") || o.has("delivery-ids")
 	if receipt && (!settle || o.str("outcome") != "accepted" || !o.has("receipt-key") || !o.has("delivery-ids")) {
 		return usageErr("receipt settlement requires accepted outcome, exact key and delivery set")
+	}
+	if o.has("unmarked") && !receipt {
+		return usageErr("--unmarked settles a claim that has no send mark by its receipt; pass --receipt-key and --delivery-ids")
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 	defer cancel()
@@ -317,7 +320,7 @@ func (a *app) cmdCodexGuard(args []string, nowTime func() time.Time, settle bool
 			}
 		}
 		if receipt {
-			if err := worker.codexRecordReceipt(b, o.str("claim"), o.str("receipt-key"), o.str("delivery-ids"), missing); err != nil {
+			if err := worker.codexRecordReceipt(b, o.str("claim"), o.str("receipt-key"), o.str("delivery-ids"), missing && !o.has("unmarked")); err != nil {
 				return err
 			}
 		} else if o.str("outcome") == "accepted" {

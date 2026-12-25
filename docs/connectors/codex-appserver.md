@@ -130,8 +130,7 @@ to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
   forks do not inherit it. A loaded thread and supported endpoint remain required.
 - Default TTL is 24 hours; `--ttl` and renewal accept 1–168 hours. Renewal keeps
   the generation. Expiry stops new delivery; exact original-owner recovery may
-  still settle earlier sends. One case waits for the renewal: a message that Codex
-  has although it answered with an error.
+  still settle earlier sends.
 - An archive, unloaded thread, missing socket, wrong identity, corrupt authority,
   or unsupported version prevents delivery. Resume loads a thread; the connector
   does not infer or select another thread for it.
