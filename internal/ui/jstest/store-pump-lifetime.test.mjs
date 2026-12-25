@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { createApi } from '../static/api.js';
 import { createStore } from '../static/store.js';
 
@@ -299,3 +301,53 @@ test('a snapshot that never answers holds the ack only until its own limit', { t
   controller.abort();
   await running;
 });
+
+// The parked pump must not keep what the last batch touched: a closed thread's
+// loader reaches every message element the thread had.
+v8.setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc');
+async function collected(refs) {
+  for (let i = 0; i < 20 && refs.some(r => r.deref()); i++) { await turn(); gc(); }
+  return refs.map(r => !r.deref());
+}
+
+const arrival = (cursor, extra = {}) => ({
+  events: [{ type: 'delivery', data: { message: { thread_id: 'thr_1' } }, ...extra }], next_cursor: cursor,
+});
+for (const [label, script, options, fail, parks] of [
+  ['a batch', [() => arrival('e7.1')], {}, 0, 2],
+  ['a batch whose views load after the ack', [() => arrival('e7.1')], { afterAck: true }, 0, 2],
+  ['a batch whose load failed once', [() => arrival('e7.1')], {}, 1, 2],
+  ['an outage', [() => arrival('e7.1'), () => error(503), () => ({ events: [], next_cursor: 'e7.1' })], {}, 0, 4],
+]) {
+  test(`${label} leaves a closed view and its events to the garbage collector`, { timeout: 5000 }, async t => {
+    const refs = [];
+    const parked = deferred();
+    const h = fixture(t, [...script.map(step => () => {
+      const value = step();
+      if (value.events && value.events.length) refs.push(new WeakRef(value.events[0]));
+      return value;
+    }), () => parked.promise]);
+    // In a function of its own, so that this test's frame does not hold them.
+    const open = () => {
+      const view = { elements: new Array(1000).fill('message') };
+      refs.push(new WeakRef(view));
+      let loads = 0;
+      return h.store.resource('thread:thr_1', async () => {
+        if (view.elements.length && ++loads <= fail) throw error(503);
+        return loads;
+      }, options).subscribe(() => view.elements.length);
+    };
+    let close = open();
+    await h.store.settled();
+    const running = h.run();
+    await until(() => h.polls.length === parks);
+    await h.store.settled();
+    assert.deepEqual(h.acks, ['e7.1']);
+    close();
+    close = null;
+    assert.deepEqual(await collected(refs), refs.map(() => true));
+    parked.resolve(null);
+    await running;
+  });
+}
