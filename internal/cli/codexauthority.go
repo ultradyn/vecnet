@@ -94,18 +94,27 @@ func codexConfigProblem(b codexBinding) string {
 	return codexPathProblem("config file", b.ConfigPath, false)
 }
 
-// codexRowHint names what is wrong with a binding's paths and the command that
-// clears the binding, or is "" for a usable one. config is the caller's own.
-func codexRowHint(b codexBinding, config string) string {
-	command := fmt.Sprintf("`vecnet codex unbind --thread %s --codex-home %s`", b.ThreadID, hookShellWord(b.CodexHome))
-	problem := codexConfigProblem(b)
+// codexRowProblem names what is wrong with a binding's paths, or is "".
+func codexRowProblem(b codexBinding) string {
+	if problem := codexConfigProblem(b); problem != "" {
+		return problem
+	}
+	return codexPathProblem("Codex home", b.CodexHome, true)
+}
+
+// codexRowHint is codexRowProblem with the command that clears the binding.
+// config is the caller's own, authority the bindings file.
+func codexRowHint(b codexBinding, config, authority string) string {
+	problem := codexRowProblem(b)
 	if problem == "" {
-		if problem = codexPathProblem("Codex home", b.CodexHome, true); problem == "" {
-			return ""
-		}
-		if b.ConfigPath != config { // Only its own config may unbind a row whose config still works.
-			command += " with VECNET_CONFIG set to " + b.ConfigPath
-		}
+		return ""
+	}
+	if codexHasPending(authority, b) {
+		return problem + "; restore it: `vecnet codex unbind` is refused while its last send is unresolved"
+	}
+	command := fmt.Sprintf("`vecnet codex unbind --thread %s --codex-home %s`", b.ThreadID, hookShellWord(b.CodexHome))
+	if b.ConfigPath != config && codexConfigProblem(b) == "" { // Only its own config may unbind a row whose config still works.
+		command += " with VECNET_CONFIG set to " + b.ConfigPath
 	}
 	if !filepath.IsAbs(b.ConfigPath) || !filepath.IsAbs(b.CodexHome) { // No path that could be restored.
 		return problem + "; remove the binding with " + command
@@ -120,8 +129,8 @@ type codexRowError struct{ error }
 
 func (e codexRowError) Unwrap() error { return e.error }
 
-func codexRowUsable(b codexBinding, config string) error {
-	if hint := codexRowHint(b, config); hint != "" {
+func codexRowUsable(b codexBinding, config, authority string) error {
+	if hint := codexRowHint(b, config, authority); hint != "" {
 		return codexRowError{usageErr(fmt.Sprintf("Codex binding of profile %s to thread %s cannot be used: %s", b.Profile, b.ThreadID, hint))}
 	}
 	return nil

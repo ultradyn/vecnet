@@ -146,16 +146,39 @@ func (a *app) codexSetupTarget(o opts) (profile, thread, home, config string, er
 		err = usageErr("codex-home must be absolute; set CODEX_HOME or pass --codex-home")
 		return
 	}
+	given := home
 	home, err = canonicalCodexPath(home)
-	if err != nil {
-		return
-	}
 	var info os.FileInfo
-	info, err = os.Stat(home)
+	if err == nil {
+		info, err = os.Stat(home)
+	}
 	if err == nil && !info.IsDir() {
 		err = usageErr("codex-home must be a directory")
 	}
+	if err != nil {
+		err = a.codexHomeError(codexBinding{ConfigPath: config, Profile: profile, As: a.as, ThreadID: thread, CodexHome: given}, err)
+	}
 	return
+}
+
+// codexHomeError is err, or what clears the binding when its own home is gone.
+func (a *app) codexHomeError(target codexBinding, err error) error {
+	path, e := codexBindingsPath(a.getenv)
+	if e != nil {
+		return err
+	}
+	file, e := readCodexAuthority(path)
+	if e != nil {
+		return err
+	}
+	for _, b := range file.Bindings {
+		if b.ConfigPath == target.ConfigPath && b.Profile == target.Profile && b.As == target.As && b.ThreadID == target.ThreadID && codexSamePath(b.CodexHome, target.CodexHome) {
+			if row := codexRowUsable(b, target.ConfigPath, path); row != nil {
+				return row
+			}
+		}
+	}
+	return err
 }
 
 type codexSetupReport struct {

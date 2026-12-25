@@ -225,6 +225,26 @@ func TestCodexReceiptOfAnEndedBindingNeedsItsClaim(t *testing.T) {
 	}
 }
 
+// An unsent claim can outlive its binding too, if unbind could not reach the state
+// file. It proves no send, so recording it as displayed would lose the message.
+func TestCodexReceiptOfAnEndedBindingNeedsAnAcceptedClaim(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	path := f.seedGuardClaim("send1")
+	b := receiptOwner(t, f)
+	flags := append([]string{"settle", "--ended", "--outcome", "accepted", "--receipt-key", codexReceiptKey(b, []string{"dly_claim"}), "--delivery-ids", "dly_claim"}, f.guardFlags("send1")...)
+	if err := cliFixtureWriteFile(f.path, []byte(`{"version":1,"bindings":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	if out := f.ok(flags...); !strings.Contains(out, `"unproven":true`) {
+		t.Fatal(out)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("a claim without a send was recorded as displayed")
+	}
+}
+
 func TestCodexStatusShowsSetAsideMessages(t *testing.T) {
 	f := newBindFixture(t)
 	f.env["CODEX_THREAD_ID"] = bindT1

@@ -333,7 +333,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if !now.Before(b.ExpiresAt) {
 				state = "expired"
 			}
-			problem := codexRowHint(b, namespace)
+			problem := codexRowHint(b, namespace, path)
 			// b is a presentation copy; inspection never rewrites stored rows.
 			if checkHubURL(b.Hub, a.getenv(insecureEnv) == "1") != nil {
 				b.Hub = "(unusable)"
@@ -367,7 +367,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 				if remove && !mine {
 					// Another config's row, unless that config is gone and the row is named in full.
 					remove = o.has("codex-home") && codexConfigProblem(b) != ""
-					next := codexRowHint(b, namespace)
+					next := codexRowHint(b, namespace, path)
 					if next == "" {
 						next = "run this again with VECNET_CONFIG set to it"
 					}
@@ -376,8 +376,12 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			}
 			if remove && codexHasPending(path, b) {
 				msg := "unresolved Codex send blocks unbind; recover its receipt first"
-				if problem := codexConfigProblem(b); problem != "" {
-					msg += ": " + problem + "; restore it, so that the delivery connector can do that"
+				if problem := codexRowProblem(b); problem != "" {
+					inbox := "vecnet --net " + hookShellWord(b.Profile)
+					if b.As != "" {
+						inbox += " --as " + b.As
+					}
+					msg += ": " + problem + "; restore it, so that the delivery connector can do that. If it is gone for good, the binding stays, because nothing else shows whether Codex has the message: check it yourself with `" + inbox + " inbox`"
 				}
 				return usageErr(msg)
 			}
@@ -404,16 +408,19 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	case "bind":
 		existing := -1
 		for i, b := range file.Bindings {
-			hint := codexRowHint(b, namespace)
+			hint := codexRowHint(b, namespace, path)
 			if hint != "" {
 				hint = "; " + hint
 			}
 			sameProfile := b.ConfigPath == binding.ConfigPath && b.Profile == binding.Profile && b.As == binding.As
-			if !filepath.IsAbs(b.ConfigPath) && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
-			}
-			if b.ConfigPath != binding.ConfigPath && codexSamePath(filepath.Dir(b.ConfigPath), filepath.Dir(binding.ConfigPath)) && b.Profile == binding.Profile && b.As == binding.As {
-				return usageErr("config files share delivery state; use distinct config directories" + hint)
+			if !sameProfile && b.Profile == binding.Profile && b.As == binding.As {
+				// Its config is damaged, or became a symlink to the one in use.
+				if !filepath.IsAbs(b.ConfigPath) || codexSamePath(b.ConfigPath, binding.ConfigPath) {
+					return usageErr("already bound: " + binding.Profile + " to Codex thread " + b.ThreadID + hint)
+				}
+				if codexSamePath(filepath.Dir(b.ConfigPath), filepath.Dir(binding.ConfigPath)) {
+					return usageErr("config files share delivery state; use distinct config directories" + hint)
+				}
 			}
 			sameRecipient := normalizeHub(b.Hub) == binding.Hub && codexRecipient(b) == codexRecipient(binding)
 			if sameProfile {
@@ -521,7 +528,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 		}
 	}
 	if args[0] == "bind" && binding.Generation != "" && !slices.ContainsFunc(stored, func(b codexBinding) bool { return b.Generation == binding.Generation }) {
-		if err := a.codexStartCursor(c, binding); err != nil {
+		if err := a.codexStartCursor(c, binding, path, file.Bindings); err != nil {
 			return err
 		}
 	}
@@ -559,8 +566,10 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 
 // codexStartCursor marks where a new binding begins, so that a wake that comes
 // before the connector's first claim is delivered. What waited before that stays with
-// the hooks and the inbox. A cursor that an earlier binding left is kept.
-func (a *app) codexStartCursor(c *client, b codexBinding) error {
+// the hooks and the inbox. A cursor that an earlier binding left is kept. So are its
+// claims, if unbind could not reach this file: they go back to the replay queue.
+// The caller holds the lock of authority, which will hold rows.
+func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows []codexBinding) error {
 	path, err := a.codexOwnerStatePath(b)
 	if err != nil {
 		return err
@@ -571,6 +580,12 @@ func (a *app) codexStartCursor(c *client, b codexBinding) error {
 	worker.ctx = ctx
 	return codexUpdateState(ctx, path, true, func(s *hookState) error {
 		s.bind(hookIdentity{Hub: b.Hub, As: b.As, Cred: hookCredential(c.secret), Caller: b.Caller})
+		codexHandBack(s, func(r claimRef) bool {
+			ended := codexBinding{Generation: r.Generation}
+			// Before v0.2.2 a claim had no generation, and nothing says whether it was sent.
+			return r.Generation != "" && !codexHasPending(authority, ended) &&
+				!slices.ContainsFunc(rows, func(row codexBinding) bool { return row.Generation == r.Generation })
+		})
 		if s.AppCursor != "" {
 			return nil
 		}

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -69,7 +68,7 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	if found == nil {
 		for _, b := range file.Bindings {
 			if b.Generation == o.str("expect-generation") { // Its config now leads elsewhere.
-				if err := codexRowUsable(b, config); err != nil {
+				if err := codexRowUsable(b, config, path); err != nil {
 					return none, err
 				}
 			}
@@ -80,7 +79,7 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	if b.ConfigPath != config || !codexSamePath(b.CodexHome, o.str("codex-home")) || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
 		return none, usageErr("Codex ownership changed or expired")
 	}
-	if err := codexRowUsable(b, config); err != nil {
+	if err := codexRowUsable(b, config, path); err != nil {
 		return none, err
 	}
 	return b, nil
@@ -182,10 +181,10 @@ func (a *app) codexTransferClaims(b codexBinding) error {
 		return nil // Nothing says where its state is, and the default config's is not its own.
 	}
 	path, err := a.codexOwnerStatePath(b)
-	if errors.Is(err, syscall.ENOTDIR) {
-		return nil // A file replaced the config's directory, so no state is left.
-	}
 	if err != nil {
+		if codexConfigProblem(b) != "" {
+			return nil // Its state is out of reach too. codexStartCursor hands the claims back if it returns.
+		}
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -197,18 +196,24 @@ func (a *app) codexTransferClaims(b codexBinding) error {
 		if s.Hub != "" && (s.Caller != b.Caller || s.As != b.As) {
 			return usageErr("delivery state identity changed; explicit recovery required")
 		}
-		kept := make([]claimRef, 0, len(s.Claims))
-		for _, r := range s.Claims {
-			if r.Generation != b.Generation || r.Accepted {
-				kept = append(kept, r)
-				continue
-			}
-			s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool { return id == r.ID })
-			s.Replay = append(s.Replay, replayRef{ID: r.ID, After: r.After, Priority: r.Priority, Order: r.Order})
-		}
-		s.Claims = kept
+		codexHandBack(s, func(r claimRef) bool { return r.Generation == b.Generation })
 		return nil
 	})
+}
+
+// codexHandBack returns the ended claims that Codex did not accept to the replay
+// queue. The caller knows that none of them has an unresolved send.
+func codexHandBack(s *hookState, ended func(claimRef) bool) {
+	kept := make([]claimRef, 0, len(s.Claims))
+	for _, r := range s.Claims {
+		if r.Accepted || !ended(r) {
+			kept = append(kept, r)
+			continue
+		}
+		s.Shown = slices.DeleteFunc(s.Shown, func(id string) bool { return id == r.ID })
+		s.Replay = append(s.Replay, replayRef{ID: r.ID, After: r.After, Priority: r.Priority, Order: r.Order})
+	}
+	s.Claims = kept
 }
 
 func (a *app) codexAcceptClaim(b codexBinding, nonce string) error {

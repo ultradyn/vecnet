@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -15,7 +14,8 @@ import (
 func (a *app) codexReservedBy(b codexBinding) string {
 	by := fmt.Sprintf("profile %s is bound to thread %s", b.Profile, b.ThreadID)
 	config, _ := configPath(a.getenv)
-	if hint := codexRowHint(b, codexResolvedPath(config)); hint != "" {
+	authority, _ := codexBindingsPath(a.getenv)
+	if hint := codexRowHint(b, codexResolvedPath(config), authority); hint != "" {
 		return by + ": " + hint
 	}
 	return by + "; see `vecnet codex bindings`"
@@ -72,11 +72,8 @@ func (a *app) lockLegacyHookRecipient(c *client) (func(), error) {
 		return nil, err
 	}
 	for _, b := range file.Bindings {
-		reserved, err := statePathForConfig(b.ConfigPath, b.Profile, b.As)
-		if err != nil && !errors.Is(err, syscall.ENOTDIR) { // Under a file there is no state to share.
-			return nil, fmt.Errorf("cannot tell whether delivery state is reserved for Codex: %w; %s", err, a.codexReservedBy(b))
-		}
-		if reserved == state {
+		// A path that cannot be resolved now is not the one that this run just resolved.
+		if reserved, err := statePathForConfig(b.ConfigPath, b.Profile, b.As); err == nil && reserved == state {
 			return nil, usageErr("delivery state reserved for Codex; " + a.codexReservedBy(b))
 		}
 		r := normalizeHub(b.Hub) + "\n" + codexRecipient(b)

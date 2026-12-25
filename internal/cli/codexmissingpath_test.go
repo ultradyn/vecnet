@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +145,76 @@ func TestCodexUnbindAfterTheConfigBecameASymlink(t *testing.T) {
 	}
 }
 
+// p's config became a symlink, and p now has another peer. A second row for the same
+// profile of the same config is one too many, whatever the first row calls that config.
+func TestCodexBindRefusesASecondRowBehindASymlink(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	f.now = f.now.Add(48 * time.Hour)
+	moved := filepath.Join(f.env["HOME"], "dotfiles", "v.toml")
+	if err := cliFixtureMkdirAll(filepath.Dir(moved), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.env["VECNET_CONFIG"], moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, moved, f.env["VECNET_CONFIG"]); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.peer.Store("peer_NEW")
+	f.rejected("`vecnet codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(f.home)+"`", "bind", "--thread", bindID(7))
+	f.ok("unbind", "--thread", bindT1, "--codex-home", f.home)
+	f.bind("p", bindID(7))
+}
+
+// The state file of a removed binding, still with its claims: unbind could not reach
+// it. A claim that Codex never got is delivered by the next binding.
+func TestCodexBindHandsBackClaimsThatUnbindCouldNotReach(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding() // q, bindT2
+	f.bind("p", bindT1)
+	generation := bindValue[string](t, f.entries()[0], "generation")
+	unresolved := strings.Repeat("e", 32)
+	state, err := statePathForConfig(config, "q", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (stateFile{state}).update(t.Context(), func(s *hookState) error {
+		s.Shown = []string{"dly_unsent", "dly_accepted", "dly_unresolved", "dly_early"}
+		s.Claims = []claimRef{{ID: "dly_unsent", After: "e1.0", Priority: "wake", Claim: "c1", Generation: generation},
+			{ID: "dly_accepted", After: "e1.1", Priority: "wake", Claim: "c2", Generation: generation, Accepted: true},
+			{ID: "dly_unresolved", After: "e1.2", Priority: "wake", Claim: "c3", Generation: unresolved},
+			{ID: "dly_early", After: "e1.3", Priority: "wake", Claim: "c4"}} // From a release without generations.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(codexPendingPath(f.path, codexBinding{Generation: unresolved}), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(config)
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("unbind", "--thread", bindT2, "--codex-home", home)
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	f.env["VECNET_CONFIG"] = config
+	f.bind("q", bindT2, "--codex-home", home)
+	s := readHookState(t, state)
+	left := []string{}
+	for _, r := range s.Claims {
+		left = append(left, r.ID)
+	}
+	if want := []string{"dly_accepted", "dly_unresolved", "dly_early"}; !slices.Equal(left, want) || !slices.Equal(s.Shown, want) {
+		t.Fatalf("claims %v, shown %v, want %v", left, s.Shown, want)
+	}
+	if len(s.Replay) != 1 || s.Replay[0].ID != "dly_unsent" || s.Replay[0].After != "e1.0" {
+		t.Fatalf("replay %+v", s.Replay)
+	}
+}
+
 // A thread that no row of this config has must not be reported as unbound.
 func TestCodexUnbindThreadReportsNoMatch(t *testing.T) {
 	f := newBindFixture(t)
@@ -173,6 +244,43 @@ func TestCodexUnbindMissingPathKeepsPendingSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.rejected("config file "+config+" is missing; restore it", "unbind", "--thread", bindT2, "--codex-home", home)
+}
+
+// Only a thread in that home can show whether Codex has the message.
+func TestCodexUnbindMissingHomeKeepsPendingSend(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	pending := f.path + "." + bindValue[string](t, f.entries()[0], "generation") + ".pending"
+	if err := cliFixtureWriteFile(pending, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(f.home); err != nil {
+		t.Fatal(err)
+	}
+	if out := f.ok("bindings"); !strings.Contains(out, "refused while its last send is unresolved") {
+		t.Fatalf("bindings: %q does not say that unbind is refused", out)
+	}
+	for _, want := range []string{"Codex home " + f.home + " is missing; restore it", "gone for good", "vecnet --net p inbox"} {
+		f.rejected(want, "unbind", "--thread", bindT1, "--codex-home", f.home)
+	}
+}
+
+func TestCodexStatusNamesItsMissingHome(t *testing.T) {
+	f := newBindFixture(t)
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	away := f.home + ".away"
+	if err := os.Rename(f.home, away); err != nil {
+		t.Fatal(err)
+	}
+	f.rejected("codex unbind --thread "+bindT1+" --codex-home "+hookShellWord(f.home), "status")
+	// Not the binding's fault: it has another home, and that one is there.
+	if err := os.Rename(away, f.home); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := f.run("status", "--codex-home", away); code == 0 || strings.Contains(errs, "unbind") {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
 }
 
 // The config file alone is gone: its state directory still holds a claim that

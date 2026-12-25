@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -299,6 +300,59 @@ func TestCodexLegacyHookWithAFileInPlaceOfTheConfigDirectory(t *testing.T) {
 	code := RunContext(t.Context(), []string{"codex", "unbind", "--thread", bindT1, "--codex-home", row.CodexHome}, strings.NewReader(""), &stdout, &stderr, func(k string) string { return env[k] })
 	if code != 0 || !strings.Contains(stdout.String(), "unbound") {
 		t.Fatalf("unbind: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+// unresolvableConfigDirs are config directories that are there, but that nobody
+// can look into.
+var unresolvableConfigDirs = map[string]func(t *testing.T, dir string){
+	"no permission": func(t *testing.T, dir string) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs a mode that keeps this user out")
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	},
+	"symlink loop": func(t *testing.T, dir string) {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureSymlink(t, dir, dir); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+	},
+}
+
+// Such a directory of one binding stops nobody else, its recipient stays reserved,
+// and the command that `codex bindings` prints removes the row.
+func TestCodexConfigDirectoryThatCannotBeResolved(t *testing.T) {
+	for name, damage := range unresolvableConfigDirs {
+		t.Run(name, func(t *testing.T) {
+			env, state, polls := sessionHub(t)
+			noVecnetProfile(env)
+			seedSession(t, state, boundTo("S1"))
+			row := codexRow(t, env, "peer_test", time.Now().Add(-time.Hour))
+			writeCodexAuthority(t, env, row)
+			damage(t, filepath.Dir(row.ConfigPath))
+			for _, profile := range []string{"p", "q"} { // q is another name for the same peer.
+				if out, errs := runHookAs(t, env, "S1", profile); out != "" || polls.Load() != 0 || !strings.Contains(errs, "vecnet codex bindings") {
+					t.Fatalf("%s: out=%q polls=%d stderr=%q, want a refusal", profile, out, polls.Load(), errs)
+				}
+			}
+			row.Caller = "peer_other"
+			writeCodexAuthority(t, env, row)
+			if out, errs := runHookAs(t, env, "S1", "p"); !strings.Contains(out, "secret text") {
+				t.Fatalf("another peer's binding stopped delivery: out=%q stderr=%q", out, errs)
+			}
+			if code, out, errs := runCodexCLI(t, env, printedUnbind(t, env)...); code != 0 || !strings.Contains(out, "unbound") {
+				t.Fatalf("printed command: exit %d, %q", code, errs)
+			}
+			if _, out, _ := runCodexCLI(t, env, "codex", "bindings"); out != "" {
+				t.Fatalf("rows left: %s", out)
+			}
+		})
 	}
 }
 
