@@ -54,6 +54,9 @@ type Batch = { stub: string; entries: { key: string; value: string }[]; deliveri
  * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn.
  * If that is when a limit resets, and not the end of a delay, `reset` is the same time. */
 type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number; reset?: number };
+/** An error that no turn shows. `turnId` is the newest turn that history had while Codex
+ * said systemError, or else at the first read after that. Until a read, `at` tells what is newer. */
+type ThreadError = { at: number; turnId?: string };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000, day = 86_400_000;
 const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 60_000;
@@ -138,14 +141,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     heldTurn = held(turnId);
     try { kv.set(heldKey, heldTurn); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
   }
-  // When the thread stopped on an error, until there is a newer turn. The connector may not
-  // read history at that moment, and once the thread is loaded again its status is idle.
+  // Kept until a turn shows the error or a newer one ends well. The connector may not read
+  // history when it comes, and once the thread is loaded again its status is idle.
   const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
-  let errorAt = dateTime(Number(kv.get(errorKey) ?? NaN));
-  function noteError(at?: number) {
-    if (at === errorAt) return;
-    errorAt = at;
-    try { if (at === undefined) kv.delete(errorKey); else kv.set(errorKey, String(at)); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+  let threadError: ThreadError | undefined, lastStart = -Infinity;
+  try { const r = obj(JSON.parse(kv.get(errorKey) ?? 'null')); if (dateTime(r.at) !== undefined) threadError = r as ThreadError; } catch { /* As if there were none. */ }
+  function noteError(next?: ThreadError) {
+    if (next === threadError) return;
+    threadError = next;
+    try { if (next) kv.set(errorKey, JSON.stringify(next)); else kv.delete(errorKey); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
   }
 
   function enqueue(fn: () => Promise<void>) {
@@ -299,10 +303,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   /** The newest turn of the history decides whether, and when, vecnet starts another. */
   function observeTurn(turn: RecordValue | undefined) {
     const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
+    const stopped = mapStatus(status) === 'system_error', startedAt = turnTime(turn?.startedAt) ?? -Infinity; lastStart = Math.max(lastStart, startedAt);
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
-    // thread again. Until there is a newer turn, that is an error without a kind.
-    const stopped = mapStatus(status) === 'system_error' || (errorAt !== undefined && !startedAfter(turn, errorAt));
-    if (!shown && !known && !stopped) {
+    // thread again. Until a newer turn has ended well, that is an error without a kind.
+    const over = !stopped && threadError !== undefined && turn?.status === 'completed' &&
+      (threadError.turnId === undefined ? !known && startedAt > threadError.at : turnId !== threadError.turnId);
+    if (shown) noteError();
+    else if (threadError && turn && (stopped || threadError.turnId === undefined) && threadError.turnId !== turnId) noteError({ ...threadError, turnId });
+    if (!shown && (over || (!known && !stopped && !threadError))) {
       const waited = failed !== undefined; forgetFailure(); noteError();
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (waited) arm(0);
@@ -574,8 +582,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
-    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); }
-    if (s === 'system_error' && before !== s) noteError(clock.now());
+    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); lastStart = clock.now(); }
+    // Not before the newest turn began or the time noted already, in case the clock was set back.
+    if (s === 'system_error' && before !== s) noteError({ at: Math.max(clock.now(), lastStart, threadError?.at ?? -Infinity) });
     // An unloaded thread can have had a turn elsewhere.
     if (before !== s && (s === 'system_error' || before === 'not_loaded')) lookForFailure = true;
     if (s === 'not_loaded') {
@@ -820,8 +829,6 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     observeTurn(result.data[0]); readEpoch = epoch; return result.data[0];
   }
   const turnTime = (at: unknown) => dateTime(typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : undefined);
-  /** Without a start time a turn does not count as a newer one. */
-  const startedAfter = (turn: RecordValue | undefined, at: number) => (turnTime(turn?.startedAt) ?? -Infinity) > at;
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
   const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
     if (!running) throw new Error('engine_stopped'); // Do not hold up stop().

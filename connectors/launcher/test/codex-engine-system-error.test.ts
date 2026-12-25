@@ -243,6 +243,11 @@ test('a damaged record or an impossible time does not stop the reports', { skip 
     assert.equal(live.reason, 'system_error', bad); assert.ok(Date.parse(live.retry_at) - h.clock.now() <= minute, bad);
     await h.engine.stop();
   }
+  h.fake.addTurns(threadId, 1);
+  for (const bad of ['{', 'null', '[]', '{"at":1e300}']) {
+    h.fake.setThread({ id: threadId, status: { type: 'idle' } }); // The wake of the round before began a turn.
+    h.kv.set(key.replace('failed_turn', 'thread_error'), bad); await h.restart(); assert.deepEqual(h.engine.liveness(), { live: true }, bad); await h.engine.stop();
+  }
 });
 
 test('an old failure that history still shows during the next turn does not outlive that turn', { skip }, async t => {
@@ -454,6 +459,84 @@ test('a clock that is set back does not make an old good turn the end of a new e
   h.fake.personTurn(threadId); await h.sync(); await idle(h); await h.tick(minute);
   back = 40 * minute; h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); await h.sync(); await queue(h, 'wake_idle');
   for (const ms of [5 * second, minute, hour]) await h.tick(ms); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed());
+});
+
+// Once the thread is idle again, a newer good turn ends an error that no turn shows. The id
+// says which turn is newer. The start time counts only until history is read.
+const skewed = (h: RecoveryHarness) => { const { now } = h.clock, skew = { by: 0 }; h.clock.now = () => now() + skew.by; return skew; };
+async function stops(h: RecoveryHarness) { h.fake.setThread({ id: threadId, status: { type: 'systemError' } }); await h.sync(); }
+async function reload(h: RecoveryHarness) { await unload(h); await h.tick(minute); await idle(h); }
+async function held(h: RecoveryHarness) { for (const ms of [5 * second, minute, hour, 5 * second]) await h.tick(ms); assert.equal(starts(h), 0); assert.deepEqual(h.engine.liveness(), failed()); }
+
+test('a good turn ends an error that was read while the clock was ahead', { skip }, async t => {
+  const h = await harness(t, { status: active }), skew = skewed(h); skew.by = 5 * hour; await h.tick(minute); await stops(h); await h.tick(minute); assert.deepEqual(h.engine.liveness(), failed());
+  await h.engine.stop(); skew.by = 0; h.fake.personTurn(threadId); h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  await h.restart(); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a turn that history shows as failed is all that counts, also when the clock is set back after it', { skip }, async t => {
+  const h = await harness(t, { status: active }), skew = skewed(h); await h.tick(2 * hour); await fail(h, 'cyberPolicy'); await h.tick(second);
+  await h.engine.stop(); skew.by = -10 * minute; h.fake.personTurn(threadId); h.fake.setThread({ id: threadId, status: { type: 'idle' } });
+  await h.restart(); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a turn that a person starts here and stops, while the connector is away, ends a failed turn that history shows', { skip }, async t => {
+  const h = await harness(t, { status: active }); await fail(h, 'cyberPolicy'); await h.tick(minute); assert.deepEqual(h.engine.liveness(), failed('cyberPolicy'));
+  await h.engine.stop(); h.fake.personTurn(threadId); h.fake.interruptTurn(threadId); await h.restart(); await queue(h, 'wake_idle');
+  await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('an interrupted or a missing turn does not end an error that no turn shows, and a good one does', { skip }, async t => {
+  let empty = false;
+  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && empty) result.data = []; } }) });
+  empty = true; await stops(h); await queue(h, 'wake_idle'); await reload(h); await held(h); empty = false; await held(h);
+  h.fake.addTurns(threadId, 1, { status: 'interrupted' }); await held(h); await h.restart(); await held(h);
+  empty = true; await held(h); empty = false; await held(h);
+  h.fake.addTurns(threadId, 1); await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the heartbeat sees the good turn');
+});
+
+for (const seen of ['in history', 'as it ran'] as const) test(`a clock that is set back does not make a good turn newer than an unread error (the turn was seen ${seen})`, { skip }, async t => {
+  let late = false; // The read during the turn still ends at the one before.
+  const h = await harness(t, { wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && late) result.data = [{ ...result.data[0], id: 'before', status: 'completed', startedAt: 1 }]; } }) }), skew = skewed(h);
+  await h.tick(2 * hour);
+  if (seen === 'in history') h.fake.addTurns(threadId, 1); else { h.fake.personTurn(threadId); await h.sync(); late = true; }
+  await reconnect(h); h.engine.setOverLimit(true); await h.sync(); late = false; if (seen === 'as it ran') await idle(h);
+  await h.tick(minute); skew.by = -40 * minute; await stops(h); await reload(h); h.engine.setOverLimit(false); await h.sync(); await queue(h, 'wake_idle'); await held(h);
+  h.fake.addTurns(threadId, 1, { startedAt: 2 }); await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the next good turn ends it, whatever its start time');
+});
+
+test('a turn that runs in another Codex while the thread is idle here ends the error once it has ended well', { skip }, async t => {
+  let runs = false; // Codex calls a turn of another process interrupted while it runs.
+  const h = await harness(t, { status: active, wrap: wrapped({ after: (m, result) => { if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; } }) });
+  await stops(h); await queue(h, 'wake_idle'); await reload(h); runs = true; h.fake.addTurns(threadId, 1); await held(h);
+  runs = false; await h.tick(minute); await h.tick(5 * second); await eventually(() => starts(h) === 1, 'the wake goes out');
+  await idle(h); await h.tick(hour); assert.equal(starts(h), 1); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+test('a turn that was there while Codex said systemError is not newer once the thread is idle', { skip }, async t => {
+  const h = await harness(t, { status: active }); await stops(h); await queue(h, 'wake_idle'); await h.tick(minute);
+  h.fake.addTurns(threadId, 1); await h.tick(minute); await reload(h); await held(h); await h.restart(); await held(h);
+});
+
+for (const read of [true, false]) test(`a turn that was seen before the error is not newer when the connector restarts and cannot read history (it was ${read ? '' : 'not '}read before)`, { skip }, async t => {
+  let broken = false;
+  const h = await harness(t, { status: active, wrap: wrapped({ before: m => { if (m === 'thread/turns/list' && broken) throw new CodexRpcError(-32603, 'internal error'); } }) }), skew = skewed(h);
+  await h.tick(2 * hour); h.fake.personTurn(threadId); await h.sync(); if (!read) { h.engine.setOverLimit(true); await h.sync(); }
+  await stops(h); await h.tick(minute); if (read) { h.fake.addTurns(threadId, 1); await h.tick(minute); } assert.deepEqual(h.engine.liveness(), read ? failed() : { live: false, reason: 'over_limit' });
+  skew.by = -40 * minute; broken = true; await h.relaunch(); await eventually(() => h.engine.state() === 'unreachable');
+  h.fake.setThread({ id: threadId, status: { type: 'idle' } }); broken = false; await h.tick(second); await eventually(() => h.engine.state() === 'ready'); await queue(h, 'wake_idle'); await held(h);
+});
+
+test('reading history again does not write the same error to the ledger again', { skip }, async t => {
+  const h = await harness(t), { set, delete: remove } = h.kv; let writes = 0;
+  h.kv.set = (key, value) => { if (key.startsWith('thread_error:')) writes++; set(key, value); }; h.kv.delete = key => { if (key.startsWith('thread_error:')) writes++; remove(key); };
+  h.fake.addTurns(threadId, 1); await reconnect(h); await reconnect(h); assert.equal(writes, 0, 'there is no error');
+  await stops(h); for (let i = 0; i < 5; i++) await h.tick(minute); await reconnect(h); assert.deepEqual(h.engine.liveness(), failed()); assert.equal(writes, 2, 'the error, and then the newest turn');
+});
+
+test('a turn without a start time is not newer than an unread error', { skip }, async t => {
+  const h = await harness(t, { status: active }); h.engine.setOverLimit(true); await h.sync(); await stops(h); await reload(h);
+  h.fake.addTurns(threadId, 1, { startedAt: undefined }); h.engine.setOverLimit(false); await h.sync(); await queue(h, 'wake_idle'); await held(h);
 });
 
 // A message that Codex has recorded in a turn is settled, also when that turn fails.
