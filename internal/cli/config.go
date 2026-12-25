@@ -414,8 +414,11 @@ func saveConfigDurableIf(path string, c Config, check func(rewrite func(Config) 
 	if err = platform.ReplaceIf(tmp, path, enrolSaveLimit, recheck); err != nil {
 		return err
 	}
-	return platform.SyncDir(dir)
+	return syncDir(dir)
 }
+
+// syncDir makes the save of an enrolment durable. Tests replace it.
+var syncDir = platform.SyncDir
 
 // writeConfigTo writes c to f durably and closes it.
 func writeConfigTo(f *os.File, c Config) error {
@@ -443,15 +446,16 @@ var writeSynced = func(f *os.File, raw []byte) error {
 const enrolProfileRoom = 4 << 10
 
 // reserveForEnrol takes the disk space that c, the config at path, needs with one
-// more profile. An invitation is redeemed only while it is held, and release gives
-// it to the save.
-func reserveForEnrol(path string, c Config) (release func(), err error) {
+// more profile, and that saveEnrolled needs to keep the bytes seen, from which c was
+// made. An invitation is redeemed only while it is held, and release gives it to the
+// save.
+func reserveForEnrol(path string, seen []byte, c Config) (release func(), err error) {
 	raw, err := encodeConfig(c)
 	if err != nil {
 		return nil, err
 	}
 	// A file system that compresses would store zeros without using the space.
-	space := make([]byte, len(raw)+enrolProfileRoom)
+	space := make([]byte, len(seen)+len(raw)+enrolProfileRoom)
 	if _, err := rand.Read(space); err != nil {
 		return nil, err
 	}
@@ -525,24 +529,29 @@ func writeNewFile(f *os.File, raw []byte) error {
 // had again. A version that is no TOML, or that has a new secret in that profile, is
 // kept in the file aside. An empty file is one that a program began to save, and
 // counts like a missing one. A program that is still writing can be met later than
-// that: when that version lacks a secret that seen had, seen is kept in the file
-// before, unless backup already has it.
-func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, backup string) (aside, before string, err error) {
+// that: when that version lacks a secret that seen had in another profile, seen is
+// kept in the file before, which is backup if that has it already. A secret that is
+// new in the part still to be written cannot be missed, and is lost. The files left
+// were needed for a while and could not be deleted.
+func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, backup string) (aside, before string, left []string, err error) {
 	first, known := seen, c.Profiles[name].Secret
 	var had []string
-	for _, old := range c.Profiles {
-		if old.Secret != "" {
+	for other, old := range c.Profiles {
+		if other != name && old.Secret != "" {
 			had = append(had, old.Secret)
 		}
 	}
 	c.Profiles[name] = p
 	drop := func() {
-		for _, kept := range []*string{&aside, &before} {
-			if *kept != "" {
-				os.Remove(*kept)
-				*kept = ""
+		for _, file := range []string{aside, before} {
+			if file == "" || file == backup {
+				continue
+			}
+			if e := os.Remove(file); e != nil && !errors.Is(e, fs.ErrNotExist) {
+				left = append(left, file)
 			}
 		}
+		aside, before = "", ""
 	}
 	next, made := c, true // what is to be saved, and that it was made from seen
 	err = saveConfigDurableIf(path, c, func(rewrite func(Config) error) error {
@@ -566,9 +575,11 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, ba
 			if next.Profiles == nil {
 				next = c
 			}
-			if backup == "" && lacksSecret(next, had) {
-				if before, err = keepAside(path, ".before-*", first); err != nil {
-					return err
+			if lacksSecret(next, had) {
+				if before = backup; backup == "" {
+					if before, err = keepAside(path, ".before-*", first); err != nil {
+						return err
+					}
 				}
 			}
 			next.Profiles[name] = p
@@ -582,9 +593,12 @@ func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, ba
 		return platform.ErrChanging // the file can have changed during the rewrite
 	})
 	if err != nil {
-		drop() // that version is still in its place
+		// The save can fail after the file was replaced, and then they are needed.
+		if now, e := loadConfig(path); e == nil && now.Profiles[name].Secret != p.Secret {
+			drop()
+		}
 	}
-	return aside, before, err
+	return aside, before, left, err
 }
 
 // lacksSecret reports that no profile of c has one of the secrets.

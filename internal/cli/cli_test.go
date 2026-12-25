@@ -1170,7 +1170,8 @@ func TestPeerScopeKeepsListsWithoutClear(t *testing.T) {
 		{"--deny", ""},
 		{"--allow", env.OperatorPeer, "--deny", ""},
 		{"--deny", other, "--deny", ""}, // --deny "$A" --deny "$B" without B
-		{"--deny", other + ","},         // --deny "$A,$B" without B
+		{"--deny", "", "--deny", other},
+		{"--deny", other + ","}, // --deny "$A,$B" without B
 		{"--allow", " ," + env.OperatorPeer},
 		{"--clear", "--allow", env.OperatorPeer},
 		{"--clear", "--deny="},

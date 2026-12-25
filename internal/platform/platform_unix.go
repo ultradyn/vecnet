@@ -91,16 +91,17 @@ func Replace(old, new string) error { return os.Rename(old, new) }
 
 // ReplaceIf is Replace with a check, for a file that other programs write too. It
 // runs right before the rename, and its error keeps new as it is. While it returns
-// ErrChanging it is asked again, up to limit. Nothing else is waited for: here an
-// open file does not stop a rename over it.
+// ErrChanging it is asked again, up to limit, but at least once more: one slow answer
+// is no file that keeps changing. Nothing else is waited for: here an open file does
+// not stop a rename over it.
 func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	end := time.Now().Add(limit)
-	for check != nil {
+	for asked := 1; check != nil; asked++ {
 		e := check()
 		if e == nil {
 			break
 		}
-		if !errors.Is(e, ErrChanging) || !time.Now().Before(end) {
+		if !errors.Is(e, ErrChanging) || limit <= 0 || asked > 1 && !time.Now().Before(end) {
 			return e
 		}
 		time.Sleep(5 * time.Millisecond)

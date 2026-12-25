@@ -117,5 +117,19 @@ func TestReplaceIfLimitCountsTheCheck(t *testing.T) {
 		if took := time.Since(start); !errors.Is(err, ErrChanging) || took < 100*time.Millisecond || took > 150*time.Millisecond {
 			t.Fatalf("gave up after %v: %v", took, err)
 		}
+		// One slow answer is no file that keeps changing.
+		if err := os.WriteFile(filepath.Join(dir, "next"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		asked := 0
+		if err := ReplaceIf(filepath.Join(dir, "next"), filepath.Join(dir, "target"), 100*time.Millisecond, func() error {
+			if asked++; asked > 1 {
+				return nil
+			}
+			time.Sleep(200 * time.Millisecond)
+			return ErrChanging
+		}); err != nil {
+			t.Fatalf("asked %d times: %v", asked, err)
+		}
 	})
 }

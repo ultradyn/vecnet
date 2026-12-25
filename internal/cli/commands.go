@@ -865,7 +865,7 @@ func (a *app) cmdEnrol(args []string) error {
 		}
 	}
 	// The last step before the request: the backup and the intents use space too.
-	release, err := reserveForEnrol(path, cfg)
+	release, err := reserveForEnrol(path, raw, cfg)
 	if err != nil {
 		cancelSetup()
 		return enrolUnwritable(err)
@@ -917,7 +917,7 @@ func (a *app) cmdEnrol(args []string) error {
 		enrolled.EnrollmentCaller = out.PeerID
 	}
 	release()
-	aside, before, err := saveEnrolled(path, raw, cfg, name, enrolled, backup)
+	aside, before, left, err := saveEnrolled(path, raw, cfg, name, enrolled, backup)
 	keep = err == nil
 	if err != nil {
 		// The save can fail after the file was replaced.
@@ -931,7 +931,16 @@ func (a *app) cmdEnrol(args []string) error {
 		}
 		a.warn("profile %s held %s until this enrol; the config from before is kept as %s, which holds a live credential: delete it when you no longer need it", name, whose, backup)
 	}
+	if before != "" {
+		a.warn("another program saved %s while enrol ran, without a credential that it had before; the config from before is kept as %s, which holds live credentials: delete it when you no longer need it", path, before)
+	}
+	for _, file := range left {
+		a.warn("%s holds live credentials and could not be deleted: delete it", file)
+	}
 	if err != nil {
+		if aside != "" {
+			a.warn("another program saved %s while enrol ran; that version is kept as %s, which holds live credentials", path, aside)
+		}
 		// The secret was issued once and is never printed (PROTOCOL §12, §14
 		// inv. 6): name the peer and how to get a fresh credential instead.
 		fmt.Fprintf(a.stderr, "vecnet: could not durably save %s; %s is enrolled but its secret is not shown. Check the config path; if credentials are unavailable, ask the operator to rotate the secret (vecnet peer rotate %s) and save the new one with --profile %s\n", path, out.PeerID, out.PeerID, name)
@@ -943,9 +952,6 @@ func (a *app) cmdEnrol(args []string) error {
 		} else {
 			a.warn("another program saved %s while enrol ran, and that version cannot be read as TOML; it is kept as %s and is not in effect", path, aside)
 		}
-	}
-	if before != "" {
-		a.warn("another program saved %s while enrol ran, without a credential that it had before; the config from before is kept as %s, which holds live credentials: delete it when you no longer need it", path, before)
 	}
 	// The one-use invitation is safely persisted. Setup may authenticate/read
 	// this config, so release its lock before reconciliation.

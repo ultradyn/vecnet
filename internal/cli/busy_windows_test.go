@@ -348,7 +348,7 @@ func TestEnrolMeetsHalfSavedConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		aside, _, err = saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"}, "")
+		aside, _, _, err = saveEnrolled(path, []byte(other), cfg, "p", Profile{Hub: "http://hub", Secret: "vn_issued_once"}, "")
 		return aside, err
 	}
 	onRewrite := func(t *testing.T, fn func()) {

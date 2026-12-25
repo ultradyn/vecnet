@@ -409,6 +409,52 @@ func TestProfileFollowLosesRace(t *testing.T) {
 	h.followed(t)
 }
 
+// Only the same move is one that `profile follow` need not make any more.
+func TestProfileFollowRefusesAnotherChange(t *testing.T) {
+	setProfile := func(t *testing.T, h *movingHubs, fn func(*Profile)) {
+		cfg, err := loadConfig(h.path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		p := cfg.Profiles["p"]
+		fn(&p)
+		cfg.Profiles["p"] = p
+		if err := saveConfig(h.path, cfg); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, change := range map[string]func(*testing.T, *movingHubs){
+		"another credential":  func(t *testing.T, h *movingHubs) { setProfile(t, h, func(p *Profile) { p.Secret = "another" }) },
+		"back at the old hub": func(t *testing.T, h *movingHubs) { setProfile(t, h, func(p *Profile) { p.Hub = h.from }) },
+		"another notice": func(t *testing.T, h *movingHubs) {
+			records, err := readPins(h.pins(t))
+			if err != nil || records["p"].LastMove == nil {
+				t.Errorf("no record of the move: %v", err)
+				return
+			}
+			records["p"].LastMove.NoticeID = "another"
+			if err := writePins(h.pins(t), records); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMovingHubs(t)
+			var raced atomic.Bool
+			h.verify = func(first bool) {
+				if !first && raced.CompareAndSwap(false, true) {
+					h.follow(t)
+					change(t, h)
+				}
+			}
+			if code, _, errs := pinRun(h.env, "profile", "follow"); code != 1 || errs == "" || !raced.Load() {
+				t.Fatalf("exit %d, raced %v: %s", code, raced.Load(), errs)
+			}
+		})
+	}
+}
+
 // editWhileFollowing changes the config after every follow that started has read
 // it: the first one has the pins lock and waits for the config.
 func (h *movingHubs) editWhileFollowing(t *testing.T, start func(), edit func(Config)) {

@@ -191,6 +191,147 @@ func TestEnrolKeepsCredentialsOfHalfWrittenConfig(t *testing.T) {
 	}
 }
 
+// meetEdits enrols profile while another program saves the config: edits[0] during
+// the request, and each further one after enrol has made its text anew. It returns
+// the files that enrol leaves beside the config.
+func meetEdits(t *testing.T, config, profile string, edits ...string) (path string, code int, errs string, kept []string) {
+	t.Helper()
+	path, env := pinTestEnv(t, config)
+	put := func() {
+		if len(edits) > 0 {
+			if err := cliFixtureWriteFile(path, []byte(edits[0]), 0600); err != nil {
+				t.Error(err)
+			}
+			edits = edits[1:]
+		}
+	}
+	rewritten := enrolRewritten
+	t.Cleanup(func() { enrolRewritten = rewritten })
+	enrolRewritten = func() { put(); rewritten() }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		put()
+		fmt.Fprint(w, `{"peer_id":"peer_00000000000000000000000001","secret":"vn_peer_DO_NOT_PRINT_1","name":"x"}`)
+	}))
+	t.Cleanup(srv.Close)
+	code, out, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", profile)
+	if strings.Contains(out+errs, "DO_NOT_PRINT") {
+		t.Errorf("a secret is printed: %q %q", out, errs)
+	}
+	files, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if !strings.HasPrefix(file.Name(), filepath.Base(path)+".") || strings.HasSuffix(file.Name(), ".lock") {
+			continue
+		}
+		if info, err := file.Info(); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+			t.Errorf("%s has mode %v: %v", file.Name(), info.Mode(), err)
+		}
+		kept = append(kept, filepath.Join(filepath.Dir(path), file.Name()))
+	}
+	return path, code, errs, kept
+}
+
+// savedProfile is one profile of a config, with a secret unless that is empty.
+func savedProfile(name, secret string) string {
+	text := "[profiles." + name + "]\nhub = \"http://hub\"\n"
+	if secret != "" {
+		text += "secret = \"vn_peer_DO_NOT_PRINT_" + secret + "\"\n"
+	}
+	return text
+}
+
+func TestEnrolKeepsOnlyFilesThatAreNeeded(t *testing.T) {
+	a, b := savedProfile("a", "a"), savedProfile("b", "b")
+	for name, tc := range map[string]struct {
+		config string
+		edits  []string
+	}{
+		"half-written, then complete":        {a + b, []string{a, a + b}},
+		"another credential, then the known": {a + b, []string{a + b + savedProfile("p", "other"), a + b}},
+		"a profile without a secret goes":    {a + savedProfile("n", ""), []string{a}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, code, errs, kept := meetEdits(t, tc.config, "p", tc.edits...)
+			cfg, err := loadConfig(path)
+			if code != 0 || errs != "" || err != nil || cfg.Profiles["p"].Secret != "vn_peer_DO_NOT_PRINT_1" || len(kept) != 0 {
+				t.Fatalf("exit %d, kept %v, stderr %q: %v", code, kept, errs, err)
+			}
+		})
+	}
+}
+
+// The file made for the replaced credential is then the only copy of another one.
+func TestEnrolNamesBackupWithAnotherCredential(t *testing.T) {
+	a, b, p := savedProfile("a", "a"), savedProfile("b", "b"), savedProfile("p", "old")
+	for name, tc := range map[string]struct {
+		edit string
+		says bool
+	}{"b is missing": {a + p, true}, "p is missing": {a + b, false}} {
+		t.Run(name, func(t *testing.T) {
+			_, code, errs, kept := meetEdits(t, a+b+p, "p", tc.edit)
+			if code != 0 || len(kept) != 1 || string(pinRead(t, kept[0])) != a+b+p {
+				t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
+			}
+			if said := strings.Contains(errs, "without a credential that it had before"); said != tc.says || strings.Count(errs, kept[0]) != map[bool]int{true: 2, false: 1}[tc.says] {
+				t.Errorf("stderr %q", errs)
+			}
+		})
+	}
+}
+
+// The save can fail before the config is replaced and after it. Only in the first
+// case is a file with the credentials from before of no use.
+func TestEnrolKeepsFilesOfFailedSave(t *testing.T) {
+	a, b := savedProfile("a", "a"), savedProfile("b", "b")
+	t.Run("after the replacement", func(t *testing.T) {
+		sync := syncDir
+		t.Cleanup(func() { syncDir = sync })
+		syncDir = func(*os.File) error { return syscall.EIO }
+		path, code, errs, kept := meetEdits(t, a+b, "p", a+savedProfile("p", "other"))
+		if cfg, err := loadConfig(path); code != 1 || err != nil || cfg.Profiles["p"].Secret != "vn_peer_DO_NOT_PRINT_1" || len(kept) != 2 {
+			t.Fatalf("exit %d, kept %v, stderr %q: %v", code, kept, errs, err)
+		}
+		for _, file := range kept {
+			if !strings.Contains(errs, file) {
+				t.Errorf("%s is not named: %q", file, errs)
+			}
+		}
+	})
+	t.Run("before it", func(t *testing.T) {
+		write := writeSynced
+		t.Cleanup(func() { writeSynced = write })
+		writeSynced = func(f *os.File, raw []byte) error {
+			if bytes.Contains(raw, []byte("PRINT_1")) && !bytes.Contains(raw, []byte("profiles.b")) {
+				f.Close()
+				return syscall.EIO
+			}
+			return write(f, raw)
+		}
+		path, code, errs, kept := meetEdits(t, a+b, "p", a)
+		if code != 1 || string(pinRead(t, path)) != a || len(kept) != 0 {
+			t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
+		}
+	})
+	t.Run("in a directory that is read-only by then", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("no directory permission keeps this user from deleting the file")
+		}
+		rewritten := enrolRewritten
+		t.Cleanup(func() { enrolRewritten = rewritten })
+		var dir string
+		enrolRewritten = func() { readOnlyDir(t, dir) }
+		write := writeSynced
+		t.Cleanup(func() { writeSynced = write })
+		writeSynced = func(f *os.File, raw []byte) error { dir = filepath.Dir(f.Name()); return write(f, raw) }
+		_, code, errs, kept := meetEdits(t, a+b, "p", a)
+		if code != 1 || len(kept) != 1 || !strings.Contains(errs, kept[0]) {
+			t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
+		}
+	})
+}
+
 // The hub issued the old secret once, so enrolling over its profile keeps it.
 func TestEnrolKeepsReplacedCredential(t *testing.T) {
 	// Two enrolments in one second must not share a backup.
@@ -354,7 +495,8 @@ func fullDisk(t *testing.T, path string, size int) {
 func TestEnrolReservesSpaceBeforeRedeeming(t *testing.T) {
 	const full = "no space left on device"
 	other := strings.ReplaceAll(enrolOldProfile, "profiles.p", "profiles.other")
-	// What the reserve takes. The save fits only once that is given back.
+	// What the reserve takes. The save, and the config from before beside it, fit
+	// only once that is given back.
 	reserve := func(config string) int {
 		cfg, err := parseConfig("", []byte(config))
 		if err != nil {
@@ -364,7 +506,7 @@ func TestEnrolReservesSpaceBeforeRedeeming(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return len(raw) + enrolProfileRoom
+		return len(config) + len(raw) + enrolProfileRoom
 	}
 	for name, tc := range map[string]struct {
 		config string
@@ -405,6 +547,45 @@ func TestEnrolReservesSpaceBeforeRedeeming(t *testing.T) {
 			cfg, err := loadConfig(path)
 			if code != 0 || err != nil || cfg.Profiles["p"].Secret != "vn_peer_DO_NOT_PRINT_1" {
 				t.Fatalf("exit %d, stderr %q: %v", code, errs, err)
+			}
+		})
+	}
+}
+
+// What an enrolment can need is all in its reserve, the config from before as well.
+func TestEnrolReservesSpaceForConfigFromBefore(t *testing.T) {
+	var all string
+	for i := range 120 {
+		all += savedProfile(fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i))
+	}
+	half := all[:strings.LastIndex(all, "[profiles.")]
+	cfg, err := parseConfig("", []byte(all))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := encodeConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		free int
+		code int
+	}{"no room for it": {len(raw) + enrolProfileRoom, 1}, "room for both": {len(all) + len(raw) + enrolProfileRoom, 0}} {
+		t.Run(name, func(t *testing.T) {
+			path, env := pinTestEnv(t, all)
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if err := cliFixtureWriteFile(path, []byte(half), 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"peer_id":"peer_00000000000000000000000001","secret":"vn_peer_DO_NOT_PRINT_1","name":"x"}`)
+			}))
+			t.Cleanup(srv.Close)
+			fullDisk(t, path, len(all)+tc.free)
+			code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
+			if code != tc.code || int(requests.Load()) != 1-tc.code {
+				t.Fatalf("exit %d, %d requests, stderr %q", code, requests.Load(), errs)
 			}
 		})
 	}
