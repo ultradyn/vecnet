@@ -198,6 +198,39 @@ func recordWatch(t *testing.T, state hookState) (*watcher, *hookWatchOutput, *ho
 		forMonitor: true, identityOff: true, autoAck: true, seen: newDedupe(dedupeWindow), shown: &stateFile{path}, identity: &id}, out, errs
 }
 
+// The attempt after a stop counts when it succeeds: the watch has handled the
+// line, although its context is over.
+func TestStoppedWatchCountsItsLastRecord(t *testing.T) {
+	w, out, errs := recordWatch(t, hookState{})
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	w.a.ctx = ctx
+	limits := onReplaceState(t, func(attempt int, _ time.Duration, check func() error) error {
+		switch attempt {
+		case 1:
+			return errStateBusy
+		case 2:
+			stop()
+			return check()
+		}
+		return nil
+	})
+	ev := hookEvent(1, "live delivery")
+	raw, _ := json.Marshal(ev)
+	if err := w.handle("delivery", string(raw), false); err != nil || len(limits()) != 3 {
+		t.Fatalf("after %d attempts: %v", len(limits()), err)
+	}
+	if _, seen := w.seen.set["dly_1"]; !seen || w.pendingAck != ev.Cursor {
+		t.Fatalf("seen = %t, acknowledgement up to %q", seen, w.pendingAck)
+	}
+	if s := readHookState(t, w.shown.path); !slices.Contains(s.Displayed, "dly_1") {
+		t.Fatalf("displayed = %q", s.Displayed)
+	}
+	if thread, _ := w.ch.threadOf("msg_1"); thread != "thr_X" || strings.Count(out.String(), "live delivery") != 1 || errs.String() != "" {
+		t.Fatalf("thread %q, stdout %q, stderr %q", thread, out.String(), errs.String())
+	}
+}
+
 // A reader can answer a line as soon as it is out, so its id is cached by then.
 func TestWatchCachesLiveMessageBeforeItsLine(t *testing.T) {
 	w, _, errs := recordWatch(t, hookState{})
