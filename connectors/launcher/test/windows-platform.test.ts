@@ -54,14 +54,20 @@ function onCleanup(t: CleanupContext, what: string, close: Cleanup): void {
   stack.push({ what, close });
 }
 /** Stop the children that still run and join every one, also after the system
- * refuses a kill. Then report the first refusal. */
+ * refuses a kill. Then report the first refusal. A child that a refused kill
+ * left alive never closes, so the join has a limit. */
 async function stopChildren(children: childProcess.ChildProcess[], closed: Promise<unknown>[],
-  stop: (child: childProcess.ChildProcess) => void = child => { child.kill(); }): Promise<void> {
+  stop: (child: childProcess.ChildProcess) => void = child => { child.kill(); }, limit = 10_000): Promise<void> {
   const errors: unknown[] = [];
   for (const child of children) if (child.exitCode === null && child.signalCode === null) {
     try { stop(child); } catch (error) { errors.push(error); }
   }
-  for (const result of await Promise.allSettled(closed)) if (result.status === 'rejected') errors.push(result.reason);
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>(resolve => { timer = setTimeout(resolve, limit, undefined); });
+  const results = await Promise.race([Promise.allSettled(closed), late]);
+  clearTimeout(timer);
+  for (const result of results ?? []) if (result.status === 'rejected') errors.push(result.reason);
+  if (!results) errors.push(new Error(`children still open after ${limit} ms: ${children.filter(child => child.exitCode === null && child.signalCode === null).map(child => child.pid).join(', ') || 'none running'}`));
   if (errors.length) throw errors[0];
 }
 function sandbox(t: CleanupContext) {
@@ -247,6 +253,17 @@ test(`a refused kill still stops and joins the other children, ${listener ? 'wit
   assert.deepEqual(children.map(child => child.exitCode !== null || child.signalCode !== null), [true, true, true]);
 });
 }
+
+test('a child that a refused kill leaves alive does not hold the cleanup', { timeout: 20_000 }, async t => {
+  const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const kill = child.kill.bind(child), closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  t.after(async () => { kill('SIGKILL'); await closed; });
+  await once(child, 'spawn');
+  const refusal = Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+  await assert.rejects(stopChildren([child], [closed], () => { throw refusal; }, 200), refusal);
+  await assert.rejects(stopChildren([child], [closed], () => {}, 200), new RegExp(`^Error: children still open after 200 ms: ${child.pid}$`));
+  assert.equal(child.exitCode ?? child.signalCode, null);
+});
 
 test('owned fixture cleanup reverses acquisition and still drains after a failure', async () => {
   const after: (() => void | Promise<void>)[] = [], order: string[] = [];

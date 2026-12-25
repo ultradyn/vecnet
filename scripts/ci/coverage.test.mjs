@@ -13,7 +13,7 @@ const exceptions = {
   'scripts/bb/remote.test.sh': 'reads the limits of a real systemd user scope, and a hosted runner promises no user manager',
   'scripts/ci/_owned-windows/main_windows_test.go': 'builds only on Windows, and the extended checks run on Linux',
 };
-const isTest = file => /(?:\.test\.\w+|\.Tests\.ps1|_test\.(?:go|py)|(?:^|\/)test_[^/]+\.py)$/.test(file);
+const isTest = file => /(?:\.(?:test|spec)\.\w+|\.Tests\.ps1|_test\.(?:go|py)|[-_](?:test|spec)\.(?:sh|[cm]?[jt]s)|(?:^|\/)test_[^/]+\.py|(?:^|\/)test[-_][^/]+\.(?:sh|[cm]?[jt]s))$/.test(file);
 
 /** The words of every command a workflow runs, so that a path in a comment, a
  * step name or a paths filter does not count. */
@@ -47,6 +47,8 @@ test('every test file under scripts/ is run by a workflow or excepted with a rea
 
 test('only a command counts as running a test file', () => {
   const files = ['scripts/a.test.mjs', 'scripts/test_b.py', 'scripts/c.test.sh', 'scripts/a.mjs', 'scripts/latest_d.py'];
+  for (const file of ['a.test.mjs', 'a.spec.ts', 'a-test.sh', 'a_spec.cjs', 'test-a.sh', 'test_a.mjs', 'test_a.py', 'a_test.py', 'a_test.go', 'a.Tests.ps1']) assert.ok(isTest('scripts/' + file), file);
+  for (const file of ['a.mjs', 'latest-a.sh', 'contest.sh', 'latest_a.py', 'test-a.json', 'test/a.mjs', 'tests.sh']) assert.ok(!isTest('scripts/' + file), file);
   const step = run => `on:\n  push:\n    paths: [scripts/c.test.sh]\njobs:\n  x:\n    steps:\n      - name: scripts/c.test.sh\n        ${run}\n      - uses: scripts/c.test.sh\n`;
   assert.deepEqual(missing(files, [step('run: node --test scripts/a.test.mjs')], {}).unrun, ['scripts/test_b.py', 'scripts/c.test.sh']);
   assert.deepEqual(missing(files, [step('run: |\n          node --test \\\n            scripts/a.test.mjs\n\n          python3 -m unittest scripts/test_b.py')], {}).unrun, ['scripts/c.test.sh']);

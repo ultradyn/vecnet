@@ -10,6 +10,6 @@ test('no test file sets a global while it loads', () => {
   const files = readdirSync(here).filter(name => name.endsWith('.mjs'));
   assert.ok(files.length > 50);
   const found = files.flatMap(name => readFileSync(new URL(name, here), 'utf8').split('\n')
-    .flatMap((line, i) => /^(?:globalThis[.[][^=]*=[^=]|Object\.(?:assign|definePropert(?:y|ies))\(globalThis\b)/.test(line) ? [`${name}:${i + 1}: ${line}`] : []));
+    .flatMap((line, i) => /^(?:global(?:This)?[.[][^=]*=[^=]|Object\.(?:assign|definePropert(?:y|ies))\(global(?:This)?\b)/.test(line) ? [`${name}:${i + 1}: ${line}`] : []));
   assert.deepEqual(found, [], 'set it inside the test and restore it there');
 });

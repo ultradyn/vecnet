@@ -193,7 +193,9 @@ ln-test *ARGS: build
     files=({{ARGS}})
     [ ${#files[@]} -gt 0 ] || files=(connectors/hub-client/test/*.test.ts connectors/launcher/test/*.test.ts connectors/launcher/test/backends/*.test.ts)
     # Without VECNET_BIN the tests run whichever vecnet is on PATH.
-    VECNET_BIN={{quote(justfile_directory() / "bin/vecnet")}} build2 node --disable-warning=ExperimentalWarning --test --test-concurrency=2 "${files[@]}"
+    bin={{quote(justfile_directory() / "bin/vecnet")}}
+    [ "${VECNET_BIN:-$bin}" = "$bin" ] || echo "ln-test: ignoring VECNET_BIN=$VECNET_BIN; testing $bin" >&2
+    VECNET_BIN="$bin" build2 node --disable-warning=ExperimentalWarning --test --test-concurrency=2 "${files[@]}"
 
 ln-check: ln-typecheck ln-test
 

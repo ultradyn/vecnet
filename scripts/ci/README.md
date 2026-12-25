@@ -429,17 +429,25 @@ The `scripts` job runs for every pull request and every push to master, on Linux
 the connector type check and every test file under `scripts/` that no other workflow
 runs. `coverage.test.mjs` fails when a test file under `scripts/` is in no workflow.
 Name a new file in a workflow, or add it to the exceptions in that test with a
-reason. Its other tests keep the workflow read-only: no secret, no cache, actions
-pinned to a commit.
+reason. A file counts as run when any `run:` command names it, whatever the `if:`
+of that step or job says. The other tests there keep the workflow read-only: no
+secret, no cache, actions pinned to a commit.
 
-A hosted runner has no `just` and no `tmux`, so the job installs both, and the
-Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2` only
-runs the command: the runner is the limit there.
+A hosted runner has no `just`, `tmux` or `bubblewrap`, so the job installs them, and
+the Playwright of `scripts/bb/playwright` with its headless Chromium. Its `build2`
+only runs the command: the runner is the limit there. A test that needs a sandbox
+skips itself when the runner's kernel refuses the namespaces, so read the skipped
+tests in the log before you take them as passed. The job holds one runner beside
+Release; in a simulation that made Release 0 to 4 s longer.
 
 The `race` job runs the Go race detector once a day and when started by hand, never
 for a pull request or a push, because it would hold runners that Release needs. A
 scheduled run tests master, so a data race is found up to a day after its merge. To
-check a branch first, start the workflow by hand on it. It covers `hub`, `cli`,
+check a branch first, start the workflow by hand on it, but not while a Release run
+is going: its three runners made Release 24 to 31 s longer in a simulation. When the
+job fails, look for `WARNING: DATA RACE` in the log. Without it, the likely cause is a
+test that is too slow under the detector: run it again, and treat a second failure
+as a bug. It covers `hub`, `cli`,
 `store`, `oauth`, `httpapi`, `mcpserver` and `blob` under `internal/`: the packages
 with the most shared state, and those that serve requests. Every other package is
 left out to save time, among them `tui`, `push`, `events`, `opview` and

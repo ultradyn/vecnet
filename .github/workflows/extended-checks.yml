@@ -45,7 +45,7 @@ jobs:
           node scripts/ci/toolchain.mjs download
           node scripts/ci/toolchain.mjs extract
       # The runner is the limit here, so build2 only has to run its command.
-      - name: Install just, tmux and a build2 without caps
+      - name: Install just, tmux, bubblewrap and a build2 without caps
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/just.tar.gz" https://github.com/casey/just/releases/download/1.45.0/just-1.45.0-x86_64-unknown-linux-musl.tar.gz
@@ -55,7 +55,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/build2"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends tmux
+          sudo apt-get install --yes --no-install-recommends bubblewrap tmux
       - name: Install the pinned Playwright and its headless Chromium
         run: |
           mkdir -p "$RUNNER_TEMP/playwright"
