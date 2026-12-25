@@ -447,7 +447,7 @@ const enrolProfileRoom = 4 << 10
 
 // reserveForEnrol takes the disk space that c, the config at path, needs with one
 // more profile, and that saveEnrolled needs to keep the bytes seen, from which c was
-// made. An invitation is redeemed only while it is held, and release gives it to the
+// made; an edit that it must keep as well has no room here. An invitation is redeemed only while it is held, and release gives it to the
 // save.
 func reserveForEnrol(path string, seen []byte, c Config) (release func(), err error) {
 	raw, err := encodeConfig(c)
@@ -531,8 +531,9 @@ func writeNewFile(f *os.File, raw []byte) error {
 // counts like a missing one. A program that is still writing can be met later than
 // that: when that version lacks a secret that seen had in another profile, seen is
 // kept in the file before, which is backup if that has it already. A secret that is
-// new in the part still to be written cannot be missed, and is lost. The files left
-// were needed for a while and could not be deleted.
+// new in the part still to be written cannot be missed, and is lost. So is one that
+// only aside had, when the version met next is half-written. The files left were
+// needed for a while and could not be deleted.
 func saveEnrolled(path string, seen []byte, c Config, name string, p Profile, backup string) (aside, before string, left []string, err error) {
 	first, known := seen, c.Profiles[name].Secret
 	var had []string

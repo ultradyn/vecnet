@@ -935,7 +935,7 @@ func (a *app) cmdEnrol(args []string) error {
 		a.warn("another program saved %s while enrol ran, without a credential that it had before; the config from before is kept as %s, which holds live credentials: delete it when you no longer need it", path, before)
 	}
 	for _, file := range left {
-		a.warn("%s holds live credentials and could not be deleted: delete it", file)
+		a.warn("%s holds live credentials and could not be deleted: compare it with %s, and delete it when it has none that the config lacks", file, path)
 	}
 	if err != nil {
 		if aside != "" {

@@ -197,6 +197,10 @@ func TestEnrolKeepsCredentialsOfHalfWrittenConfig(t *testing.T) {
 func meetEdits(t *testing.T, config, profile string, edits ...string) (path string, code int, errs string, kept []string) {
 	t.Helper()
 	path, env := pinTestEnv(t, config)
+	path, err := canonicalLocalSetupPath(path) // as enrol prints it
+	if err != nil {
+		t.Fatal(err)
+	}
 	put := func() {
 		if len(edits) > 0 {
 			if err := cliFixtureWriteFile(path, []byte(edits[0]), 0600); err != nil {
@@ -266,11 +270,15 @@ func TestEnrolKeepsOnlyFilesThatAreNeeded(t *testing.T) {
 func TestEnrolNamesBackupWithAnotherCredential(t *testing.T) {
 	a, b, p := savedProfile("a", "a"), savedProfile("b", "b"), savedProfile("p", "old")
 	for name, tc := range map[string]struct {
-		edit string
-		says bool
-	}{"b is missing": {a + p, true}, "p is missing": {a + b, false}} {
+		edits []string
+		says  bool
+	}{
+		"b is missing":                {[]string{a + p}, true},
+		"p is missing":                {[]string{a + b}, false},
+		"half-written, then complete": {[]string{a, a + b + p}, false},
+	} {
 		t.Run(name, func(t *testing.T) {
-			_, code, errs, kept := meetEdits(t, a+b+p, "p", tc.edit)
+			_, code, errs, kept := meetEdits(t, a+b+p, "p", tc.edits...)
 			if code != 0 || len(kept) != 1 || string(pinRead(t, kept[0])) != a+b+p {
 				t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
 			}
@@ -297,6 +305,17 @@ func TestEnrolKeepsFilesOfFailedSave(t *testing.T) {
 			if !strings.Contains(errs, file) {
 				t.Errorf("%s is not named: %q", file, errs)
 			}
+		}
+	})
+	t.Run("after it, and the config cannot be read", func(t *testing.T) {
+		sync := syncDir
+		t.Cleanup(func() { syncDir = sync })
+		syncDir = func(dir *os.File) error {
+			return errors.Join(syscall.EIO, os.WriteFile(filepath.Join(dir.Name(), "config.toml"), []byte("[half"), 0600))
+		}
+		_, code, errs, kept := meetEdits(t, a+b, "p", a)
+		if code != 1 || len(kept) != 1 || string(pinRead(t, kept[0])) != a+b || !strings.Contains(errs, kept[0]) {
+			t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
 		}
 	})
 	t.Run("before it", func(t *testing.T) {
@@ -326,10 +345,34 @@ func TestEnrolKeepsFilesOfFailedSave(t *testing.T) {
 		t.Cleanup(func() { writeSynced = write })
 		writeSynced = func(f *os.File, raw []byte) error { dir = filepath.Dir(f.Name()); return write(f, raw) }
 		_, code, errs, kept := meetEdits(t, a+b, "p", a)
-		if code != 1 || len(kept) != 1 || !strings.Contains(errs, kept[0]) {
+		// It can be the only copy of a credential, so nobody is told to delete it unread.
+		if code != 1 || len(kept) != 1 || !strings.Contains(errs, kept[0]+" holds live credentials and could not be deleted: compare it with ") {
 			t.Fatalf("exit %d, kept %v, stderr %q", code, kept, errs)
 		}
 	})
+}
+
+// A file that somebody else has deleted is not one that enrol could not delete.
+func TestEnrolFileThatIsGone(t *testing.T) {
+	a, b := savedProfile("a", "a"), savedProfile("b", "b")
+	rewritten, write := enrolRewritten, writeSynced
+	t.Cleanup(func() { enrolRewritten, writeSynced = rewritten, write })
+	var dir string
+	writeSynced = func(f *os.File, raw []byte) error { dir = filepath.Dir(f.Name()); return write(f, raw) }
+	gone := 0
+	enrolRewritten = func() {
+		files, _ := filepath.Glob(filepath.Join(dir, "config.toml.before-*"))
+		for _, file := range files {
+			if err := os.Remove(file); err != nil {
+				t.Error(err)
+			}
+			gone++
+		}
+	}
+	_, code, errs, kept := meetEdits(t, a+b, "p", a, a+b)
+	if code != 0 || errs != "" || len(kept) != 0 || gone != 1 {
+		t.Fatalf("exit %d, kept %v, %d deleted, stderr %q", code, kept, gone, errs)
+	}
 }
 
 // The hub issued the old secret once, so enrolling over its profile keeps it.
