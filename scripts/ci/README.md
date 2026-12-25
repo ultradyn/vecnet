@@ -65,7 +65,7 @@ its worst group from 47.8s to 34.7s (measured: 287s and 50s); x64 stays near
 230s. The six roots that shared the slowest group now have six groups, but their
 hints include the disk stall described below: reset them from a run of the
 cheaper fixtures.
-The newest refresh is also for Windows only, from three runs, attempt 1 of each:
+The refresh after that is also for Windows only, from three runs, attempt 1 of each:
 51600770011 (`05ec5eef`), 51601782536 (`97019e64`) and 51611271430 (`efa4ec0d`).
 It adds 62 roots and raises 874. It also lowers 55 hints, the first refresh to do
 so: a hint is replaced by the slowest of the six passes (three runs, two
@@ -74,6 +74,16 @@ become cheaper, or had stalled once, and their old hints kept space free that th
 slower tests needed. Attempt 2 of the last run was not used for the refresh.
 Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
 from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
+The newest refresh is for both platforms, from the first two complete runs after
+the Windows tests moved to the work disk, attempt 1 of each: 51740756785
+(`00db9bd6`) and 51741311268 (`98d6668c`). It keeps the larger of hint and
+measurement for each root, and no hint falls. Each run was replayed with hints
+refreshed from the other one, so that no run judged its own times. The modeled
+longest Windows lanes fall from 58s and 54s to 54s and 45s on x64, and from 49s and
+54s to 48s and 47s on ARM64. Replacing all Windows hints by the new times did worse
+than keeping the larger in all four cases, probably because times of single runs
+vary: a tenth of the roots over half a second took at least 44% longer in the
+second run than in the first.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
@@ -227,9 +237,9 @@ lanes took 60s to 95s in run 51737857787, with this change, and 90s to 150s in
 run 51734304442, before it. Two things are no longer covered outside the package
 tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
 temporary path with a short 8.3 name.
-The Windows timing hints still come from the system disk and are too high. The
-rule above lowers only hints that are far too high, so set them anew from several
-complete runs with this change.
+Most Windows timing hints still come from the system disk and are about three
+times too high. Placement mostly compares hints with each other, so this matters
+little. Do not reset them from a few runs: see the last refresh above.
 
 Node file discovery remains exhaustive. R6 measured file costs place whole files
 across four groups with two workers and positive unknown fallback. One measured
