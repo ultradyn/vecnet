@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -158,79 +159,94 @@ func lifecycleAudit(t *testing.T, db *sql.DB, peer string, rows []lifecycleRow) 
 	}
 }
 
-// A login ends with an archive that an older hub made, unless it is newer or the
-// peer was enabled after that archive: then it can be in use.
+// A login from before an archive that an older hub made ends if it has no unrevoked
+// token: the archive revoked them all, so it was not used since. One that has such a
+// token, also an expired one, stays if the peer was enabled after that archive.
 func TestPeerLifecycleMigrationEndsArchivedLogins(t *testing.T) {
+	const (
+		stays  = iota
+		unused // ends without an unrevoked token, stays with one
+		ends
+	)
 	cases := map[string]struct {
 		login, archived string // days; archived "" for a peer that is not archived
 		disabled        bool
 		rows            []lifecycleRow
-		ended           bool
+		want            int
 	}{
-		"never archived":           {login: "02"},
-		"disabled only":            {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_disable"}}},
-		"archived":                 {login: "02", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}}, ended: true},
-		"archived by the sweep":    {login: "02", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "hub", "peer_archive"}}, ended: true},
-		"archived, no audit row":   {login: "02", archived: "05", disabled: true, ended: true},
-		"unarchived":               {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}}, ended: true},
-		"unarchived and enabled":   {login: "02", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "operator", "peer_enable"}}},
-		"in use, disabled for now": {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "operator", "peer_enable"}, {"20", "operator", "peer_disable"}}},
-		"enabled before the archive only": {login: "02", disabled: true, ended: true,
+		"never archived":            {login: "02"},
+		"disabled only":             {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_disable"}}},
+		"archived":                  {login: "02", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}}, want: ends},
+		"archived by the sweep":     {login: "02", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "hub", "peer_archive"}}, want: ends},
+		"archived, no audit row":    {login: "02", archived: "05", disabled: true, want: ends},
+		"unarchived":                {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}}, want: ends},
+		"unarchived and enabled":    {login: "02", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "operator", "peer_enable"}}, want: unused},
+		"enabled, disabled for now": {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "operator", "peer_enable"}, {"20", "operator", "peer_disable"}}, want: unused},
+		"enabled before the archive only": {login: "02", disabled: true, want: ends,
 			rows: []lifecycleRow{{"03", "operator", "peer_disable"}, {"04", "operator", "peer_enable"}, {"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}}},
-		"enabled, then archived again": {login: "02", disabled: true, ended: true,
+		"enabled, then archived again": {login: "02", disabled: true, want: ends,
 			rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "operator", "peer_enable"}, {"08", "hub", "peer_archive"}, {"09", "operator", "peer_unarchive"}}},
 		"linked after the archive":                       {login: "07", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}}},
-		"archived and enabled":                           {login: "02", archived: "05", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_enable"}}},
-		"archived and enabled, no audit row":             {login: "02", archived: "05"},
-		"archived, enabled by its principal":             {login: "02", archived: "05", ended: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "prn_a", "peer_enable"}}},
-		"unarchived, enabled by its principal, disabled": {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "prn_a", "peer_enable"}, {"08", "operator", "peer_disable"}}},
+		"linked after the archive, enabled":              {login: "07", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"08", "operator", "peer_enable"}}},
+		"archived and enabled":                           {login: "02", archived: "05", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_enable"}}, want: unused},
+		"archived and enabled, no audit row":             {login: "02", archived: "05", want: unused},
+		"archived, enabled, disabled":                    {login: "02", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_enable"}, {"08", "operator", "peer_disable"}}, want: unused},
+		"archived, enabled by its principal":             {login: "02", archived: "05", rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "prn_a", "peer_enable"}}, want: ends},
+		"unarchived, enabled by its principal, disabled": {login: "02", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_unarchive"}, {"06", "prn_a", "peer_enable"}, {"08", "operator", "peer_disable"}}, want: unused},
 		"archived, enabled, linked, disabled":            {login: "07", archived: "05", disabled: true, rows: []lifecycleRow{{"05", "operator", "peer_archive"}, {"06", "operator", "peer_enable"}, {"08", "operator", "peer_disable"}}},
 	}
 	db := peerLifecycleOld(t)
 	for name, tc := range cases {
-		prn := "prn " + name
-		var archived any
-		if tc.archived != "" {
-			archived = lifecycleAt(tc.archived)
-		}
-		for _, q := range []struct {
-			sql  string
-			args []any
-		}{
-			{`INSERT INTO principals(prn_id,name,created_at) VALUES (?,?,'2026-11-01T00:00:00.000Z')`, []any{prn, name}},
-			{`INSERT INTO peers(peer_id,prn_id,name,kind,enrolled_at,created_by,disabled,archived_at) VALUES (?1,?2,?1,'grokbot','2026-11-01T00:00:00.000Z','prn_a',?3,?4)`, []any{name, prn, tc.disabled, archived}},
-			{`INSERT INTO oauth_principals(prn_id,subject,peer_id,created_at) VALUES (?,?,?,?)`, []any{prn, name, name, lifecycleAt(tc.login)}},
-			{`INSERT INTO oauth_tokens(token_hash,kind,client_id,principal_id,scope,resource,expires_at,revoked_at,created_at) VALUES
-				('live '||?1,'refresh','c',?1,'s','r','2099-01-01T00:00:00.000Z',NULL,'2026-11-10T00:00:00.000Z'),
-				('old '||?1,'refresh','c',?1,'s','r','2099-01-01T00:00:00.000Z','2026-11-03T00:00:00.000Z','2026-11-02T00:00:00.000Z')`, []any{prn}},
-			{`INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,scope,code_challenge,resource,principal_id,expires_at) VALUES ('code '||?1,'c','u','s','h','r',?1,'2099-01-01T00:00:00.000Z')`, []any{prn}},
-		} {
-			if _, err := db.Exec(q.sql, q.args...); err != nil {
-				t.Fatal(err)
+		for _, live := range []int{0, 1} {
+			peer := fmt.Sprintf("%s/%d", name, live)
+			prn := "prn " + peer
+			var archived any
+			if tc.archived != "" {
+				archived = lifecycleAt(tc.archived)
 			}
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO principals(prn_id,name,created_at) VALUES (?,?,'2026-11-01T00:00:00.000Z')`, []any{prn, peer}},
+				{`INSERT INTO peers(peer_id,prn_id,name,kind,enrolled_at,created_by,disabled,archived_at) VALUES (?1,?2,?1,'grokbot','2026-11-01T00:00:00.000Z','prn_a',?3,?4)`, []any{peer, prn, tc.disabled, archived}},
+				{`INSERT INTO oauth_principals(prn_id,subject,peer_id,created_at) VALUES (?,?,?,?)`, []any{prn, peer, peer, lifecycleAt(tc.login)}},
+				{`INSERT INTO oauth_tokens(token_hash,kind,client_id,principal_id,scope,resource,expires_at,revoked_at,created_at) VALUES
+					('old '||?1,'refresh','c',?1,'s','r','2099-01-01T00:00:00.000Z','2026-11-03T00:00:00.000Z','2026-11-02T00:00:00.000Z')`, []any{prn}},
+				{`INSERT INTO oauth_tokens(token_hash,kind,client_id,principal_id,scope,resource,expires_at,revoked_at,created_at)
+					SELECT 'live '||?1,'refresh','c',?1,'s','r','2026-11-11T00:00:00.000Z',NULL,'2026-11-10T00:00:00.000Z' WHERE ?2`, []any{prn, live}},
+				{`INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,scope,code_challenge,resource,principal_id,expires_at) VALUES ('code '||?1,'c','u','s','h','r',?1,'2099-01-01T00:00:00.000Z')`, []any{prn}},
+			} {
+				if _, err := db.Exec(q.sql, q.args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lifecycleAudit(t, db, peer, tc.rows)
 		}
-		lifecycleAudit(t, db, name, tc.rows)
 	}
 	peerLifecycleMigrate(t, db)
 	for name, tc := range cases {
-		prn := "prn " + name
-		var bound, live, unused, retired int
-		if err := db.QueryRow(`SELECT (SELECT count(*) FROM oauth_principals WHERE prn_id=?1 AND peer_id=?2),
-			(SELECT count(*) FROM oauth_tokens WHERE principal_id=?1 AND revoked_at IS NULL),
-			(SELECT count(*) FROM oauth_codes WHERE principal_id=?1 AND used_at IS NULL),
-			(SELECT count(*) FROM audit WHERE action='oauth_principal_retire' AND actor='hub' AND target_ids=json_array(?2,?1) AND detail='{}' AND length(at)=24)`,
-			prn, name).Scan(&bound, &live, &unused, &retired); err != nil {
-			t.Fatal(err)
-		}
-		want := [4]int{1, 1, 1, 0}
-		if tc.ended {
-			want = [4]int{0, 0, 0, 1}
-		}
-		if got := [4]int{bound, live, unused, retired}; got != want {
-			t.Errorf("%s: bound, live tokens, unused codes, audit rows = %v, want %v", name, got, want)
+		for _, live := range []int{0, 1} {
+			peer := fmt.Sprintf("%s/%d", name, live)
+			prn := "prn " + peer
+			var bound, unrevoked, code, retired int
+			if err := db.QueryRow(`SELECT (SELECT count(*) FROM oauth_principals WHERE prn_id=?1 AND peer_id=?2),
+				(SELECT count(*) FROM oauth_tokens WHERE principal_id=?1 AND revoked_at IS NULL),
+				(SELECT count(*) FROM oauth_codes WHERE principal_id=?1 AND used_at IS NULL),
+				(SELECT count(*) FROM audit WHERE action='oauth_principal_retire' AND actor='hub' AND target_ids=json_array(?2,?1) AND detail='{}' AND length(at)=24)`,
+				prn, peer).Scan(&bound, &unrevoked, &code, &retired); err != nil {
+				t.Fatal(err)
+			}
+			want := [4]int{1, live, 1, 0}
+			if tc.want == ends || tc.want == unused && live == 0 {
+				want = [4]int{0, 0, 0, 1}
+			}
+			if got := [4]int{bound, unrevoked, code, retired}; got != want {
+				t.Errorf("%s unrevoked tokens: bound, unrevoked tokens, unused codes, audit rows = %v, want %v", peer, got, want)
+			}
 		}
 	}
-	a1Count(t, db, `SELECT count(*) FROM oauth_tokens WHERE token_hash LIKE 'old %' AND revoked_at='2026-11-03T00:00:00.000Z'`, len(cases))
+	a1Count(t, db, `SELECT count(*) FROM oauth_tokens WHERE token_hash LIKE 'old %' AND revoked_at='2026-11-03T00:00:00.000Z'`, 2*len(cases))
 	a1Count(t, db, `SELECT count(*) FROM oauth_tokens WHERE token_hash LIKE 'live %' AND revoked_at IS NOT NULL AND length(revoked_at)!=24`, 0)
 	a1Count(t, db, `SELECT count(*) FROM sqlite_schema WHERE name LIKE '%0043%'`, 0)
 }

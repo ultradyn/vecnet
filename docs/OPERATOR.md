@@ -101,7 +101,7 @@ Settings → Agent defaults includes live **Auto-archive idle agents after** (`a
 
 A hub up to 0.2.8 did not end everything when it archived an agent. The update ends the rest, except in two cases that it cannot tell from normal use:
 
-- An agent that was archived, unarchived and enabled again keeps the OAuth login it had before, if it had one. To end it, run `vecnet peer link PEER` and use the new code, or archive the agent again.
+- An agent that was enabled again after the archive keeps the OAuth login it had before, if that login was used again since the archive. To end it, run `vecnet peer link PEER` and use the new code, or archive the agent again.
 - An agent that you enabled without unarchiving it stays usable although it shows as archived. Archive it again to stop it, or unarchive it and issue a new invite.
 
 ## Hosts

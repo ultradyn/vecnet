@@ -59,16 +59,19 @@ FROM (SELECT peer_id, min(first_at) AS at FROM peer_changes_0043
 WHERE peers.enrolled_at = '' AND added.peer_id = peers.peer_id
   AND (peers.last_seen != '' OR peers.unarchived_at != '');
 
--- Archive used to leave a peer's OAuth binding and unused codes. They end here if
--- they are older than the archive and the peer was not enabled since. A login on a
--- peer that was cannot be told from one in use, so it stays.
+-- Archive used to leave a peer's OAuth binding and unused codes, but it revoked every
+-- token. So a login from before the archive that has no unrevoked token was not used
+-- since, and it ends here. One that has such a token can be in use, but only if the
+-- peer was enabled after the archive: older hubs exchanged a code of a stopped peer.
 CREATE TABLE ended_logins_0043 (prn_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL) STRICT;
 INSERT INTO ended_logins_0043(prn_id, peer_id)
 SELECT o.prn_id, o.peer_id FROM oauth_principals o JOIN peers p ON p.peer_id = o.peer_id
 LEFT JOIN last_archive_0043 a ON a.peer_id = p.peer_id
-WHERE p.disabled = 1 AND o.created_at <= coalesce(p.archived_at, a.at)
-  AND (p.peer_id IN (SELECT peer_id FROM stopped_0043) OR NOT EXISTS (
-    SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id AND c.action = 'peer_enable' AND c.last_id > a.id));
+WHERE o.created_at <= coalesce(p.archived_at, a.at)
+  AND (o.prn_id NOT IN (SELECT principal_id FROM oauth_tokens WHERE revoked_at IS NULL)
+    OR p.peer_id IN (SELECT peer_id FROM stopped_0043)
+    OR p.disabled = 1 AND NOT EXISTS (
+      SELECT 1 FROM peer_changes_0043 c WHERE c.peer_id = p.peer_id AND c.action = 'peer_enable' AND c.last_id > a.id));
 
 UPDATE oauth_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE revoked_at IS NULL AND principal_id IN (SELECT prn_id FROM ended_logins_0043);

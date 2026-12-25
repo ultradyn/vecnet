@@ -2116,6 +2116,10 @@ would not arrive after the enable. To end this for one peer, move it to another
 principal (`peer move`); to end it for the whole principal, replace its credential
 with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
 
+A hub up to 0.2.8 left the OAuth login bound when it archived a peer. The upgrade
+ends such a login, unless it was used again since that archive and the peer was
+enabled after it. A new link code, once used, or another archive ends that one too.
+
 #### Automatic peer and thread archival (2026-11-15)
 
 These preferences are live, operator-editable, in group `agents_defaults`; they
