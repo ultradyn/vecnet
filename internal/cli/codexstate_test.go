@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -130,6 +131,9 @@ func TestCodexDurableWriteCleansUpFailedRename(t *testing.T) {
 // The directories above a state file are synced once, because they may be new;
 // after that each write syncs only the directory that holds the file.
 func TestCodexDurableWriteSyncsAncestorsOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows syncs no directories")
+	}
 	var synced []string
 	var fail string
 	t.Cleanup(func() { syncStateDir = platform.SyncDir })
@@ -183,4 +187,33 @@ func TestCodexDurableWriteSyncsAncestorsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	write("a new directory at the path", dir, "p.json", chain(dir))
+}
+
+// A file system can give a new directory the inode number of a removed one.
+func TestCodexDurableWriteSyncsAncestorsOfRecreatedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows syncs no directories")
+	}
+	synced := 0
+	t.Cleanup(func() { syncStateDir = platform.SyncDir })
+	syncStateDir = func(*os.File) error { synced++; return nil }
+	dir := filepath.Join(t.TempDir(), "state")
+	for i := range 50 {
+		synced = 0
+		if err := writeCodexDurable(filepath.Join(dir, "p.json"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if synced < 2 {
+			t.Fatalf("directory %d: its parents were not synced", i)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncedChains.Lock()
+	defer syncedChains.Unlock()
+	gone := slices.DeleteFunc(slices.Clone(syncedChains.dirs), func(f *os.File) bool { return f.Name() != dir })
+	if len(gone) > 1 {
+		t.Fatalf("%d removed directories are still open", len(gone))
+	}
 }

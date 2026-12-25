@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -89,53 +90,68 @@ var syncStateDir = platform.SyncDir
 
 // syncedChains holds the directories whose parents this process has synced. It
 // goes by identity, not by path: the parent of a directory that was made anew at
-// the same path may not hold its name yet.
+// the same path may not hold its name yet. Each one stays open, because a file
+// system gives the number of a removed directory to the next one.
 var syncedChains struct {
 	sync.Mutex
-	dirs []os.FileInfo
+	dirs []*os.File
 }
 
 // syncCodexDirectories syncs dir, and on the first success for dir in this
 // process also every directory above it.
 func syncCodexDirectories(dir string) error {
-	self, err := syncDirectoryAt(dir)
+	f, err := openSyncedDir(dir)
 	if err != nil {
 		return err
 	}
-	same := func(done os.FileInfo) bool { return os.SameFile(done, self) }
-	syncedChains.Lock()
-	done := slices.ContainsFunc(syncedChains.dirs, same)
-	syncedChains.Unlock()
-	if done {
-		return nil
-	}
-	for parent := filepath.Dir(dir); parent != dir; parent = filepath.Dir(dir) {
-		if _, err := syncDirectoryAt(parent); err != nil {
-			return err
-		}
-		dir = parent
+	// Windows syncs no directories, and an open one could not be removed.
+	if runtime.GOOS == "windows" {
+		return f.Close()
 	}
 	syncedChains.Lock()
 	defer syncedChains.Unlock()
-	if !slices.ContainsFunc(syncedChains.dirs, same) {
-		syncedChains.dirs = append(syncedChains.dirs, self)
+	if slices.ContainsFunc(syncedChains.dirs, func(done *os.File) bool { return sameOpenFile(done, f) }) {
+		return f.Close()
 	}
+	for at, parent := dir, filepath.Dir(dir); parent != at; at, parent = parent, filepath.Dir(parent) {
+		above, err := openSyncedDir(parent)
+		if err == nil {
+			err = above.Close()
+		}
+		if err != nil {
+			f.Close()
+			return err
+		}
+	}
+	syncedChains.dirs = slices.DeleteFunc(syncedChains.dirs, func(done *os.File) bool {
+		now, err := os.Stat(done.Name())
+		was, _ := done.Stat()
+		if err == nil && os.SameFile(now, was) {
+			return false
+		}
+		done.Close() // removed or moved away
+		return true
+	})
+	syncedChains.dirs = append(syncedChains.dirs, f)
 	return nil
 }
 
-func syncDirectoryAt(dir string) (os.FileInfo, error) {
+func openSyncedDir(dir string) (*os.File, error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err == nil {
-		err = syncStateDir(f)
+	if err := syncStateDir(f); err != nil {
+		f.Close()
+		return nil, err
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	return info, err
+	return f, nil
+}
+
+func sameOpenFile(a, b *os.File) bool {
+	x, errX := a.Stat()
+	y, errY := b.Stat()
+	return errX == nil && errY == nil && os.SameFile(x, y)
 }
 
 func removeCodexPending(path string) error {
