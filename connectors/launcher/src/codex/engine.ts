@@ -155,7 +155,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     threadError = next;
     const text = next && JSON.stringify(next);
     if (text === noted) return;
-    try { if (text) kv.set(errorKey, text); else kv.delete(errorKey); noted = text; } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
+    try { if (text) kv.set(errorKey, text); else kv.delete(errorKey); noted = text; } catch {
+      log.warn('codex_engine_operation_failed', { threadId: b.threadId });
+      try { if (kv.get(errorKey) === text) noted = text; } catch { /* Unknown. */ } // The launcher's second ledger can fail after the first has it.
+    }
   }
   /** Makes up for a write that failed, unless another connector has noted something since. */
   function noteErrorAgain() {
@@ -423,7 +426,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (isActive(mapStatus(status))) return; // The list does not have the running turn yet.
     unexplained = !shown;
     const { kind, retry } = shown ?? { retry: 'never' };
-    if (failed?.turnId === turnId && (failed.kind === kind || !shown)) { scheduleFailedRetry(); return; }
+    if (failed?.turnId === turnId && (failed.kind === kind || !shown)) {
+      // The record can be older than this error, and the ledger can refuse the note.
+      if (stopped && !shown && !failed.stopped) setFailure({ ...failed, stopped: true }); else scheduleFailedRetry();
+      return;
+    }
     // A turn that began with vecnet's last wake goes on with the delays.
     const began = turn !== undefined && saved?.key !== undefined && holds(turn, saved.key), before = known || began ? saved : undefined;
     if (began) noteHeld(turnId);

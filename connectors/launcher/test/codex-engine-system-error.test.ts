@@ -566,6 +566,28 @@ for (const minutes of [2, 0]) test(`a refusal that history shows leaves no note 
   await eventually(() => starts(h) === 1, 'the wake goes out'); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+test('a second error that no turn shows is kept across a crash when the record of its turn is older and the ledger refuses the note', { skip }, async t => {
+  let runs = false, refusals = 0;
+  const h = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(m: AllowedMethod, p: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<any>(m, p, ms); if (m === 'thread/turns/list' && runs) result.data[0].status = 'interrupted'; return result; } }) });
+  await stops(h); await h.tick(minute); await unload(h); await idle(h); await h.tick(3 * second);
+  // A turn in another Codex: history calls it interrupted while it runs, and that is recorded. It ends well, and then the second error comes.
+  runs = true; await elsewhere(h); await h.tick(minute); await h.tick(5 * second); runs = false;
+  const { set } = h.kv; h.kv.set = (key, value) => { if (key.startsWith('thread_error:')) { refusals++; throw new Error('database is locked'); } set(key, value); };
+  await stops(h); await h.tick(second); assert.ok(refusals > 0, 'a write failed'); await crash(h); h.kv.set = set;
+  for (const type of ['notLoaded', 'idle']) h.fake.setThread({ id: threadId, status: { type } });
+  await h.restart(); await queue(h, 'wake_idle'); await held(h);
+  h.fake.personTurn(threadId); await h.sync(); await idle(h); await eventually(() => starts(h) === 1, 'a good turn here still ends it');
+});
+
+test('a note that reached the ledger although its write failed is deleted once a person starts a turn', { skip }, async t => {
+  const h = await harness(t, { status: active }), { set } = h.kv; let failures = 0; // The launcher writes to two ledgers, and the second one can be locked.
+  h.kv.set = (key, value) => { set(key, value); if (key.startsWith('thread_error:')) { failures++; throw new Error('database is locked'); } };
+  await stops(h); await h.tick(second); assert.ok(failures > 0, 'a write failed'); h.kv.set = set; assert.equal(h.kv.keys('thread_error:').length, 1);
+  h.fake.personTurn(threadId); await h.sync(); await h.tick(second); h.fake.interruptTurn(threadId); await h.sync(); await h.tick(minute); assert.deepEqual(h.kv.keys('thread_error:'), []);
+  await h.restart(); await queue(h, 'wake_idle'); await eventually(() => starts(h) === 1, 'the wake goes out');
+});
+
 // Another connector can take over the thread before the engine of the old one has stopped.
 for (const how of ['stop', 'heartbeat'] as const) for (const had of ['no note', 'an older note', 'a note that was not written', 'a note that was not deleted'] as const) {
   test(`an engine with ${had} leaves what another connector noted since (${how})`, { skip }, async t => {
