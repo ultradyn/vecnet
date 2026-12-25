@@ -185,7 +185,7 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 	}
 	defer unlock()
 	var s hookState
-	raw, err := os.ReadFile(f.path)
+	raw, err := platform.ReadFile(f.path)
 	original := raw
 	stateExisted := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -210,7 +210,7 @@ func (f stateFile) updateMode(ctx context.Context, fn func(*hookState) error, st
 	// The binding file wins; without one, adopt a binding that 8631cc0
 	// kept inside the state file. Only non-strict callers treat corruption as unbound.
 	bpath := bindingPath(f.path)
-	braw, err := os.ReadFile(bpath)
+	braw, err := platform.ReadFile(bpath)
 	bindingExisted := err == nil
 	switch {
 	case err == nil:

@@ -703,7 +703,7 @@ func (a *app) installPiHooks(o opts, bin, profile string) error {
 		a.piAdvice(project)
 		return nil
 	}
-	if err := writeHookSettings(target, body, mode); err != nil {
+	if err := writeHookSettings(target, body, mode, unchangedSettings(target, path, existing)); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "wrote %s (before_agent_start, tool_execution_end)\n", path)
