@@ -852,8 +852,10 @@ for (const by of ['a notice', 'a reconnect'] as const) test(`a receipt that cann
   assert.deepEqual(h.engine.liveness(), { live: false, reason: 'delivery_unresolved' });
   assert.equal(h.engine.runtimeStatus().state, 'blocked'); assert.equal(h.engine.subscribed(), true);
   await h.wake([{ id: 'w2', priority: 'wake' }]); assert.deepEqual(sentIds(h), ['vecnet_w1']);
-  beside(h, {}); await connected(h, 16);
+  beside(h, {}); h.fake.withholdNextItem(); await connected(h, 16);
   assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']);
+  const settles = before(); beside(h, { settleFailure: true }); h.fake.recordLater(h.rows()[0].key, h.clock.now()); h.clock.advance(1); await h.sync();
+  assert.equal(before(), settles + 1); assert.equal(h.rows().length, 1); assert.deepEqual(h.engine.liveness(), { live: true }, 'the count starts again');
 });
 
 // turn/completed comes without an idle status, so only the recovery it starts can bring the next push.
@@ -963,6 +965,35 @@ test('a wake_idle that came while a found message was held is sent once the thre
   assert.deepEqual(h.sends().map(r => [r.method, ...Object.keys((r.params as any).additionalContext)]), [['turn/steer', 'vecnet_w1'], ['turn/start', 'vecnet_i1']], 'the wake_idle is sent without another event');
 });
 
+// Nothing follows the fourth rejection, so settling the message must bring the next push.
+test('wakes behind a batch whose receipt comes just after its fourth rejection are sent', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let notify!: (method: string, params: unknown) => void, steers = 0; const ids = Array.from({ length: 10 }, (_, i) => 'w' + i);
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc,
+    async call<T>(method: AllowedMethod, params: any, ms: number): Promise<T> {
+      if (method !== 'turn/steer' || ++steers > 4) return rpc.call<T>(method, params, ms);
+      // By then the engine waits for the guard to end as rejected.
+      if (steers === 4) setImmediate(() => notify('item/started', { threadId, turnId: 'active', item: { type: 'userMessage', clientId: params.clientUserMessageId } }));
+      throw new CodexRpcError(-32603, 'internal error');
+    },
+    onNotification(fn) { notify = fn; rpc.onNotification(fn); } }) });
+  await h.wake(ids.map(id => ({ id, priority: 'wake' }))); await connected(h, 40);
+  assert.equal(steers, 5); assert.deepEqual(sentIds(h), ['vecnet_w8', 'vecnet_w9']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Go can have finished the release whose answer was lost. It then has no claim that a receipt could settle.
+test('a receipt that comes after a release was started does not block later wakes', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let first = true;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method === 'turn/steer' && first) { first = false; beside(h, { releaseFailure: true }); throw new CodexRpcError(-32603, 'internal error'); }
+    return result;
+  } }) });
+  h.fake.withholdNextItem(); await h.wake(); assert.equal(h.kv.keys('releasing:').length, 1);
+  writeFileSync(h.plan.claims, '{}'); h.fake.recordLater(h.rows()[0].key, h.clock.now()); h.clock.advance(1); await h.sync();
+  beside(h, {}); await connected(h, 20); await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']); assert.equal(h.rows().length, 0); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
 // No send marker is left, and Go takes no receipt without one.
 test('a found message is settled by the next connector if this one crashes first', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   let recorded = false, looks = 0;
@@ -992,6 +1023,27 @@ test('a push that the expiry of the binding turns away is tried again', { skip: 
   await h.tick(1000); assert.equal(h.sends().length, 1, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
+test('a wake that came while a batch was held back is sent after that batch', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active }), { set } = h.kv, waiting = { type: 'active', activeFlags: ['waitingOnApproval'] }; let armed = true;
+  h.kv.set = (key, value) => { set(key, value); if (armed && key.startsWith('claiming:')) { armed = false; h.fake.setThread({ id: threadId, status: waiting, activeTurnId: 'active' }); } };
+  await h.wake(); assert.equal(h.rows().length, 1); await h.wake([{ id: 'w2', priority: 'wake' }]); assert.equal(h.sends().length, 0);
+  h.fake.withholdNextItem(); // The receipt of the held batch would bring the next push too.
+  h.fake.setThread({ id: threadId, status: active, activeTurnId: 'active' }); await h.sync(); await connected(h, 20);
+  assert.deepEqual(h.sends().map(r => Object.keys((r.params as any).additionalContext)), [['vecnet_w1'], ['vecnet_w2']], 'the wake is sent without another event');
+});
+
+for (const settles of [true, false]) test(`more wakes than one batch are sent although Codex answers a recorded batch with an error (settlement ${settles ? 'works' : 'fails at first'})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  let first = true;
+  const h: RecoveryHarness = await harness(t, { status: active, wrap: rpc => ({ ...rpc, async call<T>(method: AllowedMethod, params: unknown, ms: number): Promise<T> {
+    const result = await rpc.call<T>(method, params, ms);
+    if (method === 'turn/steer' && first) { first = false; if (!settles) beside(h, { settleFailure: true }); throw new CodexRpcError(-32603, 'internal error'); }
+    return result;
+  } }) }), ids = Array.from({ length: 10 }, (_, i) => 'w' + i);
+  await h.wake(ids.map(id => ({ id, priority: 'wake' }))); beside(h, {}); await connected(h, 20);
+  assert.deepEqual(sentIds(h), ids.map(id => 'vecnet_' + id)); assert.equal(h.sends().length, 2); assert.deepEqual(h.engine.liveness(), { live: true });
+  assert.equal(h.log.entries.filter(e => e.msg === 'codex_engine_operation_failed').length, 0, 'a settlement that must wait is not a failure of the engine');
+});
+
 test('a held batch that an expiry released is sent although the renewal came during the release', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active }), { set } = h.kv;
   for (let i = 0; i < 2; i++) h.fake.failNext('turn/steer', { code: -32600, message: 'expectedTurnId mismatch' });
@@ -1009,6 +1061,19 @@ test('a retry that the ledger ends is itself tried again', { skip: process.platf
   h.kv.set = (key, value) => { if (key.startsWith('releasing:') && ++writes === 2) throw new Error('disk full'); set(key, value); };
   await h.wake(); beside(h, {}); await connected(h, 20);
   assert.ok(writes >= 2, 'the fault was reached'); assert.equal(h.sends().length, 2, 'the wake is sent without another event'); assert.deepEqual(h.engine.liveness(), { live: true });
+});
+
+// Binding again for a shorter time keeps the owner. The authority file can then expire before the engine's copy.
+test('an authority file that expires first does not count as a new owner', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { expiresAt } = h.binding, crash = h.plan.trace + '.crash'; beside(h, { watchCrash: crash });
+  expireAt(h, h.clock.now()); h.binding.expiresAt = expiresAt;
+  const watches = () => h.records().filter(r => !r.ack && r.argv.includes('watch')).length, before = watches();
+  writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
+  for (let i = 0; i < 50 && watches() === before; i++) { await h.tick(1000); await delay(10); }
+  assert.equal(watches(), before + 1); await h.wake(); assert.equal(h.sends().length, 1); assert.deepEqual(h.engine.liveness(), { live: true });
+  expireAt(h, h.clock.now()); h.binding.expiresAt = expiresAt; // Saving the wake renewed the file.
+  beside(h, { items: ['w1', 'w2'].map(id => ({ id, priority: 'wake' })) }); h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2']); assert.deepEqual(h.engine.liveness(), { live: true });
 });
 
 for (const then of ['the wake is sent', 'nothing waits', 'the engine stops']) test(`a failed identity check is retried every 15 s until ${then}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
