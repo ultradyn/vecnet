@@ -2346,15 +2346,15 @@ func (s *chatScreen) viewLog(m *Model, st *ThreadState, w, h int) string {
 		return muted.Render("no messages yet")
 	}
 	note := ""
-	if st.more { // the last message here is not the thread's newest
+	if st.more { // newer messages, or held ones that are being fetched again
 		h--
-		note = "\n" + muted.Render("loading newer messages")
+		note = "\n" + muted.Render("loading the rest of the thread")
 		if !m.inflight[threadPrefix+id] {
 			why := "ctrl+l tries again"
 			if m.stopped() {
 				why = m.Conn
 			}
-			note = "\n" + m.th.Fg(theme.Error).Render(ansi.Truncate("newer messages not loaded: "+why, w, "…"))
+			note = "\n" + m.th.Fg(theme.Error).Render(ansi.Truncate("not all loaded: "+why, w, "…"))
 		}
 	}
 	l := s.newChatLog(m, st, w, h)

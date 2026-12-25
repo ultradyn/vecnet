@@ -553,7 +553,7 @@ func TestLongThreadLoadsCompletely(t *testing.T) {
 				p.until("the page past the cap", func() bool { return a.asked(capped) })
 				p.until("the first part", func() bool { return len(m.Data.Thread[chatHark].Messages) > 0 })
 				p.send(chatWakeMsg{})
-				wantFrame(t, chatFrame(t, m), "loading newer messages")
+				wantFrame(t, chatFrame(t, m), "loading the rest of the thread")
 				if got := a.reads(); len(got) != 0 || newestHeld(m, chatHark) != pageID(capped) {
 					t.Fatalf("marked %v read at %s", got, newestHeld(m, chatHark))
 				}
@@ -566,7 +566,7 @@ func TestLongThreadLoadsCompletely(t *testing.T) {
 			}
 			frame := chatFrame(t, m)
 			wantFrame(t, frame, fmt.Sprintf("body-%06d", tt.messages))
-			refuseFrame(t, frame, "loading newer messages")
+			refuseFrame(t, frame, "loading the rest of the thread")
 			if got := a.reads(); len(got) != 1 || chatOf(m).readTo[chatHark] != pageID(tt.messages) {
 				t.Fatalf("%d marks, read to %s", len(got), chatOf(m).readTo[chatHark])
 			}
@@ -627,9 +627,9 @@ func TestLongThreadFailedRest(t *testing.T) {
 	if got := a.reads(); len(got) != 0 || newestHeld(m, chatHark) != pageID(100+capped) {
 		t.Fatalf("marked %v read at %s", got, newestHeld(m, chatHark))
 	}
-	wantFrame(t, chatFrame(t, m), "newer messages not loaded: ctrl+l tries again")
+	wantFrame(t, chatFrame(t, m), "not all loaded: ctrl+l tries again")
 	m.Conn = ConnRejected
-	wantFrame(t, chatFrame(t, m), "newer messages not loaded: "+ConnRejected)
+	wantFrame(t, chatFrame(t, m), "not all loaded: "+ConnRejected)
 	m.Conn = ConnLive
 	a.fail("History", nil)
 	a.reset()
@@ -688,6 +688,8 @@ func TestLongThreadRefreshesEveryReaction(t *testing.T) {
 	m.rewindAll(chatHark)
 	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
 	p.until("the page past the cap", func() bool { return a.asked(capped) })
+	// The newest message is on screen all the while.
+	wantFrame(t, chatFrame(t, m), fmt.Sprintf("body-%06d", capped+500), "loading the rest of the thread")
 	a.react(5)
 	a.react(capped + 400)
 	m.rewindTo(chatHark, pageID(5))
