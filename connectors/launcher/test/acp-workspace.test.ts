@@ -243,6 +243,15 @@ test('cleanupWorkspace removes a clean sparse worktree, whose absent files carry
   assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: true });
 });
 
+test('cleanupWorkspace keeps a worktree with a changed file marked skip-worktree whose name is not UTF-8', { skip: process.platform !== 'linux' ? 'the file system takes no such name' : false }, async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_latin', 'worktree'), path = join(f.root, 'job_latin'), name = Buffer.concat([Buffer.from(join(path, 'caf')), Buffer.from([0xe9])]);
+  await writeFile(name, 'one\n'); await f.git(path, 'add', '.'); await f.git(path, 'commit', '-m', 'latin'); await h.settle('requested');
+  await f.git(path, 'config', 'alias.marklatin', `!git update-index --skip-worktree "$(printf 'caf\\351')" #`); await f.git(path, 'marklatin'); await writeFile(name, 'two\n');
+  assert.equal(await f.git(path, 'status', '--porcelain'), '');
+  assert.deepEqual(await f.backend.cleanupWorkspace!(h.ref), { removed: false, reason: 'files_hidden_from_status' });
+  assert.equal(await readFile(name, 'utf8'), 'two\n');
+});
+
 test('cleanupWorkspace runs no program that the repository names for the file monitor, and no hook', async t => {
   const f = await cleanupLab(t), h = await f.launch('job_monitor', 'worktree'), path = join(f.root, 'job_monitor'), ran = async () => (await readdir(f.dir)).includes('monitor-ran');
   await h.settle('requested');

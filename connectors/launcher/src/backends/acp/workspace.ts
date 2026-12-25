@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { hasNestedWorktree, userHome } from '../../backend.ts';
+import { garbled, hasNestedWorktree, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -71,7 +71,7 @@ const REMOVE_MS = 10 * 60000;
 async function hidesFiles(run: (args: string[]) => Promise<string>, path: string): Promise<boolean> {
   for (const line of (await run(['-C', path, 'ls-files', '-v', '-z'])).split('\0')) {
     if (/^[a-z] /.test(line)) return true;
-    if (line.startsWith('S ') && await lstat(join(path, line.slice(2))).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT')) return true;
+    if (line.startsWith('S ') && (garbled(line) || await lstat(join(path, line.slice(2))).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT'))) return true;
   }
   return false;
 }

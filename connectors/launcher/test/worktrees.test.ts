@@ -40,6 +40,17 @@ test('a nested worktree that Git knows by a path through a link counts, and one 
   await rm(inside, { recursive: true });
   assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes('side'));
   assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
+  // The same for one that Git knows by its path in the workspace.
+  await f.add(join(f.job, 'gone'), 'gone'); await rm(join(f.job, 'gone'), { recursive: true });
+  assert.ok((await f.git(['-C', f.repo, 'worktree', 'list', '--porcelain'])).includes(join('job_one', 'gone')));
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), false);
+});
+
+test('a nested worktree whose name is not UTF-8 counts', { skip: process.platform !== 'linux' ? 'the file system takes no such name' : false }, async t => {
+  const f = await lab(t);
+  await f.git(['-C', f.repo, 'config', 'alias.addlatin', `!git worktree add -b latin "$(printf '%s/w\\351t' "$1")" #`]);
+  await f.git(['-C', f.repo, 'addlatin', f.job]);
+  assert.equal(await hasNestedWorktree(f.git, f.repo, f.job), true);
 });
 
 test('Git without "worktree list -z" is asked again without it, and a list that cannot be read is an error', async t => {
