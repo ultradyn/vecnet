@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -125,9 +126,8 @@ func TestWatchReconnectWaitsForReadablePins(t *testing.T) {
 	saved := pinRead(t, pins)
 	damagePins(t, pins)
 	hub.legacy.Store(true)
-	before := hub.bearers.Load()
-	hub.end <- struct{}{}
-	awaitNotice(t, func() bool { return strings.Contains(errs.String(), "cannot read the saved hub keys") }, 20*time.Second)
+	hub.endStreamsUntil(t, func() bool { return strings.Contains(errs.String(), "cannot read the saved hub keys") })
+	before, next := hub.bearers.Load(), fmt.Sprintf("delivery %d", hub.streams.Load()+1)
 	time.Sleep(200 * time.Millisecond) // more attempts
 	if n := hub.bearers.Load() - before; n != 0 {
 		t.Fatalf("%d requests with the credential", n)
@@ -140,7 +140,7 @@ func TestWatchReconnectWaitsForReadablePins(t *testing.T) {
 		t.Fatalf("%d requests with the credential to a hub that does not prove the pin", n)
 	}
 	hub.legacy.Store(false)
-	awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 2") }, 20*time.Second)
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), next) }, 20*time.Second)
 	stop()
 	if n := strings.Count(errs.String(), "cannot read the saved hub keys"); n != 1 {
 		t.Fatalf("told %d times: %q", n, errs.String())
@@ -296,26 +296,181 @@ func TestWatchKeepsToTheKeyItProved(t *testing.T) {
 	})
 }
 
-// Whether the profile followed a move cannot be told without the saved keys.
-// That is no fault of the hub either.
+// Whether the profile followed a move cannot be told while another process holds
+// the pins. That is no fault of the hub, and it passes.
 func TestWatchChangedProfileWithUnreadablePins(t *testing.T) {
+	saved := pinsLockWait
+	t.Cleanup(func() { pinsLockWait = saved })
 	hub := newPinHub(t, testIdentityKey(t, "1"), nil)
-	w, pins, _, errs := provedWatch(t, hub, func(n int) bool { return n < 8 })
+	var unlock func()
+	w, pins, _, errs := provedWatch(t, hub, func(n int) bool {
+		if n == 4 {
+			unlock()
+			pinsLockWait = saved // a slow machine can spend the short one before it asks
+		}
+		return n < 8
+	})
 	conf := w.a.getenv("VECNET_CONFIG")
 	body := bytes.ReplaceAll(pinRead(t, conf), []byte(hub.URL), []byte("http://127.0.0.1:9"))
 	if err := cliFixtureWriteFile(conf, body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// A directory in the place of the lock file fails every lock at once.
-	if err := os.RemoveAll(pins + ".lock"); err != nil {
+	var err error
+	if unlock, err = lockPath(t.Context(), pins+".lock"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cliFixtureMkdirAll(pins+".lock", 0700); err != nil {
-		t.Fatal(err)
+	pinsLockWait = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	w.a.ctx = ctx
+	var re *relocationError
+	if err := w.run(); !errors.As(err, &re) || re.Code != "profile_changed" {
+		t.Fatalf("once the pins were free: %v", err)
 	}
-	runBounded(t, w)
 	if got := errs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "cannot check whether the profile followed a move") {
 		t.Fatalf("stderr = %q", got)
+	}
+}
+
+// The right to take the pins lock does not come by waiting. The watch reads the
+// two files without it: a recorded move is followed, and any other change ends it.
+func TestWatchDecidesWithoutThePinsLock(t *testing.T) {
+	key := testIdentityKey(t, "1")
+	type hubs struct {
+		from, to   *pinHub
+		conf, pins string
+		notice     envelope.HubNotice
+		follow     func(*testing.T) // another process follows the move
+		edit       func(*testing.T) // the config names the new hub, and no move is recorded
+	}
+	// deny takes the right to write path, which it makes first if need be.
+	deny := func(t *testing.T, path string) {
+		if _, err := os.Stat(path); err != nil {
+			if err := cliFixtureWriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		readOnlyDir(t, path)
+	}
+	for _, tc := range []struct {
+		name  string
+		unix  bool // needs a file that its owner cannot read
+		moved bool // the old hub answers 410
+		known bool // the old hub announces the move, and the config names its key
+		start func(*testing.T, *hubs)
+		setup func(*testing.T, *hubs)
+		want  string // what the watch ends with, or "" when it goes on at the new hub
+	}{
+		{name: "edited, no state directory", start: func(t *testing.T, h *hubs) { readOnlyDir(t, filepath.Dir(h.conf)) },
+			setup: func(t *testing.T, h *hubs) { h.edit(t) }, want: "watch profile changed; re-run the command"},
+		{name: "followed", setup: func(t *testing.T, h *hubs) { h.follow(t); deny(t, h.pins+".lock") }},
+		{name: "followed, 410", moved: true, setup: func(t *testing.T, h *hubs) { h.follow(t); deny(t, h.pins+".lock") }},
+		{name: "half followed, pins lock", known: true, setup: func(t *testing.T, h *hubs) { deny(t, h.pins+".lock"); h.edit(t) }, want: "pins.json.lock"},
+		{name: "half followed, config lock", known: true, setup: func(t *testing.T, h *hubs) { deny(t, h.conf+".lock"); h.edit(t) }, want: "v.toml.lock"},
+		{name: "followed, pins unreadable", unix: true, setup: func(t *testing.T, h *hubs) {
+			h.follow(t)
+			if err := os.Chmod(h.pins, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, want: "cannot read the saved hub keys"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unix && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("needs a file its owner cannot read")
+			}
+			saved := moveJitter
+			moveJitter = func() time.Duration { return time.Hour }
+			t.Cleanup(func() { moveJitter = saved })
+			fastWatchBackoff(t)
+			h := &hubs{from: newPinHub(t, key, nil), to: newPinHub(t, key, nil)}
+			now := time.Now()
+			h.notice = envelope.HubNotice{NoticeID: "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAV", Kind: "moving", Hub: h.from.URL, NewURL: h.to.URL, Message: "move",
+				At: envelope.FormatTime(now), IssuedAt: envelope.FormatTime(now), ExpiresAt: envelope.FormatTime(now.Add(time.Hour))}
+			if err := key.SignNotice(&h.notice); err != nil {
+				t.Fatal(err)
+			}
+			extra := ""
+			if tc.known {
+				extra = "hub_pubkey = \"" + key.Pubkey() + "\"\n"
+				h.from.notice.Store(&h.notice)
+			}
+			var env func(string) string
+			h.conf, env = pinHubConfig(t, h.from, extra)
+			h.pins, _ = pinsPath(env)
+			h.follow = func(t *testing.T) {
+				cfg, err := loadConfig(h.conf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := &app{ctx: t.Context(), getenv: env, stderr: new(bytes.Buffer)}
+				if _, err := other.follow(t.Context(), "p", cfg.Profiles["p"], h.notice); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.edit = func(t *testing.T) { h.to.writeConfig(t, h.conf, extra) }
+			if tc.start != nil {
+				tc.start(t, h)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			out, errs, done := new(noticeOutput), new(noticeOutput), make(chan int, 1)
+			go func() {
+				done <- RunContext(ctx, []string{"watch", "--for-monitor"}, strings.NewReader(""), out, errs, env)
+			}()
+			awaitNotice(t, func() bool { return strings.Contains(out.String(), "delivery 1") }, 20*time.Second)
+			tc.setup(t, h)
+			if tc.moved {
+				gone := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusGone)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "hub_moved", "message": "moved", "details": map[string]any{"notice": h.notice}}})
+				})
+				h.from.events.Store(&gone)
+			}
+			h.from.endStreamsUntil(t, func() bool { return h.to.streams.Load() > 0 || len(done) > 0 })
+			if tc.want == "" {
+				awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 20*time.Second)
+				cancel()
+				if code := <-done; code != 0 {
+					t.Fatalf("exit %d: %s", code, errs.String())
+				}
+				return
+			}
+			code := <-done
+			if got := errs.String(); code != 1 || !strings.Contains(got, "profile_changed") || !strings.Contains(got, tc.want) {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), got)
+			}
+			if n := h.to.bearers.Load(); n != 0 {
+				t.Fatalf("%d requests with the credential to the new address", n)
+			}
+		})
+	}
+}
+
+// Without the lock the files can be read between the two saves of a follow, so a
+// change that is not recorded is looked at again before it ends the watch. The
+// new hub has to prove the key as always.
+func TestWatchLooksAgainWithoutThePinsLock(t *testing.T) {
+	key := testIdentityKey(t, "1")
+	hub, target := newPinHub(t, key, nil), newPinHub(t, testIdentityKey(t, "2"), nil)
+	var pins string
+	w, pins, _, _ := provedWatch(t, hub, func(int) bool {
+		err := writePins(pins, map[string]pinRecord{"p": {Hub: target.URL, Pubkey: key.Pubkey(), How: "follow",
+			LastMove: &moveRecord{From: hub.URL, To: target.URL, NoticeID: "ntc_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}})
+		if err != nil {
+			t.Error(err)
+		}
+		return true
+	})
+	target.writeConfig(t, w.a.getenv("VECNET_CONFIG"), "")
+	readOnlyDir(t, pins+".lock")
+	var re *relocationError
+	if err := w.verifyConnection(); !errors.As(err, &re) || re.Code != "hub_identity_changed" || w.c.base != target.URL {
+		t.Fatalf("another key at %s: %v", w.c.base, err)
+	}
+	target.serve(key, nil)
+	if err := w.verifyConnection(); err != nil {
+		t.Fatal(err)
 	}
 }
 

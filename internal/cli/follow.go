@@ -34,6 +34,11 @@ func movedNotice(err error) (envelope.HubNotice, bool) {
 // be read or written, or changed meanwhile, so the same follow can succeed later.
 var errMoveUnsaved = errors.New("hub move not saved")
 
+// moveUnsaved keeps cause, so that a watch can tell missing rights from a busy file.
+func moveUnsaved(reason string, cause error) error {
+	return &relocationError{Code: "relocation_unverified", Reason: reason, Err: fmt.Errorf("%w: %w", errMoveUnsaved, cause)}
+}
+
 // errMoveOvertaken marks a refusal that another process causes by following the
 // same move first.
 var errMoveOvertaken = errors.New("hub move already made")
@@ -67,7 +72,7 @@ func (a *app) follow(ctx context.Context, name string, p Profile, n envelope.Hub
 		default:
 			return refuse(reason)
 		}
-		return "", &relocationError{Code: "relocation_unverified", Reason: reason, Err: errMoveUnsaved}
+		return "", moveUnsaved(reason, err)
 	}
 	allow := p.AllowInsecureHTTP || a.getenv(insecureEnv) == "1"
 	// Refuse a secret-bearing URL before any request, and before printing it.

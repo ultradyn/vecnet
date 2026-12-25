@@ -1988,7 +1988,7 @@ Any failure is exit 1 `relocation_unverified` with the reason.
 | `relocation_unverified` | client, exit 1 | A follow or repoint check failed, the hub sent an invalid moving notice, there is no active moving notice to follow, or `VECNET_NO_FOLLOW=1` | Nothing was changed; check the notice and the new hub, or run `profile follow` |
 | `hub_identity_changed` | client, exit 1 | The hub's key is not the pin or endorsed by it (`watch`), or `profile pin` met a new key without a matching `--accept` | Confirm the fingerprint out of band, then `vecnet profile pin --accept <fingerprint>` |
 | `hub_identity_unverified` | client, exit 1 (`watch`) | A pinned hub served an identity that does not prove its key | Check the hub; nothing was sent to it |
-| `profile_changed` | client, exit 1 (`watch`) | The watched profile's hub or secret changed while it ran | Re-run `watch` |
+| `profile_changed` | client, exit 1 (`watch`) | The watched profile's hub or secret changed while it ran, and not by a move that `watch` could take over. When missing access rights kept it from that, the reason names the file | Re-run `watch` |
 
 Posting and clearing notices use the existing `invalid_value`, `invalid_body`, `forbidden` and `not_found`.
 

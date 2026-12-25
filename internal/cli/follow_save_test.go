@@ -284,10 +284,17 @@ func TestWatchRefusalStandsWhenPinsAreBusy(t *testing.T) {
 	bad.Message = "changed after signing"
 	good := h.notice
 	pins := h.pins(t)
-	// A directory in the place of the lock file fails every lock at once.
-	if err := cliFixtureMkdirAll(pins+".lock", 0o700); err != nil {
+	saved := pinsLockWait
+	pinsLockWait = 20 * time.Millisecond
+	t.Cleanup(func() { pinsLockWait = saved })
+	if err := cliFixtureMkdirAll(filepath.Dir(pins), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	unlock, err := lockPath(t.Context(), pins+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
 	follow := func(n envelope.HubNotice) error {
 		cfg, err := loadConfig(h.path)
 		if err != nil {

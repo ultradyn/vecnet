@@ -391,6 +391,7 @@ type watcher struct {
 	heldPin               heldPin
 	heldPinTold           bool
 	pinsUnreadTold        bool   // cleared once the saved keys can be used again
+	pinsBusyTold          bool   // the same for keys that another process has open or locked
 	initialized           bool   // names, notices and hook identity fetched from the current hub
 	announceMove          bool   // print the hub_moved line after the next verified connection
 	pin                   string // the key the current hub last proved ("" while unpinned)
@@ -678,9 +679,12 @@ func (w *watcher) verifyConnection() error {
 	connected, ce := hubid.NormalizeURL(w.c.base)
 	if e == nil && ce == nil && expected != connected && p.Secret == w.c.secret {
 		adopted, err := w.adoptFollowed(nil)
-		if err != nil {
-			w.tellPin(&w.pinsUnreadTold, err.Error()+"; the watch tries again")
+		if heldByOther(err) {
+			w.tellPin(&w.pinsBusyTold, err.Error()+"; the watch tries again")
 			return fmt.Errorf("%w: %w", errMoveUnsaved, err)
+		}
+		if err != nil {
+			return profileChanged(err)
 		}
 		if !adopted && w.halfFollowed(p) {
 			if err := w.followNotice(*w.move, false); err != nil {
@@ -689,11 +693,11 @@ func (w *watcher) verifyConnection() error {
 			adopted = true
 		}
 		if adopted {
-			connected = expected
+			return w.verifyConnection() // with the profile that was adopted, which may be newer than p
 		}
 	}
 	if e != nil || ce != nil || expected != connected || p.Secret != w.c.secret {
-		return &relocationError{Code: "profile_changed", Reason: "watch profile changed; re-run the command"}
+		return profileChanged(nil)
 	}
 	w.name, w.profile = name, p
 	allow := p.AllowInsecureHTTP || w.a.getenv(insecureEnv) == "1"
@@ -752,9 +756,28 @@ func (w *watcher) verifyConnection() error {
 	w.pin = doc.Pubkey
 	err = w.savePin(name, p, expected, stored, doc.Pubkey)
 	if err == nil {
-		w.pinsUnreadTold = false
+		w.pinsUnreadTold, w.pinsBusyTold = false, false
 	}
 	return err
+}
+
+// profileChanged ends a watch whose profile names another hub or secret. A
+// started watch uses the new one. why is what kept this watch from going on.
+func profileChanged(why error) error {
+	reason := "watch profile changed"
+	var re *relocationError
+	if errors.As(why, &re) {
+		reason += "; " + re.Reason
+	} else if why != nil {
+		reason += "; " + why.Error()
+	}
+	return &relocationError{Code: "profile_changed", Reason: reason + "; re-run the command"}
+}
+
+// heldByOther reports a file that another process has open or locked. Waiting
+// ends that, unlike missing rights or a damaged file.
+func heldByOther(err error) bool {
+	return errors.Is(err, errStateBusy) || platform.Busy(err)
 }
 
 // savePin stores the key that hub just proved, on first use or after an
@@ -815,7 +838,11 @@ func (w *watcher) savePin(name string, p Profile, hub, stored, key string) error
 // pinsUnread names the saved keys that err kept from being read, once. The
 // watch tries again.
 func (w *watcher) pinsUnread(err error) error {
-	w.tellPin(&w.pinsUnreadTold, err.Error()+"; repair that file or its permissions, and the watch goes on")
+	if platform.Busy(err) {
+		w.tellPin(&w.pinsBusyTold, err.Error()+"; another program has that file open, and the watch tries again")
+	} else {
+		w.tellPin(&w.pinsUnreadTold, err.Error()+"; repair that file or its permissions, and the watch goes on")
+	}
 	return fmt.Errorf("%w: %v", errPinsUnreadable, err)
 }
 
@@ -833,48 +860,62 @@ var errPinsUnreadable = errors.New("saved hub keys cannot be read")
 // profile (Decision 6 rewrites every profile on the hub): the config names
 // the recorded destination, pins.json records a move from the hub this watch
 // uses (for n, that very notice) with the pin this watch last verified, and
-// the secret is unchanged. Config and pins are read under the pins lock, which
-// follow holds while it writes both. The watch then switches hubs; the next
+// the secret is unchanged. The watch then switches hubs; the next
 // verifyConnection proves the new hub against the pin before any bearer use.
-// An error means that the files could not be read, which decides nothing.
+// An error means that the files could not be read.
 func (w *watcher) adoptFollowed(n *envelope.HubNotice) (bool, error) {
-	var (
-		r       pinRecord
-		name    string
-		p       Profile
-		profErr error
-	)
-	err := w.a.updatePins(func(records map[string]pinRecord) error {
+	for again := true; ; again = false {
+		name, p, r, locked, err := w.readFollowed()
+		if err != nil {
+			return false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
+		}
+		if name != w.name || p.Secret != w.c.secret {
+			return false, nil
+		}
+		hub, e1 := hubid.NormalizeURL(p.Hub)
+		from, e2 := hubid.NormalizeURL(w.c.base)
+		if e1 != nil || e2 != nil || hub == from {
+			return false, nil
+		}
+		m := r.LastMove
+		if m != nil && m.From == from && m.To == hub && r.Hub == hub && r.Pubkey != "" && (w.pin == "" || r.Pubkey == w.pin) {
+			if n != nil {
+				next, e := hubid.NormalizeURL(n.NewURL)
+				if e != nil || next != hub || m.NoticeID != n.NoticeID {
+					return false, nil
+				}
+			}
+			w.switchHub(p.Hub)
+			return true, nil
+		}
+		// Without the lock this may be the moment between the two saves of a follow.
+		if locked || !again || !w.pause(watchMinBackoff) {
+			return false, nil
+		}
+	}
+}
+
+// readFollowed reads the profile and its pin record under the pins lock, which
+// follow holds while it writes both. A watch that may not take the lock reads
+// them without it.
+func (w *watcher) readFollowed() (name string, p Profile, r pinRecord, locked bool, err error) {
+	var profErr error
+	err = w.a.updatePins(func(records map[string]pinRecord) error {
 		_, name, p, profErr = w.a.profileSelection()
 		r = records[name]
 		return errPinsReadOnly
 	})
 	if errors.Is(err, errPinsReadOnly) {
-		err = profErr
+		return name, p, r, true, profErr
 	}
-	if localFileError(err) {
-		return false, fmt.Errorf("cannot check whether the profile followed a move: %w", err)
+	if heldByOther(err) {
+		return name, p, r, false, err
 	}
-	if err != nil || name != w.name || p.Secret != w.c.secret {
-		return false, nil
+	if _, name, p, err = w.a.profileSelection(); err != nil {
+		return name, p, r, false, err
 	}
-	hub, e1 := hubid.NormalizeURL(p.Hub)
-	from, e2 := hubid.NormalizeURL(w.c.base)
-	m := r.LastMove
-	if e1 != nil || e2 != nil || hub == from || m == nil || m.From != from || m.To != hub || r.Hub != hub || r.Pubkey == "" {
-		return false, nil
-	}
-	if w.pin != "" && r.Pubkey != w.pin {
-		return false, nil
-	}
-	if n != nil {
-		next, e := hubid.NormalizeURL(n.NewURL)
-		if e != nil || next != hub || m.NoticeID != n.NoticeID {
-			return false, nil
-		}
-	}
-	w.switchHub(p.Hub)
-	return true, nil
+	records, err := w.a.savedPins()
+	return name, p, records[name], false, err
 }
 
 // switchHub points the watch at a followed hub. Names, notices and the hook
@@ -1061,7 +1102,7 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 	known := w.knownKey(own, stored)
 	switch {
 	case unread != nil:
-		err = &relocationError{Code: "relocation_unverified", Reason: "the move was not saved: " + unread.Error(), Err: errMoveUnsaved}
+		err = moveUnsaved("the move was not saved: "+unread.Error(), unread)
 	case known != stored && hubid.VerifyNotice(known, n) != nil:
 		// follow knows only the stored pin, and without one would trust the
 		// old hub's key anew.
@@ -1077,13 +1118,19 @@ func (w *watcher) followNotice(n envelope.HubNotice, scheduled bool) error {
 			w.followAttempts = 0
 			return nil
 		}
+		undecided := adoptErr != nil && errors.Is(err, errMoveOvertaken)
+		if undecided && !heldByOther(adoptErr) {
+			return profileChanged(adoptErr)
+		}
+		if _, _, p, e := w.a.profileSelection(); e == nil && normalizeHub(p.Hub) != normalizeHub(w.c.base) && localFileError(err) && !heldByOther(err) {
+			return profileChanged(err) // half followed, and this watch may not write the record
+		}
 		reason := err.Error()
 		var re *relocationError
 		if errors.As(err, &re) {
 			reason = re.Reason
 		}
 		later, warned := errMoveUnavailable, &w.followWarned
-		undecided := adoptErr != nil && errors.Is(err, errMoveOvertaken)
 		if undecided {
 			reason = adoptErr.Error()
 		}

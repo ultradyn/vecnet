@@ -369,6 +369,27 @@ func TestBusyDisplayStateNamesNoAccessRights(t *testing.T) {
 	}
 }
 
+// Saved keys that another program has open are in no need of repair.
+func TestWatchBusyPinsNeedNoRepair(t *testing.T) {
+	hub := newPinHub(t, testIdentityKey(t, "1"), nil)
+	w, pins, _, errs := provedWatch(t, hub, nil)
+	onBusy(t, func(int) {})
+	h := openExclusive(t, pins)
+	for range 2 {
+		if err := w.verifyConnection(); !errors.Is(err, errPinsUnreadable) {
+			t.Errorf("busy pins: %v", err)
+		}
+	}
+	windows.CloseHandle(h)
+	if got := errs.String(); strings.Count(got, "\n") != 1 || strings.Contains(got, "repair") || !strings.Contains(got, "another program has that file open") {
+		t.Errorf("stderr = %q", got)
+	}
+	damagePins(t, pins)
+	if err := w.verifyConnection(); !errors.Is(err, errPinsUnreadable) || strings.Count(errs.String(), "repair that file") != 1 {
+		t.Errorf("damaged pins: %v, stderr %q", err, errs.String())
+	}
+}
+
 // Nor is it an outage of the hub when the key it proved cannot be saved yet.
 func TestWatchHoldsTheKeyWhilePinsAreBusy(t *testing.T) {
 	hub := newPinHub(t, testIdentityKey(t, "1"), nil)

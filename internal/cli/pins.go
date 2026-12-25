@@ -52,6 +52,11 @@ func readPins(path string) (map[string]pinRecord, error) {
 	}
 	return m, nil
 }
+
+// pinsLockWait bounds the wait for another process that holds the pins lock.
+// Tests replace it.
+var pinsLockWait = 2 * time.Second
+
 func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	path, err := pinsPath(a.getenv)
 	if err != nil {
@@ -67,7 +72,7 @@ func (a *app) updatePins(fn func(map[string]pinRecord) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, pinsLockWait)
 	defer cancel()
 	unlock, err := lockPath(ctx, path+".lock")
 	if err != nil {
@@ -194,7 +199,7 @@ func (a *app) ensureRelayPin(name string, c *client) {
 
 type relocationError struct {
 	Code, Reason string
-	Err          error // errMoveUnsaved, errMoveOvertaken, or nil for any other refusal
+	Err          error // errMoveUnsaved with its cause, errMoveOvertaken, or nil for any other refusal
 }
 
 func (e *relocationError) Error() string {

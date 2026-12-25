@@ -443,6 +443,21 @@ func newPinHub(t *testing.T, key hubid.Key, previous *envelope.HubKeyPrevious) *
 	return h
 }
 
+// endStreamsUntil ends every stream until condition holds. A delivery that was
+// held back has ended its own stream, so there may be none to end.
+func (h *pinHub) endStreamsUntil(t *testing.T, condition func() bool) {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for !condition() {
+		select {
+		case h.end <- struct{}{}:
+		case <-time.After(10 * time.Millisecond):
+		case <-timeout:
+			t.Fatal("timed out ending streams")
+		}
+	}
+}
+
 func (h *pinHub) serve(key hubid.Key, previous *envelope.HubKeyPrevious) {
 	h.signer.Store(&key)
 	h.key.Store(&envelope.HubIdentity{Pubkey: key.Pubkey(), Previous: previous})
