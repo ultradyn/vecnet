@@ -301,7 +301,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		return false, e
 	}
 	// Inherited DACLs do not establish TokenUser ownership on elevated tokens.
-	tmp, e := platform.MkdirTemp(root(home), ".release-*")
+	tmp, e := platform.MkdirTemp(root(home), staged+"*")
 	if e != nil {
 		return false, e
 	}

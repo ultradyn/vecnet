@@ -16,18 +16,22 @@ const (
 	pruneLimit  = 2 * time.Second
 	pruneAge    = 24 * time.Hour
 	keepBackups = 3
+	// A release is staged under this name. A killed upgrade leaves it behind.
+	staged    = ".release-"
+	stagedAge = time.Hour
 	// A directory of this name is no release, so nothing needs it to be complete.
 	discarded     = ".old-release-"
 	repairBackups = "repair-backups"
 )
 
-var releaseName = regexp.MustCompile(`[0-9a-f]{64}`)
+var releaseName = regexp.MustCompile(`[0-9a-f]{64}|\.release-[0-9a-z]+`)
 
-// prune removes the releases before previous, and old backups. It runs under
-// install.lock once release is active, and only for a new release: a repair of
-// the same one does not know which came before. Whatever is in use, was changed
-// within a day or cannot be judged stays for a later upgrade, and so does what the
-// time limit leaves. Nothing is reported, because the upgrade itself is done.
+// prune removes the releases before previous, what killed upgrades staged, and old
+// backups. It runs under install.lock once release is active, and only for a new
+// release: a repair of the same one does not know which came before. Whatever is in
+// use, was changed recently or cannot be judged stays for a later upgrade, and so
+// does what the time limit leaves. Nothing is reported, because the upgrade itself
+// is done.
 func prune(ctx context.Context, home, release, previous string) {
 	ctx, cancel := context.WithTimeout(ctx, pruneLimit)
 	defer cancel()
@@ -36,8 +40,14 @@ func prune(ctx context.Context, home, release, previous string) {
 		return
 	}
 	for _, d := range list(home, root(home)) {
-		if d.IsDir() && validHash(d.Name()) && d.Name() != filepath.Base(release) && d.Name() != filepath.Base(previous) && !used[strings.ToLower(d.Name())] {
-			discard(ctx, home, filepath.Join(root(home), d.Name()))
+		if !d.IsDir() || used[strings.ToLower(d.Name())] {
+			continue
+		}
+		if validHash(d.Name()) && d.Name() != filepath.Base(release) && d.Name() != filepath.Base(previous) {
+			discard(ctx, home, filepath.Join(root(home), d.Name()), pruneAge)
+		}
+		if strings.HasPrefix(d.Name(), staged) {
+			discard(ctx, home, filepath.Join(root(home), d.Name()), stagedAge)
 		}
 	}
 	kept := []string{}
@@ -124,16 +134,16 @@ func pruneBackups(ctx context.Context, home string, kept []string) {
 		}
 	}
 	for _, b := range old(trees) {
-		discard(ctx, home, b.path)
+		discard(ctx, home, b.path, pruneAge)
 	}
 }
 
-// discard renames a tree that is safe to remove and unchanged for a day. A release
+// discard renames a tree that is safe to remove and unchanged for age. A release
 // is whole or gone under its name: with files missing it would block every return
 // to that version, and Windows does not delete a file that is open.
-func discard(ctx context.Context, home, path string) {
+func discard(ctx context.Context, home, path string, age time.Duration) {
 	changed, e := safeBackupTree(ctx, path)
-	if e == nil && time.Since(changed) >= pruneAge && ctx.Err() == nil {
+	if e == nil && time.Since(changed) >= age && ctx.Err() == nil {
 		_ = os.Rename(path, filepath.Join(root(home), discarded+rand.Text()))
 	}
 }

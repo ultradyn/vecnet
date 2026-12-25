@@ -210,7 +210,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return false, e
 	}
-	tmp, e := os.MkdirTemp(root(home), ".release-*")
+	tmp, e := os.MkdirTemp(root(home), staged+"*")
 	if e != nil {
 		return false, e
 	}

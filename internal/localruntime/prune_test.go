@@ -130,6 +130,37 @@ func TestPruneKeepsWhatIsNeeded(t *testing.T) {
 	ReleaseNames(t, home) // reports what the removal left behind
 }
 
+// A killed upgrade leaves the release that it was staging.
+func TestPruneRemovesStagedReleases(t *testing.T) {
+	stale, used, recent := staged+"1234567890", staged+"ABCDEFGHIJ", staged+"0987654321"
+	home := pruneHome(t, hash("1"), stale, used, recent)
+	now := time.Now()
+	for name, age := range map[string]time.Duration{stale: 2 * time.Hour, recent: 30 * time.Minute} {
+		if e := os.Chtimes(filepath.Join(root(home), name, "sub", "file"), now, now.Add(-age)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	run := func() { prune(context.Background(), home, filepath.Join(root(home), hash("1")), "") }
+	processes(t, func(context.Context, func(string)) error { return errors.New("not permitted") })
+	run()
+	if _, e := os.Lstat(filepath.Join(root(home), stale)); e != nil {
+		t.Errorf("removed without a process list: %v", e)
+	}
+	processes(t, func(_ context.Context, visit func(string)) error {
+		visit(filepath.Join(root(home), used, "vecnet"))
+		return nil
+	})
+	run()
+	if _, e := os.Lstat(filepath.Join(root(home), stale)); !errors.Is(e, fs.ErrNotExist) {
+		t.Errorf("kept %s: %v", stale, e)
+	}
+	for _, name := range []string{used, recent} {
+		if _, e := os.Lstat(filepath.Join(root(home), name)); e != nil {
+			t.Errorf("removed %s: %v", name, e)
+		}
+	}
+}
+
 func TestPruneKeepsBackupsOfToday(t *testing.T) {
 	home := pruneHome(t, hash("1"))
 	processes(t, func(context.Context, func(string)) error { return nil })
