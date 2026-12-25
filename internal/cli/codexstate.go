@@ -99,8 +99,9 @@ var tempSweeps struct {
 	last map[string]time.Time
 }
 
-// stateTemp is a name that platform.CreateTemp made for the writer of a JSON file.
-var stateTemp = regexp.MustCompile(`^\..+\.json\.[0-9a-f]{24}$`)
+// stateTemp is a name that platform.CreateTemp made for the writer of a JSON file, or
+// of the opt-outs or a pending send beside the Codex bindings.
+var stateTemp = regexp.MustCompile(`^\..+\.json(\.optout|\.[0-9a-f]{32}\.pending)?\.[0-9a-f]{24}$`)
 
 // sweepStateTemps removes temporary files that killed writers left in dir, at
 // most once an hour. It holds no lock of the other profiles, so a file has to be a

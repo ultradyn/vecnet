@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -162,5 +163,41 @@ func TestCacheWriteSweepsOldTemps(t *testing.T) {
 	}
 	if tempsLeft(t, ch.dir, keep) {
 		t.Fatal("old temporary files are left")
+	}
+}
+
+// The bindings, the opt-outs and the pending sends come from the same writer.
+func TestCodexBindingWriteSweepsOldTemps(t *testing.T) {
+	for _, command := range []string{"bind", "unbind"} {
+		t.Run(command, func(t *testing.T) {
+			f := newBindFixture(t)
+			f.bind("p", bindT1)
+			dir, pending := filepath.Dir(f.path), "bindings.json."+strings.Repeat("a", 32)+".pending"
+			keep := plantTemps(t, dir)
+			temps := []string{".bindings.json" + tempHex, ".bindings.json.optout" + tempHex, "." + pending + tempHex}
+			old := time.Now().Add(-25 * time.Hour)
+			for _, name := range append([]string{pending, ".bindings.json.other" + tempHex}, temps...) {
+				if err := cliFixtureWriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(filepath.Join(dir, name), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			forgetTempSweeps(t)
+			if command == "bind" {
+				f.bind("q", bindT2)
+			} else {
+				f.ok("unbind")
+			}
+			if tempsLeft(t, dir, append(keep, pending, ".bindings.json.other"+tempHex, "bindings.json")) {
+				t.Error("old temporary files are left")
+			}
+			for _, name := range temps {
+				if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s is left: %v", name, err)
+				}
+			}
+		})
 	}
 }

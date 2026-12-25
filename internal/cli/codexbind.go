@@ -549,6 +549,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if err := writeCodexDurable(path, encoded); err != nil {
 		return err
 	}
+	sweepStateTemps(filepath.Dir(path), time.Now())
 	if args[0] == "unbind" {
 		fmt.Fprintln(a.stdout, "unbound Codex binding")
 		return nil
