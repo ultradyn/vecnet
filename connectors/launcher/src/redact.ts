@@ -92,9 +92,9 @@ const JOINING = /\b(?:eval|ssh|watch|parallel)\b/;
  */
 export function redactCommandText(s: string): { text: string; changed: boolean; unsure: boolean } {
   const src = redactTokens(s);
-  let found: RegExpExecArray | null | undefined;
+  let found: RegExpExecArray | null | undefined, foundFrom = 0;
   function find(from: number): RegExpExecArray | null {
-    if (found === undefined || (found && found.index < from)) { SECRET_START.lastIndex = from; found = SECRET_START.exec(src); }
+    if (found === undefined || from < foundFrom || (found && found.index < from)) { SECRET_START.lastIndex = foundFrom = from; found = SECRET_START.exec(src); }
     return found;
   }
   if (!find(0) && src === s) return { text: s, changed: false, unsure: false };
@@ -183,7 +183,7 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
     const first = header ? start - before.length + header.index : -1;
     alone = !joined && (first === 0 || (opens(first) && kinds[at - 1] === QUOTED));
     // Outside quotes the next line, and the word after NAME=Bearer, is a command.
-    if (kinds[at - 1] === STOP && (src.slice(start, at).includes('\n') || /(?:^|[\s;|&(])[A-Za-z_]\w{0,64}=$/.test(before))) return at;
+    if (kinds[at - 1] === STOP && (src.slice(start, at).includes('\n') || (before.endsWith('=') && /(?:^|[\s;|&(])[A-Za-z_]\w{0,64}=$/.test(before)))) return at;
     const end = endOf(start, at);
     hide(at, end, !alone);
     return showRest(end);
@@ -192,7 +192,6 @@ export function redactCommandText(s: string): { text: string; changed: boolean; 
     const at = m.index + m[0].length;
     // The word can end in Bearer, with the value after the space.
     scan = Math.max(at, (m[1] === undefined ? hideToken(m.index, at) : hideURL(m.index, at)) - 6);
-    found = undefined;
   }
   text += src.slice(done);
   return { text, changed: text !== s, unsure: unsure || (!read && text !== s) };
