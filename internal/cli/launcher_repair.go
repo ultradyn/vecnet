@@ -748,6 +748,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if keeps(baseline, meta) {
 		return done, errLauncherKept
 	}
+	if again == "" {
+		installed = meta // What is on disk cannot be read as a launcher.
+	}
 	if !launcherHasProject(meta.ProjectRoots, projectRoot) {
 		return done, errors.New("project root is not enrolled in this managed launcher" + again)
 	}
@@ -769,7 +772,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var oldRaw []byte
 	if intent != nil {
 		if !bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest) {
-			return done, fmt.Errorf("an upgrade to another version was started and not finished; review the launcher, then run %s", launcherInstallCommand(meta, intent.WasActive))
+			return done, fmt.Errorf("an earlier upgrade was not finished; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
 		if err = launcherDecode(intent.OldMetadata, &old); err != nil {
 			return done, err
@@ -786,13 +789,13 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		oldRaw = intent.OldMetadata
 		if !bytes.Equal(current, oldRaw) && !bytes.Equal(current, target.Raw) {
-			return done, errors.New("managed metadata changed during pending repair")
+			return done, fmt.Errorf("managed metadata changed during pending repair; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
 	} else {
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(meta, false))
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(installed, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))

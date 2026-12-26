@@ -679,6 +679,70 @@ func TestLauncherRepairNamesACommandThatHelps(t *testing.T) {
 	}
 }
 
+// An installation that stopped before the inventory leaves an older record. The
+// printed command must keep what was chosen last, or it replaces that code.
+func TestLauncherRepairCommandFollowsTheInstalledLauncher(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"stopped before the inventory", "differs from verified target"},
+		{"stopped before the old upgrade was cleared", "an earlier upgrade was not finished"},
+		{"stopped there, with the same version", "changed during pending repair"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUnrecordedRepair(t, true)
+			dir := filepath.Dir(art.Path)
+			pending := filepath.Join(dir, "repair-pending.json")
+			row := art
+			if tc.name != "stopped before the inventory" {
+				if tc.name == "stopped before the old upgrade was cleared" {
+					localVersion = "0.2.9"
+				}
+				if err := os.WriteFile(filepath.Join(state, "fail-restart"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				row.Hash = launcherHash(launcherTestRead(t, art.Path))
+				if _, err := a.repairLauncherArtifact(project, row); err == nil {
+					t.Fatal("a failed service manager counted as done")
+				}
+				if err := os.Remove(filepath.Join(state, "fail-restart")); err != nil {
+					t.Fatal(err)
+				}
+				localVersion = "0.3.0"
+			}
+			var unfinished []byte
+			if row.Hash != art.Hash {
+				unfinished = launcherTestRead(t, pending)
+			}
+			own := launcherTestSource(t)
+			if code, _, errs := f.run(t, "install", "--write", "--source", own); code != 0 {
+				t.Fatal(errs)
+			}
+			if unfinished != nil {
+				if err := os.WriteFile(pending, unfinished, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := a.repairLauncherArtifact(project, row)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "launcher install --write") || !strings.Contains(err.Error(), " --source '"+own+"'") {
+				t.Fatalf("the own source is not named: %v", err)
+			}
+		})
+	}
+	// Without a readable record of the installed launcher the older one has to do.
+	t.Run("damaged", func(t *testing.T) {
+		_, a, project, art, _ := launcherUnrecordedRepair(t, true)
+		var meta launcherManaged
+		if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(art.Path, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.repairLauncherArtifact(project, art); err == nil || !strings.Contains(err.Error(), "vecnet --net 'launcher/test' launcher install --write --node '"+meta.Node+"'") {
+			t.Fatalf("no way out named: %v", err)
+		}
+	})
+}
+
 // A choice that the command left out would be undone by the installation.
 func TestLauncherInstallCommandKeepsTheChoices(t *testing.T) {
 	node, err := os.Executable()
