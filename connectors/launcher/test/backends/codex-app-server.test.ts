@@ -2539,17 +2539,35 @@ for (const how of ['cancel', 'settle'] as const) for (const look of ['is slow', 
   test(`a lost launch prompt is not sent again behind a stored ${how} whose first request to Codex ${look}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const p = await promptLookup(t, look.endsWith('launcher')), { s, f, h } = p, next = look === 'is refused once' ? undefined : f.daemon.holdNextResponse('thread/turns/list');
     if (!next) f.daemon.failNext('thread/turns/list', { code: -32603, message: 'busy' });
-    const { d } = await askEnd(s, how, p); await (next ? next.received : until(() => /session (?:cancel failed|end not finished)/.test(h.log.text()), 'the failed try'));
-    p.lookup.release(); await settle(100); assert.equal(f.methods('turn/start').length, 1); next?.release();
+    const { d } = await askEnd(s, how, p);
+    // A settle asks for the prompt itself first, and Codex reads for one of the two at a time.
+    await (how === 'settle' ? settle(50) : next ? next.received : until(() => /session cancel failed/.test(h.log.text()), 'the failed try'));
+    p.lookup.release(); await next?.received; await settle(100); assert.equal(f.methods('turn/start').length, 1); next?.release();
     for (let n = 0; n < 60 && !p.over().length; n++) { h.clock.advance(1000); await settle(10); }
     assert.deepEqual(p.over(), [how === 'cancel' ? 'cancelled' : 'succeeded']); assert.equal(f.methods('turn/start').length, 1); assert.equal(s.thread().archived, true);
     await until(() => s.receipts(d!.delivery_id).length > 0 && s.receipts(p.d.delivery_id).length > 0, 'the receipts'); assert.deepEqual([s.receipts(d!.delivery_id), s.receipts(p.d.delivery_id)].map(r => r.map(x => x.state)), [['processed'], ['failed']]);
   });
 }
+for (const seconds of [0, 5, 40]) for (const turn of ['has ended', 'runs', 'never began'] as const) {
+  if (turn !== 'has ended' && seconds === 40) continue;
+  test(`a settle while the first turn/start has no answer yet, Codex away for ${seconds} s, and its turn ${turn}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    f.daemon.failNext('turn/start', turn === 'never began' ? 'drop' : 'accept-drop'); let away = false; const cut = () => { if (away) f.daemon.failNext('initialize', 'drop'); };
+    f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' }); await h.push('delivery', d); await until(() => h.statuses(jobId).some(x => x.state === 'running'), 'the running job');
+    if (seconds) { away = true; for (let n = 0; n < 80; n++) cut(); f.daemon.disconnect(); await settle(20); } if (turn === 'has ended') f.daemon.complete(s.thread().turns[0].id, [final('the result')]);
+    const { d: stop } = await askEnd(s, 'settle', { jobId, thread }); for (let n = 0; n < seconds; n++) { h.clock.advance(1000); await settle(5); } if (seconds) assert.equal(h.statuses(jobId).length, 2);
+    f.daemon.clearFailures('initialize'); f.daemon.setMethodUnavailable('thread/turns/list');
+    for (let n = 0; n < 90 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]); assert.equal(f.methods('turn/start').length, 1); assert.equal(s.thread().archived, true);
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), turn === 'has ended' ? ['the result'] : []); await until(() => s.receipts(d.delivery_id).length > 0 && s.receipts(stop!.delivery_id).length > 0, 'the receipts');
+    assert.deepEqual(s.receipts(d.delivery_id).map(r => [r.state, r.note]), [turn === 'has ended' ? ['processed', undefined] : ['failed', turn === 'runs' ? 'session_ended' : 'the launch instructions never ran']]); assert.deepEqual(s.receipts(stop!.delivery_id).map(r => r.state), ['processed']);
+    assert.ok(s.thread().turns.every(x => x.status !== 'inProgress'));
+  });
+}
 test('a lost launch prompt goes out once more when Codex refuses the settle that held it back', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const p = await promptLookup(t), { s, f, h } = p; f.daemon.failNext('thread/archive', { code: -32603, message: 'cannot archive' });
-  const { d } = await askEnd(s, 'settle', p); await until(() => f.methods('thread/archive').length === 1, 'the settle'); await until(() => s.receipts(d!.delivery_id).length > 0, 'the refusal'); assert.deepEqual(s.receipts(d!.delivery_id).map(r => r.state), ['failed']);
-  p.lookup.release(); await s.pass(() => f.methods('turn/start').length === 2, 'the prompt'); f.daemon.complete(s.thread().turns[0].id, [final('the result')]);
+  const { d } = await askEnd(s, 'settle', p); await settle(50); p.lookup.release(); await until(() => f.methods('thread/archive').length === 1, 'the settle'); await until(() => s.receipts(d!.delivery_id).length > 0, 'the refusal'); assert.deepEqual(s.receipts(d!.delivery_id).map(r => r.state), ['failed']);
+  await s.pass(() => f.methods('turn/start').length === 2, 'the prompt'); f.daemon.complete(s.thread().turns[0].id, [final('the result')]);
   await s.pass(() => h.replies(p.thread).length > 0 && s.receipts(p.d.delivery_id).length > 0, 'the result'); assert.deepEqual(s.receipts(p.d.delivery_id).map(r => r.state), ['processed']);
   const again = await askEnd(s, 'settle', p); await s.pass(() => p.over().length > 0, 'the end'); assert.deepEqual(p.over(), ['succeeded']); assert.equal(f.methods('turn/start').length, 2); await until(() => s.receipts(again.d!.delivery_id).length > 0, 'the receipt');
 });

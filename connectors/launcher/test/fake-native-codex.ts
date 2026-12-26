@@ -242,6 +242,7 @@ export async function startFakeNativeCodex(dir: string) {
   return {
     home, socketPath, target, requests, serverRequests, replies, paths, threads, noRolloutResumeFailures, acceptedResumes,
     failNext(method: string, failure: Failure) { failures.set(method, [...(failures.get(method) ?? []), failure]); },
+    clearFailures(method: string) { failures.delete(method); },
     setMethodUnavailable(method: string, failure?: { code: number; message: string }) {
       if (failure) unavailable.set(method, failure); else unavailable.delete(method);
     },

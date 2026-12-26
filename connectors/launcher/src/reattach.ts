@@ -23,6 +23,7 @@ function resumingHandle(handle: SessionHandle, job: JobRow, deps: LaunchDeps): S
     interrupt:reason => handle.interrupt(reason),activity:() => handle.activity(),
     ...(handle.park ? {park:() => handle.park!()} : {}),settle:mode => handle.settle(mode),
     ...(handle.promptArrival ? {promptArrival:() => handle.promptArrival!()} : {}),
+    ...(handle.promptTaken ? {promptTaken:() => handle.promptTaken!()} : {}),
   };
 }
 function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {

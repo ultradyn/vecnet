@@ -156,6 +156,9 @@ export interface SessionHandle {
   /** Only while a restart left it open whether the agent has its launch prompt:
    * resolves when it has. Input that is sent before would overtake the prompt. */
   promptArrival?(): Promise<void> | undefined;
+  /** Whether the agent has its launch prompt, asked without sending it. False: it has not, and will not get it by itself.
+   * Throws input_unresolved when the backend answers and cannot tell. */
+  promptTaken?(): Promise<boolean>;
 }
 
 export type ReattachResult =

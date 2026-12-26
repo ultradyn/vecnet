@@ -1563,6 +1563,34 @@ for (const [state, goes] of [[{ kind: 'ended', reason: 'exited', resumable: fals
     if (!goes) { await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'session_ended' }]); }
   });
 }
+const NEVER_RAN = 'the launch instructions never ran';
+/** A lane whose agent may still lack its launch prompt. `asked` answers whether it has it. */
+async function promptUnsure(t: TestContext, asked?: () => Promise<boolean>) {
+  const s = await setup(t, { attach: false }); s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
+  const turns = s.handle.turns.bind(s.handle); let sent = 0; s.handle.promptArrival = () => new Promise(() => {}); if (asked) s.handle.promptTaken = asked;
+  s.handle.turns = async function* (after, signal) { if (!s.handle.promptTaken || !await s.handle.promptTaken().catch(() => false)) { await s.clock.sleep(5000, signal); sent++; } yield* turns(after, signal); };
+  s.lane.attach(s.handle); await tick(); return { ...s, sent: () => sent, note: () => s.receipts().map(r => [r.delivery_id, r.state, r.note]) };
+}
+for (const ended of ['settled', 'deadline'] as const) {
+  test(`an end (${ended}) while the launch prompt is open posts the result of a turn that the backend began with it`, async t => {
+    let answers = false; const s = await promptUnsure(t, async () => { if (!answers) throw new Error('unreachable'); return true; }); s.publish(finished('one', 'the result'));
+    await s.lane.settle('requested', ended); for (let n = 0; n < 40; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []); answers = true;
+    for (let n = 0; n < 35; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', ended]]);
+    assert.deepEqual(s.note(), [['dly_launch', 'processed', undefined]]);
+  });
+}
+test('an end while the launch prompt is open does not wait for a prompt that never arrived, or a turn that runs, and a cancel asks nothing', async t => {
+  const none = await promptUnsure(t, async () => false); await none.lane.settle('requested', 'settled'); assert.deepEqual(none.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(none.note(), [['dly_launch', 'failed', NEVER_RAN]]); assert.equal(none.sent(), 0);
+  const runs = await promptUnsure(t, async () => true), activity = runs.handle.activity.bind(runs.handle); runs.handle.activity = async () => ({ ...await activity(), turnRunning: true });
+  await runs.lane.settle('requested', 'settled'); assert.deepEqual(runs.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(runs.note(), [['dly_launch', 'failed', 'session_ended']]);
+  const old = await promptUnsure(t); await old.lane.settle('requested', 'settled'); assert.deepEqual(old.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(old.note(), [['dly_launch', 'failed', 'session_ended']]);
+  let asked = 0; const stop = await promptUnsure(t, async () => { asked++; throw new Error('unreachable'); }); asked = 0; await stop.lane.cancel('req'); assert.deepEqual(stop.statuses().map(x => x.state), ['cancelled']); assert.equal(asked, 0);
+});
+test('an end waits 10 s at most for a backend that answers but cannot tell whether it has the launch prompt', async t => {
+  const s = await promptUnsure(t, async () => { throw new Error('input_unresolved'); }); await s.lane.settle('requested', 'settled');
+  for (let n = 0; n < 9; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []); s.clock.advance(1000); await tick();
+  assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(s.note(), [['dly_launch', 'failed', 'session_ended']]); assert.equal(s.sent(), 0);
+});
 test('a message whose send failed is not sent again to a session that has exited, and its turn is not held for it', async t => {
   const s = await setup(t, { kind: 'turn_running' }), d = s.message('go on'); let state: SessionState = { kind: 'turn_running', turnId: 'one', since: '' } as SessionState, tries = 0;
   s.handle.state = () => state; s.handle.send = async () => { tries++; state = { kind: 'ended', reason: 'lost', resumable: false }; throw new Error('session is not live'); };

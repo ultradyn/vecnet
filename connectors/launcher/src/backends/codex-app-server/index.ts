@@ -504,6 +504,12 @@ export default definePlugin<CodexConfig>({
       }
       private initialDone() { this.o.initialSent = true; this.o.initialSending = false; this.prompted(); save(this.o); }
       promptArrival() { return this.o.initialSent ? undefined : this.prompt; }
+      async promptTaken() {
+        if (this.o.initialSent || !this.o.initialSending) return !!this.o.initialSent;
+        try { if (!await this.takenBy(this.o.tag + '-initial')) return false; }
+        catch (e) { if (e instanceof PromptNeverTaken) return false; throw e; }
+        this.initialDone(); return true;
+      }
       async send(input: TurnInput, mode: SendMode) {
         if (this.o.settled) throw new Error('Codex session settled');
         if (mode === 'queue') throw new Error('Codex queue belongs to launcher');

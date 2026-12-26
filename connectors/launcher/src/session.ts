@@ -44,8 +44,8 @@ export interface SessionLane {
   stop(): Promise<void>;
 }
 type Ended = EndReason | 'cancel' | 'session_exited';
-/** An end of the job that has begun. With a result the backend session is over. */
-interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean }
+/** An end of the job that has begun. With a result the backend session is over. neverRan: the agent did not get its launch prompt. */
+interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true }
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
@@ -406,12 +406,21 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     return true;
   }
   /** Whether the end waits for a turn that has ended and that the stream has yet to give. The first answer of the backend starts
-   * the 10 s: throws while there is none, as the session cannot be ended then either.
-   * Without its launch prompt the session has no such turn, and the stream would send the prompt. */
+   * the 10 s: throws while there is none, as the session cannot be ended then either. */
   async function unread(ended: Ended): Promise<boolean> {
-    if (promptOpen || unrecorded || !handle) return false;
-    // A stream that failed may have failed on that turn. One that is still reading it holds up an orderly end, but no cancel.
+    if (unrecorded || !handle) return false;
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
+    if (promptOpen) {
+      // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
+      if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
+      let taken: boolean;
+      try { taken = await handle.promptTaken(); }
+      catch (error) { if (!unresolved(error)) throw error; unreadUntil ??= clock.now() + UNREAD_MS; return true; }
+      if (jobOver) return false;
+      if (!taken) { ending!.neverRan = true; return false; }
+      store.set('awaitingTurn', '1'); promptOpen = false;
+    }
+    // A stream that failed may have failed on that turn. One that is still reading it holds up an orderly end, but no cancel.
     const sure = recovering || missed;
     if (!sure && !((streamBroken || orderly) && store.get('awaitingTurn') === '1')) return false;
     if (unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
@@ -486,7 +495,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const { ended, extra } = e;
     ledger.tx(() => {
       const inputs = pending();
-      for (const row of inputs) receipt(row.deliveryId, 'failed', 'session_ended');
+      for (const row of inputs) receipt(row.deliveryId, 'failed', e.neverRan && row.messageId === job().launchMessageId ? 'the launch instructions never ran' : 'session_ended');
       ledger.markInputs(inputs.map(r => r.deliveryId), { state: 'failed' });
       ledger.updateJob(jobId, { sessionKind: 'ended' });
       if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { ...extra, error: ended });
