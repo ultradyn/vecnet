@@ -431,6 +431,9 @@ type hookRead struct {
 	// a first event.
 	patient bool
 	by      time.Time // when set, the read stops by then, unless it is patient
+	// late, when set, is called once a patient read has used up its share of the time
+	// and still waits for a first event.
+	late func()
 	// enough, when set, is told each event and its delivery id, "" for other types,
 	// and reports whether the rest of the page is not needed.
 	enough func(ev envelope.Event, id string) bool
@@ -471,6 +474,8 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 		late.Store(true)
 		if !r.patient || arrived.Load() {
 			stop(errHookPollCut)
+		} else if r.late != nil {
+			r.late()
 		}
 	}).Stop()
 	var page hookEvents

@@ -10,16 +10,16 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const appServerEntryBytes = 1000
 const appServerReplayLimit = 64
 const appServerClaimLimit = 256
-
-var errAppSmallFirst = errors.New("the claim asks for a small page first")
 
 type appServerOut struct {
 	Version    int               `json:"version"`
@@ -104,6 +104,20 @@ func (a *app) appServerBound(s *hookState) {
 		}
 		s.Claims = s.Claims[len(s.Claims)-appServerClaimLimit:]
 	}
+}
+
+// markAppSmall sets app_small in the state file and leaves the rest as it is. The
+// caller holds the lock of the file.
+func markAppSmall(path string) bool {
+	raw, err := platform.ReadFile(path)
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	maps.DeleteFunc(fields, func(key string, _ json.RawMessage) bool { return strings.EqualFold(key, "app_small") })
+	fields["app_small"] = json.RawMessage("true")
+	raw, err = json.Marshal(fields)
+	return err == nil && writeCodexDurable(path, raw) == nil
 }
 
 // hookAppServer runs inside cmdHook's existing deadline and panic supervisor.
@@ -262,32 +276,34 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		return page, e
 	}
 	claimed := []envelope.Event{}
+	var marking sync.Mutex // holds back the save while the mark is written
+	marked := false
 	read := func(r hookRead) (hookEvents, error) {
 		r.by = readTime.save
+		over := false
+		if r.patient && r.limit != hookPollLimit {
+			// A claim whose time is up saves nothing. So the mark for the next one is
+			// written while there is time for it, and the save of a claim that still
+			// gets an event drops it again.
+			r.late = func() {
+				marking.Lock()
+				defer marking.Unlock()
+				if !over {
+					marked = markAppSmall(path)
+				}
+			}
+		}
 		page, e := a.hookPoll(c, r)
+		marking.Lock()
+		over = true
+		marking.Unlock()
 		if e == nil {
 			answered = page.took
 		}
 		return polled(page, e)
 	}
 	mayRead := func() bool { return readTime.more(len(claimed) > 0, answered) }
-	open := func(s *hookState, r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
-	// The first read asks for a whole page if a reference waits or the hub is far away,
-	// unless that was too much for an earlier claim. A claim whose time is up saves
-	// nothing, so the mark for the next one is written before the read.
-	wholeFirst := (stateFile{path}).updateMode(a.ctx, func(s *hookState) error {
-		waits := slices.ContainsFunc(s.Replay, func(r replayRef) bool { return open(s, r) })
-		if s.AppCursor == "" || bool(s.AppSmall) || !waits && readTime.limit(answered) != hookPageLimit {
-			return errAppSmallFirst
-		}
-		s.AppSmall = true
-		return nil
-	}, true, false) == nil
-	small := func() bool { return !wholeFirst && len(claimed) == 0 }
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
-		if wholeFirst {
-			s.AppSmall = false // saved only by a claim that ends in time
-		}
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
@@ -307,6 +323,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			return a.ctx.Err()
 		}
+		// small says that the first read asks for a small page, because a whole one was
+		// too much for the time of an earlier claim.
+		small := func() bool { return bool(s.AppSmall) && len(claimed) == 0 }
 		s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool { return s.has(r.ID) })
 		// Count eligible items cut by either the item or encoded pipe cap. A map
 		// avoids counting an id twice when replay and the new page overlap.
@@ -378,9 +397,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		// The waiting references come before any newer message. One poll from the
 		// exact predecessor of the first finds them all, unless more than a page lies
 		// between them or some of the cursors are purged.
+		open := func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
 		finish := func(again bool) error {
 			for _, r := range s.Replay {
-				if open(s, r) {
+				if open(r) {
 					more[r.ID] = true
 				}
 			}
@@ -394,7 +414,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		waiting := false // a reference is left for the next claim
 		dropped := false
 		for tried := (map[string]bool{}); !waiting; {
-			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(s, r) && !tried[r.After] })
+			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
 			if i < 0 {
 				break
 			}
@@ -408,7 +428,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			tried[first] = true
 			unseen := map[string]bool{}
 			for _, r := range s.Replay {
-				if open(s, r) {
+				if open(r) {
 					unseen[r.ID] = true
 				}
 			}
@@ -440,7 +460,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			after := first
 			for i, ev := range page.Events {
-				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(s, r) }) {
+				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(r) }) {
 					p, e := priorityOf(ev)
 					if e != nil {
 						return e
@@ -572,8 +592,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if len(claimed) == 0 {
 			retry()
 		}
-		// A failure before the end of the time says nothing about the size of the page.
-		if wholeFirst && a.ctx.Err() == nil {
+		if marked && a.ctx.Err() == nil { // a failure says nothing about the size of the page
 			_ = codexUpdateState(a.ctx, path, false, func(s *hookState) error { s.AppSmall = false; return nil })
 		}
 		return hookResult{}

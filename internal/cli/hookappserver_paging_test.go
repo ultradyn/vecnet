@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -220,11 +219,11 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	})
 	t.Run("later claim, nothing arrived", func(t *testing.T) {
 		f := fixture(t, "e1.0")
-		before := f.state(t)
+		before := string(f.bytes(t))
 		stall(f, 1, 0)
 		setHookBudget(t, time.Second)
 		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake")...)
-		if out != "" && !strings.Contains(out, `"retry":true`) || !reflect.DeepEqual(f.state(t), before) {
+		if out != "" && !strings.Contains(out, `"retry":true`) || string(f.bytes(t)) != before {
 			t.Fatalf("output=%q state=%s", out, f.bytes(t))
 		}
 	})
@@ -597,8 +596,7 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 		if out, _ := runHookFormatting(t, f.env, append([]string{"hook"}, f.claimArgs("c2", "wake,wake_idle")...)...); out != "" {
 			t.Fatalf("output=%q, want none", out)
 		}
-		// Only the mark for a claim whose time is up was written before the read.
-		if raw, err := os.ReadFile(f.path + ".kept"); err != nil || strings.Replace(string(raw), `"app_small":true,`, "", 1) != before {
+		if raw, err := os.ReadFile(f.path + ".kept"); err != nil || string(raw) != before {
 			t.Fatalf("state=%s, %v", raw, err)
 		}
 	})
@@ -634,12 +632,29 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 	})
 }
 
-// runEnded is a claim whose time ends when the hub gets a poll that it does not answer.
+func (f *appHookFixture) marked(t *testing.T) bool {
+	t.Helper()
+	return strings.Contains(string(f.bytes(t)), `"app_small":true`)
+}
+
+// untilMarked lets the hub's answer wait until the claim has written its mark.
+func (f *appHookFixture) untilMarked(t *testing.T) {
+	for end := time.Now().Add(15 * time.Second); !f.marked(t); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Error("no mark")
+			return
+		}
+	}
+}
+
+// runEnded is a claim whose time ends before the hub answers a poll, but after the
+// claim has written its mark.
 func (f *appHookFixture) runEnded(t *testing.T, nonce, priorities string) string {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	f.answerWith(func(_ int, _ http.ResponseWriter, r *http.Request) bool {
+		f.untilMarked(t)
 		cancel()
 		<-r.Context().Done()
 		return true
@@ -659,7 +674,6 @@ func (f *appHookFixture) runEnded(t *testing.T, nonce, priorities string) string
 // A claim whose time ended without one event of a whole page leaves a mark. The next
 // ones ask for a small page first, until one reaches the end of the log.
 func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T) {
-	marked := func(f *appHookFixture) bool { return strings.Contains(string(f.bytes(t)), `"app_small":true`) }
 	far := func(t *testing.T) *appHookFixture {
 		f := newAppHookFixture(t)
 		for range 40 {
@@ -681,39 +695,66 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			f.run(t, "c0", "wake")
 		}
 		f.add(t, "wake", "new", "")
+		endHookPollsAfter(t, 2*time.Second)
 		return f
 	}
 	t.Run("new messages", func(t *testing.T) {
 		f := far(t)
-		if out := f.runEnded(t, "c1", "wake"); out != "" || !slices.Equal(f.asked, []string{"e1.0 500"}) || !marked(f) {
+		if out := f.runEnded(t, "c1", "wake"); out != "" || !slices.Equal(f.asked, []string{"e1.0 500"}) || !f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
 		f.answerWith(nil)
 		out, _ := runHook(t, f.env, f.claimArgs("c2", "wake")...)
-		if s := f.state(t); !strings.Contains(out, `"again":true`) || !slices.Equal(f.asked, []string{"e1.0 32"}) || s.AppCursor != "e1.32" || !marked(f) {
+		if s := f.state(t); !strings.Contains(out, `"again":true`) || !slices.Equal(f.asked, []string{"e1.0 32"}) || s.AppCursor != "e1.32" || !f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
 		f.answerWith(nil)
 		out, _ = runHook(t, f.env, f.claimArgs("c3", "wake")...)
-		if !strings.Contains(out, `"deliveries":["dly_41"]`) || !slices.Equal(f.asked, []string{"e1.32 32"}) || marked(f) {
+		if !strings.Contains(out, `"deliveries":["dly_41"]`) || !slices.Equal(f.asked, []string{"e1.32 32"}) || f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
 		f.answerWith(nil)
 		runHook(t, f.env, f.claimArgs("c4", "wake")...)
-		if !slices.Equal(f.asked, []string{"e1.41 500"}) || marked(f) {
+		if !slices.Equal(f.asked, []string{"e1.41 500"}) || f.marked(t) {
 			t.Fatalf("after the end of the log: polls=%q state=%s", f.asked, f.bytes(t))
 		}
 	})
 	t.Run("messages that waited", func(t *testing.T) {
 		f := waiting(t)
-		if out := f.runEnded(t, "c1", "wake,wake_idle"); out != "" || !slices.Equal(f.asked, []string{"e1.0"}) || !marked(f) {
+		if out := f.runEnded(t, "c1", "wake,wake_idle"); out != "" || !slices.Equal(f.asked, []string{"e1.0"}) || !f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
 		f.answerWith(nil)
 		got, out, _ := f.run(t, "c2", "wake,wake_idle")
 		appHookIDs(t, got, "dly_1", "dly_41", "dly_81")
-		if !slices.Equal(f.asked, []string{"e1.0 32", "e1.40", "e1.80 32"}) || marked(f) {
+		if !slices.Equal(f.asked, []string{"e1.0 32", "e1.40", "e1.80 32"}) || f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+	})
+	t.Run("late, but in time", func(t *testing.T) {
+		f := waiting(t)
+		f.answerWith(func(n int, _ http.ResponseWriter, _ *http.Request) bool {
+			if n == 1 {
+				f.untilMarked(t)
+			}
+			return false
+		})
+		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
+		if !strings.Contains(out, `"deliveries":["dly_1","dly_41"`) || f.marked(t) {
+			t.Fatalf("output=%q state=%s", out, f.bytes(t))
+		}
+	})
+	t.Run("a late failure", func(t *testing.T) {
+		f := waiting(t)
+		before := string(f.bytes(t))
+		f.answerWith(func(_ int, w http.ResponseWriter, _ *http.Request) bool {
+			f.untilMarked(t)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return true
+		})
+		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
+		if !strings.Contains(out, `"retry":true`) || string(f.bytes(t)) != before {
+			t.Fatalf("output=%q state=%s, want %s", out, f.bytes(t), before)
 		}
 	})
 	t.Run("a failure keeps the mark as it was", func(t *testing.T) {
@@ -728,7 +769,7 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 				return true
 			})
 			got, out, _ := f.run(t, "c2", "wake,wake_idle")
-			if !got.Retry || marked(f) != small || string(f.bytes(t)) != before {
+			if !got.Retry || f.marked(t) != small || string(f.bytes(t)) != before {
 				t.Fatalf("small=%t: output=%q state=%s, want %s", small, out, f.bytes(t), before)
 			}
 		}
