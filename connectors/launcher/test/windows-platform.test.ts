@@ -528,6 +528,19 @@ test(refused ? 'control proxy synchronous admission refusal restores mocks, ESM 
 });
 }
 
+test('control proxy refuses, and its error is handled, when no file descriptor is left for the pipes', async t => {
+  const dir = sandbox(t); makePrivateDirectory(join(dir, 'app-server-control'));
+  const node = privateExecutable(dir, process.execPath, 'node.exe'), spawn = childProcess.spawn;
+  // What Node returns then: no pipes, and 'error' on the next tick.
+  const child = new childProcess.ChildProcess();
+  Object.assign(child, { stdin: undefined, stdout: undefined, stderr: undefined });
+  const mock = t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof spawn>) =>
+    (args[1] as string[])[0] === 'app-server' ? child : Reflect.apply(spawn, childProcess, args)); syncBuiltinESMExports();
+  onCleanup(t, 'restore spawn', () => { mock.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(async () => connectControlProxy(dir, { ...process.env, VECNET_CODEX_BIN: node }), /codex_proxy_failed/);
+  child.emit('error', new Error('spawn EMFILE')); // Throws when nobody listens.
+});
+
 test('control proxy carries real WebSocket bytes and joins child close after transport shutdown', async t => {
   const dir = sandbox(t), fake = await startFakeCodexAppServer({ dir: join(dir, 'proxy') });
   onCleanup(t, 'close fake server', () => fake.close());

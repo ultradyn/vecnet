@@ -64,9 +64,10 @@ export function acquireGuard(bin: string, env: Record<string, string>, b: Owner,
     let ready = false, live = true, settled = false, exitCode: number | null = null;
     const timer = clock?.timer(32_000, () => terminateProcess(child));
     const timeout = timer ? undefined : setTimeout(() => terminateProcess(child), 32_000);
+    child.once('error', () => { live = false; reject(new Error('ownership_guard_failed')); });
+    if (!child.stdout) { clearTimeout(timeout); timer?.cancel(); return; } // No file descriptor was left for the pipes, and 'error' follows.
     const reader = createInterface({ input: child.stdout });
     const closed = new Promise<void>(done => {
-      child.once('error', () => { live = false; reject(new Error('ownership_guard_failed')); });
       child.once('close', code => { exitCode = code; live = false; clearTimeout(timeout); timer?.cancel(); reader.close(); if (!ready) reject(new Error('ownership_guard_refused')); done(); });
     });
     child.stdin.on('error', () => {});

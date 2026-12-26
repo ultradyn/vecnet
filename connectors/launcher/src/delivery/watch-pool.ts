@@ -58,9 +58,14 @@ export function spawnWatchChild(spec: {
       if (event.type === 'watch_stopped' && event.cursor === '' && Number.isInteger(status) && status >= 200 && status < 500) terminalStatus = status;
     } catch { /* The watch stream is a trigger, never turn input. */ }
   };
+  // Before anything touches stdout: that is missing when no file descriptor was left for it, and 'error' follows.
+  child.once('error', () => {
+    spec.log.warn('codex_watch_unreachable', spec.context);
+    fenced = true; listeners.clear(); settle({ kind: 'reconnect' });
+  });
   let buffer = '', skipping = false;
-  child.stdout!.setEncoding('utf8');
-  child.stdout!.on('data', (chunk: string) => {
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk: string) => {
     if (fenced) return;
     buffer += chunk;
     for (let nl = buffer.indexOf('\n'); nl !== -1; nl = buffer.indexOf('\n')) {
@@ -71,10 +76,6 @@ export function spawnWatchChild(spec: {
     }
     // An unterminated line must never accumulate without bound.
     if (Buffer.byteLength(buffer) > MAX_LINE_BYTES) { skipping = true; buffer = ''; }
-  });
-  child.once('error', () => {
-    spec.log.warn('codex_watch_unreachable', spec.context);
-    fenced = true; listeners.clear(); settle({ kind: 'reconnect' });
   });
   // 'close' follows the end of stdout, so the stop line has been read.
   child.once('close', () => {
@@ -133,7 +134,10 @@ export function createWatchPool(deps: WatchPoolDeps): WatchPool {
         try { child = request.start(); }
         catch {
           log.warn('delivery_watch_start_failed');
-          return () => { };
+          // Later, because the subscriber has the release only once this returns.
+          let released = false;
+          queueMicrotask(() => { if (!released && !closed) stopped({ kind: 'reconnect' }); });
+          return () => { released = true; };
         }
         entry = { key, revision: request.revision, child, subscribers: new Set() };
         entries.set(key, entry);

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import childProcess, { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
@@ -750,6 +751,23 @@ test('a push that a config change turns away is tried again', { skip: process.pl
   h.fake.setThread({ id: threadId, status: { type: 'idle' } }); await h.sync(); await h.tick(minute); const before = claims();
   for (let i = 0; i < 10; i++) await h.tick(minute);
   assert.equal(claims(), before, 'nothing is claimed once no wake waits');
+});
+
+test('a check for which no file descriptor is left fails like any other, and is made again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { spawn } = childProcess; let none = true, bare = 0;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (!none || !args.includes('verify')) return spawn(file, args, options);
+    bare++;
+    // What Node returns then: no pipes, no pid, and 'error' on the next tick.
+    const child = Object.assign(new EventEmitter(), { stdin: undefined, stdout: undefined, stderr: undefined, pid: undefined, exitCode: null as number | null, signalCode: null });
+    process.nextTick(() => { child.exitCode = -24; child.emit('error', new Error('spawn EMFILE')); child.emit('close', -24); });
+    return child;
+  }) as typeof spawn; syncBuiltinESMExports();
+  rewriteConfig(h); h.engine.setOverLimit(false); await h.tick(100);
+  assert.ok(bare); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  none = false; await h.tick(1000); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake(); assert.equal(h.sends().length, 1);
 });
 
 test('a watch that cannot be started is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

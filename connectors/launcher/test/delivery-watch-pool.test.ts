@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import type { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -181,6 +184,50 @@ test('pool close closes every owned child and waits for their exit', async () =>
   const before = started.length;
   pool.subscribe({ scope: scope(), revision: 'r1', start }, () => assert.fail(), () => assert.fail());
   assert.equal(started.length, before, 'a closed pool starts no child');
+});
+
+test('a start that throws tells its subscriber after subscribe() has returned', async () => {
+  const pool = createWatchPool({ log: memoryLog() });
+  const ends: WatchEnd[] = [], fail = () => { throw new Error('spawn E2BIG'); };
+  const release = pool.subscribe({ scope: scope(), revision: 'r1', start: fail }, () => assert.fail('no wake'), end => ends.push(end));
+  assert.deepEqual(ends, [], 'the caller has no release to compare with yet');
+  await Promise.resolve();
+  assert.deepEqual(ends, [{ kind: 'reconnect' }]);
+  release();
+  // The failure leaves nothing behind that a later start would join.
+  const child = fakeChild(), wakes: WakeEvent[] = [];
+  pool.subscribe({ scope: scope(), revision: 'r1', start: () => child }, e => wakes.push(e), () => {});
+  child.emit(wake); assert.deepEqual(wakes, [wake]); assert.equal(ends.length, 1);
+  child.finish({ kind: 'reconnect' }); await pool.close();
+});
+
+for (const by of ['its subscriber', 'the end of the pool'] as const) test(`a start that throws tells nobody after ${by} let go of it`, async () => {
+  const pool = createWatchPool({ log: memoryLog() });
+  const release = pool.subscribe({ scope: scope(), revision: 'r1', start: () => { throw new Error('spawn E2BIG'); } },
+    () => assert.fail('no wake'), () => assert.fail('told after it was over'));
+  if (by === 'its subscriber') release(); else await pool.close();
+  await delay(1);
+});
+
+test('a watch child without pipes ends as a reconnect once its error comes', async () => {
+  // What spawn() returns when no file descriptor is left: no stdio, no pid, and 'error' on the next tick.
+  const bare = Object.assign(new EventEmitter(), { stdin: null, stdout: undefined, stderr: null, pid: undefined, exitCode: null, signalCode: null });
+  const child = spawnWatchChild({ command: { file: 'vecnet', args: [] }, env: {}, log: memoryLog(), spawnChild: (() => bare) as unknown as typeof spawn });
+  bare.emit('error', new Error('spawn vecnet EMFILE'));
+  assert.deepEqual(await child.ended, { kind: 'reconnect' });
+  child.close();
+});
+
+test('the pool goes on, and its subscriber hears of it, when no file descriptor is left for the pipe', { skip: process.platform === 'win32' && 'ulimit of a POSIX shell' }, () => {
+  const src = JSON.stringify(new URL('../src/delivery/watch-pool.ts', import.meta.url).href);
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" --disable-warning=ExperimentalWarning --input-type=module -e "$1"', process.execPath, `import { openSync } from 'node:fs';
+    import { createWatchPool, spawnWatchChild } from ${src};
+    const log = { info() {}, warn() {}, error() {} }, ends = [];
+    try { for (;;) openSync('/dev/null'); } catch {}
+    createWatchPool({ log }).subscribe({ scope: { hubIdentity: 'h', endpoint: 'h', streamOwner: 'o', credentialSlot: 'c', scope: 's' }, revision: 'r',
+      start: () => spawnWatchChild({ command: { file: '/bin/true', args: [] }, env: {}, log }) }, () => {}, end => ends.push(end.kind));
+    setTimeout(() => console.log(ends.join()), 50);`], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.stdout, 'reconnect\n', run.stderr);
 });
 
 test('watch child parsing is bounded and notification-only', async t => {

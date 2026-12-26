@@ -508,10 +508,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const invocation = commandInvocation([d.vecnetBin, ...base, command, ...args], env);
       const child = spawn(invocation.file, invocation.args, { ...invocation, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
       children.add(child); let text = '', tooLarge = false;
-      child.stdout!.setEncoding('utf8');
-      child.stdout!.on('data', (part: string) => { text += part; if (Buffer.byteLength(text) > 1_048_576) { tooLarge = true; terminateProcess(child); } });
       const timer = clock.timer(timeout, () => terminateProcess(child));
       child.once('error', () => { timer.cancel(); children.delete(child); reject(new Error('hook_failed')); });
+      if (!child.stdout) return; // No file descriptor was left for the pipe, and 'error' follows.
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (part: string) => { text += part; if (Buffer.byteLength(text) > 1_048_576) { tooLarge = true; terminateProcess(child); } });
       child.once('close', code => {
         timer.cancel(); children.delete(child);
         if (code !== 0 || tooLarge) { reject(new Error('hook_failed')); return; }
@@ -1326,18 +1327,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // exclusive to this binding until a CLI check returns the actual pinned
     // hub identity, caller and stream scope. Never widen it (or change which
     // stream this binding's invocation opens) just to increase reuse.
-    let failed = false;
-    const respawn = () => { watchRetry ??= clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); }); };
     const request: WatchRequest = {
       scope: {
         hubIdentity: b.hub, endpoint: b.hub, streamOwner: b.caller, credentialSlot: configPath ?? 'unlocatable',
         scope: 'exclusive:' + JSON.stringify([b.profile, b.as ?? null, b.caller, b.codexHome, b.threadId, b.generation ?? null, b.origin]),
       },
       revision: configSignature(),
-      start: () => {
-        try { return spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }); }
-        catch (e) { failed = true; throw e; }
-      },
+      start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
     };
     watchSub = watchPool.subscribe(request, event => { rejections = 0; announced.add(event.priority); arm(); }, end => {
       watchSub = undefined;
@@ -1351,9 +1347,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         log.warn('codex_watch_stopped', { threadId: b.threadId, status: end.status });
         return;
       }
-      respawn();
+      watchRetry ??= clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); });
     });
-    if (failed) { watchSub = undefined; respawn(); } // The pool answers with an empty subscription.
   }
   let watchRetry: { cancel(): void } | undefined;
   let watchStopped: { config: string; expiresAt: number } | undefined;
