@@ -394,6 +394,18 @@ func TestClaudeRootUnreadIsNotDead(t *testing.T) {
 			t.Errorf("%s: %v is unread %q, want %q", name, err, claudeUnreadWhat(err), c.want)
 		}
 	}
+	// What was read and refuses wins over a process that could not be read.
+	f := newClaudeUnreadFixture(t)
+	full := root
+	full.SessionID, full.ConfigRoot, full.SocketPath = deliverTestSession, filepath.Dir(f.sessions), f.socket
+	check := func() error { return validateClaudeRoot(full) }
+	if err := withoutDescriptors(t, check); err == nil || claudeUnreadWhat(err) != "boot_id" {
+		t.Errorf("socket in place: %v is unread %q, want boot_id", err, claudeUnreadWhat(err))
+	}
+	f.move(f.socket)
+	if err := withoutDescriptors(t, check); err == nil || claudeUnreadWhat(err) != "" {
+		t.Errorf("no socket: %v is unread %q, want a refusal", err, claudeUnreadWhat(err))
+	}
 	// Setup tries again later. It does not call the platform unsupported.
 	err := withoutDescriptors(t, func() error { _, err := claudeBootEvidence(); return err })
 	if got := claudeSetupResultFor(err); got.State != claudeEnrollmentPending || got.Reason != "cannot read this host's boot id" {
@@ -604,7 +616,7 @@ func TestClaudeSnapshotWaitsForNoFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan claudeUnreadRow, 1)
-	go func() { done <- f.row() }()
+	go func() { defer close(done); done <- f.row() }() // Closed also when row() ends the test.
 	select {
 	case r := <-done:
 		if r.State != "blocked" || r.Admission["unread"] != nil {
@@ -651,7 +663,9 @@ func TestClaudeRootRefusedLeavesItsFilesAlone(t *testing.T) {
 				t.Skip("no inotify:", err)
 			}
 			defer unix.Close(watch)
-			if _, err := unix.InotifyAddWatch(watch, f.session, unix.IN_OPEN); err != nil {
+			if _, err := unix.InotifyAddWatch(watch, f.session, unix.IN_OPEN); errors.Is(err, unix.ENOSPC) {
+				t.Skip("no inotify watch left:", err)
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			if r := f.row(); r.admitted() != c.opened || r.Admission["unread"] != nil {

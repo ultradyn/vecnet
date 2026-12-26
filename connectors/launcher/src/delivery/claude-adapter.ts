@@ -33,7 +33,7 @@ const RELOAD_MS = 10_000, CHILD_TIMEOUT = 5000, FETCH_TIMEOUT = 8000, STAGE_BATC
  * acked cursor. */
 export const ACK_OBSERVE_MS = 60_000, ACK_WINDOW = 200;
 /** The ack check after a pause: reads for one answer, passes in which it may
- * fail, and the time for all its reads together. */
+ * fail, and the time for its reads. The hub's last answer sets both limits back. */
 const ACK_CHECK_READS = 5, ACK_CHECK_TRIES = 2, ACK_CHECK_MS = 15_000;
 /** How long a claim that cannot be started may hold the ones behind it. */
 const START_HOLD_MS = 3_600_000;
