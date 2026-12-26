@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { cliEnvironment, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { KeyValue } from '../backend.ts';
 import { claudeConfigPathValid, spawnClaudeSnapshot } from './claude-status.ts';
 import type { ClaudeSnapshot, ClaudeSnapshotBinding } from './claude-status.ts';
 import type { HostedAdapter } from './host.ts';
-import { spawnWatchChild } from './watch-pool.ts';
-import type { WatchPool, WatchRequest } from './watch-pool.ts';
+import { createWatchRetry, spawnWatchChild } from './watch-pool.ts';
+import type { WatchPool, WatchRequest, WatchRetry } from './watch-pool.ts';
 
 // Task 7 (claude delivery chain): the hosted native pointer-delivery adapter.
 // Notification-driven only: a pooled watch WakeEvent asks for one bounded,
@@ -224,6 +225,12 @@ function claimValid(input: unknown): ClaudeClaimRecord | undefined {
   return r as ClaudeClaimRecord;
 }
 
+/** Another value after every change of the file. */
+function fileSignature(path: string): string {
+  try { const st = statSync(path); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':'); }
+  catch { return 'missing'; }
+}
+
 /** Run a promise under a clock-bounded timeout; failures resolve undefined. */
 function bounded<T>(p: Promise<T>, ms: number, clock: Clock): Promise<T | undefined> {
   return new Promise(resolve => {
@@ -387,7 +394,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
   let chain: Promise<void> = Promise.resolve(); // Drains in-flight work on stop.
   const chains = new Map<string, Promise<void>>(); // One attempt lane per scope.
   const releases = new Map<string, () => void>(); // Watch subscriptions by binding key.
-  const opened = new Map<string, string>(); // The generation and config each watch was opened under.
+  const opened = new Map<string, string>(); // The generation and config each watch was last opened under.
+  const retries = new Map<string, WatchRetry>(); // Its delay after a watch that ended, for as long as `opened`.
   const watchStopped = new Map<string, string>(); // Terminal watch end, by generation.
   const inFlight = new Set<string>(); // Delivery ids attempted by this run.
   const blockedLogged = new Set<string>();
@@ -567,11 +575,14 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     // A watch is pinned to the generation and config it was opened under: a
     // change to either reopens it, so it never outlives its binding config.
     const wanted = new Map(admitted.map(row => [row.binding_key, row.generation + '\0' + row.scope!.config!]));
-    for (const [key, release] of [...releases]) {
-      if (wanted.get(key) !== opened.get(key)) { release(); releases.delete(key); opened.delete(key); }
+    for (const [key, was] of [...opened]) {
+      if (wanted.get(key) === was) continue;
+      releases.get(key)?.(); releases.delete(key); opened.delete(key);
+      retries.get(key)?.reset(); retries.delete(key);
     }
     for (const row of admitted) {
-      if (releases.has(row.binding_key) || watchStopped.get(row.binding_key) === row.generation) continue;
+      // Only the watch waits: this pass still reads the inbox.
+      if (releases.has(row.binding_key) || watchStopped.get(row.binding_key) === row.generation || retries.get(row.binding_key)?.waiting()) continue;
       const coordinates = scopeCoordinates(row);
       const watchEnv = claudeScopeEnv(baseEnv, coordinates);
       let invocation;
@@ -589,13 +600,20 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         revision: row.generation,
         start: () => spawnWatchChild({ command: invocation, env: watchEnv, log, context: { scope: row.binding_key }, spawnChild }),
       };
+      const retry = retries.get(row.binding_key) ?? createWatchRetry({
+        clock, config: () => fileSignature(coordinates.config), retry: schedulePass,
+        warn: (what, meta) => log.warn(`claude_delivery_watch_${what}`, { scope: row.binding_key, ...meta }),
+      });
+      retries.set(row.binding_key, retry);
+      retry.started();
       const release = deps.pool.subscribe(request, event => {
+        retry.worked();
         // wake only: wake_idle stays on the legacy path, never degraded.
         if (event.priority === 'wake') schedulePass();
       }, end => {
         if (releases.get(row.binding_key) !== release) return; // A reopened watch replaced this one.
         releases.delete(row.binding_key);
-        opened.delete(row.binding_key);
+        retry.closed();
         if (!running) return;
         if (end.kind === 'terminal') {
           // The watch's own refusal: resubscribing would repeat it every
@@ -604,7 +622,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
           log.warn('claude_delivery_watch_stopped', { scope: row.binding_key, status: end.status });
           return;
         }
-        clock.timer(1000, () => { if (running) schedulePass(); });
+        retry.failed(end);
       });
       releases.set(row.binding_key, release);
       opened.set(row.binding_key, wanted.get(row.binding_key)!);
@@ -905,7 +923,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       reload?.cancel(); reload = undefined;
       passQueued = false;
       for (const release of releases.values()) release();
-      releases.clear();
+      releases.clear(); opened.clear();
+      for (const retry of retries.values()) retry.reset();
+      retries.clear();
       // Await every in-flight transport; dispositions settle before return.
       return chain.then(() => Promise.all([...chains.values()])).then(() => { chains.clear(); });
     },

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { terminateProcess } from '../../../hub-client/src/platform.ts';
-import type { Log } from '../../../hub-client/src/ports.ts';
+import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 
 /** Shared notification watches. A pooled child is a trigger, never turn
  * input: it carries only the wake priority, never delivery ids or message
@@ -8,8 +8,10 @@ import type { Log } from '../../../hub-client/src/ports.ts';
 export type WakeEvent = { priority: 'wake' | 'wake_idle' };
 /** A child's own classification of its exit: `terminal` carries the hub's
  * refused status (401/403/204-style) and must not be reconnected by the
- * pool; `reconnect` leaves resubscription to the subscriber. */
-export type WatchEnd = { kind: 'reconnect' } | { kind: 'terminal'; status: number };
+ * pool; `reconnect` leaves resubscription to the subscriber. For a child that
+ * ended by itself that has the exit code, and a `reason` if the child's last
+ * line named one or the system refused the start. Never text of stderr. */
+export type WatchEnd = { kind: 'reconnect'; code?: number; reason?: string } | { kind: 'terminal'; status: number };
 /** The verified stream a child observes. Every component participates in the
  * sharing key: hub identity, endpoint, stream owner, credential slot, and an
  * explicit discriminator including whether the CLI opened the default stream
@@ -42,13 +44,15 @@ export function spawnWatchChild(spec: {
 }): WatchChild {
   const child = (spec.spawnChild ?? spawn)(spec.command.file, spec.command.args, { ...spec.command, windowsHide: true, env: spec.env, stdio: ['ignore', 'pipe', 'ignore'] });
   const listeners = new Set<(event: WakeEvent) => void>();
-  let terminalStatus: number | undefined, settled = false, fenced = false;
+  let terminalStatus: number | undefined, reason: string | undefined, settled = false, fenced = false;
   let resolveEnded!: (end: WatchEnd) => void;
   const ended = new Promise<WatchEnd>(resolve => { resolveEnded = resolve; });
   const settle = (end: WatchEnd) => { if (!settled) { settled = true; resolveEnded(end); } };
   const line = (text: string) => {
     try {
       const event = obj(JSON.parse(text));
+      // The CLI's own lines have no cursor, and their type is a fixed word.
+      reason = event.cursor === '' && typeof event.type === 'string' && /^[a-z_]{1,64}$/.test(event.type) ? event.type : undefined;
       const priority = obj(obj(event.data).message).priority;
       if (event.type === 'delivery' && (priority === 'wake' || priority === 'wake_idle')) {
         // Notification-only: the priority, never ids or message text.
@@ -59,9 +63,9 @@ export function spawnWatchChild(spec: {
     } catch { /* The watch stream is a trigger, never turn input. */ }
   };
   // Before anything touches stdout: that is missing when no file descriptor was left for it, and 'error' follows.
-  child.once('error', () => {
-    spec.log.warn('codex_watch_unreachable', spec.context);
-    fenced = true; listeners.clear(); settle({ kind: 'reconnect' });
+  child.once('error', (error: NodeJS.ErrnoException) => {
+    spec.log.info('codex_watch_unreachable', spec.context);
+    fenced = true; listeners.clear(); settle({ kind: 'reconnect', ...systemCode(error) });
   });
   let buffer = '', skipping = false;
   child.stdout?.setEncoding('utf8');
@@ -78,15 +82,81 @@ export function spawnWatchChild(spec: {
     if (Buffer.byteLength(buffer) > MAX_LINE_BYTES) { skipping = true; buffer = ''; }
   });
   // 'close' follows the end of stdout, so the stop line has been read.
-  child.once('close', () => {
+  child.once('close', code => {
+    const itself = !fenced; // The code of a child that close() ended says nothing.
     fenced = true; listeners.clear();
-    settle(terminalStatus !== undefined ? { kind: 'terminal', status: terminalStatus } : { kind: 'reconnect' });
+    settle(terminalStatus !== undefined ? { kind: 'terminal', status: terminalStatus }
+      : { kind: 'reconnect', ...(itself && code !== null ? { code } : {}), ...(itself && reason ? { reason } : {}) });
   });
   return {
     // Synchronously fence the event callback, then request termination.
     close() { fenced = true; listeners.clear(); terminateProcess(child); },
     ended,
     onEvent(f) { listeners.add(f); return () => { listeners.delete(f); }; },
+  };
+}
+
+/** The name of a system error, such as ENOENT. Its message can quote a path. */
+function systemCode(error: unknown): { reason?: string } {
+  const { code } = obj(error);
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? { reason: code } : {};
+}
+
+const WATCH_DELAYS = [1, 2, 4, 8, 15, 30, 60], WATCH_WORKS_MS = 60_000;
+/** When one binding's watch may start again. The delay grows with each watch
+ * that ends early. A wake, a minute of life or a changed config ends the count. */
+export interface WatchRetry {
+  waiting(): boolean;
+  started(): void;
+  /** It announced a wake. */
+  worked(): void;
+  failed(end: Extract<WatchEnd, { kind: 'reconnect' }>): void;
+  /** It is over for a reason of its owner, or for good. */
+  closed(): void;
+  reset(): void;
+}
+export function createWatchRetry(d: {
+  clock: Pick<Clock, 'timer'>;
+  /** Changes with the config that the watch reads. */
+  config: () => string;
+  retry: () => void;
+  warn: (what: 'failing' | 'recovered', meta: Record<string, unknown>) => void;
+}): WatchRetry {
+  let failures = 0, told = false, left = 0, config: string | undefined;
+  let delay: { cancel(): void } | undefined, life: { cancel(): void } | undefined;
+  const changed = () => d.config() !== config;
+  function closed() { life?.cancel(); life = undefined; }
+  function worked() {
+    closed(); failures = 0;
+    if (told) { told = false; d.warn('recovered', {}); }
+  }
+  // In steps, so that a repaired config does not wait for the end of a long delay.
+  function step() {
+    delay = d.clock.timer(1000, () => {
+      delay = undefined; left--;
+      if (left > 0 && !changed()) step(); else d.retry();
+    });
+  }
+  return {
+    waiting: () => delay !== undefined && !changed(),
+    started() {
+      closed(); delay?.cancel(); delay = undefined;
+      if (changed()) failures = 0;
+      config = d.config();
+      life = d.clock.timer(WATCH_WORKS_MS, worked);
+    },
+    worked, closed,
+    failed({ code, reason }) {
+      closed(); delay?.cancel();
+      if (changed()) failures = 0;
+      config = d.config(); left = WATCH_DELAYS[Math.min(failures++, WATCH_DELAYS.length - 1)];
+      if (failures === 3) {
+        told = true;
+        d.warn('failing', { failures, ...(code !== undefined ? { code } : {}), ...(reason ? { reason } : {}) });
+      }
+      step();
+    },
+    reset() { closed(); delay?.cancel(); delay = undefined; failures = 0; told = false; config = undefined; },
   };
 }
 
@@ -132,11 +202,11 @@ export function createWatchPool(deps: WatchPoolDeps): WatchPool {
       if (!entry) {
         let child: WatchChild;
         try { child = request.start(); }
-        catch {
-          log.warn('delivery_watch_start_failed');
+        catch (error) {
+          log.info('delivery_watch_start_failed');
           // Later, because the subscriber has the release only once this returns.
           let released = false;
-          queueMicrotask(() => { if (!released && !closed) stopped({ kind: 'reconnect' }); });
+          queueMicrotask(() => { if (!released && !closed) stopped({ kind: 'reconnect', ...systemCode(error) }); });
           return () => { released = true; };
         }
         entry = { key, revision: request.revision, child, subscribers: new Set() };

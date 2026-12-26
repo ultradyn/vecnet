@@ -12,7 +12,7 @@ import { redactingLog } from '../redact.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
 import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
-import { createWatchPool, spawnWatchChild } from '../delivery/watch-pool.ts';
+import { createWatchPool, createWatchRetry, spawnWatchChild } from '../delivery/watch-pool.ts';
 import type { WatchPool, WatchRequest } from '../delivery/watch-pool.ts';
 import type { RuntimeSnapshot } from './runtime-status.ts';
 import { buildThreadResume, buildThreadUnsubscribe, buildTurnStart, buildTurnSteer, buildTurnsPage, mapStatus, parseLimitReset, parseResumePolicy, parseTurnFailure } from './protocol.ts';
@@ -103,7 +103,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   // verified identical streams reuse one notification child (delivery/watch-pool).
   const ownsWatchPool = d.watchPool === undefined;
   const watchPool = d.watchPool ?? createWatchPool({ log: d.log });
-  function stopWatch() { const release = watchSub; watchSub = undefined; release?.(); }
+  function stopWatch() { const release = watchSub; watchSub = undefined; watchRetry.closed(); release?.(); }
   let connectionState: ReturnType<Engine['state']> = 'connecting';
   let serverVersion: string | undefined;
   let status: unknown = { type: 'notLoaded' }, attached = false, archived = false, overLimit = false;
@@ -1305,7 +1305,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     openWatch();
   }
   function openWatch() {
-    if (watchRetry || authenticatedConfig !== configSignature()) return;
+    if (authenticatedConfig !== configSignature()) return;
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;
@@ -1318,7 +1318,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     startWatch();
   }
   function startWatch() {
-    if (!running || watchSub || !watchVerified || !rootVerified || ownershipChanged || identityChanged || clock.now() >= b.expiresAt) return;
+    if (!running || watchSub || watchRetry.waiting() || !watchVerified || !rootVerified || ownershipChanged || identityChanged || clock.now() >= b.expiresAt) return;
     if (!ownsBinding()) { ownershipChanged = true; return; }
     const invocation = commandInvocation([d.vecnetBin, ...baseArgs, 'watch', '--json'], env);
     // The bounded CLI check proves only the pinned hub and caller; it returns
@@ -1335,8 +1335,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       revision: configSignature(),
       start: () => spawnWatchChild({ command: invocation, env, log, context: { threadId: b.threadId } }),
     };
-    watchSub = watchPool.subscribe(request, event => { rejections = 0; announced.add(event.priority); arm(); }, end => {
-      watchSub = undefined;
+    watchRetry.started();
+    watchSub = watchPool.subscribe(request, event => { watchRetry.worked(); rejections = 0; announced.add(event.priority); arm(); }, end => {
+      watchSub = undefined; watchRetry.closed();
       if (!running || ownershipChanged || identityChanged || !rootVerified || authenticatedConfig === undefined) return;
       if (end.kind === 'terminal') {
         // The watch's own last line: it hit 401/403/204 (or another terminal
@@ -1347,13 +1348,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         log.warn('codex_watch_stopped', { threadId: b.threadId, status: end.status });
         return;
       }
-      watchRetry ??= clock.timer(1000, () => { watchRetry = undefined; enqueue(verifyWatch); });
+      watchRetry.failed(end);
     });
   }
-  let watchRetry: { cancel(): void } | undefined;
+  const watchRetry = createWatchRetry({ clock, config: configSignature, retry: () => enqueue(verifyWatch),
+    warn: (what, meta) => log.warn(`codex_watch_${what}`, { threadId: b.threadId, ...meta }) });
   let watchStopped: { config: string; expiresAt: number } | undefined;
   function resumeWatch() {
-    if (!running || !watchStopped || watchSub || watchRetry) return;
+    if (!running || !watchStopped || watchSub) return;
     if (configSignature() === watchStopped.config && b.expiresAt === watchStopped.expiresAt) return;
     watchStopped = undefined;
     log.info('codex_watch_resumed', { threadId: b.threadId });
@@ -1374,13 +1376,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       completionPending = false;
       // Before anything that is queued already can read the rows.
       try { recallEarlierBindings(); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
+      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry.reset(); watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
       enqueue(async () => { await recoverClaims(); await connect(); }); },
     async stop() {
       if (!running) return;
-      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
+      running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry.reset(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
       cancelCompletionRecovery();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.

@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { InflightRow } from '../src/codex/engine.ts';
@@ -782,7 +783,7 @@ test('a watch that cannot be started is tried again', { skip: process.platform =
   assert.equal(refused, 3); await h.wake(); assert.equal(h.sends().length, 1);
 });
 
-test('a watch that never starts is tried once a second, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+test('a watch that never starts is tried after a growing delay, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
   t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
   childProcess.spawn = ((file: string, args: string[], options: object) => {
@@ -792,8 +793,28 @@ test('a watch that never starts is tried once a second, whatever else checks it'
   h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
   for (let i = 0; i < 50 && !refused; i++) { await h.tick(1000); await delay(10); }
   for (let i = 0; i < 5; i++) await h.tick(minute); // Each heartbeat checks the watch too.
-  refused = 0; for (let i = 0; i < 20; i++) await h.tick(1000);
-  assert.ok(refused >= 15 && refused <= 25, `got ${refused} attempts in 20 seconds`);
+  refused = 0; for (let i = 0; i < 18; i++) { h.engine.setOverLimit(false); await h.tick(10_000); }
+  assert.ok(refused >= 2 && refused <= 4, `got ${refused} attempts in three minutes`);
+});
+
+test('a watch that ends at once is started less and less often, and at once after its config was repaired', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { spawn } = childProcess; let ends = 0, pinned = true;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (!pinned || !args.includes('watch')) return spawn(file, args, options);
+    ends++; const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), pid: undefined, exitCode: null as number | null, signalCode: null });
+    setImmediate(() => { child.exitCode = 1; child.emit('close', 1); });
+    return child;
+  }) as typeof spawn; syncBuiltinESMExports();
+  const told = () => h.log.entries.filter(e => /^codex_watch_(failing|recovered)$/.test(e.msg));
+  const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) { await h.tick(1000); await delay(1); } };
+  await endWatch(h); beside(h, {}); await pass(60);
+  assert.ok(ends >= 4 && ends <= 6, `got ${ends} starts in a minute`);
+  assert.deepEqual(told(), [{ level: 'warn', msg: 'codex_watch_failing', meta: { threadId, failures: 3, code: 1 } }]);
+  await pass(240); assert.ok(ends <= 11, `got ${ends} starts in five minutes`); assert.equal(told().length, 1);
+  pinned = false; const before = runsOf(h, 'watch'); rewriteConfig(h); await pass(3);
+  await watchStarted(h, before + 1); await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+  assert.deepEqual(told()[1], { level: 'warn', msg: 'codex_watch_recovered', meta: { threadId } }); assert.equal(told().length, 2);
 });
 
 for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

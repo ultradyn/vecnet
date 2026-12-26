@@ -1096,6 +1096,33 @@ test('a config or generation change reopens the scope watch', async t => {
   assert.equal(f.pool.recording.active(), 1);
 });
 
+test('a watch that ends at once waits longer each time, and the passes go on', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-claude-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, 'config.toml'); writeFileSync(config, 'a');
+  let passes = 0;
+  const f = fixture(t, { fetchSnapshot: async () => { passes++; return { version: 1, bindings: [admittedRow({ scope: { ...admittedRow().scope, config } })] } as unknown as import('../src/delivery/claude-status.ts').ClaudeSnapshot; } });
+  const { recording } = f.pool, scope = 'exclusive:claude:' + KEY; let works = false;
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) {
+    f.clock.advance(1000); for (let n = 0; n < 5; n++) await turn();
+    if (!works) recording.end(scope, { kind: 'reconnect', code: 1 });
+  } };
+  const told = () => f.log.entries.filter(e => /^claude_delivery_watch_(failing|recovered)$/.test(e.msg));
+  f.adapter.start(); await settle(); recording.end(scope, { kind: 'reconnect', code: 1 });
+  await pass(20); assert.ok(recording.requests.length >= 4 && recording.requests.length <= 6, `got ${recording.requests.length} watches in 20 seconds`);
+  assert.deepEqual(told(), [{ level: 'warn', msg: 'claude_delivery_watch_failing', meta: { scope: KEY, failures: 3, code: 1 } }]);
+  await pass(280); assert.ok(recording.requests.length <= 12, `got ${recording.requests.length} watches in five minutes`);
+  assert.ok(passes >= 30, `got ${passes} passes`); assert.equal(told().length, 1);
+  // A message that comes meanwhile does not wait for the watch.
+  f.setPages([{ events: [deliveryEvent('e1.1', 1)] }]); await pass(10); assert.equal(f.transportCalls.length, 1);
+  const before = recording.requests.length; works = true; writeFileSync(config, 'repaired'); await pass(2);
+  assert.equal(recording.requests.length, before + 1); await pass(70); assert.equal(recording.requests.length, before + 1);
+  assert.deepEqual(told()[1], { level: 'warn', msg: 'claude_delivery_watch_recovered', meta: { scope: KEY } }); assert.equal(told().length, 2);
+  recording.end(scope, { kind: 'reconnect' }); await f.adapter.stop(); const last = recording.requests.length;
+  f.clock.advance(300_000); await settle(); assert.equal(recording.requests.length, last, 'nothing is started after stop');
+});
+
 test('a head page carrying events is not a baseline: it retries', async t => {
   // The hub resolves `head` and reads the page in separate snapshots: an
   // arrival in between comes back on the head page with next_cursor past
