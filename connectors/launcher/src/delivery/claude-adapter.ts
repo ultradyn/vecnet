@@ -718,7 +718,10 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * legacy path since. A foreign `attempting` claim may have written bytes:
    * retain and surface `uncertain`, never resend. */
   async function recoverScope(row: ClaudeSnapshotBinding, rebaseline: boolean): Promise<void> {
-    for (const { claim, raw } of [...(index.byScope.get(row.binding_key) ?? [])]) {
+    // The ledger gives them by delivery id, which falls when the hub's clock is set back.
+    // Equal times keep that order.
+    const waiting = [...(index.byScope.get(row.binding_key) ?? [])].sort((a, b) => a.claim.createdAt - b.claim.createdAt);
+    for (const { claim, raw } of waiting) {
       if (inFlight.has(claim.deliveryId)) continue;
       if (claim.state === 'attempting') {
         const next: ClaudeClaimRecord = { ...claim, state: 'uncertain', disposition: 'uncertain', dispositionReason: 'restart_may_have_written', updatedAt: clock.now() };

@@ -37,7 +37,7 @@ function memoryKv() {
     get: k => map.get(k),
     set: (k, v) => { map.set(k, v); },
     delete: k => { map.delete(k); },
-    keys: (p = '') => [...map.keys()].filter(k => k.startsWith(p)),
+    keys: (p = '') => [...map.keys()].filter(k => k.startsWith(p)).sort(), // As the ledger gives them.
   };
   return {
     kv,
@@ -884,7 +884,7 @@ function shortage(t: TestContext, deps: Partial<ClaudeDeliveryAdapterDeps> = {})
       s.reading(); if (cursor === 'head') return { events: [], nextCursor: 'e1.0' };
       return { events: s.events.slice(Number(cursor!.slice(3))) };
     }, ...deps });
-  const wake = async () => { s.events.push(deliveryEvent('e1.' + (s.events.length + 1), s.events.length + 1)); f.pool.recording.notify('exclusive:claude:' + KEY, { priority: 'wake' }); await settle(); };
+  const wake = async (n = s.events.length + 1) => { s.events.push(deliveryEvent('e1.' + (s.events.length + 1), n)); f.pool.recording.notify('exclusive:claude:' + KEY, { priority: 'wake' }); await settle(); };
   return { f, s, wake };
 }
 
@@ -904,6 +904,13 @@ test('a later wake does not overtake the one whose delay ends while its pass rea
   s.starts = () => false; await wake(); f.clock.advance(900); assert.equal(s.tries.length, 1);
   s.starts = () => true; s.reading = () => { s.reading = () => {}; f.clock.advance(200); };
   await wake(); await seconds(f, 1); assert.deepEqual(s.sent, [1, 2]);
+});
+
+test('waiting wakes go out in the order they came in, also when their delivery ids fall', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  s.starts = () => false; for (const n of [5, 3, 4]) { await wake(n); await seconds(f, 1); }
+  assert.deepEqual(f.kv.claims().map(c => c.state), ['reserved', 'reserved', 'reserved']);
+  s.starts = () => true; await seconds(f, 70); assert.deepEqual(s.sent, [5, 3, 4]);
 });
 
 test('a claim that can never be started holds the later ones only until its message is gone from the hub', async t => {
