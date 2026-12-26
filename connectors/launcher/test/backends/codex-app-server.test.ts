@@ -369,6 +369,12 @@ for (const [name, change] of [
     assert.ok(await stat(join(path, '.git')));
   });
 }
+/** Tags a tree with one file that no commit holds; nothing of it is left in the workspace or its index. */
+async function tagTree(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
+  await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.');
+  await f.git('-C', workspace, 'tag', 'kept', await f.git('-C', workspace, 'write-tree'));
+  await f.git('-C', workspace, 'rm', '-q', '-f', 'new.txt');
+}
 async function commitFile(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
   await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'work');
 }
@@ -389,6 +395,8 @@ for (const [name, fails, change, reason] of [
   ['a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }, 'temp_workspace_not_empty'],
   ['a staged file that is gone in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }, 'temp_workspace_not_empty'],
   ['a tag of a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }, 'temp_workspace_not_empty'],
+  // Two objects and one ref, as after a good launch, but the ref is no commit.
+  ['a tag of a directory in an empty repository', 'commit', async (f, ws) => { await tagTree(f, ws); }, 'temp_workspace_not_empty'],
   ['something under modules in an empty repository', 'commit', async (f, ws) => { await mkdir(join(ws, '.git', 'modules', 'lib'), { recursive: true }); }, 'temp_workspace_not_empty'],
 ] as Array<[string, string, (f: Awaited<ReturnType<typeof fixture>>, workspace: string) => Promise<void>, string | undefined]>) {
   test(`cleanup ${reason ? 'keeps' : 'removes'} what a failed launch left of a temporary workspace: ${name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
