@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { commandInvocation, terminateProcess } from '../../backend.ts';
 import type { PluginContext } from '../../backend.ts';
@@ -12,6 +13,7 @@ export function object(value: unknown): ObjectValue {
 }
 const MAX_FRAME = 4 * 1024 * 1024;
 const MAX_INCOMING_IDS = 4096;
+const EXIT_WAIT_MS = 100;
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; cleanup(): void }
 
 /** ACP v1 stdio: UTF-8 JSON-RPC 2.0, one JSON object per newline. No shell,
@@ -27,7 +29,12 @@ export class AcpRpc {
   private readonly seenIncoming = new Set<string>();
   private nextId = 1;
   private dead = false;
-  private exited = false;
+  /** Nothing holds the agent's output any more: it and all that it started are gone. */
+  private gone = false;
+  /** Aborted when the agent's own process has ended. */
+  private readonly ended = new AbortController();
+  /** Set when a pipe closed: lasts until the agent has ended, or for EXIT_WAIT_MS. */
+  private ending?: Promise<void>;
   private buffer = '';
   private readonly decoder = new StringDecoder('utf8');
   private readonly closed: Promise<void>;
@@ -35,6 +42,7 @@ export class AcpRpc {
   onNotification: (method: string, params: unknown) => void = () => {};
   onRequest: (method: string, params: unknown, id: RpcId) => Promise<unknown> = async () => { throw new Error('unsupported'); };
   onLost: () => void = () => {};
+  /** The agent and all that it started are gone: the backend records this as the confirmed exit. */
   onExit: (code: number | null) => void = () => {};
 
   constructor(argv: string[], cwd: string, env: Record<string, string>, ctx: PluginContext) {
@@ -43,23 +51,33 @@ export class AcpRpc {
     this.child = spawn(command.file, command.args, { ...command, windowsHide: true, cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     this.closed = new Promise(resolve => {
       this.child.once('close', code => {
-        this.exited = true; this.fail();
+        this.gone = true; this.ended.abort(); this.fail(); // An agent that did not start has no 'exit'.
         try { this.onExit(code); } catch { /* Journal failure must not lose exit confirmation. */ }
         resolve();
       });
     });
     this.child.once('error', () => this.fail());
-    this.child.once('exit', () => this.fail());
-    this.child.stdin.on('error', () => this.fail());
+    this.child.once('exit', () => {
+      this.ended.abort(); this.fail();
+      terminateProcess(this.child, 'SIGKILL', true); // What it left in its process group, while the number is still its own.
+    });
+    this.child.stdin.on('error', () => this.pipeClosed());
     // Agent stderr can contain prompts, tool output and authentication details.
     this.child.stderr.resume();
     this.child.stdout.on('data', (chunk: Buffer) => this.read(this.decoder.write(chunk)));
-    this.child.stdout.once('end', () => { this.read(this.decoder.end()); this.fail(); });
+    this.child.stdout.once('end', () => { this.read(this.decoder.end()); this.pipeClosed(); });
   }
-  get alive(): boolean { return !this.dead && !this.exited; }
+  get alive(): boolean { return !this.dead; }
   private kill(signal: NodeJS.Signals): void {
-    if (this.exited) return;
-    terminateProcess(this.child, signal, true);
+    // The number of a process that has ended can belong to another one.
+    const kill = () => { if (!this.ended.signal.aborted) terminateProcess(this.child, signal, true); };
+    if (this.ending) void this.ending.then(kill); else kill();
+  }
+  /** An agent that ends closes its pipes, and Node can see that before the end. */
+  private pipeClosed(): void {
+    // After a standstill of this process the end is seen between the timer and the immediate.
+    this.ending ??= this.ctx.sleep(EXIT_WAIT_MS, this.ended.signal).then(() => new Promise<void>(resolve => { setImmediate(resolve); }), () => {});
+    this.fail();
   }
   private fail(): void {
     if (this.dead) return;
@@ -132,20 +150,25 @@ export class AcpRpc {
     });
   }
   stop(): Promise<void> {
-    if (this.exited) return Promise.resolve();
+    if (this.gone) return Promise.resolve();
     return this.stopping ??= this.stopOnce().catch(error => { this.stopping = undefined; throw error; });
   }
   private async stopOnce(): Promise<void> {
-    if (this.exited) return;
-    this.kill('SIGTERM');
+    if (this.gone) return;
+    if (!this.dead) this.kill('SIGTERM'); // Else fail() has sent SIGKILL.
     const timer = new AbortController();
     try {
       await Promise.race([this.closed, this.ctx.sleep(3000, timer.signal).then(() => this.kill('SIGKILL'))]);
     } finally { timer.abort(); }
-    if (!this.exited) {
+    if (!this.gone) {
       const deadline = new AbortController();
       try {
-        await Promise.race([this.closed, this.ctx.sleep(3000, deadline.signal).then(() => { throw new Error('acp_process_exit_unconfirmed'); })]);
+        await Promise.race([this.closed, this.ctx.sleep(3000, deadline.signal).then(() => {
+          // A process that the agent left behind can hold the pipes for hours. They no longer keep this process alive, but stay
+          // open: only their end shows that it is gone, and until then the job is not settled.
+          for (const pipe of [this.child.stdout, this.child.stderr] as Socket[]) pipe.unref();
+          throw new Error('acp_process_exit_unconfirmed');
+        })]);
       } finally { deadline.abort(); }
     }
   }
