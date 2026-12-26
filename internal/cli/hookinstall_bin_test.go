@@ -694,11 +694,10 @@ func TestWindowsSavedSetupLeavesHooksWithoutAProgram(t *testing.T) {
 	}
 }
 
-// npx runs a copy that will disappear, so saved setup looks for the installed one.
-func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
-	localSetupPlainDirectoryGit(t)
-	root, project := windowsHookProject(t)
-	native := npmVecnet(t, filepath.Join(root, "npm"))
+// savedSetupByATemporaryCopy runs saved setup for the project as npx would, from a
+// copy that will disappear.
+func savedSetupByATemporaryCopy(t *testing.T, root string) (setup func(search string) localSetupResult) {
+	t.Helper()
 	previous := localExecutable
 	localExecutable = func() (string, error) { return filepath.Join(root, "temp", platform.Exe("vecnet")), nil }
 	t.Cleanup(func() { localExecutable = previous })
@@ -713,24 +712,104 @@ func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
 	a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
 	intent := prepareEnrollmentFixture(t, a, "p")
 	commitEnrollmentFixture(t, a, intent, "peer_A")
-	path := filepath.Join(project, ".codex", "hooks.json")
+	return func(search string) localSetupResult {
+		f.env["PATH"] = search
+		return a.reconcileLocalEnrollment(*intent)
+	}
+}
 
-	f.env["PATH"] = filepath.Join(root, "empty")
-	if got := a.reconcileLocalEnrollment(*intent); got.State != "pending" || !strings.Contains(got.Reason, "npm install -g vecnet") {
-		t.Fatalf("without an installed vecnet: %#v", got)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("a refused setup wrote hooks: %v", err)
-	}
-	f.env["PATH"] = filepath.Join(root, "npm")
-	if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" || got.Reason != "" {
-		t.Fatalf("with an installed vecnet: %#v", got)
-	}
-	raw, err := os.ReadFile(path)
+// oldCodexHooks writes the hooks of an earlier version that call bin.
+func oldCodexHooks(t *testing.T, path, bin string) []byte {
+	t.Helper()
+	raw, _, err := mergeCodexHooks(nil, bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
-		t.Fatalf("hooks call %q, want only %s", got, native)
+	hookBinFile(t, path)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// Saved setup looks for the installed program, also where hooks of an earlier
+// version call vecnet by its name.
+func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	for _, old := range []string{"", "vecnet", "vecnet.exe", "tools/vecnet.exe"} {
+		t.Run("over "+old, func(t *testing.T) {
+			root, project := windowsHookProject(t)
+			native := npmVecnet(t, filepath.Join(root, "npm"))
+			setup := savedSetupByATemporaryCopy(t, root)
+			path := filepath.Join(project, ".codex", "hooks.json")
+			var before []byte
+			if old != "" {
+				before = oldCodexHooks(t, path, old)
+			}
+			if got := setup(filepath.Join(root, "empty")); got.State != "pending" || !strings.Contains(got.Reason, "npm install -g vecnet") {
+				t.Errorf("without an installed vecnet: %#v", got)
+			}
+			if after, err := os.ReadFile(path); old == "" && !os.IsNotExist(err) || !bytes.Equal(after, before) {
+				t.Fatalf("a refused setup wrote hooks: %s %v", after, err)
+			}
+			if got := setup(filepath.Join(root, "npm")); got.State != "ready" || got.Reason != "" {
+				t.Fatalf("with an installed vecnet: %#v", got)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+				t.Fatalf("hooks call %q, want only %s", got, native)
+			}
+		})
+	}
+}
+
+// Elsewhere a name means vecnet from PATH, and such hooks work.
+func TestSavedSetupLeavesABareNameElsewhere(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	root, project := windowsHookProject(t)
+	hookBinFile(t, filepath.Join(root, "installed", platform.Exe("vecnet")))
+	setup := savedSetupByATemporaryCopy(t, root)
+	path := filepath.Join(project, ".codex", "hooks.json")
+	before := oldCodexHooks(t, path, "vecnet")
+	for _, goos := range []string{"linux", "darwin"} {
+		setHookInstallOS(t, goos)
+		if got := setup(filepath.Join(root, "installed")); got.State != "ready" || got.Reason != "" {
+			t.Errorf("%s: %#v", goos, got)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+			t.Errorf("%s: hooks changed: %s %v", goos, after, err)
+		}
+	}
+}
+
+// Hooks that call vecnet by its name are not left alone for the build that wrote
+// them, and a copy that will disappear asks for the installed one.
+func TestWindowsBareHooksDoNotWork(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	a, project, _ := localRegistryFixture(t)
+	path := localPolicyHook(t, a, project, "0.2.9")
+	temporary := filepath.Join(t.TempDir(), platform.Exe("vecnet"))
+	previous := localExecutable
+	t.Cleanup(func() { localExecutable = previous })
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		setHookInstallOS(t, goos)
+		works := goos != "windows"
+		localExecutable = previous
+		if got := a.enrollmentKeepsHooks(path, localBinary()); got != works {
+			t.Errorf("%s: saved setup keeps hooks of a newer version: %t", goos, got)
+		}
+		localExecutable = func() (string, error) { return temporary, nil }
+		if got := a.enrollmentKeepsHooks(path, localBinary()); got != works {
+			t.Errorf("%s: saved setup by a temporary copy keeps hooks: %t", goos, got)
+		}
+		if err := a.repairLocalProjects(); works && err != nil || !works && (err == nil || !strings.Contains(err.Error(), "run `vecnet repair` with the installed CLI")) {
+			t.Errorf("%s: repair by a temporary copy: %v", goos, err)
+		}
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+			t.Fatalf("%s: hooks changed: %s %v", goos, raw, err)
+		}
 	}
 }
