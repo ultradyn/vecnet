@@ -1257,13 +1257,17 @@ test('a transient interrupt failure during a requester cancel retries on the Clo
   s.clock.advance(2000);await tick();
   assert.deepEqual(s.statuses().map(x=>x.state),['cancelled']);assert.deepEqual(s.calls,['interrupt','settle:cancel']);
 });
-test('a cancel whose next try cannot read the ledger is tried again', async t => {
-  const s = await setup(t), interrupt = s.handle.interrupt, job = s.ledger.job;
-  s.handle.interrupt = async () => { throw new Error('unreachable'); }; await s.lane.cancel('req'); s.handle.interrupt = interrupt;
-  let reads = 0; s.ledger.job = () => { reads++; throw new Error('disk I/O error'); };
-  s.clock.advance(1000); await tick(); assert.ok(reads > 0); s.ledger.job = job; assert.deepEqual(s.statuses(), []);
-  s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
-});
+for (const what of ['job', 'stored cancel'] as const) {
+  test(`a cancel whose next try cannot read the ${what} is tried again`, async t => {
+    let away = false, reads = 0;
+    const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger,
+      job(id) { if (away && what === 'job') { reads++; throw new Error('disk I/O error'); } return ledger.job(id); },
+      kv: ns => ({ ...ledger.kv(ns), get(k) { if (away && k === 'cancel') { reads++; throw new Error('disk I/O error'); } return ledger.kv(ns).get(k); } }) } })), interrupt = s.handle.interrupt;
+    s.handle.interrupt = async () => { throw new Error('unreachable'); }; await s.lane.cancel('req'); s.handle.interrupt = interrupt;
+    away = true; s.clock.advance(1000); await tick(); assert.ok(reads > 0); away = false; assert.deepEqual(s.statuses(), []);
+    s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+  });
+}
 for (const waits of [true, false]) {
   test(`a wake message that could not be sent ${waits ? 'behind a long text ' : ''}is not sent again behind a cancel whose interrupt fails`, async t => {
     const s = await waitingUpload(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt;
@@ -1284,6 +1288,30 @@ test('a turn that is held for a message whose answer was lost is still reported 
   s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
   assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
 });
+for (const how of ['cancel', 'settle'] as const) {
+  test(`a turn that is held behind a cancel is reported when a ${how} ends the job right after it`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt;
+    s.handle.send = async (...args) => { await send(...args); throw new Error('answer lost'); }; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+    await assert.rejects(s.lane.handleMessage(s.message('go on'))); s.handle.send = send; await s.lane.cancel('req');
+    s.clock.advance(500); await tick(); void s.emit(finished('T', 'the result')); await tick(); s.handle.interrupt = interrupt;
+    if (how === 'cancel') { s.clock.advance(500); await tick(); } else await s.lane.control('settle', 'req');
+    assert.deepEqual(s.statuses().map(x => x.state), [how === 'cancel' ? 'cancelled' : 'succeeded']);
+    assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text), ['the result']);
+  });
+}
+for (const unsure of [false, true]) {
+  test(`a stored cancel is tried again although the ledger fails once when the next lane attaches${unsure ? ', and a turn that ends meanwhile is reported' : ''}`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+    if (unsure) { s.handle.send = async (...args) => { await send(...args); throw new Error('answer lost'); }; await assert.rejects(s.lane.handleMessage(s.message('go on'))); s.handle.send = send; }
+    await s.lane.cancel('req'); await s.lane.stop(); if (!unsure) s.handle.interrupt = interrupt;
+    const next = createLane(s.ledger.job('job_one')!, s.deps), update = s.ledger.updateJob; t.after(() => next.stop());
+    s.ledger.updateJob = () => { s.ledger.updateJob = update; throw new Error('disk I/O error'); };
+    next.attach(s.handle); await tick(); s.clock.advance(1000); await tick();
+    if (unsure) { void s.emit(finished('T', 'the result')); await tick(); s.clock.advance(1000); await tick(); s.handle.interrupt = interrupt; }
+    s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+    assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text), unsure ? ['the result'] : []);
+  });
+}
 test('a cancel whose backend I/O failed before a restart is resumed when the next lane attaches',async t=>{
   const s=await setup(t);
   s.handle.interrupt=async()=>{throw new Error('backend unreachable');};

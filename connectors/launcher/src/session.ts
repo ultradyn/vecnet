@@ -466,7 +466,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         // unprocessed, until reconcile restores that batch to `sent`.
         held = true;
         if (!fence) { let release!: () => void; fence = { promise: new Promise<void>(r => { release = r; }), release }; }
-        scheduleRecovery();
+        // Behind a cancel nothing was asked again yet, and its next try can end the job.
+        if (store.get('cancel')) void serial(reconcile).catch(scheduleRecovery);
+        else scheduleRecovery();
         return { released: fence.promise };
       }
       if (store.get(`turn:${hash(ev.turnId)}`)) { // Recorded before: its text is not needed.
@@ -691,7 +693,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         // A cancel recorded before a restart (or a failed attempt) goes first.
         if (store.get('cancel')) { await cancelNow(); return; }
         await reconcile();
-      }).catch(scheduleRecovery);
+      }).catch(() => { // Perhaps before the stored cancel was looked at.
+        if (handle) void serial(cancelNow).catch(() => {});
+        scheduleRecovery();
+      });
     },
     handleMessage(d) {
       return serial(async () => {
