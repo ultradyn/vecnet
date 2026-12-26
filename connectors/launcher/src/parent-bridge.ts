@@ -26,12 +26,14 @@ export interface ParentBridge {
   handleApprovalResponse(d: Delivery): Promise<'consumed' | 'unrelated'>;
   /** stopped: the launcher stops before it is known whether d answers a question. */
   handleThreadReply(d: Delivery, stopping?: AbortSignal): Promise<'consumed' | 'unrelated' | 'stopped'>;
+  /** Its requester has cancelled the job, and the cancel waits behind other deliveries. */
+  cancelQueued(jobId: string): void;
   open(jobId: string): { approvals: number; questions: number };
   abandonAll(jobId: string, reason: 'session_ended' | 'restart'): void;
 }
 const TIMEOUT = 'no answer from requester; use your best judgement and say what you assumed';
 const SECRET = 'secrets cannot be provided through vecnet';
-/** As long as the hub client waits for the answer to one request. */
+/** As long as the hub client waits for the answer to one request, counted from the post of the question. */
 const HUB_ANSWER_MS = 30_000;
 const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0,24);
 const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
@@ -81,7 +83,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const waiting = new Map<string, string[]>();
   const kv = ledger.kv('parent-bridge');
   // Replies that wait until the hub has answered the post of a question.
-  const unsure = new Set<() => void>();
+  const unsure = new Set<() => void>(), cancelled = new Set<string>(), started = clock.now();
 
   function send(req: SendRequest, tag: string) { outbox.enqueue('send',req.idempotency_key,req,tag); outbox.kick(); }
   function jobMessage(job: JobRow): Pick<SendRequest, 'thread_id' | 'in_reply_to' | 'recipients' | 'priority'> {
@@ -366,11 +368,15 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   });
 
   /** The requester can answer a question before the hub's answer to its post has named it here.
-   * Waits for that answer while d replies to a message that nobody here knows. */
+   * Waits for that answer while d replies to a message that nobody here knows, and no cancel waits behind it. */
   async function questionNamed(d: Delivery, parent: string, stopping?: AbortSignal): Promise<'stopped' | undefined> {
-    const job=ledger.jobByThread(d.message.thread_id), until=clock.now()+HUB_ANSWER_MS;
+    const job=ledger.jobByThread(d.message.thread_id), began=clock.now();
     if (!job || parent===job.launchMessageId || !authorized(job,d.message.sender)) return;
-    while (clock.now()<until && ledger.questionUnsent(job.jobId) && !ledger.questionByMessage(parent) && !ledger.posted(parent)) {
+    while (!cancelled.has(job.jobId) && !ledger.questionByMessage(parent) && !ledger.posted(parent)) {
+      const postedAt=ledger.questionPostedAt(job.jobId);
+      if (postedAt===undefined) return;
+      const until=Math.max(started,Math.min(began,postedAt))+HUB_ANSWER_MS; // A launcher that starts posts it again.
+      if (clock.now()>=until) return;
       await new Promise<void>(resolve => {
         const look=() => {alarm.cancel();unsure.delete(look);stopping?.removeEventListener('abort',look);resolve();};
         const alarm=clock.timer(until-clock.now(),look);
@@ -509,11 +515,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       if (ledger.jobByEscalationThread(d.message.thread_id)) {receipt(d,'not_relayed');return 'consumed';}
       return 'unrelated';
     },
+    cancelQueued(jobId) {cancelled.add(jobId);for (const look of [...unsure]) look();},
     open(jobId) {return {approvals:ledger.openApprovals(jobId).length,questions:ledger.openQuestions(jobId).length};},
     abandonAll(jobId,reason) {
       for (const row of ledger.openApprovals(jobId)) finishApproval(row,row.defaultOnExpiry,'expired','abandoned',null,reason);
       for (const row of ledger.openQuestions(jobId)) finishQuestion(row,questionAnswer(row,TIMEOUT),'abandoned');
-      waiting.delete(jobId);
+      waiting.delete(jobId);cancelled.delete(jobId);
     },
   };
   return bridge;

@@ -20,7 +20,7 @@ import type { SessionLane } from './session.ts';
 export interface DispatchDeps {
   ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Directory; cfg: LauncherConfig; clock: Clock; log: Log;
   host: string; self: string;
-  bridge: Pick<ParentBridge, 'handleApprovalResponse' | 'handleThreadReply'>;
+  bridge: Pick<ParentBridge, 'handleApprovalResponse' | 'handleThreadReply' | 'cancelQueued'>;
   /** Cached capabilities and health per configured backend, for the gate. */
   backends(): Map<string, { caps: BackendCapabilities; health: BackendHealth }>;
   /** The lane of an open job (created on demand); undefined once the job has ended. */
@@ -294,8 +294,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           // One row at a time per thread, in admission order; threads run in parallel.
           if (blocked.has(row.threadId) || threads.has(row.threadId)) {
             blocked.add(row.threadId);
-            // The row ahead can wait for an upload, which a cancel ends.
-            try { const job = cancels(row); if (job && job.state !== 'ended') deps.lane(job.jobId)?.endUpload(); } catch { /* The row itself is still handled in its turn. */ }
+            // The row ahead can wait for an upload, or for the name of a question. A cancel ends both.
+            try { const job = cancels(row); if (job && job.state !== 'ended') { deps.bridge.cancelQueued(job.jobId); deps.lane(job.jobId)?.endUpload(); } } catch { /* The row itself is still handled in its turn. */ }
             continue;
           }
           blocked.add(row.threadId);

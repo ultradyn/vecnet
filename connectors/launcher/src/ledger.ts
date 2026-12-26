@@ -61,7 +61,7 @@ export interface Ledger {
   putQuestion(r: QuestionRow): void; question(id: string): QuestionRow | undefined;
   questionByMessage(messageId: string): QuestionRow | undefined; updateQuestion(id: string, patch: Partial<QuestionRow>): void;
   openQuestions(jobId?: string): QuestionRow[];
-  questionUnsent(jobId: string): boolean;                                   // one, open or closed, whose post the hub has not answered
+  questionPostedAt(jobId: string): number | undefined;                      // when the newest one, open or closed, that the hub has not answered went out, or will again
   escalationThread(jobId: string): string | null; setEscalationThread(jobId: string, threadId: string): void;
   counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
@@ -232,8 +232,8 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     questionByMessage: id => rows<QuestionRow>('questions', "json_extract(data, '$.messageId') = ?", [id])[0],
     updateQuestion(id, changes) { patch<QuestionRow>('questions', id, changes); },
     openQuestions: job => rows<QuestionRow>('questions', "json_extract(data, '$.state') = 'open'" + (job === undefined ? '' : " AND json_extract(data, '$.jobId') = ?"), job === undefined ? [] : [job]),
-    questionUnsent: job => db.prepare(`SELECT 1 FROM questions q JOIN outbox o ON o.key = 'vl.' || q.id WHERE o.state = 'pending' AND json_extract(q.data, '$.jobId') = ?
-      AND json_extract(q.data, '$.messageId') IS NULL LIMIT 1`).get(job) !== undefined,
+    questionPostedAt: job => db.prepare(`SELECT max(o.not_before) AS at FROM questions q JOIN outbox o ON o.key = 'vl.' || q.id WHERE o.state = 'pending' AND json_extract(q.data, '$.jobId') = ?
+      AND json_extract(q.data, '$.messageId') IS NULL`).get(job)!.at as number | null ?? undefined,
     escalationThread: job => db.prepare('SELECT thread FROM escalation WHERE job = ?').get(job)?.thread as string ?? null,
     setEscalationThread(job, thread) { db.prepare('INSERT INTO escalation VALUES (?, ?) ON CONFLICT(job) DO UPDATE SET thread=excluded.thread').run(job, thread); },
     counts() {

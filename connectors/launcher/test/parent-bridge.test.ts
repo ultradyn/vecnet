@@ -905,6 +905,13 @@ test('a reply that may answer a question waits 30 s at most, and not once the hu
   const s = earlyAnswer(t); s.go(); await s.tick(); s.clock.advance(29_999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
   const r = earlyAnswer(t); r.go(); await r.tick(); const row = r.rows().find(x => x.key === r.req.idempotency_key)!; r.ledger.markOutbox(row.id, 'failed'); for (const fn of r.rejected) fn(row, new HubError(422, 'expired')); await r.tick(); assert.equal(r.result(), 'unrelated');
 });
+test('the wait of a reply counts from the post of the question, also when that is posted again later', async t => {
+  const s = earlyAnswer(t); s.clock.advance(20_000); s.go(); await s.tick(); s.clock.advance(9999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
+  s.go(); await s.tick(); assert.equal(s.result(), 'unrelated');
+  const late = earlyAnswer(t); late.clock.advance(60_000); late.go(); await late.tick(); assert.equal(late.result(), 'unrelated');
+  const again = earlyAnswer(t), row = again.rows().find(x => x.key === again.req.idempotency_key)!; again.clock.advance(60_000); again.ledger.deferOutbox(row.id, again.clock.now() + 1000);
+  again.clock.advance(5000); again.go(); await again.tick(); assert.equal(again.result(), undefined); again.clock.advance(26_000); await again.tick(); assert.equal(again.result(), 'unrelated');
+});
 test('a reply that belongs to no unsent question goes its way at once', async t => {
   const s = earlyAnswer(t), note = { idempotency_key: 'vl.nt.x', kind: 'message' as const, priority: 'wake' as const, thread_id: 'thr_job', content: { text: 'x' } }; s.ledger.enqueue('send', note.idempotency_key, note, 'x');
   for (const parent of [s.deliverSend(note).message_id, null]) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }

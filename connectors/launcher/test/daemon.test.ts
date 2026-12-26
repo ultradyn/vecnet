@@ -1359,6 +1359,16 @@ for (const then of ['ends', 'runs on'] as const) {
     assert.ok(h.inspect(l => l.job(jobId)!.endedAt!) < deadline); assert.equal(sent(), 2); await until(() => finals(h, more).length === 1, 'the receipt');
   });
 }
+test('a cancel does not wait behind replies that may answer a question whose post the hub has not answered', async t => {
+  let hold = false; const posts: Array<() => void> = []; t.after(() => { hold = false; for (const answer of posts) answer(); }); // Before the launcher stops.
+  const h = await harness(t, { answered: async (req, res) => { if (hold && req.metadata?.['launch.question']) await new Promise<void>(resolve => posts.push(resolve)); return res; } });
+  const { jobId, thread } = await launched(h); hold = true;
+  void h.backend.ask(jobId, { requestId: 'q1', blocking: true, questions: [{ id: 'a', text: 'Which?', options: [], allowOther: true, secret: false }] }).catch(() => {}); await until(() => posts.length === 1, 'the post');
+  const replies = [1, 2, 3, 4].map(n => { const d = message(thread, REQUESTER, `reply ${n}`); d.message.in_reply_to = 'msg_unknown'; return d; }), stop = control(thread, jobId, 'cancel');
+  for (const d of replies) await h.push('delivery', d); await settle(); assert.equal(h.backend.sessions()[0].sent.length, 0);
+  await h.push('delivery', stop); await until(() => h.inspect(l => l.job(jobId)!.state === 'ended'), 'the end'); for (const answer of posts) answer();
+  await until(() => [stop, ...replies].every(d => finals(h, d).length === 1), 'the receipts'); assert.deepEqual(finals(h, stop), ['processed undefined']);
+});
 test('a cancel that is stored has no failed receipt when the write of its receipt fails', async t => {
   const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let refused = 0;
   backend.launch = async (...args) => { const x = await launchIt(...args), end = x.settle.bind(x); x.settle = async mode => { if (!refused++) throw new Error('busy'); return end(mode); }; return x; };
