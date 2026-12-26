@@ -377,7 +377,7 @@ func onlyOwnedCodexHooks(raw []byte, renamed bool) bool {
 			}
 			handlers += len(list.vals)
 			for _, handler := range list.vals {
-				if bin := codexHookBinary(handler.member("command").scalarString()); renamed && bin != "" && !slices.Contains(bins, bin) {
+				if bin := codexHookBinary(handler.member("command").scalarString()); renamed && bin != "" && !slices.ContainsFunc(bins, func(known string) bool { return hookSameProgram(bin, known) }) {
 					bins = append(bins, bin)
 				}
 			}

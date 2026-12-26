@@ -222,6 +222,7 @@ type hookInstallState struct {
 	swapped    []hookSwappedEvent
 	flags      hookInstallFlags
 	mixedFlags bool
+	server     bool // some handler names an MCP server
 }
 
 type hookInstallFlags struct{ autoAck, mcp bool }
@@ -239,6 +240,7 @@ func (s *hookInstallState) absorb(o hookInstallState) {
 		s.mixedFlags = true
 	}
 	s.mixedFlags = s.mixedFlags || o.mixedFlags
+	s.server = s.server || o.server
 	for _, event := range o.events {
 		if !slices.Contains(s.events, event) {
 			s.events = append(s.events, event)
@@ -301,7 +303,7 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 				if m == nil || m[2] != profile {
 					continue
 				}
-				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, flags: hookInstallFlags{autoAck: m[4] != "", mcp: m[5] != ""}}
+				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, flags: hookInstallFlags{autoAck: m[4] != "", mcp: m[5] != ""}, server: m[5] != ""}
 				// The hook honors the command's --event over the group
 				// Claude Code fires: a handler under one of the installer's
 				// keys whose command names another event runs that event's
@@ -385,20 +387,67 @@ func hookSwappedProblems(state hookInstallState, profile, file, repair string) [
 func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string) []string {
 	var problems []string
 	for _, bin := range state.binaries {
-		// A bare name is vecnet from PATH, which every session resolves anew.
+		// A bare name is vecnet from PATH, which every session resolves anew;
+		// hookBareProgramProblem reports it on Windows.
 		if !filepath.IsAbs(bin) {
 			continue
 		}
 		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
 			// The path is the settings file's text: one safe terminal line.
 			advice := "Update the executable in the affected handlers to a working vecnet path"
-			if base := filepath.Base(bin); repair != "" && (base == "vecnet" || base == "vecnet.exe") {
+			if base := filepath.Base(bin); repair != "" && (base == "vecnet" || base == "vecnet.exe" || hookSameProgram(bin, "vecnet")) {
 				advice = "With vecnet installed, re-run " + repair
 			}
 			problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s cannot run: %s does not exist. %s", profile, file, unbidi(flatten(bin)), advice))
 		}
 	}
 	return problems
+}
+
+// hookBareProgramProblem names the executables of the profile's handlers in file with
+// which Windows can run a program of the project: those that are no absolute path, or
+// no .exe. Only `hook install` replaces them. repair is as above.
+func hookBareProgramProblem(state hookInstallState, profile, file, repair string) string {
+	if hookInstallOS != "windows" {
+		return ""
+	}
+	var names, others, starts []string
+	for _, bin := range state.binaries {
+		// Bash reads /c/dir/vecnet.exe as an absolute path.
+		absolute := filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`)
+		switch {
+		case !absolute:
+			names = append(names, unbidi(flatten(bin)))
+		case !hookExe(bin):
+			if _, err := os.Stat(bin); filepath.IsAbs(bin) && errors.Is(err, os.ErrNotExist) {
+				continue // hookDeadBinaryProblems reports it
+			}
+			others = append(others, unbidi(flatten(bin)))
+		default:
+			continue
+		}
+		if !hookSameProgram(bin, "vecnet") {
+			repair = "" // it would leave this handler
+		}
+	}
+	if len(names) > 0 {
+		starts = append(starts, "start "+strings.Join(names, ", ")+" without an absolute path: Windows can run a program of that name in the project instead")
+	}
+	if len(others) > 0 {
+		starts = append(starts, "start "+strings.Join(others, ", ")+", which is no .exe: it can run a node.exe in the project")
+	}
+	if len(starts) == 0 {
+		return ""
+	}
+	// The MCP server got the same executable, and the audit does not see it.
+	advice, server := "Write the absolute path of an .exe in the affected handlers, in single quotes", ", and register the MCP server with it too"
+	if repair != "" {
+		advice, server = "With vecnet installed, re-run "+repair, "; run it in the project without --settings-only to replace the MCP server too"
+	}
+	if state.server {
+		advice += server
+	}
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s %s. %s", profile, file, strings.Join(starts, ", and "), advice)
 }
 
 // claudeHookProblems names what keeps the Claude Code hooks installed for
@@ -443,6 +492,9 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 		all.absorb(state)
 		repair := hookRepairAdvice(profile, file, state)
 		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
+		if bare := hookBareProgramProblem(state, profile, file, repair); bare != "" {
+			dead = append(dead, bare)
+		}
 		swapped = append(swapped, hookSwappedProblems(state, profile, file, repair)...)
 	}
 	var problems []string

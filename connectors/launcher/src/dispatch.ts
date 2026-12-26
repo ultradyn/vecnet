@@ -25,6 +25,8 @@ export interface DispatchDeps {
   backends(): Map<string, { caps: BackendCapabilities; health: BackendHealth }>;
   /** The lane of an open job (created on demand); undefined once the job has ended. */
   lane(jobId: string): SessionLane | undefined;
+  /** Runs the commit that accepts a job, or returns false while the launcher is about to be restarted. */
+  accept?(jobId: string, backend: string, commit: () => void): boolean;
   /** Called after an accept has committed: create the lane, launch, attach and track. */
   accepted(jobId: string): void;
   /** Called after each row, so presence can report a changed load. */
@@ -172,12 +174,21 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (!parsed.ok) { refuse(row, jobId, { error: parsed.error, reason: parsed.reason }); return; }
     const req = parsed.req;
     if (!await requesterResolved(row, req, signal)) return;
+    while (!take(row, req)) {
+      // The row stays queued if the launcher stops first, for the one that starts then.
+      try { await clock.sleep(1000, signal); } catch { return; }
+    }
+  }
+  /** Accepts or refuses a launch. False: neither, because the launcher is about to be restarted. */
+  function take(row: IngressRow, req: LaunchRequest): boolean {
+    const d = row.delivery, m = d.message;
     // No await between the gate and its commit: concurrent lanes cannot both take the last slot.
     const account = accountKeyFor(policyKeyFor(req.requester, dir, cfg), req.requester), now = clock.now();
     const gate = gateLaunch({ sender: req.requester, req, dir, cfg, counts: ledger.counts(), launchesLastHour: ledger.launchesSince(account, now - 3_600_000),
       backends: deps.backends(), now });
-    if (!gate.ok) { refuse(row, req.jobId, gateFailure(gate), account); return; }
-    const accepted = ledger.tx(() => {
+    if (!gate.ok) { refuse(row, req.jobId, gateFailure(gate), account); return true; }
+    let accepted = false;
+    const commit = () => { accepted = ledger.tx(() => {
       if (ledger.job(req.jobId)) { ledger.finishIngress(row.deliveryId, 'done'); return false; }
       // policyKey is the accounting key (Ledger.counts groups by it).
       ledger.createJob({ ...jobFields(d, req.jobId, gate.account, req.input), state: 'accepted', deadlineAt: gate.deadlineAt,
@@ -191,8 +202,11 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       ledger.markInputs([row.deliveryId], { state: 'sent', mode: 'start', turnSeq: 0 });
       ledger.finishIngress(row.deliveryId, 'done');
       return true;
-    });
+    }); };
+    if (!deps.accept) commit();
+    else if (!deps.accept(req.jobId, req.input.backend, commit)) return false;
     if (accepted) deps.accepted(req.jobId);
+    return true;
   }
 
   async function route(row: IngressRow, signal: AbortSignal): Promise<void> {

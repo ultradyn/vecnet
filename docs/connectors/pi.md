@@ -16,7 +16,7 @@ vecnet hook install --client pi --profile P --write
 - **`--settings PATH`:** takes an explicit `.ts`/`.js` file, or an existing directory.
 - The installer owns only files whose first line is its `// vecnet-managed:` marker. It refuses to replace any other file, refuses to replace another profile's extension (each profile owns exactly one file, `vecnet-P.ts`), and never edits pi's `settings.json`.
 - The extension names the installing binary's absolute path (`--bin PATH` overrides it). If `VECNET_CONFIG` is set at install time, the extension also bakes it in as an absolute path. That reaches only the hook: the agent's own `vecnet` commands see pi's environment. Start pi with the same `VECNET_CONFIG`, as the installer warns.
-- On Windows, use the native `vecnet.exe` with `--bin`, not the npm `.cmd` shim: the extension spawns the binary without a shell.
+- On Windows the extension names the native `vecnet.exe` by its absolute path, and must also if you edit it by hand: pi starts it in the project, where Windows would run a planted `vecnet.exe` before the one on `PATH`, and it cannot start npm's `vecnet.cmd`. The [Windows guide](../WINDOWS.md#hooks-and-mcp-servers) says how the installer finds the program and when it refuses. An extension of an earlier version can still have the bare name: run the installer again.
 - Rerunning the installer is idempotent. Running sessions pick up a new or changed extension after `/reload`.
 
 `--mcp`, `--auto-ack` and `--rollback` are refused for pi. The hints name the `vecnet --net P` CLI, and the pi hook never acknowledges anything.

@@ -154,6 +154,30 @@ func TestProfileLauncherServiceConflicts(t *testing.T) {
 	}
 }
 
+// One message names all of them, with what to run. A legacy delivery service is
+// what the managed runtime replaces, so it is not started again.
+func TestRunningServicesAreNamedWithTheirCommands(t *testing.T) {
+	o, h := fixture(t)
+	const one, two, old, stopped = "vecnet-launcher-p-0123456789abcdef.service", "vecnet-launcher.service", "vecnet-delivery@p.service", "vecnet-launcher-p-fedcba9876543210.service"
+	h.legacy = one + " loaded active running launcher\n" + two + " loaded activating auto-restart launcher\n" + stopped + " loaded inactive dead launcher\n" + old + " loaded active running delivery\n"
+	_, err := localruntime.Ensure(context.Background(), o)
+	if err == nil {
+		t.Fatal("activated beside running services")
+	}
+	for _, want := range []string{"`systemctl --user stop " + one + " " + two + " " + old + "`", "`vecnet repair`", "`systemctl --user start " + one + " " + two + "`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%s is not named: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), stopped) {
+		t.Errorf("names a stopped service: %v", err)
+	}
+	h.legacy = old + " loaded active running delivery\n"
+	if _, err = localruntime.Ensure(context.Background(), o); err == nil || strings.Contains(err.Error(), "--user start") {
+		t.Errorf("starts the legacy service again: %v", err)
+	}
+}
+
 func TestStageActivateUpgradeAndNoop(t *testing.T) {
 	o, h := fixture(t)
 	authority := filepath.Join(o.Home, ".local/state/vecnet/codex/bindings.json")

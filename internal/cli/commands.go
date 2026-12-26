@@ -110,8 +110,10 @@ messaging:
        is not known; the message stays in the inbox until it is acknowledged
   projects list [--json] | projects forget PATH
        private local installation inventory; forgetting leaves hooks and ownership intact
-  repair [--status] [--json]
+  repair [--status] [--yes] [--json]
        reconcile all registered managed files/runtime and retry pending enrollment; --status reads the last result
+       --yes also ends active launcher sessions when it upgrades a launcher; without it repair asks,
+       and outside a terminal it refuses if it knows of such a session; a launcher that does not say how many it has is restarted with a warning
   hook rebind [--profile P] [--client pi|claude]
        hand off the profile's hook to this agent session (run from its tool)
   codex bind [--thread UUID] [--codex-home DIR] [--ttl DUR] [--idle-dormant DUR] [--attended] [--renew]
@@ -306,10 +308,15 @@ type app struct {
 	localRuntime        func(context.Context) error // runtime port for disposable setup fixtures
 	// An explicit per-app inventory also enters the task check on other OSes
 	// for isolated repair fixtures. Nil retains native platform selection.
-	localLauncherTasks   func(context.Context) ([]string, error)
-	localRepairStart     func(*exec.Cmd) error // process port for isolated maintenance tests
-	localProjectRoot     string                // saved enrollment target during repair; never ownership
-	localEnrollmentRetry bool                  // saved intent must never clear durable unbind opt-out
+	localLauncherTasks func(context.Context) ([]string, error)
+	localRepairStart   func(*exec.Cmd) error // process port for isolated maintenance tests
+	// launcherEnds is asked before an explicit repair restarts a launcher that says
+	// this. Nil agrees.
+	launcherEnds         func(meta launcherManaged, says launcherSays) error
+	repairNote           func(string) // takes what a repair did that its report has to say
+	repairUnasked        func(launcherUnasked)
+	localProjectRoot     string // saved enrollment target during repair; never ownership
+	localEnrollmentRetry bool   // saved intent must never clear durable unbind opt-out
 }
 
 // exit prints err and maps it to an exit code. Preferences commands use the

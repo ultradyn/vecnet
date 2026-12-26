@@ -35,6 +35,9 @@ type launcherInstall struct {
 }
 
 func launcherExecutable(raw, searchPath string) (string, error) {
+	return launcherFindExecutable(raw, searchPath, launcherPinExecutable)
+}
+func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), error)) (string, error) {
 	if raw == "" {
 		return "", usageErr("executable path is empty")
 	}
@@ -66,7 +69,7 @@ func launcherExecutable(raw, searchPath string) (string, error) {
 		}
 		st, err := os.Stat(p)
 		if err == nil && launcherExecutableInfo(p, st) {
-			release, e := launcherPinExecutable(p)
+			release, e := pin(p)
 			if e != nil {
 				return "", fmt.Errorf("unsafe launcher executable %s: %w", p, e)
 			}
@@ -231,6 +234,20 @@ func launcherAssetDigest(files map[string][]byte) (map[string][]byte, string, er
 	return files, hex.EncodeToString(h.Sum(nil)), nil
 }
 
+var errLauncherWritable = usageErr("unsafe writable launcher path")
+
+// launcherWritableAt adds to a refusal of writable modes how to end it.
+func launcherWritableAt(path string, err error) error {
+	if err != errLauncherWritable {
+		return err
+	}
+	quoted, ok := shellQuote(path)
+	if !ok {
+		return err
+	}
+	return usageErr(err.Error() + "; if nobody else has to change it, run chmod go-w " + quoted)
+}
+
 func launcherSafeInfo(info os.FileInfo, directory, managed bool) error {
 	uid, links, ok := launcherFileIdentity(info)
 	if !ok || (directory && !info.IsDir()) || (!directory && !info.Mode().IsRegular()) || info.Mode()&os.ModeSymlink != 0 {
@@ -243,7 +260,7 @@ func launcherSafeInfo(info os.FileInfo, directory, managed bool) error {
 	// or HOME; writable directories anywhere inside a managed tree cannot.
 	stickyAncestor := directory && !managed && uid == 0 && info.Mode()&os.ModeSticky != 0
 	if info.Mode().Perm()&0o022 != 0 && !stickyAncestor {
-		return usageErr("unsafe writable launcher path")
+		return errLauncherWritable
 	}
 	if !directory && links != 1 {
 		return usageErr("unsafe linked launcher file")
@@ -255,6 +272,12 @@ func launcherSafeInfo(info os.FileInfo, directory, managed bool) error {
 // a symlink or traversed below an untrusted writable parent. Existing unsafe
 // paths are refused, never repaired with chmod/chown.
 func launcherOpenDir(path, managed string, create bool) (*launcherRoot, error) {
+	return launcherOpenDirWith(path, managed, create, false)
+}
+
+// With ownGroup, a directory outside managed may be writable for the user's own
+// private group: a version manager makes such directories under umask 002.
+func launcherOpenDirWith(path, managed string, create, ownGroup bool) (*launcherRoot, error) {
 	if !filepath.IsAbs(path) {
 		return nil, usageErr("launcher path must be absolute")
 	}
@@ -267,6 +290,13 @@ func launcherOpenDir(path, managed string, create bool) (*launcherRoot, error) {
 	}
 	root := &launcherRoot{Root: rawRoot}
 	prefix := string(filepath.Separator)
+	check := func(info os.FileInfo, strict bool) error {
+		err := launcherSafeInfo(info, true, strict)
+		if err == errLauncherWritable && ownGroup && !strict && launcherPrivateDir(prefix, info) {
+			return nil
+		}
+		return launcherWritableAt(prefix, err)
+	}
 	for _, part := range strings.Split(strings.TrimPrefix(filepath.Clean(path), prefix), string(filepath.Separator)) {
 		if part == "" {
 			continue
@@ -281,7 +311,7 @@ func launcherOpenDir(path, managed string, create bool) (*launcherRoot, error) {
 		}
 		strict := managed != "" && (prefix == managed || strings.HasPrefix(prefix, managed+string(filepath.Separator)))
 		if e == nil {
-			e = launcherSafeInfo(info, true, strict)
+			e = check(info, strict)
 		}
 		if e != nil {
 			root.Close()
@@ -297,7 +327,7 @@ func launcherOpenDir(path, managed string, create bool) (*launcherRoot, error) {
 			e = usageErr("launcher directory changed during validation")
 		}
 		if e == nil {
-			e = launcherSafeInfo(pinned, true, strict)
+			e = check(pinned, strict)
 		}
 		root.Close()
 		root = next
@@ -444,13 +474,14 @@ func launcherAtomicWrite(root *launcherRoot, name string, data []byte) error {
 	return launcherDurableWrite(root, name, data, 0o600)
 }
 
-// systemd expands percent specifiers everywhere and dollars in ExecStart.
-func launcherSystemdQuote(s string, command bool) (string, error) {
+// systemd expands percent specifiers everywhere, and dollars in the arguments of
+// a command but not in the path of its program.
+func launcherSystemdQuote(s string, argument bool) (string, error) {
 	if strings.ContainsAny(s, "\x00\r\n") {
 		return "", usageErr("launcher service paths and environment must not contain control characters")
 	}
 	s = strings.ReplaceAll(s, "%", "%%")
-	if command {
+	if argument {
 		s = strings.ReplaceAll(s, "$", "$$")
 	}
 	s = strings.ReplaceAll(s, `\`, `\\`)
@@ -465,7 +496,7 @@ func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home
 	unit := string(template)
 	replacements := []string{}
 	for key, value := range map[string]string{"NODE": m.Node, "ENTRY": m.Entry, "CONFIG": config, "ENV_VECNET_BIN": "VECNET_BIN=" + m.VecnetBin, "ENV_VECNET_CONFIG": "VECNET_CONFIG=" + vecnetConfig, "ENV_HOME": "HOME=" + home, "ENV_PATH": "PATH=" + path} {
-		q, err := launcherSystemdQuote(value, key == "NODE" || key == "ENTRY" || key == "CONFIG")
+		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG")
 		if err != nil {
 			return "", err
 		}
@@ -476,6 +507,22 @@ func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home
 		replacements = append(replacements, token, q)
 	}
 	return strings.NewReplacer(replacements...).Replace(unit), nil
+}
+
+// launcherHintRestart names the restart that an installation beside a running
+// launcher leaves to the user. What it cannot read it does not mention.
+func (a *app) launcherHintRestart(root *launcherRoot) {
+	raw, err := launcherManagedRead(root, "managed.json")
+	if err != nil {
+		return
+	}
+	var meta launcherManaged
+	if launcherDecode(raw, &meta) != nil {
+		return
+	}
+	if state, err := a.launcherManagerInspect(meta, true); err == nil && state.Active == "active" {
+		a.warn("launcher %s is still running what it was started with; to restart it, which ends its ACP sessions, run %s", meta.Profile, launcherInstallCommand(meta, true))
+	}
 }
 
 func (a *app) launcherInstall(p launcherPaths, o opts) error {
@@ -502,9 +549,14 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if err != nil {
 		return fmt.Errorf("launcher credential must be an owner-private regular file (0600 on Unix): %w", err)
 	}
-	source, err := launcherSource(o.str("source"))
-	if err != nil {
-		return err
+	// The program that runs carries the files that belong to it. Those in its package
+	// can be of another version by now, and others may be able to write there.
+	binDefault := !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == ""
+	source := "embedded"
+	if !binDefault || o.has("source") {
+		if source, err = launcherSource(o.str("source")); err != nil {
+			return err
+		}
 	}
 	files, hash, err := launcherAssets(source)
 	if err != nil {
@@ -521,7 +573,7 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if node == "" {
 		node = "node"
 	}
-	node, err = launcherExecutable(node, searchPath)
+	node, err = launcherFindExecutable(node, searchPath, launcherPinNode)
 	if err != nil {
 		return err
 	}
@@ -535,20 +587,30 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 			return err
 		}
 	}
-	bin, err = launcherExecutable(bin, searchPath)
-	if err != nil {
-		return err
-	}
-	releaseNode, err := launcherPinExecutable(node)
+	releaseNode, err := launcherPinNode(node)
 	if err != nil {
 		return err
 	}
 	defer releaseNode()
-	releaseBin, err := launcherPinExecutable(bin)
-	if err != nil {
-		return err
+	publicBin, private := bin, []byte(nil)
+	if binDefault && runtime.GOOS == "linux" {
+		// The running program is copied, so who may write to its package directory
+		// does not matter. npm makes that group-writable under umask 002.
+		if private, err = launcherCurrentBinary(); err != nil {
+			return err
+		}
+		bin = launcherPrivateBinary(p.Data, launcherHash(private))
+	} else {
+		if bin, err = launcherExecutable(bin, searchPath); err != nil {
+			return err
+		}
+		publicBin = bin
+		releaseBin, err := launcherPinExecutable(bin)
+		if err != nil {
+			return err
+		}
+		defer releaseBin()
 	}
-	defer releaseBin()
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
 	probeStart := time.Now()
@@ -658,6 +720,15 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if err = launcherSnapshot(snapshots, filepath.Base(snapshot), files); err != nil {
 		return err
 	}
+	if private != nil {
+		target := launcherRepairTarget{Meta: launcherManaged{DataPath: p.Data, Runtime: m}, Binary: private}
+		if err = launcherStageBinary(target); err != nil {
+			return err
+		}
+		if err = launcherSyncStaged(target.Meta); err != nil {
+			return err
+		}
+	}
 	if err = launcherAtomicWrite(unitRoot, filepath.Base(p.Unit), []byte(unit)); err != nil {
 		return err
 	}
@@ -672,8 +743,12 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		return err
 	}
 
-	if err = a.registerLauncherInstallation(p, m, []byte(unit), projectConfig, projectRoots, vecnetConfig, searchPath, !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == "", !o.has("source")); err != nil {
+	if err = a.registerLauncherInstallation(p, m, []byte(unit), projectConfig, projectRoots, vecnetConfig, searchPath, publicBin, binDefault, !o.has("source")); err != nil {
 		return err
+	}
+	launcherPruneBinaries(a.ctx, launcherManaged{ConfigPath: p.Config, UnitPath: p.Unit, DataPath: p.Data}, "")
+	if !o.has("start") {
+		a.launcherHintRestart(manifestRoot)
 	}
 	return a.emitValue(plan)
 }

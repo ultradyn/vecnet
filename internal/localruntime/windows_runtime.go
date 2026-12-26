@@ -426,8 +426,10 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	if restart {
 		// A stale activation acknowledgement must never authorize a fresh start.
+		// Node wrote it, and the files of an elevated process belong to the group
+		// Administrators.
 		ack := filepath.Join(root(o.Home), "delivery-active.json")
-		if e = platform.CheckPath(ack, false, true); e == nil {
+		if e = platform.CheckPath(ack, false, false); e == nil {
 			e = os.Remove(ack)
 		}
 		if e != nil && !errors.Is(e, os.ErrNotExist) {

@@ -46,7 +46,7 @@ func launcherReadStartAck(root *launcherRoot, want launcherStartRequest, def lau
 	if info.Size() > 64<<10 {
 		return ack, errors.New("oversized launcher start acknowledgement")
 	}
-	raw, err := launcherManagedRead(root, "launcher-active.json")
+	raw, err := launcherReadFromNode(root, "launcher-active.json")
 	if err != nil {
 		return ack, err
 	}

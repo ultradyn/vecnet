@@ -658,6 +658,7 @@ func conflicts(ctx context.Context, o Options) error {
 	if e != nil {
 		return errors.New("cannot inspect launcher/legacy delivery services; setup pending")
 	}
+	var running, launchers []string
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 {
@@ -667,10 +668,20 @@ func conflicts(ctx context.Context, o Options) error {
 			return errors.New("unexpected launcher/legacy service query response")
 		}
 		if f[2] != "inactive" && f[2] != "failed" {
-			return fmt.Errorf("conflicting running service %s; inspect and stop or migrate it before managed delivery activation", f[0])
+			running = append(running, f[0])
+			if !strings.HasPrefix(f[0], "vecnet-delivery@") {
+				launchers = append(launchers, f[0])
+			}
 		}
 	}
-	return nil
+	if len(running) == 0 {
+		return nil
+	}
+	then := ""
+	if len(launchers) > 0 {
+		then = " and `systemctl --user start " + strings.Join(launchers, " ") + "`"
+	}
+	return fmt.Errorf("conflicting running service %s: the delivery runtime is not changed beside it. When its jobs are done, run `systemctl --user stop %s`, then `vecnet repair`%s", strings.Join(running, ", "), strings.Join(running, " "), then)
 }
 func serviceState(ctx context.Context, o Options) (map[string]string, error) {
 	b, e := o.Run(ctx, "systemctl", "--user", "show", "--no-pager", "--property=LoadState,FragmentPath,DropInPaths,ActiveState,UnitFileState", "--", unitName)

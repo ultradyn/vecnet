@@ -289,7 +289,8 @@ func TestLauncherInstallSnapshotAndExplicitServiceActions(t *testing.T) {
 		t.Fatal(errs)
 	}
 	got, err := os.ReadFile(log)
-	if err != nil || string(got) != "--user daemon-reload\n" {
+	// Beside the reload it only looks whether the launcher runs.
+	if reload, look, _ := strings.Cut(string(got), "\n"); err != nil || reload != "--user daemon-reload" || !strings.HasPrefix(look, "--user show ") || strings.Count(look, "\n") != 1 {
 		t.Fatalf("unexpected implicit action %q %v", got, err)
 	}
 	var first launcherInstall
@@ -300,7 +301,7 @@ func TestLauncherInstallSnapshotAndExplicitServiceActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(unit), "/usr/bin/node") || !strings.Contains(string(unit), "runtime %%$$ spaces/node") || !strings.Contains(string(unit), "VECNET_BIN=") || strings.Contains(string(unit), "delivery-main") {
+	if strings.Contains(string(unit), "/usr/bin/node") || !strings.Contains(string(unit), "runtime %%$ spaces/node") || !strings.Contains(string(unit), "VECNET_BIN=") || strings.Contains(string(unit), "delivery-main") {
 		t.Fatalf("wrong service:\n%s", unit)
 	}
 	before, err := os.ReadFile(first.Entry)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -335,11 +336,18 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "local-platform" {
+		// A Node that a test started asks its VECNET_BIN about a file.
+		os.Exit(RunContext(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+	}
 	home, err := isolateCLITests()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hide the real clients and settings: %v\n", err)
 		os.RemoveAll(home)
 		os.Exit(1)
+	}
+	if hookInstallOS == "windows" {
+		hookInstallOS = "linux" // Most tests write a bare vecnet; those of the rule for Windows choose it.
 	}
 	code := m.Run()
 	if home != "" { // Not in a copy that a test starts, in a directory of its choice.

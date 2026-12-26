@@ -15,14 +15,17 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
 // Only these exact publications may be adopted after an interrupted repair.
 // Active intent is recorded before replacing the unit or runtime manifest.
 type launcherRepairIntent struct {
-	Schema      int    `json:"schema"`
+	Schema      int    `json:"schema"` // 1 up to 0.3.0, which noted no restart
 	OldMetadata []byte `json:"old_metadata"`
 	NewMetadata []byte `json:"new_metadata"`
 	OldManifest []byte `json:"old_manifest"`
@@ -31,7 +34,16 @@ type launcherRepairIntent struct {
 	NewUnit     []byte `json:"new_unit"`
 	WasActive   bool   `json:"was_active"`
 	Enabled     string `json:"enabled"`
-	Checksum    string `json:"checksum"`
+	// RestartAt is when a repair last began to restart the launcher. Restarting is set
+	// until the launcher has started: without it, one that is down now was stopped by
+	// its user or ended for good, and is not started. Task Scheduler does not tell
+	// these from a release that ended soon after its start, so there that stays down too.
+	RestartAt  time.Time `json:"restart_at,omitzero"`
+	Restarting bool      `json:"restarting,omitempty"`
+	// Unasked is why that restart was begun without a number of sessions. It goes into
+	// the report once the process that had them is gone.
+	Unasked  string `json:"unasked,omitempty"`
+	Checksum string `json:"checksum"`
 }
 
 func (p launcherRepairIntent) checksum() string {
@@ -39,10 +51,21 @@ func (p launcherRepairIntent) checksum() string {
 	return launcherHash(launcherManagedJSON(p))
 }
 
-type launcherManagerState struct{ Active, Enabled, Fragment, Dropins, Exec string }
+type launcherManagerState struct {
+	Active, Enabled, Fragment, Dropins, Exec string
+	PID                                      int // of the running launcher; 0 where the manager does not say
+}
+
+// launcherStopLimit is for a call that waits until the launcher has stopped, for
+// which systemd gives it 90 s.
+var launcherStopLimit = 100 * time.Second
 
 func (a *app) launcherManager(args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 15*time.Second)
+	limit := 15 * time.Second
+	if args[0] == "restart" || args[0] == "stop" {
+		limit = launcherStopLimit
+	}
+	ctx, cancel := context.WithTimeout(a.localRegistryContext(), limit)
 	defer cancel()
 	bin, err := launcherExecutable("systemctl", a.getenv("PATH"))
 	if err != nil {
@@ -68,7 +91,7 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if runtime.GOOS == "windows" {
 		return a.launcherWindowsManagerInspect(meta, recoveringActive)
 	}
-	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart")
+	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result")
 	if err != nil {
 		return launcherManagerState{}, err
 	}
@@ -80,24 +103,36 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		}
 		values[key] = value
 	}
-	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart"} {
+	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID", "Result"} {
 		if _, ok := values[key]; !ok {
 			return launcherManagerState{}, fmt.Errorf("service manager omitted %s", key)
 		}
 	}
-	state := launcherManagerState{values["ActiveState"], values["UnitFileState"], values["FragmentPath"], values["DropInPaths"], values["ExecStart"]}
+	pid, err := strconv.Atoi(values["MainPID"])
+	if err != nil {
+		return launcherManagerState{}, errors.New("uncertain service manager response")
+	}
+	state := launcherManagerState{values["ActiveState"], values["UnitFileState"], values["FragmentPath"], values["DropInPaths"], values["ExecStart"], pid}
 	if values["LoadState"] != "loaded" || state.Fragment != meta.UnitPath || state.Dropins != "" {
 		return state, errors.New("service fragment changed or has drop-ins; review launcher unit")
 	}
-	// A failed start may have stopped the old process. Only the caller's
-	// validated durable previously-active intent authorizes retrying that state;
-	// initial inspection and final readiness never enable this exception.
-	recoveringFailed := recoveringActive && state.Active == "failed" && values["SubState"] == "failed"
-	if (state.Active != "active" || values["SubState"] != "running") && (state.Active != "inactive" || values["SubState"] != "dead") && !recoveringFailed {
+	// A failed start may have stopped the old process, and a release that ends
+	// right after its start is started again every 10 s. Only a validated intent, or
+	// the upgrade to a newer version, goes on from there; the final check never does.
+	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && strings.HasPrefix(values["SubState"], "auto-restart")
+	if down && !recoveringActive {
+		return state, fmt.Errorf("the launcher service does not stay up; look at its journal, then run %s", launcherInstallCommand(meta, true))
+	}
+	if (state.Active != "active" || values["SubState"] != "running") && (state.Active != "inactive" || values["SubState"] != "dead") && !down {
 		return state, errors.New("launcher service state is uncertain; require active/running or inactive/dead")
 	}
 	if state.Enabled != "enabled" && state.Enabled != "disabled" {
 		return state, errors.New("launcher enablement is uncertain; require enabled or disabled")
+	}
+	if state.Active == "failed" && values["Result"] == "start-limit-hit" && state.Enabled == "enabled" {
+		// Somebody started it too often within 10 s, so it is to run. A launcher that
+		// keeps ending is started every 10 s, which systemd's own limit allows.
+		state.Active = "activating"
 	}
 	return state, nil
 }
@@ -148,7 +183,7 @@ func launcherValidateMetadata(meta launcherManaged, artifactPath string) error {
 	if !localRegistryHash(digest) || meta.Runtime.Snapshot != filepath.Join(meta.DataPath, "snapshots", digest) || meta.Runtime.Entry != filepath.Join(meta.Runtime.Snapshot, "connectors", "launcher", "src", "main.ts") {
 		return errors.New("managed launcher snapshot path changed")
 	}
-	if meta.Runtime.VecnetBin != meta.PublicBin && meta.Runtime.VecnetBin != filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")) {
+	if meta.Runtime.VecnetBin != meta.PublicBin && meta.Runtime.VecnetBin != launcherPrivateBinary(meta.DataPath, meta.BinarySHA256) {
 		return errors.New("managed launcher binary path changed")
 	}
 	if meta.Runtime.Source != "embedded" && !localRegistryPath(meta.Runtime.Source) {
@@ -179,7 +214,7 @@ func launcherReadPath(path string, private bool) ([]byte, error) {
 	return launcherReadOwned(root, filepath.Base(path), false)
 }
 func launcherValidateNode(path string) error {
-	parent, err := launcherOpenDir(filepath.Dir(path), "", false)
+	parent, err := launcherOpenDirWith(filepath.Dir(path), "", false, true)
 	if err != nil {
 		return err
 	}
@@ -218,7 +253,7 @@ func launcherValidateSoftware(meta launcherManaged) error {
 		return err
 	}
 	if !reflect.DeepEqual(hashes, meta.Assets) {
-		return errors.New("launcher snapshot changed; preserve customized runtime")
+		return fmt.Errorf("the launcher files in %s were changed; to give these changes up, remove that directory, then run %s", meta.Runtime.Snapshot, launcherInstallCommand(meta, true))
 	}
 	// Bind the snapshot name to its complete framed inventory, not just filenames.
 	root, err := launcherOpenDir(meta.Runtime.Snapshot, meta.Runtime.Snapshot, false)
@@ -268,7 +303,7 @@ func launcherValidateSoftware(meta launcherManaged) error {
 		return err
 	}
 	if launcherHash([]byte(unit)) != meta.UnitSHA256 {
-		return errors.New("launcher service template or environment changed")
+		return fmt.Errorf("the recorded launcher service is not what this version writes for it; run %s", launcherInstallCommand(meta, true))
 	}
 	return nil
 }
@@ -279,11 +314,15 @@ type launcherRepairTarget struct {
 	Files                       map[string][]byte
 }
 
-// Pin the executable inode and compare it with the kernel's running image.
-// If a package changes the pathname again during this repair, defer rather than
-// pairing one binary's embedded assets with another binary's on-disk bytes.
-func launcherCurrentBinary() ([]byte, error) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+// The bytes must be those of the running image, whose embedded assets go with
+// them. Linux reads that image itself, wherever it lies and also once a package
+// manager has replaced its path. Windows has only the path: pin the inode, compare
+// it with the running image and defer when a package changed the path again.
+var launcherCurrentBinary = func() ([]byte, error) {
+	if runtime.GOOS == "linux" {
+		return os.ReadFile("/proc/self/exe")
+	}
+	if runtime.GOOS != "windows" {
 		return nil, errors.New("managed launcher repair requires Linux/systemd or Windows Task Scheduler")
 	}
 	executable, err := os.Executable()
@@ -470,8 +509,16 @@ func launcherStage(target launcherRepairTarget) error {
 	if err = launcherStageBinary(target); err != nil {
 		return err
 	}
-	// Persist newly created directory entries all the way to the data boundary.
-	for _, path := range []string{filepath.Dir(filepath.Dir(target.Meta.Runtime.VecnetBin)), target.Meta.DataPath, filepath.Dir(target.Meta.DataPath)} {
+	if err = launcherSyncStaged(target.Meta); err != nil {
+		return err
+	}
+	return launcherValidateSoftware(target.Meta)
+}
+
+// launcherSyncStaged persists newly created directory entries all the way to the
+// data boundary.
+func launcherSyncStaged(meta launcherManaged) error {
+	for _, path := range []string{filepath.Dir(filepath.Dir(meta.Runtime.VecnetBin)), meta.DataPath, filepath.Dir(meta.DataPath)} {
 		root, e := launcherOpenDir(path, "", false)
 		if e != nil {
 			return e
@@ -482,7 +529,7 @@ func launcherStage(target launcherRepairTarget) error {
 			return e
 		}
 	}
-	return launcherValidateSoftware(target.Meta)
+	return nil
 }
 
 // Publish the entire digest directory atomically. An interrupted stage leaves
@@ -506,7 +553,7 @@ func launcherStageBinary(target launcherRepairTarget) error {
 			return e
 		}
 		if len(entries) != 1 || entries[0].Name() != platform.Exe("vecnet") {
-			return errors.New("unexpected private CLI directory content")
+			return fmt.Errorf("unexpected content in %s; remove that directory and try again", dir.Name())
 		}
 		raw, e := launcherReadOwned(dir, platform.Exe("vecnet"), true)
 		if e != nil {
@@ -517,16 +564,19 @@ func launcherStageBinary(target launcherRepairTarget) error {
 			return e
 		}
 		if !bytes.Equal(raw, target.Binary) || launcherCheckMode(dir, platform.Exe("vecnet"), info, 0o500) != nil {
-			return errors.New("immutable private CLI changed")
+			return fmt.Errorf("the private CLI in %s was changed; remove that directory and try again", dir.Name())
 		}
 		return nil
 	}
 	if _, e := parent.Lstat(name); e == nil {
+		// Its time is that of its last use, by which old copies are removed.
+		now := time.Now()
+		_ = parent.Chtimes(name, now, now)
 		return validate()
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	tmp := launcherTempName(".cli-")
+	tmp := launcherTempName(launcherCopyTemp)
 	if err = parent.Mkdir(tmp, 0o700); err != nil {
 		return err
 	}
@@ -583,9 +633,17 @@ func launcherRepairedFrom(recorded, current []byte) bool {
 	return reflect.DeepEqual(before, after)
 }
 
+// launcherCopyTemp starts the name of a copy that is being made or removed.
+const launcherCopyTemp = ".cli-"
+
+// launcherPrivateBinary is where the CLI with this digest is kept for launchers.
+func launcherPrivateBinary(data, digest string) string {
+	return filepath.Join(data, "bin", digest, platform.Exe("vecnet"))
+}
+
 // launcherRuntime is where a repair puts the software that meta describes.
 func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
-	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: launcherPrivateBinary(meta.DataPath, meta.BinarySHA256), Source: "embedded", Snapshot: snapshot}
 }
 
 // launcherInstallCommand installs the launcher again with what was chosen for it.
@@ -625,7 +683,8 @@ var errLauncherLeft = errors.New("project is no longer in the launcher")
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
-		if err != nil && err != errLauncherKept && err != errLauncherLeft {
+		var deferred *launcherDeferredError
+		if err != nil && err != errLauncherKept && err != errLauncherLeft && !errors.As(err, &deferred) {
 			err = fmt.Errorf("managed launcher upgrade pending: %w", err)
 		}
 	}()
@@ -684,8 +743,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err != nil {
 		return done, err
 	}
+	foreign := func(meta launcherManaged) bool {
+		return automatic && !(localBuildReplaceable(meta.Version) && (meta.Version != localSoftwareVersion() || !localOtherBinary(meta.BinarySHA256)))
+	}
 	keeps := func(raw []byte, meta launcherManaged) bool {
-		if !automatic || localBuildReplaceable(meta.Version) && (meta.Version != localSoftwareVersion() || !localOtherBinary(meta.BinarySHA256)) {
+		if !foreign(meta) {
 			return false
 		}
 		done.Hash, done.Version = launcherHash(raw), meta.Version
@@ -711,8 +773,31 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if err = launcherDecode(pending, intent); err != nil {
 			return done, err
 		}
-		if intent.Schema != 1 || intent.Checksum != intent.checksum() {
+		if intent.Schema != 1 && intent.Schema != 2 || intent.Checksum != intent.checksum() {
 			return done, errors.New("corrupt launcher repair intent; inspect before retry")
+		}
+		var next launcherManaged
+		if err = launcherDecode(intent.NewMetadata, &next); err != nil {
+			return done, err
+		}
+		if foreign(next) {
+			return done, errLauncherKept
+		}
+		if intent.Schema == 1 {
+			// It does not tell a failed restart from a stop by the user. Those versions
+			// kept an intent mostly for the first, and started the launcher again. On
+			// Windows it can also have ended for good, which systemd shows as failed.
+			intent.Restarting = intent.WasActive && runtime.GOOS != "windows"
+		}
+		if again != "" && bytes.Equal(current, intent.NewMetadata) {
+			// The record comes last, so that repair had only its intent left to remove.
+			if err = root.Remove("repair-pending.json"); err != nil {
+				return done, err
+			}
+			if err = launcherSyncDir(root); err != nil {
+				return done, err
+			}
+			intent = nil
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return done, e
@@ -770,18 +855,28 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 
 	var old launcherManaged
 	var oldRaw []byte
-	if intent != nil {
-		if !bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest) {
+	next := target.Meta // what the pending repair was to install
+	superseded := intent != nil && (!bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest))
+	if superseded {
+		// Its files are taken back below, so they must be exactly what a repair of
+		// the installed launcher writes. A decode into the copy above would write into
+		// the asset map that it shares with target.
+		next = launcherManaged{}
+		if err = launcherDecode(intent.NewMetadata, &next); err != nil {
+			return done, err
+		}
+		if !bytes.Equal(current, intent.OldMetadata) || !bytes.Equal(baseline, current) || !launcherRepairedFrom(intent.OldMetadata, intent.NewMetadata) || launcherHash(intent.NewUnit) != next.UnitSHA256 || launcherHash(intent.NewManifest) != next.ManifestSHA256 {
 			return done, fmt.Errorf("an earlier upgrade was not finished; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
+	}
+	if intent != nil {
 		if err = launcherDecode(intent.OldMetadata, &old); err != nil {
 			return done, err
 		}
 		if err = launcherValidateMetadata(old, artifact.Path); err != nil {
 			return done, err
 		}
-		regenerated, e := launcherDesired(old)
-		if e != nil || !bytes.Equal(regenerated.Raw, target.Raw) {
+		if regenerated, e := launcherDesired(old); !superseded && (e != nil || !bytes.Equal(regenerated.Raw, target.Raw)) {
 			return done, errors.New("pending repair changed protected launcher identity")
 		}
 		if launcherHash(intent.OldUnit) != old.UnitSHA256 || launcherHash(intent.OldManifest) != old.ManifestSHA256 {
@@ -795,7 +890,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(installed, false))
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart a running launcher, which ends its ACP sessions)", launcherInstallCommand(installed, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))
@@ -804,6 +899,65 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	}
 	if launcherHash(config) != meta.ConfigSHA256 {
 		return done, errors.New("launcher config changed; review and reinstall explicitly")
+	}
+	// mayRestart asks what a restart ends. From then on the launcher takes no new
+	// job until this returns.
+	var drain launcherDrainRequest
+	defer drain.end()
+	waited, unasked := false, "" // why it is restarted without a number
+	mayRestart := func() error {
+		if automatic {
+			if err := launcherStillDeferred(root, target.Raw); err != nil {
+				return err
+			}
+		}
+		for {
+			asked := time.Now()
+			says := drain.ask(config)
+			if automatic {
+				overdue, err := launcherDefer(root, target.Raw, says)
+				if overdue && !waited {
+					waited = true
+					says = drain.wait(ctx, config)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					overdue, err = launcherDefer(root, target.Raw, says)
+				}
+				if unasked = ""; overdue {
+					unasked = says.why
+				}
+				return err
+			}
+			if a.launcherEnds == nil {
+				return nil
+			}
+			if err := a.launcherEnds(meta, says); err != nil {
+				return err
+			}
+			// The request can run out while the user thinks about it.
+			if time.Since(asked) < launcherDrainRenew {
+				return nil
+			}
+		}
+	}
+	save := func() error {
+		intent.Schema = 2
+		intent.Checksum = intent.checksum()
+		return launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600)
+	}
+	// restarted notes that the restart that intent began is over. said is set when it
+	// brought the process that runs now.
+	restarted := func(version string, said bool) {
+		if said && intent.Unasked != "" && a.repairUnasked != nil {
+			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, launcherUnknownLimit.Hours(), intent.Unasked)})
+		}
+		intent.Restarting, intent.Unasked = false, ""
+	}
+	// Each reload can take a good part of the time for which one request holds.
+	reload := func(intent *launcherRepairIntent) error {
+		drain.renew()
+		return a.launcherManagerReload(meta, intent)
 	}
 	unitRoot, err := launcherOpenDir(filepath.Dir(meta.UnitPath), filepath.Dir(meta.UnitPath), false)
 	if err != nil {
@@ -852,7 +1006,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 	} else {
 		if (!bytes.Equal(unit, intent.OldUnit) && !bytes.Equal(unit, intent.NewUnit)) || (!bytes.Equal(manifest, intent.OldManifest) && !bytes.Equal(manifest, intent.NewManifest)) {
-			return done, errors.New("pending publication drift; preserve files and inspect repair")
+			return done, fmt.Errorf("the launcher unit or manifest changed during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
 		if err = launcherValidateSoftware(old); err != nil {
 			return done, err
@@ -861,10 +1015,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// Identity, intent checksum, exact old/new publications and original
 	// software have been validated above. Enablement and command checks below
 	// remain mandatory before resuming even a formerly-active failed service.
-	state, err := a.launcherManagerInspect(meta, intent != nil && intent.WasActive)
+	// A release that does not stay up must not keep out the one that repairs it,
+	// also when an earlier version recorded that release as done.
+	recovering := intent != nil || selfupdate.Newer(localSoftwareVersion(), meta.Version)
+	state, err := a.launcherManagerInspect(meta, recovering)
 	if err != nil {
 		return done, err
 	}
+	// The restart of an earlier pass has already brought the target.
+	started := false
 	if intent == nil {
 		if !launcherManagerExec(state, meta) {
 			return done, errors.New("service executable differs from managed launcher")
@@ -873,13 +1032,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		// Staging may take time; do not capture stale service intent.
-		again, e := a.launcherManagerInspect(meta, false)
+		again, e := a.launcherManagerInspect(meta, recovering)
 		if e != nil {
 			return done, e
 		}
-		if again != state {
+		if again.Enabled != state.Enabled || (again.Active == "inactive") != (state.Active == "inactive") || !launcherManagerExec(again, meta) {
 			return done, errors.New("launcher manager state changed during staging")
 		}
+		state = again
 		// A config edit or cooperating publication during staging is drift, not
 		// permission to regenerate a customized installation.
 		configNow, e := launcherManagedRead(root, filepath.Base(meta.ConfigPath))
@@ -901,26 +1061,93 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if !bytes.Equal(configNow, config) || !bytes.Equal(unitNow, unit) || !bytes.Equal(manifestNow, manifest) || !bytes.Equal(metadataNow, baseline) {
 			return done, errors.New("launcher files changed during staging; preserve installation")
 		}
+		if state.Active == "active" {
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			return done, err
 		}
-		intent = &launcherRepairIntent{Schema: 1, OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active == "active", Enabled: state.Enabled}
-		intent.Checksum = intent.checksum()
-		if err = launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
+		intent = &launcherRepairIntent{OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active != "inactive", Enabled: state.Enabled}
+		if err = save(); err != nil {
 			return done, err
 		}
 	} else {
 		if intent.Enabled != "enabled" && intent.Enabled != "disabled" {
 			return done, errors.New("corrupt original enablement intent")
 		}
-		if state.Enabled != intent.Enabled || (!intent.WasActive && state.Active != "inactive") {
-			return done, errors.New("launcher service intent changed; preserve current state")
+		known := func() error {
+			if !launcherManagerExec(state, old) && !launcherManagerExec(state, next) {
+				return fmt.Errorf("the launcher service runs another program than the pending repair knows; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
+			}
+			return nil
 		}
-		if !launcherManagerExec(state, old) && !launcherManagerExec(state, target.Meta) {
-			return done, errors.New("pending service executable changed")
+		if err = known(); err != nil {
+			return done, err
 		}
 		if err = launcherStage(target); err != nil {
 			return done, err
+		}
+		// Meanwhile the manager may have started the launcher again.
+		if state, err = a.launcherManagerInspect(meta, recovering); err != nil {
+			return done, err
+		}
+		if err = known(); err != nil {
+			return done, err
+		}
+		if !intent.WasActive && state.Active != "inactive" {
+			// Its user has started it since, and from now on it counts as running. How long
+			// the process before it had not said its number does not count for this one.
+			_ = root.Remove(launcherDeferredFile)
+			intent.WasActive = true
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
+		// A release that does not stay up is often turned off, which holds for the next.
+		off := intent.WasActive && intent.Enabled == "enabled" && state.Enabled == "disabled" && (state.Active == "inactive" || state.Active == "failed")
+		intent.Enabled = state.Enabled
+		if off || intent.Schema == 1 && state.Active == "failed" {
+			// Neither is started. Once a failed state is reset, only this still shows it.
+			restarted("", false)
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
+		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" {
+			// That restart has started the launcher, or had not stopped it yet.
+			restarted(next.Version, launcherRuns(state.PID, next))
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
+		started = !superseded && state.Active == "active" && launcherRuns(state.PID, target.Meta)
+		if state.Active == "active" && !started {
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
+		}
+		if superseded {
+			if err = ctx.Err(); err != nil {
+				return done, err
+			}
+			// Back to the original, from which this repair can begin. Until the new
+			// intent is there, the old one still describes every file.
+			back := launcherRepairIntent{OldManifest: intent.NewManifest, NewManifest: intent.OldManifest, OldUnit: intent.NewUnit, NewUnit: intent.OldUnit, WasActive: intent.WasActive, Enabled: intent.Enabled}
+			if err = launcherPublishCAS(unitRoot, filepath.Base(meta.UnitPath), back.OldUnit, back.NewUnit); err != nil {
+				return done, err
+			}
+			if err = launcherPublishCAS(root, "install.json", back.OldManifest, back.NewManifest); err != nil {
+				return done, err
+			}
+			if err = reload(&back); err != nil {
+				return done, err
+			}
+			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting, Unasked: intent.Unasked}
+			if err = save(); err != nil {
+				return done, err
+			}
 		}
 	}
 	if err = ctx.Err(); err != nil {
@@ -932,11 +1159,58 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherPublishCAS(root, "install.json", intent.OldManifest, intent.NewManifest); err != nil {
 		return done, err
 	}
-	if err = a.launcherManagerReload(meta, intent); err != nil {
+	if err = reload(intent); err != nil {
 		return done, err
 	}
-	if intent.WasActive {
-		if err = a.launcherManagerRestart(target.Meta); err != nil {
+	if intent.WasActive && !started {
+		// The manager may have started it since, and then already with the new files.
+		if state, err = a.launcherManagerInspect(meta, true); err != nil {
+			return done, err
+		}
+		if started = state.Active == "active" && launcherRuns(state.PID, target.Meta); started {
+			restarted(target.Meta.Version, true)
+			intent.RestartAt = time.Time{}
+		}
+	}
+	// systemd shows a launcher as failed when it ended for good by itself, and when it
+	// had to be killed at its stop. Its user may already run it by hand.
+	failed := state.Active == "failed" && !intent.Restarting
+	stopped := failed || state.Active == "inactive" && !intent.Restarting
+	if intent.WasActive && !stopped {
+		if state.Active == "active" && !started {
+			// A job may have come in after all, when the steps above took long.
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
+			intent.Unasked = unasked
+		}
+		if !started || intent.RestartAt.IsZero() {
+			intent.RestartAt, intent.Restarting = time.Now().UTC(), !started
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
+		if !started {
+			if err = a.launcherManagerRestart(target.Meta); err != nil {
+				if now, e := a.launcherManagerInspect(target.Meta, true); e == nil && now.Active == "active" && now.PID == state.PID && intent.Unasked != "" {
+					// It still runs, and whoever restarts it later is not this repair.
+					intent.Unasked = ""
+					err = errors.Join(err, save())
+				}
+				return done, err
+			}
+			restarted(target.Meta.Version, true)
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
+		// The service manager is content as soon as the process exists.
+		if err = a.launcherAwaitUp(target.Meta, config, intent.RestartAt, started); err != nil {
+			return done, err
+		}
+	}
+	if failed {
+		if _, err = a.launcherManager("reset-failed", filepath.Base(meta.UnitPath)); err != nil {
 			return done, err
 		}
 	}
@@ -944,9 +1218,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err != nil {
 		return done, err
 	}
-	wantActive := "inactive"
-	if intent.WasActive {
-		wantActive = "active"
+	wantActive := "active"
+	if !intent.WasActive || stopped {
+		wantActive = "inactive"
 	}
 	if final.Active != wantActive || final.Enabled != intent.Enabled || !launcherManagerExec(final, target.Meta) {
 		return done, errors.New("launcher final service/software verification failed")
@@ -997,6 +1271,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherSyncDir(root); err != nil {
 		return done, err
 	}
+	_ = root.Remove(launcherDeferredFile)
+	if a.repairNote != nil && (failed || intent.WasActive && stopped) {
+		why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
+		if failed {
+			why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+		}
+		a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
+	}
+	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version
 	return done, nil
@@ -1012,9 +1295,14 @@ func launcherHasProject(values []string, want string) bool {
 }
 
 // dropLocalLauncher takes the launcher out of the record of a project that is no
-// longer in it, unless an installation has written that record again meanwhile.
+// longer in it, unless an installation has added the project again meanwhile. That
+// writes its own record first, so an equal row does not hide it.
 func (a *app) dropLocalLauncher(root string, seen localArtifact) error {
 	return a.updateLocalProject(root, func(p *localProject) error {
+		var now launcherManaged
+		if raw, err := launcherReadPath(seen.Path, true); err == nil && launcherDecode(raw, &now) == nil && launcherHasProject(now.ProjectRoots, root) {
+			return nil
+		}
 		p.Artifacts = slices.DeleteFunc(p.Artifacts, func(art localArtifact) bool { return sameLocalArtifact(seen, art) })
 		return nil
 	})
