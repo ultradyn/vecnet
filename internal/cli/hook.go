@@ -868,16 +868,16 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		// with user-prompt and post-tool, whose behavior is unchanged. agy
 		// and pi have no Claude root to register.
 		if !agy && !pi {
-			_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw)
+			_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw, claudeRowWait)
 		}
 		return hookResult{}
 	}
 	// A verified first user prompt may update registration before the
 	// ordinary legacy path. Registration is silent and passive, so the
 	// hook's output is byte-identical with or without it. agy and pi have
-	// no Claude root to register.
+	// no Claude root to register. It tries once: a person waits for the prompt.
 	if !agy && !pi {
-		_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw)
+		_ = hookClaudeRegister(a, ctx, a.namedProfile(), raw, 0)
 	}
 	c, name, ch, e := a.connect()
 	if e != nil || ctx.Err() != nil {

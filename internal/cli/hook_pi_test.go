@@ -178,7 +178,10 @@ func TestHookPiForeignNotice(t *testing.T) {
 func TestHookPiNeverRegistersClaude(t *testing.T) {
 	old := hookClaudeRegister
 	called := false
-	hookClaudeRegister = func(*app, context.Context, string, []byte) localSetupResult { called = true; return localSetupResult{} }
+	hookClaudeRegister = func(*app, context.Context, string, []byte, time.Duration) localSetupResult {
+		called = true
+		return localSetupResult{}
+	}
 	t.Cleanup(func() { hookClaudeRegister = old })
 	env, path, _ := agyHub(t)
 	seedSession(t, path, func(*hookState) {})
