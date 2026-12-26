@@ -1092,7 +1092,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		return page, e
 	}
 	poll := func(after string) (hookEvents, error) {
-		body, e := a.poll(c, after, 0)
+		body, e := a.poll(c, after, 0, 0)
 		return polled(newHookEvents(body), e)
 	}
 	read := func(r hookRead) (hookEvents, error) { return polled(a.hookPoll(c, r)) }

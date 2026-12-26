@@ -628,7 +628,7 @@ func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows
 		if s.AppCursor != "" {
 			return nil
 		}
-		head, err := worker.poll(c, "head", 0)
+		head, err := worker.poll(c, "head", 0, 0)
 		if err != nil {
 			var he *hubError
 			if errors.As(err, &he) {

@@ -319,7 +319,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
 		if s.AppCursor == "" {
-			body, e := a.poll(c, "head", 0)
+			body, e := a.poll(c, "head", 0, 0)
 			head, e := polled(newHookEvents(body), e)
 			if e != nil {
 				return e
