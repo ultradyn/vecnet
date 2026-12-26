@@ -1492,3 +1492,53 @@ test('a turn that the ledger does not take is let go before the stream reads it 
   s.clock.advance(1000); await s.lane.settle('requested', 'settled'); s.ledger.recordTurn = record; for (let n = 0; n < 12; n++) { s.clock.advance(1000); await tick(); }
   assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
 });
+
+/** Every read of the job fails while `away` is set; `reads` counts them. */
+function jobAway(s: Awaited<ReturnType<typeof setup>>) {
+  const job = s.ledger.job, state = { away: false, reads: 0 };
+  s.ledger.job = id => { if (state.away) { state.reads++; throw new Error('disk I/O error'); } return job(id); };
+  return state;
+}
+/** Errors that nobody handles, in this process, until the test ends. */
+function unhandled(t: TestContext): unknown[] {
+  const seen: unknown[] = [], note = (error: unknown) => { seen.push(error); };
+  process.on('unhandledRejection', note); t.after(() => { process.off('unhandledRejection', note); }); return seen;
+}
+for (const fails of [1, 5]) {
+  test(`a turn stream whose start cannot read the job ${fails === 1 ? 'once' : 'for some tries'} is started again, and no error goes unhandled`, async t => {
+    const s = await setup(t), errors = unhandled(t), record = s.ledger.recordTurn, state = jobAway(s);
+    s.ledger.recordTurn = () => { throw new Error('disk full'); }; await s.emit(finished('one', 'the result')); s.ledger.recordTurn = record;
+    state.away = true; for (let n = 0; n < 60 && state.reads < fails; n++) { s.clock.advance(1000); await tick(); }
+    assert.ok(state.reads >= fails); state.away = false;
+    for (let n = 0; n < 35; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(results(s), ['the result']); assert.deepEqual(errors, []);
+  });
+}
+test('a turn stream that fails while the job cannot be read is started again, and no error goes unhandled', async t => {
+  const s = await setup(t, { attach: false }), errors = unhandled(t), state = jobAway(s), turns = s.handle.turns.bind(s.handle); let broken = false;
+  s.handle.turns = async function* (after, signal) { if (!broken) { broken = true; await tick(); state.away = true; throw new Error('stream lost'); } yield* turns(after, signal); };
+  s.lane.attach(s.handle); await tick(); await tick(); assert.ok(state.reads > 0); state.away = false; s.publish(finished('one', 'the result'));
+  for (let n = 0; n < 5; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(results(s), ['the result']); assert.deepEqual(errors, []);
+});
+for (const cancelled of [false, true]) {
+  test(`a session whose attach cannot read the job is attached again${cancelled ? '; a cancel meanwhile ends the session too' : ', and takes its input'}`, async t => {
+    const s = await setup(t, { attach: false }), errors = unhandled(t), state = jobAway(s), d = s.message('go on'); await s.lane.handleMessage(d);
+    state.away = true; s.lane.attach(s.handle); await tick(); s.clock.advance(1000); await tick(); assert.ok(state.reads > 1); assert.equal(s.sends.length, 0); state.away = false;
+    if (cancelled) { await s.lane.cancel('req'); await tick(); assert.deepEqual(s.calls, ['interrupt', 'settle:cancel']); }
+    for (let n = 0; n < 5; n++) { s.clock.advance(1000); await tick(); }
+    assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), cancelled ? [] : [[d.delivery_id]]); assert.deepEqual(errors, []);
+    assert.deepEqual(s.statuses().map(x => x.state), cancelled ? ['cancelled'] : []); assert.equal(s.calls.length, cancelled ? 2 : 0);
+  });
+}
+test('input still waits for the launch prompt when the attach first fails behind its reads', async t => {
+  const s = await setup(t, { attach: false, kind: 'starting' }), d = s.message('go on'); await s.lane.handleMessage(d); let arrive = () => {};
+  s.handle.promptArrival = () => new Promise<void>(resolve => { arrive = resolve; }); const get = s.ledger.updateJob; let left = 1;
+  s.ledger.updateJob = (id, patch) => { if (patch.state === 'running' && left-- > 0) throw new Error('disk full'); get(id, patch); };
+  s.lane.attach(s.handle); await tick(); for (let n = 0; n < 5; n++) { s.clock.advance(1000); await tick(); } assert.equal(s.sends.length, 0);
+  arrive(); await tick(); await s.emit(finished('launch')); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+});
+test('input goes on after the launch prompt arrived while the job could not be read', async t => {
+  const s = await setup(t, { attach: false }), errors = unhandled(t), state = jobAway(s); let arrive = () => {}; s.handle.promptArrival = () => new Promise<void>(resolve => { arrive = resolve; });
+  s.lane.attach(s.handle); await tick(); const d = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'buffered');
+  state.away = true; arrive(); await tick(); state.away = false; for (let n = 0; n < 5; n++) { s.clock.advance(1000); await tick(); }
+  assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]); assert.deepEqual(errors, []);
+});

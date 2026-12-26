@@ -110,7 +110,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // and no new batch is dispatched ahead of it.
   let held = false;
   // Set while the agent may still lack its launch prompt: later input waits.
-  let promptOpen = false;
+  let promptOpen = false, promptHere = false;
+  // The lane has read what the job was doing when its session came. Nothing is sent before that.
+  let adopted = false, jobOver = false; // And: this lane has recorded the end of the job.
   // The text of a finished turn on its way to the hub. One signal ends its wait
   // for a place and the upload itself: a stop, a cancel, the deadline. The wait is
   // not part of the serial chain, so messages and controls go on; whatever runs in
@@ -129,6 +131,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0;
   const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
   const job = () => ledger.job(jobId)!;
+  /** For timers: a job that cannot be read counts as open, and what follows is tried again. */
+  const known = () => { try { return ledger.job(jobId); } catch { return undefined; } };
   /** The turn stream logs its own failures, until its signal ends it. */
   function serial<T>(fn: () => Promise<T> | T, stream?: AbortSignal): Promise<T> {
     const work = chain.then(fn).catch(() => {
@@ -151,7 +155,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** Whether the turn that runs behind a waiting text can be steered: only when the backend
    * names it, because its input must not be credited to the turn of the text. */
   const steersBehind = () => { const s = handle?.state(); return s?.kind === 'turn_running' && !!s.turnId && s.turnId !== upload?.ev.turnId; };
-  const blocked = (mode?: SendMode) => held || promptOpen || uncertain() || upload !== undefined && !(mode === 'steer' && steersBehind());
+  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || upload !== undefined && !(mode === 'steer' && steersBehind());
   /** The end that has begun and is not recorded, also from before a restart. One whose session is over goes first. */
   function begun(): Ending | undefined {
     const saved = ending?.result ? undefined : store.get('ending');
@@ -166,7 +170,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     streamRetry?.cancel(); streamRetry = undefined;
   }
   function scheduleRecovery() {
-    if (recovery || stopped || !handle || job().state === 'ended') return;
+    if (recovery || stopped || !handle || known()?.state === 'ended') return;
     recovery = clock.timer(backoff(recoveryAttempts++), () => {
       recovery = undefined;
       void serial(reconcile).catch(scheduleRecovery);
@@ -364,6 +368,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
     if (!again) ending = { mode, ended, extra };
     try {
+      if (job().state !== 'ended') adopt();
       // The stream that reports the exit has given all turns before it.
       if (ended !== 'session_exited' && !ending!.result && unread()) { store.set('ending', JSON.stringify(ending)); tryAgain(1000); }
       else await finishEnd(again);
@@ -426,7 +431,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       }
       store.delete('ending'); store.delete('cancel');
     });
-    ending = undefined;
+    ending = undefined; jobOver = true;
     cancelRetries();
     controller?.abort(); deps.onEnded(jobId);
   }
@@ -636,13 +641,16 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The launch prompt has arrived. Its turn sends what waited when it ends. */
   function promptArrived() {
     if (!promptOpen || !handle || stopped || job().state === 'ended') return;
-    promptOpen = false;
     if (handle.state().kind === 'turn_running') ledger.tx(() => { ledger.updateJob(jobId, { sessionKind: 'turn_running' }); store.set('awaitingTurn', '1'); });
+    promptOpen = false;
+  }
+  function streamLater() {
+    if (!stopped) streamRetry ??= clock.timer(backoff(streamAttempts++), () => { streamRetry = undefined; startPump(); });
   }
   function startPump() {
-    if (!handle || pump || stopped || job().state === 'ended') return;
+    if (!handle || pump || stopped || known()?.state === 'ended') return;
     // The stream begins with the launch prompt, which must not go out any more, or with the turn that the end records first.
-    if ((promptOpen || unrecorded) && closing()) return;
+    try { if ((promptOpen || unrecorded) && closing()) return; } catch { streamLater(); return; }
     if (unrecorded) { unrecorded = undefined; missed = true; } // It comes again, and two copies of a long text are too many.
     streamRetry?.cancel(); streamRetry = undefined;
     const next = handle, signal = controller!.signal, generation = sendGeneration;
@@ -670,13 +678,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (waitedOut('launch', error) && unresolved(error) && error.cursor) await serial(() => skipLaunchPrompt(error.cursor!)).catch(() => {});
     }).finally(() => {
       pump = undefined;
-      if (signal.aborted || stopped || job().state === 'ended') return;
+      if (signal.aborted || stopped || known()?.state === 'ended') return;
       // A failed stream resumes from the last committed cursor on Clock
       // backoff. A wake can race the old iterator returning after a resumable
       // exit; start its replacement only after the old iterator has closed.
-      if (failed) {
-        if (!streamRetry) streamRetry = clock.timer(backoff(streamAttempts++), () => { streamRetry = undefined; startPump(); });
-      } else if (sendGeneration > generation) startPump();
+      if (failed) streamLater();
+      else if (sendGeneration > generation) startPump();
     });
   }
   type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
@@ -723,6 +730,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     cancelRetry?.cancel(); cancelRetry = undefined;
     try {
       if (job().state === 'ended' || !closing()) return;
+      adopt();
       const over = begun()?.result !== undefined;
       if (!over && unread()) tryAgain(1000);
       else if (!over && store.get('cancel')) {
@@ -739,7 +747,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     log.warn(ending ? 'session end not finished; retrying' : 'session cancel failed; retrying', { jobId });
     if (ending) try { store.set('ending', JSON.stringify(ending)); } catch { /* The next try stores it. */ }
     tryAgain(backoff(cancelAttempts++));
-    try { startPump(); } catch { /* The next try starts it: a turn can end meanwhile. */ }
+    startPump(); // A turn can end meanwhile.
   }
   // The single recovery path: at attach, and on Clock backoff after any
   // rejected send. It resends uncertain batches in their stored order, then
@@ -748,6 +756,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // meant for the running turn for a busy one.
   async function reconcile() {
     if (!handle || stopped || job().state === 'ended') return;
+    adopt();
+    if (promptHere) promptArrived();
     const batches = new Map<string, InputRow[]>();
     for (const row of ledger.inputs(jobId, ['sending'])) {
       const key = row.batchId!;
@@ -762,6 +772,40 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!held && kind !== 'ended') await flush(['idle', 'parked'].includes(kind) ? 'start' : 'steer');
     recoveryAttempts = 0;
   }
+  /** Reads what the job was doing when its session came, until the ledger has answered once. */
+  function adopt() {
+    if (adopted || !handle) return;
+    if (!begun()?.result) {
+      const state = handle.state(), current = job();
+      const awaitingTurn = store.get('awaitingTurn') === '1' ||
+        ['turn_running', 'waiting_approval', 'starting'].includes(current.sessionKind ?? '');
+      recovering = awaitingTurn &&
+        (state.kind === 'idle' || state.kind === 'parked' || (state.kind === 'ended' && state.resumable));
+      if (awaitingTurn) store.set('awaitingTurn', '1');
+      // A stored cursor says that the prompt arrived or was given up.
+      const arrival = current.turnCursor || promptOpen ? undefined : handle.promptArrival?.();
+      if (arrival) {
+        promptOpen = true;
+        void arrival.then(() => { promptHere = true; return serial(promptArrived); }).catch(scheduleRecovery);
+      }
+      ledger.updateJob(jobId, { state: 'running', sessionKind: state.kind === 'ended' && state.resumable ? 'parked' : state.kind });
+    }
+    adopted = true;
+  }
+  async function take(next: SessionHandle) {
+    const current = known();
+    // A cancel ahead of this in the queue ended the job without the handle.
+    if (jobOver || current?.state === 'ended') { await settleUnattached(jobId, next, deps); return; }
+    if (stopped) return;
+    handle = next;
+    controller = new AbortController();
+    if (!current) throw new Error('job not read');
+    adopt();
+    // A cancel or an end recorded before a restart (or a failed attempt) goes first.
+    // Its tries can take long, and a turn can end meanwhile.
+    if (closing()) { await endNow(); startPump(); return; }
+    await reconcile();
+  }
   let attached = false;
   const lane: SessionLane = {
     jobId,
@@ -769,31 +813,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (stopped) return;
       if (attached) throw new Error('session lane already attached');
       attached = true;
-      void serial(async () => {
-        // A cancel ahead of this in the queue ended the job without the handle.
-        if (job().state === 'ended') { await settleUnattached(jobId, next, deps); return; }
-        if (stopped) return;
-        handle = next;
-        controller = new AbortController();
-        if (begun()?.result) { await endNow(); return; }
-        const state = next.state();
-        const awaitingTurn = store.get('awaitingTurn') === '1' ||
-          ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '');
-        recovering = awaitingTurn &&
-          (state.kind === 'idle' || state.kind === 'parked' || (state.kind === 'ended' && state.resumable));
-        if (awaitingTurn) store.set('awaitingTurn', '1');
-        // A stored cursor says that the prompt arrived or was given up.
-        const arrival = job().turnCursor ? undefined : next.promptArrival?.();
-        if (arrival) { promptOpen = true; void arrival.then(() => serial(promptArrived)).catch(() => {}); }
-        ledger.updateJob(jobId, { state: 'running', sessionKind: state.kind === 'ended' && state.resumable ? 'parked' : state.kind });
-        // A cancel or an end recorded before a restart (or a failed attempt) goes first.
-        // Its tries can take long, and a turn can end meanwhile.
-        if (closing()) { await endNow(); startPump(); return; }
-        await reconcile();
-      }).catch(() => { // Perhaps before the stored cancel was looked at.
-        if (handle) void serial(endNow).catch(() => {});
+      const attempt = () => void serial(() => take(next)).catch(() => {
+        // Without the handle the job is over, and only the late session is left to settle.
+        if (!handle) { clock.timer(backoff(recoveryAttempts++), attempt); return; }
+        void serial(endNow).catch(() => {}); // Perhaps before the stored cancel was looked at.
         scheduleRecovery();
       });
+      attempt();
     },
     handleMessage(d) {
       return serial(async () => {
@@ -848,7 +874,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const ready = handle && !recovering && !held && !promptOpen && !uncertain();
+        const ready = handle && adopted && !recovering && !held && !promptOpen && !uncertain();
         // While a long text waits, the stored kind is still that of its turn.
         const planned = planInput(m.priority, ready ? (upload ? handle!.state().kind : job().sessionKind) ?? 'starting' : 'launching', deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn
@@ -900,6 +926,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     },
   };
   // After a restart no handle comes for a session that is over.
-  try { if (begun()?.result) void serial(endNow).catch(() => {}); } catch { tryAgain(backoff(cancelAttempts++)); }
+  const resume = () => {
+    try { if (begun()?.result) void serial(endNow).catch(() => {}); }
+    catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
+  };
+  resume();
   return lane;
 }
