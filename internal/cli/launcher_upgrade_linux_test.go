@@ -691,6 +691,36 @@ func launcherTestStoppedPending(t *testing.T, a *app, project string, art localA
 	os.Remove(filepath.Join(state, "fail-reload"))
 }
 
+// A launcher that its user started again has its own 24 hours to say how many
+// sessions it has. Those of the process before it do not count.
+func TestLauncherRepairGivesAStartedLauncherItsOwnTime(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	launcherTestSpeaks(t, 100*time.Millisecond, nil)
+	if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+		t.Fatal(err)
+	}
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	launcherTestDeferredFor(t, art, 25*time.Hour)
+	active := filepath.Join(state, "active")
+	if err := os.WriteFile(active, []byte("inactive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestStoppedPending(t, a, project, art, state)
+	if err := os.WriteFile(active, []byte("active"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.repairLauncherArtifactFor(project, art, true)
+	if !errors.As(err, &deferred) || strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+		t.Fatalf("not deferred: %v", err)
+	}
+	if left := time.Until(deferred.until); left < 23*time.Hour || left > launcherUnknownLimit || !strings.Contains(err.Error(), deferred.until.Local().Format("2006-01-02 15:04")) {
+		t.Fatalf("%v left: %v", left, err)
+	}
+}
+
 // A launcher that was stopped when its upgrade began, was started since and does not
 // stay up is to run, like one that was running then.
 func TestLauncherRepairTakesOverALauncherThatDoesNotStayUp(t *testing.T) {

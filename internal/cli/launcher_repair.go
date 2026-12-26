@@ -1079,7 +1079,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		if !intent.WasActive && state.Active != "inactive" {
-			// Its user has started it since, and from now on it counts as running.
+			// Its user has started it since, and from now on it counts as running. How long
+			// the process before it had not said its number does not count for this one.
+			_ = root.Remove(launcherDeferredFile)
 			intent.WasActive = true
 			if err = save(); err != nil {
 				return done, err
