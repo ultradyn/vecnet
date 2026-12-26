@@ -106,6 +106,10 @@ func (a *app) appServerBound(s *hookState) {
 	}
 }
 
+// hookLate calls mark, which writes the mark of a claim, once its page is late. A test
+// holds it back until the read has ended.
+var hookLate = func(mark func()) { mark() }
+
 // markAppSmall sets app_small in the state file and leaves the rest as it is. The
 // caller holds the lock of the file.
 func markAppSmall(path string) bool {
@@ -289,12 +293,15 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			// A claim whose time is up saves nothing. So the mark for the next one is
 			// written while there is time for it, and the save of a claim that still
 			// gets an event drops it again.
+			late := hookLate
 			r.late = func() {
-				marking.Lock()
-				defer marking.Unlock()
-				if !over {
-					marked = markAppSmall(path)
-				}
+				late(func() {
+					marking.Lock()
+					defer marking.Unlock()
+					if !over {
+						marked = markAppSmall(path)
+					}
+				})
 			}
 		}
 		page, e := a.hookPoll(c, r)

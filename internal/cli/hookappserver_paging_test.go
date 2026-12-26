@@ -801,6 +801,31 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			t.Fatalf("output=%q state=%s", out, f.bytes(t))
 		}
 	})
+	t.Run("late, and the page comes before the mark", func(t *testing.T) {
+		f := waiting(t)
+		marks, previous := make(chan func(), 1), hookLate
+		defer func() { hookLate = previous }()
+		hookLate = func(mark func()) { marks <- mark }
+		f.answerWith(func(n int, _ http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				select {
+				case mark := <-marks:
+					marks <- mark
+				case <-r.Context().Done():
+				}
+			}
+			return false
+		})
+		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
+		before := string(f.bytes(t))
+		if !strings.Contains(out, `"deliveries":["dly_1","dly_41"`) || len(marks) != 1 {
+			t.Fatalf("output=%q marks=%d state=%s", out, len(marks), before)
+		}
+		// The claim holds the lock no more, so a mark could now undo what another one saved.
+		if (<-marks)(); string(f.bytes(t)) != before {
+			t.Fatalf("state=%s, want %s", f.bytes(t), before)
+		}
+	})
 	t.Run("a part in time", func(t *testing.T) {
 		f := waiting(t)
 		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
