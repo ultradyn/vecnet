@@ -144,11 +144,24 @@ vecnet --net launch-host launcher status
 vecnet --net launch-host launcher check
 ```
 
-Profile launchers use separate owned per-user scheduled tasks. Repair retains
-whether each launcher was enabled or stopped. Native Codex still requires the
-existing daemon; ACP requires its provider's Windows-capable executable. T3 and
-Paseo require their corresponding host bridges; Windows support does not install
-or replace those external products or convert Linux systemd units.
+Profile launchers use separate owned per-user scheduled tasks. An upgrade always
+installs the new version and retains whether the task is enabled. Whether it starts
+the launcher depends on the task:
+
+- **Running**: it is restarted, once it has no active sessions or you agree. This also
+  holds for a task that you started while its upgrade was pending.
+- **Not running**: it stays stopped. Task Scheduler does not tell a launcher that you
+  ended from one that ended by itself, also when that was a new version soon after its
+  start.
+- **Not running because a restart by the repair itself failed**: the next repair starts
+  it, unless you have disabled the task since.
+
+To start one that stayed stopped, run `launcher install --write --start`.
+
+Native Codex still requires the existing daemon; ACP requires its provider's
+Windows-capable executable. T3 and Paseo require their corresponding host bridges;
+Windows support does not install or replace those external products or convert Linux
+systemd units.
 
 `watch` and the MCP relay work in PowerShell or Windows Terminal. Use Ctrl+C to
 stop foreground commands. `peer invite --copy` uses the native Windows clipboard
