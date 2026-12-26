@@ -35,9 +35,8 @@ type launcherRepairIntent struct {
 	WasActive   bool   `json:"was_active"`
 	Enabled     string `json:"enabled"`
 	// RestartAt is when a repair last began to restart the launcher. Restarting is set
-	// until the launcher has started: without it, one that is stopped now was stopped
-	// by its user. Task Scheduler shows a launcher that ended by itself as stopped
-	// too, so there it stays set, or nothing would start the release that repairs it.
+	// until the launcher has started: without it, one that is down now was stopped by
+	// its user or ended for good, and is not started.
 	RestartAt  time.Time `json:"restart_at,omitzero"`
 	Restarting bool      `json:"restarting,omitempty"`
 	Checksum   string    `json:"checksum"`
@@ -114,9 +113,8 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		return state, errors.New("service fragment changed or has drop-ins; review launcher unit")
 	}
 	// A failed start may have stopped the old process, and a release that ends
-	// right after its start is started again every 10 s. Only a validated intent of
-	// a launcher that was active, or the upgrade to a newer version, goes on from
-	// there; the final check never does.
+	// right after its start is started again every 10 s. Only a validated intent, or
+	// the upgrade to a newer version, goes on from there; the final check never does.
 	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && strings.HasPrefix(values["SubState"], "auto-restart")
 	if down && !recoveringActive {
 		return state, fmt.Errorf("the launcher service does not stay up; look at its journal, then run %s", launcherInstallCommand(meta, true))
@@ -1001,7 +999,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// remain mandatory before resuming even a formerly-active failed service.
 	// A release that does not stay up must not keep out the one that repairs it,
 	// also when an earlier version recorded that release as done.
-	recovering := intent != nil && intent.WasActive || intent == nil && selfupdate.Newer(localSoftwareVersion(), meta.Version)
+	recovering := intent != nil || selfupdate.Newer(localSoftwareVersion(), meta.Version)
 	state, err := a.launcherManagerInspect(meta, recovering)
 	if err != nil {
 		return done, err
@@ -1090,14 +1088,8 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		// A release that does not stay up is often turned off, which holds for the next.
 		off := intent.WasActive && intent.Enabled == "enabled" && state.Enabled == "disabled" && (state.Active == "inactive" || state.Active == "failed")
 		intent.Enabled = state.Enabled
-		if off {
-			// It was down already, so that nothing else shows that its user stopped it.
-			if state.Active == "failed" {
-				if _, err = a.launcherManager("reset-failed", filepath.Base(meta.UnitPath)); err != nil {
-					return done, err
-				}
-				state.Active = "inactive"
-			}
+		if off || intent.Schema == 1 && state.Active == "failed" {
+			// Neither is started. Once a failed state is reset, only this still shows it.
 			intent.Restarting = false
 			if err = save(); err != nil {
 				return done, err
@@ -1159,7 +1151,10 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			intent.RestartAt = time.Time{}
 		}
 	}
-	stopped := state.Active == "inactive" && !intent.Restarting
+	// systemd shows a launcher as failed when it ended for good by itself, and when it
+	// had to be killed at its stop. Its user may already run it by hand.
+	failed := state.Active == "failed" && !intent.Restarting
+	stopped := failed || state.Active == "inactive" && !intent.Restarting
 	if intent.WasActive && !stopped {
 		if state.Active == "active" && !started {
 			// A job may have come in after all, when the steps above took long.
@@ -1188,6 +1183,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		// The service manager is content as soon as the process exists.
 		if err = a.launcherAwaitUp(target.Meta, config, intent.RestartAt, started); err != nil {
+			return done, err
+		}
+	}
+	if failed {
+		if _, err = a.launcherManager("reset-failed", filepath.Base(meta.UnitPath)); err != nil {
 			return done, err
 		}
 	}
@@ -1249,8 +1249,12 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	_ = root.Remove(launcherDeferredFile)
-	if intent.WasActive && stopped && a.repairNote != nil {
-		a.repairNote(fmt.Sprintf("launcher %s was stopped while its upgrade to %s was pending, so it stays stopped; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
+	if a.repairNote != nil && (failed || intent.WasActive && stopped) {
+		why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
+		if failed {
+			why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+		}
+		a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
 	}
 	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
