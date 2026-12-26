@@ -154,6 +154,16 @@ func hookInstallBin(bin, search string) (string, error) {
 	return "", &refusedError{msg: "hook install: PATH leads to no installed " + name + ".exe: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
 }
 
+// hookBin is hookInstallBin with the caller's PATH. It warns about a program that
+// only PATH led to; the caller has warned about bin itself.
+func (a *app) hookBin(bin string) (string, error) {
+	program, err := hookInstallBin(bin, a.getenv("PATH"))
+	if err == nil && program != bin && inWorktree(program) {
+		a.warn("%s", worktreeBinWarning)
+	}
+	return program, err
+}
+
 // hookProgramName is bin without the extension that Windows would add.
 func hookProgramName(bin string) string {
 	if ext := filepath.Ext(bin); strings.EqualFold(ext, ".exe") || strings.EqualFold(ext, ".cmd") {
@@ -376,6 +386,9 @@ func (a *app) cmdHookInstall(args []string) error {
 		}
 	}
 	if client == "pi" {
+		if bin, err = a.hookBin(bin); err != nil {
+			return err
+		}
 		return a.installPiHooks(o, bin, profile)
 	}
 	path := o.str("settings")

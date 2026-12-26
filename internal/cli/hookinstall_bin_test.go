@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -170,5 +173,67 @@ func TestHooksKeepTheNameElsewhere(t *testing.T) {
 				t.Errorf("%s: %q became %q %v", goos, bin, got, err)
 			}
 		}
+	}
+}
+
+// windowsHookInstall runs `hook install` with PATH search and returns all it said.
+func windowsHookInstall(root string, search []string, args ...string) (string, error) {
+	var said bytes.Buffer
+	env := map[string]string{"HOME": filepath.Join(root, "home"), "PATH": strings.Join(search, ";")}
+	a := &app{ctx: context.Background(), stdout: &said, stderr: &said, getenv: func(k string) string { return env[k] }}
+	err := a.cmdHookInstall(args)
+	return said.String(), err
+}
+
+func requireHookRefusal(t *testing.T, err error, path string, before []byte) {
+	t.Helper()
+	var refused *refusedError
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "npm install -g vecnet") {
+		t.Fatalf("got %v, want a refusal that names the way out", err)
+	}
+	after, err := os.ReadFile(path)
+	if before == nil && !os.IsNotExist(err) || !bytes.Equal(after, before) {
+		t.Fatalf("a refused installation wrote %s: %q %v", path, after, err)
+	}
+}
+
+func TestWindowsPiExtensionNamesAnAbsoluteProgram(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	npm, empty := filepath.Join(root, "npm"), filepath.Join(root, "empty")
+	native := npmVecnet(t, npm)
+	path := filepath.Join(root, "vecnet-p.ts")
+	install := func(search string, args ...string) (string, error) {
+		return windowsHookInstall(root, []string{search}, append([]string{"--client", "pi", "--profile", "p", "--settings", path}, args...)...)
+	}
+	quoted, err := json.Marshal(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"bin": ` + string(quoted)
+	// The test binary is not called vecnet, so both ways begin with the bare name.
+	for _, args := range [][]string{nil, {"--bin", "vecnet"}} {
+		for _, write := range [][]string{nil, {"--write"}} {
+			_, err := install(empty, append(write, args...)...)
+			requireHookRefusal(t, err, path, nil)
+		}
+		if said, err := install(npm, args...); err != nil || !strings.Contains(said, want) {
+			t.Fatalf("preview %q: %v\n%s", args, err, said)
+		}
+	}
+	// An extension of an earlier version, which starts vecnet by its bare name.
+	old, err := renderPiExtension("vecnet", "p", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = install(empty, "--write")
+	requireHookRefusal(t, err, path, old)
+	if said, err := install(npm, "--write"); err != nil {
+		t.Fatalf("%v\n%s", err, said)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Contains(raw, []byte(want)) {
+		t.Fatalf("the extension does not name %s: %v\n%s", native, err, raw)
 	}
 }
