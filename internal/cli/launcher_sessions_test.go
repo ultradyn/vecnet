@@ -495,6 +495,7 @@ func TestLauncherAutomaticRepairIgnoresTimesToCome(t *testing.T) {
 // Whoever misses a session looks days later. The report says until then that the
 // launcher was restarted unasked, but not once a later version has replaced it.
 func TestLauncherRepairSaysForDaysThatItRestartedUnasked(t *testing.T) {
+	localPolicyBudget(t)
 	f, a, project, art, _ := launcherUpgradeFixture(t, true)
 	launcherTestSpeaks(t, 100*time.Millisecond, nil)
 	silent := func() { launcherTestStatus(t, f, func(s *launcherSessions) { s.PID = 1 << 30; s.WrittenAt = 1 }) }
