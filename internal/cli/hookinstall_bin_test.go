@@ -335,6 +335,7 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		{"at home", "home", "", "user.ts", all, []string{at("home")}},
 		{"at home with another HOME", "profile", "", "user.ts", all, []string{at("profile")}},
 		{"at home for the settings of the user", "home", "", "home/.codex/hooks.json", []string{"claude", "codex"}, []string{at("home")}},
+		{"elsewhere for a session at home", "elsewhere", "home", "user.ts", []string{"claude"}, []string{at("home"), at("elsewhere")}},
 	}
 	// A project chooses the letters of its directories, and Windows ignores case.
 	for i, dir := range []string{".Claude", ".Codex", ".pi/Extensions"} {
@@ -1228,6 +1229,8 @@ func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
 		t.Run("over "+old, func(t *testing.T) {
 			root, project := windowsHookProject(t)
 			native := npmVecnet(t, filepath.Join(root, "npm"))
+			built := filepath.Join(root, ".worktrees", "x") // Nobody reads a warning of saved setup.
+			hookBinFile(t, filepath.Join(built, "vecnet.exe"))
 			if name, ofNPM := strings.CutPrefix(old, "npm's "); ofNPM {
 				old = filepath.Join(root, "npm", name)
 			}
@@ -1237,13 +1240,13 @@ func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
 			if old != "" {
 				before = oldCodexHooks(t, path, old)
 			}
-			if got := setup(filepath.Join(root, "empty")); got.State != "pending" || !strings.Contains(got.Reason, "npm install -g vecnet") {
+			if got := setup(built); got.State != "pending" || !strings.Contains(got.Reason, "npm install -g vecnet") {
 				t.Errorf("without an installed vecnet: %#v", got)
 			}
 			if after, err := os.ReadFile(path); old == "" && !os.IsNotExist(err) || !bytes.Equal(after, before) {
 				t.Fatalf("a refused setup wrote hooks: %s %v", after, err)
 			}
-			if got := setup(filepath.Join(root, "npm")); got.State != "ready" || got.Reason != "" {
+			if got := setup(built + ";" + filepath.Join(root, "npm")); got.State != "ready" || got.Reason != "" {
 				t.Fatalf("with an installed vecnet: %#v", got)
 			}
 			raw, err := os.ReadFile(path)
