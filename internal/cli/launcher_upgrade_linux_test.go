@@ -261,6 +261,8 @@ func TestLauncherPrivateDirRefusesAnAccessList(t *testing.T) {
 	}
 	if err := unix.Lsetxattr(dir, "system.posix_acl_access", list, 0); errors.Is(err, unix.ENOTSUP) {
 		t.Skip("this file system has no access lists")
+	} else if errors.Is(err, unix.EINVAL) {
+		t.Skip("this user namespace, for example a rootless container, has no user 12345 to put into an access list")
 	} else if err != nil {
 		t.Fatal(err)
 	}
