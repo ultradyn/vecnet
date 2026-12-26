@@ -334,6 +334,8 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		{"elsewhere for the extensions of another client", "elsewhere", "", "plain/.claude/extensions/x.ts", all, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
 		{"elsewhere for a project that is an extension", "elsewhere", "", "home/.pi/extensions/tool/.claude/x.ts", all, []string{at("home/.pi/extensions/tool/bin"), at("elsewhere")}},
 		{"elsewhere for an extension of an extension", "elsewhere", "", "home/.pi/extensions/tool/.pi/extensions/vecnet/index.ts", all, []string{at("home/.pi/extensions/tool/bin"), at("elsewhere")}},
+		{"elsewhere for a project in the extensions of a directory", "elsewhere", "", "plain/.pi/extensions/tool/.claude/x.ts", all, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"elsewhere for an ordinary directory beside a program", "elsewhere", "", "home/AppData/Roaming/tool/x.ts", all, []string{at("elsewhere")}},
 		{"elsewhere for a directory of extensions", "elsewhere", "", "project", []string{"pi"}, ofBoth},
 		{"without a repository", "plain", "", "", all, []string{at("plain"), at("plain/bin")}},
 		// Programs are installed below the user's own directory, so it is no project.
