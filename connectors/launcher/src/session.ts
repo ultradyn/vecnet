@@ -924,7 +924,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         // fresh input to the now-ended session, preserving the original receipt.
         const existing = ledger.inputs(jobId, ['buffered', 'sending', 'sent', 'consumed', 'failed']).find(r => r.deliveryId === d.delivery_id);
         if (existing) return existing.state === 'failed' ? 'refused' : existing.state === 'buffered' ? 'buffered' : 'relayed';
-        if (stopped || begun() || job().state === 'ended' || job().sessionKind === 'ended') { receipt(d.delivery_id, 'failed', 'session_ended'); return 'refused'; }
+        // A settle joins the end that has begun, which answers it: after a restart nothing else may finish that end.
+        if (stopped || begun() && command !== 'settle' || job().state === 'ended' || job().sessionKind === 'ended') { receipt(d.delivery_id, 'failed', 'session_ended'); return 'refused'; }
         if (command === 'interrupt' || command === 'settle' || command === 'extend') {
           const allowed = authorized(m.sender);
           await deliveryControl(d.delivery_id, command, m.sender);

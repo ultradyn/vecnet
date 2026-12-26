@@ -1319,6 +1319,21 @@ for (const how of ['a turn is unread after a restart', 'its first write failed']
     assert.equal(h.inspect(l => l.queued(9).length), 0);
   });
 }
+for (const before of ['', 'a message, '] as const) {
+  test(`a launcher that died while it ended a session which cannot come back: ${before}then a settle ends the job at once, with one receipt`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }), launchIt = backend.launch.bind(backend);
+    backend.launch = async (...args) => { const x = await launchIt(...args); x.settle = () => new Promise(() => {}); return x; };
+    const h = await harness(t, { backend }), { jobId, thread } = await launched(h), stop = control(thread, jobId, 'settle'), refused = [message(thread, REQUESTER, 'go on'), message(thread, REQUESTER, 'interrupt'), message(thread, REQUESTER, 'extend')];
+    refused[1].message.metadata = { 'launch.control': 'interrupt' }; refused[2].message.metadata = { 'launch.control': 'extend' };
+    h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+    for (let n = 0; n < 180 && h.inspect(l => l.job(jobId)!.state) !== 'settling'; n++) await tick(h, 60_000, 3); assert.equal(h.inspect(l => l.job(jobId)!.state), 'settling');
+    backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); }; await h.restart(); await settle();
+    if (before) for (const d of refused) { await h.push('delivery', d); await until(() => finals(h, d).length === 1, 'the refusal'); assert.deepEqual(finals(h, d), ['failed session_ended']); }
+    await h.push('delivery', stop); await until(() => h.statuses(jobId).length === 3, 'the end');
+    assert.deepEqual([h.statuses(jobId)[2].state, (h.statuses(jobId)[2].output as Record<string, unknown>).ended], ['succeeded', 'settled']);
+    for (let n = 0; n < 5; n++) await tick(h, 60_000, 5); assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.statuses(jobId).length, 3); assert.equal(h.inspect(l => l.counts().open), 0);
+  });
+}
 for (const what of ['settle', 'cancel'] as const) for (const fault of ['one write fails', 'the ledger fails', 'the launcher dies'] as const) {
   test(`a ${what} has one final receipt when ${fault} right behind the end of the job`, async t => {
     const h = await harness(t), { jobId, thread } = await launched(h), d = control(thread, jobId, what);

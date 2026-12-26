@@ -1179,6 +1179,17 @@ for (const how of ['settle', 'cancel'] as const) for (const seconds of [14, 40])
   });
 }
 
+test('a second settle while the first waits for Codex joins it, and each has one receipt', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
+  let away = true; const cut = () => { if (away) f.daemon.failNext('initialize', 'drop'); }; for (let n = 0; n < 40; n++) cut(); f.daemon.disconnect(); await settle(20);
+  const first = await askEnd(s, 'settle', job); await until(() => /session end not finished/.test(h.log.text()), 'the first try'); const second = await askEnd(s, 'settle', job); await settle();
+  assert.deepEqual([s.receipts(first.d!.delivery_id), s.receipts(second.d!.delivery_id)], [[], []]); away = false;
+  for (let n = 0; n < 200 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(5000); await settle(10); }
+  assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => [x.state, (x.output as { ended?: string }).ended]), [['succeeded', 'settled']]);
+  for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); }
+  assert.deepEqual([s.receipts(first.d!.delivery_id), s.receipts(second.d!.delivery_id)].map(r => r.map(x => x.state)), [['processed'], ['processed']]);
+});
+
 test('an archive goes out only behind its note, and a settle that could not write it is tried again', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), set = f.ctx.store.set; let refused = 0;
   f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
