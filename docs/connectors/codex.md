@@ -81,7 +81,9 @@ registered hooks call executables that exist, without running repair or changing
 `not_run` means no saved attempt exists.
 `repair` explicitly reconciles registered managed artifacts across projects and
 user-level targets, updates the managed runtime/private CLI and retries pending
-enrollments.
+enrollments. It also restarts an outdated launcher: it needs `--yes` if this ends
+active ACP sessions, but a launcher that does not say how many it has is restarted
+with only a warning (see [launcher upgrades](launcher.md#software-updates-and-evidence)).
 
 Automatic maintenance only moves to a newer release. The managed runtime, hooks and
 launchers stay as they are when the CLI in use is an older release, a development

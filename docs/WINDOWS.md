@@ -79,7 +79,9 @@ vecnet projects list --json
 ```
 
 `credentials saved; session setup pending` is not readiness. Fix the reported
-requirement and run `repair`; do not redeem the one-use token again. Review new
+requirement and run `repair`; do not redeem the one-use token again. `repair` also
+restarts an outdated launcher: it needs `--yes` if this ends active ACP sessions, but
+a launcher that does not say how many it has is restarted with only a warning. Review new
 or changed hooks in Codex `/hooks` when the host requires it. Hooks themselves
 remain signal-only; peer content travels through the exact-thread connector.
 
