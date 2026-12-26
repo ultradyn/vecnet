@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
+import { nodeGroups } from './node-schedule.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
 const run={head_sha:'abc',run_attempt:1,created_at:at(0),run_started_at:at(0),status:'completed',conclusion:'success'};
@@ -180,6 +181,16 @@ test('the web UI tests run in the Linux Node job and nowhere else',()=>{
  for(const [os,runs] of [['Linux',true],['Windows',false]])assert.equal(condition(field(steps[0],'if'),{runner:{os}}),runs,os);
  assert.ok(block(shared,'sparse-checkout').split(/\s+/).includes('internal'),'the job must check out the UI and its tests');
  assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
+});
+
+test('every system runs each Node group exactly once',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),shared=stepsOf(jobs.get('test-node-linux')),e2e=stepsOf(jobs.get('test-e2e'));
+ for(const [os,arch] of [['Linux','X64'],['Windows','X64'],['Windows','ARM64']]){
+  const ran=[...shared,...e2e].filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
+   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d)$/)?.[1]]).filter(([,group])=>group!==undefined);
+  assert.deepEqual(ran.map(([,group])=>Number(group)).sort(),Array.from({length:nodeGroups},(_,i)=>i),`${os} ${arch}`);
+  for(const [name,group] of ran)assert.equal(name,`node complete group ${Number(group)+1} of ${nodeGroups}`);
+ }
 });
 
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{

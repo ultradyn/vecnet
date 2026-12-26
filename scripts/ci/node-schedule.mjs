@@ -1,3 +1,6 @@
+// The steps of release.yml name each group; audit.test.mjs compares them.
+export const nodeGroups = 5;
+
 // Runtime discovery supplies every file. Measurements only choose placement;
 // unknown files are whole tasks with a positive conservative cost.
 export function planNode(files, profile = {}) {
@@ -9,7 +12,7 @@ export function planNode(files, profile = {}) {
   if(!Number.isInteger(shards)||shards<1||shards>4||(each&&row.shards!==undefined)||!(each??[row.seconds]).every(n=>Number.isFinite(n)&&n>0))throw new Error('invalid Node cost/shards');
   return Array.from({length:shards},(_,shard)=>({file,shard,shards,seconds:each?each[shard]:row.seconds/shards}));
  }).sort((a,b)=>b.seconds-a.seconds||a.file.localeCompare(b.file)||a.shard-b.shard);
- const groups=Array.from({length:4},()=>({load:0,tasks:[]}));
+ const groups=Array.from({length:nodeGroups},()=>({load:0,tasks:[]}));
  for(const task of work){
   const available=groups.filter(g=>!g.tasks.some(t=>t.file===task.file));
   available.sort((a,b)=>a.load-b.load||groups.indexOf(a)-groups.indexOf(b));

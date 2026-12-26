@@ -6,13 +6,13 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {nodeWorkers,planNode} from './node-schedule.mjs';
+import {nodeGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 
 test('weighted dynamic files and case shards conserve new files without duplicating a file per group',()=>{
  const files=['a','b','c','new'];
  const profile={a:{seconds:80,shards:4},b:{seconds:30},c:{seconds:20}};
  const plan=planNode(files,profile);
- assert.equal(plan.length,4);
+ assert.equal(plan.length,nodeGroups);
  const identities=plan.flat().map(({file,shard,shards})=>[file,shard,shards]);
  assert.deepEqual(identities.sort(),[
   ['a',0,4],['a',1,4],['a',2,4],['a',3,4],
@@ -28,7 +28,7 @@ test('shards with costs of their own are placed by them, not by their mean',()=>
  const profile={a:{seconds:[10,10,10,40]},b:{seconds:[10,10,10,40]},c:{seconds:20}};
  const plan=planNode(['a','b','c'],profile);
  assert.deepEqual(plan.flat().filter(t=>t.file==='a').map(t=>[t.shard,t.shards,t.seconds]).sort(),[[0,4,10],[1,4,10],[2,4,10],[3,4,40]]);
- assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,40,50,50],'the two long shards are in two groups');
+ assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,20,40,40,40],'the two long shards are in two groups');
  for(const seconds of [[],[1,0],[1,Number.NaN],[1,'2'],[1,1,1,1,1]])assert.throws(()=>planNode(['a'],{a:{seconds}}),/invalid/,JSON.stringify(seconds));
  assert.throws(()=>planNode(['a'],{a:{seconds:[1,1],shards:4}}),/invalid/,'a list says the number of shards itself');
 });
@@ -59,7 +59,7 @@ test('discovered inventory splits only the measured large files, each shard in i
  assert.ok(!discovered.has(added),'the simulated new file must not exist');
  for(const platform of ['windows','linux']){
   const plan=planNode([...files,added],profiles[platform]);
-  assert.equal(plan.length,4);
+  assert.equal(plan.length,nodeGroups);
   const byFile=new Map();
   for(const [group,tasks] of plan.entries()){
    const allocated=new Set();
@@ -199,7 +199,7 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const suite=fileURLToPath(new URL('./suite.mjs',import.meta.url));
  const env={...process.env};delete env.NODE_TEST_CONTEXT;
  const outputs=[];
- for(let group=0;group<4;group++)outputs.push(execFileSync(process.execPath,[suite,'node','0',String(group)],{cwd,env,encoding:'utf8'}));
+ for(let group=0;group<nodeGroups;group++)outputs.push(execFileSync(process.execPath,[suite,'node','0',String(group)],{cwd,env,encoding:'utf8'}));
  const all=outputs.join('\n');
  assert.deepEqual([...all.matchAll(/# CONSERVE (\d+)/g)].map(m=>Number(m[1])).sort((a,b)=>a-b),Array.from({length:17},(_,i)=>i));
  assert.equal([...all.matchAll(/# NEW_FILE/g)].length,1);

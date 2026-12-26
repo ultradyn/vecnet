@@ -242,7 +242,7 @@ times too high. Placement mostly compares hints with each other, so this matters
 little. Do not reset them from a few runs: see the last refresh above.
 
 Node file discovery remains exhaustive. Measured file costs place whole files
-across four groups with a positive fallback for unknown files. A hosted Linux or
+across five groups with a positive fallback for unknown files. A hosted Linux or
 Windows group runs three files at once, every other place two (`nodeWorkers`).
 Files too long for one group have up to four registration shards; the `split` map
 in node-schedule.test.mjs lists them. In node-timings.json `seconds` is the cost
@@ -601,8 +601,9 @@ steps took 29s and 22s. The change targets that startup variance and does not
 establish a median speedup or a successful overall budget.
 
 On Linux and Windows ARM64, Node groups 0, 1 and 2 run with the helper guards;
-only group 3 follows the four E2E groups. Windows x64 runs groups 0 and 1 with
-the guards, and groups 2 and 3 after E2E. R26's previous x64 layout put all
+groups 3 and 4 follow the four E2E groups. Windows x64 runs groups 0 and 1 with
+the guards, and groups 2, 3 and 4 after E2E. There were four groups until
+2026-12-26, when a slow Linux runner took 50 of the 53 seconds for one. R26's previous x64 layout put all
 four Node groups after E2E, producing a 209s job and the final test completion
 at +314s. Returning groups 0 and 1 to the Node job moves 52s in that fixed
 duration comparison; package eligibility also moves later and runner queues
