@@ -1289,6 +1289,60 @@ for (const restart of [false, true]) {
     assert.deepEqual([of(control), of(late)], [[['processed', undefined]], [['failed', 'session_ended']]]); assert.equal(h.statuses(jobId).length, 3); assert.equal(h.backend.sessions()[0].settles, 1);
   });
 }
+/** A settle or a cancel of the requester. */
+function control(thread: string, jobId: string, what: 'settle' | 'cancel'): Delivery {
+  const d = message(thread, REQUESTER, what);
+  if (what === 'settle') d.message.metadata = { 'launch.control': 'settle' };
+  else Object.assign(d.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+  return d;
+}
+const finals = (h: Harness, d: Delivery) => [...new Map(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => [`${r.state} ${r.note}`, r])).keys()];
+for (const how of ['a turn is unread after a restart', 'its first write failed'] as const) {
+  test(`a settle that a cancel overtakes while ${how} has one final receipt, and so has the cancel`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h), first = control(thread, jobId, 'settle'), second = control(thread, jobId, 'cancel');
+    if (how === 'its first write failed') {
+      h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+      const heal = failWrites(h, 'UPDATE ON jobs', `NEW.data LIKE '%"state":"settling"%'`); await h.push('delivery', first); await settle(); heal();
+    } else {
+      let slow = true; const reattach = h.backend.reattach.bind(h.backend);
+      h.backend.reattach = async (...args) => {
+        const r = await reattach(...args); if (r.found === 'none') return r;
+        const turns = r.handle.turns.bind(r.handle);
+        r.handle.turns = async function* (after, signal) { while (slow && !signal?.aborted) await settle(5); yield* turns(after, signal); }; return r;
+      };
+      h.daemon.crash(); h.backend.finishTurn(jobId, 'the result'); await h.restart();
+      await h.push('delivery', first); await settle(); assert.deepEqual(finals(h, first), []); t.after(() => { slow = false; }); setTimeout(() => { slow = false; }, 100);
+    }
+    await h.push('delivery', second); for (let n = 0; n < 40 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), ['cancelled']); await until(() => finals(h, first).length + finals(h, second).length === 2, 'the receipts'); await settle();
+    assert.deepEqual([finals(h, first), finals(h, second)], [['processed undefined'], ['processed undefined']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
+    assert.equal(h.inspect(l => l.queued(9).length), 0);
+  });
+}
+for (const what of ['settle', 'cancel'] as const) for (const fault of ['one write fails', 'the ledger fails', 'the launcher dies'] as const) {
+  test(`a ${what} has one final receipt when ${fault} right behind the end of the job`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h), d = control(thread, jobId, what);
+    h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+    // Everything that the launcher would write for this delivery behind the end of its job.
+    const later = "(SELECT json_extract(data, '$.state') FROM jobs WHERE json_extract(data, '$.jobId') = '" + jobId + "') = 'ended'";
+    const heals = fault === 'one write fails' ? [failWrites(h, 'INSERT ON outbox', `NEW.key = 'vl.rc.${d.delivery_id}.processed' AND ${later}`)]
+      : [failWrites(h, 'INSERT ON outbox', `NEW.key LIKE 'vl.rc.${d.delivery_id}%' AND ${later}`), failWrites(h, 'UPDATE ON ingress', later)];
+    // The commit that ends the job writes both before it.
+    await h.push('delivery', d); await until(() => h.inspect(l => l.job(jobId)!.state === 'ended'), 'the end'); await settle();
+    if (fault === 'the launcher dies') { h.daemon.crash(); for (const heal of heals) heal(); await h.restart(); } else for (const heal of heals) heal();
+    for (let n = 0; n < 5; n++) { h.clock.advance(30_000); await settle(10); }
+    await until(() => finals(h, d).length > 0, 'the receipt'); await settle(); assert.deepEqual(finals(h, d), ['processed undefined']); assert.equal(h.statuses(jobId).length, 3);
+    assert.equal(h.inspect(l => l.queued(9).length), 0);
+  });
+}
+test('a cancel that is stored has no failed receipt when the write of its receipt fails', async t => {
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let refused = 0;
+  backend.launch = async (...args) => { const x = await launchIt(...args), end = x.settle.bind(x); x.settle = async mode => { if (!refused++) throw new Error('busy'); return end(mode); }; return x; };
+  const h = await harness(t, { backend }), { jobId, thread } = await launched(h), d = control(thread, jobId, 'cancel');
+  const heal = failWrites(h, 'INSERT ON outbox', `NEW.key = 'vl.rc.${d.delivery_id}.processed'`); await h.push('delivery', d); await settle(); heal();
+  for (let n = 0; n < 60 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+  assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), ['cancelled']); await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), ['processed undefined']);
+});
 test('a launcher that dies between the end of the session and its record reports the end that was asked for, not an unknown outcome', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
   const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'ending' AND json_extract(NEW.value, '$.result') IS NOT NULL"), healJob = failWrites(h, 'UPDATE ON jobs', JOB_ENDS);

@@ -14,6 +14,7 @@ import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
 import { cancelsJob, relayDecision } from './relay.ts';
+import { storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
@@ -254,6 +255,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       try {
         ledger.tx(() => {
           if (laneHolds(row) || receipted(row)) { done(row); return; }
+          const cancelled = cancels(row);
+          if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });

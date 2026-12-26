@@ -47,6 +47,23 @@ type Ended = EndReason | 'cancel' | 'session_exited';
 /** An end of the job that has begun. With a result the backend session is over. */
 interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean }
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
+type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
+/** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
+export const storedCancel = (ledger: Pick<Ledger, 'kv'>, jobId: string) => laneStore(ledger, jobId).get('cancel') !== undefined;
+/** For the transaction that ends a job: it answers the settles and cancels that are still open. Finishes their
+ * ingress rows and returns their deliveries. A second receipt would come from a write that fails behind it. */
+export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
+  const store = laneStore(ledger, job.jobId), ids: string[] = [];
+  for (const key of store.keys('control:')) {
+    const decision = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
+    if (decision.command !== 'settle' || decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
+    store.set(key, JSON.stringify({ ...decision, state: 'done' })); ids.push(id);
+  }
+  // The end does not depend on this look: the dispatcher answers a cancel that is left.
+  try { ids.push(...ledger.queued(500).filter(row => cancelsJob(row.delivery.message, job)).map(row => row.deliveryId)); } catch { /* A row cannot be read. */ }
+  for (const id of ids) if (ledger.deliveryThread(id)) ledger.finishIngress(id, 'done');
+  return ids;
+}
 /** How far the end of an open job has come. `over`: only the ledger did not take it yet, and the lane needs no backend for that. */
 export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 'over' | undefined {
   const saved = laneStore(ledger, jobId).get('ending');
@@ -442,10 +459,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     const result = e.result ?? { workspaceKept: true };
     e.pushed ??= !!job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(ended) && (await deps.deliver(job(), result)).pushed;
-    if (!jobOver) recordEnd(e, result, again);
+    if (!jobOver) recordEnd(e, result);
   }
   /** The end of the job, its result and its receipts, in one commit. */
-  function recordEnd(e: Ending, result: SettleResult, again: boolean) {
+  function recordEnd(e: Ending, result: SettleResult) {
     const { ended, extra } = e;
     ledger.tx(() => {
       const inputs = pending();
@@ -460,13 +477,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         commits: result.commits ?? [], pushed: e.pushed ?? false, summary: redactText(wrapup()?.summary ?? result.summary ?? '').text,
         ...(ended === 'idle_wrapup' ? { quiescence: extra.quiescence ?? (deps.caps.backgroundTasks === 'observable' ? 'proven' : 'assumed') } : {}),
       });
-      // A settle whose end took more than one try has no receipt yet.
-      if (again) for (const key of store.keys('control:')) {
-        const decision = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-        if (decision.command !== 'settle' || decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
-        store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed');
-        if (ledger.deliveryThread(id)) ledger.finishIngress(id, 'done');
-      }
       store.delete('ending'); store.delete('cancel');
     });
     over();
@@ -483,7 +493,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
-    if (e?.result) recordEnd(e, e.result, true); // The session is over, so its end is known.
+    if (e?.result) recordEnd(e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
         // The agent may still run: retryPending settles the session when its backend answers again.
@@ -745,7 +755,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       else if (sendGeneration > generation) startPump();
     });
   }
-  type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
     if (saved) {
@@ -758,7 +767,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (decision.command === 'settle') await control('settle', from);
       else if (decision.command === 'interrupt' && decision.turnId && decision.turnSeq === job().turns &&
           state?.kind === 'turn_running' && state.turnId === decision.turnId) await control('interrupt', from);
-      if (decision.command === 'settle' && ending) return; // The end of the job answers it.
+      if (decision.command === 'settle' && (ending || jobOver)) return; // The end of the job answers it.
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
     }
@@ -780,7 +789,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     store.set(key, JSON.stringify(decision));
     await control(command, from);
-    if (command === 'settle' && ending) return;
+    if (command === 'settle' && (ending || jobOver)) return;
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }
   /** One try of what has to end the job: a stored cancel, or an end that the ledger did not take. */
