@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -639,14 +640,18 @@ func (a *app) claudeScopeWitness(scope claudeScope) error {
 	}
 	present, err = canonicalLocalSetupPath(present)
 	if err != nil {
-		return err
+		return claudeConfigErr(err)
 	}
 	if present != scope.ConfigPath {
 		return usageErr("claude registration scope does not address the present config")
 	}
-	cfg, err := loadConfig(scope.ConfigPath)
+	raw, cfg, err := readConfig(scope.ConfigPath)
 	if err != nil {
-		return err
+		return claudeConfigErr(err)
+	}
+	// An editor that saves in place empties the file first. raw is nil without a file.
+	if raw != nil && len(raw) == 0 {
+		return claudeUnreadErr("config", "the config file is empty")
 	}
 	p, ok := cfg.Profiles[scope.Profile]
 	if !ok {
@@ -655,13 +660,14 @@ func (a *app) claudeScopeWitness(scope claudeScope) error {
 	if normalizeHub(p.Hub) != scope.HubEndpoint {
 		return usageErr("claude registration hub differs from the present config")
 	}
-	pinned, err := a.claudeHubIdentity(scope.Profile, p)
-	if err != nil {
-		return err
+	pinned, identity := a.claudeHubIdentity(scope.Profile, p)
+	if identity == nil && pinned != scope.HubIdentity {
+		identity = usageErr("claude registration hub identity differs from the profile's present pin")
 	}
-	if pinned != scope.HubIdentity {
-		return usageErr("claude registration hub identity differs from the profile's present pin")
-	}
+	return claudeVerdict(identity, claudeCallerWitness(p, scope))
+}
+
+func claudeCallerWitness(p Profile, scope claudeScope) error {
 	if p.PeerID == "" && p.EnrollmentCaller == "" {
 		return usageErr("claude registration requires a stored caller witness in the present config")
 	}
@@ -672,6 +678,53 @@ func (a *app) claudeScopeWitness(scope claudeScope) error {
 		return usageErr("claude registration caller differs from the committed enrollment witness")
 	}
 	return nil
+}
+
+// claudeUnread is a check that could not be made, because something it needs
+// could not be read or is only half written. It proves nothing about the
+// binding. what is the fixed word that the runtime snapshot reports.
+type claudeUnread struct {
+	error
+	what string
+}
+
+func (e *claudeUnread) Unwrap() error { return e.error }
+
+func claudeUnreadErr(what, msg string) error { return &claudeUnread{usageErr(msg), what} }
+
+// claudeUnreadWhat is the word of an err that is claudeUnread, or "".
+func claudeUnreadWhat(err error) string {
+	var unread *claudeUnread
+	if errors.As(err, &unread) {
+		return unread.what
+	}
+	return ""
+}
+
+// claudeVerdict joins checks that must all hold. One that was made and failed
+// decides, whatever else could not be read; only without one is the result the
+// first check that could not be made.
+func claudeVerdict(checks ...error) error {
+	var unread error
+	for _, err := range checks {
+		if err != nil && claudeUnreadWhat(err) == "" {
+			return err
+		}
+		if unread == nil {
+			unread = err
+		}
+	}
+	return unread
+}
+
+// claudeConfigErr marks a config that is there but cannot be read or parsed. A
+// path that leads nowhere is a config that is gone.
+func claudeConfigErr(err error) error {
+	var dangling *usageError
+	if errors.As(err, &dangling) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return err
+	}
+	return &claudeUnread{err, "config"}
 }
 
 // claudeSameProcess matches the process itself: a pid number alone comes back

@@ -33,7 +33,7 @@ func TestPrincipalRotateClosedPipe(t *testing.T) {
 		defer writer.Close()
 		_ = reader.Close()
 		cmd := exec.Command(os.Args[0], "-test.run=^TestPrincipalRotateChild$")
-		cmd.Env = []string{"VECNET_TEST_ROTATE_CHILD=1", "VECNET_TEST_ROTATE_ARGS=" + strings.Join(tc.args, "\n")}
+		cmd.Env = []string{"CLI_TEST_ISOLATED=1", "VECNET_TEST_ROTATE_CHILD=1", "VECNET_TEST_ROTATE_ARGS=" + strings.Join(tc.args, "\n")}
 		for k, v := range op.env {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}

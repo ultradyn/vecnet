@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { KeyValue } from '../src/backend.ts';
@@ -749,6 +750,8 @@ test('helper exit 2, signals and unmapped codes are uncertain, never refused', u
     clock.advance(5000);
   }), 4, 'a child timeout is uncertain');
   assert.equal(await spawnExit(t, 'exit 4'), 4);
+  const said = "vecnet: claude deliver: not checked (config): cannot read the config file";
+  assert.deepEqual(await spawnExit(t, `echo '${said}' >&2; exit 4`), { exit: 4, stderr: said + '\n' }, 'bytes may have left, whatever it says');
   assert.equal(await spawnExit(t, 'exit 0'), 0);
   assert.equal(await spawnExit(t, 'exit 3'), 3);
 
@@ -945,6 +948,264 @@ test('a shortage of hours leaves the newest wake, which goes out after it', asyn
   s.starts = () => false; for (let i = 0; i < 3; i++) await wake();
   await seconds(f, 3 * 3600); assert.deepEqual(f.kv.claims().map(c => c.state), ['expired', 'expired', 'reserved']);
   s.starts = () => true; await seconds(f, 70); assert.deepEqual(s.sent, [3]);
+});
+
+/** The binding as the CLI reports it when nothing refuses it but `what` could not be read. */
+const unreadRow = (what: unknown = 'config', over: Record<string, unknown> = {}) =>
+  admittedRow({ admission: { live: true, policy: true, version_qualified: true, canary: true, witness: false, unread: what, ...over } });
+/** The hub's unacked deliveries, as the ack reads give them: pages of `size` from the acked cursor on. */
+function ackedHub(size = 200) {
+  const h = { unacked: [] as number[], reads: 0, fails: false, hangs: false, most: Infinity };
+  const fetchAckWindow: ClaudeDeliveryAdapterDeps['fetchAckWindow'] = async (_c, since, limit = 200) => {
+    h.reads++; if (h.hangs) return new Promise(() => {}); if (h.fails || limit > h.most) return undefined;
+    const from = since === undefined ? 0 : Number(since.slice(3)), page = h.unacked.slice(from, from + Math.min(size, limit));
+    return { deliveryIds: new Set(page.map(n => 'dly_' + ulid(n))), complete: page.length < Math.min(size, limit), next: 'e1.' + (from + page.length) };
+  };
+  return { h, fetchAckWindow };
+}
+const count = (f: Fixture, msg: string) => f.log.entries.filter(e => e.msg === msg).length;
+
+test('a claim that waits stays while its binding cannot be read, and goes out afterwards', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  s.starts = () => false; h.unacked = [1, 2]; await wake(); const tries = s.tries.length;
+  s.starts = () => true; f.setSnapshot([unreadRow()]); await seconds(f, 40);
+  assert.equal(s.tries.length, tries, 'nothing is sent meanwhile'); assert.equal(f.kv.claim('dly_' + ulid(1))!.state, 'reserved');
+  assert.equal(f.adapter.admitted().size, 0, 'and the binding is not marked as admitted');
+  await wake(); assert.equal(f.kv.claims().length, 1, 'nothing is staged meanwhile'); assert.equal(f.pool.recording.active(), 1, 'the watch stays open');
+  f.setSnapshot([admittedRow()]); await seconds(f, 16); assert.deepEqual(s.sent, [1, 2]);
+  assert.equal(count(f, 'claude_delivery_scope_baselined'), 1, 'no new baseline'); assert.equal(count(f, 'claude_delivery_claim_fenced'), 0);
+  assert.deepEqual(f.log.entries.filter(e => /binding_(unread|recovered)$/.test(e.msg)), [
+    { level: 'warn', msg: 'claude_delivery_binding_unread', meta: { scope: KEY, unread: 'config' } },
+    { level: 'warn', msg: 'claude_delivery_binding_recovered', meta: { scope: KEY, admitted: true } }]);
+  f.setSnapshot([unreadRow('process')]); await seconds(f, 20); f.setSnapshot([admittedRow()]); await seconds(f, 20);
+  assert.deepEqual([count(f, 'claude_delivery_binding_unread'), count(f, 'claude_delivery_binding_recovered')], [2, 2], 'each outage is told of');
+  assert.deepEqual(s.sent, [1, 2]);
+});
+
+test('no wake goes out for a message that was acked while its binding could not be read', async t => {
+  for (const size of [200, 2]) {
+    const { h, fetchAckWindow } = ackedHub(size), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+    s.starts = () => false; await wake(1); await wake(2); s.starts = () => true; s.tries.length = 0;
+    f.setSnapshot([unreadRow()]); await seconds(f, 20); await wake(3); await wake(4);
+    h.unacked = [91, 92, 93, 2, 4]; f.setSnapshot([admittedRow()]); await seconds(f, 16);
+    assert.deepEqual(s.sent, [2, 4], `pages of ${size}`);
+    await seconds(f, 70); assert.deepEqual(s.sent, [2, 4]); assert.equal(f.kv.claim('dly_' + ulid(1)), undefined); assert.equal(f.kv.claim('dly_' + ulid(3)), undefined);
+    // The pause is over: the next wake needs no such read.
+    const reads = h.reads; h.fails = true; await wake(5); assert.deepEqual(s.sent, [2, 4, 5]); assert.equal(h.reads, reads);
+  }
+});
+
+test('that check pages through the real inbox command, in small pages when a large one fails', async t => {
+  const h = { unacked: [] as number[], reads: [] as string[][] };
+  // Like `vecnet inbox`: from --since or the acked cursor on, --limit events at most. 200 of these messages are more than it may answer.
+  const spawnChild = ((_file: string, args: readonly string[]) => {
+    const argv = args.join(' '), since = /--since e1\.(\d+)/.exec(argv)?.[1], limit = Number(/--limit (\d+)/.exec(argv)![1]);
+    h.reads.push([since ?? 'acked', String(limit)]);
+    const child = Object.assign(new EventEmitter(), { pid: 1, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
+    const from = Number(since ?? 0), page = h.unacked.slice(from, from + limit);
+    if (limit <= 32) child.stdout.write(JSON.stringify({ next_cursor: 'e1.' + (from + page.length), events: page.map((n, i) => ({ cursor: 'e1.' + (from + i + 1), type: 'delivery',
+      data: { delivery_id: 'dly_' + ulid(n), message: { message_id: 'msg_' + ulid(n), thread_id: THREAD, priority: 'hold', kind: 'message' } } })) }));
+    setImmediate(() => child.emit('close', limit <= 32 ? 0 : 1));
+    return child;
+  }) as unknown as typeof spawn;
+  const { f, s, wake } = shortage(t, { fetchAckWindow: undefined, spawnChild }); f.adapter.start(); await settle();
+  s.starts = () => false; await wake(1); await wake(2); s.starts = () => true; f.setSnapshot([unreadRow()]); await seconds(f, 20);
+  h.unacked = [...Array.from({ length: 70 }, (_, i) => 100 + i), 2]; h.reads.length = 0; // The hub no longer has the first one.
+  f.setSnapshot([admittedRow()]); await seconds(f, 16);
+  assert.deepEqual(s.sent, [2]); assert.equal(f.kv.claim('dly_' + ulid(1)), undefined); assert.equal(count(f, 'claude_delivery_ack_check_given_up'), 0);
+  assert.deepEqual(h.reads, [['acked', '200'], ['acked', '32'], ['32', '32'], ['64', '32']]);
+});
+
+test('after such a pause a failed ack read is tried once more before a wake goes out', async t => {
+  for (const acked of [true, false]) {
+    const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+    s.starts = () => false; h.unacked = [1]; await wake(); s.starts = () => true; s.tries.length = 0;
+    f.setSnapshot([unreadRow()]); await seconds(f, 25); h.fails = true; f.setSnapshot([admittedRow()]);
+    for (let i = 0; i < 20 && !count(f, 'claude_delivery_scope_failed'); i++) await seconds(f, 1);
+    assert.deepEqual(s.tries, []); assert.equal(f.kv.claim('dly_' + ulid(1))!.state, 'reserved');
+    h.fails = false; if (acked) h.unacked = []; await seconds(f, 1); assert.deepEqual(s.sent, acked ? [] : [1], 'a second later, also after a long outage');
+    assert.equal(count(f, 'claude_delivery_ack_check_given_up'), 0);
+  }
+});
+
+const givenUp = (f: Fixture) => f.log.entries.filter(e => e.msg === 'claude_delivery_ack_check_given_up').map(({ level, meta }) => ({ level, meta }));
+test('an ack read that keeps failing after a pause holds no wake for long', async t => {
+  for (const [fault, reason] of [['fails', 'failed'], ['hangs', 'too_slow']] as const) {
+    const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+    s.starts = () => false; h[fault] = true; await wake(5); await wake(3); s.starts = () => true; s.tries.length = 0;
+    f.setSnapshot([unreadRow()]); await seconds(f, 25); await wake(4); f.setSnapshot([admittedRow()]);
+    for (let i = 0; i < 20 && !count(f, 'claude_delivery_binding_recovered'); i++) await seconds(f, 1);
+    if (fault === 'hangs') { await seconds(f, 12); assert.deepEqual(s.tries, [], 'it has 15 s'); }
+    await seconds(f, 4); assert.deepEqual(s.sent, [5, 3, 4], fault);
+    assert.equal(count(f, 'claude_delivery_scope_failed'), fault === 'fails' ? 1 : 0, 'one more try after the first that fails');
+    assert.deepEqual(givenUp(f), [{ level: 'warn', meta: { scope: KEY, reason } }], 'told once, without a path or a message id');
+    const reads = h.reads; await wake(6); assert.deepEqual(s.sent, [5, 3, 4, 6], 'a new one waits for nothing'); assert.equal(h.reads, reads);
+    // The next pause is checked again, and has a limit of its own.
+    h[fault] = false; h.unacked = [8]; f.setSnapshot([unreadRow()]); await seconds(f, 11); await wake(7); await wake(8); f.setSnapshot([admittedRow()]); await seconds(f, 16);
+    assert.deepEqual(s.sent, [5, 3, 4, 6, 8], fault);
+    h[fault] = true; f.setSnapshot([unreadRow()]); await seconds(f, 11); await wake(9); f.setSnapshot([admittedRow()]); await seconds(f, 35);
+    assert.deepEqual(s.sent, [5, 3, 4, 6, 8, 9], fault); assert.equal(givenUp(f).length, 2);
+  }
+});
+
+test('an ack check that keeps answering is not given up, however long the helper cannot check its binding', async t => {
+  let acked = false, ready = false, tries = 0, broken = 0; const sent: string[] = [];
+  const { f, wake } = shortage(t, {
+    transport: async frame => { tries++; if (!ready) return { notStarted: true, reason: 'lock', unread: true }; sent.push(frame.messageId); return 0; },
+    fetchAckWindow: async () => { await new Promise<void>(resolve => { f.clock.timer(400, resolve); }); if (broken > 0) { broken--; return undefined; } return { deliveryIds: new Set(acked ? [] : ['dly_' + ulid(1)]), complete: true }; } });
+  f.adapter.start(); await settle(); await wake(1);
+  for (let i = 0; i < 3; i++) { await seconds(f, 1200); broken = 2; } // One check fails now and then, in both sizes.
+  await seconds(f, 300); assert.equal(broken, 0); assert.ok(count(f, 'claude_delivery_scope_failed') >= 3);
+  assert.ok(tries > 30, `${tries} tries`); assert.deepEqual(givenUp(f), []);
+  acked = ready = true; await seconds(f, 70); assert.deepEqual(sent, [], 'its message was acked meanwhile');
+});
+
+test('a binding that can be read only every other time still gets its wakes while the ack read fails', async t => {
+  let reads = -1; const { h, fetchAckWindow } = ackedHub();
+  const { f, s, wake } = shortage(t, { fetchAckWindow, fetchSnapshot: async () => ({ version: 1, bindings: [++reads % 2 ? unreadRow() : admittedRow()] }) as never });
+  f.adapter.start(); await settle(); h.fails = true; await wake(1); await seconds(f, 30);
+  assert.deepEqual(s.sent, [1]);
+});
+
+test('an ack log that is too long to read after a pause ends no wake', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  const older = (n: number) => Array.from({ length: n }, (_, i) => 100 + i);
+  // Read to its end, it shows that 1 is acked.
+  f.setSnapshot([unreadRow()]); await seconds(f, 11); await wake(1); await wake(2); h.unacked = [...older(990), 2]; f.setSnapshot([admittedRow()]);
+  for (let i = 0; i < 20 && !s.sent.length; i++) await seconds(f, 1);
+  assert.deepEqual(s.sent, [2]); assert.equal(h.reads, 5); assert.deepEqual(givenUp(f), []); await seconds(f, 70);
+  f.setSnapshot([unreadRow()]); await seconds(f, 11); for (let n = 3; n <= 40; n++) s.events.push(deliveryEvent('e1.' + n, n));
+  const reads = h.reads; h.unacked = [3, ...older(1000), 40]; f.setSnapshot([admittedRow()]);
+  for (let i = 0; i < 20 && s.sent.length < 39; i++) await seconds(f, 1);
+  assert.deepEqual(s.sent, [2, ...Array.from({ length: 38 }, (_, i) => i + 3)]);
+  assert.equal(h.reads - reads, 5, 'and it is not read again for the next page'); assert.deepEqual(givenUp(f).map(e => e.meta), [{ scope: KEY, reason: 'too_long' }]);
+});
+
+test('a restart while the ack read fails begins at the head, without that read', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  s.starts = () => false; h.fails = true; await wake(1); s.starts = () => true; s.tries.length = 0; f.setSnapshot([unreadRow()]); await seconds(f, 25);
+  f.setSnapshot([admittedRow()]); for (let i = 0; i < 20 && !count(f, 'claude_delivery_scope_failed'); i++) await seconds(f, 1);
+  await f.adapter.stop(); s.events.length = 0; f.adapter.start(); await settle();
+  assert.equal(f.kv.claim('dly_' + ulid(1))!.dispositionReason, 'fenced_scope_not_admitted');
+  const reads = h.reads; await wake(2); assert.deepEqual(s.sent, [2]); assert.equal(h.reads - reads, 0); assert.deepEqual(givenUp(f), []);
+});
+
+test('messages of a long pause are checked page by page, and only until all are staged', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  f.setSnapshot([unreadRow()]); await seconds(f, 10); for (let n = 1; n <= 40; n++) s.events.push(deliveryEvent('e1.' + n, n));
+  h.unacked = [7, 39]; f.setSnapshot([admittedRow()]); await seconds(f, 25); assert.deepEqual(s.sent, [7, 39]);
+  h.fails = true; await wake(41); assert.deepEqual(s.sent, [7, 39, 41]);
+});
+
+test('a snapshot that fails as a whole is no such pause', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  s.starts = () => false; h.fails = true; await wake(); await wake(); s.starts = () => true;
+  f.setSnapshotUnavailable(); await seconds(f, 20); f.setSnapshot([admittedRow()]); await wake(); await seconds(f, 16);
+  assert.deepEqual(s.sent, [1, 2, 3]); assert.equal(count(f, 'claude_delivery_scope_baselined'), 1); assert.equal(count(f, 'claude_delivery_scope_failed'), 0);
+});
+
+test('a pause lasts until all that came in meanwhile is staged', async t => {
+  // The CLI gives at most 32 events for one read.
+  let events: ReturnType<typeof deliveryEvent>[] = [];
+  const { h, fetchAckWindow } = ackedHub(), { f, s } = shortage(t, { fetchAckWindow, fetchCandidates: async (_c, cursor) =>
+    cursor === 'head' ? { events: [], nextCursor: 'e1.0' } : { events: events.slice(Number(cursor!.slice(3))).slice(0, 32) } });
+  f.adapter.start(); await settle(); f.setSnapshot([unreadRow()]); await seconds(f, 11);
+  events = Array.from({ length: 80 }, (_, i) => deliveryEvent('e1.' + (i + 1), i + 1)); h.unacked = [7, 39, 40, 71];
+  f.setSnapshot([admittedRow()]); await seconds(f, 60); assert.deepEqual(s.sent, [7, 39, 40, 71]);
+});
+
+test('a pause does not end at an event that the adapter does not know', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  f.setSnapshot([unreadRow()]); await seconds(f, 11); await wake(1); h.unacked = [1];
+  s.events.push(deliveryEvent('e1.2', 2, { type: 'something_new' }), deliveryEvent('e1.3', 3)); f.setSnapshot([admittedRow()]); await seconds(f, 30); assert.deepEqual(s.sent, [1]);
+  s.events[1] = deliveryEvent('e1.2', 2); await seconds(f, 30); assert.deepEqual(s.sent, [1], 'both were acked');
+});
+
+test('a refused cursor ends a pause, but not while a claim from before still waits', async t => {
+  for (const waits of [false, true]) {
+    const { h, fetchAckWindow } = ackedHub(); let refused = false;
+    const { f, s, wake } = shortage(t, { fetchAckWindow, fetchCandidates: async (_c, cursor) => {
+      if (cursor === 'head') { refused = false; return { events: [], nextCursor: 'e1.' + s.events.length }; }
+      return refused ? { events: [], cursorRejected: true } : { events: s.events.slice(Number(cursor!.slice(3))) };
+    } });
+    f.adapter.start(); await settle(); s.starts = () => !waits; h.unacked = [1];
+    if (waits) { await wake(1); await seconds(f, 32); } else s.events.push(deliveryEvent('e1.1', 1));
+    f.setSnapshot([unreadRow()]); await seconds(f, 11); h.unacked = []; refused = true; f.setSnapshot([admittedRow()]);
+    for (let i = 0; i < 20 && count(f, 'claude_delivery_scope_baselined') < 2; i++) await seconds(f, 1);
+    assert.equal(count(f, 'claude_delivery_cursor_rejected'), 1); s.starts = () => true;
+    if (waits) { await seconds(f, 61); assert.deepEqual(s.sent, [], 'its message was acked'); continue; }
+    const reads = h.reads; h.fails = true; await wake(2); assert.deepEqual(s.sent, [2], 'at once'); assert.equal(h.reads, reads);
+  }
+});
+
+test('the only binding is looked at again soon while it cannot be read', async t => {
+  const at: number[] = []; let row = admittedRow() as unknown;
+  const { f } = shortage(t, { fetchSnapshot: async () => { at.push(f.clock.now()); return { version: 1, bindings: [row] } as never; } });
+  f.adapter.start(); await settle(); row = unreadRow(); await seconds(f, 26);
+  assert.deepEqual(at.slice(1).map(x => x - at[1]), [0, 1000, 3000, 7000, 15_000]); assert.equal(count(f, 'claude_delivery_reconcile_failed'), 0);
+});
+
+test('after such a pause a page of messages that is too long to read is read in smaller ones', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle();
+  s.starts = () => false; h.unacked = [...Array.from({ length: 70 }, (_, i) => 100 + i), 1]; h.most = 32; await wake(); s.starts = () => true;
+  f.setSnapshot([unreadRow()]); await seconds(f, 20); f.setSnapshot([admittedRow()]); await seconds(f, 16); assert.deepEqual(s.sent, [1]);
+});
+
+test('a send that could not check its binding is sent later, but not for a message acked meanwhile', unixChild, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-claude-unread-')), shut = join(dir, 'shut'); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = deliverStub(t, `if [ -e ${shut} ]; then echo 'vecnet: claude deliver: not checked (config): cannot read the config file' >&2; exit 5; fi; exit 0`);
+  const { h, fetchAckWindow } = ackedHub(), { f, wake } = shortage(t, { fetchAckWindow, transport: undefined, env: { HOME: dir, PATH: process.env.PATH, VECNET_BIN: bin } });
+  const claim = (n: number) => f.kv.claim('dly_' + ulid(n)), done = async (ok: () => boolean) => { for (let i = 0; i < 200 && !ok(); i++) await settle(10); assert.ok(ok()); };
+  f.adapter.start(); await settle(); writeFileSync(shut, ''); h.unacked = [1, 2];
+  await wake(); await done(() => count(f, 'claude_delivery_start_failed') === 1); await wake();
+  assert.deepEqual([claim(1)!.state, claim(2)!.state], ['reserved', 'reserved']);
+  assert.deepEqual(f.log.entries.find(e => e.msg === 'claude_delivery_start_failed')!.meta, { deliveryId: 'dly_' + ulid(1), scope: KEY, reason: 'config' });
+  h.unacked = [2]; rmSync(shut); await seconds(f, 1); await done(() => claim(2)?.state === 'released');
+  assert.equal(claim(2)!.disposition, 'attempted'); assert.notEqual(claim(1)?.disposition, 'attempted'); assert.equal(count(f, 'claude_delivery_disposition'), 1);
+});
+
+test('a binding that cannot be read does not stop another one', async t => {
+  const { f, wake, s } = shortage(t); f.adapter.start(); await settle();
+  f.setSnapshot([admittedRow(), { ...unreadRow(), binding_key: 'cd'.repeat(32) }]); await seconds(f, 30);
+  assert.equal(f.adapter.admitted().get(KEY), GEN); await wake(); assert.deepEqual(s.sent, [1], 'at once, without a delay');
+});
+
+test('a pause that ends with a refusal ends the claims as before', async t => {
+  const { h, fetchAckWindow } = ackedHub(), { f, s, wake } = shortage(t, { fetchAckWindow }); f.adapter.start(); await settle(); h.unacked = [1];
+  s.starts = () => false; await wake(); s.starts = () => true; s.tries.length = 0;
+  f.setSnapshot([unreadRow()]); await seconds(f, 20); f.setSnapshot([admittedRow({ admission: { live: true, policy: true, version_qualified: true, canary: true, witness: false } })]); await seconds(f, 11);
+  assert.deepEqual([f.kv.claim('dly_' + ulid(1))!.state, f.kv.claim('dly_' + ulid(1))!.dispositionReason], ['released', 'fenced_scope_not_admitted']);
+  assert.deepEqual(f.log.entries.find(e => e.msg === 'claude_delivery_binding_recovered')!.meta, { scope: KEY, admitted: false });
+  assert.equal(f.pool.recording.active(), 0); f.setSnapshot([admittedRow()]); await seconds(f, 20);
+  assert.deepEqual(s.tries, []); assert.equal(count(f, 'claude_delivery_scope_baselined'), 2);
+});
+
+test('a row that names something unread is not admitted, whatever else it says', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  f.setSnapshot([unreadRow('config', { witness: true })]); await seconds(f, 11); await wake(); await seconds(f, 11);
+  assert.deepEqual(s.tries, []); assert.equal(f.adapter.admitted().size, 0); assert.equal(count(f, 'claude_delivery_binding_unread'), 1);
+});
+
+test('only a CLI that names what it could not read keeps a binding, and only one that nothing refuses', async t => {
+  for (const [name, row] of [
+    ['an older CLI', admittedRow({ admission: { live: false, policy: true, version_qualified: true, canary: true, witness: true } })],
+    ['no word', unreadRow('')], ['no string', unreadRow(true)], ['a path', unreadRow('/bind/config.toml')],
+    ['opted out', unreadRow('config', { policy: false })], ['no canary', unreadRow('config', { canary: false })],
+    ['another recipient', { ...unreadRow(), scope: { ...admittedRow().scope, recipient: 'peer_B' } }],
+    ['state opted out', { ...unreadRow(), state: 'opted_out' }], ['state unsupported', { ...unreadRow(), state: 'unsupported' }],
+  ] as const) {
+    const { f, s, wake } = shortage(t); f.adapter.start(); await settle(); s.starts = () => false; await wake();
+    f.setSnapshot([row]); await seconds(f, 11); assert.equal(f.kv.claim('dly_' + ulid(1))!.dispositionReason, 'fenced_scope_not_admitted', name);
+    assert.equal(count(f, 'claude_delivery_binding_unread'), 0, name);
+  }
+});
+
+test('a daemon that starts while the binding cannot be read begins at the head afterwards', async t => {
+  const { f, s, wake } = shortage(t); f.kv.kv.set('claude-claims:claim:dly_seeded', JSON.stringify(seededClaim({})));
+  f.setSnapshot([unreadRow()]); f.adapter.start(); await settle(); await seconds(f, 10);
+  assert.equal(f.kv.claim('dly_seeded')!.state, 'reserved'); assert.equal(f.pool.recording.requests.length, 0, 'no watch is opened');
+  f.setSnapshot([admittedRow()]); await seconds(f, 11); assert.equal(f.kv.claim('dly_seeded')!.dispositionReason, 'fenced_scope_not_admitted');
+  assert.equal(count(f, 'claude_delivery_scope_baselined'), 1); await wake(); assert.deepEqual(s.sent, [1], 'and needs no ack read');
 });
 
 // Phase 2 task 5: the host's scoped children run against the binding's own

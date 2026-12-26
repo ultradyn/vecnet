@@ -49,7 +49,28 @@ type hookState struct {
 	// written before this field, means not proved.
 	BacklogClear     bool      `json:"backlog_clear,omitempty"`
 	LastPostToolPoll time.Time `json:"last_post_tool_poll,omitzero"`
-	hookBinding      `json:"-"`
+	// PollStalls counts the hook runs in a row that used up their time. It sets
+	// how long tool hooks leave the hub alone (hookPause).
+	PollStalls int `json:"poll_stalls,omitempty"`
+	// PollShort says that the last hook run had no time to read to the end of the
+	// log, so the next one asks for a whole page at once.
+	PollShort hookMark `json:"poll_short,omitempty"`
+	// PollSmall says that a run's time was up before it had one event of such a page:
+	// the page was too much for it, or the hub did not answer. The runs then ask for a
+	// small one first, whatever PollShort says. AppSmall says it for the claims of the
+	// Codex app-server, which read from cursors of their own.
+	PollSmall   hookMark `json:"poll_small,omitempty"`
+	AppSmall    hookMark `json:"app_small,omitempty"`
+	hookBinding `json:"-"`
+}
+
+// hookMark is a hint. A value of another type counts as not set: it must not cost
+// the state its cursors and shown ids.
+type hookMark bool
+
+func (m *hookMark) UnmarshalJSON(raw []byte) error {
+	*m = string(raw) == "true"
+	return nil
 }
 
 // bindingPath is the binding file beside a state file: <key>+session.json.
@@ -281,7 +302,7 @@ func (f stateFile) updateBy(ctx context.Context, fn func(*hookState) error, stri
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls", "poll_short", "poll_small", "app_small"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -399,6 +420,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
 		s.BacklogClear = false
+		s.PollStalls, s.PollShort, s.PollSmall, s.AppSmall = 0, false, false, false
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {

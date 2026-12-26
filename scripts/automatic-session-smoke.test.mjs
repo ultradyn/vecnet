@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { parseManagedUnit, fixtureSystemctl, stopFixtureDaemonHelpers } from './automatic-session-smoke.mjs';
+import { liveProcess, parseManagedUnit, fixtureSystemctl, stopFixtureDaemonHelpers } from './automatic-session-smoke.mjs';
 
 const unit = (home, entry) => `# vecnet managed standalone delivery v1
 [Service]
@@ -164,6 +164,12 @@ test('profile adapter rejects foreign HOME, config, binary, entry and executable
  }
  await assert.rejects(f.manager(['--user','restart','vecnet-launcher-p-ffffffffffffffff.service']),/missing|ENOENT/);
  await assert.rejects(f.manager(['--user','restart','foreign.service']),/foreign/);
+});
+
+test('a process that has ended is not alive, also while it is being reaped', () => {
+ const line = state => `4711 (a ) b) ${state} 1 4711 4711 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 0 0`;
+ for (const state of ['R','S','D','T']) assert.deepEqual(liveProcess(line(state)),{group:4711,start:'987654'},state);
+ for (const state of ['Z','X']) assert.equal(liveProcess(line(state)),null,state);
 });
 
 test('profile adapter executes and restarts the generated command, then proves exact PID teardown', async t => {

@@ -896,7 +896,7 @@ export function mount(root, ctx) {
     const to = comp.querySelector('.to'), target = all.find(m => m.message_id === S.replyTo);
     to.hidden = !target;
     if (target) to.firstElementChild.textContent = clean('↳ replying to ' + nameOf(target.sender) + ': ' + excerpt(target).slice(0, 60));
-    comp.querySelector('textarea').placeholder = 'Message ' + (participants ? participants.filter(p => p !== me).map(nameOf).join(', ') : 'this thread');
+    comp.querySelector('textarea').placeholder = clean('Message ' + (participants ? participants.filter(p => p !== me).map(nameOf).join(', ') : 'this thread'));
     syncPriority();
     gate();
     const at = openAt && (list.querySelector('.newdiv') || document.getElementById('m-' + openAt));

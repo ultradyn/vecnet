@@ -328,8 +328,20 @@ func TestMain(m *testing.M) {
 		// A Node that a test started asks its VECNET_BIN about a file.
 		os.Exit(RunContext(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 	}
+	home, err := isolateCLITests()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hide the real clients and settings: %v\n", err)
+		os.RemoveAll(home)
+		os.Exit(1)
+	}
 	code := m.Run()
-	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir} {
+	if home != "" { // Not in a copy that a test starts, in a directory of its choice.
+		if err := strayHooks("."); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir, home} {
 		if dir == "" {
 			continue
 		}

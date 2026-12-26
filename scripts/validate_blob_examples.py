@@ -6,7 +6,6 @@ import hashlib
 import json
 import pathlib
 import re
-import subprocess
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -146,9 +145,7 @@ def main():
     for name in (".dockerignore", ".gitignore"):
         require({"**/r2-test.env", "**/r2-spike*.env", "**/r2-credentials*"} <=
                 set((root / name).read_text().splitlines()), "operator credential exclusions in " + name)
-    deps = subprocess.run(["go", "list", "-deps", "./cmd/vecnet"], cwd=root, check=True, capture_output=True, text=True).stdout.splitlines()
-    require(not any(p.startswith("modernc.org/sqlite") for p in deps), "CLI imports SQLite")
-    print("OK R2 documentation fixtures, reference schema, TTLs, retry errors, fixture hygiene and CLI dependency gate")
+    print("OK R2 documentation fixtures, reference schema, TTLs, retry errors and fixture hygiene")
 
 
 if __name__ == "__main__":

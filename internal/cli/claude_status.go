@@ -290,7 +290,11 @@ func (a *app) readClaudeStatus(ctx context.Context, scope claudeScope) (claudeSt
 	}
 
 	doc, err := a.readClaudeStatusSidecar()
-	if err != nil {
+	var file *os.PathError
+	if errors.As(err, &file) && !errors.Is(err, os.ErrNotExist) {
+		result.Reason, result.Generation = "cannot read the claude host status: "+file.Err.Error(), ""
+		return result, nil
+	} else if err != nil {
 		result.Reason = "no live claude host status is available"
 		return result, nil
 	}
@@ -301,16 +305,27 @@ func (a *app) readClaudeStatus(ctx context.Context, scope claudeScope) (claudeSt
 	key := claudeBindingKey(scope)
 	reason, native := "", false
 	stale := time.Now().UTC().Sub(doc.UpdatedAt)
+	boot, host := claudeBootID(), claudeProcessIs(doc.HostPID, doc.HostStart)
 	switch {
-	case claudeBootID() == "" || doc.BootID != claudeBootID():
+	case boot == "":
+		reason = "cannot read this host's boot id, so the claude host status is not checked"
+	case doc.BootID != boot:
 		reason = "claude host status reports another boot"
-	case !claudeHostLive(doc.HostPID, doc.HostStart):
+	case claudeUnreadWhat(host) != "":
+		reason = "cannot read the claude host process"
+	case host != nil:
 		reason = "claude host process is not live"
 	case stale > claudeStatusFreshFor || stale < -claudeStatusFreshFor:
 		reason = "claude host status is stale"
-	case !claudeSingletonHeld(lock):
-		reason = "no active delivery host lease"
 	default:
+		// Only now: the probe holds a free lock for a moment, which a host that starts would find taken.
+		if held, known := claudeSingletonHeld(lock); !known {
+			reason = "cannot check the delivery host lease"
+			break
+		} else if !held {
+			reason = "no active delivery host lease"
+			break
+		}
 		found := false
 		for _, b := range doc.Bindings {
 			if b.BindingKey != key {
@@ -318,7 +333,7 @@ func (a *app) readClaudeStatus(ctx context.Context, scope claudeScope) (claudeSt
 			}
 			found = true
 			if b.State != "registered" {
-				reason = "the registered claude root is not live: " + b.Reason
+				reason = "the registered claude root is " + b.State + ": " + b.Reason
 			} else if result.Generation == "" {
 				reason = "no claude registration is stored for this recipient"
 			} else if b.Generation != result.Generation {
@@ -406,12 +421,20 @@ func (a *app) cmdClaudeRuntimeSnapshot() error {
 	}
 	snapshot := claudeRuntimeSnapshot{Version: 1, Bindings: make([]claudeSnapshotBinding, 0, len(rows.Bindings))}
 	for _, b := range rows.Bindings {
-		state, reason := claudeBindingPassiveState(b, rows.OptOuts, settings.Disabled)
+		state, blocked := claudeBindingPassiveState(b, rows.OptOuts, settings.Disabled)
+		reason := ""
+		if blocked != nil {
+			reason = blocked.Error()
+		}
 		admission := claudeAdmissionEvidence(b, rows.OptOuts, rows.Canary, settings.Disabled)
 		// The witness re-proves the stored scope against the config at its
 		// own stored path, not this child's VECNET_CONFIG: the host runs the
 		// scope's children against exactly that file.
-		admission.Witness = a.claudeScopeWitnessAt(b.claudeScope) == nil
+		witness := a.claudeScopeWitnessAt(b.claudeScope)
+		admission.Witness = witness == nil
+		if admission.Policy && admission.Canary {
+			admission.Unread = claudeUnreadWhat(claudeVerdict(admission.notLive, blocked, witness))
+		}
 		snapshot.Bindings = append(snapshot.Bindings, claudeSnapshotBinding{
 			BindingKey: claudeBindingKey(b.claudeScope), Generation: b.Generation, State: state, Reason: reason,
 			Admission: admission,
@@ -432,6 +455,10 @@ func (a *app) cmdClaudeRuntimeSnapshot() error {
 // canary record. witness (phase 2 task 5) is true only while the config at
 // the binding's stored path still names this exact scope: profile, hub,
 // pinned identity and caller witness. No paths.
+//
+// unread is there only when nothing that was read refuses the binding, but
+// something that decides it could not be read. It names that. The state or the
+// flag that depends on it still refuses, for a host that does not know the field.
 type claudeSnapshotAdmission struct {
 	Live             bool   `json:"live"`
 	Policy           bool   `json:"policy"`
@@ -439,6 +466,8 @@ type claudeSnapshotAdmission struct {
 	BuildCheck       string `json:"build_check"`
 	Canary           bool   `json:"canary"`
 	Witness          bool   `json:"witness"`
+	Unread           string `json:"unread,omitempty"`
+	notLive          error  // Why Live is false.
 }
 
 // claudeSnapshotScope carries only the coordinates the shared host needs to
@@ -473,12 +502,9 @@ func claudeAdmissionEvidence(b claudeBinding, optOuts, canary []claudeScope, glo
 	policy := !globalDisable && !slices.ContainsFunc(optOuts, func(s claudeScope) bool {
 		return claudeSameRecipient(s, b.claudeScope)
 	})
-	live := false
-	if boot := claudeBootID(); boot != "" && b.BootID == boot && claudeHostLive(b.PID, b.ProcessStart) {
-		live = claudeProcUser(b.PID, b.UID) == nil
-	}
+	notLive := claudeRootLive(b.claudeRoot)
 	return claudeSnapshotAdmission{
-		Live: live, Policy: policy, VersionQualified: true, BuildCheck: claudeBuildCheckDisabled,
+		Live: notLive == nil, notLive: notLive, Policy: policy, VersionQualified: true, BuildCheck: claudeBuildCheckDisabled,
 		Canary: claudeCanaryAdmits(canary, b.claudeScope),
 	}
 }
@@ -486,22 +512,23 @@ func claudeAdmissionEvidence(b claudeBinding, optOuts, canary []claudeScope, glo
 // claudeBindingPassiveState classifies one stored row for the snapshot:
 // registered only on platform-verified live evidence, opted_out behind a
 // durable disable, unsupported on an unqualified platform, blocked otherwise.
-func claudeBindingPassiveState(b claudeBinding, optOuts []claudeScope, globalDisable bool) (string, string) {
+// The error is why it is not registered.
+func claudeBindingPassiveState(b claudeBinding, optOuts []claudeScope, globalDisable bool) (string, error) {
 	if globalDisable {
-		return "opted_out", errClaudeDisabledGlobal.Error()
+		return "opted_out", errClaudeDisabledGlobal
 	}
 	for _, s := range optOuts {
 		if claudeSameRecipient(s, b.claudeScope) {
-			return "opted_out", errClaudeOptOut.Error()
+			return "opted_out", errClaudeOptOut
 		}
 	}
 	if err := validateClaudeRoot(b.claudeRoot); err != nil {
 		if errors.Is(err, errClaudeUnsupported) {
-			return "unsupported", err.Error()
+			return "unsupported", err
 		}
-		return "blocked", err.Error()
+		return "blocked", err
 	}
-	return "registered", ""
+	return "registered", nil
 }
 
 func (a *app) cmdClaudeStatus(args []string) error {
@@ -516,13 +543,16 @@ func (a *app) cmdClaudeStatus(args []string) error {
 	if profile == "" {
 		return usageErr("claude status requires the addressed profile: --net PROFILE")
 	}
-	scope, err := a.claudeScopeForProfileAllowLegacy(profile)
+	scope, unpinned, err := a.claudeScopeAndPin(profile)
 	if err != nil {
 		return err
 	}
 	result, err := a.readClaudeStatus(a.ctx, scope)
 	if err != nil {
 		return err
+	}
+	if claudeUnreadWhat(unpinned) != "" && result.Reason == errClaudeHubUnpinned.Error() {
+		result.Reason = unpinned.Error() + "; claims and a canary record under the saved key are not shown"
 	}
 	if a.json {
 		return a.emitValue(result)

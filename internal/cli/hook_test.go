@@ -1021,11 +1021,15 @@ func TestHookProcess(t *testing.T) {
 		return
 	}
 	hookBudgetFromParent()
-	os.Exit(RunContext(context.Background(), []string{"hook", "--event", "user-prompt"}, strings.NewReader(""), os.Stdout, os.Stderr, os.Getenv))
+	os.Exit(RunContext(context.Background(), append([]string{"hook"}, strings.Split(os.Getenv("HH_T02_HOOK_ARGS"), "\n")...), strings.NewReader(""), os.Stdout, os.Stderr, os.Getenv))
 }
 
-func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
+// hookProcess is one hook run with args, or for a prompt without any.
+func hookProcess(t *testing.T, env map[string]string, args ...string) *exec.Cmd {
 	t.Helper()
+	if len(args) == 0 {
+		args = []string{"--event", "user-prompt"}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookBudget+hookChildStart)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookProcess$")
@@ -1038,7 +1042,7 @@ func hookProcess(t *testing.T, env map[string]string) *exec.Cmd {
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
-	cmd.Env = append(cmd.Env, "HH_T02_HOOK_CHILD=1", hookBudgetEnv+"="+hookBudget.String(), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Env = append(cmd.Env, "HH_T02_HOOK_CHILD=1", "HH_T02_HOOK_ARGS="+strings.Join(args, "\n"), hookBudgetEnv+"="+hookBudget.String(), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	for key, value := range env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
