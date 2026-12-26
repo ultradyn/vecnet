@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { KeyValue } from '../src/backend.ts';
@@ -990,6 +991,27 @@ test('no wake goes out for a message that was acked while its binding could not 
     // The pause is over: the next wake needs no such read.
     const reads = h.reads; h.fails = true; await wake(5); assert.deepEqual(s.sent, [2, 4, 5]); assert.equal(h.reads, reads);
   }
+});
+
+test('that check pages through the real inbox command, in small pages when a large one fails', async t => {
+  const h = { unacked: [] as number[], reads: [] as string[][] };
+  // Like `vecnet inbox`: from --since or the acked cursor on, --limit events at most. 200 of these messages are more than it may answer.
+  const spawnChild = ((_file: string, args: readonly string[]) => {
+    const argv = args.join(' '), since = /--since e1\.(\d+)/.exec(argv)?.[1], limit = Number(/--limit (\d+)/.exec(argv)![1]);
+    h.reads.push([since ?? 'acked', String(limit)]);
+    const child = Object.assign(new EventEmitter(), { pid: 1, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
+    const from = Number(since ?? 0), page = h.unacked.slice(from, from + limit);
+    if (limit <= 32) child.stdout.write(JSON.stringify({ next_cursor: 'e1.' + (from + page.length), events: page.map((n, i) => ({ cursor: 'e1.' + (from + i + 1), type: 'delivery',
+      data: { delivery_id: 'dly_' + ulid(n), message: { message_id: 'msg_' + ulid(n), thread_id: THREAD, priority: 'hold', kind: 'message' } } })) }));
+    setImmediate(() => child.emit('close', limit <= 32 ? 0 : 1));
+    return child;
+  }) as unknown as typeof spawn;
+  const { f, s, wake } = shortage(t, { fetchAckWindow: undefined, spawnChild }); f.adapter.start(); await settle();
+  s.starts = () => false; await wake(1); await wake(2); s.starts = () => true; f.setSnapshot([unreadRow()]); await seconds(f, 20);
+  h.unacked = [...Array.from({ length: 70 }, (_, i) => 100 + i), 2]; h.reads.length = 0; // The hub no longer has the first one.
+  f.setSnapshot([admittedRow()]); await seconds(f, 16);
+  assert.deepEqual(s.sent, [2]); assert.equal(f.kv.claim('dly_' + ulid(1)), undefined); assert.equal(count(f, 'claude_delivery_ack_check_given_up'), 0);
+  assert.deepEqual(h.reads, [['acked', '200'], ['acked', '32'], ['32', '32'], ['64', '32']]);
 });
 
 test('after such a pause a failed ack read is tried once more before a wake goes out', async t => {
