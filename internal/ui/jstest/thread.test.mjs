@@ -182,7 +182,7 @@ test('the budget banner speaks to the operator and shows before a refused send',
   const b = budgetBanner();
   assert.equal(b.kind, 'budget');
   assert.match(b.text, /0 messages left/);
-  assert.match(b.text, /you raise the budget/);
+  assert.match(b.text, /you raise the budget \(vecnet thread budget ID N\)/);
   assert.doesNotMatch(b.text, /the operator/);
   assert.equal(budgetOut({ budget_remaining: 0 }), true);
   assert.equal(budgetOut({ budget_remaining: 3 }), false);

@@ -24,12 +24,10 @@ export function timeAgo(value, now = Date.now()) {
 }
 
 export function buildInfoLine(info, now = Date.now()) {
-  const version = info?.version || 'dev';
-  const commit = info?.commit || 'unknown';
-  const rawDate = info?.commit_date || 'unknown';
-  const parsed = new Date(rawDate);
-  const date = Number.isFinite(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : 'unknown';
-  return `vecnet ${version} · ${commit} · ${date} · ${timeAgo(rawDate, now)}`;
+  const at = new Date(info?.commit_date ?? NaN);
+  const date = Number.isFinite(at.getTime()) ? [at.toISOString().slice(0, 10), timeAgo(at, now)] : [];
+  // A build from npm carries only its version.
+  return ['vecnet ' + (info?.version || 'dev'), info?.commit, ...date].filter(part => part && part !== 'unknown').join(' · ');
 }
 
 // Two builds can share a version, so the commit counts too.

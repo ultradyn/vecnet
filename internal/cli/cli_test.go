@@ -740,7 +740,7 @@ func TestEnrolTokenFromStdinOrEnv(t *testing.T) {
 // own --hub would then choose where the token goes (issue 42).
 func TestEnrolRejectsInviteBlock(t *testing.T) {
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		http.Error(w, "unexpected", http.StatusTeapot)
 	}))

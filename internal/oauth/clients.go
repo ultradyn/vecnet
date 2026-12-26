@@ -175,7 +175,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "registration is closed for now")
 		return
 	case err != nil:
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "internal")
+		writeOAuthFailure(w, r, err, "nothing was registered")
 		return
 	}
 	hosts := make([]string, 0, len(m.RedirectURIs))

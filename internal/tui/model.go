@@ -110,6 +110,9 @@ type Model struct {
 	Input string
 	// Help replaces the body with viewHelp.
 	Help bool
+	// The help's first line on show, its last possible one and the rows it had
+	// in the last frame.
+	helpTop, helpEnd, helpRows int
 
 	screens []Screen
 	// prefs is the read-only preferences view. It is not a numbered tab:
@@ -146,6 +149,13 @@ type Model struct {
 	tailCh    chan tea.Msg
 	accepting map[string]bool // delivery thread tags not yet covered by a paid ack
 	stopTail  context.CancelFunc
+	// heard is the newest delivery that an event announced. The inbox may list a
+	// later one, whose reaction the log does not have before its event. What came
+	// before the tail began, or was skipped by a reset, has no event: the first
+	// inbox asked for after that announces it, and so does opening a delivery
+	// from the inbox. gaps counts these, heardGaps is the last one so covered.
+	heard           string
+	gaps, heardGaps int
 }
 
 func newModel(ctx context.Context, o Options) *Model {
@@ -183,6 +193,7 @@ func newModel(ctx context.Context, o Options) *Model {
 		accepting:  map[string]bool{},
 		tailCh:     make(chan tea.Msg),
 		stopTail:   func() {},
+		gaps:       1,
 	}
 }
 

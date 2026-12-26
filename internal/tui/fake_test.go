@@ -141,7 +141,7 @@ func (f *fakeAPI) hold(name string) (release func()) {
 func (f *fakeAPI) Inbox(ctx context.Context, _ opapi.InboxQuery) (opapi.Inbox, error) {
 	return f.inbox, f.hit(ctx, "Inbox")
 }
-func (f *fakeAPI) ReadThread(ctx context.Context, _ string) (opapi.ReadResult, error) {
+func (f *fakeAPI) ReadThread(ctx context.Context, _ string, _ opapi.ReadThreadQuery) (opapi.ReadResult, error) {
 	return opapi.ReadResult{}, f.hit(ctx, "ReadThread")
 }
 func (f *fakeAPI) Threads(ctx context.Context, q opapi.ThreadQuery) (opapi.ThreadPage, error) {

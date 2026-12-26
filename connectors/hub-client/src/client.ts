@@ -77,7 +77,7 @@ export function createHubClient(opts: { baseUrl: string; credential: string; fet
     const timer = clock.timer(UPLOAD_DEADLINE_MS, () => deadline.abort());
     const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
     try {
-      const response = await fetcher(target, {method:'PUT',headers,body:Buffer.from(bytes),redirect:'error',signal:combined});
+      const response = await fetcher(target, {method:'PUT',headers,body:asBody(bytes),redirect:'error',signal:combined});
       if (!response.ok) {
         try { await response.body?.cancel(); } catch { /* The refusal is already safe. */ }
         throw new HubError(response.status,'blob_unavailable');
@@ -219,7 +219,7 @@ export function createHubClient(opts: { baseUrl: string; credential: string; fet
     async putBlob(bytes, mediaType, signal) {
       const found = await discover(signal);
       if (found.mode !== 'signed') {
-        try { return await request<BlobRef>('/v1/blobs','PUT',new Uint8Array(bytes),mediaType,signal,UPLOAD_DEADLINE_MS); }
+        try { return await request<BlobRef>('/v1/blobs','PUT',asBody(bytes),mediaType,signal,UPLOAD_DEADLINE_MS); }
         catch (err) {
           if (!(err instanceof HubError) || err.code !== 'direct_upload_required') throw err;
           const again = await discover(signal);
@@ -243,6 +243,10 @@ export function createHubClient(opts: { baseUrl: string; credential: string; fet
     },
   };
 }
+
+// fetch copies a body when it is called, and of a view only the bytes it shows.
+// A copy here would hold a long text once more until the upload has ended.
+const asBody = (bytes: Uint8Array) => bytes as Uint8Array<ArrayBuffer>;
 
 function transferMode(caps: BlobCapabilities): 'signed' | 'legacy' {
   const signed = caps.backend === 'r2' || caps.mcp_transfer_mode === 'signed_urls' || caps.upload_mode === 'direct' || caps.checksum_profile !== undefined;

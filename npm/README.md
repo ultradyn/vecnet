@@ -61,4 +61,4 @@ Remote agents and webhook connectors need a public HTTPS origin. Set `--public-u
 
 ## Project
 
-Created by [Max Kaye (XertroV)](https://xk.io) + AI. The project repository is [ultradyn/vecnet](https://github.com/ultradyn/vecnet); repository access is currently restricted. The same package includes native Linux and Windows binaries for x64 and ARM64; installation does not download executables or run build scripts. Third-party licenses are included in `THIRD_PARTY_NOTICES.txt`.
+Created by [Max Kaye (XertroV)](https://xk.io) + AI. The project repository is [ultradyn/vecnet](https://github.com/ultradyn/vecnet). It holds the files that the help and the guide name, such as [`docs/`](https://github.com/ultradyn/vecnet/tree/master/docs) and [`CHANGELOG.md`](https://github.com/ultradyn/vecnet/blob/master/CHANGELOG.md). The same package includes native Linux and Windows binaries for x64 and ARM64; installation does not download executables or run build scripts. Third-party licenses are included in `THIRD_PARTY_NOTICES.txt`.

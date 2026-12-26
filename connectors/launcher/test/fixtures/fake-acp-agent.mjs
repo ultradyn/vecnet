@@ -41,6 +41,7 @@ function reply(id) {
   const reason = scenario.startsWith('stop:') ? scenario.slice(5) : 'end_turn';
   finish(id, reason);
 }
+const say = text => update({ sessionUpdate: 'agent_message_chunk', messageId: 'streamed', content: { type: 'text', text } });
 function permission(id) {
   const request = ++permissionId; permissions.set(request, id);
   send({ id: request, method: 'session/request_permission', params: { sessionId,
@@ -66,6 +67,7 @@ lines.on('line', line => {
         // Schedule after the first response has completed, so only tracking
         // pending requests cannot accidentally make this regression pass.
         setTimeout(() => reusedPermission(prompt), 10);
+      } else if (scenario === 'stream-ask') { say('three '); say('four'); finish(prompt);
       } else if (m.result?.outcome?.outcome === 'selected' && m.result.outcome.optionId === 'yes') reply(prompt);
       else finish(prompt, 'cancelled');
     }
@@ -95,6 +97,7 @@ lines.on('line', line => {
       send({ id: request, method: 'session/request_permission', params: { sessionId: 'foreign' } });
       return;
     }
+    if (scenario === 'plan-mode') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' }); return; }
     if (scenario === 'mode-change') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'bypassPermissions' }); return; }
     if (scenario === 'unsupported-client') {
       const request = ++permissionId; clientChecks.set(request, m.id);
@@ -105,6 +108,17 @@ lines.on('line', line => {
       const keys = ['HOME', 'PATH', 'LANG', 'TMPDIR', 'SAFE_CONFIG', 'VECNET_CREDENTIAL', 'VECNET_URL', 'OPENAI_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'OTHER_SECRET', 'lower_password'];
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(Object.fromEntries(keys.map(k => [k, process.env[k] ?? null]))) } });
       finish(m.id); return;
+    }
+    if (scenario.startsWith('stream-')) {
+      if (scenario === 'stream-wait') { say('Now '); say('waiting'); say(' for approval in the review queue'); finish(m.id); return; }
+      say('one '); say('two ');
+      if (scenario === 'stream-ask') permission(m.id);
+      if (scenario === 'stream-lost') process.stdout.write('not JSON\n');
+      if (scenario === 'stream-many') {
+        for (let i = 0; i < 300; i++) { say(i + ' '); update({ sessionUpdate: 'tool_call_update', toolCallId: 'busy', status: 'in_progress' }); }
+        finish(m.id);
+      }
+      return;
     }
     if (scenario.startsWith('interleave-')) {
       const ids = scenario.includes('same-id') ? { messageId: 'one-message' } : {};
@@ -123,7 +137,7 @@ lines.on('line', line => {
     if (m.id !== undefined) { error(m.id); return; }
     if (active !== undefined) {
       update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-cancel', status: 'failed' });
-      if (scenario !== 'permission' && scenario !== 'unknown-option') finish(active, 'cancelled');
+      if (scenario !== 'permission' && scenario !== 'unknown-option' && scenario !== 'stream-hold') finish(active, 'cancelled');
     }
   } else { error(m.id, -32601); }
 });

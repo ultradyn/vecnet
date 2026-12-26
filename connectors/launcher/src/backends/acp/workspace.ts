@@ -1,7 +1,7 @@
-import { mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname, basename } from 'node:path';
-import { userHome } from '../../backend.ts';
+import { cleanupGit, hasMount, removeWorktree, unsavedWork, userHome } from '../../backend.ts';
 import type { LaunchSpec, PluginContext, ResolvedProject } from '../../backend.ts';
 
 export const workspaceModes = ['worktree', 'project-root', 'temp'] as const;
@@ -19,7 +19,7 @@ export function workspaceRoot(configured?: string): string {
 export async function git(ctx: PluginContext, args: string[], signal?: AbortSignal): Promise<string> {
   const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
   if (r.code !== 0) throw new Error('acp_workspace_git_failed');
-  return r.stdout.trim();
+  return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
 }
 async function prospectiveCanonical(path: string): Promise<string> {
   try { return await realpath(path); }
@@ -30,7 +30,9 @@ async function prospectiveCanonical(path: string): Promise<string> {
     return join(await prospectiveCanonical(parent), basename(path));
   }
 }
-export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginContext, signal?: AbortSignal): Promise<Workspace> {
+const there = (path: string): Promise<boolean> => lstat(path).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT');
+/** intend() gets the worktree before Git makes it: a "worktree add" that fails can leave files, and cleanup needs to know them. */
+export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginContext, signal?: AbortSignal, intend?: (ws: Workspace) => void): Promise<Workspace> {
   const mode = spec.workspaceMode ?? 'worktree';
   if (!workspaceModes.includes(mode)) throw new Error('acp_workspace_mode_unsupported');
   if (!/^job_[A-Za-z0-9_]+$/.test(spec.jobId)) throw new Error('acp_invalid_job');
@@ -58,6 +60,39 @@ export async function allocate(spec: AcpLaunchSpec, root: string, ctx: PluginCon
   }
   const repo = await realpath(spec.project.repoRoot), branch = `launch/${spec.jobId}`;
   const base = await git(ctx, ['-C', repo, 'rev-parse', '--verify', '--end-of-options', `${spec.project.baseRef}^{commit}`], signal);
+  const ws: Workspace = { mode, path, repo, branch };
+  if (await there(path)) throw new Error('acp_workspace_exists'); // Cleanup may remove only what this launch makes.
+  intend?.(ws);
   await git(ctx, ['-C', repo, 'worktree', 'add', '-b', branch, '--', path, base], signal);
-  return { mode, path, repo, branch };
+  return ws;
+}
+/** Removes the workspace of a job whose process is known to be gone. Never forces: whatever cannot be proved clean stays.
+ * begun: Git was asked before to remove it, so changes can be the rest of that. begin() saves this first, for a launcher that ends meanwhile. */
+export async function reclaim(ws: Workspace, jobId: string, root: string, ctx: PluginContext, begun: boolean, begin: () => void): Promise<{ removed: boolean; reason?: string; path?: string }> {
+  // A mount is named also then: a person who deletes what a failed removal left would empty it.
+  const kept = (reason: string) => begun && reason !== 'mounted_directory' ? { removed: false, reason: 'removal_failed', path: ws.path } : { removed: false, reason };
+  if (ws.mode === 'project-root') return kept('project_root_retained');
+  let real: string;
+  try {
+    if (await hasMount(ws.path)) return kept('mounted_directory');
+    real = await realpath(ws.path);
+  }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { removed: false, reason: 'missing_workspace_metadata' } : kept('workspace_unverifiable'); }
+  if (ws.path !== join(root, jobId) || real !== ws.path) return kept('workspace_mismatch');
+  if (ws.mode === 'temp') {
+    // Not a repository, so nothing tells an agent's output from leftovers: only an empty directory goes.
+    try { await rmdir(ws.path); return { removed: true }; }
+    catch (error) { return ['ENOTEMPTY', 'EEXIST'].includes(String((error as NodeJS.ErrnoException).code)) ? { removed: false, reason: 'temp_workspace_not_empty', path: ws.path } : kept('workspace_unverifiable'); }
+  }
+  const { repo, branch } = ws;
+  if (!repo || !branch) return kept('missing_workspace_metadata');
+  try {
+    if (await cleanupGit(ctx, ws.path)(['branch', '--show-current']) !== branch) return kept('branch_mismatch');
+    await cleanupGit(ctx, repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]);
+    const unsaved = await unsavedWork(ctx, ws.path);
+    if (unsaved) return kept(unsaved);
+    begin(); begun = true;
+    await removeWorktree(ctx, repo, ws.path);
+    return { removed: true };
+  } catch { return kept('workspace_unverifiable'); }
 }

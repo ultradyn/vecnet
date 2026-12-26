@@ -237,6 +237,9 @@ func identityAway(err error) bool {
 	return errors.As(err, &re) && (re.Reason == "hub identity unavailable" || re.Reason == "hub did not serve an identity")
 }
 
+// hubIdentityLimit bounds one identity request. Tests replace it.
+var hubIdentityLimit = 2 * time.Second
+
 // verifyHub uses only public identity data. No redirects or bearer credentials
 // can escape to a candidate destination. An empty pin performs first-use proof.
 func verifyHub(ctx context.Context, rawURL, pin string, allowInsecure bool) (doc envelope.HubIdentity, rotated bool, err error) {
@@ -266,7 +269,7 @@ func verifyHubAt(ctx context.Context, rawURL, pin string, allowInsecure, matchUR
 	if err != nil {
 		return refuse("cannot create identity request")
 	}
-	hc := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	hc := &http.Client{Timeout: hubIdentityLimit, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return refuse("hub identity unavailable")

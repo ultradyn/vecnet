@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import type { Log } from '../../../hub-client/src/ports.ts';
 import { redactingLog } from '../redact.ts';
 import { connectControlProxy } from '../backends/codex-app-server/control-proxy.ts';
+import { messageLimit, oversizedReply } from '../backends/codex-app-server/rpc.ts';
 import { connectUnixWebSocket } from './ws.ts';
 import { socketPathFor, verifySocket, parseServerVersion, codexVersionCompatibility } from './discover.ts';
 import { CODEX_OPT_OUT_NOTIFICATIONS } from './protocol.ts';
@@ -26,8 +27,6 @@ export class CodexRpcError extends Error {
 const allowed: ReadonlySet<string> = new Set<AllowedMethod>([
   'initialize', 'thread/read', 'thread/turns/list', 'thread/resume', 'thread/unsubscribe', 'turn/start', 'turn/steer',
 ]);
-// One real turn exceeded 27 MB, and receipt recovery must read whole turns.
-const messageLimit = 64 * 1024 * 1024;
 type Pending = { resolve(value: unknown): void; reject(error: CodexRpcError): void; timer: ReturnType<typeof setTimeout> };
 
 export async function openCodexRpc(o: { codexHome: string; euid: number; log: Log; timeoutMs: number; env?: NodeJS.ProcessEnv; maxMessageBytes?: number }): Promise<CodexRpc> {
@@ -36,11 +35,9 @@ export async function openCodexRpc(o: { codexHome: string; euid: number; log: Lo
   const pending = new Map<number, Pending>();
   let nextId = 0, ended: string | undefined;
   const limits = { maxMessageBytes: o.maxMessageBytes ?? messageLimit, timeoutMs: o.timeoutMs,
-    // Codex writes a result's id first, so an oversized one fails only its own
-    // request. Anything else may be a receipt: close, so that recovery runs.
     skipOversized(start: string) {
-      const id = Number(/^\{"id":(\d+),"result":/.exec(start)?.[1] ?? NaN);
-      if (!(id <= nextId)) return false;
+      const id = oversizedReply(start, nextId);
+      if (id === undefined) return false;
       const p = pending.get(id);
       if (p) { pending.delete(id); clearTimeout(p.timer); p.reject(new CodexRpcError(-1, 'response_too_large', true)); }
       return true;

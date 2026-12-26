@@ -274,6 +274,14 @@ test('a token pattern does not swallow the start of the secret behind it',()=>{
     assert.ok(!redactArguments(['curl','-H',s]).argv.join(' ').includes('S3CRET'),s);
   }
   assert.equal(redactText('whsec_ Bearer x').text,'whsec_ Bearer [redacted]');
+  // Backslashes between the word Bearer and the blank do not free the value.
+  for (const front of ['whsec_auth=','vat_abc','crsr_']) for (const gap of ['\\ ','\\  ','\\\\ ','\\\\\\ ']) {
+    const command=`curl -H ${front}Bearer${gap}S3CRET https://h.example`,r=redactCommandText(command);
+    assert.equal(r.text,`curl -H [redacted]Bearer${gap}[redacted] https://h.example`);assert.equal(r.unsure,true);
+    assert.equal(redactShownText(command).text,r.text);
+  }
+  // A word that is no token stays as it is.
+  for (const s of ['mytokenBearer\\x','whsecBearer\\value','the vat\\ rate','ls whsec\\_a']) for (const text of [redactCommandText(s).text,redactShownText(s).text]) assert.equal(text,s);
   // The end of a token that only looks like the start of another secret is hidden.
   for (const s of ['vat_abchttp','whsec_abcBearer','vat_abchttps, x']) for (const text of [redactText(s).text,redactCommandText(`run ${s}/x`).text]) assert.ok(!/http|bearer/i.test(text) || s==='whsec_abcBearer',text);
 });

@@ -599,9 +599,9 @@ export function mount(root, ctx) {
   const ui = { cancel: null, sig: '', said: 0, seenSaved: null, flash: null, backFk: '', noteSig: null, parked: '', closing: false };
   const focusFor = { key: '' };
   root.classList.add('st-col');
-  root.replaceChildren(page, live);
+  root.replaceChildren(page);
   page.append(notesEl);
-  document.body.append(dialog);
+  document.body.append(dialog, live);
   const usable = k => { const n = k ? page.querySelector(`[data-fk="${CSS.escape(k)}"]`) : null; return n && !n.disabled ? n : null; };
   // fallbackFor: where focus goes when the focused control is gone or
   // disabled after a render (drawer closed, link reverted, Apply done).
@@ -734,6 +734,7 @@ export function mount(root, ctx) {
     if (ctx.setLeaveGuard) ctx.setLeaveGuard(null);
     if (dialog.open) dialog.close();
     dialog.remove();
+    live.remove();
     root.classList.remove('st-col', 'st-wide');
     delete document.body.dataset.stView;
     const count = document.getElementById('settings-count');

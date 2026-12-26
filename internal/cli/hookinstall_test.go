@@ -468,14 +468,23 @@ func TestHookInstallRefusesUnsafeProfile(t *testing.T) {
 // for the test, restoring the inherited values when it finishes. Git
 // discovery uses the process environment, not the CLI user's getenv, so an
 // inherited GIT_DIR/GIT_WORK_TREE would otherwise point git init and the
-// installer at another checkout.
+// installer at another checkout. GIT_CEILING_DIRECTORIES stays: it keeps a test
+// that forgets a directory of its own out of the checkout.
 func isolateGitEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} {
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} {
 		t.Setenv(key, "") // Restore the inherited value when the test finishes.
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The limit that keeps the tests out of their own checkout stays.
+func TestIsolateGitEnvKeepsTheCheckoutHidden(t *testing.T) {
+	isolateGitEnv(t)
+	if out, err := exec.Command("git", "rev-parse", "--show-toplevel").CombinedOutput(); err == nil {
+		t.Fatalf("git finds the checkout of the tests: %s", out)
 	}
 }
 

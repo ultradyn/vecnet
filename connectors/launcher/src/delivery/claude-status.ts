@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
-import { cliEnvironment, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import { CODEX_RELOAD_MS, codexAuthorityLocation } from '../codex/connector.ts';
 import type { HostedAdapter } from './host.ts';
@@ -274,6 +274,34 @@ export function createClaudeStatus(o: {
   };
 }
 
+/** The host's one source of snapshots. The delivery adapter decides admission
+ * from its snapshot, so it always takes a fresh one. The status publisher can
+ * use that one too: its sidecar counts for 30 s. */
+export interface ClaudeSnapshots {
+  fresh(): Promise<ClaudeSnapshot | undefined>;
+  /** The last fresh one if it is recent and good, or else a new one. */
+  recent(): Promise<ClaudeSnapshot | undefined>;
+}
+/** Longer than the adapter's interval of 10 s and one slow run. */
+const RECENT_MS = 12_000;
+export function createClaudeSnapshots(o: { clock: Pick<Clock, 'now'>; run: () => Promise<ClaudeSnapshot | undefined> }): ClaudeSnapshots {
+  let last: { at: number; snapshot: Promise<ClaudeSnapshot | undefined> } | undefined;
+  return {
+    fresh() {
+      last = { at: o.clock.now(), snapshot: o.run() };
+      return last.snapshot;
+    },
+    async recent() {
+      const age = last && o.clock.now() - last.at;
+      if (age !== undefined && age >= 0 && age < RECENT_MS) {
+        const snapshot = await last!.snapshot.catch(() => undefined);
+        if (validSnapshot(snapshot)) return snapshot;
+      }
+      return o.run();
+    },
+  };
+}
+
 /** The elected host's snapshot source: one bounded private CLI child. Neither
  * the command line nor any child output is ever logged. */
 export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise<ClaudeSnapshot | undefined> {
@@ -295,8 +323,10 @@ export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise
       resolve(value);
     };
     child.once('error', () => finish(undefined));
+    closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2 * MAX_BYTES) out += chunk; });
-    child.once('close', () => {
+    child.once('close', code => {
+      if (code !== 0) { finish(undefined); return; }
       try { finish(JSON.parse(out) as ClaudeSnapshot); }
       catch { finish(undefined); }
     });

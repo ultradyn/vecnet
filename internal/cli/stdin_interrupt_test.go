@@ -43,7 +43,7 @@ func TestInterruptWhileReadingStdin(t *testing.T) {
 	} {
 		t.Run(args[0], func(t *testing.T) {
 			var posts atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					posts.Add(1)
 				}

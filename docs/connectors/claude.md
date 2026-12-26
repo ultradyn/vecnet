@@ -225,6 +225,13 @@ What an admitted scope does:
   read, the watch and the ack-window read) runs with `VECNET_CONFIG` set to
   the binding's own config, never the daemon's default. A binding whose
   config path is missing or not absolute is never admitted.
+- **A watch that keeps ending** is started again after 1, 2, 4, 8, 15, 30 and
+  then every 60 seconds, while the host still reads the inbox every 10
+  seconds. The third failure in a row is logged once as
+  `claude_delivery_watch_failing`, with the exit code, and
+  `claude_delivery_watch_recovered` follows when the watch works again. To see
+  why it fails, run `vecnet --net P watch --json`, with `VECNET_CONFIG` set to
+  the binding's config file if that is not your default one.
 - **New arrivals only.** Every admission baselines at head. A scope's first
   admission, every re-admission after the canary or policy was withdrawn and
   returned (including a config-witness lapse), and the first admitted pass
@@ -275,7 +282,14 @@ window. Exit codes:
 | 2 | Flag parsing only. | as 4 |
 
 The host also treats a signal, a timeout or any unmapped code as `uncertain`
-(4), and a child that never spawned as a definite refusal (5). Older claims
+(4). If the child cannot be started, for example because the daemon is out of
+file descriptors, nothing was sent: the claim stays `reserved` and is tried
+again after 1, 2, 4, 8, 15, 30 and then every 60 seconds, and later claims wait
+behind it. If it still cannot be started an hour after it was reserved, and
+later ones wait, it becomes `expired` with the reason `never_started`; its
+message stays in the inbox. The third failure in a row is logged once as
+`claude_delivery_start_failing`, and `claude_delivery_start_recovered` follows
+when a send starts again. Older claims
 may still carry the earlier reason string `write_failed_or_partial`; it
 means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
 `attempting` claim is never resent automatically.
@@ -290,7 +304,9 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   The flag is inferred from absence, so it also covers a delivery the hub
   expired or purged unacked; it is not a confirmation the hub sent. A
   truncated or failed read marks nothing. Live (`reserved`/`attempting`)
-  claims are never marked.
+  claims are never marked, except that a `reserved` claim whose send cannot
+  be started becomes `expired` (`gone_before_start`) once its delivery is
+  absent.
 - **Retirement.** In the claim's own scope only, a marked claim in a settled
   state (`released`, `refused`, `held` or `expired`) is deleted, and only if
   its stored bytes are unchanged since the host read them, so an operator

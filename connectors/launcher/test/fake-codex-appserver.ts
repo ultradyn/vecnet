@@ -8,7 +8,7 @@ import type { Clock } from '../../hub-client/src/ports.ts';
 type Params = Record<string, unknown>;
 type ThreadInput = { id: string; status: unknown; activeTurnId?: string; approvalPolicy?: string; approvalsReviewer?: string; source?: string };
 type Item = { id: string; type: 'userMessage' | 'commandExecution'; clientId?: string; content: unknown };
-type Turn = { id: string; status: string; items: Item[]; error: null };
+type Turn = { id: string; status: string; items: Item[]; error: null | { message: string; codexErrorInfo?: unknown }; startedAt?: number; completedAt?: number };
 type Thread = ThreadInput & { turns: Turn[]; members: Set<number>; other: number; unload?: { cancel(): void } };
 type Peer = { id: number; socket: Socket; optOuts: string[]; send(value: unknown): void };
 export interface FakeCodex {
@@ -21,6 +21,14 @@ export interface FakeCodex {
   notifySubscribers(threadId: string, method: string, params: unknown): void;
   /** Update native state and history, emitting only the terminal notice. */
   completeTurnOnly(threadId: string, turnId: string, nextStatus: unknown): void;
+  /** End the running turn as Codex ends a failed one, with these notices in this
+   * order. `limits` is the account/rateLimits/updated that comes before a usage limit. */
+  failTurn(threadId: string, codexErrorInfo: unknown, limits?: unknown): void;
+  /** End the running turn as Codex ends one that a person stops, or, with an error, one
+   * that it stops itself after too many denials. */
+  interruptTurn(threadId: string, codexErrorInfo?: unknown): void;
+  /** Start a turn that another client asked for. */
+  personTurn(threadId: string): void;
   /** Capture the next read on the wire until explicitly released. */
   gateNextRead(): { entered: boolean; released: boolean; release(): void };
   serverRequest(threadId: string, method: string, params: unknown): number;
@@ -34,7 +42,7 @@ export interface FakeCodex {
   close(): Promise<void>;
   // Test controls described in the plan but omitted from its interface block.
   overrides: { threadId: string; params: unknown; conn: number }[];
-  addTurns(threadId: string, n: number): void;
+  addTurns(threadId: string, n: number, ended?: Partial<Turn>): void;
   /** Give the newest turn one command output of this size, or replace its last one. */
   setOutput(threadId: string, bytes: number): void;
   withholdNextItem(): void;
@@ -85,6 +93,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
     reservedTurnIds.add(id);
     return id;
   }
+  const startedAt = () => Math.floor(clock.now() / 1000); // Codex names whole seconds.
   function get(id: string): Thread {
     const t = threads.get(id); if (!t) throw new Error(`unknown fake thread: ${id}`); return t;
   }
@@ -190,7 +199,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
       let turn = t.turns.find(x => x.id === t.activeTurnId);
       const starting = typeOf(t.status) !== 'active' || !turn;
       if (typeOf(t.status) !== 'active' || !turn) {
-        turn = { id: nextTurnId(), items: [], status: 'inProgress', error: null };
+        turn = { id: nextTurnId(), items: [], status: 'inProgress', error: null, startedAt: startedAt() };
         t.turns.push(turn); t.activeTurnId = turn.id; status(t, { type: 'active', activeFlags: [] });
         subscribers(t.id, 'turn/started', { threadId: t.id, turn });
       }
@@ -269,7 +278,7 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
         Object.assign(t, input);
       }
       if (input.activeTurnId && !t.turns.some(x => x.id === input.activeTurnId)) {
-        t.turns.push({ id: input.activeTurnId, items: [], status: 'inProgress', error: null });
+        t.turns.push({ id: input.activeTurnId, items: [], status: 'inProgress', error: null, startedAt: startedAt() });
       }
       status(t, input.status);
     },
@@ -291,6 +300,28 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
       if (t.activeTurnId === turnId) t.activeTurnId = undefined;
       t.status = nextStatus; schedule(t);
       subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn } });
+    },
+    failTurn(threadId, codexErrorInfo, limits) {
+      const t = get(threadId), turn = t.turns.find(x => x.id === t.activeTurnId);
+      if (!turn) throw new Error('no fake turn to fail');
+      const error = { message: 'fake failure', codexErrorInfo };
+      if (limits !== undefined) subscribers(threadId, 'account/rateLimits/updated', { rateLimits: limits });
+      Object.assign(turn, { status: 'failed', error, completedAt: clock.now() / 1000 }); t.activeTurnId = undefined;
+      status(t, { type: 'systemError' });
+      subscribers(threadId, 'error', { threadId, turnId: turn.id, error, willRetry: false });
+      subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });
+    },
+    interruptTurn(threadId, codexErrorInfo) {
+      const t = get(threadId), turn = t.turns.find(x => x.id === t.activeTurnId);
+      if (!turn) throw new Error('no fake turn to interrupt');
+      Object.assign(turn, { status: 'interrupted', completedAt: clock.now() / 1000, ...(codexErrorInfo ? { error: { message: 'fake failure', codexErrorInfo } } : {}) }); t.activeTurnId = undefined;
+      status(t, { type: 'idle' }); subscribers(threadId, 'turn/completed', { threadId, turn: { ...turn, items: [] } });
+    },
+    personTurn(threadId) {
+      const t = get(threadId);
+      const turn: Turn = { id: nextTurnId(), status: 'inProgress', error: null, startedAt: startedAt(), items: [{ id: `item-${++itemId}`, type: 'userMessage', clientId: 'person', content: [] }] };
+      t.turns.push(turn); t.activeTurnId = turn.id; status(t, { type: 'active', activeFlags: [] });
+      subscribers(threadId, 'turn/started', { threadId, turn: { ...turn, items: [] } });
     },
     gateNextRead() {
       let answer: (() => void) | undefined;
@@ -315,9 +346,9 @@ export async function startFakeCodexAppServer(o: { dir: string; clock?: Clock; u
     attachOther(threadId) { const t = get(threadId); t.other++; schedule(t); },
     detachOther(threadId) { const t = get(threadId); t.other = Math.max(0, t.other - 1); schedule(t); },
     failNext(method, err) { failures.set(method, [...(failures.get(method) ?? []), err]); },
-    addTurns(threadId, n) {
+    addTurns(threadId, n, ended = {}) {
       const t = get(threadId);
-      for (let k = 0; k < n; k++) t.turns.push({ id: nextTurnId(), items: [], status: 'completed', error: null });
+      for (let k = 0; k < n; k++) t.turns.push({ id: nextTurnId(), items: [], status: 'completed', error: null, startedAt: startedAt(), ...ended });
     },
     setOutput(threadId, bytes) {
       const turn = get(threadId).turns.at(-1); if (!turn) throw new Error('fake output requires a turn');

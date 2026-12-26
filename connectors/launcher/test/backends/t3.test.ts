@@ -302,6 +302,18 @@ test('health degraded when a preset route fails checkRoute; models --json failur
   delete f.env.FAKE_T3_FAIL;await f.update(s => {s.models[0].stale=true;});assert.equal((await b.health()).ok,false);
 });
 
+test('health checks the routes of all presets at the same time, and reports them in the order of the presets',async t => {
+  const f=await fixture(t),good=f.config.presets.good,open=new Map<string,(ok:boolean) => void>();
+  f.config.presets={a:{...good,route:{base_url:'http://127.0.0.1:1001/v1'}},b:{...good,model:'absent'},c:{...good,route:{base_url:'http://127.0.0.1:1002/v1'}}};
+  f.ctx.checkRoute=route => new Promise((resolve,reject) => open.set(route.base_url.slice(17,21),ok => ok ? resolve({ok:false,models:[]}) : reject(new Error('failed'))));
+  const b=await f.backend(),answer=async () => {
+    while (open.size < 2) await new Promise(resolve => setTimeout(resolve,5));
+    open.get('1002')!(true); open.get('1001')!(false);
+  };
+  const [health]=await Promise.all([b.health(),answer()]);
+  assert.deepEqual(health.degraded,['preset a route unavailable','preset b unavailable','preset c route unavailable']);
+});
+
 test('reattach: settled or archived → none; server down → throws (not none)',async t => {
   const f=await fixture(t);const b=await f.backend(); const ref={backend:'t3',host:'test-host',id:'existing'};
   for (const key of ['settled','archived'] as const) {await f.update(s => {s.threads[0].thread.settled=false;s.threads[0].thread.archived=false;s.threads[0].thread[key]=true;});assert.deepEqual(await b.reattach(ref,f.hooks),{found:'none'});}

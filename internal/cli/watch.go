@@ -1770,6 +1770,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 	}
 	printed := false
 	printEvent := func() error {
+		if w.deferred != nil {
+			// Not at each retry, but once more here: the first attempt may have
+			// met a busy cache.
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
 		var line []byte
 		switch {
 		case w.a.json:
@@ -1799,6 +1804,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			queueAck() // this watch already successfully handled the delivery
 			return nil
 		}
+		// Before the line, as for a page: a reader can answer it at once, while the
+		// record of the line can take long to save.
+		if !cached && w.deferred == nil {
+			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
 		if w.sharedDisplay() && f.deliveryID != "" {
 			if err := w.displayShared(f.deliveryID, replay, printEvent); err != nil {
 				if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
@@ -1812,9 +1822,6 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 		}
 		if f.deliveryID != "" {
 			w.seen.add(f.deliveryID)
-		}
-		if !cached {
-			w.a.rememberEvents(w.ch, []envelope.Event{ev})
 		}
 		if w.once && printed && wakePriority(ev.Data) {
 			// The first printed wake delivery ends a one-shot waiter. One that

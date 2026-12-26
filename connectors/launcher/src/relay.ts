@@ -1,4 +1,4 @@
-import type { Attachment } from '../../hub-client/src/wire.ts';
+import type { Attachment, Delivery } from '../../hub-client/src/wire.ts';
 import type { JobRow } from './ledger.ts';
 
 export type RelayRole = 'requester' | 'operator' | 'relay_from';
@@ -9,6 +9,10 @@ export function relayDecision(sender: string, job: Pick<JobRow, 'requester' | 'i
   if (sender === job.requester) return { relay: true, role: 'requester' };
   if (job.input.relay_from?.includes(sender)) return { relay: true, role: 'relay_from' };
   return { relay: false, note: 'not_relayed' };
+}
+/** Whether the requester of a job cancels it with this message. */
+export function cancelsJob(m: Delivery['message'], job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>): boolean {
+  return m.kind === 'job_status' && m.job_status?.state === 'cancelled' && m.job_status.job_id === job.jobId && m.thread_id === job.threadId && m.sender === job.requester;
 }
 // Strip line separators, terminal controls and directional overrides from labels.
 const label = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');

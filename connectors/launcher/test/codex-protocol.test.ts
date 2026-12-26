@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildTurnStart, buildTurnSteer, buildThreadResume, buildThreadUnsubscribe,
-  buildTurnsPage, mapStatus, parseResumePolicy, CODEX_OPT_OUT_NOTIFICATIONS } from '../src/codex/protocol.ts';
+  buildTurnsPage, mapStatus, parseLimitReset, parseResumePolicy, parseTurnFailure, CODEX_OPT_OUT_NOTIFICATIONS } from '../src/codex/protocol.ts';
 
 beforeEach(async t => {
   if (!('after' in t)) throw new Error('expected a test context');
@@ -43,7 +43,7 @@ test('payload fields exist in the 0.166.0 schema subset', async () => {
   const d = await schema();
   assert.deepEqual(Object.keys(d).sort(), ['TurnStartParams', 'TurnSteerParams', 'AdditionalContextEntry', 'UserInput',
     'ThreadStatus', 'ThreadActiveFlag', 'ThreadResumeParams', 'ThreadResumeResponse', 'ThreadUnsubscribeParams',
-    'ThreadTurnsListParams', 'ThreadTurnsListResponse'].sort());
+    'ThreadTurnsListParams', 'ThreadTurnsListResponse', 'TurnError', 'CodexErrorInfo', 'RateLimitWindow'].sort());
   for (const [name, payload] of [['TurnStartParams', buildTurnStart(args)], ['TurnSteerParams', buildTurnSteer({ ...args, expectedTurnId: 'turn' })]] as const) {
     for (const key of Object.keys(payload)) assert.ok(Object.hasOwn(d[name].properties, key), `${name}.${key}`);
     for (const key of d[name].required) assert.ok(Object.hasOwn(payload, key));
@@ -64,7 +64,7 @@ test('mapStatus covers idle, active, active+waitingOnApproval, active+waitingOnU
     [{ type: 'active', activeFlags: ['waitingOnApproval'] }, 'waiting_approval'],
     [{ type: 'active', activeFlags: ['waitingOnUserInput'] }, 'waiting_input'],
     [{ type: 'active', activeFlags: ['waitingOnUserInput', 'waitingOnApproval'] }, 'waiting_approval'],
-    [{ type: 'notLoaded' }, 'not_loaded'], [{ type: 'systemError' }, 'unknown'],
+    [{ type: 'notLoaded' }, 'not_loaded'], [{ type: 'systemError' }, 'system_error'],
     [null, 'unknown'], [undefined, 'unknown'], [42, 'unknown'], ['idle', 'unknown'], [[], 'unknown'],
     [{}, 'unknown'], [{ type: 'active' }, 'unknown'], [{ type: 'active', activeFlags: 'waitingOnApproval' }, 'unknown'],
     [{ type: 'active', activeFlags: [null] }, 'unknown'],
@@ -149,4 +149,45 @@ test('notification opt-outs match the reviewed protocol list', () => {
   assert.deepEqual(CODEX_OPT_OUT_NOTIFICATIONS, ['item/agentMessage/delta', 'item/plan/delta', 'item/reasoning/textDelta',
     'item/reasoning/summaryTextDelta', 'item/commandExecution/outputDelta', 'item/fileChange/outputDelta',
     'hook/started', 'hook/completed', 'thread/tokenUsage/updated', 'turn/moderationMetadata']);
+});
+
+test('only error kinds known to be temporary allow another turn', async () => {
+  const d = await schema(), http = (kind: string, httpStatusCode?: unknown) => ({ [kind]: { httpStatusCode } });
+  const retry = (codexErrorInfo: unknown, status = 'failed') => parseTurnFailure({ id: 't', status, error: { message: 'usage limit, server overloaded, try again', codexErrorInfo } });
+  // Every kind of the 0.166.0 schema, and those that later versions added.
+  const strings: string[] = d.CodexErrorInfo.anyOf[0].enum;
+  const objects: string[] = d.CodexErrorInfo.anyOf.flatMap((v: any) => Object.keys(v.properties ?? {}));
+  assert.deepEqual(objects.sort(), ['activeTurnNotSteerable', 'httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts']);
+  for (const kind of [...strings, 'inferenceHookDenied', 'bioPolicy', 'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded', 'gatewaySpendLimitExceeded', 'addedLater']) {
+    const want = kind === 'serverOverloaded' ? 'delay' : kind === 'usageLimitExceeded' || kind === 'rateLimitExceeded' ? 'reset' : 'never';
+    assert.deepEqual(retry(kind), { kind, retry: want }, kind);
+  }
+  for (const kind of ['responseStreamConnectionFailed', 'responseStreamDisconnected']) {
+    for (const code of [null, undefined, 500, 503, 599]) assert.deepEqual(retry(http(kind, code)), { kind, retry: 'delay' }, `${kind} ${code}`);
+    for (const code of [400, 401, 403, 404, 429, 200, 600, '503', 503.5]) assert.deepEqual(retry(http(kind, code)), { kind, retry: 'never' }, `${kind} ${code}`);
+  }
+  // Without a status this kind can also be a refused access program (0.169.0 and later).
+  for (const code of [500, 502, 503]) assert.equal(retry(http('httpConnectionFailed', code))?.retry, 'delay');
+  for (const code of [null, undefined, 401, 403, 404, 429]) assert.equal(retry(http('httpConnectionFailed', code))?.retry, 'never', String(code));
+  assert.equal(retry(http('responseTooManyFailedAttempts', 503))?.retry, 'never');
+  // Not the protocol's shapes, and never a guess from the text.
+  for (const info of [undefined, null, 7, [], ['serverOverloaded'], {}, { serverOverloaded: {} }, { ...http('responseStreamDisconnected', null), cyberPolicy: {} },
+    { responseStreamDisconnected: null }, 'httpConnectionFailed', 'constructor', '__proto__', { toString: {} }]) assert.equal(retry(info)?.retry, 'never', JSON.stringify(info));
+  for (const kind of ['Server overloaded: try again', '\u001b[31m', 'x'.repeat(65)]) assert.deepEqual(retry(kind), { retry: 'never' });
+  assert.deepEqual(parseTurnFailure({ id: 't', status: 'failed', error: null }), { retry: 'never' });
+  assert.deepEqual(retry('tooManyDenials', 'interrupted'), { kind: 'tooManyDenials', retry: 'never' }, 'a refusal can also cut a turn off');
+  for (const status of ['completed', 'interrupted', 'inProgress']) assert.equal(parseTurnFailure({ id: 't', status, error: null }), undefined);
+  assert.equal(parseTurnFailure(undefined), undefined);
+});
+
+test('a limit has a known reset only if every full window names one', async () => {
+  const d = await schema(), w = (usedPercent: unknown, resetsAt?: unknown) => ({ usedPercent, windowDurationMins: 300, resetsAt });
+  for (const key of ['usedPercent', 'resetsAt']) assert.ok(Object.hasOwn(d.RateLimitWindow.properties, key));
+  const reset = (primary: unknown, secondary?: unknown) => parseLimitReset({ rateLimits: { limitId: 'codex', primary, secondary } });
+  assert.equal(reset(w(100, 7200), w(40, 500_000)), 7_200_000);
+  assert.equal(reset(w(100, 7200), w(100, 500_000)), 500_000_000);
+  assert.equal(reset(w(3, 7200), w(104, 9000)), 9_000_000);
+  for (const [primary, secondary] of [[null, null], [w(99, 7200), null], [w(100, null), null], [w(100, 7200), w(100)], [w(100, '7200'), null], [w('100', 7200), null],
+    [w(100, -5), null], [w(100, 1e20), null], [w(100, 1.5), null], ['x', []]]) assert.equal(reset(primary, secondary), undefined, JSON.stringify([primary, secondary]));
+  for (const params of [undefined, null, {}, { rateLimits: null }]) assert.equal(parseLimitReset(params), undefined);
 });

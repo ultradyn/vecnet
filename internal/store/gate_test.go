@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -92,13 +93,34 @@ func foreignLock(t *testing.T, path string) (release func()) {
 	return release
 }
 
+// waitWaiting waits until n writes are in line for their turn. A write is counted a
+// moment before it is in line, and until then the next one can still get before it.
 func waitWaiting(t *testing.T, db *DB, n int) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() != n; time.Sleep(time.Millisecond) {
+	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() != n || !countedWritesInLine(); time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("%d writes wait, want %d", db.WritesWaiting(), n)
 		}
 	}
+}
+
+// countedWritesInLine reports whether no write is on its way into the line.
+func countedWritesInLine() bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if _, state, _ := strings.Cut(g, " ["); strings.Contains(g, "store.(*gate).enter(") && !strings.HasPrefix(state, "select") {
+			return false
+		}
+	}
+	return true
 }
 
 func TestQueuedWritesLeaveReadsTheirConnections(t *testing.T) {
@@ -207,10 +229,22 @@ func TestWritesStartInTheOrderTheyCame(t *testing.T) {
 	}
 }
 
+// holdConn takes the connection for writes, so that a begin gets nowhere while
+// nobody has the lock.
+func holdConn(t *testing.T, db *DB) (release func()) {
+	t.Helper()
+	conn, err := db.Writer.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() { conn.Close() }
+}
+
 // Every way a write can fail to start. Nothing is stored, and the next write
 // starts at once.
 func TestAWriteThatCannotStart(t *testing.T) {
 	const wait = 300 * time.Millisecond
+	const tooSlow = "the database is busy: the start of the write took longer than 300ms"
 	busyCode := func(err error) bool { return sqliteBusy(err) }
 	for name, tc := range map[string]struct {
 		block  func(t *testing.T, db *DB, path string) (release func())
@@ -218,11 +252,13 @@ func TestAWriteThatCannotStart(t *testing.T) {
 		cancel bool
 		want   error
 		is     func(error) bool
+		text   string
 	}{
-		"behind this process's writes": {block: func(t *testing.T, db *DB, _ string) func() { return holdWrite(t, db) }, want: ErrBusy},
+		"behind this process's writes": {block: func(t *testing.T, db *DB, _ string) func() { return holdWrite(t, db) }, want: ErrBusy, text: "the database is busy: waited 300ms for the writes before it"},
 		"cancelled behind them":        {block: func(t *testing.T, db *DB, _ string) func() { return holdWrite(t, db) }, cancel: true, want: context.Canceled},
-		"another process has the lock": {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, busy: 50 * time.Millisecond, want: ErrBusy, is: busyCode},
-		"it has it for longer":         {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, want: ErrBusy},
+		"another process has the lock": {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, busy: 50 * time.Millisecond, want: ErrBusy, is: busyCode, text: "the database is busy: waited for a lock that another process holds: "},
+		"it has it for longer":         {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, want: ErrBusy, text: tooSlow},
+		"the start is slow":            {block: func(t *testing.T, db *DB, _ string) func() { return holdConn(t, db) }, want: ErrBusy, text: tooSlow},
 		"cancelled while it has it":    {block: func(t *testing.T, _ *DB, path string) func() { return foreignLock(t, path) }, cancel: true, want: context.Canceled},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -258,6 +294,9 @@ func TestAWriteThatCannotStart(t *testing.T) {
 				cancel()
 				if !errors.Is(err, tc.want) || errors.Is(err, ErrBusy) != (tc.want == ErrBusy) || tc.is != nil && !tc.is(err) {
 					t.Errorf("%s: %v, want %v", name, err, tc.want)
+				}
+				if tc.text != "" && !strings.Contains(fmt.Sprint(err), tc.text) {
+					t.Errorf("%s: %q does not say %q", name, err, tc.text)
 				}
 				if took := time.Since(start); took > 4*time.Second {
 					t.Errorf("%s gave up after %v", name, took)

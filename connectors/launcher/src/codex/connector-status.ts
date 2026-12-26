@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { cliEnvironment, commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import type { Environment } from '../../../hub-client/src/platform.ts';
 import { localPlatform } from '../private-files.ts';
 import type { Binding, Engine } from './engine.ts';
@@ -30,19 +30,17 @@ function windowsLock(path: string, env: Environment, onLost: () => void): Promis
     let ready = false, live = true, closing = false, output = '';
     const timeout = setTimeout(() => { child.kill(); resolve(undefined); }, 5000);
     const closed = new Promise<void>(done => {
-      child.once('close', () => {
-        live = false; clearTimeout(timeout);
-        if (!ready) resolve(undefined);
-        else if (!closing) onLost();
-        done();
-      });
+      // The lock is gone with the process.
+      child.once('exit', () => { live = false; if (ready && !closing) onLost(); });
+      child.once('close', () => { live = false; clearTimeout(timeout); if (!ready) resolve(undefined); done(); });
     });
+    closeAfterExit(child);
     child.once('error', () => { live = false; clearTimeout(timeout); resolve(undefined); });
     child.stdin.on('error', () => {});
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
       output += chunk;
       if (output.length > 7 || !'locked\n'.startsWith(output)) { live = false; child.kill(); resolve(undefined); return; }
-      if (!ready && output === 'locked\n') {
+      if (!ready && live && output === 'locked\n') {
         ready = true; clearTimeout(timeout);
         resolve({ valid: () => live && !closing, async close() {
           if (closing) { await closed; return; }

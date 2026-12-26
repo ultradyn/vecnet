@@ -105,7 +105,7 @@ func newClaudeRegFixture(t *testing.T) *claudeRegFixture {
 	if f.boot == "" {
 		t.Fatal("cannot read this host's boot id")
 	}
-	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.server = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
 		http.NotFound(w, r)
 	}))
@@ -129,6 +129,7 @@ func newClaudeRegFixture(t *testing.T) *claudeRegFixture {
 		"XDG_CONFIG_HOME": filepath.Join(d, "config"),
 		"XDG_CACHE_HOME":  filepath.Join(d, "cache"),
 	}
+	extendClaudeEnrollmentBudget(t)
 	return f
 }
 
@@ -480,7 +481,7 @@ func (f *claudeRegFixture) assertPassive() {
 // storedGeneration returns the stored generation for the one binding row.
 func (f *claudeRegFixture) storedRows(t *testing.T) []claudeBinding {
 	t.Helper()
-	rows, err := f.app().readClaudeBindings()
+	rows, err := storedClaudeBindings(t, f.app())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1338,6 +1339,7 @@ func claudeHelperReconcile(t *testing.T) {
 		fail("payload: " + err.Error())
 	}
 	claudeHelperJobSeams(t, payload.HashLog)
+	extendClaudeEnrollmentBudget(t)
 	a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return payload.Env[k] }}
 	if payload.RuntimeOK {
 		a.localRuntime = func(context.Context) error { return nil }

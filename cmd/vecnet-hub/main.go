@@ -81,10 +81,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, "vecnet-hub: restart after update failed; start the hub again:", err)
 		os.Exit(1)
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "vecnet-hub:", err)
-		os.Exit(1)
+	if code := exitCode(err, os.Stderr); code != 0 {
+		os.Exit(code)
 	}
+}
+
+// exitCode reports a failed run on stderr. The flag package has already
+// printed the usage that somebody asked for, which is no failure.
+func exitCode(err error, stderr io.Writer) int {
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	fmt.Fprintln(stderr, "vecnet-hub:", err)
+	return 1
 }
 
 // envOr returns getenv(key), or def when it is unset or empty.

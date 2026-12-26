@@ -286,6 +286,23 @@ func (r *Reader) Thread(ctx context.Context, c auth.Caller, thrID string) (opapi
 	return out, nil
 }
 
+// messageSeq is the place in thread thrID of message id, which history may have
+// dropped since. field names the parameter it came in.
+func messageSeq(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, thrID, id, field string) (seq int, err error) {
+	err = q.QueryRowContext(ctx, `SELECT seq FROM messages WHERE thr_id=?1 AND msg_id=?2 UNION ALL SELECT seq FROM message_history_locators WHERE thr_id=?1 AND msg_id=?2 LIMIT 1`, thrID, id).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		e := hub.E(422, "not_in_thread", field+" is not a message of this thread")
+		e.Details[field] = id
+		return 0, e
+	}
+	if err != nil {
+		return 0, fmt.Errorf("opview: message of thread: %w", err)
+	}
+	return seq, nil
+}
+
 // A delivery is always in the thread of its message.
 const matrixRecipientsQuery = `SELECT p.peer_id FROM thread_participants p WHERE p.thr_id=?
    AND EXISTS(SELECT 1 FROM deliveries d WHERE d.thr_id=p.thr_id AND d.recipient=p.peer_id
@@ -314,13 +331,7 @@ func (r *Reader) Matrix(ctx context.Context, thrID, after string, limit int) (op
 		}
 		from := 0
 		if after != "" {
-			err := tx.QueryRowContext(ctx, `SELECT seq FROM messages WHERE thr_id=?1 AND msg_id=?2 UNION ALL SELECT seq FROM message_history_locators WHERE thr_id=?1 AND msg_id=?2 LIMIT 1`, thrID, after).Scan(&from)
-			if errors.Is(err, sql.ErrNoRows) {
-				e := hub.E(422, "not_in_thread", "after is not a message of this thread")
-				e.Details["after"] = after
-				return e
-			}
-			if err != nil {
+			if from, err = messageSeq(ctx, tx, thrID, after, "after"); err != nil {
 				return err
 			}
 		}

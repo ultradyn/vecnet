@@ -60,7 +60,7 @@ const t4RouteEmptyReport = `{
 // at a different receiver that rejects every request, including identity probes.
 func t4RouteUser(t *testing.T, handle http.HandlerFunc) *user {
 	t.Helper()
-	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fallback := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("explicit --net reached fallback profile: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadGateway)
 	}))
@@ -70,7 +70,7 @@ func t4RouteUser(t *testing.T, handle http.HandlerFunc) *user {
 		t.Fatal(err)
 	}
 	var selected *httptest.Server
-	selected = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	selected = httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// connect may perform this public TOFU probe before the command GET.
 		// It is deliberately separate from each test's admin/stats counter.

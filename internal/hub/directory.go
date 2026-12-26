@@ -109,7 +109,7 @@ func (h *Hub) Directory(ctx context.Context) ([]DirectoryEntry, error) {
 
 	rows, err = h.DB.QueryContext(ctx,
 		`SELECT peer_id, name, kind, capabilities, quota, location, presence_state, presence_at,
-		        reachability, reach_via, last_seen, enrolled_at, created_by, avatar
+		        reachability, reach_via, last_seen, nullif(enrolled_at, ''), created_by, avatar
 		 FROM peers WHERE disabled = 0 ORDER BY peer_id`)
 	if err != nil {
 		return nil, fmt.Errorf("hub: directory: %w", err)
@@ -120,9 +120,9 @@ func (h *Hub) Directory(ctx context.Context) ([]DirectoryEntry, error) {
 	for rows.Next() {
 		var (
 			e                                        DirectoryEntry
-			caps, quota, enrolled, reach             string
+			caps, quota, reach                       string
 			loc, state, at, via, lastSeen, createdBy sql.NullString
-			avatar                                   sql.NullString
+			enrolled, avatar                         sql.NullString
 		)
 		if err := rows.Scan(&e.PeerID, &e.Name, &e.Kind, &caps, &quota, &loc, &state, &at,
 			&reach, &via, &lastSeen, &enrolled, &createdBy, &avatar); err != nil {
@@ -138,7 +138,7 @@ func (h *Hub) Directory(ctx context.Context) ([]DirectoryEntry, error) {
 		e.Location = nullable(loc)
 		e.LastSeen = nullable(lastSeen)
 		e.Reachability = EffectiveReachability(reach, nullable(via), e.LastSeen, now)
-		e.EnrolledAt = &enrolled
+		e.EnrolledAt = nullable(enrolled)
 		e.Presence = EffectivePresenceSnapshot(snapshot, PresenceRow{Kind: e.Kind, State: nullable(state), At: nullable(at)}, now)
 		e.Teams = teams[e.PeerID]
 		if e.Teams == nil {

@@ -1064,7 +1064,7 @@ func toolSpecs(defs schema) []toolSpec {
 		annotations: writeAnnotations(false), call: callPeerCreate,
 	}, {
 		name:        "vecnet_peer_set_disabled",
-		description: "Write: disable or re-enable a peer on the operator's bus that your principal created and still owns. Requires a principal credential; re-enabling counts toward its active-peer limit. Returns {peer}.",
+		description: "Write: disable or re-enable a peer on the operator's bus that your principal created and still owns. Requires a principal credential; re-enabling counts toward its active-peer limit and cannot undo an operator stop. Returns {peer}.",
 		input: object(schema{
 			"peer_id":  ref("peerId"),
 			"disabled": schema{"type": "boolean"},

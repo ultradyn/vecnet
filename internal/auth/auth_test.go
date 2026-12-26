@@ -310,3 +310,48 @@ func TestScopes(t *testing.T) {
 		t.Fatalf("deny and allow for same target: want false")
 	}
 }
+
+// Recheck answers as Resolve would for the next request with the same bearer.
+func TestRecheckFollowsResolve(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		kind, change string // change is SQL with ?1 = the credential's subject
+		stands       bool
+	}{
+		"peer":                        {kind: "peer", stands: true},
+		"peer, revoked":               {kind: "peer", change: `UPDATE credentials SET revoked_at='2026-11-01T00:00:00.000Z' WHERE subject_id=?1`},
+		"peer, disabled":              {kind: "peer", change: `UPDATE peers SET disabled=1 WHERE peer_id=?1`},
+		"peer, another one revoked":   {kind: "peer", change: `INSERT INTO credentials(cred_id,kind,subject_id,secret_hash,created_at,revoked_at) VALUES('cred_x','peer',?1,'x','2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')`, stands: true},
+		"principal":                   {kind: "principal", stands: true},
+		"principal, revoked":          {kind: "principal", change: `UPDATE credentials SET revoked_at='2026-11-01T00:00:00.000Z' WHERE subject_id=?1`},
+		"principal, its peer stopped": {kind: "principal", change: `UPDATE peers SET disabled=1 WHERE prn_id=?1`, stands: true},
+		"operator":                    {kind: "operator", stands: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openTemp(t)
+			r := &auth.Resolver{DB: db}
+			prn := addPrincipal(t, db)
+			peer := addPeer(t, db, prn, "session")
+			subject := prn
+			if tc.kind == "peer" {
+				subject = peer
+			}
+			bearer := addCred(t, db, tc.kind, subject)
+			c, err := r.Resolve(ctx, bearer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != "" {
+				mustExec(t, db, tc.change, subject)
+			}
+			_, next := r.Resolve(ctx, bearer)
+			err = db.Tx(ctx, func(tx *sql.Tx) error { return r.Recheck(ctx, tx, c) })
+			if (err == nil) != tc.stands || (next == nil) != tc.stands {
+				t.Fatalf("recheck = %v, resolve = %v; stands = %v", err, next, tc.stands)
+			}
+			if err != nil && !errors.Is(err, auth.ErrUnauthenticated) {
+				t.Fatalf("recheck = %v, want ErrUnauthenticated", err)
+			}
+		})
+	}
+}

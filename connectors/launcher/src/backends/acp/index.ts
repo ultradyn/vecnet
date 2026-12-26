@@ -7,7 +7,7 @@ import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginCo
 import { AcpRpc, object } from './rpc.ts';
 import type { RpcId } from './rpc.ts';
 import { CANCEL_OPTION, permissionRequest } from './permission.ts';
-import { allocate, workspaceModes, workspaceRoot } from './workspace.ts';
+import { allocate, reclaim, workspaceModes, workspaceRoot } from './workspace.ts';
 import type { AcpLaunchSpec, Workspace } from './workspace.ts';
 
 export interface AcpPreset {
@@ -22,8 +22,12 @@ export interface AcpConfig { presets: Record<string, AcpPreset>; workspace_root?
 interface Owned {
   tag: string; host: string; owner: string; jobId: string; preset: string;
   phase: 'intent' | 'live' | 'lost' | 'settled'; id?: string; workspace?: Workspace; exitConfirmed?: boolean; noProcessConfirmed?: boolean; fingerprint: string;
+  /** Git was asked to remove the worktree, which was clean then. */
+  removing?: boolean;
 }
-interface Active { id: string; consumed: string[]; text: string; messageId?: string; cancelSent: boolean; done: Promise<void> }
+interface Active { id: string; consumed: string[]; text: string; messageId?: string; cancelSent: boolean; done: Promise<void>;
+  /** Progress not emitted yet, and when the turn last emitted some. */
+  heldText: string; heldStatus: string; progressAt: number }
 const configSchema = {
   type: 'object', additionalProperties: false, required: ['presets'], properties: {
     workspace_root: { type: 'string', minLength: 1 }, request_timeout_ms: { type: 'integer', minimum: 100, maximum: 60000 },
@@ -41,6 +45,10 @@ function agentEnv(env: Readonly<Record<string, string | undefined>>): Record<str
   return Object.fromEntries(Object.entries(env).filter(([key, value]) => value !== undefined &&
     !/^(?:VECNET_.*|.*_(?:API_KEY|AUTH_TOKEN|BASE_URL|SECRET|TOKEN|PASSWORD))$/i.test(key))) as Record<string, string>;
 }
+// Claude's plan mode lets its own classifier approve commands, so nobody would be asked. The adapter adds these names to its deny list.
+const claudeSession = { _meta: { claudeCode: { options: { disallowedTools: ['EnterPlanMode', 'ExitPlanMode'] } } } };
+// The lane commits to the ledger for every event it reads, so progress is limited for each turn.
+const PROGRESS_MS = 1000;
 const cancelled = () => ({ outcome: { outcome: 'cancelled' } });
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -71,6 +79,7 @@ class AcpBackend implements Backend {
   private saved(tag: string): Owned | undefined {
     const raw = this.ctx.store.get(this.key(tag)); return raw ? JSON.parse(raw) as Owned : undefined;
   }
+  forget(tag: string): void { this.handles.delete(tag); }
   private records(): Owned[] { return this.ctx.store.keys('session:').map(k => JSON.parse(this.ctx.store.get(k)!) as Owned); }
   async capabilities(): Promise<BackendCapabilities & { workspaceModes: typeof workspaceModes }> {
     return { steer: false, queue: 'launcher', interrupt: true, approvals: 'typed', questions: 'text-only', resume: 'none',
@@ -115,7 +124,7 @@ class AcpBackend implements Backend {
     this.save(owned); // Crash fence is durable BEFORE allocation, spawn or session/new.
     let rpc: AcpRpc | undefined, spawnAttempted = false;
     try {
-      owned.workspace = await allocate(spec, this.root, this.ctx, signal); this.save(owned);
+      owned.workspace = await allocate(spec, this.root, this.ctx, signal, ws => { owned.workspace = ws; this.save(owned); }); this.save(owned);
       const preset = this.config.presets[spec.preset];
       if (signal?.aborted) throw new Error('acp_launch_aborted');
       spawnAttempted = true;
@@ -127,7 +136,7 @@ class AcpBackend implements Backend {
       if (init.protocolVersion !== 1 || /codex/i.test(String(object(init.agentInfo).name ?? ''))) throw new Error('acp_protocol_or_agent_unsupported');
       // Authentication is provisioned by the operator. Never read auth files,
       // run authenticate, or change account routes from this plugin.
-      const session = object(await rpc.call('session/new', { cwd: owned.workspace.path, mcpServers: [] }, timeout, signal));
+      const session = object(await rpc.call('session/new', { cwd: owned.workspace.path, mcpServers: [], ...(preset.provider === 'claude' ? claudeSession : {}) }, timeout, signal));
       if (typeof session.sessionId !== 'string' || !session.sessionId || session.sessionId.length > 512) throw new Error('acp_invalid_session_id');
       owned.id = session.sessionId; this.save(owned);
       const modes = object(session.modes);
@@ -171,6 +180,14 @@ class AcpBackend implements Backend {
     }
     return live;
   }
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }> {
+    if (ref.backend !== 'acp' || ref.host !== this.ctx.host) return { removed: false, reason: 'foreign_session' };
+    const o = typeof ref.extra?.tag === 'string' ? this.saved(ref.extra.tag) : undefined;
+    // A launch that failed has no session id in the ledger job, only its tag.
+    if (!o?.workspace || o.host !== this.ctx.host || ref.id && ref.id !== o.id) return { removed: false, reason: 'missing_workspace_metadata' };
+    if (o.phase !== 'settled' && !(o.phase === 'lost' && (o.exitConfirmed || o.noProcessConfirmed))) return { removed: false, reason: 'session_not_settled' };
+    return reclaim(o.workspace, o.jobId, this.root, this.ctx, o.removing === true, () => { this.save({ ...o, removing: true }); });
+  }
 }
 
 class AcpSession implements SessionHandle {
@@ -182,8 +199,10 @@ class AcpSession implements SessionHandle {
   private active?: Active;
   private closing = false;
   private lastActivity: string;
-  private sequence = 0;
+  // In memory: a restarted launcher cannot attach to this session, so no later process could read it.
+  private readonly events: TurnEvent[] = [];
   private processExited = false;
+  private stopReason?: string;
   private readonly approvals = new Map<string, { controller: AbortController; cancel(): void }>();
   private readonly wakes = new Set<() => void>();
   private settling?: Promise<SettleResult>;
@@ -196,7 +215,7 @@ class AcpSession implements SessionHandle {
       if (!this.closing) { this.owned.phase = 'lost'; this.backend.save(this.owned); this.stateTo({ kind: 'ended', reason: 'lost', resumable: false }); }
       this.wake();
     };
-    rpc.onExit = code => { this.owned.exitConfirmed = true; this.backend.save(this.owned); this.emit({ type: 'process_exited', at: this.now(), code, resumable: false }); this.processExited = true; this.wake(); };
+    rpc.onExit = code => { this.owned.exitConfirmed = true; this.backend.save(this.owned); this.emit({ type: 'process_exited', at: this.now(), code, resumable: false, ...(this.stopReason ? { reason: this.stopReason } : {}) }); this.processExited = true; this.wake(); this.backend.forget(this.owned.tag); };
   }
   get live() { return this.rpc.alive && !this.closing; }
   get ref(): SessionRef {
@@ -206,13 +225,25 @@ class AcpSession implements SessionHandle {
         ...(this.owned.workspace.branch ? { branch: this.owned.workspace.branch } : {}), permission_mode: 'ask', owner: this.owned.owner } };
   }
   private now() { return this.backend.ctx.now().toISOString(); }
-  private prefix() { return 'event:' + this.owned.tag + ':'; }
   private wake() { for (const wake of this.wakes) wake(); this.wakes.clear(); }
   private emit(event: TurnEvent) {
     this.lastActivity = this.now();
-    const n = ++this.sequence;
-    this.backend.ctx.store.set(this.prefix() + n, JSON.stringify(event));
+    this.flushProgress();
+    this.events.push(event);
     this.wake();
+  }
+  private progress(active: Active) {
+    // Math.abs: a clock that was set back must not hold progress for hours.
+    if (Math.abs(this.backend.ctx.now().getTime() - active.progressAt) < PROGRESS_MS) return;
+    this.flushProgress(); this.wake();
+  }
+  private flushProgress() {
+    const active = this.active;
+    if (!active || !active.heldText && !active.heldStatus) return;
+    // The label keeps agent text apart from a plugin's own "waiting for approval in ..." summary, which the lane posts.
+    const summary = [active.heldText && 'ACP text: ' + active.heldText, active.heldStatus].filter(Boolean).join('\n');
+    active.heldText = active.heldStatus = ''; active.progressAt = this.backend.ctx.now().getTime();
+    this.events.push({ type: 'progress', turnId: active.id, summary });
   }
   private stateTo(state: SessionState) { this.current = state; this.emit({ type: 'state', state }); }
   ready() { this.stateTo({ kind: 'idle', since: this.now() }); }
@@ -226,16 +257,10 @@ class AcpSession implements SessionHandle {
     const receipt = JSON.stringify({ payloadHash, consumed, result });
     this.backend.ctx.store.set('sent:' + this.owned.tag + ':' + inputId, receipt);
     for (const delivery of consumed) this.backend.ctx.store.set('delivery:' + this.owned.tag + ':' + delivery, receipt);
-    const active: Active = { id, consumed, text: '', cancelSent: false, done: Promise.resolve() };
+    const active: Active = { id, consumed, text: '', cancelSent: false, done: Promise.resolve(), heldText: '', heldStatus: '', progressAt: -Infinity };
     this.active = active;
-    try {
-      this.stateTo({ kind: 'turn_running', turnId: id, since: this.now() });
-      this.emit({ type: 'turn_started', turnId: id, at: this.now(), consumed });
-    } catch {
-      this.owned.phase = 'lost';
-      void this.rpc.stop().catch(() => {});
-      throw new Error('acp_prompt_journal_failed');
-    }
+    this.stateTo({ kind: 'turn_running', turnId: id, since: this.now() });
+    this.emit({ type: 'turn_started', turnId: id, at: this.now(), consumed });
     active.done = this.rpc.call('session/prompt', { sessionId: this.owned.id, prompt: [{ type: 'text', text }] }).then(
       response => this.finished(active, object(response).stopReason),
       () => this.failed(active),
@@ -266,13 +291,13 @@ class AcpSession implements SessionHandle {
     const outcome = reason === 'end_turn' ? 'completed' : reason === 'cancelled' ? 'interrupted' : reason === 'refusal' ? 'refused' :
       reason === 'max_tokens' ? 'max_tokens' : 'failed';
     if (!['end_turn', 'cancelled', 'refusal', 'max_tokens', 'max_turn_requests'].includes(String(reason))) { this.failed(active); return; }
-    this.cancelApprovals(); this.active = undefined;
+    this.cancelApprovals(); this.flushProgress(); this.active = undefined;
     this.emit({ type: 'turn_finished', turnId: active.id, at: this.now(), outcome, finalText: active.text, consumed: active.consumed });
     if (!this.closing && this.rpc.alive) this.stateTo({ kind: 'idle', since: this.now() });
   }
   private failed(active: Active) {
     if (this.active !== active) return;
-    this.cancelApprovals(); this.active = undefined;
+    this.cancelApprovals(); this.flushProgress(); this.active = undefined;
     // JSON-RPC rejection/loss is not an ACP stop reason, and does not prove
     // consumption or a finished turn. End as lost, preserving uncertain input.
     this.owned.phase = 'lost'; this.backend.save(this.owned);
@@ -286,7 +311,11 @@ class AcpSession implements SessionHandle {
     const u = object(p.update), active = this.active;
     this.lastActivity = this.now();
     if (u.sessionUpdate === 'current_mode_update' && this.owned.phase === 'live' &&
-      u.currentModeId !== this.backend.config.presets[this.owned.preset].mode_id) throw new Error('acp_permission_mode_changed');
+      u.currentModeId !== this.backend.config.presets[this.owned.preset].mode_id) {
+      this.stopReason = 'acp_permission_mode_changed';
+      this.backend.ctx.log.warn('acp session stopped', { code: this.stopReason });
+      throw new Error(this.stopReason); // The transport ends the process.
+    }
     if (!active) return;
     if (u.sessionUpdate === 'agent_message_chunk') {
       const content = object(u.content);
@@ -301,9 +330,11 @@ class AcpSession implements SessionHandle {
       active.text += content.text;
       // Progress contains the actual streamed text; thoughts and raw tool
       // arguments are not copied into finalText or logs.
-      this.emit({ type: 'progress', turnId: active.id, summary: content.text });
+      active.heldText += content.text;
+      this.progress(active);
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update' || u.sessionUpdate === 'plan') {
-      this.emit({ type: 'progress', turnId: active.id, summary: u.sessionUpdate === 'plan' ? 'ACP plan updated' : 'ACP tool ' + (typeof u.status === 'string' ? u.status : 'pending') });
+      active.heldStatus = u.sessionUpdate === 'plan' ? 'ACP plan updated' : 'ACP tool ' + (typeof u.status === 'string' ? u.status : 'pending');
+      this.progress(active);
     }
   }
   private async request(method: string, params: unknown, id: RpcId): Promise<unknown> {
@@ -348,20 +379,19 @@ class AcpSession implements SessionHandle {
     if (after) {
       let cursor: { tag?: unknown; n?: unknown };
       try { cursor = object(JSON.parse(after.value)); } catch { throw new Error('acp_cursor_invalid'); }
-      if (cursor.tag !== this.owned.tag || typeof cursor.n !== 'number' || !Number.isSafeInteger(cursor.n) || cursor.n < 0 || cursor.n > this.sequence) throw new Error('acp_cursor_invalid');
+      if (cursor.tag !== this.owned.tag || typeof cursor.n !== 'number' || !Number.isSafeInteger(cursor.n) || cursor.n < 0 || cursor.n > this.events.length) throw new Error('acp_cursor_invalid');
       position = cursor.n;
     }
     while (!signal?.aborted) {
-      while (position < this.sequence && !signal?.aborted) {
-        const raw = this.backend.ctx.store.get(this.prefix() + (++position));
-        if (!raw) throw new Error('acp_event_history_gap');
-        yield { cursor: { value: JSON.stringify({ tag: this.owned.tag, n: position }) }, event: JSON.parse(raw) as TurnEvent };
+      while (position < this.events.length && !signal?.aborted) {
+        const event = this.events[position++];
+        yield { cursor: { value: JSON.stringify({ tag: this.owned.tag, n: position }) }, event };
       }
       if (this.current.kind === 'ended' && this.processExited || signal?.aborted) return;
       await new Promise<void>(resolve => {
         const done = () => { this.wakes.delete(done); signal?.removeEventListener('abort', done); resolve(); };
         this.wakes.add(done); signal?.addEventListener('abort', done, { once: true });
-        if (signal?.aborted || position < this.sequence || this.current.kind === 'ended' && this.processExited) done();
+        if (signal?.aborted || position < this.events.length || this.current.kind === 'ended' && this.processExited) done();
       });
     }
   }

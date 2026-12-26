@@ -337,7 +337,9 @@ func (r *Reader) MarkAllRead(ctx context.Context, c auth.Caller, q opapi.ReadAll
 
 // MarkThreadRead uses the normal receipt path so the sender sees read events
 // and repeated calls share the hub's idempotency with individual read receipts.
-func (r *Reader) MarkThreadRead(ctx context.Context, c auth.Caller, thrID string) (opapi.ReadResult, error) {
+// q bounds what is read, so that a message stays unread that arrived after the
+// caller chose to mark. Without a bound the whole thread is read.
+func (r *Reader) MarkThreadRead(ctx context.Context, c auth.Caller, thrID string, q opapi.ReadThreadQuery) (opapi.ReadResult, error) {
 	out := opapi.ReadResult{}
 	var exists int
 	err := r.Hub.DB.QueryRowContext(ctx, `SELECT 1 FROM threads WHERE thr_id = ?`, thrID).Scan(&exists)
@@ -349,8 +351,21 @@ func (r *Reader) MarkThreadRead(ctx context.Context, c auth.Caller, thrID string
 	if err != nil {
 		return out, fmt.Errorf("opview: read thread: %w", err)
 	}
-	rows, err := r.Hub.DB.QueryContext(ctx,
-		`SELECT dly_id FROM deliveries WHERE thr_id = ? AND recipient = ? AND read_at IS NULL AND state != 'superseded' ORDER BY dly_id`, thrID, c.PeerID)
+	query, args := `SELECT dly_id FROM deliveries WHERE thr_id = ? AND recipient = ? AND read_at IS NULL AND state != 'superseded'`, []any{thrID, c.PeerID}
+	if q != (opapi.ReadThreadQuery{}) {
+		seq := 0
+		if q.Through != "" {
+			if seq, err = messageSeq(ctx, r.Hub.DB, thrID, q.Through, "through"); err != nil {
+				return out, err
+			}
+		}
+		// The log goes past a reaction without listing it, so a newer message
+		// that was shown does not say that the reaction was.
+		query += ` AND EXISTS (SELECT 1 FROM messages m WHERE m.msg_id = deliveries.msg_id AND (m.kind != 'reaction' AND m.seq <= ?
+  OR (m.kind = 'reaction' OR m.history_expired_at IS NOT NULL) AND deliveries.dly_id <= ?))`
+		args = append(args, seq, q.UnlistedThrough)
+	}
+	rows, err := r.Hub.DB.QueryContext(ctx, query+` ORDER BY dly_id`, args...)
 	if err != nil {
 		return out, fmt.Errorf("opview: unread thread deliveries: %w", err)
 	}

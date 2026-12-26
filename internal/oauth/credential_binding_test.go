@@ -2,10 +2,13 @@ package oauth_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -63,5 +66,51 @@ func TestTokenAuthCarriesTypedCredentialBinding(t *testing.T) {
 	}
 	if auth.OAuthCallerActive(context.Background(), env.Hub.DB, c, env.Now.Now()) {
 		t.Fatal("Caller revalidation missed OAuth revocation")
+	}
+}
+
+// Recheck of an access token answers as the next request with it would.
+func TestRecheckAccessToken(t *testing.T) {
+	ctx := context.Background()
+	for name, end := range map[string]func(*testing.T, *testhub.Env, string){
+		"stands": nil,
+		"expired": func(_ *testing.T, env *testhub.Env, _ string) {
+			env.Now.Advance(2 * time.Hour)
+		},
+		"peer disabled": func(t *testing.T, env *testhub.Env, peer string) {
+			if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"revoked": func(t *testing.T, env *testhub.Env, _ string) {
+			if _, err := env.Hub.DB.Exec(`UPDATE oauth_tokens SET revoked_at='2026-11-01T00:00:00.000Z'`); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testhub.Start(t)
+			_, peer, tokens := login(t, env)
+			req, err := http.NewRequest(http.MethodPost, env.URL+"/mcp", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+			front := &oauth.TokenAuth{S: env.OAuth}
+			p, err := front.Authenticate(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end != nil {
+				end(t, env, peer)
+			}
+			_, next := front.Authenticate(ctx, req)
+			err = env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error { return env.Hub.Auth.Recheck(ctx, tx, p.Caller) })
+			for what, err := range map[string]error{"recheck": err, "next request": next} {
+				if (err == nil) != (end == nil) || (err != nil && !errors.Is(err, auth.ErrUnauthenticated)) {
+					t.Errorf("%s = %v", what, err)
+				}
+			}
+		})
 	}
 }

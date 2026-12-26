@@ -206,9 +206,20 @@ func TestProfileRepointRequiresExistingPin(t *testing.T) {
 	}
 }
 
+// holdIdentityAnswer lets a test keep the hub's identity answer back while it does
+// work of its own: past the usual limit the command would refuse for that reason,
+// and not for the change it has to notice.
+func holdIdentityAnswer(t *testing.T) {
+	t.Helper()
+	saved := hubIdentityLimit
+	hubIdentityLimit = time.Minute
+	t.Cleanup(func() { hubIdentityLimit = saved })
+}
+
 // Hold the proof response while enrol replaces exactly the selected profile.
 // The proof must never authorize moving the replacement's credential.
 func TestProfileRefusesConcurrentEnrol(t *testing.T) {
+	holdIdentityAnswer(t)
 	for _, command := range []string{"pin", "repoint"} {
 		t.Run(command, func(t *testing.T) {
 			replacement := testhub.Start(t)
@@ -257,6 +268,7 @@ func TestProfileRefusesConcurrentEnrol(t *testing.T) {
 }
 
 func TestProfileRefusesConcurrentSidecarPin(t *testing.T) {
+	holdIdentityAnswer(t)
 	for _, command := range []string{"pin", "repoint"} {
 		t.Run(command, func(t *testing.T) {
 			key, other := testIdentityKey(t, "1"), testIdentityKey(t, "2")
@@ -280,8 +292,12 @@ func TestProfileRefusesConcurrentSidecarPin(t *testing.T) {
 			if command == "repoint" {
 				args = append(args, srv.URL)
 			}
-			done := make(chan int, 1)
-			go func() { code, _, _ := pinRun(env, args...); done <- code }()
+			type result struct {
+				code   int
+				stderr string
+			}
+			done := make(chan result, 1)
+			go func() { code, _, stderr := pinRun(env, args...); done <- result{code, stderr} }()
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
@@ -293,8 +309,8 @@ func TestProfileRefusesConcurrentSidecarPin(t *testing.T) {
 			pp, _ := pinsPath(env)
 			saved := string(pinRead(t, pp))
 			once.Do(func() { close(release) })
-			if code := <-done; code != 1 {
-				t.Fatalf("stale sidecar proof accepted: %d", code)
+			if got := <-done; got.code != 1 || !strings.Contains(got.stderr, "profile changed") {
+				t.Fatalf("stale sidecar proof accepted: %d %s", got.code, got.stderr)
 			}
 			if string(pinRead(t, path)) != original || string(pinRead(t, pp)) != saved {
 				t.Fatal("refusal changed config or sidecar")

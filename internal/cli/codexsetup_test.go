@@ -449,6 +449,44 @@ func TestCodexSetupLegacyConventionalHomesAndAuthorityAlias(t *testing.T) {
 	}
 }
 
+// The status names the error of a failed turn and when the next try is, and
+// takes nothing else from the file.
+func TestCodexSetupShowsAFailedTurn(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	var file codexBindingsFile
+	if err := json.Unmarshal(f.raw(), &file); err != nil {
+		t.Fatal(err)
+	}
+	path := f.path + ".status.json"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]any
+	if err := json.Unmarshal(raw, &status); err != nil {
+		t.Fatal(err)
+	}
+	const person = "; no next try is set, and a turn that someone starts in the thread while the connector is connected to Codex ends the wait"
+	for _, tc := range []struct{ reason, kind, retryAt, want string }{
+		{"system_error", "serverOverloaded", "2026-11-06T00:05:00.000Z", "system_error (serverOverloaded); vecnet tries again at 2026-11-06T00:05:00Z if messages wait"},
+		{"system_error", "cyberPolicy", "", "system_error (cyberPolicy)" + person},
+		{"system_error", "", "", "system_error" + person},
+		{"system_error", "private text\x1b[31m", "tomorrow", "system_error" + person},
+		{"not_loaded", "cyberPolicy", "2026-11-06T00:05:00.000Z", "not_loaded"},
+	} {
+		status["bindings"].([]any)[0].(map[string]any)["liveness"] = map[string]any{"live": false, "reason": tc.reason, "error": tc.kind, "retry_at": tc.retryAt}
+		raw, _ := json.Marshal(status)
+		if err := cliFixtureWriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if delivery, got := codexSetupReadiness(path, file.Bindings[0], f.now); delivery != "unavailable" || got != "exact owner is not live: "+tc.want {
+			t.Errorf("%q %q: %s, %q", tc.kind, tc.retryAt, delivery, got)
+		}
+	}
+}
+
 func TestCodexSetupLivenessReasonWhitelist(t *testing.T) {
 	f := newBindFixture(t)
 	f.bind("p", bindT1)
@@ -467,7 +505,7 @@ func TestCodexSetupLivenessReasonWhitelist(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := status["bindings"].([]any)[0].(map[string]any)
-	for _, reason := range []string{"expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "", "unexpected-private-detail\n\x1b[31m"} {
+	for _, reason := range []string{"expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error", "", "unexpected-private-detail\n\x1b[31m"} {
 		row["liveness"] = map[string]any{"live": false, "reason": reason}
 		raw, _ := json.Marshal(status)
 		if err := cliFixtureWriteFile(path, raw, 0600); err != nil {
@@ -478,7 +516,7 @@ func TestCodexSetupLivenessReasonWhitelist(t *testing.T) {
 			t.Fatal(delivery)
 		}
 		if reason != "" && !strings.HasPrefix(reason, "unexpected") {
-			if got != "exact owner is not live: "+reason {
+			if !strings.HasPrefix(got, "exact owner is not live: "+reason) {
 				t.Fatalf("reason %s: %s", reason, got)
 			}
 		} else if strings.Contains(got, "unexpected") || strings.Contains(got, "\x1b") {

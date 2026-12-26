@@ -44,6 +44,7 @@ var runtimeStatusReasons = map[string]bool{
 	"waiting_input": true, "over_limit": true, "identity_changed": true,
 	"ownership_changed": true, "unverified_thread": true,
 	"identity_unverified": true, "watch_stopped": true, "delivery_unresolved": true,
+	"system_error": true,
 }
 
 // SemVer 2.0.0: exactly three numeric core components, no v prefix or leading

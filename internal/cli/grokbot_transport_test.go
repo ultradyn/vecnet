@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/XertroV/vecnet/internal/cli"
 	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -43,7 +44,7 @@ func TestRouteTransportExplicitCLI(t *testing.T) {
 	}
 	// A transport-only update consumes PATCH204 and makes exactly that call.
 	calls := []string{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path)
 		var b map[string]any
 		json.NewDecoder(r.Body).Decode(&b)

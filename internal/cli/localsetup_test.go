@@ -346,7 +346,7 @@ func TestEnrollmentRequiresIntentPersistenceBeforeRedemption(t *testing.T) {
 		t.Fatal(err)
 	}
 	var redeemed atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		redeemed.Add(1)
 		json.NewEncoder(w).Encode(map[string]string{"peer_id": "peer_A", "secret": "vn_peer_saved"})
 	}))

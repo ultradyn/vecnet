@@ -32,8 +32,10 @@ export async function prepareNativeRendezvous(root, home) {
   check(info.isDirectory() && info.uid === process.geteuid() && (info.mode & 0o7777) === 0o700 && await realpath(directory) === directory, 'private native rendezvous directory required');
   await symlink(join(root, 'runtime/native.sock'), join(directory, 'app-server-control.sock'));
 }
+// A zombie, or a process that is being reaped, which still has its group and start time.
+const ended = state => ['Z', 'X'].includes(state);
 async function stamp(pid) {
-  try { const raw = await readFile(`/proc/${pid}/stat`, 'utf8'), f = raw.slice(raw.lastIndexOf(')') + 2).split(' '); return f[0] === 'Z' ? null : f[19]; }
+  try { const raw = await readFile(`/proc/${pid}/stat`, 'utf8'), f = raw.slice(raw.lastIndexOf(')') + 2).split(' '); return ended(f[0]) ? null : f[19]; }
   catch (e) { if (['ENOENT', 'ESRCH'].includes(e.code)) return null; throw e; }
 }
 async function identity(pid, argv, home) {
@@ -76,7 +78,7 @@ async function stopOwned(handle, journal, name) {
   for (const entry of await readdir('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
     try { const raw = await readFile(`/proc/${entry}/stat`, 'utf8'), f = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-      check(f[0] === 'Z' || Number(f[2]) !== current.pid, 'child descendants remain; retained');
+      check(ended(f[0]) || Number(f[2]) !== current.pid, 'child descendants remain; retained');
     } catch (e) { if (!['ENOENT', 'ESRCH'].includes(e.code)) throw e; }
   }
   journal.update({ [name]: { phase: 'stopped', ...handle.owner } });

@@ -298,10 +298,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, ErrExpiredToken) {
 				outcome = "expired"
 			}
-			noteDiagAuth(r, outcome)
-			w.Header().Set("WWW-Authenticate",
-				`Bearer resource_metadata="`+s.PublicOrigin+`/.well-known/oauth-protected-resource"`)
-			httpErr(w, http.StatusUnauthorized, "unauthenticated", "missing, unknown or revoked credential")
+			s.refuseCredential(w, r, outcome)
 			return
 		}
 		httpErr(w, http.StatusInternalServerError, "internal", "internal")
@@ -319,6 +316,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		s.delete(w, r, p)
 	}
+}
+
+// refuseCredential is the 401 of a request whose credential does not let it in.
+func (s *Server) refuseCredential(w http.ResponseWriter, r *http.Request, outcome string) {
+	noteDiagAuth(r, outcome)
+	w.Header().Set("WWW-Authenticate",
+		`Bearer resource_metadata="`+s.PublicOrigin+`/.well-known/oauth-protected-resource"`)
+	httpErr(w, http.StatusUnauthorized, "unauthenticated", "missing, unknown or revoked credential")
 }
 
 func (s *Server) post(w http.ResponseWriter, r *http.Request, p Principal) {
@@ -524,6 +529,10 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, sess *Session,
 			result["ttlMs"], result["cacheScope"] = json.RawMessage("0"), json.RawMessage(`"private"`)
 		}
 		res = result
+	}
+	if errors.Is(err, auth.ErrUnauthenticated) { // it ended while the handler waited
+		s.refuseCredential(w, r, "invalid")
+		return
 	}
 	if err != nil {
 		var re *RPCError

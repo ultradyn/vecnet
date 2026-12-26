@@ -41,7 +41,7 @@ func newLauncherFixture(t *testing.T, kind string) launcherFixture {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer vn_peer_LAUNCHER_TEST" {
 			t.Errorf("unexpected launcher request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(403)

@@ -41,7 +41,7 @@ func sessionStartPayload(session string) string {
 // storedBindingCount returns the number of stored binding rows.
 func (f *claudeRegFixture) storedBindingCount(t *testing.T) int {
 	t.Helper()
-	rows, err := f.app().readClaudeBindings()
+	rows, err := storedClaudeBindings(t, f.app())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestClaudeSetupSessionStartEmitsNoContextOrNetwork(t *testing.T) {
 func claudeLegacyHub(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		switch r.URL.Path {
 		case "/v1/peers/me":

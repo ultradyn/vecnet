@@ -1,13 +1,15 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { cliEnvironment, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
+import { statSync } from 'node:fs';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { KeyValue } from '../backend.ts';
 import { claudeConfigPathValid, spawnClaudeSnapshot } from './claude-status.ts';
 import type { ClaudeSnapshot, ClaudeSnapshotBinding } from './claude-status.ts';
 import type { HostedAdapter } from './host.ts';
-import { spawnWatchChild } from './watch-pool.ts';
-import type { WatchPool, WatchRequest } from './watch-pool.ts';
+import { createWatchRetry, spawnWatchChild, systemCode } from './watch-pool.ts';
+import type { WatchPool, WatchRequest, WatchRetry } from './watch-pool.ts';
 
 // Task 7 (claude delivery chain): the hosted native pointer-delivery adapter.
 // Notification-driven only: a pooled watch WakeEvent asks for one bounded,
@@ -30,6 +32,8 @@ const RELOAD_MS = 10_000, CHILD_TIMEOUT = 5000, FETCH_TIMEOUT = 8000, STAGE_BATC
  * most every ACK_OBSERVE_MS, of an ACK_WINDOW-event window from the hub's
  * acked cursor. */
 export const ACK_OBSERVE_MS = 60_000, ACK_WINDOW = 200;
+/** How long a claim that cannot be started may hold the ones behind it. */
+const START_HOLD_MS = 3_600_000;
 /** Settled states a confirmed hub ack may retire. `uncertain` waits for an
  * operator; `reserved`/`attempting` are live. */
 const RETIRABLE = new Set<ClaudeClaimState>(['released', 'refused', 'held', 'expired']);
@@ -60,8 +64,9 @@ export type DeliverExit = 0 | 3 | 4 | 5;
  * helper's captured stderr (bounded at capture) when any was written — the
  * adapter surfaces that text, trimmed to one line, only on a pre-write
  * refusal (exit 5). It is a log-line diagnostic: never a claim-record field,
- * never the status sidecar. */
-export type DeliverResult = DeliverExit | { exit: DeliverExit; stderr: string };
+ * never the status sidecar. `notStarted`: the helper never ran, so no byte
+ * can have left and nobody refused anything. */
+export type DeliverResult = DeliverExit | { exit: DeliverExit; stderr: string } | { notStarted: true; reason?: string };
 
 /** Durable claim record under `claude-claims:claim:<deliveryId>`: opaque ids,
  * cursors, states and bounded timestamps only — no body, no credentials, no
@@ -142,15 +147,17 @@ export interface ClaudeDeliveryAdapterDeps {
   /** The read-only ack-observation read. Defaults to the pinned inbox child
    * with no `--since` (the hub's acked cursor) and a 200-event limit. */
   fetchAckWindow?: (coordinates: ClaudeDeliveryScopeCoordinates) => Promise<ClaudeAckWindow | undefined>;
-  /** Process port for the scoped inbox and watch children (node's spawn
-   * unless a test injects one). */
+  /** Process port for the scoped inbox and watch children and the default
+   * transport (node's spawn unless a test injects one). */
   spawnChild?: typeof spawn;
 }
 
 /** The child environment for one scope: the daemon's CLI environment with
- * `VECNET_CONFIG` pinned to the binding's own config. */
+ * `VECNET_CONFIG` pinned to the binding's own config, and without local
+ * maintenance: a repair by the daemon's private CLI copy would point the
+ * user's hooks at that copy. Not every service unit sets the variable. */
 export function claudeScopeEnv(base: Record<string, string>, coordinates: ClaudeDeliveryScopeCoordinates): Record<string, string> {
-  return { ...base, VECNET_CONFIG: coordinates.config };
+  return { ...base, VECNET_CONFIG: coordinates.config, VECNET_LOCAL_MAINTENANCE: '0' };
 }
 
 /** The host kill switch for the pointer-only canary: `=0` constructs no
@@ -222,6 +229,12 @@ function claimValid(input: unknown): ClaudeClaimRecord | undefined {
   return r as ClaudeClaimRecord;
 }
 
+/** Another value after every change of the file. */
+function fileSignature(path: string): string {
+  try { const st = statSync(path); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':'); }
+  catch { return 'missing'; }
+}
+
 /** Run a promise under a clock-bounded timeout; failures resolve undefined. */
 function bounded<T>(p: Promise<T>, ms: number, clock: Clock): Promise<T | undefined> {
   return new Promise(resolve => {
@@ -235,8 +248,8 @@ function bounded<T>(p: Promise<T>, ms: number, clock: Clock): Promise<T | undefi
  * can say why, and are surfaced (trimmed to one line) only in the adapter's
  * `refused_before_write` log line — never in a claim record or the status
  * sidecar. Exit 2, a signal, an unmapped code or a timeout is uncertain (4:
- * bytes may have left). An `error` event is a definite pre-write refusal (5)
- * only when the child never spawned; Node also emits `error` for a running
+ * bytes may have left). A start that throws, or an `error` event of a child
+ * that never spawned, is `notStarted`. Node also emits `error` for a running
  * child (a failed kill on the timeout), and that child may be mid-write, so
  * it is uncertain (4). `spawnChild` is the process port (node's spawn
  * unless a test injects one). */
@@ -247,19 +260,23 @@ export function spawnClaudeDeliver(env: NodeJS.ProcessEnv, clock: Clock, spawnCh
     let command;
     try { command = commandInvocation([bin, ...claudeDeliverArgs(frame)], childEnv); }
     catch { resolve(5); return; }
-    const child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+    let child: ChildProcess;
+    try { child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] }); }
+    catch (error) { resolve({ notStarted: true, ...systemCode(error) }); return; }
     let err = '', settled = false;
-    const finish = (exit: DeliverExit) => {
+    const settle = (result: DeliverResult) => {
       if (settled) return;
       settled = true;
       timer.cancel();
-      resolve(err !== '' ? { exit, stderr: err } : exit);
+      resolve(result);
     };
+    const finish = (exit: DeliverExit) => settle(err !== '' ? { exit, stderr: err } : exit);
     const timer = clock.timer(CHILD_TIMEOUT, () => terminateProcess(child));
+    closeAfterExit(child);
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { err = (err + chunk).slice(0, 512); });
     // No pid: the child never ran and no byte could leave. A pid: it ran and
     // may still be writing, so the outcome is unknown.
-    child.once('error', () => finish(child.pid === undefined ? 5 : 4));
+    child.once('error', error => { if (child.pid === undefined) settle({ notStarted: true, ...systemCode(error) }); else finish(4); });
     child.once('close', code => {
       if (code === 0 || code === 3 || code === 4 || code === 5) finish(code);
       else finish(4); // Exit 2 (fatal panic), a signal or an unmapped death: uncertain.
@@ -283,6 +300,7 @@ export function spawnClaudeInbox(env: NodeJS.ProcessEnv, clock: Clock, spawnChil
     const finish = (value: ClaudeCandidatePage | undefined) => { if (!settled) { settled = true; timer.cancel(); resolve(value); } };
     const timer = clock.timer(FETCH_TIMEOUT, () => terminateProcess(child));
     child.once('error', () => finish(undefined));
+    closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2_097_152) out += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (err.length < 4096) err += chunk; });
     child.once('close', code => {
@@ -376,7 +394,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     return { deliveryIds, complete: page.events.length < ACK_WINDOW };
   });
-  const transport = deps.transport ?? spawnClaudeDeliver(env, clock);
+  const transport = deps.transport ?? spawnClaudeDeliver(env, clock, spawnChild);
   const baseEnv = cliEnvironment(Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => typeof e[1] === 'string')));
   const watchBin = baseEnv.VECNET_BIN || 'vecnet';
 
@@ -385,8 +403,13 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
   let chain: Promise<void> = Promise.resolve(); // Drains in-flight work on stop.
   const chains = new Map<string, Promise<void>>(); // One attempt lane per scope.
   const releases = new Map<string, () => void>(); // Watch subscriptions by binding key.
-  const opened = new Map<string, string>(); // The generation and config each watch was opened under.
+  const opened = new Map<string, string>(); // The generation and config each watch was last opened under.
+  const retries = new Map<string, WatchRetry>(); // Its delay after a watch that ended, for as long as `opened`.
   const watchStopped = new Map<string, string>(); // Terminal watch end, by generation.
+  /** The delay after a send that could not be started. The machine is short of
+   * something then, so no other claim is tried meanwhile, and their order stays. */
+  const starts = createWatchRetry({ clock, config: () => '', retry: schedulePass,
+    warn: (what, meta) => log.warn(`claude_delivery_start_${what}`, meta) });
   const inFlight = new Set<string>(); // Delivery ids attempted by this run.
   const blockedLogged = new Set<string>();
   // The last pass's admission (at most one key). Replaced by every pass that
@@ -565,18 +588,16 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     // A watch is pinned to the generation and config it was opened under: a
     // change to either reopens it, so it never outlives its binding config.
     const wanted = new Map(admitted.map(row => [row.binding_key, row.generation + '\0' + row.scope!.config!]));
-    for (const [key, release] of [...releases]) {
-      if (wanted.get(key) !== opened.get(key)) { release(); releases.delete(key); opened.delete(key); }
+    for (const [key, was] of [...opened]) {
+      if (wanted.get(key) === was) continue;
+      releases.get(key)?.(); releases.delete(key); opened.delete(key);
+      retries.get(key)?.reset(); retries.delete(key);
     }
     for (const row of admitted) {
-      if (releases.has(row.binding_key) || watchStopped.get(row.binding_key) === row.generation) continue;
+      // Only the watch waits: this pass still reads the inbox.
+      if (releases.has(row.binding_key) || watchStopped.get(row.binding_key) === row.generation || retries.get(row.binding_key)?.waiting()) continue;
       const coordinates = scopeCoordinates(row);
       const watchEnv = claudeScopeEnv(baseEnv, coordinates);
-      let invocation;
-      try {
-        invocation = commandInvocation([watchBin, '--net', coordinates.profile,
-          ...(coordinates.as ? ['--as', coordinates.as] : []), 'watch', '--json'], watchEnv);
-      } catch { log.warn('claude_delivery_watch_start_failed', { scope: row.binding_key }); continue; }
       // The CLI watch check proves only the pinned hub and caller, so this
       // stream stays unproved: the exclusive discriminator never widens.
       const request: WatchRequest = {
@@ -585,15 +606,24 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
           credentialSlot: 'claude', scope: 'exclusive:claude:' + row.binding_key,
         },
         revision: row.generation,
-        start: () => spawnWatchChild({ command: invocation, env: watchEnv, log, context: { scope: row.binding_key }, spawnChild }),
+        // Also a command that cannot be built counts as a failed start.
+        start: () => spawnWatchChild({ command: commandInvocation([watchBin, '--net', coordinates.profile,
+          ...(coordinates.as ? ['--as', coordinates.as] : []), 'watch', '--json'], watchEnv), env: watchEnv, log, context: { scope: row.binding_key }, spawnChild }),
       };
+      const retry = retries.get(row.binding_key) ?? createWatchRetry({
+        clock, config: () => fileSignature(coordinates.config), retry: schedulePass,
+        warn: (what, meta) => log.warn(`claude_delivery_watch_${what}`, { scope: row.binding_key, ...meta }),
+      });
+      retries.set(row.binding_key, retry);
+      retry.started();
       const release = deps.pool.subscribe(request, event => {
+        retry.worked();
         // wake only: wake_idle stays on the legacy path, never degraded.
         if (event.priority === 'wake') schedulePass();
       }, end => {
         if (releases.get(row.binding_key) !== release) return; // A reopened watch replaced this one.
         releases.delete(row.binding_key);
-        opened.delete(row.binding_key);
+        retry.closed();
         if (!running) return;
         if (end.kind === 'terminal') {
           // The watch's own refusal: resubscribing would repeat it every
@@ -602,7 +632,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
           log.warn('claude_delivery_watch_stopped', { scope: row.binding_key, status: end.status });
           return;
         }
-        clock.timer(1000, () => { if (running) schedulePass(); });
+        retry.failed(end);
       });
       releases.set(row.binding_key, release);
       opened.set(row.binding_key, wanted.get(row.binding_key)!);
@@ -659,9 +689,12 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       if (window && window.complete === true && window.deliveryIds instanceof Set) {
         for (const { claim, raw } of [...(index.byScope.get(scope) ?? [])]) {
           if (claim.hubAckObserved === true || window.deliveryIds.has(claim.deliveryId) || inFlight.has(claim.deliveryId)) continue;
-          if (claim.state === 'reserved' || claim.state === 'attempting') continue; // Live work is never marked.
+          // Live work is never marked. But a claim that waits because no send
+          // can be started has nothing left to send without its message.
+          if (claim.state === 'attempting' || (claim.state === 'reserved' && !starts.waiting())) continue;
+          const over = claim.state === 'reserved' ? { state: 'expired' as const, dispositionReason: 'gone_before_start' } : {};
           // Mark a copy: a refused (superseded) write leaves no flag behind.
-          const marked: ClaudeClaimRecord = { ...claim, hubAckObserved: true, updatedAt: clock.now() };
+          const marked: ClaudeClaimRecord = { ...claim, ...over, hubAckObserved: true, updatedAt: clock.now() };
           if (saveIfCurrent(marked, raw)) log.info('claude_delivery_absent_from_acked_window', { deliveryId: claim.deliveryId, scope });
         }
       }
@@ -685,7 +718,10 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * legacy path since. A foreign `attempting` claim may have written bytes:
    * retain and surface `uncertain`, never resend. */
   async function recoverScope(row: ClaudeSnapshotBinding, rebaseline: boolean): Promise<void> {
-    for (const { claim, raw } of [...(index.byScope.get(row.binding_key) ?? [])]) {
+    // The ledger gives them by delivery id, which falls when the hub's clock is set back.
+    // stageScope() gives each a later createdAt than the ones that waited before it.
+    const waiting = [...(index.byScope.get(row.binding_key) ?? [])].sort((a, b) => a.claim.createdAt - b.claim.createdAt);
+    for (const { claim, raw } of waiting) {
       if (inFlight.has(claim.deliveryId)) continue;
       if (claim.state === 'attempting') {
         const next: ClaudeClaimRecord = { ...claim, state: 'uncertain', disposition: 'uncertain', dispositionReason: 'restart_may_have_written', updatedAt: clock.now() };
@@ -766,6 +802,11 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     if (!page || !Array.isArray(page.events)) throw new Error('candidates_unavailable');
     const existing = index.ids;
+    // The delay of an earlier claim can end during that read. The pass that its end
+    // has queued sends that claim first, and then the ones staged here.
+    const reserved = (index.byScope.get(row.binding_key) ?? []).filter(({ claim }) => claim.state === 'reserved');
+    const earlier = reserved.length > 0;
+    let latest = Math.max(...reserved.map(({ claim }) => claim.createdAt)); // -Infinity without any
     let cursor = progress.cursor;
     const staged: Array<{ claim: ClaudeClaimRecord; raw: string }> = [];
     let stalled = false;
@@ -807,7 +848,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         v: 1, deliveryId: event.deliveryId, messageId: event.messageId, threadId: event.threadId,
         msgId: randomBytes(16).toString('hex'), scope: row.binding_key, generation: row.generation,
         cursor: event.cursor, predecessor, priority: 'wake', state: 'reserved', attemptId: randomBytes(16).toString('hex'),
-        hubAckObserved: false, createdAt: now, updatedAt: now,
+        // recoverScope() sorts by createdAt, and this machine's clock can be set back or stand still.
+        hubAckObserved: false, createdAt: latest = Math.max(now, latest + 1), updatedAt: now,
       };
       const raw = save(claim); // Durable reservation before anything else can happen.
       log.info('claude_delivery_claim_reserved', { deliveryId: claim.deliveryId, scope: claim.scope });
@@ -822,7 +864,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     kv.set(scopeKey, JSON.stringify(progress));
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
-    for (const { claim, raw } of staged) await attempt(row, claim, raw);
+    if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
     if (stalled) throw new Error('stalled_unknown_event');
   }
 
@@ -830,9 +872,11 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * leave, await the transport (no guards held across it), then record the
    * disposition. Exit 0 is write-completed and never presentation proof. The
    * durable row is re-read before every write: an operator resolution that
-   * landed mid-attempt supersedes this copy and is never overwritten. */
+   * landed mid-attempt supersedes this copy and is never overwritten. A
+   * helper that never ran leaves the claim reserved for a later pass, but not
+   * for longer than START_HOLD_MS while others wait behind it. */
   async function attempt(row: ClaudeSnapshotBinding, claim: ClaudeClaimRecord, baseline?: string): Promise<void> {
-    if (!running) return;
+    if (!running || starts.waiting()) return;
     if (superseded(claim, baseline)) return;
     claim.attemptId = randomBytes(16).toString('hex');
     claim.msgId = randomBytes(16).toString('hex');
@@ -849,6 +893,20 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     try {
       const result = await transport({ bindingKey: row.binding_key, generation: claim.generation,
         msgId: claim.msgId, threadId: claim.threadId, messageId: claim.messageId });
+      if (typeof result === 'object' && 'notStarted' in result) {
+        claim.state = 'reserved';
+        log.info('claude_delivery_start_failed', { deliveryId: claim.deliveryId, scope: claim.scope, ...(result.reason ? { reason: result.reason } : {}) });
+        if (running) starts.failed({ kind: 'reconnect', ...(result.reason ? { reason: result.reason } : {}) });
+        // Without this it could hold the later ones for good, because nobody may ack its
+        // message. The last one that waits is kept: it still wakes the session.
+        if (clock.now() - claim.createdAt >= START_HOLD_MS && index.byScope.get(claim.scope)?.some(other => other.claim.state === 'reserved')) {
+          claim.state = 'expired';
+          claim.dispositionReason = 'never_started';
+          log.info('claude_delivery_claim_expired', { deliveryId: claim.deliveryId, scope: claim.scope, reason: claim.dispositionReason });
+        }
+        return;
+      }
+      starts.worked();
       const exit: DeliverExit = typeof result === 'number' ? result : result.exit;
       if (exit === 0) {
         claim.state = 'released';
@@ -903,7 +961,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       reload?.cancel(); reload = undefined;
       passQueued = false;
       for (const release of releases.values()) release();
-      releases.clear();
+      releases.clear(); opened.clear();
+      for (const retry of retries.values()) retry.reset();
+      retries.clear(); starts.reset();
       // Await every in-flight transport; dispositions settle before return.
       return chain.then(() => Promise.all([...chains.values()])).then(() => { chains.clear(); });
     },

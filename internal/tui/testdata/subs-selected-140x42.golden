@@ -30,7 +30,7 @@
 ┃                                                                                                                                          ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 ┌─ auth-dot · paused_auth ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│The bearer that subscribed was rotated. The holder of the new bearer must subscribe again.                                                │
+│The bearer that subscribed was rotated, or ended by a link code or an archive. The holder of the new credential must subscribe again.     │
 │paused: credential_rotated                                                                                                                │
 │status 200  attempts 0  cursor e0.42                                                                                                      │
 │sub sub_auth  host auth.chatgpt.example  name vecnet.message                                                                              │

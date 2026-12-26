@@ -245,7 +245,7 @@ const parked = signal => new Promise((resolve, reject) => {
 });
 
 test('a poll that never answers is given up after 75 s, shown as an outage and asked again', { timeout: 5000 }, async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { controller, signal, listeners } = observedController();
   t.after(() => controller.abort());
   const polls = [], sleeps = [], conns = [];
@@ -271,7 +271,7 @@ test('a poll that never answers is given up after 75 s, shown as an outage and a
   assert.equal(polls.length, 3);
   t.mock.timers.tick(1);
   await until(() => polls.length === 4);
-  assert.deepEqual(polls, [{ wait: 0 }, { wait: 0 }, { after: 'e1.1', wait: 25 }, { after: 'e1.1', wait: 25 }]);
+  assert.deepEqual(polls, [{ wait: 0 }, { wait: 0 }, { after: 'e1.1', wait: 25 }, { after: 'e1.1', wait: 0 }]);
   assert.deepEqual(conns, ['reconnecting', 'live', 'reconnecting']);
   assert.deepEqual(sleeps, [1000, 1000]);
   assert.equal(listeners(), 1);
@@ -397,7 +397,7 @@ test('hiding and showing a tab at once polls again without an outage', { timeout
 
 test('a hidden tab keeps its 45 s through an outage, and one shown again asks the hub at once', { timeout: 5000 }, async t => {
   const down = () => error(503);
-  const h = tabbed(t, { hidden: true, script: [null, down(), down(), down(), null] });
+  const h = tabbed(t, { hidden: true, script: [null, down(), down()] });
   const running = h.store.pump(h.signal);
   await h.pass(0);
   await h.pass(45000);
@@ -409,7 +409,7 @@ test('a hidden tab keeps its 45 s through an outage, and one shown again asks th
   assert.equal(h.polls.length, 3);
   h.tab.set(false); // during a backoff of 2 s
   await h.pass(0);
-  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.0', wait: 25 }]);
+  assert.deepEqual(h.polls.slice(3), [{ after: 'e1.0', wait: 0 }, { after: 'e1.0', wait: 25 }]);
   h.controller.abort();
   await running;
 });

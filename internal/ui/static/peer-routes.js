@@ -275,7 +275,7 @@ export function routesSection(o) {
     return (sure ? `The route in use, ${name}, is not verified, so ` : `The peer's newest own route, ${name}, is not verified. Unless a newer one was removed since, it is the route in use, and `)
       + (subscribed ? 'nothing is pushed through this route. ' : `new messages are not pushed: they wait ${facts.kind === 'grokbot' ? 'undelivered' : 'until the peer pulls them'}. `)
       + (route.via === 'peer' ? `Press Verify ${start}` : `It is the principal's: run vecnet route verify ${route.id} ${start}`)
-      + (instead ? `, or remove it to use the ${instead === 'peer' ? 'older' : 'principal\'s'} route.` : '.');
+      + (instead ? `, or remove it to use the ${instead === 'principal' ? 'principal\'s' : instead} route.` : '.');
   }
 
   // paint brings the section up to date. The table is rebuilt only when

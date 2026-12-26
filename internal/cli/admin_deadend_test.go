@@ -87,6 +87,12 @@ func TestOperatorDeadEndCommands(t *testing.T) {
 	if disabled := peerDisabled(t, env, a); disabled != 0 {
 		t.Fatalf("disabled = %d after enable, want 0", disabled)
 	}
+	op.mustRun("peer", "archive", c)
+	if code, _, stderr := op.run("peer", "enable", c); code == 0 || !strings.Contains(stderr, "unarchive it first") {
+		t.Fatalf("enable of an archived peer: exit %d, stderr %q", code, stderr)
+	}
+	op.mustRun("peer", "unarchive", c)
+	op.mustRun("peer", "enable", c)
 
 	sender := profileUser(t, env.URL, aSec)
 	sent := sender.send(b, "hello budget", "--hold")

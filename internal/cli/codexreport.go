@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,7 +21,7 @@ type codexRuntimeInput struct {
 	Version  string `json:"version,omitempty"`
 }
 
-var codexRuntimeReasons = []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved"}
+var codexRuntimeReasons = []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error"}
 var codexRuntimeVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
 func validCodexRuntimeVersion(v string) bool {
@@ -131,6 +132,12 @@ func (a *app) cmdCodexReportStatus(args []string, nowTime func() time.Time) erro
 		q = url.Values{"as": {worker.as}}
 	}
 	if err := c.do(ctx, http.MethodPost, "/v1/runtime-status", q, body, nil); err != nil {
+		// An older hub does not know every reason. Say so, and the connector
+		// reports the state in words which that hub knows.
+		var he *hubError
+		if errors.As(err, &he) && he.Code == "invalid_body" && he.Details["path"] == "/reason" {
+			_ = hookWrite(ctx, a.stdout, []byte("{\"reported\":false,\"refused\":\"reason\"}\n"))
+		}
 		return err
 	}
 	return hookWrite(ctx, a.stdout, []byte("{\"reported\":true}\n"))

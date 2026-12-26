@@ -28,19 +28,21 @@ const usual: Partial<Record<PermissionDraft['kind'] | 'read', Record<string, str
   network: { url: 'string', prompt: 'string', query: 'string' },
   read: { limit: 'number', offset: 'number', pages: 'string', allow_large: 'boolean', pattern: 'string', glob: 'string', type: 'string', output_mode: 'string', context: 'number', head_limit: 'number', multiline: 'boolean',
     '-A': 'number', '-B': 'number', '-C': 'number', '-n': 'boolean', '-i': 'boolean', '-o': 'boolean', StartLine: 'number', EndLine: 'number', ContentOffset: 'number', Query: 'string', Pattern: 'string', Type: 'string',
-    MaxDepth: 'number', IsRegex: 'boolean', CaseInsensitive: 'boolean', MatchPerLine: 'boolean', toolAction: 'string' },
+    MaxDepth: 'number', IsRegex: 'boolean', CaseInsensitive: 'boolean', MatchPerLine: 'boolean', Includes: 'strings', Excludes: 'strings', toolAction: 'string' },
   edit: { content: 'string', old_string: 'string', new_string: 'string', replace_all: 'boolean', CodeContent: 'string', TargetContent: 'string', ReplacementContent: 'string', Overwrite: 'boolean',
     AllowMultiple: 'boolean', StartLine: 'number', EndLine: 'number', Description: 'string', Instruction: 'string' },
 };
 // Where Claude Code and agy name the file or directory of an edit, a read or a search.
 const pathFields = ['file_path', 'path', 'TargetFile', 'AbsolutePath', 'DirectoryPath', 'SearchPath', 'SearchDirectory'];
+// 'strings' is a list with nothing but text in it, which typeof cannot tell from any other object.
+const isA = (value: unknown, type: string) => type === 'strings' ? Array.isArray(value) && value.every(v => typeof v === 'string') : typeof value === type;
 /** Whether a tool's raw input has a field that neither commandOf nor cwd shows, and that is no usual one for its kind. */
 function hasOtherFields(rawInput: unknown, kind: PermissionDraft['kind'] | 'read', paths: Array<{ path: string }>, command: PermissionDraft['command']): boolean {
   if (rawInput === undefined || rawInput === null) return false;
   if (typeof rawInput !== 'object' || Array.isArray(rawInput)) return true;
   const known = { ...notes, ...usual[kind] };
   return Object.entries(rawInput).some(([key, value]) => !['command', 'CommandLine', 'argv', ...(command ? ['args'] : [])].includes(key) &&
-    !(command && key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(known, key) && typeof value === known[key]) &&
+    !(command && key === 'cwd' && typeof value === 'string') && !(Object.hasOwn(known, key) && isA(value, known[key])) &&
     !((kind === 'edit' || kind === 'read' || kind === 'other') && pathFields.includes(key) && paths.some(p => p.path === value)));
 }
 

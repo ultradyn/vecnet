@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, relative, isAbsolute } from 'node:path';
-import { definePlugin, localPlatform } from '../../backend.ts';
+import { basename, join, resolve, relative, isAbsolute } from 'node:path';
+import { cleanupGit, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -37,10 +37,14 @@ class PaseoBackend implements Backend {
   async capabilities(): Promise<BackendCapabilities> {
     const available = await this.bridge.json<Preset[]>(['preset', 'list']);
     if (!Array.isArray(available)) throw new Error('invalid_paseo_presets');
-    const presets = [];
-    for (const [id, config] of Object.entries(this.config.presets)) {
+    // All at once: checkRoute itself lets only a few of them run at a time.
+    const checked = await Promise.all(Object.entries(this.config.presets).map(async ([id, config]) => {
       const preset = available.find(p => p.name === config.preset && p.mode !== null && fullAccessModes.has(p.mode));
-      if (!preset || (config.route && !(await this.ctx.checkRoute(config.route)).ok)) continue;
+      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route)).ok) ? preset : undefined };
+    }));
+    const presets = [];
+    for (const { id, preset } of checked) {
+      if (!preset) continue;
       const slash = preset.provider_model.indexOf('/');
       presets.push({ id, provider: slash < 0 ? 'paseo' : preset.provider_model.slice(0, slash), model: slash < 0 ? preset.provider_model : preset.provider_model.slice(slash + 1), effort: preset.thinking, note: preset.description });
     }
@@ -65,7 +69,8 @@ class PaseoBackend implements Backend {
       const bot = await this.ctx.exec(['systemctl', '--user', 'is-active', 'paseo-bot.service'], { timeoutMs: 90_000, signal });
       if (bot.code !== 0 || bot.stdout.trim() !== 'active') degraded.push('paseo-bot.service inactive');
     } catch { if (signal?.aborted) throw signal.reason; degraded.push('systemd unavailable'); }
-    for (const preset of Object.values(this.config.presets)) if (preset.route && !(await this.ctx.checkRoute(preset.route, signal)).ok) degraded.push('preset route unavailable');
+    const routes = Object.values(this.config.presets).flatMap(preset => preset.route ? [this.ctx.checkRoute(preset.route, signal)] : []);
+    for (const route of await Promise.all(routes)) if (!route.ok) degraded.push('preset route unavailable');
     return { ok: degraded.length === 0, degraded, version };
   }
   async launch(spec: LaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {
@@ -122,7 +127,7 @@ class PaseoBackend implements Backend {
     const preferred = saved ? (JSON.parse(saved) as SessionRef).id : undefined;
     return refs.find(r => r.extra?.tag === tag && r.id === preferred) ?? refs.find(r => owns(String(r.extra?.tag), tag)) ?? null;
   }
-  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string }> {
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }> {
     // A launch that failed before any agent existed leaves only the tag in the
     // ledger job; the worktree's provenance was saved here when it was created.
     // Only that exact tag's record counts (never the id index: a failed launch has no id).
@@ -132,21 +137,33 @@ class PaseoBackend implements Backend {
     }
     const workspace = ref.extra?.workspace, branch = ref.extra?.branch;
     if (typeof workspace !== 'string' || typeof branch !== 'string' || !branch.startsWith('launch/')) return { removed: false, reason: 'missing_workspace_metadata' };
+    let ws: string;
     try {
-      const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
+      if (await hasMount(workspace)) return { removed: false, reason: 'mounted_directory' };
+      ws = await realpath(workspace);
+    } catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
+    try {
+      const root = await realpath(this.config.workspace_root);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
-      const git = (args: string[]) => this.bridge.git(['-C', ws, ...args]);
-      if (await git(['status', '--porcelain'])) return { removed: false, reason: 'dirty_workspace' };
+      // The job can have ended here while its settle kept failing. Without an answer from the bridge the agent may still run.
+      const ids = [ref.id, this.stored(ref).id], tag = String(ref.extra?.tag ?? '');
+      const agents = await this.bridge.agents(true).catch(() => undefined);
+      if (!agents) return { removed: false, reason: 'unreachable' };
+      if (agents.some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
+      const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
-      if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
-      const records = (await git(['worktree', 'list', '--porcelain'])).split('\n\n');
-      for (const record of records) {
-        const lines = record.split('\n');
-        if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
+      if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
+      // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
+      const own = basename(await realpath(resolve(ws, await git(['rev-parse', '--git-dir'])))), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
+      for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {
+        // Fails when that one is on no branch.
+        if (await git(['symbolic-ref', '--quiet', `${other}/HEAD`]).catch(() => '') === `refs/heads/${branch}`) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
+      const unsaved = await unsavedWork(this.ctx, ws);
+      if (unsaved) return { removed: false, reason: unsaved };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
-      await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);
-      return { removed: true };
+      try { await removeWorktree(this.ctx, repo, ws); return { removed: true }; }
+      catch { return { removed: false, reason: 'removal_failed', path: ws }; }
     } catch { return { removed: false, reason: 'workspace_unverifiable' }; }
   }
 }
@@ -157,6 +174,8 @@ class PaseoSession implements SessionHandle {
   readonly hooks: SessionHooks;
   current: SessionState;
   lastActivity: string;
+  private sends = 0;
+  private wake?: () => void;
   constructor(backend: PaseoBackend, ref: SessionRef, hooks: SessionHooks, status = 'running') {
     this.backend = backend; this.ref = ref; this.hooks = hooks; this.lastActivity = backend.ctx.now().toISOString();
     this.current = status === 'idle' ? { kind: 'idle', since: this.lastActivity } : { kind: 'turn_running', turnId: ref.id, since: this.lastActivity };
@@ -193,7 +212,21 @@ class PaseoSession implements SessionHandle {
     const genKey = `send-gen:${tag}`;
     this.backend.ctx.store.set(genKey, String(Number(this.backend.ctx.store.get(genKey) ?? '0') + 1));
     this.lastActivity = this.backend.ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: batchId, since: this.lastActivity };
+    this.sends++; this.wake?.();
     return { mode: 'start' } as const;
+  }
+  /**
+   * What is left of a poll interval since `began`. wait returns at once for an agent that is idle or
+   * waits for a permission, and each one starts several processes. A send after `sends` ends the pause.
+   */
+  private async pause(began: number, sends: number, signal?: AbortSignal): Promise<void> {
+    const interval = this.backend.config.poll_ms ?? 3_000, left = Math.min(interval, interval - (this.backend.ctx.now().getTime() - began));
+    if (left <= 0 || sends !== this.sends || signal?.aborted) return;
+    const controller = new AbortController(), end = () => controller.abort();
+    this.wake = end; signal?.addEventListener('abort', end, { once: true });
+    try { await this.backend.ctx.sleep(left, controller.signal); }
+    catch (error) { if (!controller.signal.aborted) throw error; }
+    finally { signal?.removeEventListener('abort', end); if (this.wake === end) this.wake = undefined; }
   }
   async *turns(after?: { value: string }, signal?: AbortSignal) {
     let cursor = parseCursor(after?.value);
@@ -206,6 +239,7 @@ class PaseoSession implements SessionHandle {
     let emittedCursor = { ...cursor };
     let permissionNoted = false;
     while (!signal?.aborted && this.current.kind !== 'ended') {
+      const began = this.backend.ctx.now().getTime(), sends = this.sends;
       const result = await this.backend.bridge.wait(this.ref.id, signal);
       if (signal?.aborted) return;
       if (result.agentId && result.agentId !== this.ref.id) {
@@ -223,7 +257,7 @@ class PaseoSession implements SessionHandle {
           emittedCursor = { ...cursor };
           yield { cursor: { value: JSON.stringify(cursor) }, event: { type: 'progress', turnId: this.ref.id, summary: 'waiting for permission in Paseo' } as TurnEvent };
         }
-        continue;
+        await this.pause(began, sends, signal); continue;
       }
       permissionNoted = false;
       let text: string;
@@ -236,7 +270,7 @@ class PaseoSession implements SessionHandle {
         // reread cannot establish another completion after one was captured.
         if (cursor.last && this.current.kind === 'idle' &&
             read.lines.every(line => !line.trim() || line.trim() === 'No activity to display.')) {
-          cursor.line += read.lines.length; continue;
+          cursor.line += read.lines.length; await this.pause(began, sends, signal); continue;
         }
         text = finalBlock(read.lines, result.message); cursor.line += read.lines.length;
       }
@@ -262,6 +296,7 @@ class PaseoSession implements SessionHandle {
         } as TurnEvent };
       }
       if (result.status === 'error') return;
+      if (duplicate) await this.pause(began, sends, signal);
     }
   }
   async interrupt(_reason: string) { await this.backend.bridge.json(['stop', this.ref.id]); }
@@ -291,9 +326,9 @@ class PaseoSession implements SessionHandle {
     if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
     const git = (args: string[]) => this.backend.bridge.git(['-C', extra.workspace as string, ...args]);
     const headSha = await git(['rev-parse', extra.branch]);
-    const dirty = await git(['status', '--porcelain']);
+    const dirty = await git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
     const commits = (await git(['log', '--format=%H', `${extra.base}..${extra.branch}`])).split('\n').filter(Boolean);
-    await this.backend.bridge.json(['settle', this.ref.id]);
+    await this.backend.bridge.json(['settle', this.ref.id, '--keep-worktree']);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };
     return { branch: extra.branch, headSha, commits, workspaceKept: true,
       summary: dirty ? this.backend.ctx.redact(`uncommitted changes left in ${extra.workspace}`) : undefined };
@@ -305,7 +340,7 @@ export const paseoPlugin = definePlugin<PaseoConfig>({
   configSchema: {
     type: 'object', additionalProperties: false, required: ['bridge_bin', 'workspace_root', 'presets'],
     properties: { bridge_bin: { type: 'string', minLength: 1 }, workspace_root: { type: 'string', minLength: 1 },
-      wait_s: { type: 'number', exclusiveMinimum: 0 }, presets: { type: 'object', additionalProperties: {
+      wait_s: { type: 'number', exclusiveMinimum: 0 }, poll_ms: { type: 'integer', minimum: 1 }, presets: { type: 'object', additionalProperties: {
         type: 'object', additionalProperties: false, required: ['preset'], properties: {
           preset: { type: 'string', minLength: 1 }, service_tier: { type: 'string' }, route: {
             type: 'object', additionalProperties: false, required: ['base_url'], properties: { base_url: { type: 'string' }, key_file: { type: 'string' } },

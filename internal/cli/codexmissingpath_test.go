@@ -347,6 +347,281 @@ func TestCodexUnbindKeepsTheEnrollmentOfABindingThatStays(t *testing.T) {
 	}
 }
 
+// The config of a removed binding became a symlink, and nothing else is bound there. Hooks
+// look under the place it leads to, so the opt-out has to be there as well.
+func TestCodexUnbindOptsOutWhereTheConfigLeads(t *testing.T) {
+	f := newBindFixture(t)
+	config, home := f.secondBinding() // q, bindT2
+	first := f.env["VECNET_CONFIG"]
+	if err := os.Rename(config, config+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, first, config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.ok("unbind", "--thread", bindT2, "--codex-home", home)
+	if got := f.threads(); len(got) != 0 {
+		t.Fatalf("bindings left: %v", got)
+	}
+	if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "q", "") || !file.disabled(first, "q", "") {
+		t.Fatalf("opt-outs: %+v, %v", file, err)
+	}
+}
+
+// linkedConfigs binds q in two configs and makes the second one a symlink to the first.
+func linkedConfigs(t *testing.T) (f *bindFixture, first, second string) {
+	t.Helper()
+	f = newBindFixture(t)
+	second, _ = f.secondBinding() // q, bindT2
+	first = f.env["VECNET_CONFIG"]
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	linkConfig(t, first, second)
+	return f, first, second
+}
+
+func linkConfig(t *testing.T, to, config string) {
+	t.Helper()
+	if err := os.Rename(config, config+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, to, config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+}
+
+// Whatever way the path is written, it names the binding that was made through it, and
+// a path that no binding was made through names the config that it leads to.
+func TestCodexUnbindFindsTheConfigHoweverItIsWritten(t *testing.T) {
+	for _, c := range []struct{ name, left string }{{"relative", bindT1}, {"through a linked parent", bindT1}, {"a third link", bindT2}} {
+		t.Run(c.name, func(t *testing.T) {
+			f, first, second := linkedConfigs(t)
+			switch c.name {
+			case "relative":
+				t.Chdir(filepath.Dir(second))
+				f.env["VECNET_CONFIG"] = filepath.Base(second)
+			case "through a linked parent":
+				alias := filepath.Join(t.TempDir(), "home")
+				if err := cliFixtureSymlink(t, f.env["HOME"], alias); err != nil {
+					t.Skip("symlinks are not available:", err)
+				}
+				rel, err := filepath.Rel(f.env["HOME"], second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.env["VECNET_CONFIG"] = filepath.Join(alias, rel)
+			case "a third link":
+				third := filepath.Join(f.env["HOME"], "third.toml")
+				if err := cliFixtureSymlink(t, first, third); err != nil {
+					t.Skip("symlinks are not available:", err)
+				}
+				f.env["VECNET_CONFIG"] = third
+			}
+			f.ok("--net", "q", "unbind")
+			if got := f.threads(); len(got) != 1 || got[0] != c.left {
+				t.Fatalf("bindings left: %v, want %s", got, c.left)
+			}
+		})
+	}
+}
+
+// The same for a Codex home whose parent is a symlink.
+func TestCodexUnbindFindsTheHomeThroughALinkedParent(t *testing.T) {
+	f := newBindFixture(t)
+	other := filepath.Join(f.env["HOME"], "other-home")
+	if err := cliFixtureMkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.bind("p", bindT1)
+	f.bind("q", bindT1, "--codex-home", other)
+	if err := os.Remove(f.home); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "home")
+	for link, to := range map[string]string{f.home: other, alias: f.env["HOME"]} {
+		if err := cliFixtureSymlink(t, to, link); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+	}
+	f.ok("unbind", "--thread", bindT1, "--codex-home", filepath.Join(alias, filepath.Base(f.home)))
+	if rows := f.entries(); len(rows) != 1 || bindValue[string](t, rows[0], "profile") != "q" {
+		t.Fatalf("bindings left: %v", rows)
+	}
+}
+
+// Automatic enrollment looks for the opt-out where the config leads, also when nothing
+// is bound, and when the state there belongs to another peer.
+func TestCodexUnbindOptsOutTheConfigThatEnrollmentSees(t *testing.T) {
+	t.Run("nothing bound", func(t *testing.T) {
+		f := newBindFixture(t)
+		config, link := f.env["VECNET_CONFIG"], filepath.Join(f.env["HOME"], "link.toml")
+		if err := cliFixtureSymlink(t, config, link); err != nil {
+			t.Skip("symlinks are not available:", err)
+		}
+		f.env["VECNET_CONFIG"] = link
+		f.ok("--net", "p", "unbind")
+		if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(config, "p", "") {
+			t.Fatalf("opt-outs: %+v, %v", file, err)
+		}
+	})
+	t.Run("another peer's state", func(t *testing.T) {
+		f := newBindFixture(t)
+		config, _ := f.secondBinding() // q, bindT2
+		first := filepath.Join(f.env["HOME"], "first", "config.toml")
+		f.env["VECNET_CONFIG"] = first
+		f.config(f.hub)
+		state, err := statePathForConfig(first, "q", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureMkdirAll(filepath.Dir(state), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureWriteFile(state, []byte(`{"hub":"`+f.hub+`","caller":"peer_B_q","app_cursor":"e1.0"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		linkConfig(t, filepath.Dir(first), filepath.Dir(config))
+		f.env["VECNET_CONFIG"] = config
+		f.ok("--net", "q", "unbind")
+		if file, err := readCodexOptOuts(f.path); err != nil || len(f.threads()) != 0 || !file.disabled(config, "q", "") || !file.disabled(first, "q", "") {
+			t.Fatalf("opt-outs: %+v, %v, bindings %v", file, err, f.threads())
+		}
+	})
+}
+
+// A binding that stays keeps the enrollment only of its own profile and --as.
+func TestCodexUnbindOptsOutBesideAnotherProfile(t *testing.T) {
+	for _, stays := range [][]string{{"--net", "p"}, {"--net", "q", "--as", "peer_x"}} {
+		f := newBindFixture(t)
+		config, home := f.secondBinding() // q, bindT2
+		first := f.env["VECNET_CONFIG"]
+		f.peer.Store("peer_B")
+		f.ok(append(stays, "bind", "--thread", bindT1)...)
+		linkConfig(t, first, config)
+		f.ok("unbind", "--thread", bindT2, "--codex-home", home)
+		if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(first, "q", "") || !file.disabled(config, "q", "") {
+			t.Fatalf("%v stays bound: opt-outs %+v, %v", stays, file, err)
+		}
+	}
+}
+
+// The same where enrollment looks: the config leads to one where the profile has the
+// state of another peer, and what stays bound there is another profile or --as.
+func TestCodexUnbindOptsOutWhereAnotherProfileStays(t *testing.T) {
+	for _, stays := range [][]string{{"--net", "p"}, {"--net", "q", "--as", "peer_x"}} {
+		t.Run(strings.Join(stays, " "), func(t *testing.T) {
+			f := newBindFixture(t)
+			config, _ := f.secondBinding() // q, bindT2
+			first := filepath.Join(f.env["HOME"], "first", "config.toml")
+			f.env["VECNET_CONFIG"] = first
+			f.config(f.hub)
+			f.peer.Store("peer_B")
+			f.ok(append(slices.Clone(stays), "bind", "--thread", bindT1)...)
+			state, err := statePathForConfig(first, "q", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureMkdirAll(filepath.Dir(state), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(state, []byte(`{"hub":"`+f.hub+`","caller":"peer_B_q","app_cursor":"e1.0"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			linkConfig(t, filepath.Dir(first), filepath.Dir(config))
+			f.env["VECNET_CONFIG"] = config
+			f.ok("--net", "q", "unbind")
+			if file, err := readCodexOptOuts(f.path); err != nil || !file.disabled(first, "q", "") || !slices.Equal(f.threads(), []string{bindT1}) {
+				t.Fatalf("opt-outs: %+v, %v, bindings %v", file, err, f.threads())
+			}
+		})
+	}
+}
+
+// Both configs were deleted, the directory of the second leads to that of the first, and
+// the path passes a linked parent: it still names the second.
+func TestCodexUnbindFindsADeletedConfigThroughALinkedParent(t *testing.T) {
+	f := newBindFixture(t)
+	second, _ := f.secondBinding() // q, bindT2
+	first := filepath.Join(f.env["HOME"], "first", "config.toml")
+	f.env["VECNET_CONFIG"] = first
+	f.config(f.hub)
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	linkConfig(t, filepath.Dir(first), filepath.Dir(second))
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "home")
+	if err := cliFixtureSymlink(t, f.env["HOME"], alias); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.env["VECNET_CONFIG"] = filepath.Join(alias, "second", "config.toml")
+	f.ok("--net", "q", "unbind")
+	if got := f.threads(); !slices.Equal(got, []string{bindT1}) {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// The config became a link to a place that no binding was made through. An old row of the
+// profile has no config path; that empty path must not be taken for the given one.
+func TestCodexUnbindBesideARowWithoutAConfig(t *testing.T) {
+	f := newBindFixture(t)
+	f.secondBinding() // q, bindT2
+	f.peer.Store("peer_B")
+	f.bind("q", bindT1)
+	changeRow(t, f.path, func(r map[string]any) { r["config_path"] = "" }) // the row of bindT2
+	config, moved := f.env["VECNET_CONFIG"], filepath.Join(f.env["HOME"], "dotfiles.toml")
+	if err := os.Rename(config, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureSymlink(t, moved, config); err != nil {
+		t.Skip("symlinks are not available:", err)
+	}
+	f.env["VECNET_CONFIG"] = moved
+	f.ok("--net", "q", "unbind")
+	if got := f.threads(); !slices.Equal(got, []string{bindT2}) {
+		t.Fatalf("bindings left: %v", got)
+	}
+}
+
+// One thread is bound in two homes, and the first became a link to the second. A relative
+// path takes the same binding as the full one.
+func TestCodexUnbindFindsARelativeHome(t *testing.T) {
+	slash := string(filepath.Separator)
+	for _, c := range []struct{ given, left string }{
+		{"codex-home", "q"}, {"codex-home" + slash, "q"}, {"." + slash + "codex-home", "q"}, {"other-home", "p"},
+	} {
+		t.Run(c.given, func(t *testing.T) {
+			f := newBindFixture(t)
+			other := filepath.Join(f.env["HOME"], "other-home")
+			if err := cliFixtureMkdir(other, 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.bind("p", bindT1)
+			f.bind("q", bindT1, "--codex-home", other)
+			if err := os.Remove(f.home); err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureSymlink(t, other, f.home); err != nil {
+				t.Skip("symlinks are not available:", err)
+			}
+			t.Chdir(filepath.Dir(f.home))
+			f.ok("unbind", "--thread", bindT1, "--codex-home", c.given)
+			if rows := f.entries(); len(rows) != 1 || bindValue[string](t, rows[0], "profile") != c.left {
+				t.Fatalf("bindings left: %v, want that of %s", rows, c.left)
+			}
+		})
+	}
+}
+
+// A home alone names no binding: without its thread it would be ignored, and the
+// profile's binding in another home would go.
+func TestCodexUnbindRefusesAHomeWithoutItsThread(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	f.rejected("--codex-home needs --thread", "--net", "p", "unbind", "--codex-home", f.home)
+}
+
 // What makes a row the named one: a home counts together with its thread, and a config
 // together with the profile and its --as. Another row with the same path is not it.
 func TestCodexUnbindLooksForTheWholeName(t *testing.T) {

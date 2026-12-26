@@ -47,7 +47,7 @@ func subsNine() []opapi.Subscription {
 		subsRow("expired", "peer_expired", opapi.HealthExpired, "The subscription expired. Ask the dot to subscribe again; queued events resume from its cursor."),
 		subsRow("token", "peer_token", opapi.HealthPausedToken, "Waiting for ChatGPT to re-subscribe with a fresh token. Nothing is lost; delivery resumes from the cursor."),
 		subsRow("failed", "peer_failed", opapi.HealthPausedFailed, "One event used all 8 attempts. Fix the callback, then resume. The failed event returns only if the dot re-subscribes from an earlier cursor."),
-		subsRow("auth", "peer_auth", opapi.HealthPausedAuth, "The bearer that subscribed was rotated. The holder of the new bearer must subscribe again."),
+		subsRow("auth", "peer_auth", opapi.HealthPausedAuth, "The bearer that subscribed was rotated, or ended by a link code or an archive. The holder of the new credential must subscribe again."),
 		subsRow("operator", "peer_operator", opapi.HealthPausedOperator, "You paused this subscription. A re-subscribe does not lift it."),
 		subsRow("unverified", "peer_unverified", opapi.HealthUnverified, "Waiting for callback verification. No events are sent until a subscribe challenge succeeds."),
 	}

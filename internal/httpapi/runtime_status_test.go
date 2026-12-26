@@ -230,7 +230,7 @@ func TestRuntimeStatusRejectsUnsafeAndInvalidReports(t *testing.T) {
 func TestRuntimeStatusAllowsBoundedReasonsVersionsAndTTLs(t *testing.T) {
 	env := testhub.Start(t)
 	_, sec := env.NewPeer("session", "allowed runtime")
-	reasons := []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved"}
+	reasons := []string{"connecting", "unreachable", "refused_version", "stopped", "expired", "archived", "not_loaded", "idle_stale", "approval_policy", "waiting_approval", "waiting_input", "over_limit", "identity_changed", "ownership_changed", "unverified_thread", "identity_unverified", "watch_stopped", "delivery_unresolved", "system_error"}
 	for _, reason := range reasons {
 		body := runtimeBody()
 		body["state"] = "blocked"

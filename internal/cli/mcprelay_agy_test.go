@@ -44,7 +44,7 @@ type agyHub struct {
 func agyFake(t *testing.T, events http.HandlerFunc) *agyHub {
 	t.Helper()
 	h := &agyHub{t: t}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		h.record(r.Method + " " + r.URL.RequestURI())
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/hub/identity":

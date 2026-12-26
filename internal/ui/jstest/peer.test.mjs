@@ -60,7 +60,7 @@ test('runtime facts read the nested admin peer status without changing manual pr
 
 test('runtime facts explain blocked and waiting reports using safe reason labels', () => {
   for (const [reason, label] of [['waiting_approval', 'Waiting for approval'], ['waiting_input', 'Waiting for input'],
-    ['not_loaded', 'Waiting for runtime'], ['delivery_unresolved', 'Delivery outcome unresolved']]) {
+    ['not_loaded', 'Waiting for runtime'], ['delivery_unresolved', 'Delivery outcome unresolved'], ['system_error', 'Runtime stopped on an error']]) {
     const f = peerFacts(runtimeRow(runtime({ state: 'blocked', delivery: 'unavailable', reason })), runtimeNow);
     assert.equal(f.runtimeStatus.state, 'blocked');
     assert.equal(f.runtimeStatus.delivery, 'unavailable');

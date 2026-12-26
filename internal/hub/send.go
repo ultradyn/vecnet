@@ -814,6 +814,9 @@ func (h *Hub) resolveSender(ctx context.Context, tx *sql.Tx, c auth.Caller, as s
 	if err != nil {
 		return sender{}, err
 	}
+	if err := h.credentialStands(ctx, tx, c); err != nil {
+		return sender{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE peers SET last_seen=? WHERE peer_id=?`, h.nowStr(), snd.peer); err != nil {
 		return sender{}, fmt.Errorf("hub: observe peer action: %w", err)
 	}
@@ -1045,15 +1048,18 @@ func (h *Hub) mustMaySend(ctx context.Context, tx *sql.Tx, from, to string) erro
 	return nil
 }
 
-// routeFor returns the peer's push route (its own, else its principal's,
-// else nil) and name. The same lookup supplies optional receipt metadata.
+// routeInUse is the push route of a row p of peers: the one recorded for it,
+// else the oldest of its own, else the oldest of its principal's, else NULL.
+const routeInUse = `coalesce(p.route_id,
+		   (SELECT route_id FROM routes WHERE owner_kind = 'peer' AND owner_id = p.peer_id ORDER BY created_at, route_id LIMIT 1),
+		   (SELECT route_id FROM routes WHERE owner_kind = 'principal' AND owner_id = p.prn_id ORDER BY created_at, route_id LIMIT 1))`
+
+// routeFor returns the peer's push route (routeInUse, else nil) and name. The
+// same lookup supplies optional receipt metadata.
 func routeFor(ctx context.Context, tx *sql.Tx, peer string) (any, string, error) {
 	var route, name sql.NullString
 	err := tx.QueryRowContext(ctx,
-		`SELECT p.name, coalesce(p.route_id,
-		   (SELECT route_id FROM routes WHERE owner_kind = 'peer' AND owner_id = p.peer_id ORDER BY created_at, route_id LIMIT 1),
-		   (SELECT route_id FROM routes WHERE owner_kind = 'principal' AND owner_id = p.prn_id ORDER BY created_at, route_id LIMIT 1))
-		 FROM peers p WHERE p.peer_id = ?`, peer).Scan(&name, &route)
+		`SELECT p.name, `+routeInUse+` FROM peers p WHERE p.peer_id = ?`, peer).Scan(&name, &route)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", unknownRecipient(peer)
 	}

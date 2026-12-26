@@ -59,12 +59,26 @@ func (s *server) opInbox(w http.ResponseWriter, r *http.Request) {
 	opResult(w, value, err)
 }
 
+// opMarkThreadRead is POST /v1/admin/threads/{id}/read?through=<msg_id>&
+// unlisted_through=<dly_id>: 200 {marked}. The bounds are in the query because
+// a hub up to v0.2.8 refuses a body, and leaves the query alone: it marks the
+// whole thread.
 func (s *server) opMarkThreadRead(w http.ResponseWriter, r *http.Request) {
 	if err := readNoBody(r); err != nil {
 		writeError(w, err)
 		return
 	}
-	value, err := s.op.MarkThreadRead(r.Context(), callerFrom(r.Context()), r.PathValue("id"))
+	q := r.URL.Query()
+	if q.Has("through") && !ids.Is(ids.Msg, q.Get("through")) {
+		writeError(w, opInvalid("through", "through must be a msg_ id"))
+		return
+	}
+	if q.Has("unlisted_through") && !ids.Is(ids.Dly, q.Get("unlisted_through")) {
+		writeError(w, opInvalid("unlisted_through", "unlisted_through must be a dly_ id"))
+		return
+	}
+	value, err := s.op.MarkThreadRead(r.Context(), callerFrom(r.Context()), r.PathValue("id"),
+		opapi.ReadThreadQuery{Through: q.Get("through"), UnlistedThrough: q.Get("unlisted_through")})
 	opResult(w, value, err)
 }
 

@@ -2,7 +2,7 @@ import { nodeCommand, removeTree } from './fixtures/platform.ts';
 import { cliEnvironment, commandInvocation } from '../../hub-client/src/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,3 +45,14 @@ for (const outcome of ['accepted', 'rejected', 'ambiguous', 'lost'] as const) {
     }
   });
 }
+
+test('a guard is refused, and the connector goes on, when no file descriptor is left for the pipes', { skip: process.platform === 'win32' && 'ulimit of a POSIX shell' }, () => {
+  const src = JSON.stringify(new URL('../src/codex/ownership.ts', import.meta.url).href);
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" --disable-warning=ExperimentalWarning --input-type=module -e "$1"', process.execPath, `import { openSync } from 'node:fs';
+    import { acquireGuard } from ${src};
+    const owner = { configPath: '/c', profile: 'p', as: '', hub: 'https://hub.invalid', caller: 'peer', codexHome: '/h', threadId: 't', generation: 'a'.repeat(32) };
+    try { for (;;) openSync('/dev/null'); } catch {}
+    const said = await acquireGuard('/bin/true', {}, owner, 'a'.repeat(24), 'b'.repeat(32)).then(() => 'acquired', error => error.message);
+    setTimeout(() => console.log(said), 50);`], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.stdout, 'ownership_guard_failed\n', run.stderr);
+});

@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -95,7 +97,21 @@ func newClaudeSetupFixture(t *testing.T) *claudeSetupFixture {
 		"CLAUDE_CODE_SESSION_ID":   "S1",
 		"VECNET_LOCAL_MAINTENANCE": "0",
 	}
+	extendClaudeEnrollmentBudget(t)
 	return f
+}
+
+// claudeEnrollmentBudgetProduct is the save limit vecnet ships, read before any
+// test changes claudeEnrollmentBudget.
+var claudeEnrollmentBudgetProduct = claudeEnrollmentBudget
+
+// extendClaudeEnrollmentBudget gives one test's enrollment records the time a
+// busy machine needs to save them.
+func extendClaudeEnrollmentBudget(t *testing.T) {
+	t.Helper()
+	previous := claudeEnrollmentBudget
+	claudeEnrollmentBudget = 20 * time.Second
+	t.Cleanup(func() { claudeEnrollmentBudget = previous })
 }
 
 func (f *claudeSetupFixture) getenv(k string) string { return f.env[k] }
@@ -117,6 +133,19 @@ func (f *claudeSetupFixture) run(args ...string) (int, string, string) {
 
 func (f *claudeSetupFixture) app() *app {
 	return &app{ctx: f.t.Context(), stdout: io.Discard, stderr: io.Discard, getenv: f.getenv}
+}
+
+// storedClaudeBindings reads the registry under its lock, however long a busy
+// machine takes to get there: no command of vecnet reads it this way.
+func storedClaudeBindings(t *testing.T, a *app) ([]claudeBinding, error) {
+	t.Helper()
+	unlock, err := a.lockLocalState(t.Context(), claudeLockName)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	doc, err := a.readClaudeBindingsDocument()
+	return doc.Bindings, err
 }
 
 // enrollments reads the durable Claude intent records.
@@ -196,6 +225,37 @@ func (f *claudeSetupFixture) assertNoSecrets(outputs ...string) {
 	}
 }
 
+// The fixtures raise the save limit, so only this test notices a changed product
+// value or a save without a limit.
+func TestClaudeSetupSaveLimit(t *testing.T) {
+	const limit = 2 * time.Second
+	if claudeEnrollmentBudgetProduct != limit {
+		t.Fatalf("claudeEnrollmentBudget is %s, want %s", claudeEnrollmentBudgetProduct, limit)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		a := newClaudeSetupFixture(t).app()
+		// saveBehindLock saves while another process keeps the lock past the limit.
+		saveBehindLock := func() error {
+			unlock, err := a.lockLocalState(t.Context(), claudeEnrollmentsLock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			released := make(chan struct{})
+			time.AfterFunc(limit+time.Second, func() { unlock(); close(released) })
+			defer func() { <-released }()
+			_, err = a.prepareClaudeEnrollment("scout")
+			return err
+		}
+		if err := saveBehindLock(); err != nil {
+			t.Fatalf("the product limit ended the fixture's save: %v", err)
+		}
+		claudeEnrollmentBudget = claudeEnrollmentBudgetProduct
+		if err := saveBehindLock(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a save behind a held lock did not end at the limit: %v", err)
+		}
+	})
+}
+
 func TestClaudeSetupIntentSurvivesPostRedemptionFailure(t *testing.T) {
 	f := newClaudeSetupFixture(t)
 	settingsBefore := f.settingsBytes()
@@ -212,7 +272,7 @@ func TestClaudeSetupIntentSurvivesPostRedemptionFailure(t *testing.T) {
 	if r.IntentID == "" || r.State != claudeEnrollmentPending || r.Caller != claudeTestPeerID || r.ConfigRoot != f.root || r.Hub == "" {
 		t.Fatalf("saved intent is wrong: %+v", r)
 	}
-	if rows, err := f.app().readClaudeBindings(); err != nil || len(rows) != 0 {
+	if rows, err := storedClaudeBindings(t, f.app()); err != nil || len(rows) != 0 {
 		t.Fatalf("refused registration left bindings: %v %+v", err, rows)
 	}
 
@@ -286,7 +346,7 @@ func TestClaudeSetupReplacementProfileStaysUntouched(t *testing.T) {
 	if after := f.settingsBytes(); !bytes.Equal(settingsBefore, after) {
 		t.Fatal("repair rewrote unmanaged settings")
 	}
-	if rows, err := f.app().readClaudeBindings(); err != nil || len(rows) != 0 {
+	if rows, err := storedClaudeBindings(t, f.app()); err != nil || len(rows) != 0 {
 		t.Fatalf("superseded repair registered something: %v %+v", err, rows)
 	}
 }
@@ -296,7 +356,7 @@ func TestClaudeSetupReplacementProfileStaysUntouched(t *testing.T) {
 func TestClaudeSetupEnrolsPastTheRecordLimit(t *testing.T) {
 	f := newClaudeSetupFixture(t)
 	hits := &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if hits.Add(1) <= claudeEnrollmentsMax {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -334,7 +394,7 @@ func TestClaudeSetupEnrolsPastTheRecordLimit(t *testing.T) {
 func TestClaudeSetupKeepsUnfinishedRecords(t *testing.T) {
 	f := newClaudeSetupFixture(t)
 	hits := &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		http.NotFound(w, r)
 	}))

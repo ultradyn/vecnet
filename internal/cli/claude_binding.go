@@ -523,7 +523,7 @@ func claudeStrictShape(raw []byte, t reflect.Type) error {
 }
 
 // readClaudeBindingsDocument is the strict reader; the caller holds the
-// claude-bindings lock (readClaudeBindings and every mutation do).
+// claude-bindings lock, as every mutation does.
 func (a *app) readClaudeBindingsDocument() (claudeBindingsFile, error) {
 	raw, err := a.readLocalState(claudeBindingsName)
 	if errors.Is(err, os.ErrNotExist) {
@@ -550,22 +550,6 @@ func (a *app) writeClaudeBindingsDocument(doc claudeBindingsFile) error {
 		return usageErr("claude binding document exceeds 4 MiB")
 	}
 	return a.writeLocalState(claudeBindingsName, append(raw, '\n'))
-}
-
-// readClaudeBindings returns every stored binding after strict validation.
-func (a *app) readClaudeBindings() ([]claudeBinding, error) {
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 2*time.Second)
-	defer cancel()
-	unlock, err := a.lockLocalState(ctx, claudeLockName)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	doc, err := a.readClaudeBindingsDocument()
-	if err != nil {
-		return nil, err
-	}
-	return doc.Bindings, nil
 }
 
 // setClaudeOptOut latches (disabled=true) or clears (disabled=false) the

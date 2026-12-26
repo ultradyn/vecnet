@@ -647,6 +647,10 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
+	projectConfig, projectRoots, err := a.launcherProjects(manifestRoot, p)
+	if err != nil {
+		return err
+	}
 	applyManager, err := a.launcherPrepareManagerInstall(p, []byte(unit), o.has("enable"), o.has("start"))
 	if err != nil {
 		return err
@@ -668,7 +672,7 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		return err
 	}
 
-	if err = a.registerLauncherInstallation(p, m, []byte(unit), vecnetConfig, searchPath, !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == "", !o.has("source")); err != nil {
+	if err = a.registerLauncherInstallation(p, m, []byte(unit), projectConfig, projectRoots, vecnetConfig, searchPath, !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == "", !o.has("source")); err != nil {
 		return err
 	}
 	return a.emitValue(plan)

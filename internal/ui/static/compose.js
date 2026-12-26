@@ -7,7 +7,7 @@
 // actions pick the peer and its priority.
 import { createAttachments } from './attach.js';
 import { avatar, h, idText } from './dom.js';
-import { kindShort } from './format.js';
+import { clean, kindShort } from './format.js';
 import { markPriority, prioritySeg } from './prio.js';
 import { anyGrokbot, buildSend, canSend, composePriority, counter, draftOf, eligible, errorText, GROK_QUOTA_DETAIL, grokQuotaNote, INITIAL_PRIORITY, keepKey, keyFor, matches, priorityLocked, sendRefusal, shouldKeepDraft } from './compose-model.js';
 
@@ -183,7 +183,7 @@ export function mount(root, ctx) {
     count.textContent = c.label;
     count.className = 'bytes' + (c.tone ? ' ' + c.tone : '');
     const f = formValue();
-    err.textContent = S.error || sendRefusal(f);
+    err.textContent = clean(S.error || sendRefusal(f));
     fields.disabled = S.sending;
     send.disabled = S.sending || !canSend(f);
     send.textContent = S.sending ? 'Sending…' : 'Send';

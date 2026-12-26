@@ -1,8 +1,9 @@
 import type { Log } from "../../hub-client/src/ports.ts";
 
 // Process utilities are part of the plugin boundary, not access to daemon internals.
-export { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../hub-client/src/platform.ts';
+export { cliEnvironment, commandInvocation, terminateProcess, userHome, windowsPathEntries } from '../../hub-client/src/platform.ts';
 export { localPlatform } from './private-files.ts';
+export { cleanupGit, hasMount, removeWorktree, unsavedInTemporary, unsavedWork } from './worktrees.ts';
 
 // The contract every plugin implements.
 
@@ -81,9 +82,12 @@ export type TurnEvent =
   | { type: "progress"; turnId: string; summary: string }                               // tool use, plan step; not posted by default
   | { type: "turn_finished"; turnId: string; at: string;
       outcome: "completed" | "interrupted" | "failed" | "refused" | "max_tokens";
-      finalText: string; consumed: string[]; usage?: Record<string, number> }
+      finalText: string; consumed: string[];
+      textBytes?: number;                                  // UTF-8 size of finalText, when each read of finalText makes the string anew
+      usage?: Record<string, number> }
   | { type: "state"; state: SessionState }
-  | { type: "process_exited"; at: string; code: number | null; resumable: boolean };
+  | { type: "process_exited"; at: string; code: number | null; resumable: boolean;
+      reason?: string };                        // a fixed code when the backend ended the process itself; reported to the requester
 
 export interface TurnCursor { value: string }   // plugin-defined; persisted per session
 
@@ -146,6 +150,9 @@ export interface SessionHandle {
   activity(): Promise<ActivityReport>;
   park?(): Promise<void>;                      // release the process, keep the transcript
   settle(mode: SettleMode): Promise<SettleResult>;
+  /** Only while a restart left it open whether the agent has its launch prompt:
+   * resolves when it has. Input that is sent before would overtake the prompt. */
+  promptArrival?(): Promise<void> | undefined;
 }
 
 export type ReattachResult =
@@ -154,7 +161,8 @@ export type ReattachResult =
   | { found: "none" };                         // the launcher settles the job as outcome_unknown
 
 export interface Backend {
-  cleanupWorkspace?(ref: SessionRef): Promise<{ removed: boolean; reason?: string }>;
+  /** path: the directory that stays, for a reason that a person has to act on. */
+  cleanupWorkspace?(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }>;
   /** Failed-launch cleanup only: prove exact owned settlement without obtaining
    * an input-capable attachment. Reject uncertain ownership or cleanup; persist
    * settlement before resolving. Backends without this retain reattach+settle. */

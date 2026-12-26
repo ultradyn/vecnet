@@ -142,9 +142,7 @@ func TestOwnerRetentionEnqueueRechecksPausedAndPurgedRead(t *testing.T) {
 			if err := env.Events.Store.Pause(ctx, sub.ID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := env.Hub.PruneEventSlice(ctx); err != nil {
-				t.Fatal(err)
-			}
+			pruneEvents(ctx, t, env.Hub)
 			floor, err := env.Hub.Log.OldestFor(ctx, []string{peer})
 			if err != nil || floor != c {
 				t.Fatalf("pause/prune floor=%v want=%v err=%v", floor, c, err)

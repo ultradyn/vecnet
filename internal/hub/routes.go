@@ -216,31 +216,56 @@ type RouteInfo struct {
 	VerifiedAt       *string `json:"verified_at"`
 	CreatedAt        string  `json:"created_at"`
 	RunsPerHour      int     `json:"runs_per_hour"`
+	// UsedBy is the peers, archived ones left out, whose route in use this is.
+	UsedBy []string `json:"used_by,omitempty"`
 }
 
 // ListRoutes returns every push route, oldest first.
 func (h *Hub) ListRoutes(ctx context.Context) ([]RouteInfo, error) {
-	rows, err := h.DB.QueryContext(ctx,
-		`SELECT route_id, owner_kind, owner_id, kind, url, verified_at, created_at, runs_per_hour, CASE WHEN kind = 'grokbot' THEN grokbot_transport END
-		 FROM routes ORDER BY created_at, route_id`)
-	if err != nil {
-		return nil, fmt.Errorf("hub: list routes: %w", err)
-	}
-	defer rows.Close()
 	out := []RouteInfo{}
-	for rows.Next() {
-		var r RouteInfo
-		var rawURL string
-		if err := rows.Scan(&r.RouteID, &r.OwnerKind, &r.OwnerID, &r.Kind, &rawURL, &r.VerifiedAt, &r.CreatedAt, &r.RunsPerHour, &r.GrokbotTransport); err != nil {
-			return nil, fmt.Errorf("hub: list routes: %w", err)
+	err := h.DB.ReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT route_id, owner_kind, owner_id, kind, url, verified_at, created_at, runs_per_hour, CASE WHEN kind = 'grokbot' THEN grokbot_transport END
+			 FROM routes ORDER BY created_at, route_id`)
+		if err != nil {
+			return err
 		}
-		// A malformed legacy URL shows no host, and is never echoed.
-		if parsed, err := url.Parse(rawURL); err == nil {
-			r.Host = parsed.Host
+		defer rows.Close()
+		at := map[string]int{}
+		for rows.Next() {
+			var r RouteInfo
+			var rawURL string
+			if err := rows.Scan(&r.RouteID, &r.OwnerKind, &r.OwnerID, &r.Kind, &rawURL, &r.VerifiedAt, &r.CreatedAt, &r.RunsPerHour, &r.GrokbotTransport); err != nil {
+				return err
+			}
+			// A malformed legacy URL shows no host, and is never echoed.
+			if parsed, err := url.Parse(rawURL); err == nil {
+				r.Host = parsed.Host
+			}
+			at[r.RouteID] = len(out)
+			out = append(out, r)
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
+		if err := rows.Err(); err != nil || len(out) == 0 {
+			return err
+		}
+		users, err := tx.QueryContext(ctx, `SELECT p.peer_id, `+routeInUse+` AS used FROM peers p
+			WHERE p.archived_at IS NULL AND used IS NOT NULL ORDER BY p.peer_id`)
+		if err != nil {
+			return err
+		}
+		defer users.Close()
+		for users.Next() {
+			var peer, route string
+			if err := users.Scan(&peer, &route); err != nil {
+				return err
+			}
+			if i, ok := at[route]; ok {
+				out[i].UsedBy = append(out[i].UsedBy, peer)
+			}
+		}
+		return users.Err()
+	})
+	if err != nil {
 		return nil, fmt.Errorf("hub: list routes: %w", err)
 	}
 	return out, nil

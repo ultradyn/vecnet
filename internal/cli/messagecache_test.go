@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // setMessageCacheWait gives the tests of a busy machine more time for the lock.
@@ -135,6 +136,26 @@ func TestRememberMessagesWithBusyLock(t *testing.T) {
 	}
 }
 
+// Some file systems have no locks at all. A cache there is written without one.
+func TestRememberMessagesWhereLocksFail(t *testing.T) {
+	calls := 0
+	t.Cleanup(func() { tryCacheLock = platform.TryLock })
+	tryCacheLock = func(*os.File) (bool, error) { calls++; return false, errors.New("no locks available") }
+	setMessageCacheWait(t, time.Hour) // nothing to wait for
+	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
+	var errs bytes.Buffer
+	a := &app{ctx: t.Context(), stderr: &errs}
+	for i, id := range []string{"msg_a", "msg_b"} {
+		a.rememberMessages(ch, map[string]string{id: "thr_" + id})
+		if thread, _ := ch.threadOf(id); thread != "thr_"+id || errs.Len() != 0 || calls != i+1 {
+			t.Fatalf("%s: thread %q after %d lock calls, stderr %q", id, thread, calls, errs.String())
+		}
+	}
+	if m, _ := ch.readJSON("messages.json"); len(m) != 2 {
+		t.Fatalf("cache = %v", m)
+	}
+}
+
 // The end of the command ends the wait for the lock, not the write.
 func TestRememberMessagesOfStoppedCommand(t *testing.T) {
 	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
@@ -150,6 +171,27 @@ func TestRememberMessagesOfStoppedCommand(t *testing.T) {
 	holdMessageCache(t, ch.dir)
 	if err := ch.rememberMessages(ctx, map[string]string{"msg_b": "thr_b"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a busy cache: %v", err)
+	}
+}
+
+// It does not end at the first look: another process holds the lock for a moment only.
+func TestRememberMessagesOfStoppedCommandAsksAgain(t *testing.T) {
+	calls := 0
+	t.Cleanup(func() { tryCacheLock = platform.TryLock })
+	tryCacheLock = func(f *os.File) (bool, error) {
+		if calls++; calls == 1 {
+			return false, nil
+		}
+		return platform.TryLock(f)
+	}
+	ch := cache{dir: filepath.Join(t.TempDir(), "cache")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := ch.rememberMessages(ctx, map[string]string{"msg_a": "thr_a"}); err != nil || calls != 2 {
+		t.Fatalf("after %d looks: %v", calls, err)
+	}
+	if thread, _ := ch.threadOf("msg_a"); thread != "thr_a" {
+		t.Fatalf("thread %q", thread)
 	}
 }
 
@@ -243,15 +285,14 @@ func TestReplyAfterWatchStoppedAtItsLine(t *testing.T) {
 		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
 			f := newDisplayFixture(t)
 			getenv := func(k string) string { return f.env[k] }
-			dir, err := cacheDir(getenv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if busy {
-				holdMessageCache(t, dir)
-			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
+			lines := 1
+			if busy { // the stop comes while the watch waits for the cache, before the line
+				lines = 0
+				t.Cleanup(func() { tryCacheLock = platform.TryLock })
+				tryCacheLock = func(*os.File) (bool, error) { cancel(); return false, nil }
+			}
 			out, errs := &stopOutput{text: "live delivery", stop: cancel}, new(hookWatchOutput)
 			done := make(chan int, 1)
 			go func() {
@@ -263,10 +304,10 @@ func TestReplyAfterWatchStoppedAtItsLine(t *testing.T) {
 			case code := <-done:
 				t.Fatalf("exit %d: %s", code, errs.String())
 			}
-			if code := <-done; code != 0 || strings.Count(out.String(), "live delivery") != 1 || errs.String() != "" {
+			if code := <-done; code != 0 || strings.Count(out.String(), "live delivery") != lines || errs.String() != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
 			}
-			if s := readHookState(t, f.path); len(s.Displayed) != 1 {
+			if s := readHookState(t, f.path); len(s.Displayed) != lines {
 				t.Fatalf("displayed = %q", s.Displayed)
 			}
 			if busy {

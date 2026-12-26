@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/audit"
@@ -11,6 +12,7 @@ import (
 
 // ArchiveIdlePeers revokes at most 200 idle peers per run. Only hub-observed
 // times count: presence_at is peer supplied and may lie arbitrarily in the future.
+// A quiet peer that its push route still reaches is not idle (routeWorks).
 // Active peers are snapshotted under reachMu, which is then released before the
 // writer transaction: authenticated requests never wait on reachMu for the whole
 // sweep, and a reachability touch (last_seen) committed before the sweep's
@@ -21,6 +23,7 @@ import (
 func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) {
 	active := h.activePeers()
 	var archived []string
+	var paused PausedSubscriptions
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
 		snapshot, err := h.Preferences.LoadSnapshot(ctx, tx)
 		if err != nil {
@@ -72,9 +75,6 @@ func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) 
 			// Unknown/malformed observation times are left alone, not guessed idle.
 			if valid && !last.IsZero() && last.Before(now.Add(-after)) {
 				candidates = append(candidates, candidate{id, last})
-				if len(candidates) == 200 {
-					break
-				}
 			}
 		}
 		err = rows.Err()
@@ -82,25 +82,62 @@ func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) 
 		if err != nil {
 			return err
 		}
+		working := map[string]bool{} // by route: a principal's serves many peers
 		for _, c := range candidates {
-			changed, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
+			if len(archived) == 200 {
+				break
+			}
+			route, _, err := routeFor(ctx, tx, c.id)
+			if err != nil {
+				return err
+			}
+			if id, ok := route.(string); ok {
+				works, known := working[id]
+				if !known {
+					if works, err = routeWorks(ctx, tx, id, now.Add(-after)); err != nil {
+						return err
+					}
+					working[id] = works
+				}
+				if works {
+					continue
+				}
+			}
+			changed, subs, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
 			if err != nil {
 				return err
 			}
 			if changed {
 				archived = append(archived, c.id)
 			}
+			paused = append(paused, subs...)
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
+	paused.Log()
 	if len(archived) > 0 {
 		h.notifyEnabled(ctx)
 		h.Log.Notify(archived...)
 	}
 	return len(archived), nil
+}
+
+// routeWorks reports whether routeID is verified and has shown since that it
+// works: it accepted a push or, if none was tried since its verification, it was
+// verified then. Pushes from before the verification can have gone to another URL.
+func routeWorks(ctx context.Context, tx *sql.Tx, routeID string, since time.Time) (bool, error) {
+	var works bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM routes r WHERE r.route_id = ?1 AND r.verified_at IS NOT NULL AND (
+	    EXISTS (SELECT 1 FROM route_attempts a WHERE a.route_id = r.route_id AND a.at >= max(?2, r.verified_at) AND a.outcome = 'ok')
+	    OR (r.verified_at >= ?2 AND NOT EXISTS (SELECT 1 FROM route_attempts a WHERE a.route_id = r.route_id AND a.at >= r.verified_at))))`,
+		routeID, envelope.FormatTime(since)).Scan(&works)
+	if err != nil {
+		return false, fmt.Errorf("hub: route of idle peer: %w", err)
+	}
+	return works, nil
 }
 
 // ArchiveAbandonedThreads archives at most 500 qualifying operator-view rows.

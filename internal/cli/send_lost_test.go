@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/cli"
@@ -346,37 +347,69 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 }
 
 // The repeat of a refused send takes the kept connection just as the server
-// closes it: nothing is written, and the transport looks for no other one.
+// closes it: nothing is written, and the transport looks for no other one. The
+// connection is in memory, so that the bubble knows when the transport has seen
+// its end.
 func TestSendRefusedThenAConnectionThatClosed(t *testing.T) {
-	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/messages" {
-			http.NotFound(w, r)
-			return
+	u := profileUser(t, "http://127.0.0.1:1", "synthetic-secret")
+	synctest.Test(t, func(t *testing.T) {
+		var posts atomic.Int32
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/messages" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			posts.Add(1)
+			writeHubProblem(w, 503, "blob_unavailable", "refused")
+		})}
+		dialled := make(pipeListener)
+		go srv.Serve(dialled)
+		defer srv.Close()
+		var kept net.Conn
+		closed := false
+		transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			kept = server
+			dialled <- server
+			return client, nil
+		}}
+		defer transport.CloseIdleConnections()
+		old := http.DefaultTransport
+		// The connection of the request before goes back to the pool first, so
+		// there is only one. It closes once: an attempt too many gets through and
+		// is counted.
+		http.DefaultTransport = beforeRequest{onConnection{transport, func() {
+			if posts.Load() > 0 && !closed {
+				closed = true
+				kept.Close()
+				synctest.Wait()
+			}
+		}}, synctest.Wait}
+		defer func() { http.DefaultTransport = old }()
+		var out, errs bytes.Buffer
+		code := cli.RunContext(t.Context(), []string{"send", "peer_00000000000000000000000002", "text", "--hold"}, strings.NewReader(""), &out, &errs, u.getenv)
+		if n := posts.Load(); n != 1 || code != 3 {
+			t.Fatalf("exit %d after %d posts, want 3 after 1: %q", code, n, errs.String())
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		posts.Add(1)
-		writeHubProblem(w, 503, "blob_unavailable", "refused")
-	}))
-	defer srv.Close()
-	transport := &http.Transport{}
-	defer transport.CloseIdleConnections()
-	old := http.DefaultTransport
-	http.DefaultTransport = onConnection{transport, func() {
-		if posts.Load() > 0 {
-			srv.CloseClientConnections()
-			time.Sleep(50 * time.Millisecond) // until the transport has seen it
+		if strings.Contains(errs.String(), mayBeCommitted) || hintedKey.MatchString(errs.String()) {
+			t.Fatalf("a refused send is called committed: %q", errs.String())
 		}
-	}}
-	defer func() { http.DefaultTransport = old }()
-	code, _, errs := profileUser(t, srv.URL, "synthetic-secret").run("send", "peer_00000000000000000000000002", "text", "--hold")
-	if n := posts.Load(); n != 1 || code != 3 {
-		t.Fatalf("exit %d after %d posts, want 3 after 1: %q", code, n, errs)
-	}
-	if strings.Contains(errs, mayBeCommitted) || hintedKey.MatchString(errs) {
-		t.Fatalf("a refused send is called committed: %q", errs)
-	}
+	})
 }
+
+// pipeListener accepts the server's ends of in-memory connections.
+type pipeListener chan net.Conn
+
+func (l pipeListener) Accept() (net.Conn, error) {
+	conn, ok := <-l
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return conn, nil
+}
+func (l pipeListener) Close() error { close(l); return nil }
+func (pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
 
 // onConnection calls do when a request has its connection and before it is written.
 type onConnection struct {

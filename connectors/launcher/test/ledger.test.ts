@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { delivery, fakeClock } from '../../hub-client/testing/fixtures.ts';
+import { delivery, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { openLedger } from '../src/ledger.ts';
 import type { ApprovalRow, QuestionRow, JobRow } from '../src/ledger.ts';
 
@@ -145,4 +146,72 @@ test('turn dedupe, counters and outbox roll back together', t => {
   }), /rollback/);
   assert.equal(l.recordTurn('job_one', 'turn_one', 'completed'), true); assert.equal(l.nextCounter('job_one', 'note'), 1);
   assert.equal(l.nextStatusSeq('job_one'), 1); assert.deepEqual(l.pendingOutbox(10, 0), []);
+});
+
+const INDEXES = ['ingress_state', 'inputs_job_state', 'outbox_pending'];
+/** The query plan of each statement that fn prepares. */
+function plans(path: string, fn: () => unknown): string[] {
+  const seen: string[] = [], prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function (sql, ...rest) { seen.push(sql); return prepare.call(this, sql, ...rest); };
+  try { fn(); } finally { DatabaseSync.prototype.prepare = prepare; }
+  const db = new DatabaseSync(path);
+  try { return seen.map(sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(r => r.detail).join('; ')); } finally { db.close(); }
+}
+test('the lookups of queued deliveries, inputs, posts and keys by prefix never read a whole table', t => {
+  const d = disk(), l = openLedger(d.path, fakeClock(100)); t.after(() => { l.close(); d.cleanup(); });
+  const plan = (fn: () => unknown) => { const all = plans(d.path, fn); assert.equal(all.length, 1); return all[0]; };
+  assert.match(plan(() => l.queued(50)), /^SEARCH ingress USING INDEX ingress_state \(<expr>=\?\)$/);
+  assert.match(plan(() => l.inputs('job_one', ['buffered', 'sent'])), /^SEARCH inputs USING INDEX inputs_job_state \(<expr>=\? AND <expr>=\?\)/);
+  assert.match(plan(() => l.pendingOutbox(1, 100)), /^SCAN outbox USING INDEX outbox_pending$/);
+  assert.match(plan(() => l.kv('daemon').keys('retire:')), /^SEARCH kv USING COVERING INDEX \S+ \(ns=\? AND key>\? AND key<\?\)$/);
+});
+
+test('a ledger from before the indexes gets them when it is opened, keeps its rows and its schema version', t => {
+  const d = disk(), clock = fakeClock(100); t.after(d.cleanup);
+  const row = { deliveryId: 'dly_one', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
+  let l = openLedger(d.path, clock); l.admit(row); l.close();
+  const raw = <T>(fn: (db: DatabaseSync) => T): T => { const db = new DatabaseSync(d.path); try { return fn(db); } finally { db.close(); } };
+  const names = () => raw(db => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all().map(r => r.name as string));
+  raw(db => { for (const name of INDEXES) db.exec(`DROP INDEX IF EXISTS ${name}`); });
+  l = openLedger(d.path, clock); assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_one']); l.close();
+  assert.deepEqual(INDEXES.filter(name => !names().includes(name)), []);
+  assert.equal(raw(db => db.prepare('PRAGMA user_version').get()!.user_version), 1, 'an older build still opens it');
+  // With the indexes there, opening writes nothing, so it does not wait for the writer.
+  raw(db => { db.exec('BEGIN IMMEDIATE'); openLedger(d.path, clock).close(); db.exec('ROLLBACK'); });
+});
+
+for (const [why, before] of [
+  ['another process is writing', 'PRAGMA busy_timeout = 50'], ['the disk is full', 'PRAGMA max_page_count = 1'],
+] as const) test(`a ledger from before the indexes opens without them when ${why}, says so once, and gets them the next time`, t => {
+  const d = disk(), clock = fakeClock(100), log = memoryLog();
+  const row = { deliveryId: 'dly_one', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
+  let l = openLedger(d.path, clock); l.admit(row); l.close();
+  const other = new DatabaseSync(d.path), indexes = () => other.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().filter(r => INDEXES.includes(r.name as string)).length;
+  t.after(() => { other.close(); d.cleanup(); }); // In one hook: they run in the order they were added, and Windows removes no open file.
+  for (const name of INDEXES) other.exec(`DROP INDEX ${name}`);
+  other.exec('VACUUM'); // Otherwise the new ones take the pages of the old ones, and need no space.
+  // SQLite itself gives the error, on the connection of the ledger.
+  const exec = DatabaseSync.prototype.exec, busy = /busy/.test(before);
+  DatabaseSync.prototype.exec = function (sql) { if (/CREATE INDEX IF/.test(sql)) exec.call(this, before); exec.call(this, sql); };
+  if (busy) exec.call(other, 'BEGIN IMMEDIATE');
+  try { l = openLedger(d.path, clock, log); } finally { DatabaseSync.prototype.exec = exec; if (busy) other.exec('ROLLBACK'); }
+  assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_one']); assert.deepEqual(l.kv('a').keys(), []); l.close();
+  assert.equal(indexes(), 0);
+  assert.deepEqual(log.entries, [{ level: 'warn', msg: 'ledger opened without its indexes, so its lookups are slower; the next start makes them', meta: { reason: busy ? 'busy' : 'disk full' } }]);
+  l = openLedger(d.path, clock, log); l.close(); assert.equal(indexes(), 3); assert.equal(log.entries.length, 1);
+});
+
+test('any other error while the indexes are made still stops the opening', t => {
+  const d = disk(), log = memoryLog(); t.after(d.cleanup); openLedger(d.path, fakeClock()).close();
+  const db = new DatabaseSync(d.path); db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_one', 'not json')"); db.close();
+  assert.throws(() => openLedger(d.path, fakeClock(), log), /malformed JSON/); assert.deepEqual(log.entries, []);
+});
+
+test('keys finds each key with the prefix and no other, in order, whatever the prefix ends with', t => {
+  const l = openLedger(':memory:', fakeClock()), kv = l.kv('a'); t.after(() => l.close());
+  const all = ['a', 'a:', 'a:1', 'a:\u{10ffff}z', 'a;', 'aé1', 'aê', 'a\ud7ff1', 'a\uffff1', 'a\u{1f600}1', 'a\u{1f601}', 'b'];
+  for (const key of all) { kv.set(key, '1'); l.kv('b').set(`${key}+`, '1'); }
+  const sorted = [...all].sort((x, y) => Buffer.compare(Buffer.from(x), Buffer.from(y)));
+  assert.deepEqual(kv.keys(), sorted); assert.deepEqual(kv.keys(''), sorted);
+  for (const prefix of ['a', 'a:', 'aé', 'a\ud7ff', 'a\uffff', 'a\u{1f600}', 'a:\u{10ffff}', 'c']) assert.deepEqual(kv.keys(prefix), sorted.filter(k => k.startsWith(prefix)), JSON.stringify(prefix));
 });

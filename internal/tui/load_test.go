@@ -1224,6 +1224,184 @@ func TestInboxOpenAlwaysMarks(t *testing.T) {
 	}
 }
 
+// A message that reaches the hub after the mark was decided on is not marked by
+// it: an operator who leaves the thread at that moment finds it unread.
+func TestMarkLeavesWhatCameAfter(t *testing.T) {
+	a := pageSeed(5, 0)
+	m, p := newPageModel(t, a, newClock())
+	a.reset()
+	a.onRead = sync.OnceFunc(func() { a.arrive(chatHark, 7) })
+	unread := func() int {
+		a.cmu.Lock()
+		defer a.cmu.Unlock()
+		return a.unread[chatHark]
+	}
+	a.arrive(chatHark, 6)
+	release := a.hold("ReadThread")
+	p.send(reloadMsg{tags: []string{threadPrefix + chatHark}})
+	p.until("the mark", func() bool { return a.count("ReadThread") == 1 })
+	p.press("3")
+	release()
+	p.settled()
+	if n := unread(); len(a.reads()) != 1 || n != 1 || newestHeld(m, chatHark) != pageID(7) {
+		t.Fatalf("%d marks, %d unread, newest held %s: want the seventh loaded and unread", len(a.reads()), n, newestHeld(m, chatHark))
+	}
+	p.press("2")
+	p.settled()
+	if n := unread(); len(a.reads()) != 2 || n != 0 {
+		t.Fatalf("%d marks, %d unread once it shows", len(a.reads()), n)
+	}
+}
+
+// wakeBatch announces a reaction that woke the operator, to message i of the
+// hark thread, by its delivery alone.
+func wakeBatch(t *testing.T, delivery string, i int) opclient.Batch {
+	t.Helper()
+	return opclient.Batch{Cursor: "e9", Events: []envelope.Event{event(t, "e9", "delivery", map[string]any{"delivery_id": delivery, "message": map[string]any{
+		"thread_id": chatHark, "message_id": "msg_reaction", "kind": "reaction", "reaction": map[string]any{"target": pageID(i), "emoji": rxUp}}})}}
+}
+
+// markQueries is the marks that the hub got since the last reset.
+func (a *pageAPI) markQueries() []opapi.ReadThreadQuery {
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	return slices.Clone(a.marks)
+}
+
+// A mark names the log's newest message and, for a reaction that woke the
+// operator, the newest delivery that the inbox lists and an event announced:
+// also one whose load began with the event that brought the message.
+func TestMarkNamesWhatWasShown(t *testing.T) {
+	a := pageSeed(5, 0)
+	a.list("dly_1")
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	a.react(5)
+	a.list("dly_2")
+	a.arrive(chatHark, 6)
+	release := a.hold("Inbox")
+	p.run(m.onTailBatch(tailBatchMsg{batch: wakeBatch(t, "dly_2", 5)}))
+	p.until("the message", func() bool { return newestHeld(m, chatHark) == pageID(6) && m.upToDate(chatHark) })
+	if got := a.markQueries(); len(got) != 0 {
+		t.Fatalf("marked %+v while the inbox was loading", got)
+	}
+	release()
+	p.settled()
+	if got, want := a.markQueries(), []opapi.ReadThreadQuery{{Through: pageID(6), UnlistedThrough: "dly_2"}}; !slices.Equal(got, want) {
+		t.Fatalf("marks %+v, want %+v", got, want)
+	}
+	// With nothing in the inbox only the log's.
+	a.inbox.Deliveries = nil
+	a.arrive(chatHark, 7)
+	p.run(m.startLoads([]string{"inbox", threadPrefix + chatHark}, nil))
+	p.settled()
+	if got := a.markQueries(); len(got) != 2 || got[1] != (opapi.ReadThreadQuery{Through: pageID(7)}) {
+		t.Fatalf("marks %+v, want the last through %s only", got, pageID(7))
+	}
+}
+
+// The inbox can list a reaction before its event has come, which is what brings
+// its chip into the log. A mark stops below it until then. Its event alone is no
+// reason for a mark, as its message may be far up, so the next message's reads it.
+func TestMarkStopsBelowAnUnannouncedReaction(t *testing.T) {
+	a := pageSeed(5, 0)
+	a.list("dly_1")
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	message := func(i int) {
+		a.arrive(chatHark, i)
+		p.run(m.onTailBatch(tailBatchMsg{batch: opclient.Batch{Cursor: "e8", Events: []envelope.Event{deliveryEvent(t, "e8", chatHark)}}}))
+		p.settled()
+	}
+	want := []opapi.ReadThreadQuery{}
+	check := func(what string, chip bool, unread ...string) {
+		t.Helper()
+		if got := len(m.Data.Thread[chatHark].Messages[1].Reactions) == 1; got != chip {
+			t.Fatalf("%s: chip in the log: %v", what, got)
+		}
+		if got := a.markQueries(); !slices.Equal(got, want) || !slices.Equal(a.unreadListed(), unread) {
+			t.Fatalf("%s: marks %+v, want %+v; unread %v, want %v", what, got, want, a.unreadListed(), unread)
+		}
+	}
+	a.react(2)
+	a.list("dly_2")
+	message(6)
+	want = append(want, opapi.ReadThreadQuery{Through: pageID(6), UnlistedThrough: "dly_1"})
+	check("listed only", false, "dly_2")
+	p.run(m.onTailBatch(tailBatchMsg{batch: wakeBatch(t, "dly_2", 2)}))
+	p.settled()
+	check("announced", true, "dly_2")
+	message(7)
+	want = append(want, opapi.ReadThreadQuery{Through: pageID(7), UnlistedThrough: "dly_2"})
+	check("the next message", true)
+}
+
+// Events that the tail skipped announce nothing. The first inbox asked for after
+// the reset does instead, and the log is read again after it: a reaction can come
+// between the two requests that the reset starts.
+func TestMarkAfterSkippedEvents(t *testing.T) {
+	a := pageSeed(5, 0)
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	chips := func() int {
+		msgs := m.Data.Thread[chatHark].Messages
+		return len(msgs[1].Reactions) + len(msgs[2].Reactions)
+	}
+	old := a.hold("Inbox")
+	p.run(m.startLoads([]string{"inbox"}, nil))
+	p.until("an inbox request", func() bool { return a.count("Inbox") == 1 })
+	a.arrive(chatHark, 6)
+	a.react(2)
+	a.list("dly_1")
+	p.run(m.onTailBatch(tailBatchMsg{batch: opclient.Batch{Cursor: "e9", Reset: true}}))
+	old() // asked for before the reset, so it says nothing of what was skipped
+	inbox := a.hold("Inbox")
+	p.until("the next inbox request", func() bool { return a.count("Inbox") == 2 && m.upToDate(chatHark) })
+	if m.heard != "" {
+		t.Fatalf("an inbox from before the reset announced %s", m.heard)
+	}
+	a.react(3)
+	a.list("dly_2")
+	log := a.hold("History")
+	inbox()
+	p.until("the log again", func() bool { return a.count("History") == 2 && !m.inflight["inbox"] })
+	if got := a.markQueries(); len(got) != 0 || chips() != 1 {
+		t.Fatalf("marked %+v with %d chips in the log", got, chips())
+	}
+	log()
+	p.settled()
+	want := []opapi.ReadThreadQuery{{Through: pageID(6), UnlistedThrough: "dly_2"}}
+	if got := a.markQueries(); !slices.Equal(got, want) || chips() != 2 || len(a.unreadListed()) != 0 {
+		t.Fatalf("marks %+v, want %+v; %d chips, unread %v", got, want, chips(), a.unreadListed())
+	}
+}
+
+// A dead letter can open a thread whose log is empty while the inbox lists no
+// delivery. Nothing was shown then, and a mark that names nothing would read the
+// whole thread.
+func TestNoMarkWhenNothingWasShown(t *testing.T) {
+	a := pageSeed(0, 0)
+	a.inbox.Deliveries = nil
+	a.inbox.DeadLetters = []opapi.DeadLetter{{DeliveryID: "dly_1", MessageID: "msg_gone", ThreadID: chatHark, Recipient: chatGrok, Sender: chatCodex, Class: "message", UpdatedAt: chatAt(7, 0)}}
+	m, p := newPageModel(t, a, newClock())
+	p.press("1")
+	a.reset()
+	p.press("enter")
+	p.settled()
+	if a.count("History") == 0 || m.CurrentThread != chatHark || !m.upToDate(chatHark) {
+		t.Fatalf("the dead letter's thread did not open: on %s", m.CurrentThread)
+	}
+	if got := a.reads(); len(got) != 0 {
+		t.Fatalf("marked %v read, want no mark", got)
+	}
+	a.arrive(chatHark, 1)
+	p.send(reloadMsg{tags: []string{"inbox", threadPrefix + chatHark}})
+	p.settled()
+	if got := a.reads(); !slices.Equal(got, []string{chatHark}) {
+		t.Fatalf("marked %v read once a message shows, want the thread once", got)
+	}
+}
+
 // The mark of such an item is tried again when it fails, though the log has
 // nothing new: once per reload or opening, never by itself.
 func TestInboxMarkRetries(t *testing.T) {
@@ -1365,5 +1543,34 @@ func TestFirstLoadFailsAfterLive(t *testing.T) {
 				t.Fatalf("%d inbox requests, known %v, toast %q", n, m.inboxKnown(), m.toast.text)
 			}
 		})
+	}
+}
+
+// Another client of the operator acked dly_2 before this one's first event request, so
+// the tail never announces it. Opening it from the inbox reads it all the same.
+func TestOpenFromTheInboxReadsWhatNoEventAnnounced(t *testing.T) {
+	a := pageSeed(5, 0)
+	a.list("dly_1")
+	m, p, _ := pageTail(t, a)
+	a.reset()
+	a.react(5)
+	a.list("dly_2")
+	p.run(m.startLoads([]string{"inbox"}, nil))
+	p.settled()
+	if left := a.unreadListed(); len(left) != 1 {
+		t.Fatalf("before it is opened, unread: %v", left)
+	}
+	row := m.Data.Inbox.Deliveries[0]
+	for _, s := range m.screens {
+		if in, ok := s.(*inboxScreen); ok {
+			p.run(in.open(inboxRow{dly: &row}, m))
+		}
+	}
+	p.settled()
+	if n := len(m.Data.Thread[chatHark].Messages[4].Reactions); n != 1 {
+		t.Errorf("%d reactions on the message, want 1", n)
+	}
+	if left := a.unreadListed(); len(left) != 0 {
+		t.Errorf("opened from the inbox, still unread: %v", left)
 	}
 }

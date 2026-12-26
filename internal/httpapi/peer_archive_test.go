@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/testhub"
@@ -18,6 +19,10 @@ func TestPeerArchiveLifecycle(t *testing.T) {
 	resp, _ = env.Do(secret, "GET", "/v1/peers", nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("archived credential = %d, want 401", resp.StatusCode)
+	}
+	resp, raw = env.Do(env.OperatorSecret, "POST", "/v1/admin/peers/"+peer+"/enable", nil)
+	if e := mustErr(t, resp, raw, http.StatusUnprocessableEntity, "invalid_value"); !strings.Contains(e.Error.Message, "unarchive it first") {
+		t.Fatalf("enable of an archived peer: %+v", e)
 	}
 	var disabled int
 	var archived *string

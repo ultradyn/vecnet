@@ -94,7 +94,7 @@ func TestWatchQuietOutageAndRecovery(t *testing.T) {
 		for _, sustained := range []bool{false, true} {
 			t.Run(fmt.Sprintf("restart=%t/sustained=%t", restart, sustained), func(t *testing.T) {
 				var calls int
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/v1/peers" {
 						fmt.Fprint(w, `{"peers":[]}`)
 						return
@@ -178,7 +178,7 @@ func TestWatchVerboseOnlyAfterSustainedOutage(t *testing.T) {
 
 func TestWatchPurgedCursorThenAuthStops(t *testing.T) {
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/peers" {
 			fmt.Fprint(w, `{"peers":[]}`)
 			return
@@ -205,7 +205,7 @@ func TestWatchPurgedCursorThenAuthStops(t *testing.T) {
 
 func TestWatchSuccessfulPollIsRecovery(t *testing.T) {
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/peers" {
 			fmt.Fprint(w, `{"peers":[]}`)
 			return

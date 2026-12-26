@@ -357,6 +357,45 @@ test('absent bindings file disables quietly; 0644 file is refused', { skip: proc
   assert.equal(s.logged('codex_bindings_refused').length, 2);
 });
 
+test('the end of an outage of the bindings file is logged once', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const id = uuid(26);
+  const s = await setup(t, { threads: [{ id }] }), recovered = () => s.logged('codex_bindings_recovered').length;
+  s.start();
+  await s.ready();
+  s.writeBindings([s.binding(id, 1)]);
+  await s.reload();
+  await eventually(() => s.subscribed(id), 'bound');
+  assert.equal(recovered(), 0, 'a new file ends no outage');
+  writeFileSync(s.bindingsPath, '{');
+  await s.reload(); await s.reload();
+  s.writeBindings([s.binding(id, 1)], 0o644);
+  await s.reload(); await s.reload();
+  assert.deepEqual([s.logged('codex_bindings_invalid').length, s.logged('codex_bindings_refused').length, recovered()], [1, 1, 0]);
+  chmodSync(s.bindingsPath, 0o600);
+  await s.reload(); await s.reload();
+  await eventually(() => s.subscribed(id), 'bound again');
+  assert.equal(recovered(), 1);
+  rmSync(s.bindingsPath);
+  await s.reload();
+  s.writeBindings([s.binding(id, 1)]);
+  await s.reload();
+  assert.equal(recovered(), 1, 'a file that was gone ends no outage');
+  // The next outage ends with a new file in the place of the damaged one.
+  writeFileSync(s.bindingsPath, '{');
+  await s.reload();
+  rmSync(s.bindingsPath);
+  await s.reload();
+  assert.equal(recovered(), 1);
+  s.writeBindings([s.binding(id, 1)]);
+  await s.reload();
+  assert.equal(recovered(), 2);
+  chmodSync(s.bindingsPath, 0o644);
+  await s.reload();
+  chmodSync(s.bindingsPath, 0o600);
+  await s.reload();
+  assert.equal(recovered(), 3);
+});
+
 test('a FIFO at the bindings path is refused without blocking', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const id = uuid(25);
   const s = await setup(t, { threads: [{ id }] });
@@ -603,7 +642,9 @@ test('a send that an earlier binding left open is listed in the status and does 
     method: 'turn/steer', attemptTurnId: 'gone', priorTurnId: null, acceptedAt: T, state: 'pending' }));
   ledger.close();
   s.writeBindings([s.binding(id, 1, { generation: 'e'.repeat(32) })]);
-  s.start(); await eventually(() => s.subscribed(id), 'the new binding is live'); await s.reload();
+  // The server knows the subscription before the client has its answer: wait for the watch that follows.
+  const watches = () => readFileSync(s.trace, 'utf8').split('\n').filter(line => line === '--net p1 watch --json').length, before = watches();
+  s.start(); await eventually(() => s.subscribed(id) && watches() > before, 'the new binding is live'); await s.reload();
   assert.deepEqual([status().generation, status().liveness, status().set_aside], ['e'.repeat(32), { live: true }, ['dly_old']]);
   assert.equal(s.logged('codex_recovery_quarantined').length, 0);
 });

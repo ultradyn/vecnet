@@ -23,7 +23,7 @@ const (
 	tokenNote    = "Waiting for ChatGPT to re-subscribe with a fresh token. Nothing is lost; delivery resumes from the cursor."
 	failedNote   = "One event used all 8 attempts. Fix the callback, then resume. The failed event returns only if the dot re-subscribes from an earlier cursor."
 	authNote     = "The peer was disabled or moved, or its login was replaced or revoked. Enable the peer or link the right account, then ask the dot to subscribe again."
-	rotatedNote  = "The bearer that subscribed was rotated. The holder of the new bearer must subscribe again."
+	rotatedNote  = "The bearer that subscribed was rotated, or ended by a link code or an archive. The holder of the new credential must subscribe again."
 	operatorNote = "You paused this subscription. A re-subscribe does not lift it."
 )
 

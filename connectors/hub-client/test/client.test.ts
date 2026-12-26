@@ -47,6 +47,18 @@ test('the credential appears in no error message', async () => {
     await assert.rejects(fakeClient(fn).send(request), e => e instanceof HubError && !String(e).includes('secret-credential') && !e.stack?.includes('secret-credential'));
   }
 });
+for (const signedURLs of [false, true]) test(`putBlob hands ${signedURLs ? 'a signed upload' : 'the hub'} the caller's bytes without a copy, and a repeated upload sends the same ones`, async t => {
+  const clock = fakeClock(Date.parse('2026-11-06T00:00:00Z')), hub = await startFakeHub({ clock, signedURLs }); t.after(() => hub.close());
+  const bodies: unknown[] = [];
+  const client = createHubClient({ baseUrl: hub.url, credential: hub.bearer, clock, fetch: (url, init) => { if (init?.method === 'PUT') bodies.push(init.body); return fetch(url, init); } });
+  // A small Buffer is a view of a pool that it shares with others.
+  const bytes = Buffer.from('only these bytes'); assert.ok(bytes.buffer.byteLength > bytes.length);
+  if (signedURLs) hub.failNextS3(503); else hub.failNext('/v1/blobs', 503);
+  await assert.rejects(client.putBlob(bytes, 'text/markdown'), e => e instanceof HubError && e.status === 503);
+  assert.equal((await client.putBlob(bytes, 'text/markdown')).size, bytes.length);
+  const sent = signedURLs ? hub.s3Requests : hub.requests.filter(r => r.method === 'PUT');
+  assert.deepEqual(sent.map(r => r.body), [bytes, bytes]); assert.equal(bodies.length, 2); for (const body of bodies) assert.equal(body, bytes);
+});
 test('putBlob sends raw bytes with the media type and returns sha256 and size', async t => {
   const hub = await startFakeHub({clock:fakeClock()}); t.after(() => hub.close()); const b = new Uint8Array([0,255,1,2]);
   const result = await createHubClient({baseUrl:hub.url,credential:hub.bearer,clock:fakeClock()}).putBlob(b,'application/test');

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -338,7 +339,7 @@ func launcherDesired(old launcherManaged) (launcherRepairTarget, error) {
 		target.Meta.Assets[name] = launcherHash(raw)
 	}
 	snapshot := filepath.Join(old.DataPath, "snapshots", digest)
-	target.Meta.Runtime = launcherInstall{Node: old.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(old.DataPath, "bin", target.Meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+	target.Meta.Runtime = launcherRuntime(target.Meta, snapshot)
 	target.Manifest = launcherManagedJSON(target.Meta.Runtime)
 	target.Meta.ManifestSHA256 = launcherHash(target.Manifest)
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], target.Meta.Runtime, old.ConfigPath, old.VecnetConfig, old.Home, old.Path)
@@ -565,15 +566,66 @@ func launcherPublishCAS(root *launcherRoot, name string, old, new []byte) error 
 	return launcherDurableWriteIf(root, name, new, 0o600, platform.Unchanged(filepath.Join(root.Name(), name), old, true, changed))
 }
 
+// launcherRepairedFrom reports that current is what a repair made of the recorded
+// generation. vecnet 0.2.8 repaired the launcher but did not record that while
+// something else in the project could not be repaired.
+func launcherRepairedFrom(recorded, current []byte) bool {
+	var before, after launcherManaged
+	if launcherDecode(recorded, &before) != nil || launcherDecode(current, &after) != nil {
+		return false
+	}
+	snapshot := filepath.Join(after.DataPath, "snapshots", filepath.Base(after.Runtime.Snapshot))
+	if after.Runtime != launcherRuntime(after, snapshot) {
+		return false
+	}
+	after.Version, after.BinarySHA256, after.Assets, after.Runtime = before.Version, before.BinarySHA256, before.Assets, before.Runtime
+	after.ManifestSHA256, after.UnitSHA256 = before.ManifestSHA256, before.UnitSHA256
+	return reflect.DeepEqual(before, after)
+}
+
+// launcherRuntime is where a repair puts the software that meta describes.
+func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
+	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+}
+
+// launcherInstallCommand installs the launcher again with what was chosen for it.
+func launcherInstallCommand(meta launcherManaged, start bool) string {
+	word := func(value, instead string) string {
+		if quoted, ok := shellQuote(value); ok {
+			return quoted
+		}
+		return instead
+	}
+	command := "vecnet --net " + word(meta.Profile, "PROFILE") + " launcher install --write"
+	if start {
+		command += " --start"
+	}
+	if _, err := os.Stat(meta.Node); err == nil {
+		command += " --node " + word(meta.Node, "NODE")
+	}
+	if !meta.SourceDefault {
+		command += " --source " + word(meta.Source, "SOURCE")
+	}
+	if !meta.PublicBinDefault {
+		command += " --vecnet-bin " + word(meta.PublicBin, "VECNET")
+	}
+	return command
+}
+
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
+
+// errLauncherLeft reports a project that the installed launcher does not have.
+var errLauncherLeft = errors.New("project is no longer in the launcher")
 
 // repairLauncherArtifactFor never writes the registry. MAIN owns the per-project
 // registry CAS and only receives a refreshed artifact after verification.
-// An automatic call returns errLauncherKept for the launcher of another build.
+// An automatic call returns errLauncherKept, and the row of the launcher that is
+// there, for the launcher of another build. errLauncherLeft means that nothing
+// here is about the project any more.
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
-		if err != nil && err != errLauncherKept {
+		if err != nil && err != errLauncherKept && err != errLauncherLeft {
 			err = fmt.Errorf("managed launcher upgrade pending: %w", err)
 		}
 	}()
@@ -632,6 +684,26 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err != nil {
 		return done, err
 	}
+	keeps := func(raw []byte, meta launcherManaged) bool {
+		if !automatic || localBuildReplaceable(meta.Version) && (meta.Version != localSoftwareVersion() || !localOtherBinary(meta.BinarySHA256)) {
+			return false
+		}
+		done.Hash, done.Version = launcherHash(raw), meta.Version
+		return true
+	}
+	// The record of a project that was taken out of the launcher still names the
+	// generation that had it, so what is installed now decides.
+	again := ""
+	var installed launcherManaged
+	if launcherDecode(current, &installed) == nil && launcherValidateMetadata(installed, artifact.Path) == nil {
+		if !launcherHasProject(installed.ProjectRoots, projectRoot) {
+			if keeps(current, installed) {
+				return done, errLauncherKept
+			}
+			return done, errLauncherLeft
+		}
+		again = "; review the launcher, then run " + launcherInstallCommand(installed, false)
+	}
 	var intent *launcherRepairIntent
 	pending, e := launcherManagedRead(root, "repair-pending.json")
 	if e == nil {
@@ -652,12 +724,17 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		} else {
 			history, e := launcherOpenDir(filepath.Join(filepath.Dir(artifact.Path), "repair-history"), filepath.Dir(artifact.Path), false)
 			if e != nil {
-				return done, errors.New("managed metadata hash changed; review before repair")
+				return done, errors.New("managed metadata hash changed" + again)
 			}
 			baseline, e = launcherManagedRead(history, artifact.Hash+".json")
 			history.Close()
 			if e != nil || launcherHash(baseline) != artifact.Hash {
-				return done, errors.New("managed metadata hash changed; no exact generation receipt")
+				return done, errors.New("managed metadata hash changed; no exact generation receipt" + again)
+			}
+			// Without this the launcher of such a project could never be upgraded.
+			// Everything on disk is checked against what is found here.
+			if launcherRepairedFrom(baseline, current) {
+				baseline = current
 			}
 		}
 	}
@@ -668,13 +745,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherValidateMetadata(meta, artifact.Path); err != nil {
 		return done, err
 	}
-	if automatic {
-		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && localOtherBinary(meta.BinarySHA256) {
-			return done, errLauncherKept
-		}
+	if keeps(baseline, meta) {
+		return done, errLauncherKept
+	}
+	if again == "" {
+		installed = meta // What is on disk cannot be read as a launcher.
 	}
 	if !launcherHasProject(meta.ProjectRoots, projectRoot) {
-		return done, errors.New("project root is not enrolled in this managed launcher")
+		return done, errors.New("project root is not enrolled in this managed launcher" + again)
 	}
 	resolved, e := localRegistryCanonical(projectRoot)
 	if e != nil || resolved != projectRoot {
@@ -694,7 +772,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var oldRaw []byte
 	if intent != nil {
 		if !bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest) {
-			return done, errors.New("pending target differs from current software; inspect or reinstall explicitly")
+			return done, fmt.Errorf("an earlier upgrade was not finished; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
 		if err = launcherDecode(intent.OldMetadata, &old); err != nil {
 			return done, err
@@ -711,13 +789,13 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		oldRaw = intent.OldMetadata
 		if !bytes.Equal(current, oldRaw) && !bytes.Equal(current, target.Raw) {
-			return done, errors.New("managed metadata changed during pending repair")
+			return done, fmt.Errorf("managed metadata changed during pending repair; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
 	} else {
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, errors.New("managed metadata differs from verified target")
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(installed, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))
@@ -931,4 +1009,13 @@ func launcherHasProject(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// dropLocalLauncher takes the launcher out of the record of a project that is no
+// longer in it, unless an installation has written that record again meanwhile.
+func (a *app) dropLocalLauncher(root string, seen localArtifact) error {
+	return a.updateLocalProject(root, func(p *localProject) error {
+		p.Artifacts = slices.DeleteFunc(p.Artifacts, func(art localArtifact) bool { return sameLocalArtifact(seen, art) })
+		return nil
+	})
 }

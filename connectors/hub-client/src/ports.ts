@@ -37,6 +37,9 @@ export interface HubApi {
   // An R2 reference or a same-origin URL that names blob id is exchanged for one fresh grant, then fetched from an allowed credential-free origin.
   fetchBlob(locator: BlobLocator, opts: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array>;
 }
-export type StreamStop = { reason: 'aborted' } | { reason: 'auth'; status: 401 | 403 } | { reason: 'disabled' };
+export type StreamStop = { reason: 'aborted' } | { reason: 'auth'; status: 401 | 403 } | { reason: 'disabled' }
+  // The hub answers 410 to every request once it has moved. The new address in
+  // that answer is unproven, so the client stops and never follows it.
+  | { reason: 'moved'; status: 410 };
 export interface EventStream { run(handler: (e: VecnetEvent) => Promise<void>, signal: AbortSignal): Promise<StreamStop> }
 export interface CursorStore { load(): Promise<string | null>; save(cursor: string): Promise<void> }

@@ -65,6 +65,21 @@ test('thread screen loads once on mount and refreshes exactly once on the thread
  } finally { off(); restore(); }
 });
 
+test('the participant list offers names without their control and direction characters', async () => {
+ const { installDom, El } = await import('./activity-dom-fixture.mjs');
+ const { createStore } = await import('../static/store.js');
+ const { mount } = await import('../static/threads.js');
+ const restore = installDom();
+ const api = { adminPeers: async () => ({ peers: [{ peer: { peer_id: 'peer_a', name: 'a\u202enn\u0007' }, disabled: true }] }), threads: async () => ({ threads: [], next: null }) };
+ const store = createStore({ api }), root = new El('div');
+ const off = mount(root, { api, store, me: 'peer_me', nameOf: id => id, replaceRoute() {} });
+ try {
+  await store.settled();
+  const labels = root.querySelectorAll('option').map(o => o.getAttribute('label')).filter(Boolean);
+  assert.deepEqual(labels, ['ann (disabled)']);
+ } finally { off(); restore(); }
+});
+
 test('background thread refresh keeps loaded depth and selection contains only rendered rows', async () => {
  const calls = [];
  const rows = n => Array.from({ length: n }, (_, i) => ({ thread: { thread_id: 't' + i } }));

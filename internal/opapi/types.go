@@ -131,6 +131,16 @@ type ReadResult struct {
 	Marked int `json:"marked"`
 }
 
+// ReadThreadQuery bounds POST /v1/admin/threads/{id}/read to what the caller
+// has shown. Through is the newest message of the log. UnlistedThrough is the
+// newest delivery of the inbox that an event has announced too, for the messages
+// that a log never lists: a reaction that woke the operator, or one that history
+// has expired.
+type ReadThreadQuery struct {
+	Through         string // a msg_ id of the thread
+	UnlistedThrough string // a dly_ id of any thread
+}
+
 // ReadAllQuery is POST /v1/admin/inbox/read: mark the operator's unread
 // deliveries read, all of them or only those from Sender (a peer_ id).
 // Until bounds delivery creation time (empty means now). BeforeSeq is the

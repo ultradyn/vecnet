@@ -93,7 +93,10 @@ func (h *Hub) CreatePeer(ctx context.Context, c auth.Caller, req CreatePeerReque
 	var result *CreatePeerResult
 	var cut *APIError
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		var err error
+		err := h.credentialStands(ctx, tx, c)
+		if err != nil {
+			return err
+		}
 		result, err = h.createPeerTx(ctx, tx, c, req)
 		var ce *cutError
 		if errors.As(err, &ce) {
@@ -284,12 +287,16 @@ func principalPeerCap(ctx context.Context, tx *sql.Tx, prn string, limit int) (*
 }
 
 // SetOwnPeerDisabled requires both immutable creator provenance and current
-// ownership. Even a moved operator-enrolled peer remains outside this power.
+// ownership. Even a moved operator-enrolled peer remains outside this power, and
+// so does the enable of a peer that the principal did not stop itself.
 func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID string, disabled bool) (*ProvisionedPeer, error) {
 	var result ProvisionedPeer
 	var cut *APIError
 	var changed bool
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := h.credentialStands(ctx, tx, c); err != nil {
+			return err
+		}
 		refuse := func(api *APIError) error {
 			err := provisionRefused(ctx, tx, c, "peer_patch_refused", api, nil)
 			var ce *cutError
@@ -302,12 +309,21 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 		if c.Kind != "principal" {
 			return refuse(E(http.StatusForbidden, "forbidden", "a principal credential is required"))
 		}
-		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled)
+		var archived bool
+		var stoppedBy string
+		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled,coalesce(disabled_by,?),archived_at IS NOT NULL FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, stoppedByOperator, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled, &stoppedBy, &archived)
 		if errors.Is(err, sql.ErrNoRows) {
 			return refuse(unknownPeer(peerID))
 		}
 		if err != nil {
 			return fmt.Errorf("hub: find own peer: %w", err)
+		}
+		// An archived peer counts as stopped by the operator, also when an older hub
+		// had left it enabled and the principal disabled it then.
+		if !disabled && result.Disabled && (archived || stoppedBy != c.PrincipalID) {
+			api := E(http.StatusForbidden, "operator_disabled", "the operator stopped this peer; ask the operator to enable it")
+			api.Details["peer_id"] = peerID
+			return refuse(api)
 		}
 		if result.Disabled == disabled {
 			return nil

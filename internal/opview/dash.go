@@ -98,7 +98,7 @@ func (r *Reader) Peers(ctx context.Context) ([]opapi.PeerRow, error) {
 
 	rows, err = r.Hub.DB.QueryContext(ctx, `SELECT p.created_by, p.peer_id, p.prn_id, p.name, p.kind, p.disabled,
   p.archived_at, p.capabilities, p.quota, p.location, p.presence_state, p.presence_at,
-  p.reachability, p.reach_via, p.last_seen, p.enrolled_at, p.sends_per_min, p.threads_per_hour,
+  p.reachability, p.reach_via, p.last_seen, nullif(p.enrolled_at, ''), p.sends_per_min, p.threads_per_hour,
   CASE
    WHEN EXISTS (SELECT 1 FROM credentials c WHERE c.subject_id IN (p.peer_id, p.prn_id) AND c.revoked_at IS NULL) THEN 'active'
    WHEN EXISTS (SELECT 1 FROM credentials c WHERE c.subject_id IN (p.peer_id, p.prn_id)) THEN 'revoked'
@@ -221,7 +221,9 @@ func (r *Reader) DeliveryHealth(ctx context.Context) (opapi.DeliveryHealth, erro
 	out := opapi.DeliveryHealth{Blocked: []opapi.BlockedThread{}, Failed: []opapi.FailedDelivery{}}
 	// Mirror the predecessor predicate in hub.ClaimDue, not its due-time,
 	// verification, or expiry gates: a backed-off, in-flight, unverified or
-	// not-yet-expired-by-the-ticker predecessor still serializes the thread.
+	// not-yet-expired-by-the-ticker predecessor still serializes the thread. What
+	// the hub holds for a disabled or archived peer waits for the operator, not
+	// for a retry (PROTOCOL §3.6), so it is not listed.
 	rows, err := r.Hub.DB.QueryContext(ctx, `WITH pushable AS (
   SELECT * FROM deliveries WHERE state IN ('queued', 'pushed')
    AND priority != 'hold' AND held = 0 AND route_id IS NOT NULL
@@ -231,7 +233,8 @@ func (r *Reader) DeliveryHealth(ctx context.Context) (opapi.DeliveryHealth, erro
   d.next_attempt_at, d.last_status, d.last_error
  FROM pushable d WHERE d.attempt >= 1 AND NOT EXISTS (
   SELECT 1 FROM pushable p WHERE p.recipient = d.recipient AND p.thr_id = d.thr_id AND p.event_seq < d.event_seq
- ) ORDER BY d.recipient, d.thr_id, d.event_seq`)
+ ) AND EXISTS (SELECT 1 FROM peers r WHERE r.peer_id = d.recipient AND r.disabled = 0 AND r.archived_at IS NULL)
+ ORDER BY d.recipient, d.thr_id, d.event_seq`)
 	if err != nil {
 		return out, fmt.Errorf("opview: blocked deliveries: %w", err)
 	}

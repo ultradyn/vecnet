@@ -1583,6 +1583,18 @@ async function withMountedSettings(hub, run) {
   finally { off(); for (const [key, value] of Object.entries(prev)) globalThis[key] = value; }
 }
 
+// The light theme filters main, and a filter holds the position:fixed parts inside it.
+test('the status text is outside the page and goes with it', async () => {
+  let body;
+  const status = () => walkSt(body, e => e.attrs.role === 'status' && e.className === 'st-sr').length;
+  await withMountedSettings(fakeHub({ preferences: rows({ installed: true }) }), async ({ root }) => {
+    body = document.body;
+    assert.equal(status(), 1);
+    assert.equal(walkSt(root, e => e.className === 'st-sr').length, 0);
+  });
+  assert.equal(status(), 0);
+});
+
 test('retention warnings name every known affected setting and tolerate absent key metadata', async t => {
   const explanation = 'The new limit applies to rows created from now on. Existing rows keep their previous rule unless you also approve applying it to existing data.';
   for (const c of [

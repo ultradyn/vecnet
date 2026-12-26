@@ -18,7 +18,7 @@ const TOKENS = [
 // In whsec_auth=Bearer VALUE the pattern takes the word Bearer too. It is kept, because VALUE is hidden only behind it.
 const glued = (token: string, next = ' ') => /bearer(?=\s$)|https?(?=:$)/i.exec(token.slice(-6) + next)?.[0] ?? '';
 function redactTokens(s: string): string {
-  return TOKENS.reduce((text, token) => text.replace(token, (m, at: number, all: string) => `[redacted]${glued(m, all[at + m.length])}`), s);
+  return TOKENS.reduce((text, token) => text.replace(token, (m, at: number, all: string) => `[redacted]${glued(m, all[matchEnd(/\\*/y, all, at + m.length)])}`), s);
 }
 export function redactText(s: string): { text: string; changed: boolean } {
   const text = redactSecrets(s).replace(/https?:\/\/[^\s)]+/gi, url => {

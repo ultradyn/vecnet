@@ -70,7 +70,7 @@ func subscriptionHealth(h events.Health, expires, refresh *time.Time, now time.T
 		case events.PausedUnauthorized:
 			return opapi.HealthPausedAuth, "The peer was disabled or moved, or its login was replaced or revoked. Enable the peer or link the right account, then ask the dot to subscribe again."
 		case events.PausedCredentialRotated:
-			return opapi.HealthPausedAuth, "The bearer that subscribed was rotated. The holder of the new bearer must subscribe again."
+			return opapi.HealthPausedAuth, "The bearer that subscribed was rotated, or ended by a link code or an archive. The holder of the new credential must subscribe again."
 		default:
 			return opapi.HealthPausedAuth, "Paused: " + *h.PausedReason + "."
 		}

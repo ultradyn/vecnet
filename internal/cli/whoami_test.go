@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/XertroV/vecnet/internal/cli"
 )
 
 const whoamiStalePeer = "peer_00000000000000000000000002"
@@ -41,7 +43,7 @@ func TestWhoamiAuthenticatedIdentity(t *testing.T) {
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/hub/identity" {
 					http.NotFound(w, r) // Existing best-effort TOFU convention.
 					return
@@ -103,7 +105,7 @@ func TestWhoamiErrorsAndUsage(t *testing.T) {
 		{"invalid JSON", `not JSON`, "bad_response:", http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/hub/identity" {
 					http.NotFound(w, r)
 					return
@@ -127,7 +129,7 @@ func TestWhoamiErrorsAndUsage(t *testing.T) {
 	}
 	t.Run("bad arguments before HTTP", func(t *testing.T) {
 		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(cli.OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			http.Error(w, "unexpected request", http.StatusInternalServerError)
 		}))

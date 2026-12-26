@@ -1,15 +1,19 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
+import { chmod, cp, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
+import { standInMounts } from '../fixtures/mounts.ts';
 import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import plugin from '../../src/backends/paseo/index.ts';
+import { validateSchema } from '../../src/contract/metadata.ts';
+import type { Schema } from '../../src/contract/metadata.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
@@ -20,13 +24,20 @@ async function run(argv: string[], env?: Record<string, string>, signal?: AbortS
     child.on('error', reject); child.on('close', code => resolve({code:code ?? 1, stdout, stderr}));
   });
 }
-async function harness(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
-  const repo = join(root, 'repo'), ws = join(root, 'ws'); await mkdir(repo); await mkdir(ws);
+// Git makes the repository once and each test gets a copy: a process that starts Git takes about 0.1 s on Windows.
+let made: ReturnType<typeof makeRepo> | undefined;
+after(async () => { if (made) await removeTree((await made).repo); });
+async function makeRepo() {
+  const repo = await mkdtemp(join(tmpdir(), 'paseo-repo-'));
   async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   await git('init', '-b', 'main'); await git('config', 'user.name', 'Test'); await git('config', 'user.email', 'test@example.invalid');
   await writeFile(join(repo, 'file'), 'base'); await git('add', 'file'); await git('-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
-  const base = await git('rev-parse', 'HEAD');
+  return {repo, base:await git('rev-parse', 'HEAD')};
+}
+async function harness(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
+  const repo = join(root, 'repo'), ws = join(root, 'ws'), first = await (made ??= makeRepo()), base = first.base; await mkdir(ws); await cp(first.repo, repo, {recursive:true, preserveTimestamps:true});
+  async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   const stateFile = join(root, 'state.json'), logFile = join(root, 'log.jsonl');
   const state = {presets: [
     {name:'sol', provider_model:'codex/gpt', mode:'full-access'},
@@ -38,13 +49,13 @@ async function harness(t: TestContext) {
     doctor:{ok:true, checks:[] as Array<{name:string; ok:boolean; detail:string}>}, launch:undefined as Record<string,unknown>|undefined,
     ambiguousLaunch:undefined as 'null'|'malformed'|'nonzero'|undefined, sendCode:0};
   await writeFile(logFile, '');
-  const saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [];
+  const saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [], sleeps:number[] = [];
   let failed = [] as string[], botActive = true;
   const ctx:PluginContext = {
     host:'test-host', redact:s => s.replaceAll('SECRET', '[redacted]'), now:() => new Date('2026-11-05T00:00:00Z'),
     store:{get:k=>saved.get(k), set:(k,v)=>{saved.set(k,v);}, delete:k=>{saved.delete(k);}, keys:(p='')=>[...saved.keys()].filter(k=>k.startsWith(p))},
     log:{info:s=>{logs.push(s);}, warn:s=>{logs.push(s);}, error:s=>{logs.push(s);}},
-    checkRoute:async()=>({ok:true, models:['gpt']}), readSecretFile:async()=>{throw new Error('unexpected secret read');}, sleep:async()=>{throw new Error('unexpected sleep');},
+    checkRoute:async()=>({ok:true, models:['gpt']}), readSecretFile:async()=>{throw new Error('unexpected secret read');}, sleep:async ms=>{sleeps.push(ms);},
     exec:async(argv, opts)=>{
       calls.push({argv, timeoutMs:opts.timeoutMs, env:opts.env});
       if (argv[0] === 'systemctl') {
@@ -61,7 +72,9 @@ async function harness(t: TestContext) {
   async function save() { await writeFile(stateFile, JSON.stringify(state)); }
   async function entries() { return (await readFile(logFile,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s) as {args:string[]; cwd:string; messageFile?:string; mode?:number; prompt?:string}); }
   async function create() { await save(); return plugin.create(config, ctx); }
-  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, git, save, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
+  // As a settle leaves the directory of the bridge.
+  async function ended() { const now = JSON.parse(await readFile(stateFile,'utf8')); for (const agent of now.agents) agent.archived = true; await writeFile(stateFile, JSON.stringify(now)); }
+  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
 }
 async function take(handle:SessionHandle, count:number, after?:TurnCursor) {
   const it = handle.turns(after)[Symbol.asyncIterator](); const out=[];
@@ -128,12 +141,24 @@ test('health: doctor exit 1 is parsed; a failed paseo-bridge-watch unit shows in
   assert.equal((await h.entries()).find(x=>x.args[1]==='doctor')?.cwd,h.ws); assert.ok(h.calls.find(x=>x.argv.includes('doctor'))!.timeoutMs>=300_000);
   h.state.doctor={ok:true,checks:[]}; await h.save(); h.healthUnits([],false); assert.equal((await b.health()).ok,process.platform !== 'linux'); h.healthUnits([]); assert.equal((await b.health()).ok,true);
 });
+test('capabilities and health check the routes of all presets at the same time, and keep the order of the presets', async t => {
+  const h=await harness(t), presets=h.config.presets as Record<string,{preset:string; service_tier:string; route?:{base_url:string}}>;
+  for (const [i,name] of ['sol','claude','muse'].entries()) presets[name].route={base_url:`http://127.0.0.1:${1001+i}/v1`};
+  const open=new Map<string,(ok:boolean)=>void>(); h.ctx.checkRoute=route=>new Promise(resolve=>open.set(route.base_url.slice(17,21),ok=>resolve({ok,models:[]})));
+  const b=await h.create(), answer=async()=>{
+    while(open.size<3) await new Promise(resolve=>setTimeout(resolve,5));
+    open.get('1003')!(true); open.get('1002')!(false); open.get('1001')!(true); open.clear();
+  };
+  const [caps]=await Promise.all([b.capabilities(),answer()]); assert.deepEqual(caps.presets.map(x=>x.id),['sol','muse','cursor']);
+  const [health]=await Promise.all([b.health(),answer()]); assert.deepEqual(health.degraded,['preset route unavailable']);
+});
 test('turns: a wait with inner idle yields one turn_finished with the best-effort final block and launch.final_text best_effort; timeout waits again; error → failed turn', async t => {
   const h=await harness(t); h.state.waits=[{agentId:'a1',status:'timeout'},{agentId:'a1',status:'permission'},{agentId:'a1',status:'permission'},{agentId:'a1',status:'idle'},{agentId:'a1',status:'error',message:'SECRET failure'}]; h.state.reads=[['[User] question','thinking','[Thought] hidden','[Tool] command','final answer','second line']]; const b=await h.create(), s=await b.launch(h.spec,h.hooks); const rows=await take(s,3);
   assert.equal(rows[0].event.type,'progress'); assert.match(JSON.stringify(rows[0].event),/waiting for permission in Paseo/);
   const e=rows[1].event; assert.equal(e.type,'turn_finished'); if(e.type!=='turn_finished') throw Error(); assert.equal(e.finalText,'final answer\nsecond line'); assert.equal(e.usage?.best_effort,1); assert.equal(e.outcome,'completed'); assert.deepEqual(e.consumed,[]); assert.equal(JSON.parse(rows[1].cursor.value).line,6); assert.match(JSON.parse(rows[1].cursor.value).last,/^[a-f0-9]{64}$/);
   const failure=rows[2].event; assert.equal(failure.type,'turn_finished'); if(failure.type!=='turn_finished') throw Error(); assert.equal(failure.outcome,'failed'); assert.equal(failure.finalText,'[redacted] failure');
   assert.equal((await h.entries()).filter(x=>x.args[1]==='wait').length,5); assert.ok(h.calls.filter(x=>x.argv.includes('wait')).every(x=>x.timeoutMs===32_000)); assert.equal(h.logs.length,1);
+  assert.deepEqual(h.sleeps,[3000,3000],'a pause after each permission wait, none after a timeout or a completion');
 });
 test('turns: merged lines and a re-read never yield the same turn twice (hash dedupe)', async t => {
   const h=await harness(t); h.state.waits=[{status:'idle'},{status:'idle'},{status:'error',message:'end'}]; h.state.reads=[['[User] x','same answer'],['same answer']]; const b=await h.create(), s=await b.launch(h.spec,h.hooks); const first=(await take(s,1))[0]; const rows=await take(s,1,first.cursor);
@@ -202,7 +227,7 @@ test('findByTag/listOwned read name and see only vl- names', async t => {
   h.ctx.exec=async()=>{throw Error('unreachable');}; await assert.rejects(b.reattach({backend:'paseo',host:'test-host',id:'a1'},h.hooks),/unreachable/);
 });
 test('cleanupWorkspace refuses outside workspace_root, a dirty tree or a missing branch; removes a clean one', async t => {
-  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId); assert.ok(b.cleanupWorkspace);
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId); await h.ended(); assert.ok(b.cleanupWorkspace);
   const clean=b.cleanupWorkspace!.bind(b); assert.equal((await clean({...s.ref,extra:{...s.ref.extra,workspace:h.repo}})).removed,false);
   await symlink(h.repo,join(h.ws,'escape')); assert.equal((await clean({...s.ref,extra:{...s.ref.extra,workspace:join(h.ws,'escape')}})).removed,false);
   await writeFile(join(ws,'dirty'),'dirty'); assert.equal((await clean(s.ref)).removed,false); await rm(join(ws,'dirty'));
@@ -247,10 +272,109 @@ test('settle refuses a non-idle wait without archiving or removing work', async 
 });
 
 test('cleanup refuses a branch checked out in another worktree', async t => {
-  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), elsewhere=join(h.root,'elsewhere');
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), elsewhere=join(h.root,'elsewhere'); await h.ended();
   await h.git('worktree','add','--force',elsewhere,'launch/job_test');
   assert.equal((await b.cleanupWorkspace!(s.ref)).reason,'branch_checked_out_elsewhere');
   await access(join(h.ws,h.spec.jobId)); await access(elsewhere);
+});
+
+test('cleanup knows the worktree by its record when its .git is a link to it, which Git does not remove', { skip: process.platform === 'win32' ? 'Windows lets no user make such a link' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)), dotGit=join(ws,'.git'); await h.ended();
+  const own=await h.git('-C',ws,'rev-parse','--absolute-git-dir'), file=await readFile(dotGit); await rm(dotGit); await symlink(own,dotGit); assert.equal(await h.git('-C',ws,'rev-parse','--git-dir'),'.git');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws}); await access(join(ws,'file'));
+  const elsewhere=join(h.root,'elsewhere'); await h.git('worktree','add','--force',elsewhere,'launch/job_test');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_checked_out_elsewhere'}); await h.git('worktree','remove',elsewhere);
+  await rm(dotGit); await writeFile(dotGit,file); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup does not look into the other worktrees, of which one can lie on a mount that hangs, and still knows their branches', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), exec=h.ctx.exec; await h.ended();
+  await h.git('worktree','add','--detach',join(h.root,'loose')); await h.git('worktree','add','-b','side',join(h.root,'side'));
+  // "git worktree list" looks into each of them, and then not even SIGKILL ends it. Here it fails instead.
+  h.ctx.exec=async(argv,opts)=>argv.includes('list')?{code:-1,stdout:'',stderr:''}:exec(argv,opts);
+  const clean=()=>b.cleanupWorkspace!(s.ref);
+  await h.git('checkout','--ignore-other-worktrees','launch/job_test'); assert.deepEqual(await clean(),{removed:false,reason:'branch_checked_out_elsewhere'});
+  await h.git('checkout','main'); assert.deepEqual(await clean(),{removed:true});
+});
+
+test('cleanup keeps a workspace while another worktree lies in an ignored directory of it', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), side=join(ws,'.worktrees','side'); await h.ended();
+  await writeFile(join(h.repo,'.git','info','exclude'),'.worktrees/\n'); await h.git('worktree','add','-b','side',side);
+  await writeFile(join(side,'file'),'changed'); await writeFile(join(side,'new'),'uncommitted');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'nested_repository'});
+  assert.equal(await readFile(join(side,'file'),'utf8'),'changed'); assert.equal(await readFile(join(side,'new'),'utf8'),'uncommitted');
+  await h.git('worktree','remove','--force',side);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('cleanup keeps a clean workspace while its agent is listed and live, by id or by tag, and when the bridge cannot say', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), clean=b.cleanupWorkspace!.bind(b);
+  const live={removed:false,reason:'session_not_settled'}, byTag={backend:'paseo',host:'test-host',id:'',extra:{tag:h.spec.tag}};
+  for (const status of ['running','idle','error']) {
+    h.state.agents=[{id:s.ref.id,name:'renamed by somebody',status,archived:false}]; await h.save();
+    assert.deepEqual(await clean(s.ref),live,status);
+  }
+  // A launch that lost the answer knows no id, and one after a capacity handoff has an older id in the ledger.
+  h.state.agents=[{id:'a9',name:`${h.spec.tag} test job`,status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(byTag),live); assert.deepEqual(await clean(s.ref),live);
+  h.saved.set(`ref:${h.spec.tag}`,JSON.stringify({...s.ref,id:'a8'})); h.state.agents=[{id:'a8',name:'renamed by somebody',status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(s.ref),live,'the agent that a handoff left in the store');
+  const exec=h.ctx.exec;
+  for (const answer of [{code:1,stdout:'',stderr:''},{code:0,stdout:'{}',stderr:''},undefined]) {
+    h.ctx.exec=async(argv,opts)=>{ if(argv[0]!=='fake-paseo-bridge') return exec(argv,opts); if(!answer) throw Error('unreachable'); return answer; };
+    assert.deepEqual(await clean(s.ref),{removed:false,reason:'unreachable'});
+  }
+  h.ctx.exec=exec; await access(join(ws,'file'));
+  h.state.agents=[{id:s.ref.id,name:h.spec.tag,status:'exited',archived:false},{id:'a2',name:`${h.spec.tag}_other job`,status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('cleanup keeps a workspace with a mount at or below it, and looks for one before it touches anything there', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
+  const mounts=[ws], touched=standInMounts(t,mounts); h.calls.length=0;
+  for (const at of [ws,join(ws,'ignored','data')]) {
+    mounts[0]=at; assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'}); assert.deepEqual([h.calls,touched(ws)],[[],[]]);
+  }
+  mounts[0]=join(await realpath(join(h.repo,'.git','worktrees',h.spec.jobId)),'data'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'},'its own Git directory');
+  mounts.pop(); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('a removal gets ten minutes, and one that fails is reported with its path', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
+  await h.git('worktree','lock',ws); h.calls.length=0;
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws});
+  assert.deepEqual(h.calls.filter(x=>x.argv.includes('remove')).map(x=>x.timeoutMs),[600_000]);
+  await h.git('worktree','unlock',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup tells a workspace that could not be checked from one that is gone or on no branch', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), exec=h.ctx.exec; await h.ended();
+  h.ctx.exec=async(argv,opts)=>argv.includes('status')?{code:128,stdout:'',stderr:'fatal'}:exec(argv,opts);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'});
+  const root=h.config.workspace_root; h.config.workspace_root=join(h.root,'gone'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); h.config.workspace_root=root; h.ctx.exec=exec;
+  await h.git('-C',ws,'switch','--detach'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
+  await h.git('worktree','remove','--force',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'missing_workspace_metadata'});
+});
+
+test('cleanup keeps a workspace while the list of worktrees cannot be read', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks); await h.ended();
+  const list=await h.git('-C',join(h.ws,h.spec.jobId),'rev-parse','--path-format=absolute','--git-path','..'); await chmod(list,0o300);
+  try { assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); } finally { await chmod(list,0o700); }
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup keeps, and the settle names, work that "git status" does not show', async t => {
+  const h=await harness(t); h.state.waits=[{agentId:'a1',status:'idle'}]; const b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId);
+  await h.git('config','status.showUntrackedFiles','no'); await writeFile(join(ws,'new'),'uncommitted');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.match((await s.settle('requested')).summary ?? '',/uncommitted changes left/);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'dirty_workspace'});
+  await rm(join(ws,'new')); await h.git('-C',ws,'update-index','--assume-unchanged','file'); await writeFile(join(ws,'file'),'changed');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'files_hidden_from_status'});
+  assert.equal(await readFile(join(ws,'file'),'utf8'),'changed');
+  await h.git('-C',ws,'update-index','--no-assume-unchanged','file'); await h.git('-C',ws,'checkout','--','file');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
 });
 
 test('idle rereads with no new text emit no phantom completion and do not reset activity', async t => {
@@ -267,6 +391,46 @@ test('idle rereads with no new text emit no phantom completion and do not reset 
   };
   const rows=[]; for await(const row of s.turns(undefined,abort.signal)) rows.push(row);
   assert.equal(rows.length,1); assert.equal((await s.activity()).lastActivityAt,'2026-11-05T00:00:00.000Z');
+  assert.deepEqual(h.sleeps,[3000],'none after the wait that took hours, one after the same completion again');
+});
+
+test('the pause of an idle session is what is left of poll_ms after the wait, and never longer than that', async t => {
+  const h=await harness(t), abort=new AbortController(), config={...h.config,poll_ms:4000}; h.state.waits=[{agentId:'a1',status:'idle'}]; h.state.reads=[['answer']]; await h.save();
+  const s=await (await plugin.create(config,h.ctx)).launch(h.spec,h.hooks), original=h.ctx.exec, took=[0,1000,4000,9000,-3_600_000]; let now=0, waits=0;
+  h.ctx.now=()=>new Date(now);
+  h.ctx.exec=async(argv,opts)=>{ if(argv.includes('wait')) { if(waits>took.length) { abort.abort(); return {code:0,stdout:JSON.stringify({stdout:JSON.stringify({status:'timeout'})}),stderr:''}; } now+=took[waits-1]??0; waits++; } return original(argv,opts); };
+  const rows=[]; for await(const row of s.turns(undefined,abort.signal)) rows.push(row);
+  assert.equal(rows.length,1); assert.deepEqual(h.sleeps,[4000,3000,4000]);
+});
+
+test('the config takes poll_ms as a whole number of milliseconds above 0', () => {
+  const valid=(poll_ms:unknown)=>validateSchema(plugin.configSchema as Schema,{bridge_bin:'paseo-bridge',workspace_root:'/ws',presets:{},poll_ms}).length===0;
+  assert.deepEqual([1,3000,0,-1,1.5,'3s'].map(valid),[true,true,false,false,false,false]);
+});
+
+test('the pause of an idle session ends with its stream, and a send ends it at once', async t => {
+  const h=await harness(t), item=(id:string)=>({items:[{deliveryId:id,messageId:id,from:'peer',text:id,attachments:[]}]});
+  h.state.waits=[{status:'idle'},{status:'idle'},{status:'idle'},{status:'idle'},{status:'idle'}]; h.state.reads=[['one'],[],['two'],[]];
+  let paused!:()=>void, pause=new Promise<void>(resolve=>{paused=resolve;});
+  h.ctx.sleep=(_ms,signal)=>new Promise((_resolve,reject)=>{ signal!.addEventListener('abort',()=>reject(signal!.reason),{once:true}); paused(); });
+  const s=await (await h.create()).launch(h.spec,h.hooks), abort=new AbortController(), it=s.turns(undefined,abort.signal)[Symbol.asyncIterator]();
+  const text=(row:IteratorResult<{event:TurnEvent}>)=>row.done?undefined:'finalText' in row.value.event&&row.value.event.finalText;
+  assert.equal(text(await it.next()),'one');
+  const second=it.next(); await pause; pause=new Promise<void>(resolve=>{paused=resolve;});
+  await s.send(item('d1'),'start'); assert.equal(text(await second),'two');
+  const end=it.next(); await pause; assert.equal(getEventListeners(abort.signal,'abort').length,1);
+  abort.abort(); assert.equal((await end).done,true); assert.equal(getEventListeners(abort.signal,'abort').length,0);
+});
+
+test('a send during the wait of an idle session leaves out the pause', async t => {
+  const h=await harness(t); h.state.waits=[{status:'idle'},{status:'permission'},{status:'idle'}]; h.state.reads=[['one'],['two']];
+  const s=await (await h.create()).launch(h.spec,h.hooks), original=h.ctx.exec; let waits=0;
+  h.ctx.exec=async(argv,opts)=>{
+    const result=await original(argv,opts);
+    if(argv.includes('wait') && ++waits===2) await s.send({items:[{deliveryId:'d1',messageId:'d1',from:'peer',text:'next',attachments:[]}]},'start');
+    return result;
+  };
+  assert.deepEqual((await take(s,3)).map(x=>x.event.type),['turn_finished','progress','turn_finished']); assert.deepEqual(h.sleeps,[]);
 });
 
 test('different completions A B A have distinct turn ids while replay keeps the same id', async t => {
@@ -514,7 +678,7 @@ test('launch through a configured root alias stores canonical provenance and pre
   await symlink(h.ws,alias); h.config.workspace_root=alias;
   const root=await realpath(h.ws), workspace=join(root,h.spec.jobId);
   assert.equal(await realpath(alias),root); assert.notEqual(alias,root);
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks);
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks); await h.ended();
   assert.equal(h.config.workspace_root,alias,'canonical provenance does not rewrite the trusted configuration');
   assert.equal(s.ref.extra?.workspace,workspace);
   for(const key of [`ref:${h.spec.tag}`,`id:${s.ref.id}`]) assert.deepEqual(JSON.parse(h.saved.get(key)!),s.ref);
@@ -531,7 +695,7 @@ test('launch through a configured root alias stores canonical provenance and pre
 test('cleanup through a configured root alias still refuses distinct roots, junction escapes, dirty trees, missing branches and other worktrees', async t => {
   const h=await harness(t), alias=join(h.root,'configured-root');
   await symlink(h.ws,alias); h.config.workspace_root=alias;
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=await realpath(join(h.ws,h.spec.jobId));
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
   const clean=b.cleanupWorkspace!.bind(b);
   const distinct=join(h.root,'ws-other'), foreign=join(distinct,h.spec.jobId);
   await mkdir(foreign,{recursive:true}); await writeFile(join(foreign,'keep'),'unrelated work');
@@ -581,7 +745,7 @@ test('a failed launch through a configured root alias preserves canonical proven
 
 test('launch creates a missing configured root before resolving canonical workspace provenance', async t => {
   const h=await harness(t); await rm(h.ws,{recursive:true});
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=join(await realpath(h.ws),h.spec.jobId);
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=join(await realpath(h.ws),h.spec.jobId); await h.ended();
   assert.equal(s.ref.extra?.workspace,workspace);
   assert.equal((await h.entries()).find(x=>x.args[1]==='launch')!.cwd,process.cwd());
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});

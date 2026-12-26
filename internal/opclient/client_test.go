@@ -91,7 +91,10 @@ func TestReadsDecode(t *testing.T) {
 		{"inbox", "GET", "/v1/admin/inbox", "before=dly_a&limit=7&unread=1", fixture[opapi.Inbox](), func(c *Client) (any, error) {
 			return c.Inbox(ctx, opapi.InboxQuery{Limit: 7, Before: "dly_a", UnreadOnly: true})
 		}, nil},
-		{"read", "POST", "/v1/admin/threads/thr_a/read", "", fixture[opapi.ReadResult](), func(c *Client) (any, error) { return c.ReadThread(ctx, "thr_a") }, nil},
+		{"read", "POST", "/v1/admin/threads/thr_a/read", "", fixture[opapi.ReadResult](), func(c *Client) (any, error) { return c.ReadThread(ctx, "thr_a", opapi.ReadThreadQuery{}) }, nil},
+		{"read through", "POST", "/v1/admin/threads/thr_a/read", "through=msg_a&unlisted_through=dly_a", fixture[opapi.ReadResult](), func(c *Client) (any, error) {
+			return c.ReadThread(ctx, "thr_a", opapi.ReadThreadQuery{Through: "msg_a", UnlistedThrough: "dly_a"})
+		}, nil},
 		{"threads", "GET", "/v1/admin/threads", "archived=false&cursor=a%2B%2F%3D&exclude_participant=peer_b&limit=7&participant=peer_a&q=needle+%26", fixture[opapi.ThreadPage](), func(c *Client) (any, error) {
 			return c.Threads(ctx, opapi.ThreadQuery{Archived: new(bool), Q: "needle &", Participant: "peer_a", ExcludeParticipant: "peer_b", Cursor: "a+/=", Limit: 7})
 		}, nil},

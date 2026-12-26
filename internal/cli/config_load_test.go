@@ -101,7 +101,7 @@ func TestEnrolChecksConfigBeforeRedeeming(t *testing.T) {
 	}
 	readOnlyDir(t, filepath.Dir(path))
 	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	srv := httptest.NewServer(OwnRequests(t, func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	t.Cleanup(srv.Close)
 	code, _, errs := pinRun(env, "enrol", "--hub", srv.URL, "--token", "vn_enrol_tok", "--profile", "p")
 	if code != 1 || requests.Load() != 0 || !strings.Contains(errs, "invitation was not redeemed") || !strings.Contains(errs, filepath.Dir(path)) {
@@ -113,7 +113,7 @@ func TestEnrolChecksConfigBeforeRedeeming(t *testing.T) {
 func enrolHub(t *testing.T, status int) (url string, requests *atomic.Int32) {
 	t.Helper()
 	requests = new(atomic.Int32)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
 		if status != http.StatusOK {
 			w.WriteHeader(status)
@@ -155,7 +155,7 @@ func TestEnrolKeepsCredentialsOfHalfWrittenConfig(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path, env := pinTestEnv(t, first+rest)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if err := cliFixtureWriteFile(path, []byte(tc.found), 0600); err != nil {
 					t.Error(err)
 				}
@@ -212,7 +212,7 @@ func meetEdits(t *testing.T, config, profile string, edits ...string) (path stri
 	rewritten := enrolRewritten
 	t.Cleanup(func() { enrolRewritten = rewritten })
 	enrolRewritten = func() { put(); rewritten() }
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		put()
 		fmt.Fprint(w, `{"peer_id":"peer_00000000000000000000000001","secret":"vn_peer_DO_NOT_PRINT_1","name":"x"}`)
 	}))
@@ -473,7 +473,7 @@ func TestEnrolNeedsBackupBeforeRedeeming(t *testing.T) {
 // the backup is the only copy.
 func TestEnrolKeepsBackupWhenSaveFails(t *testing.T) {
 	path, env := pinTestEnv(t, enrolOldProfile)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := os.Remove(path); err != nil {
 			t.Error(err)
 		}
@@ -496,7 +496,7 @@ func TestEnrolNamesBackupItCannotDelete(t *testing.T) {
 		t.Skip("no directory permission keeps this user from deleting the file")
 	}
 	path, env := pinTestEnv(t, enrolOldProfile)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		readOnlyDir(t, filepath.Dir(path))
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
@@ -617,7 +617,7 @@ func TestEnrolReservesSpaceForConfigFromBefore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path, env := pinTestEnv(t, all)
 			var requests atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				if err := cliFixtureWriteFile(path, []byte(half), 0600); err != nil {
 					t.Error(err)
@@ -648,7 +648,7 @@ func TestEnrolReserveLastsForTheRequest(t *testing.T) {
 		}
 		return files
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		defer w.WriteHeader(http.StatusUnauthorized)
 		files := reserves()
 		if len(files) != 1 {
@@ -685,7 +685,7 @@ func TestEnrolKeepsEditMadeDuringRequest(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path, env := pinTestEnv(t, enrolOldProfile)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 				if err := cliFixtureWriteFile(path, []byte(tc.edited), 0600); err != nil {
 					t.Error(err)
 				}

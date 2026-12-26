@@ -38,7 +38,7 @@ type claudeCanaryFixture struct {
 func newClaudeCanaryFixture(t *testing.T) *claudeCanaryFixture {
 	t.Helper()
 	f := &claudeCanaryFixture{home: t.TempDir(), hits: &atomic.Int32{}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
 		http.NotFound(w, r)
 	}))
