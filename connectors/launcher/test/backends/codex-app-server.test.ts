@@ -1165,6 +1165,20 @@ for (const how of ['settle', 'cancel', 'idle'] as const) for (const lost of ['th
   });
 }
 
+for (const how of ['settle', 'cancel'] as const) for (const seconds of [14, 40]) {
+  test(`the result of a turn that ended while the launcher was down is posted before a ${how} ends the job, although Codex cannot read its history for ${seconds} s`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); h.daemon.crash();
+    f.daemon.complete(s.thread().turns[0].id, [final('the result')]); f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' }); await s.restart();
+    const { d, state } = await askEnd(s, how, job); await settle();
+    for (let n = 0; n < seconds; n++) { h.clock.advance(1000); await settle(5); }
+    assert.equal(h.statuses(job.jobId).length, 2); f.daemon.setMethodUnavailable('thread/turns/list');
+    for (let n = 0; n < 60 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [state]); assert.deepEqual(h.replies(job.thread).map(r => r.content.text), ['the result']);
+    await until(() => s.receipts(d!.delivery_id).length > 0 && s.receipts(job.d.delivery_id).length > 0, 'the receipts');
+    assert.deepEqual([s.receipts(d!.delivery_id), s.receipts(job.d.delivery_id)].map(r => r.map(x => x.state)), [['processed'], ['processed']]);
+  });
+}
+
 test('an archive goes out only behind its note, and a settle that could not write it is tried again', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), set = f.ctx.store.set; let refused = 0;
   f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');

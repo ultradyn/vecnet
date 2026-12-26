@@ -1498,6 +1498,50 @@ for (const how of ['settle', 'cancel'] as const) {
     s.clock.advance(1000); await tick(); assert.equal(s.statuses().length, 1);
   });
 }
+/** From now on every call to the backend fails while `away` is set, its stream too. */
+function backendAway(s: Awaited<ReturnType<typeof setup>>) {
+  const state = { away: false }, h = s.handle, { turns, activity, interrupt, settle: end } = h, gate = () => { if (state.away) throw new Error('backend unreachable'); };
+  h.activity = async () => { gate(); return activity.call(h); }; h.interrupt = async why => { gate(); return interrupt.call(h, why); }; h.settle = async mode => { gate(); return end.call(h, mode); };
+  h.turns = async function* (after, signal) { gate(); for await (const item of turns.call(h, after, signal)) { gate(); yield item; } };
+  return state;
+}
+for (const how of ['settle', 'cancel'] as const) {
+  const ask = (s: Awaited<ReturnType<typeof setup>>) => how === 'cancel' ? s.lane.cancel('req') : s.lane.settle('requested', 'settled'), over = how === 'cancel' ? 'cancelled' : 'succeeded';
+  for (const seconds of [14, 40, 3600]) test(`a turn that ended while the launcher was down is posted before a ${how} ends the job, although the backend then does not answer for ${seconds} s`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' }), state = backendAway(s); s.publish(finished('one', 'the result')); state.away = true; s.lane.attach(s.handle); await tick(); await ask(s);
+    for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []); state.away = false;
+    for (let n = 0; n < 45; n++) { s.clock.advance(1000); await tick(); }
+    assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [over]);
+  });
+  test(`a finished turn whose event the backend could not build is read again before a ${how} ends the job`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), state = backendAway(s); await s.emit({ type: 'turn_started', turnId: 'one', at: 'now', consumed: [] }); await s.lane.stop();
+    const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick();
+    state.away = true; await s.emit(finished('one', 'the result')); state.away = false; if (how === 'cancel') await next.cancel('req'); else await next.settle('requested', 'settled');
+    for (let n = 0; n < 4; n++) { s.clock.advance(1000); await tick(); }
+    assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [over]);
+  });
+  test(`a ${how} ends a running turn at once, also behind a stream that failed`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' }), turns = s.handle.turns.bind(s.handle); let broken = false;
+    s.handle.turns = async function* (after, signal) { if (!broken) { broken = true; throw new Error('stream lost'); } yield* turns(after, signal); };
+    s.lane.attach(s.handle); await tick(); s.clock.advance(1000); await tick(); await ask(s); await tick(); assert.deepEqual(s.statuses().map(x => x.state), [over]);
+  });
+}
+/** A turn has ended, and the backend takes `ms` to read it. */
+async function slowRead(t: TestContext, ms: number) {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }), turns = s.handle.turns.bind(s.handle);
+  s.handle.turns = async function* (after, signal) { for await (const item of turns(after, signal)) { await s.clock.sleep(ms, signal); yield item; } };
+  s.lane.attach(s.handle); await tick(); await s.emit(finished('one', 'the result')); return s;
+}
+test('a settle waits for the text of a turn that ended a moment before, for 10 s at most', async t => {
+  const s = await slowRead(t, 1500); await s.lane.settle('requested', 'settled'); assert.deepEqual(s.statuses(), []);
+  for (let n = 0; n < 6; n++) { s.clock.advance(500); await tick(); } assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+  const late = await slowRead(t, 60_000); await late.lane.settle('requested', 'settled');
+  for (let n = 0; n < 9; n++) { late.clock.advance(1000); await tick(); } assert.deepEqual(late.statuses(), []);
+  late.clock.advance(1000); await tick(); assert.deepEqual(results(late), []); assert.deepEqual(late.statuses().map(x => x.state), ['succeeded']);
+});
+test('a cancel does not wait for the text of a turn that ended a moment before', async t => {
+  const s = await slowRead(t, 1500); await s.lane.cancel('req'); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+});
 test('a message whose answer was lost is not sent again behind a cancel, also when a turn is held for it, and gets the receipt of that turn', async t => {
   const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt; let tries = 0;
   s.handle.send = async (...args) => { tries++; await send(...args); throw new Error('answer lost'); }; s.handle.interrupt = async () => { throw new Error('unreachable'); };

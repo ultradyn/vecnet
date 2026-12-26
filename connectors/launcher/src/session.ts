@@ -79,7 +79,7 @@ const UPLOAD_LIMIT_MS = 60_000;
 const UPLOAD_SPARE_MS = 5000, UPLOAD_LEAST_MS = 3000;
 /** The hub deletes an upload that no message names after a day. */
 const UPLOAD_LIFE_MS = 86_400_000;
-/** The end of a job waits this long at most for a turn that ended while nobody listened. */
+/** The end of a job waits this long at most for the text of a turn that has ended, once the backend answers. */
 const UNREAD_MS = 10_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
@@ -402,12 +402,26 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     sendGeneration++; startPump();
     return true;
   }
-  /** Whether a turn ended while nobody listened, and the stream has yet to give it. The first answer starts the wait for it.
+  /** Whether the end waits for a turn that has ended and that the stream has yet to give. The first answer of the backend starts
+   * the 10 s: throws while there is none, as the session cannot be ended then either.
    * Without its launch prompt the session has no such turn, and the stream would send the prompt. */
-  function unread(): boolean {
-    if (!recovering && !missed || promptOpen || unrecorded || !handle) return false;
+  async function unread(ended: Ended): Promise<boolean> {
+    if (promptOpen || unrecorded || !handle) return false;
+    // A stream that failed may have failed on that turn. One that is still reading it holds up an orderly end, but no cancel.
+    const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
+    const sure = recovering || missed, perhaps = streamBroken || orderly && handle.state().kind === 'idle';
+    if (!sure && !(perhaps && store.get('awaitingTurn') === '1')) return false;
+    if (unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
     startPump();
-    return clock.now() < (unreadUntil ??= clock.now() + UNREAD_MS);
+    let running = false;
+    try { running = (await handle.activity()).turnRunning; }
+    catch {
+      // Codex can refuse to resume a session that it still lets the launcher end.
+      try { await handle.interrupt('settle'); } catch (error) { unreadUntil = undefined; throw error; }
+    }
+    if (jobOver || running && !sure) return false;
+    unreadUntil ??= clock.now() + UNREAD_MS;
+    return true;
   }
   /** Ends the job. Throws when the backend refuses, and the session goes on. When the ledger
    * fails, before the session is over or after it, the lane goes on with the end by itself. */
@@ -418,9 +432,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!again) ending = { mode, ended, extra };
     try {
       if (job().state !== 'ended') adopt();
-      // The stream that reports the exit has given all turns before it.
-      if (ended !== 'session_exited' && !ending!.result && unread()) { store.set('ending', JSON.stringify(ending)); tryAgain(1000); }
-      else await finishEnd(again);
+      // The stream that reports the exit has given all turns before it, and a cancel has looked before.
+      if (ended !== 'session_exited' && ended !== 'cancel' && !ending!.result && await unread(ended)) { store.set('ending', JSON.stringify(ending)); tryAgain(1000); }
+      else if (!jobOver) await finishEnd(again);
     } catch (error) {
       if (!ending) throw error;
       endLater();
@@ -800,7 +814,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (job().state === 'ended' || !closing()) return;
       adopt();
       const over = begun()?.result !== undefined;
-      if (!over && unread()) tryAgain(1000);
+      if (!over && await unread(store.get('cancel') ? 'cancel' : begun()!.ended)) tryAgain(1000);
+      else if (jobOver) return;
       else if (!over && store.get('cancel')) {
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
         await handle?.interrupt('cancel');
