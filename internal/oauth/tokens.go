@@ -85,7 +85,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	case errors.As(err, &te):
 		writeOAuthError(w, http.StatusBadRequest, te.code, te.description)
 	case err != nil:
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "internal")
+		writeOAuthFailure(w, err, "no token was issued")
 	default:
 		oauthScopes(w, strings.Fields(resp.Scope))
 		w.Header().Set("Cache-Control", "no-store")

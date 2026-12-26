@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // cookieName holds the sealed subject of a returning principal.
@@ -94,7 +96,17 @@ func deadEnd(w http.ResponseWriter, code, message string) {
 	writePage(w, http.StatusBadRequest, page{Code: code, Error: message}, "")
 }
 
+// serverError is the page for a request that the hub itself could not carry out. It
+// logs the cause, of which the page says nothing.
 func serverError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrBusy) {
+		slog.Warn("storage busy", "err", err)
+		w.Header().Set("Retry-After", "1")
+		writePage(w, http.StatusServiceUnavailable, page{Code: "temporarily_unavailable",
+			Error: "The hub is busy, so nothing was changed. Try again in a few seconds."}, "")
+		return
+	}
+	slog.Error("oauth: internal error", "err", err)
 	writePage(w, http.StatusInternalServerError, page{Code: "server_error", Error: "Something went wrong on the hub."}, "")
 }
 
