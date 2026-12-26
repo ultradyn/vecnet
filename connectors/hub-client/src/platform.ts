@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, resolve, win32 } from 'node:path';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -23,18 +23,30 @@ export function cliEnvironment(env: Environment): Record<string, string> {
   return Object.fromEntries(CLI_ENV_KEYS.flatMap(key => { const value = envValue(env, key); return value === undefined ? [] : [[key, value]]; }));
 }
 
+const systemRoot = (env: Environment) => envValue(env, 'SystemRoot') || 'C:\\Windows';
+function isProgram(path: string): boolean {
+  try {
+    try { return statSync(path).isFile(); }
+    // An app of the Microsoft Store is a link that Windows can start and Node cannot follow.
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'EACCES' && lstatSync(path).isSymbolicLink(); }
+  } catch { return false; }
+}
 function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.isAbsolute(command);
-  const paths = explicit ? [''] : (envValue(env, 'PATH') ?? '').split(delimiter).map(p => p.replace(/^"(.*)"$/, '$1'));
-  const extensions = (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(e => /^\.(exe|com|cmd|bat)$/i.test(e));
+  // A child without a PATH of its own gets the one of this process.
+  const paths = explicit ? [''] : (envValue(env, 'PATH') ?? envValue(process.env, 'PATH') ?? '').split(delimiter).map(p => p.replace(/^"(.*)"$/, '$1'));
+  const listed = (envValue(env, 'PATHEXT') ?? '').split(';').map(e => e.trim()).filter(e => /^\.(exe|com|cmd|bat)$/i.test(e));
+  const extensions = listed.length ? listed : ['.COM', '.EXE', '.BAT', '.CMD'];
   // npm puts a shell script with the bare name beside each .cmd, and Windows cannot run it.
   const suffixes = /\.(exe|com|cmd|bat)$/i.test(command) ? [''] : explicit ? [...extensions, ''] : extensions;
   for (const path of paths) for (const suffix of suffixes) {
     if (!explicit && !path) continue; // Do not implicitly execute a cwd replacement.
     const candidate = resolve(cwd, path, command + suffix);
-    try { if (statSync(candidate).isFile()) return candidate; } catch { /* next PATH entry */ }
+    if (isProgram(candidate)) return candidate;
   }
-  return command;
+  // Windows would look for a bare name in the working directory first. No file can have this name, so the start fails with
+  // ENOENT. It must not end in .cmd or .bat: Node throws for those.
+  return explicit ? command : join(systemRoot(env), `<${command} is not in PATH>`);
 }
 
 // cmd parses metacharacters twice when invoking a batch/npm shim. Quote for
@@ -57,10 +69,10 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   // The messages name the file only: an argument can hold a prompt.
   const name = win32.basename(file), instead = 'Use a native .exe, or node.exe with the path of the script.';
   if (argv.some(arg => /[\r\n]/.test(arg))) throw new Error(`${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
-  const shell = join(envValue(env, 'SystemRoot') || 'C:\\Windows', 'System32', 'cmd.exe');
+  const shell = join(systemRoot(env), 'System32', 'cmd.exe');
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
   // cmd's 8191-character limit includes its wrapper.
-  if (line.length > 8000) throw new Error(`The command is too long for the batch file ${name}: cmd.exe takes 8000 characters. ${instead}`);
+  if (line.length > 8000) throw new Error(`The command is too long for the batch file ${name}: cmd.exe takes 8000 characters, and quoting can make an argument several times longer. ${instead}`);
   return { file: shell, args: ['/d', '/s', '/v:off', '/c', '"' + line + '"'], windowsVerbatimArguments: true };
 }
 
@@ -84,7 +96,7 @@ export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = '
   if (exited && (!group || process.platform === 'win32')) return;
   const fallback = () => { if (!exited) try { child.kill(signal); } catch { /* already exited */ } };
   if (process.platform === 'win32') {
-    const killer = spawn(join(envValue(process.env, 'SystemRoot') || 'C:\\Windows', 'System32', 'taskkill.exe'),
+    const killer = spawn(join(systemRoot(process.env), 'System32', 'taskkill.exe'),
       ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
     killer.once('error', fallback);
     killer.once('close', code => { if (code !== 0) fallback(); });
