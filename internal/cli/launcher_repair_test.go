@@ -710,7 +710,8 @@ func TestLauncherRepairWatchesTheNewLauncher(t *testing.T) {
 		for _, automatic := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s automatic=%t", name, automatic), func(t *testing.T) {
 				f, a, project, art, state := launcherUpgradeFixture(t, true)
-				launcherTestWatch(t, 400*time.Millisecond, 20*time.Second)
+				// Long enough for a slow machine to look four times.
+				launcherTestWatch(t, time.Minute, 2*time.Minute)
 				before := launcherTestRead(t, art.Path)
 				launcherTestOnRestart(t, state, "on-show", dies)
 				launcherTestOnRestart(t, state, "on-restart", `echo 0 > "$state/shows"; : > "$state/dies"`)
@@ -732,6 +733,7 @@ func TestLauncherRepairWatchesTheNewLauncher(t *testing.T) {
 				}
 				os.WriteFile(filepath.Join(state, "active"), []byte("activating"), 0o600)
 				os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
+				launcherTestWatch(t, 0, 20*time.Second)
 				localVersion = "0.3.1"
 				launcherTestBinary(t, []byte("the program of 0.3.1"))
 				done, err := a.repairLauncherArtifactFor(project, art, automatic)
