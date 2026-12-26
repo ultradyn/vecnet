@@ -138,10 +138,12 @@ then run a `vecnet.exe` that someone put there. The installer finds the program 
 directory. If there is no other it refuses: run `npm install -g vecnet`, or pass
 `--bin C:\...\vecnet.exe`.
 
-It never writes the path of a batch file (`.cmd` or `.bat`). npm's starts `node` by its
-bare name, so a `node.exe` in the project could run, and pi cannot start a batch file at
-all. If `--bin` names npm's `vecnet.cmd`, the installer writes the `vecnet.exe` behind it
-and says so. It refuses every other batch file.
+It writes only the path of an `.exe`. npm's `vecnet.cmd` starts `node` by its bare name, so
+a `node.exe` in the project could run. The same can happen with the path of the `vecnet`
+beside it, because Windows can add the `.cmd`, and pi can start none of npm's files. If
+`--bin` names npm's `vecnet`, `vecnet.cmd` or `vecnet.ps1`, the installer writes the
+`vecnet.exe` behind it and says so. For another path without an extension it writes the
+`.exe` of that name beside it. It refuses everything else.
 
 Hooks that you add by hand need the absolute path of an `.exe` too, in single quotes. Each
 backslash is doubled, because the file is JSON:
@@ -151,7 +153,7 @@ backslash is doubled, because the file is JSON:
 
 Or run the installer without `--write` and copy what it prints.
 
-An installation of an earlier version can still have the bare name or a batch file.
+An installation of an earlier version can still have the bare name or one of npm's files.
 Replace it with the command that made it, for each profile and project:
 
 ```powershell

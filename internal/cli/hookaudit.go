@@ -406,23 +406,23 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 
 // hookBareProgramProblem names the executables of the profile's handlers in file
 // with which Windows can run a program of the project: those that are no absolute
-// path, and batch files. Only `hook install` replaces them. repair is as above.
+// path, and those that are no .exe. Only `hook install` replaces them. repair is as above.
 func hookBareProgramProblem(state hookInstallState, profile, file, repair string) string {
 	if hookInstallOS != "windows" {
 		return ""
 	}
-	var names, batch, starts []string
+	var names, others, starts []string
 	for _, bin := range state.binaries {
 		// Bash reads /c/dir/vecnet.exe as an absolute path.
 		absolute := filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`)
 		switch {
 		case !absolute:
 			names = append(names, unbidi(flatten(bin)))
-		case hookBatchFile(bin):
+		case !hookExe(bin):
 			if _, err := os.Stat(bin); filepath.IsAbs(bin) && errors.Is(err, os.ErrNotExist) {
 				continue // hookDeadBinaryProblems reports it
 			}
-			batch = append(batch, unbidi(flatten(bin)))
+			others = append(others, unbidi(flatten(bin)))
 		default:
 			continue
 		}
@@ -433,8 +433,8 @@ func hookBareProgramProblem(state hookInstallState, profile, file, repair string
 	if len(names) > 0 {
 		starts = append(starts, "start "+strings.Join(names, ", ")+" without an absolute path: Windows can run a program of that name in the project instead")
 	}
-	if len(batch) > 0 {
-		starts = append(starts, "start the batch file "+strings.Join(batch, ", ")+": it can run a node.exe in the project")
+	if len(others) > 0 {
+		starts = append(starts, "start "+strings.Join(others, ", ")+", which is no .exe: it can run a node.exe in the project")
 	}
 	if len(starts) == 0 {
 		return ""

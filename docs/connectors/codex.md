@@ -122,7 +122,7 @@ hooks and saved enrollments that need the installed CLI. Enrollment through a te
 it with `npm install -g vecnet`. On Windows such hooks name the installed `vecnet.exe` by its
 absolute path, because Windows can run a `vecnet.exe` planted in the project for a bare
 name. Setup stays pending while there is none, also over older hooks with the bare name or
-npm's `vecnet.cmd`. Hooks that you add by hand need the path too: the
+a path that is no `.exe`. Hooks that you add by hand need the path too: the
 [Windows guide](../WINDOWS.md#hooks-and-mcp-servers) has the rule, the quoting for PowerShell,
 and the commands that replace an older installation. Enrollment through a build in a worktree
 writes hooks that call that build, and warns: run `vecnet repair` with the installed CLI

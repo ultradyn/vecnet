@@ -148,33 +148,36 @@ func hookInstallBin(bin, search string, skip func(dir, program string) bool) (st
 	return "", &refusedError{msg: "hook install: PATH has no installed .exe for " + bin + " outside the project: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
 }
 
-// hookNPMProgram is where npm keeps the program behind the vecnet.cmd in dir;
-// npm/bin/run.cjs finds the same one.
+// hookNPMProgram is where npm keeps the program behind the vecnet, vecnet.cmd and
+// vecnet.ps1 in dir; npm/bin/run.cjs finds the same one.
 func hookNPMProgram(dir string) string {
 	return filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
 }
 
-// hookBatchFile reports whether path names a batch file on Windows, which drops dots
-// and spaces at the end. npm's runs a bare node, so a node.exe in the project can run
-// instead, and Node starts no batch file without a shell.
-func hookBatchFile(path string) bool {
-	ext := filepath.Ext(strings.TrimRight(path, ". "))
-	return strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat")
+// hookExe reports whether path names an .exe on Windows, which drops dots and spaces
+// at the end. npm's vecnet.cmd runs a bare node, so a node.exe in the project can run
+// instead, and Windows can run that file for the path of the vecnet beside it.
+func hookExe(path string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimRight(path, ". ")), ".exe")
 }
 
 // hookBin returns the program that hooks in the file target, and an MCP server,
 // name for bin; target is empty for the default file. Windows can look for a bare
 // name in the working directory, which is the project, before PATH. So there it is
-// an absolute path of no batch file, or the installation is refused. A build in a
+// the absolute path of an .exe, or the installation is refused. A build in a
 // worktree gets a warning, and none is taken unattended, where nobody reads it.
 func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
-	if hookInstallOS != "windows" || filepath.IsAbs(bin) && !hookBatchFile(bin) {
+	if hookInstallOS != "windows" || filepath.IsAbs(bin) && hookExe(bin) {
 		return bin, nil // the caller has warned about it
 	}
 	if filepath.IsAbs(bin) {
-		program := hookNPMProgram(filepath.Dir(bin))
-		if !strings.EqualFold(filepath.Base(bin), "vecnet.cmd") || !hookRegularFile(program) {
-			return "", &refusedError{msg: "hook install: " + bin + " is a batch file, which on Windows can run a node.exe in the project" + `; name the program itself with --bin C:\...\vecnet.exe, or run ` + "`npm install -g vecnet` and leave out --bin"}
+		path := strings.TrimRight(bin, ". ")
+		program := hookNPMProgram(filepath.Dir(path))
+		if name := strings.ToLower(filepath.Base(path)); name != "vecnet" && name != "vecnet.cmd" && name != "vecnet.ps1" || !hookRegularFile(program) {
+			program = path + ".exe"
+		}
+		if ext := filepath.Ext(path); ext != "" && program == path+".exe" || !hookRegularFile(program) {
+			return "", &refusedError{msg: "hook install: " + bin + " is no .exe: on Windows it can run a node.exe in the project, or not start at all" + `; name the program itself with --bin C:\...\vecnet.exe, or run ` + "`npm install -g vecnet` and leave out --bin"}
 		}
 		fmt.Fprintf(a.stderr, "using %s, the program behind %s\n", program, bin)
 		return program, nil
@@ -191,9 +194,9 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 }
 
 // hookProjectPrograms tells the programs that can be planted: those in the project
-// of the hooks in target, and in the working directory. Unattended, it can be any
-// project of the inventory: the background repair does not know which one the
-// command that started it ran in. dir is the entry of PATH that led to program.
+// of the hooks in target, in the working directory and, unattended, in every project
+// of the inventory: the background repair does not know in which one the command ran
+// that started it. dir is the entry of PATH that led to program.
 func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, program string) bool {
 	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
 	// npm and others install below the user's own directory. That one, or one above
@@ -253,10 +256,11 @@ func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, prog
 	}
 }
 
-// hookProgramName is bin without the extension that Windows would add.
+// hookProgramName is bin without the extension that Windows would add, or npm for
+// PowerShell.
 func hookProgramName(bin string) string {
-	if ext := filepath.Ext(bin); strings.EqualFold(ext, ".exe") || strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat") {
-		return strings.TrimSuffix(bin, ext)
+	if ext := strings.ToLower(filepath.Ext(bin)); slices.Contains([]string{".exe", ".cmd", ".bat", ".ps1"}, ext) {
+		return bin[:len(bin)-len(ext)]
 	}
 	return bin
 }

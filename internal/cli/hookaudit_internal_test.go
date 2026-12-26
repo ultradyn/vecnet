@@ -800,7 +800,8 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := filepath.Join(filepath.Dir(installed), "vecnet.cmd")
-	for _, path := range []string{batch, filepath.Join(filepath.Dir(installed), "other.cmd")} {
+	script := filepath.Join(filepath.Dir(installed), "vecnet") // As npm writes it beside the batch file.
+	for _, path := range []string{batch, script, script + ".ps1", filepath.Join(filepath.Dir(installed), "other.cmd")} {
 		if err := os.WriteFile(path, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -825,11 +826,13 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 		// The server of --mcp has the bare name too, and the repair leaves it alone.
 		{"MCP server", hookAuditStanza("vecnet", "p", " --mcp vecnet-p", hookAuditAll), []string{danger, reinstall(" --mcp --settings-only", file) + "; run it in the project without --settings-only to replace the MCP server too"}},
 		{"another name and its MCP server", hookAuditStanza("vecnet-dev", "p", " --mcp vecnet-p", hookAuditAll), []string{danger, "affected handlers, in single quotes, and register the MCP server with it too"}},
-		{"batch file", hookAuditStanza(batch, "p", "", hookAuditAll), []string{" start the batch file " + batch + ": ", node, reinstall("", file)}},
+		{"batch file", hookAuditStanza(batch, "p", "", hookAuditAll), []string{" start " + batch + ", which is no .exe: ", node, reinstall("", file)}},
 		{"batch file that is gone", hookAuditStanza(filepath.Join(filepath.Dir(batch), "gone", "vecnet.cmd"), "p", "", hookAuditAll), []string{" cannot run: ", " does not exist. With vecnet installed, ", reinstall("", file)}},
-		{"batch file from the top of a drive", hookAuditStanza(`\npm\VECNET.BAT`, "p", "", hookAuditAll), []string{` start the batch file \npm\VECNET.BAT: `, node, reinstall("", file)}},
-		{"batch file of another name", hookAuditStanza(filepath.Join(filepath.Dir(batch), "other.cmd"), "p", "", hookAuditAll), []string{" start the batch file ", node, "absolute path of an .exe in the affected handlers"}},
-		{"name and batch file", strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"'\\npm\\vecnet.cmd' `, 1), []string{" start vecnet ", danger, `, and start the batch file \npm\vecnet.cmd: `, node, reinstall("", file)}},
+		{"npm's script", hookAuditStanza(script, "p", "", hookAuditAll), []string{" start " + script + ", which is no .exe: ", node, reinstall("", file)}},
+		{"npm's script for PowerShell", hookAuditStanza(script+".ps1", "p", "", hookAuditAll), []string{" start " + script + ".ps1, which is no .exe: ", node, reinstall("", file)}},
+		{"batch file from the top of a drive", hookAuditStanza(`\npm\VECNET.BAT`, "p", "", hookAuditAll), []string{` start \npm\VECNET.BAT, which is no .exe: `, node, reinstall("", file)}},
+		{"batch file of another name", hookAuditStanza(filepath.Join(filepath.Dir(batch), "other.cmd"), "p", "", hookAuditAll), []string{"other.cmd, which is no .exe: ", node, "absolute path of an .exe in the affected handlers"}},
+		{"name and batch file", strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"'\\npm\\vecnet.cmd' `, 1), []string{" start vecnet ", danger, `, and start \npm\vecnet.cmd, which is no .exe: `, node, reinstall("", file)}},
 		{"different flags and an MCP server", strings.Replace(mixed, "--event post-tool", "--event post-tool --mcp vecnet-p", 1), []string{danger, "affected handlers, in single quotes, and register the MCP server with it too"}},
 		{"control characters", hookAuditStanza("tools/\x1b[31m\nvecnet\u202e", "p", "", hookAuditAll), []string{danger}},
 		{"absolute path", hookAuditStanza(installed, "p", "", hookAuditAll), nil},

@@ -109,7 +109,7 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 	at := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
 	for _, name := range []string{"installed/vecnet.exe", "second/vecnet.exe", "with space/vecnet.exe", "semi;colon/vecnet.exe", "installed/vecnet-dev.exe",
 		"temp/x/vecnet.exe", "cache/_npx/01/node_modules/.bin/vecnet.exe", "above/node_modules/.bin/vecnet.exe", "directory/vecnet.exe/file",
-		"unknown shim/vecnet.cmd", "script/vecnet", "com/vecnet.com"} {
+		"unknown shim/vecnet.cmd", "unknown shim/vecnet", "unknown shim/vecnet.ps1", "script/vecnet", "com/vecnet.com", "tool/other", "tool/other.exe", "tool/lone", "tool/lone.cmd"} {
 		hookBinFile(t, at(name))
 	}
 	native := npmVecnet(t, at("npm"))
@@ -140,6 +140,15 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"absolute", at("anywhere/vecnet.exe"), nil, at("anywhere/vecnet.exe")},
 		{"npm package by the path of its command", at("npm/vecnet.cmd"), nil, native},
 		{"npm package by that path in other letters", at("npm/Vecnet.CMD"), nil, native},
+		{"npm package by that path with a dot that Windows drops", at("npm/vecnet.cmd."), nil, native},
+		{"npm package by the path of its script", at("npm/vecnet"), nil, native},
+		{"npm package by the path of its script in other letters", at("npm/VECNET"), nil, native},
+		{"npm package by the path of its script for PowerShell", at("npm/vecnet.ps1"), nil, native},
+		{"npm package by its script for PowerShell", "vecnet.ps1", []string{at("npm")}, native},
+		{"absolute in other letters", at("anywhere/Vecnet.EXE"), nil, at("anywhere/Vecnet.EXE")},
+		{"absolute with a dot that Windows drops", at("anywhere/vecnet.exe."), nil, at("anywhere/vecnet.exe.")},
+		{"absolute without the extension", at("tool/other"), nil, at("tool/other.exe")},
+		{"absolute vecnet without the extension", at("installed/vecnet"), nil, installed},
 
 		{"no PATH", "vecnet", nil, ""},
 		{"empty entry", "vecnet", []string{"", ""}, ""},
@@ -167,7 +176,13 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"another batch file beside the package", at("npm/other.cmd"), []string{at("npm")}, ""},
 		{"batch file with the other extension", at("npm/vecnet.bat"), []string{at("npm")}, ""},
 		{"batch file in capitals", at("installed/VECNET.BAT"), []string{at("npm")}, ""},
-		{"batch file with a dot that Windows drops", at("npm/vecnet.cmd."), []string{at("npm")}, ""},
+		{"batch file with a dot that Windows drops", at("npm/other.cmd."), []string{at("npm")}, ""},
+		{"script without the package", at("unknown shim/vecnet"), []string{at("npm")}, ""},
+		{"script for PowerShell without the package", at("unknown shim/vecnet.ps1"), []string{at("npm")}, ""},
+		{"another name without an extension", at("tool/lone"), []string{at("npm")}, ""},
+		{"another name in the npm package by its path", at("npm/other"), []string{at("npm")}, ""},
+		{"another kind of program by its path", at("com/vecnet.com"), []string{at("npm")}, ""},
+		{"script of another kind beside a program", at("tool/other.js"), []string{at("npm")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := windowsHookBin(root, tc.bin, tc.search...)
@@ -183,7 +198,7 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 			}
 			why := "absolute path"
 			if filepath.IsAbs(tc.bin) {
-				why = "batch file"
+				why = " is no .exe"
 			}
 			for _, part := range []string{tc.bin, why, "project", `--bin C:\...\vecnet.exe`} {
 				if !strings.Contains(err.Error(), part) {
@@ -423,6 +438,8 @@ func TestWindowsSettingsNameAnAbsoluteProgram(t *testing.T) {
 			{"", moved("VECNET.exe"), npm, native},
 			{"", moved("vecnet.cmd"), npm, native},
 			{"", moved("Vecnet.BAT"), npm, native},
+			{"", moved("vecnet"), npm, native},
+			{"", moved("Vecnet.ps1"), npm, native},
 			{"", `.\vecnet.exe`, npm, native},
 			{"VECNET", moved("vecnet.exe"), npm, native},
 			{"vecnet-dev", `.\vecnet-dev.exe`, renamed, dev},
@@ -528,12 +545,15 @@ func TestWindowsMCPServerIsAnAbsoluteProgram(t *testing.T) {
 	}
 }
 
-// A batch file runs a bare node, which can be planted too, and pi cannot start one.
-func TestWindowsHooksNameNoBatchFile(t *testing.T) {
+// npm's vecnet.cmd runs a bare node, which can be planted too, and Windows can take it
+// for the vecnet beside it. pi can start neither.
+func TestWindowsHooksNameOnlyAnExe(t *testing.T) {
 	root, _ := windowsHookProject(t)
 	npm, tools, log := filepath.Join(root, "npm"), filepath.Join(root, "tools"), filepath.Join(root, "claude.log")
-	native, other := npmVecnet(t, npm), filepath.Join(root, "other", "vecnet.BAT")
-	hookBinFile(t, other)
+	native, other := npmVecnet(t, npm), filepath.Join(root, "other")
+	for _, name := range []string{"vecnet.BAT", "tool", "vecnet"} {
+		hookBinFile(t, filepath.Join(other, name))
+	}
 	if err := os.MkdirAll(tools, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -548,42 +568,49 @@ func TestWindowsHooksNameNoBatchFile(t *testing.T) {
 			install := func(bin string, more ...string) (string, error) {
 				return windowsHookInstall(root, []string{npm}, append(append([]string{"--client"}, client...), append(more, "--settings", path, "--bin", bin)...)...)
 			}
-			_, preview := install(other)
-			requireHookRefusal(t, preview, path, nil)
-			_, write := install(other, "--write")
-			requireHookRefusal(t, write, path, nil)
-			if preview.Error() != write.Error() {
-				t.Errorf("the preview says %q, --write says %q", preview, write)
-			}
-			if raw, err := os.ReadFile(log); !os.IsNotExist(err) {
-				t.Fatalf("a refused installation ran claude: %s %v", raw, err)
-			}
-			for _, more := range [][]string{nil, {"--write"}} {
-				if said, err := install(filepath.Join(npm, "vecnet.CMD"), more...); err != nil || !strings.Contains(said, "using "+native+",") {
-					t.Fatalf("%q: %v\n%s", more, err, said)
+			for _, name := range []string{"vecnet.BAT", "tool", "vecnet"} {
+				_, preview := install(filepath.Join(other, name))
+				requireHookRefusal(t, preview, path, nil)
+				_, write := install(filepath.Join(other, name), "--write")
+				requireHookRefusal(t, write, path, nil)
+				if preview.Error() != write.Error() {
+					t.Errorf("the preview says %q, --write says %q", preview, write)
+				}
+				if raw, err := os.ReadFile(log); !os.IsNotExist(err) {
+					t.Fatalf("a refused installation ran claude: %s %v", raw, err)
 				}
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			quoted, err := json.Marshal(native)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if client[0] == "pi" && !bytes.Contains(raw, append([]byte(`"bin": `), quoted...)) {
-				t.Errorf("the extension does not name %s\n%s", native, raw)
-			}
-			if client[0] != "pi" {
-				if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
-					t.Errorf("hooks call %q, want only %s", got, native)
+			for _, name := range []string{"vecnet.CMD", "vecnet", "vecnet.ps1"} {
+				for _, more := range [][]string{nil, {"--write"}} {
+					if said, err := install(filepath.Join(npm, name), more...); err != nil || !strings.Contains(said, "using "+native+",") {
+						t.Fatalf("%s %q: %v\n%s", name, more, err, said)
+					}
 				}
-			}
-			if slices.Contains(client, "--mcp") {
-				if raw, err := os.ReadFile(log); err != nil || !strings.Contains(string(raw), " vecnet-p -- "+native+" --net p mcp\n") {
-					t.Errorf("claude ran with %s %v", raw, err)
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if err := os.Remove(log); err != nil {
+				quoted, err := json.Marshal(native)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if client[0] == "pi" && !bytes.Contains(raw, append([]byte(`"bin": `), quoted...)) {
+					t.Errorf("%s: the extension does not name %s\n%s", name, native, raw)
+				}
+				if client[0] != "pi" {
+					if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+						t.Errorf("%s: hooks call %q, want only %s", name, got, native)
+					}
+				}
+				if slices.Contains(client, "--mcp") {
+					if raw, err := os.ReadFile(log); err != nil || !strings.Contains(string(raw), " vecnet-p -- "+native+" --net p mcp\n") {
+						t.Errorf("%s: claude ran with %s %v", name, raw, err)
+					}
+					if err := os.Remove(log); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -676,6 +703,9 @@ func TestWindowsRepairSkipsProgramsOfEveryProject(t *testing.T) {
 	two := filepath.Join(filepath.Dir(one), "two")
 	planted := filepath.Join(two, "tools", "vecnet.exe")
 	hookBinFile(t, planted)
+	if err := cliFixtureMkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
 	prefix := filepath.Join(home, "AppData", "Roaming", "npm")
 	native, getenv := npmVecnet(t, prefix), a.getenv
 	a.getenv = func(k string) string {
@@ -688,8 +718,10 @@ func TestWindowsRepairSkipsProgramsOfEveryProject(t *testing.T) {
 	inTwo, atHome, atTop := *a, *a, *a
 	inTwo.localProjectRoot, atHome.localProjectRoot, atTop.localProjectRoot = two, home, top
 	user := a.userCodexHooks()
-	hookBinFile(t, user)
-	if err := os.WriteFile(user, []byte(localPolicyHooks), 0600); err != nil {
+	if err := cliFixtureMkdirAll(filepath.Dir(user), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(user, []byte(localPolicyHooks), 0600); err != nil {
 		t.Fatal(err)
 	}
 	localPolicyRegister(t, a, user, "0.2.8")
@@ -1029,12 +1061,12 @@ func oldCodexHooks(t *testing.T, path, bin string) []byte {
 // version call vecnet by its name.
 func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
 	localSetupPlainDirectoryGit(t)
-	for _, old := range []string{"", "vecnet", "vecnet.exe", "tools/vecnet.exe", "npm's vecnet.cmd"} {
+	for _, old := range []string{"", "vecnet", "vecnet.exe", "tools/vecnet.exe", "npm's vecnet.cmd", "npm's vecnet", "npm's vecnet.ps1"} {
 		t.Run("over "+old, func(t *testing.T) {
 			root, project := windowsHookProject(t)
 			native := npmVecnet(t, filepath.Join(root, "npm"))
-			if old == "npm's vecnet.cmd" {
-				old = filepath.Join(root, "npm", "vecnet.cmd")
+			if name, ofNPM := strings.CutPrefix(old, "npm's "); ofNPM {
+				old = filepath.Join(root, "npm", name)
 			}
 			setup := savedSetupByATemporaryCopy(t, root)
 			path := filepath.Join(project, ".codex", "hooks.json")
@@ -1081,13 +1113,13 @@ func TestSavedSetupLeavesABareNameElsewhere(t *testing.T) {
 	}
 }
 
-func TestWindowsHooksOfABatchFileDoNotWork(t *testing.T) {
-	batch, program := filepath.Join(t.TempDir(), "vecnet.cmd"), filepath.Join(t.TempDir(), "vecnet.exe")
-	hookBinFile(t, batch)
-	hookBinFile(t, program)
+func TestWindowsHooksOfNoExeDoNotWork(t *testing.T) {
+	dir := t.TempDir()
 	for _, goos := range []string{"linux", "windows"} {
 		setHookInstallOS(t, goos)
-		for bin, works := range map[string]bool{batch: goos != "windows", program: true} {
+		for _, name := range []string{"vecnet.exe", "vecnet.cmd", "vecnet.ps1", "vecnet"} {
+			bin, works := filepath.Join(dir, name), goos != "windows" || name == "vecnet.exe"
+			hookBinFile(t, bin)
 			raw, _, err := mergeCodexHooks(nil, bin)
 			if err != nil {
 				t.Fatal(err)

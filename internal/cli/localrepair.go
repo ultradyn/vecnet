@@ -392,9 +392,9 @@ func (o codexHookOwner) gone() bool {
 }
 
 // bare reports that Windows can run a program of the project for the handler,
-// because it names its own without an absolute path, or a batch file.
+// because it names its own without an absolute path, or no .exe.
 func (o codexHookOwner) bare() bool {
-	return hookInstallOS == "windows" && (!filepath.IsAbs(o.binary) || hookBatchFile(o.binary))
+	return hookInstallOS == "windows" && (!filepath.IsAbs(o.binary) || !hookExe(o.binary))
 }
 
 // codexHooksOfOtherCopy reports that raw's vecnet handlers are up to date and
