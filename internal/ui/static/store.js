@@ -396,6 +396,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         await sleep(line.lost(), signal, outage.or(tab));
       }
     }
+    line.pause(); // the feed is down alone from here on
     setConn('stopped');
   }
 

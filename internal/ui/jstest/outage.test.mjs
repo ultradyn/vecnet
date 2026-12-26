@@ -14,12 +14,16 @@ const HINT = 5000;
 function page(t, random = () => 0.5, tab = fakeTab()) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const stop = new AbortController(), held = new Set(), encode = text => new TextEncoder().encode(text);
-  const w = { up: true, only: '', asked: [], cutsHeld: false, life: 0 };
+  const w = { up: true, only: '', ends: '', status: 0, asked: [], cutsHeld: false, life: 0 };
   const hold = cut => { held.add(cut); if (w.life) setTimeout(() => { if (held.has(cut)) cut(0); }, w.life); };
-  const ask = what => { w.asked.push({ at: Date.now(), what }); if (!w.up || (w.only && !what.startsWith(w.only))) throw refused(); };
+  const ask = what => {
+    w.asked.push({ at: Date.now(), what });
+    if (w.ends && what.startsWith(w.ends)) throw Object.assign(new Error('ended'), { status: w.status });
+    if (!w.up || (w.only && !what.startsWith(w.only))) throw refused();
+  };
   const api = {
     async events({ signal, wait }) {
-      ask('events ' + wait);
+      try { ask('events ' + wait); } catch (e) { if (e.status === 204) return null; throw e; }
       const page = { events: [], next_cursor: 'e1.1' };
       if (!wait) return page;
       if (w.cutsHeld) throw refused();
@@ -178,6 +182,25 @@ test('a tab that is left for a moment while the hub is away goes on asking', { t
       // 15 s and a fifth is the longest wait between two tries, 50 ms a step of the clock.
       const gaps = w.asked.slice(1).map((a, i) => a.at - w.asked[i].at), most = Math.max(...gaps);
       assert.ok(gaps.length > 4 && most <= 18050, `left ${times} times, random ${random()}: no request for ${most} ms`);
+      await w.close();
+    }
+  }
+});
+
+test('a stream that has ended for good leaves the other one its own long waits', { timeout: 30000 }, async t => {
+  for (const ends of ['activity', 'events']) {
+    for (const status of [403, 204]) {
+      const w = page(t);
+      await w.pass(1000);
+      await w.go(0);
+      await w.pass(5000);
+      Object.assign(w, { ends, status });
+      await w.pass(60000);
+      assert.equal(w.state(), 'stopped');
+      w.asked = [];
+      await w.pass(600000);
+      assert.ok(w.asked.every(a => !a.what.startsWith(ends)), `${ends} asked again after a ${status}`);
+      assert.ok(w.asked.length > 15 && w.asked.length <= 21, `${ends} ended with ${status}: ${w.asked.length} requests in ten minutes`);
       await w.close();
     }
   }

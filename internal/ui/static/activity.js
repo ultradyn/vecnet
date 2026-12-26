@@ -83,7 +83,7 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
       } catch (e) {
         // A refused credential will not change on retry: 401 signs out
         // (api.js), 403 is not the operator.
-        if (e && (e.status === 401 || e.status === 403 || e.status === 204)) return;
+        if (e && (e.status === 401 || e.status === 403 || e.status === 204)) { line.pause(); return; }
       } finally {
         clearTimeout(watchdog);
         signal.removeEventListener('abort', cut);
