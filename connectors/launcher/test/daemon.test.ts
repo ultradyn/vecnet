@@ -1354,7 +1354,11 @@ for (const drained of [false, true]) {
     }
     const ids = requests.map(d => d.message.metadata['vecnet.job_id'] as string);
     const reports = () => { const by = new Map<string, string[]>(); for (const s of h.statuses()) by.set(s.job_id, [...by.get(s.job_id) ?? [], s.state]); return by; };
-    await until(() => { const by = reports(); return ids.every(id => ['running', 'failed'].includes(by.get(id)?.at(-1) ?? '')); }, 'an answer to each request', 60_000);
+    // The hub closes a connection that was idle for 5 s, as after 200 slow requests.
+    // The post that finds it closed is sent again when the clock moves on.
+    const moving = setInterval(() => h.clock.advance(1000), 200);
+    try { await until(() => { const by = reports(); return ids.every(id => ['running', 'failed'].includes(by.get(id)?.at(-1) ?? '')); }, 'an answer to each request', 60_000); }
+    finally { clearInterval(moving); }
     const answers = [...reports().values()].map(states => states.join());
     assert.equal(answers.filter(a => a === 'accepted,running').length, 3);
     assert.equal(answers.filter(a => a === 'failed').length, 197);
