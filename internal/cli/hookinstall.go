@@ -227,16 +227,13 @@ func (a *app) hookProjectPrograms(target string, unattended bool, projects ...st
 	if top := hookResolvePath(cwd); target == "" || filepath.Dir(top) != top || slices.ContainsFunc(dirs, func(dir string) bool { return hookSamePath(dir, top) }) {
 		projects = append(projects, cwd)
 	}
+	// The directory above every client directory on the way up is a project: pi also loads
+	// .pi/extensions/NAME/index.ts, and such an extension can be a project of its own.
 	for _, dir := range dirs {
-		// pi loads .pi/extensions/NAME.ts and .pi/extensions/NAME/index.ts.
-		for up := dir; filepath.Dir(up) != up; up = filepath.Dir(up) {
-			if strings.EqualFold(filepath.Base(up), "extensions") && strings.EqualFold(filepath.Base(filepath.Dir(up)), ".pi") {
-				dir = filepath.Dir(up)
-				break
+		for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+			if slices.ContainsFunc([]string{".claude", ".codex", ".pi"}, func(name string) bool { return strings.EqualFold(name, filepath.Base(dir)) }) {
+				projects, starts = append(projects, filepath.Dir(dir)), append(starts, filepath.Dir(dir))
 			}
-		}
-		if slices.ContainsFunc([]string{".claude", ".codex", ".pi"}, func(name string) bool { return strings.EqualFold(name, filepath.Base(dir)) }) {
-			projects, starts = append(projects, filepath.Dir(dir)), append(starts, filepath.Dir(dir))
 		}
 	}
 	for _, start := range starts {

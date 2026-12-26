@@ -294,7 +294,8 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 	root, project := windowsHookProject(t)
 	at := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
 	for _, name := range []string{"project/sub/deep/vecnet.exe", "plain/vecnet.exe", "plain/bin/vecnet.exe", "elsewhere/vecnet.exe", "elsewhere/bin/vecnet.exe",
-		"beside/vecnet.exe", "project-tools/vecnet.exe", "home/vecnet.exe", "home/bin/vecnet.exe", "profile/vecnet.exe", "profile/bin/vecnet.exe"} {
+		"beside/vecnet.exe", "project-tools/vecnet.exe", "home/vecnet.exe", "home/bin/vecnet.exe", "profile/vecnet.exe", "profile/bin/vecnet.exe",
+		"home/.pi/extensions/tool/bin/vecnet.exe"} {
 		hookBinFile(t, at(name))
 	}
 	npmVecnet(t, at("project/npm"))
@@ -330,6 +331,9 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		{"elsewhere for a directory without a repository", "elsewhere", "", "plain/.codex/hooks.json", []string{"claude", "codex"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
 		{"elsewhere for the extensions of a directory", "elsewhere", "", "plain/.pi/extensions/x.ts", []string{"pi"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
 		{"elsewhere for an extension with a directory of its own", "elsewhere", "", "plain/.pi/extensions/vecnet/index.ts", []string{"pi"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"elsewhere for the extensions of another client", "elsewhere", "", "plain/.claude/extensions/x.ts", all, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"elsewhere for a project that is an extension", "elsewhere", "", "home/.pi/extensions/tool/.claude/x.ts", all, []string{at("home/.pi/extensions/tool/bin"), at("elsewhere")}},
+		{"elsewhere for an extension of an extension", "elsewhere", "", "home/.pi/extensions/tool/.pi/extensions/vecnet/index.ts", all, []string{at("home/.pi/extensions/tool/bin"), at("elsewhere")}},
 		{"elsewhere for a directory of extensions", "elsewhere", "", "project", []string{"pi"}, ofBoth},
 		{"without a repository", "plain", "", "", all, []string{at("plain"), at("plain/bin")}},
 		// Programs are installed below the user's own directory, so it is no project.
