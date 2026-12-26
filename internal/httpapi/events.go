@@ -76,19 +76,21 @@ func (s *server) waitFor(q string) (time.Duration, error) {
 	return time.Duration(n) * unit, nil
 }
 
-// pollOptions are the query parameters of a long poll; a stream takes none.
+// pollOptions are the query parameters of a long poll; a stream refuses limit
+// and detail.
 type pollOptions struct {
 	wait  time.Duration
 	limit int  // most events in one answer
 	refs  bool // answer refsData in place of each event's data
 }
 
+func invalidOption(field, msg string) error {
+	e := hub.E(http.StatusUnprocessableEntity, "invalid_value", msg)
+	e.Details["field"] = field
+	return e
+}
+
 func (s *server) pollOptionsFor(q url.Values) (pollOptions, error) {
-	invalid := func(field, msg string) (pollOptions, error) {
-		e := hub.E(http.StatusUnprocessableEntity, "invalid_value", msg)
-		e.Details["field"] = field
-		return pollOptions{}, e
-	}
 	wait, err := s.waitFor(q.Get("wait"))
 	if err != nil {
 		return pollOptions{}, err
@@ -96,7 +98,7 @@ func (s *server) pollOptionsFor(q url.Values) (pollOptions, error) {
 	o := pollOptions{wait: wait, limit: eventsReadLimit}
 	if v := q.Get("limit"); v != "" {
 		if o.limit, err = strconv.Atoi(v); err != nil || o.limit < 1 || o.limit > eventsReadLimit {
-			return invalid("limit", "limit must be a number from 1 to "+strconv.Itoa(eventsReadLimit))
+			return pollOptions{}, invalidOption("limit", "limit must be a number from 1 to "+strconv.Itoa(eventsReadLimit))
 		}
 	}
 	switch q.Get("detail") {
@@ -104,9 +106,20 @@ func (s *server) pollOptionsFor(q url.Values) (pollOptions, error) {
 	case "refs":
 		o.refs = true
 	default:
-		return invalid("detail", "detail must be refs, or left out for whole events")
+		return pollOptions{}, invalidOption("detail", "detail must be refs, or left out for whole events")
 	}
 	return o, nil
+}
+
+// streamOptionsFor refuses the options of a long poll: a client that sent one
+// to a stream would take whole events without a bound for what it asked for.
+func streamOptionsFor(q url.Values) (pollOptions, error) {
+	for _, field := range []string{"limit", "detail"} {
+		if q.Get(field) != "" {
+			return pollOptions{}, invalidOption(field, field+" is not for an event stream; leave it out, or poll with Accept: application/json")
+		}
+	}
+	return pollOptions{limit: eventsReadLimit}, nil
 }
 
 // getEvents is GET /v1/events (PROTOCOL §2.3): SSE when Accept names
@@ -129,12 +142,14 @@ func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sse := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
-	opts := pollOptions{limit: eventsReadLimit}
-	if !sse {
-		if opts, err = s.pollOptionsFor(r.URL.Query()); err != nil {
-			writeError(w, err)
-			return
-		}
+	optionsFor := s.pollOptionsFor
+	if sse {
+		optionsFor = streamOptionsFor
+	}
+	opts, err := optionsFor(r.URL.Query())
+	if err != nil {
+		writeError(w, err)
+		return
 	}
 	if !sse {
 		// A long poll holds the request for up to wait: lift the server's

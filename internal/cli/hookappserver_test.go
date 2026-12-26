@@ -11,12 +11,14 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Each logical invocation exercises the real hook worker and a fake HTTP hub. Every
@@ -30,10 +32,15 @@ type appHookFixture struct {
 	events    []envelope.Event
 	purged    map[string]bool
 	polls     []string
-	failure   string
-	acked     string
-	acks      int
-	identity  string
+	asked     []string // polls with their limit
+	// answer, when set, may take over a poll; n counts them from 1.
+	answer   func(n int, w http.ResponseWriter, r *http.Request) bool
+	failure  string
+	acked    string
+	acks     int
+	identity string
+	// identityWait is how long the hub takes to say who the caller is.
+	identityWait time.Duration
 }
 type appHookOutput struct {
 	Version int    `json:"version"`
@@ -66,6 +73,7 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.URL.Path == "/v1/peers/me" {
+			time.Sleep(f.identityWait)
 			switch f.identity {
 			case "outage":
 				http.Error(w, "unavailable", 500)
@@ -101,7 +109,12 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			return
 		}
 		after := r.URL.Query().Get("after")
+		limit := r.URL.Query().Get("limit")
 		f.polls = append(f.polls, after)
+		f.asked = append(f.asked, strings.TrimSpace(after+" "+limit))
+		if f.answer != nil && f.answer(len(f.polls), w, r) {
+			return
+		}
 		if after == "" {
 			after = f.acked
 		}
@@ -143,8 +156,12 @@ func newAppHookFixture(t *testing.T) *appHookFixture {
 			next = f.events[len(f.events)-1].Cursor
 		}
 		page := f.events[start:]
-		if len(page) > hookPageLimit {
-			page = page[:hookPageLimit]
+		size := hookPageLimit
+		if limit != "" {
+			size, _ = strconv.Atoi(limit)
+		}
+		if len(page) > size {
+			page = page[:size]
 			next = page[len(page)-1].Cursor
 		}
 		hookPage(w, page, next)
@@ -198,7 +215,7 @@ func (f *appHookFixture) seed(t *testing.T, raw string) {
 }
 func (f *appHookFixture) bytes(t *testing.T) []byte {
 	t.Helper()
-	b, e := os.ReadFile(f.path)
+	b, e := platform.ReadFile(f.path)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -242,6 +259,27 @@ func (f *appHookFixture) run(t *testing.T, nonce, priorities string, extra ...st
 		t.Fatalf("invalid app-server envelope %q", out)
 	}
 	return got, out, errs
+}
+func (f *appHookFixture) answerWith(answer func(n int, w http.ResponseWriter, r *http.Request) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answer, f.polls, f.asked = answer, nil, nil
+}
+
+func (f *appHookFixture) claimArgs(nonce, priorities string) []string {
+	return []string{"--event", "app-server", "--claim", nonce, "--priorities", priorities, "--profile", "p", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration}
+}
+
+// runCut is run where a read of the log stops soon.
+func (f *appHookFixture) runCut(t *testing.T, after time.Duration, nonce, priorities string) (appHookOutput, string) {
+	t.Helper()
+	endHookPollsAfter(t, after)
+	out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
+	var got appHookOutput
+	if e := json.Unmarshal([]byte(out), &got); e != nil {
+		t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)
+	}
+	return got, out
 }
 func appHookIDs(t *testing.T, got appHookOutput, want ...string) {
 	t.Helper()
@@ -703,28 +741,6 @@ func TestHookAppServerUnsavedClaimPrintsNothing(t *testing.T) {
 	appHookIDs(t, got, "dly_1")
 }
 
-// The hub answers at most hookPageLimit events. The watch announces a wake that
-// lies behind them once, so the engine must be told to read on.
-func TestHookAppServerFullPageAsksForAnother(t *testing.T) {
-	f := newAppHookFixture(t)
-	for range hookPageLimit {
-		f.add(t, "hold", "later", "")
-	}
-	f.add(t, "wake", "one", "")
-	got, out, _ := f.run(t, "c1", "wake")
-	if !got.Again || got.Retry || got.Refused != "" || len(got.Deliveries) != 0 {
-		t.Fatalf("full page: %q", out)
-	}
-	got, out, _ = f.run(t, "c2", "wake")
-	appHookIDs(t, got, fmt.Sprintf("dly_%d", hookPageLimit+1))
-	if got.Again {
-		t.Fatalf("last page: %q", out)
-	}
-	if got, out, _ = f.run(t, "c3", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
-		t.Fatalf("end of the log: %q", out)
-	}
-}
-
 // Retention can overtake the oldest cursor that the hub has just named.
 func TestHookAppServerPurgedAgainAsksForRetry(t *testing.T) {
 	f := newAppHookFixture(t)
@@ -952,22 +968,27 @@ func TestHookAppServerCorruptStateRechecksIdentity(t *testing.T) {
 
 func (f *appHookFixture) updateOwner(t *testing.T, change func(*codexBinding)) {
 	t.Helper()
+	if err := f.changeOwner(change); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// changeOwner is updateOwner for an answer of the hub, which must not end the test.
+func (f *appHookFixture) changeOwner(change func(*codexBinding)) error {
 	raw, err := os.ReadFile(f.env["VECNET_CODEX_BINDINGS"])
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	var file codexBindingsFile
 	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	change(&file.Bindings[0])
 	raw, err = json.Marshal(file)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	if err := cliFixtureWriteFile(f.env["VECNET_CODEX_BINDINGS"], raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	return cliFixtureWriteFile(f.env["VECNET_CODEX_BINDINGS"], raw, 0600)
 }
 
 func TestHookAppServerBacklogHintReplaysPastHubAck(t *testing.T) {

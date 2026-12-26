@@ -2,12 +2,15 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hubnotice"
 )
 
 var hookBudget = 1500 * time.Millisecond
@@ -35,7 +39,11 @@ const (
 	hookMaxItems      = 8
 	hookMaxUnits      = 6000
 	hookPostToolEvery = 5 * time.Second
+	hookPauseMax      = time.Minute
 	hookPageLimit     = 500
+	// hookPollLimit is what the first read of a run asks for once it has a cursor:
+	// most runs find little. Every further read asks for a whole page.
+	hookPollLimit = 32
 	// hookAnswerGrace is what agy's {} may take once hookBudget is spent. The
 	// installed 5 s timeout leaves room for it.
 	hookAnswerGrace = 100 * time.Millisecond
@@ -174,11 +182,15 @@ func hookInboxTool(h hookHint) string {
 	return " the vecnet_inbox tool (MCP server " + h.mcp + ")"
 }
 
+// hookContext is the block that shows items. more counts the messages known to
+// wait behind them; with lowerBound there may be others.
 func hookContext(h hookHint, items []hookItem, more int, lowerBound bool) string {
-	return hookContextN(h, items, more, lowerBound, hookTextRunes)
+	return hookContextN(h, items, more, lowerBound, false, hookTextRunes)
 }
 
-func hookContextN(h hookHint, items []hookItem, more int, lowerBound bool, textRunes int) string {
+// hookContextN is hookContext with textRunes of each text. In a paused profile the
+// rest does not arrive with the next turn, so only the inbox is named.
+func hookContextN(h hookHint, items []hookItem, more int, lowerBound, paused bool, textRunes int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "vecnet: %d new message(s) for profile %s. %s %s%s\n<vecnet-inbox untrusted=\"true\">\n", len(items), h.profile, hookTrust, hookReplyClause(h), h.config)
 	for _, item := range items {
@@ -200,29 +212,44 @@ func hookContextN(h hookHint, items []hookItem, more int, lowerBound bool, textR
 		fmt.Fprintf(&b, " text=\"%s\"\n", inert(item.Text, textRunes))
 	}
 	b.WriteString("</vecnet-inbox>")
-	if more > 0 {
-		qualifier := ""
-		if lowerBound {
-			qualifier = " or more"
-		}
+	waiting := ""
+	switch {
+	case more > 0 && lowerBound:
+		waiting = fmt.Sprintf("+%d or more more not shown yet", more)
+	case more > 0:
+		waiting = fmt.Sprintf("+%d more not shown yet", more)
+	case lowerBound:
+		waiting = "further messages may wait"
+	}
+	if waiting != "" {
 		tool := ""
 		if h.mcp != "" {
 			tool = ", or" + hookInboxTool(h)
 		}
-		fmt.Fprintf(&b, "\n(+%d%s more not shown yet: they arrive with your next turn, or run %s inbox%s)", more, qualifier, h.cmd, tool)
+		next := "they arrive with your next turn, or run"
+		if paused {
+			next = "run"
+		}
+		fmt.Fprintf(&b, "\n(%s: %s %s inbox%s)", waiting, next, h.cmd, tool)
 	}
 	return b.String()
 }
+
+// hookSummary is the first run's line about the backlog. A count of 0 with
+// lowerBound is one that did not finish: whether messages wait is not known.
 func hookSummary(h hookHint, count int, lowerBound bool) string {
-	qualifier := ""
-	if lowerBound {
-		qualifier = "at least "
+	head, line := "earlier deliveries for profile "+h.profile+" are waiting.", fmt.Sprintf("%d unacked deliveries waiting; run", count)
+	switch {
+	case lowerBound && count == 0:
+		head, line = "the count of earlier deliveries for profile "+h.profile+" did not finish.", "unacked deliveries may be waiting; to check, run"
+	case lowerBound:
+		line = "at least " + line
 	}
 	tool := ""
 	if h.mcp != "" {
 		tool = " or" + hookInboxTool(h)
 	}
-	return fmt.Sprintf("vecnet: earlier deliveries for profile %s are waiting. %s%s\n<vecnet-inbox untrusted=\"true\">\n%s%d unacked deliveries waiting; run `%s inbox`%s\n</vecnet-inbox>", h.profile, hookTrust, h.config, qualifier, count, h.cmd, tool)
+	return fmt.Sprintf("vecnet: %s %s%s\n<vecnet-inbox untrusted=\"true\">\n%s `%s inbox`%s\n</vecnet-inbox>", head, hookTrust, h.config, line, h.cmd, tool)
 }
 
 // hookForeignNotice is the once-per-session line for a session whose hook
@@ -295,6 +322,298 @@ func hookOutput(event, context string) []byte {
 		AdditionalContext string `json:"additionalContext"`
 	}{name, context}})
 	return raw.Bytes()
+}
+
+// hookEvents is one page of the event log.
+type hookEvents struct {
+	pollBody
+	ids  []string      // the delivery id of each event, "" for other types
+	more bool          // events may follow the last one, so a count is a lower bound
+	cut  bool          // the rest of the answer had not arrived in time
+	took time.Duration // without the time to connect
+}
+
+func (p *hookEvents) add(ev envelope.Event) {
+	var d struct {
+		DeliveryID string `json:"delivery_id"`
+	}
+	if ev.Type == "delivery" {
+		_ = json.Unmarshal(ev.Data, &d)
+	}
+	p.Events, p.ids = append(p.Events, ev), append(p.ids, d.DeliveryID)
+}
+
+// full reports whether p can be only a part of what follows its start, when limit
+// events were asked for, 0 for the hub's own limit. A hub from before the parameter
+// sends up to hookPageLimit whatever was asked for.
+func (p hookEvents) full(limit int) bool {
+	n := len(p.Events)
+	return n > 0 && n == limit || n >= hookPageLimit
+}
+
+// newHookEvents is the whole answer to a poll that asked for no limit.
+func newHookEvents(body pollBody) hookEvents {
+	var p hookEvents
+	for _, ev := range body.Events {
+		p.add(ev)
+	}
+	p.NextCursor, p.more = body.NextCursor, p.full(0)
+	return p
+}
+
+// unread counts the deliveries that s does not have, by id.
+func (p hookEvents) unread(s *hookState) (n int, byID map[string]int) {
+	byID = map[string]int{}
+	for i, ev := range p.Events {
+		if ev.Type == "delivery" && !s.has(p.ids[i]) {
+			byID[p.ids[i]]++
+			n++
+		}
+	}
+	return n, byID
+}
+
+// hookPollShare is how much of the time that is left one read of the log may
+// take, and how much of a run may pass before it starts no further read. The
+// rest is for showing the messages and saving the cursor.
+var hookPollShare = 2.0 / 3
+
+// hookSaveShare is how much of a run is left for that at the least, once it holds
+// messages. A Codex claim keeps more, because it syncs its state file to the disk.
+var hookSaveShare, hookClaimSaveShare = 1.0 / 10, 1.0 / 5
+
+func hookPollTime(left time.Duration) time.Duration {
+	return time.Duration(float64(left) * hookPollShare)
+}
+
+// hookReadTime is how long a run may go on reading the log. Its times are zero in
+// a run without a limit.
+type hookReadTime struct {
+	last time.Time // no further read starts after it
+	save time.Time // a read ends by then in a run that holds messages
+}
+
+// newHookReadTime is called as a run starts. The run keeps the share save of its
+// time for saving.
+func newHookReadTime(ctx context.Context, save float64) hookReadTime {
+	end, limited := ctx.Deadline()
+	if !limited {
+		return hookReadTime{}
+	}
+	left := time.Until(end)
+	return hookReadTime{last: end.Add(hookPollTime(left) - left), save: end.Add(-time.Duration(float64(left) * save))}
+}
+
+// more reports whether the run may start another read. One that holds messages must
+// also have time for a read like the last, which took took.
+func (t hookReadTime) more(holds bool, took time.Duration) bool {
+	now := time.Now()
+	return t.last.IsZero() || now.Before(t.last) && !(holds && now.Add(took).After(t.save))
+}
+
+// limit is how many events the first read of a run asks for that knows from another
+// request, which took took, how far away the hub is. When the time is too short for
+// this read and another it is a whole page.
+func (t hookReadTime) limit(took time.Duration) int {
+	now := time.Now()
+	if !t.last.IsZero() && (now.Add(took).After(t.last) || now.Add(2*took).After(t.save)) {
+		return hookPageLimit
+	}
+	return hookPollLimit
+}
+
+// hookRead is one read of the log. It stops with the events that are complete
+// when its time is up (hookPollShare).
+type hookRead struct {
+	after string
+	limit int // 0 leaves it to the hub
+	// patient is for a run that has nothing else to show or save: it waits on for
+	// a first event.
+	patient bool
+	by      time.Time // when set, the read stops by then, unless it is patient
+	// late, when set, is called once a patient read has used up its share of the time
+	// and still waits for a first event.
+	late func()
+	// enough, when set, is told each event and its delivery id, "" for other types,
+	// and reports whether the rest of the page is not needed.
+	enough func(ev envelope.Event, id string) bool
+}
+
+// hookPast is the enough of a read of a whole page: it ends the read at the first
+// message that is one too many for a run with room for room more. takes, when set,
+// says which new messages the run can show.
+func hookPast(s *hookState, room int, takes func(envelope.Event) bool) func(envelope.Event, string) bool {
+	seen := map[string]bool{}
+	return func(ev envelope.Event, id string) bool {
+		if id != "" && !s.has(id) && (takes == nil || takes(ev)) {
+			seen[id] = true
+		}
+		return len(seen) > room
+	}
+}
+
+// hookPollRest is what the rest of a page may take that is not needed. Most often
+// it is here already, and the connection then serves the next read.
+const hookPollRest = 50 * time.Millisecond
+
+var errHookPollCut = errors.New("hook poll stopped with what had arrived")
+
+// hookPoll reads one page and decodes the events as they arrive.
+func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
+	ctx, cancel := context.WithTimeout(a.ctx, requestTimeout)
+	defer cancel()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	end, _ := ctx.Deadline()
+	wait := hookPollTime(time.Until(end))
+	if !r.by.IsZero() {
+		wait = min(wait, time.Until(r.by))
+	}
+	var late, arrived atomic.Bool
+	defer time.AfterFunc(wait, func() {
+		late.Store(true)
+		if !r.patient || arrived.Load() {
+			stop(errHookPollCut)
+		} else if r.late != nil {
+			r.late()
+		}
+	}).Stop()
+	var page hookEvents
+	// took leaves out the time until the connection is there: a further read has one.
+	start := time.Now()
+	var connected atomic.Int64
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connected.Store(int64(time.Since(start)))
+	}})
+	err := a.hookPollInto(ctx, c, a.pollQuery(r.after, 0, r.limit), &page, func() {
+		if !arrived.Swap(true) && late.Load() {
+			time.AfterFunc(hookPollTime(time.Until(end)), func() { stop(errHookPollCut) })
+		}
+		if n := len(page.Events) - 1; r.enough != nil && r.enough(page.Events[n], page.ids[n]) {
+			r.enough = nil
+			time.AfterFunc(hookPollRest, func() { stop(errHookPollCut) })
+		}
+	})
+	page.cut = errors.Is(err, errHookPollCut)
+	if err != nil && !page.cut {
+		return hookEvents{}, err
+	}
+	if page.cut {
+		page.NextCursor = r.after
+		if n := len(page.Events); n > 0 {
+			page.NextCursor = page.Events[n-1].Cursor
+		}
+	}
+	if err := hubnotice.ValidateBatch(page.Events, a.receivedHTTP(c)); err != nil {
+		return hookEvents{}, err
+	}
+	page.more, page.took = page.cut || page.full(r.limit), time.Since(start)-time.Duration(connected.Load())
+	return page, nil
+}
+
+// hookBody is the body of an answer. It goes on returning its first error: the
+// decoder drops one that came with the end of an event, and a second read of a
+// closed connection fails in another way. However the read ends once hookPoll has
+// stopped it (over TLS also with io.EOF), that is the stop and no broken answer.
+type hookBody struct {
+	ctx context.Context
+	io.Reader
+	err error
+}
+
+func (b *hookBody) Read(p []byte) (n int, err error) {
+	if b.err == nil {
+		n, err = b.Reader.Read(p)
+		b.err = hookPollEnd(b.ctx, err)
+	}
+	return n, b.err
+}
+
+func hookPollEnd(ctx context.Context, err error) error {
+	if err != nil && context.Cause(ctx) == errHookPollCut {
+		return errHookPollCut
+	}
+	return err
+}
+
+// hookPollInto adds each event to page once it is complete, and then calls
+// arrived. After an error page holds the events before it.
+func (a *app) hookPollInto(ctx context.Context, c *client, q url.Values, page *hookEvents, arrived func()) error {
+	req, err := c.newRequest(ctx, http.MethodGet, "/v1/events", q, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.send(req)
+	if errors.As(err, new(*hubError)) {
+		return err // an answer, whatever the time
+	}
+	if err != nil {
+		return hookPollEnd(ctx, err)
+	}
+	defer resp.Body.Close()
+	d := json.NewDecoder(&hookBody{ctx: ctx, Reader: resp.Body})
+	open := func(want json.Delim) error {
+		if t, err := d.Token(); err != nil {
+			return err
+		} else if t != want {
+			return fmt.Errorf("the hub answered with unexpected JSON: %v in place of %v", t, want)
+		}
+		return nil
+	}
+	if err := open('{'); err != nil {
+		return err
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "events":
+			if t, err := d.Token(); err != nil {
+				return err
+			} else if t == nil { // null, for no events
+				continue
+			} else if t != json.Delim('[') {
+				return fmt.Errorf("the hub answered with unexpected JSON: events is %v", t)
+			}
+			for d.More() {
+				var ev envelope.Event
+				if err := d.Decode(&ev); err != nil {
+					return err
+				}
+				page.add(ev)
+				arrived()
+			}
+			if err := open(']'); err != nil {
+				return err
+			}
+		case "next_cursor":
+			if err := d.Decode(&page.NextCursor); err != nil {
+				return err
+			}
+		default:
+			if err := d.Decode(new(json.RawMessage)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := open('}'); err != nil {
+		return err
+	}
+	// A stop here comes after the whole page.
+	if _, err := d.Token(); err != io.EOF && !errors.Is(err, errHookPollCut) {
+		return cmp.Or(err, errors.New("the hub answered with text after its JSON"))
+	}
+	return nil
+}
+
+// hookPause is the least time between a poll and that of the next tool hook. It
+// doubles with each run in a row that used up its time, so a hub that does not
+// answer holds up fewer tool calls. The longest pause is also how late a message
+// can be, once the hub is back, in a turn without a prompt.
+func hookPause(stalls int) time.Duration {
+	return min(hookPostToolEvery<<max(min(stalls, 5)-1, 0), hookPauseMax)
 }
 
 type hookResult struct {
@@ -423,6 +742,7 @@ func hookWrite(ctx context.Context, w io.Writer, data []byte) error {
 // the encoded output in bytes as well as the context in UTF-16 units.
 func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(), publish func([]byte) error, limit int) hookResult {
 	ctx := a.ctx
+	readTime := newHookReadTime(ctx, hookSaveShare)
 	o, e := parseFlags("hook", args, hookFlagKinds)
 	if e != nil || len(o.pos) != 0 {
 		return hookResult{}
@@ -610,6 +930,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// reading the cursor, polling and claiming, avoiding stale concurrent
 	// polls moving the cursor backwards.
 	stop := false
+	wholeFirst := false // the first read asks for a whole page
 	e = f.update(ctx, func(s *hookState) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -689,7 +1010,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				fmt.Fprintf(a.stderr, "vecnet: hook: profile %s rebound to this %s\n", hint.profile, owner.noun())
 			}
 		}
-		if event == "post-tool" && !s.LastPostToolPoll.IsZero() && now.Sub(s.LastPostToolPoll) < hookPostToolEvery {
+		// A last poll that lies in the future was recorded before the clock was set back.
+		if since := now.Sub(s.LastPostToolPoll); event == "post-tool" && since >= 0 && since < hookPause(s.PollStalls) {
 			if outcome == admitRebound {
 				// The run answered an explicit rebind window with a success
 				// diagnostic: keep the new owner even though this run's poll
@@ -700,6 +1022,12 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return errHookRateLimited
 		}
 		s.LastPostToolPoll = now
+		// A run whose time is up saves nothing more, so what the next run must know is
+		// written now: that this one stalled, and that it got nothing of a whole page.
+		s.PollStalls++
+		if s.PollShort && !s.PollSmall {
+			s.PollSmall, wholeFirst = true, true
+		}
 		return nil
 	})
 	if stop || e != nil {
@@ -707,14 +1035,13 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	}
 	names := ch.peerNames()
 	var output string
-	var claimed []envelope.Event
+	var shown []string // the deliveries in output
 	var processed string
 	ackSafe := false
 	displayVerified := false
-	// backlogClear and onPage decide whether an ack may cover the deliveries
-	// between the hub's acked cursor and this run's page.
+	// backlogClear says that an ack may cover the deliveries between the hub's
+	// acked cursor and this run's page.
 	backlogClear := false
-	var onPage []string
 	// Publish the complete output before the transaction commits. An error
 	// (including expiry) aborts the commit, so the next run shows it again.
 	finish := func(s *hookState) error {
@@ -723,8 +1050,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				return err
 			}
 			if displayVerified {
-				for _, ev := range claimed {
-					s.recordDisplay(eventFieldsOf(ev).deliveryID)
+				for _, id := range shown {
+					s.recordDisplay(id)
 				}
 			}
 		}
@@ -752,15 +1079,24 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		return errDisplayDeferred
 	}
-	poll := func(after string) (pollBody, error) {
-		body, e := a.poll(c, after, 0)
+	unreadable := func(id string) error {
+		// inbox cannot record this one as displayed either.
+		fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: this version of vecnet cannot read delivery %s; update vecnet to end the pause, and until then read new messages with `%s inbox`.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.config)
+		return errDisplayDeferred
+	}
+	polled := func(page hookEvents, e error) (hookEvents, error) {
 		afterPoll()
 		if ctx.Err() != nil {
-			return pollBody{}, ctx.Err()
+			return hookEvents{}, ctx.Err()
 		}
-		return body, e
+		return page, e
 	}
-	e = f.update(ctx, func(s *hookState) error {
+	poll := func(after string) (hookEvents, error) {
+		body, e := a.poll(c, after, 0)
+		return polled(newHookEvents(body), e)
+	}
+	read := func(r hookRead) (hookEvents, error) { return polled(a.hookPoll(c, r)) }
+	claim := func(s *hookState) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -797,28 +1133,39 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if e != nil {
 				return e
 			}
-			body, e := poll("")
+			// The head is saved even when the count runs out of time: a run that
+			// started over each time would never get past a long backlog.
+			page, e := read(hookRead{})
 			if e != nil && !hookPurged(e) {
 				return e
 			}
 			// The backlog is counted here, not shown, so --auto-ack must not
 			// cover it until it has been displayed or acked.
-			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(body.Events, s.Displayed)
+			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(page, "", s.Displayed)
 			if e == nil {
-				count := 0
-				for _, ev := range body.Events {
-					if ev.Type == "delivery" && !s.has(eventFieldsOf(ev).deliveryID) {
-						count++
-					}
-				}
-				if count > 0 {
-					output = hookSummary(hint, count, len(body.Events) == hookPageLimit)
+				if count, _ := page.unread(s); count > 0 || page.more {
+					output = hookSummary(hint, count, page.more)
 				}
 			}
 			s.PollCursor = head.NextCursor
 			return finish(s)
 		}
-		body, e := poll(s.PollCursor)
+		items := []hookItem{}
+		after := s.PollCursor
+		// whole asks for all that follows after, up to one message more than the run
+		// can still show.
+		whole := func() hookRead {
+			return hookRead{after: after, limit: hookPageLimit, enough: hookPast(s, hookMaxItems-len(items), nil)}
+		}
+		first := func() hookRead {
+			r := hookRead{after: after, limit: hookPollLimit}
+			if wholeFirst {
+				r = whole()
+			}
+			r.patient = true
+			return r
+		}
+		page, e := read(first())
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
 			s.PollCursor = oldest
@@ -826,85 +1173,116 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if oldest == "" || ctx.Err() != nil {
 				return nil
 			}
-			body, e = poll(oldest)
-			// Persist the resumption point even if the one retry fails.
+			after = oldest
+			// The run now has a place to save, so it does not wait to its end for an event.
+			again := first()
+			again.patient = false
+			page, e = read(again)
 			if e != nil {
-				return nil
+				return nil // the place is saved all the same
 			}
 		}
 		if e != nil {
 			return e
 		}
-		for _, ev := range body.Events {
-			if ev.Type == "delivery" {
-				onPage = append(onPage, eventFieldsOf(ev).deliveryID)
-			}
+		if wholeFirst {
+			s.PollSmall = false // something of the page arrived, or a purged cursor took its time
 		}
-		items := []hookItem{}
-		lowerBound := len(body.Events) == hookPageLimit
-		cut := false
-		more := 0
-		for i, ev := range body.Events {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if ev.Type != "delivery" {
-				processed = ev.Cursor
-				continue
-			}
-			item, e := hookItemOf(ev, names)
-			if e != nil {
-				return e
-			}
-			// Without a verified caller no proof can be recorded, and a claim
-			// without proof would stop every later run.
-			if !displayVerified {
-				return unconfirmed()
-			}
-			if s.has(item.Delivery) {
-				inOutput := slices.ContainsFunc(claimed, func(ev envelope.Event) bool { return eventFieldsOf(ev).deliveryID == item.Delivery })
-				if !inOutput && !slices.Contains(s.Displayed, item.Delivery) {
-					return unproved(s, item.Delivery) // preserve the cursor before unproved output
+		claimed := []envelope.Event{}
+		more, paused := 0, false
+		for {
+			cut := false
+			waiting, waitingByID := page.unread(s)
+			for i, ev := range page.Events {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				processed = ev.Cursor
-				continue
-			}
-			// Count after the candidate as though it had been claimed, including
-			// the footer in the size check. Truncated items remain unclaimed.
-			remaining := 0
-			for _, next := range body.Events[i+1:] {
-				if next.Type == "delivery" {
-					id := eventFieldsOf(next).deliveryID
-					if id != item.Delivery && !s.has(id) {
-						remaining++
+				if ev.Type != "delivery" {
+					processed = ev.Cursor
+					continue
+				}
+				// Without a verified caller no proof can be recorded, and a claim
+				// without proof would stop every later run.
+				if !displayVerified {
+					return unconfirmed()
+				}
+				id := page.ids[i]
+				if slices.Contains(shown, id) || slices.Contains(s.Displayed, id) {
+					processed = ev.Cursor
+					continue
+				}
+				item, e := hookItemOf(ev, names)
+				if e != nil || s.has(id) {
+					// The cursor stays before this one. Messages from before it are
+					// shown all the same, and the next run then stops here.
+					if s.has(id) {
+						e = unproved(s, id)
+					} else {
+						e = unreadable(id)
 					}
-				}
-			}
-			// The first item always fits: one maximal item is far below
-			// hookMaxUnits and hookPipeAtomicBytes (TestHookMaxItemAlwaysFits).
-			candidate := append(append([]hookItem(nil), items...), item)
-			if len(items) > 0 && (len(items) == hookMaxItems || !fits(hookContext(hint, candidate, remaining, lowerBound))) {
-				cut = true
-				for _, next := range body.Events[i:] {
-					if next.Type == "delivery" && !s.has(eventFieldsOf(next).deliveryID) {
-						more++
+					if len(items) == 0 {
+						return e
 					}
+					cut, paused, more = true, true, waiting
+					break
 				}
+				// Count after the candidate as though it had been claimed, including
+				// the footer in the size check. Truncated items remain unclaimed. A
+				// further page can bring a longer footer.
+				remaining := waiting - waitingByID[id]
+				footer := remaining
+				if page.more {
+					footer = hookPageLimit
+				}
+				// The first item always fits: one maximal item is far below
+				// hookMaxUnits and hookPipeAtomicBytes (TestHookMaxItemAlwaysFits).
+				candidate := append(append([]hookItem(nil), items...), item)
+				if len(items) > 0 && (len(items) == hookMaxItems || !fits(hookContext(hint, candidate, footer, page.more))) {
+					cut, more = true, waiting
+					break
+				}
+				s.claim(id)
+				waiting = remaining
+				items = append(items, item)
+				claimed = append(claimed, ev)
+				shown = append(shown, id)
+				processed = ev.Cursor
+			}
+			if !cut {
+				processed = page.NextCursor
+			}
+			if len(items) == hookMaxItems || !cut && !page.more {
+				s.PollShort, s.PollSmall = false, false
 				break
 			}
-			s.claim(item.Delivery)
-			items = append(items, item)
-			claimed = append(claimed, ev)
-			processed = ev.Cursor
-		}
-		if !cut {
-			processed = body.NextCursor
+			if cut {
+				break // what is left comes first in the next run
+			}
+			// A full page says nothing about what follows it: receipts can lie between
+			// two messages. One that was cut used up the time.
+			if page.cut || !readTime.more(len(items) > 0, page.took) {
+				s.PollShort = true
+				break
+			}
+			if processed == "" || processed == after {
+				break // a hub that repeats itself
+			}
+			after = processed
+			further := whole()
+			if len(items) > 0 {
+				further.by = readTime.save
+			}
+			next, e := read(further)
+			if e != nil {
+				break // the next run goes on from here
+			}
+			page = next
 		}
 		if processed != "" {
 			s.PollCursor = processed
 		}
 		if len(items) > 0 {
-			output = hookContext(hint, items, more, lowerBound)
+			output = hookContextN(hint, items, more, page.more, paused, hookTextRunes)
 		}
 		// Cache preparation can block on local I/O. Keep it inside the
 		// transaction, so an expired worker cannot commit shown ids/cursor.
@@ -912,35 +1290,62 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			a.rememberEvents(ch, claimed)
 		}
 		return finish(s)
-	})
-	if e != nil {
-		return hookResult{}
+	}
+	// The run was counted as a stall when it began. It was none if it ends in time.
+	inTime := func(s *hookState) error {
+		if ctx.Err() == nil {
+			s.PollStalls = 0
+			if wholeFirst {
+				s.PollSmall = false // a quick failure says nothing about the size of the page
+			}
+		}
+		return nil
+	}
+	endInTime := func() {
+		if ctx.Err() == nil {
+			_ = f.update(ctx, inTime)
+		}
 	}
 	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
 	// installer refuses --auto-ack for pi). A hand-written pi integration
 	// passing the flag gets delivery without the ack.
-	if !o.has("auto-ack") || pi || !ackSafe || processed == "" || ctx.Err() != nil {
+	acks := func() bool { return o.has("auto-ack") && !pi && ackSafe && processed != "" }
+	e = f.update(ctx, func(s *hookState) error {
+		if err := claim(s); err != nil {
+			return err
+		}
+		if !acks() { // else the run goes on
+			return inTime(s)
+		}
+		return nil
+	})
+	if e != nil {
+		endInTime()
 		return hookResult{}
 	}
+	if !acks() || ctx.Err() != nil {
+		return hookResult{}
+	}
+	defer endInTime()
 	// Check the backlog only now: the messages are printed and committed, so a
 	// slow or failed check can withhold the ack but never the messages.
 	if !backlogClear {
-		body, e := poll("")
+		page, e := poll("")
 		if oldest, _ := oldestCursor(e); oldest != "" {
-			body, e = poll(oldest)
+			page, e = poll(oldest)
 		}
 		if e != nil {
 			return hookResult{}
 		}
 		// Every later run meets the same full page, so --auto-ack stays off until
 		// someone acks.
-		if len(body.Events) >= hookPageLimit {
+		if page.more {
 			fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack acked nothing for profile %s: %d or more events follow the last ack, too many to check that every delivery was displayed; read them with `%s inbox`, then run `%s ack <the last cursor printed>`.%s\n", hint.profile, hookPageLimit, hint.cmd, hint.cmd, hint.config)
 			return hookResult{}
 		}
 		e = f.update(ctx, func(s *hookState) error {
 			// A cursor moved since by another run is not the one checked here.
-			if s.PollCursor != processed || !backlogDisplayed(body.Events, s.Displayed, onPage) {
+			if s.PollCursor != processed || !backlogDisplayed(page, processed, s.Displayed) {
 				return errDisplayDeferred
 			}
 			s.BacklogClear = true
@@ -955,13 +1360,21 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 }
 
 // backlogDisplayed reports whether a page polled from the hub's acked cursor
-// is complete and every delivery on it is in one of the known lists.
-func backlogDisplayed(events []envelope.Event, known ...[]string) bool {
-	return len(events) < hookPageLimit && !slices.ContainsFunc(events, func(ev envelope.Event) bool {
-		return ev.Type == "delivery" && !slices.ContainsFunc(known, func(ids []string) bool {
-			return slices.Contains(ids, eventFieldsOf(ev).deliveryID)
-		})
-	})
+// is complete and every delivery on it, up to the event at through, was
+// displayed. An ack of through says nothing about what follows it.
+func backlogDisplayed(page hookEvents, through string, displayed []string) bool {
+	if page.more {
+		return false
+	}
+	for i, ev := range page.Events {
+		if ev.Type == "delivery" && !slices.Contains(displayed, page.ids[i]) {
+			return false
+		}
+		if ev.Cursor == through {
+			break
+		}
+	}
+	return true
 }
 
 var errHookRateLimited = errors.New("hook poll rate limited")
