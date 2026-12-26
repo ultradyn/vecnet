@@ -1031,17 +1031,24 @@ func TestLauncherRepairLetsGoOfAProjectThatLeftTheLauncher(t *testing.T) {
 // An installation may add the project again while a repair is still deciding.
 func TestLauncherRecordOfANewerInstallationStays(t *testing.T) {
 	_, a, project, art, _ := launcherRepairFixture(t, false)
-	seen := art
-	seen.Hash = strings.Repeat("a", 64)
-	if err := a.dropLocalLauncher(project, seen); err != nil {
-		t.Fatal(err)
-	}
+	other := art
+	other.Hash = strings.Repeat("a", 64)
 	projects, err := a.localProjects()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(projects) != 1 || len(projects[0].Artifacts) != 1 {
-		t.Fatalf("dropped a record that it had not seen: %+v", projects)
+	// The same version from the same files writes the very record that was there.
+	for name, seen := range map[string]localArtifact{"another record": other, "an equal record": projects[0].Artifacts[0]} {
+		if err := a.dropLocalLauncher(project, seen); err != nil {
+			t.Fatal(err)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(projects) != 1 || len(projects[0].Artifacts) != 1 {
+			t.Fatalf("%s: dropped what an installation had written: %+v", name, projects)
+		}
 	}
 }
 

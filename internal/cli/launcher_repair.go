@@ -1181,9 +1181,14 @@ func launcherHasProject(values []string, want string) bool {
 }
 
 // dropLocalLauncher takes the launcher out of the record of a project that is no
-// longer in it, unless an installation has written that record again meanwhile.
+// longer in it, unless an installation has added the project again meanwhile. That
+// writes its own record first, so an equal row does not hide it.
 func (a *app) dropLocalLauncher(root string, seen localArtifact) error {
 	return a.updateLocalProject(root, func(p *localProject) error {
+		var now launcherManaged
+		if raw, err := launcherReadPath(seen.Path, true); err == nil && launcherDecode(raw, &now) == nil && launcherHasProject(now.ProjectRoots, root) {
+			return nil
+		}
 		p.Artifacts = slices.DeleteFunc(p.Artifacts, func(art localArtifact) bool { return sameLocalArtifact(seen, art) })
 		return nil
 	})
