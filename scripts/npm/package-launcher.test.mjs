@@ -67,13 +67,14 @@ test('packed npm installation installs a launcher from its own files', { timeout
   if (!windows) {
     // Model the hosted toolcache permission failure without relying on /opt
     // or changing any shared directory. Safe executable bytes are insufficient
-    // when an ancestor can be replaced by another user/group member.
+    // when an ancestor can be replaced by another user. Mode 0770 would not do:
+    // the group can be the user's own, which is accepted.
     const writable = path.join(temporary, 'writable toolcache');
     const unsafeBin = path.join(writable, 'bin');
     await mkdir(unsafeBin, { recursive: true, mode: 0o700 });
     const unsafeNode = path.join(unsafeBin, 'node');
     await copyFile(node, unsafeNode);
-    await chmod(writable, 0o770);
+    await chmod(writable, 0o777);
     const refused = run(native.cli, [...installArgs.slice(0, -1), unsafeNode, '--write'], { env: launcherEnv });
     assert.equal(refused.status, 1, 'install rejects a real Node below writable ancestry');
     assert.ok(refused.stderr.includes(`launcher directory ${writable}: unsafe writable launcher path`), refused.stderr);

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -80,13 +81,24 @@ func (r *launcherRoot) MkdirAll(name string, mode fs.FileMode) error {
 }
 func (r *launcherRoot) Rename(old, new string) error { return r.RenameIf(old, new, nil) }
 
-// RenameIf is Rename with a check on Windows, as platform.ReplaceIf has it.
+// RenameIf is Rename with a check right before it, as platform.ReplaceIf has it.
 func (r *launcherRoot) RenameIf(old, new string, check func() error) error {
 	if runtime.GOOS == "windows" {
 		if !filepath.IsLocal(old) || !filepath.IsLocal(new) {
 			return usageErr("invalid launcher publication path")
 		}
 		return platform.ReplaceIf(filepath.Join(r.Name(), old), filepath.Join(r.Name(), new), platform.BusyLimit, check)
+	}
+	end := time.Now().Add(platform.BusyLimit)
+	for asked := 1; check != nil; asked++ {
+		err := check()
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, platform.ErrChanging) || asked > 1 && !time.Now().Before(end) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	return r.Root.Rename(old, new)
 }
@@ -97,7 +109,7 @@ func launcherCheckInfo(root *launcherRoot, name string, info os.FileInfo, direct
 	if runtime.GOOS == "windows" {
 		return platform.CheckPath(filepath.Join(root.Name(), name), directory, private)
 	}
-	return launcherSafeInfo(info, directory, private)
+	return launcherWritableAt(filepath.Join(root.Name(), name), launcherSafeInfo(info, directory, private))
 }
 func launcherCheckFile(file *os.File, directory, private bool) error {
 	if runtime.GOOS == "windows" {
@@ -107,7 +119,7 @@ func launcherCheckFile(file *os.File, directory, private bool) error {
 	if err != nil {
 		return err
 	}
-	return launcherSafeInfo(info, directory, private)
+	return launcherWritableAt(file.Name(), launcherSafeInfo(info, directory, private))
 }
 func launcherCheckMode(root *launcherRoot, name string, info os.FileInfo, mode fs.FileMode) error {
 	if runtime.GOOS == "windows" {
@@ -282,11 +294,16 @@ func launcherValidateLock(root *launcherRoot, name string, optional bool) error 
 
 // Validate and retain the actual executable plus every parent before executing
 // any bytes. Windows denies write/delete sharing while this proof is held.
-func launcherPinExecutable(path string) (func(), error) {
+func launcherPinExecutable(path string) (func(), error) { return launcherPin(path, false) }
+
+// launcherPinNode is launcherPinExecutable for Node, which vecnet neither installs
+// nor copies.
+func launcherPinNode(path string) (func(), error) { return launcherPin(path, true) }
+func launcherPin(path string, ownGroup bool) (func(), error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("launcher executable must be absolute")
 	}
-	root, err := launcherOpenDir(filepath.Dir(path), "", false)
+	root, err := launcherOpenDirWith(filepath.Dir(path), "", false, ownGroup)
 	if err != nil {
 		return nil, err
 	}

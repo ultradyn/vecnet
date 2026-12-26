@@ -12,6 +12,10 @@ export interface LaunchDeps {
   beforeRecordRef?: (jobId: string) => void;
   /** Wakes the outbox after a direct ledger enqueue (the unreachable note). */
   kick?: () => void;
+  /** Asked right before a launch. False leaves the job as it is, for the next look. */
+  mayLaunch?: (job: JobRow) => boolean;
+  /** Whether a restart of the launcher leaves the backend's sessions alive or resumable; absent = yes. */
+  resumes?: (backend: string) => boolean;
   /** Whether no check of this backend has ended since the start. Until then only a session that it finds counts. */
   unanswered?: (backend: string) => boolean;
 }
@@ -53,7 +57,9 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
         idempotency_key:key,kind:'message',thread_id:job.threadId,in_reply_to:job.launchMessageId,
         recipients:[job.requester],priority:'wake_idle',
         content:{text:job.state === 'accepted' ? 'backend not ready; the job will be started when it is' :
-          'backend unreachable; the session will be reattached when it returns'},
+          deps.resumes?.(job.backend) === false ?
+            'the launcher was restarted and this backend cannot resume a session, so what became of the job is unknown; cancel it to end it now, or it ends as failed shortly before its deadline' :
+            'backend unreachable; the session will be reattached when it returns'},
       },job.jobId);
       pending.noted = true; store.set(job.jobId,JSON.stringify(pending));
     });
@@ -172,6 +178,7 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
 }
 
 export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortSignal): Promise<{ok:true; handle:SessionHandle} | {ok:false; error:string}> {
+  if (deps.mayLaunch?.(job) === false) return {ok:false,error:'launcher_restarting'};
   // Re-read under the intent transaction: stale deliveries and overlapping
   // callers must never invoke launch a second time, even on an idempotent fake.
   const claimed = deps.ledger.tx(() => {
