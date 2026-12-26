@@ -637,6 +637,88 @@ func TestLauncherRepairTakesOverThatTheLauncherWasStarted(t *testing.T) {
 	}
 }
 
+// launcherTestStoppedPending leaves the upgrade of a stopped launcher to 0.3.0 pending.
+func launcherTestStoppedPending(t *testing.T, a *app, project string, art localArtifact, state string) {
+	t.Helper()
+	launcherTestOnRestart(t, state, "fail-reload", "")
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+		t.Fatal("a failed service manager counted as done")
+	}
+	os.Remove(filepath.Join(state, "fail-reload"))
+}
+
+// A launcher that was stopped when its upgrade began, was started since and does not
+// stay up is to run, like one that was running then.
+func TestLauncherRepairTakesOverALauncherThatDoesNotStayUp(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		t.Run(fmt.Sprintf("later=%t", later), func(t *testing.T) {
+			_, a, project, art, state := launcherUpgradeFixture(t, false)
+			launcherTestStoppedPending(t, a, project, art, state)
+			if err := os.WriteFile(filepath.Join(state, "active"), []byte("activating"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if later {
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != localVersion {
+				t.Fatalf("kept out: %+v %v", done, err)
+			}
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 || string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
+				t.Fatalf("%d restarts", n)
+			}
+		})
+	}
+}
+
+// That it was started holds only until its user stops it again.
+func TestLauncherRepairLeavesALauncherThatWasStartedAndStopped(t *testing.T) {
+	for _, schema := range []int{1, 2} {
+		t.Run(fmt.Sprintf("schema=%d", schema), func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, false)
+			var notes []string
+			a.repairNote = func(note string) { notes = append(notes, note) }
+			launcherTestStoppedPending(t, a, project, art, state)
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			var intent launcherRepairIntent
+			if err := json.Unmarshal(launcherTestRead(t, pending), &intent); err != nil {
+				t.Fatal(err)
+			}
+			intent.Schema = schema
+			intent.Checksum = intent.checksum()
+			if err := os.WriteFile(pending, launcherManagedJSON(intent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			active := filepath.Join(state, "active")
+			if err := os.WriteFile(active, []byte("active"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			launcherTestSessions(t, f, 1)
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("not deferred: %v", err)
+			}
+			if err := os.WriteFile(active, []byte("inactive"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, active)); got != "inactive" || strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+				t.Fatalf("the launcher is %s", got)
+			}
+			if len(notes) != 1 || !strings.Contains(notes[0], "stays stopped") {
+				t.Fatalf("notes: %q", notes)
+			}
+			if _, err := os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
 // systemd goes on with a restart when the call that asked for it has given up.
 func TestLauncherRepairAcceptsASlowRestart(t *testing.T) {
 	f, a, project, art, state := launcherUpgradeFixture(t, true)
