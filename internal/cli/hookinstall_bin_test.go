@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -749,6 +750,48 @@ func TestWindowsBackupOfOneProgramByTwoNames(t *testing.T) {
 		}
 		if got := codexHookWorth([]byte(strings.Replace(string(raw), "{", `{"mine":1,`, 1))); got != 2 {
 			t.Errorf("%s: worth %d with a key of the user, want 2", goos, got)
+		}
+	}
+}
+
+// The user's own file outlives a backup of one program under two names. That one is
+// a risk only while it is the older: the first of equal worth is kept.
+func TestWindowsBackupOfTheUserOutlivesOneProgramByTwoNames(t *testing.T) {
+	for _, userFirst := range []bool{false, true} {
+		setHookInstallOS(t, "linux") // Windows would replace the first name.
+		dir := t.TempDir()
+		names, _, err := mergeCodexHooks(nil, "vecnet-dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names, _, err = mergeCodexHooks(names, filepath.Join(dir, "vecnet-dev.exe")); err != nil {
+			t.Fatal(err)
+		}
+		if got := hookPrograms(t, names); len(got) != 6 {
+			t.Fatalf("hooks call %q", got)
+		}
+		setHookInstallOS(t, "windows")
+		starts := []string{string(names), hookBackupUserFile}
+		if userFirst {
+			slices.Reverse(starts)
+		}
+		path := hookBackupChain(t, starts[0])
+		for i := range 8 {
+			if i == 1 {
+				if err := os.WriteFile(path, []byte(starts[i]), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := migrationRun(t, "--settings", path, "--write", "--bin", filepath.Join(dir, fmt.Sprint(i), "vecnet.exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var kept []string
+		for _, backup := range hookBackups(t, migrationHome(path)) {
+			kept = append(kept, hookBackupPreimage(t, backup))
+		}
+		if len(kept) != 5 || kept[0] != hookBackupUserFile {
+			t.Errorf("user first %t: the backups hold %q", userFirst, kept)
 		}
 	}
 }
