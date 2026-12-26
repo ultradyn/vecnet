@@ -668,6 +668,64 @@ func TestWindowsRepairSkipsAProgramInAWorktree(t *testing.T) {
 	}
 }
 
+// The background repair does not know in which project the command ran that started
+// it. That one is in the inventory, and its program must not get into other hooks.
+func TestWindowsRepairSkipsProgramsOfEveryProject(t *testing.T) {
+	windowsHookProject(t)
+	a, one, home := localRegistryFixture(t)
+	two := filepath.Join(filepath.Dir(one), "two")
+	planted := filepath.Join(two, "tools", "vecnet.exe")
+	hookBinFile(t, planted)
+	prefix := filepath.Join(home, "AppData", "Roaming", "npm")
+	native, getenv := npmVecnet(t, prefix), a.getenv
+	a.getenv = func(k string) string {
+		if k == "PATH" {
+			return filepath.Dir(planted) + ";" + prefix
+		}
+		return getenv(k)
+	}
+	top := filepath.VolumeName(one) + string(filepath.Separator)
+	inTwo, atHome, atTop := *a, *a, *a
+	inTwo.localProjectRoot, atHome.localProjectRoot, atTop.localProjectRoot = two, home, top
+	user := a.userCodexHooks()
+	hookBinFile(t, user)
+	if err := os.WriteFile(user, []byte(localPolicyHooks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	localPolicyRegister(t, a, user, "0.2.8")
+	files := []string{user, localPolicyHook(t, a, one, "0.2.8"), localPolicyHook(t, &inTwo, two, "0.2.8")}
+	localPolicyObserve(t, &atHome) // Programs are installed below these two.
+	localPolicyObserve(t, &atTop)
+	localPolicyVersion(t, "0.2.9")
+	cliFixtureChdir(t, top)
+	if err := localPolicyBackground(t, a); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+			t.Errorf("hooks in %s call %q, want only %s", path, got, native)
+		}
+	}
+	// Saved setup runs in the background too. Who installs hooks sees what they call.
+	for _, saved := range []bool{true, false} {
+		a.localEnrollmentRetry = saved
+		want := map[bool]string{true: native, false: planted}[saved]
+		if got, err := a.hookBin("vecnet", files[1], saved); err != nil || got != want {
+			t.Errorf("saved setup %t: got %q %v, want %s", saved, got, err, want)
+		}
+	}
+	if err := os.WriteFile(localRegistryInventory(home), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.hookBin("vecnet", files[1], true); err != nil || got != planted {
+		t.Errorf("without a readable inventory: %q %v, want %s", got, err, planted)
+	}
+}
+
 // A link on PATH is as dead as the build that it leads to.
 func TestWindowsRepairSkipsALinkToAWorktree(t *testing.T) {
 	root, _ := windowsHookProject(t)
@@ -737,7 +795,7 @@ func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
 	}
 	cliFixtureChdir(t, top)
 	a := &app{getenv: func(string) string { return "" }}
-	planted := a.hookProjectPrograms(ofProject)
+	planted := a.hookProjectPrograms(ofProject, false)
 	for dir, want := range map[string]bool{top: true, filepath.Join(project, "tools"): true, filepath.Join(root, "installed"): false} {
 		if got := planted(dir, filepath.Join(dir, "vecnet.exe")); got != want {
 			t.Errorf("a program in %s is the project's: %t", dir, got)

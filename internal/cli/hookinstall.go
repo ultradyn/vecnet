@@ -179,7 +179,7 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 		fmt.Fprintf(a.stderr, "using %s, the program behind %s\n", program, bin)
 		return program, nil
 	}
-	ofProject := a.hookProjectPrograms(target)
+	ofProject := a.hookProjectPrograms(target, unattended)
 	built := func(program string) bool { return inWorktree(program) || inWorktree(hookResolvePath(program)) }
 	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
 		return ofProject(dir, program) || unattended && built(program)
@@ -191,9 +191,16 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 }
 
 // hookProjectPrograms tells the programs that can be planted: those in the project
-// of the hooks in target, and in the working directory. dir is the entry of PATH
-// that led to program.
-func (a *app) hookProjectPrograms(target string) func(dir, program string) bool {
+// of the hooks in target, and in the working directory. Unattended, it can be any
+// project of the inventory: the background repair does not know which one the
+// command that started it ran in. dir is the entry of PATH that led to program.
+func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, program string) bool {
+	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
+	// npm and others install below the user's own directory. That one, or one above
+	// it, is no project, even if it is a repository.
+	aboveHome := func(project string) bool {
+		return slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) })
+	}
 	cwd, _ := os.Getwd()
 	projects := []string{a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot}
 	starts := append(slices.Clone(projects), cwd)
@@ -227,13 +234,18 @@ func (a *app) hookProjectPrograms(target string) func(dir, program string) bool 
 			}
 		}
 	}
+	if unattended {
+		known, _ := a.localProjects() // An unreadable inventory must not stop a repair.
+		for _, p := range known {
+			if filepath.Dir(p.Root) != p.Root && !aboveHome(p.Root) {
+				projects = append(projects, p.Root)
+			}
+		}
+	}
 	projects = slices.DeleteFunc(projects, func(project string) bool { return project == "" })
-	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
 	return func(dir, program string) bool {
 		return hookSamePath(dir, cwd) || slices.ContainsFunc(projects, func(project string) bool {
-			// npm and others install below the user's own directory. That one, or
-			// one above it, is no project, even if it is a repository.
-			if slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
+			if aboveHome(project) {
 				return hookSamePath(dir, project)
 			}
 			return hookPathBelow(program, project)
