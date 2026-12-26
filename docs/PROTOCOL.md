@@ -1846,7 +1846,7 @@ The hub MUST check in this order, steps 2–8 in one transaction:
 7. The principal created `creates_per_hour` peers in the last hour: 429 `peer_create_rate_limited` with `details.retry_after_seconds` and `Retry-After`.
 8. Writes: the peer under this principal with `created_by` = the principal, the principal's default scopes copied into it, the stored response, a `directory_updated` Event (`change: "enrolled"`, §8), and an audit row.
 
-**`PATCH /v1/peers/{id}`**, principal credential only. Body `{disabled: true|false}`, required; a malformed body (for example `{disabled: "yes"}`) is 400 `invalid_body`. Response **200** `{"peer": {…}}`, the same object with the current `disabled`. Only a peer the caller created **and** still owns (`created_by` = caller and the peer's principal = caller) qualifies; any other id is 404 `not_found`, whether it exists or not. A non-principal credential is 403 `forbidden`. Re-enabling a peer counts toward `max_peers`, so re-enabling at the cap is 429 `peer_cap_reached`. Re-enabling an archived peer is 422 `invalid_value`; the operator must unarchive it first. A principal can undo only its own stop: re-enabling a peer whose latest stop was the operator's, or the hub's idle archive, is 403 `operator_disabled` with `details.peer_id` until the operator enables it, also if the principal had disabled the peer before that. A request that changes nothing returns the peer unchanged. A disable or enable emits `directory_updated` (`removed` / `enrolled`, as an operator disable or enable does) and ends the peer's streams as §2.3 describes. `PATCH /v1/peers/me` (§2.10) is unchanged.
+**`PATCH /v1/peers/{id}`**, principal credential only. Body `{disabled: true|false}`, required; a malformed body (for example `{disabled: "yes"}`) is 400 `invalid_body`. Response **200** `{"peer": {…}}`, the same object with the current `disabled`. Only a peer the caller created **and** still owns (`created_by` = caller and the peer's principal = caller) qualifies; any other id is 404 `not_found`, whether it exists or not. A non-principal credential is 403 `forbidden`. Re-enabling a peer counts toward `max_peers`, so re-enabling at the cap is 429 `peer_cap_reached`. A principal can undo only its own stop: re-enabling a peer that is archived, or whose latest stop was the operator's or the hub's idle archive, is 403 `operator_disabled` with `details.peer_id` until the operator enables it, also if the principal had disabled the peer before that. A request that changes nothing returns the peer unchanged. A disable or enable emits `directory_updated` (`removed` / `enrolled`, as an operator disable or enable does) and ends the peer's streams as §2.3 describes. `PATCH /v1/peers/me` (§2.10) is unchanged.
 
 **Limits** are operator-set per principal (`vecnet principal limits`, §2.12, §13.7):
 - **Default off.** A principal with no limits row has `max_peers` 0 and no allowed kinds, so every create is 403 `kind_not_allowed`.
@@ -2102,8 +2102,9 @@ authorization codes, its consent cookie and its binding to the peer, audited as
 public directory. Unarchive never revives credentials: it leaves the peer
 disabled and it must receive a new invite before use. An invite or credential
 issued while the peer was archived ends with the unarchive. It keeps `enrolled_at`,
-the time the peer was added; where that is not known the field is `null`. Enabling an archived peer
-is 422 `invalid_value`: unarchive it first. The operator/bootstrap
+the time the peer was added; where that is not known the field is `null`. The operator's enable of
+an archived peer is 422 `invalid_value`: unarchive it first. Its principal's is 403
+`operator_disabled` (section 18.4). The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
 

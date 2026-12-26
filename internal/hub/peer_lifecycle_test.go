@@ -20,30 +20,26 @@ func TestEnableArchivedPeerRefused(t *testing.T) {
 	if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
 		t.Fatal(err)
 	}
-	enable := map[string]func() error{
-		"operator": func() error { return env.Hub.SetPeerDisabled(ctx, peer, false) },
-		"principal": func() error {
-			_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
-			return err
-		},
-	}
-	for name, call := range enable {
-		e := provisionError(t, call(), 422, "invalid_value")
-		if !strings.Contains(e.Message, "unarchive it first") {
-			t.Errorf("%s: message = %q", name, e.Message)
+	// The operator can unarchive the peer and is told to. Its principal cannot, and
+	// gets the same answer as for any other stop of the operator.
+	refused := func(when string) {
+		t.Helper()
+		if e := provisionError(t, env.Hub.SetPeerDisabled(ctx, peer, false), 422, "invalid_value"); !strings.Contains(e.Message, "unarchive it first") {
+			t.Errorf("%s, operator: message = %q", when, e.Message)
+		}
+		_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
+		if e := provisionError(t, err, 403, "operator_disabled"); len(e.Details) != 1 || e.Details["peer_id"] != peer {
+			t.Errorf("%s, principal: details = %v, want peer_id alone", when, e.Details)
 		}
 	}
+	refused("archived")
 	if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 1 AND archived_at IS NOT NULL`, peer); n != 1 {
 		t.Fatal("the refused enable changed the peer")
 	}
 	// A row that an older hub left archived and enabled is refused the same way:
 	// "already enabled" is no answer for it.
 	archiveExec(t, env, `UPDATE peers SET disabled = 0 WHERE peer_id = ?`, peer)
-	for name, call := range enable {
-		if e := provisionError(t, call(), 422, "invalid_value"); !strings.Contains(e.Message, "unarchive it first") {
-			t.Errorf("%s on an enabled archived row: message = %q", name, e.Message)
-		}
-	}
+	refused("archived and enabled")
 }
 
 // Archiving again repairs a peer that is archived and enabled at once.

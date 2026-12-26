@@ -1975,11 +1975,15 @@ func TestPeerSetDisabledToolOperatorStop(t *testing.T) {
 			http.MethodPatch, "/v1/peers/"+id, map[string]any{"disabled": false}, status, code).Error.Details
 	}
 	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": id, "action": "disable"}, nil)
-	if details := enable(http.StatusForbidden, "operator_disabled"); !reflect.DeepEqual(details, map[string]any{"peer_id": id}) {
-		t.Fatalf("details = %v", details)
+	refused := func() {
+		t.Helper()
+		if details := enable(http.StatusForbidden, "operator_disabled"); !reflect.DeepEqual(details, map[string]any{"peer_id": id}) {
+			t.Fatalf("details = %v", details)
+		}
 	}
+	refused()
 	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": id, "action": "archive"}, nil)
-	enable(http.StatusUnprocessableEntity, "invalid_value")
+	refused()
 }
 
 func TestPeerSetDisabledTool(t *testing.T) {
