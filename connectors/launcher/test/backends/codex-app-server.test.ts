@@ -1156,6 +1156,15 @@ for (const [why, how] of [['Codex started again', 'settle'], ['Codex started aga
     const end = await askEnd(s, how, job); for (let n = 0; n < 40 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
     assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [end.state]); await until(() => s.receipts(end.d!.delivery_id).length > 0, 'the receipt');
     assert.deepEqual(s.receipts(end.d!.delivery_id).map(r => r.state), ['processed']); assert.equal(s.thread().turns.length, 1);
+    for (let n = 0; n < 12 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); } assert.equal(s.thread().archived, true, 'the session is ended too');
+  });
+}
+for (const how of ['settle', 'cancel'] as const) {
+  test(`a turn that runs in a session with other permissions than its job is stopped when a ${how} ends the job behind a restart of the launcher`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { h } = s, job = await launched(h, s.input), [turn] = s.thread().turns; s.thread().effective!.approvalPolicy = 'never'; await s.restart(); await settle();
+    const { state } = await askEnd(s, how, job); for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [state]); assert.deepEqual([turn.status, s.thread().archived], ['interrupted', true]);
+    const count = s.f.methods('thread/resume').length; for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); } assert.equal(s.f.methods('thread/resume').length, count); assert.equal(h.inspect(l => l.job(job.jobId)!.reattachPending), false);
   });
 }
 test('a message that waits for the end of a turn fails when Codex starts again and the session has other permissions than its job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

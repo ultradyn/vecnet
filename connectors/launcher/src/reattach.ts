@@ -80,6 +80,10 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     const refusal = error instanceof Error ? (error as Error & { [OWNED_LAUNCH_REFUSAL]?: OwnedLaunchRefusal })[OWNED_LAUNCH_REFUSAL] : undefined;
     const current = deps.ledger.job(job.jobId)!;
     const known = current.sessionRef, proof = refusal?.ref;
+    // A job that has ended only wants its session stopped, and that needs no permissions.
+    if (error instanceof SessionRefused && current.state === 'ended' && known && backend.settleOwned) {
+      try { await backend.settleOwned(known,'lost'); clearPending(job.jobId,deps); return {job:deps.ledger.job(job.jobId)!,outcome:'lost'}; } catch { /* Tried again later. */ }
+    }
     // Also for a running job: its launch prompt can still be without an answer.
     if (!wait && job.backend === 'codex-app-server' && current.terminal === null &&
         refusal && ['effective_policy','no_rollout'].includes(refusal.reason) && known && proof &&
