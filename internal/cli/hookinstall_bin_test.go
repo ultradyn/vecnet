@@ -420,6 +420,43 @@ func windowsHookInstall(root string, search []string, args ...string) (string, e
 	return said.String(), err
 }
 
+// The file keeps what PATH led to, so the installer says it, also with --write.
+func TestWindowsHooksSayWhatPathLedTo(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	npm := filepath.Join(root, "npm")
+	native := npmVecnet(t, npm)
+	env := map[string]string{"HOME": filepath.Join(root, "home"), "PATH": npm}
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		setHookInstallOS(t, goos)
+		for _, client := range []string{"pi", "claude", "codex"} {
+			for _, bin := range []string{"", "vecnet", native} {
+				path := filepath.Join(t.TempDir(), "hooks.ts")
+				for _, write := range [][]string{nil, {"--write"}} {
+					args := append([]string{"--client", client, "--settings", path}, write...)
+					if client != "codex" {
+						args = append(args, "--profile", "p")
+					}
+					if bin != "" {
+						args = append(args, "--bin", bin)
+					}
+					var stdout, stderr bytes.Buffer
+					a := &app{ctx: context.Background(), stdout: &stdout, stderr: &stderr, getenv: func(k string) string { return env[k] }}
+					if err := a.cmdHookInstall(args); err != nil {
+						t.Fatalf("%s %q: %v", goos, args, err)
+					}
+					want := 0
+					if goos == "windows" && bin != native {
+						want = 1
+					}
+					if got := strings.Count(stderr.String(), "using "+native+", found through PATH\n"); got != want || strings.Count(stderr.String(), "found through PATH") != want || strings.Contains(stdout.String(), "found through PATH") {
+						t.Errorf("%s %q says it %d times, want %d\n%s%s", goos, args, got, want, stderr.String(), stdout.String())
+					}
+				}
+			}
+		}
+	}
+}
+
 func requireHookRefusal(t *testing.T, err error, path string, before []byte) {
 	t.Helper()
 	var refused *refusedError
@@ -813,6 +850,7 @@ func TestWindowsRepairSkipsProgramsOfEveryProject(t *testing.T) {
 			t.Errorf("hooks in %s call %q, want only %s", path, got, native)
 		}
 	}
+	a.stderr = io.Discard
 	// Saved setup runs in the background too. Who installs hooks sees what they call.
 	for _, saved := range []bool{true, false} {
 		a.localEnrollmentRetry = saved

@@ -188,6 +188,9 @@ func (a *app) hookBin(bin, target string, unattended bool, projects ...string) (
 	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
 		return ofProject(dir, program) || unattended && built(program)
 	})
+	if err == nil && !unattended {
+		fmt.Fprintf(a.stderr, "using %s, found through PATH\n", program)
+	}
 	if err == nil && built(program) {
 		a.warn("%s", worktreeBinWarning)
 	}
