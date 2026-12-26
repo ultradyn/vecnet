@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.request
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -449,11 +450,12 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
 
 
 class ReportTests(unittest.TestCase):
-    def report(self, **steps):
-        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    def report(self, out=None, **steps):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
         run = mock.MagicMock(**steps)
         run.finish.return_value = dict(run_dir='/run', results={})
-        out = io.StringIO()
+        out = out or io.StringIO()
         with mock.patch.multiple(harness, Harness=mock.Mock(return_value=run), find_program=mock.Mock()), \
                 mock.patch.object(harness.tempfile, 'mkdtemp', return_value='/nonexistent'), \
                 mock.patch.object(sys, 'argv', ['e2e']), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -462,6 +464,9 @@ class ReportTests(unittest.TestCase):
             except SystemExit as e:
                 code = e.code
         run.teardown.assert_called_once()
+        run.finish.assert_called_once()
+        if not out.getvalue():
+            return code, None
         return code, json.loads(out.getvalue()[out.getvalue().index('{\n'):])['exit']
 
     def test_only_a_run_that_reached_its_end_reports_0(self):
@@ -471,6 +476,49 @@ class ReportTests(unittest.TestCase):
         code, reported = self.report(**{'hold_control.side_effect': SystemExit(143)})
         self.assertEqual(code, 143)
         self.assertNotEqual(reported, 0)
+
+    def test_a_stopped_run_ends_its_teardown(self):
+        def unhandled(*_):
+            raise AssertionError('the signal has its default effect')
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            ended = []
+
+            def teardown(_):  # a closed terminal can send it twice: from the kernel and from the shell
+                for again in (signal.SIGHUP, signal.SIGTERM):
+                    signal.raise_signal(again)
+                ended.append(True)
+            for at in ('hold_control', 'finalize_proof'):
+                with self.subTest(signal=number, at=at):
+                    for each in (signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(each, unhandled)
+                    code, reported = self.report(**{f'{at}.side_effect': lambda: signal.raise_signal(number),
+                                                    'teardown.side_effect': teardown})
+                    self.assertEqual((code, reported), (128 + number, 1))
+                    self.assertTrue(ended.pop())
+        with self.subTest('a second signal while the stopped step cleans up'):
+            def step():
+                try:
+                    signal.raise_signal(signal.SIGHUP)
+                finally:
+                    signal.raise_signal(signal.SIGTERM)
+            for each in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(each, unhandled)
+            self.assertEqual(self.report(**{'hold_control.side_effect': step}), (128 + signal.SIGHUP, 1))
+        with self.subTest('a signal that comes during the teardown'):
+            for each in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(each, unhandled)
+            self.assertEqual(self.report(**{'teardown.side_effect': teardown}), (0, 0))
+
+    def test_nohup_is_respected(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.assertEqual(self.report(**{'hold_control.side_effect': lambda: signal.raise_signal(signal.SIGHUP)}), (0, 0))
+
+    def test_the_teardown_runs_without_a_terminal(self):
+        class Gone(io.StringIO):
+            def write(self, _):
+                raise OSError(5, 'Input/output error')
+        self.enterContext(warnings.catch_warnings(action='ignore', category=ResourceWarning))  # the replaced sys.stdout
+        self.assertEqual(self.report(out=Gone(), **{'teardown.side_effect': lambda _: harness.log('phase 13')}), (0, None))
 
 
 class ClientTests(unittest.TestCase):

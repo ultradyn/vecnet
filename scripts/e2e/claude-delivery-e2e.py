@@ -85,8 +85,15 @@ class Fail(Exception):
     pass
 
 
+def say(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except OSError:  # the terminal is closed, and the teardown still has to run
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+
+
 def log(msg: str) -> None:
-    print(f"[e2e {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    say(f"[e2e {time.strftime('%H:%M:%S')}] {msg}")
 
 
 def must(cmd: str, what: str) -> str:
@@ -103,6 +110,24 @@ def must(cmd: str, what: str) -> str:
     if p.returncode != 0:
         raise Fail(f"{what} failed (rc={p.returncode}): {out.strip()[:800]}")
     return out
+
+
+STOPS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def ignore_stops() -> None:
+    for number in STOPS:
+        signal.signal(number, signal.SIG_IGN)
+
+
+def stop_through_teardown() -> None:
+    """A run that is told to stop, or whose terminal is closed, still tears down."""
+    def stop(number, _):
+        ignore_stops()  # a closed terminal can send its signal twice
+        sys.exit(128 + number)
+    for number in STOPS:
+        if signal.getsignal(number) != signal.SIG_IGN:  # as nohup sets it
+            signal.signal(number, stop)
 
 
 def wait_until(fn, what: str, timeout: float = HOLD, interval: float = 0.5):
@@ -2078,7 +2103,7 @@ def main() -> int:
         ap.error(str(e))
     run = Path(tempfile.mkdtemp(prefix="vecnet-e2e.", dir="/tmp"))
     h = Harness(repo, run, Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp")), claude, node)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so that the teardown runs
+    stop_through_teardown()
     exit_code = 1  # also what an interrupted run reports
     try:
         h.preflight()
@@ -2106,6 +2131,7 @@ def main() -> int:
         log(f"FAIL: {type(e).__name__}: {e}")
         traceback.print_exc()
     finally:
+        ignore_stops()
         try:
             h.stop_frame_capture()
         except Fail as e:
@@ -2117,8 +2143,8 @@ def main() -> int:
             log(f"TEARDOWN FAIL: {e}")
             exit_code = exit_code or 2
         meta = h.finish()
-        print(json.dumps({"run_dir": meta["run_dir"], "exit": exit_code,
-                          "results": meta["results"]}, indent=2))
+        say(json.dumps({"run_dir": meta["run_dir"], "exit": exit_code,
+                        "results": meta["results"]}, indent=2))
     return exit_code
 
 
