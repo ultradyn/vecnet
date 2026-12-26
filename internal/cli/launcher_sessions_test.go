@@ -571,28 +571,33 @@ func TestLauncherRepairSaysForDaysThatItRestartedUnasked(t *testing.T) {
 	}
 }
 
-// A launcher that says its number after all at the last check is not restarted, and
-// the report does not say that it was.
-func TestLauncherRepairSaysNothingOfARestartThatDidNotCome(t *testing.T) {
-	f, a, project, art, state := launcherUpgradeFixture(t, true)
-	launcherTestSpeaks(t, 100*time.Millisecond, nil)
-	a.repairUnasked = func(u launcherUnasked) { t.Errorf("said: %s", u.Reason) }
-	launcherTestSessions(t, f, 1)
-	status := filepath.Join(f.paths.State, launcherStatusFile)
-	if err := os.Rename(status, filepath.Join(state, "one")); err != nil {
-		t.Fatal(err)
-	}
-	var deferred *launcherDeferredError
-	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
-		t.Fatalf("not deferred: %v", err)
-	}
-	launcherTestDeferredFor(t, art, 25*time.Hour)
-	launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/one" "$status"`)
-	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || deferred.sessions != 1 {
-		t.Fatalf("not deferred for the session: %v", err)
-	}
-	if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
-		t.Fatal("restarted")
+// A launcher that says its number after all at the last check is not restarted
+// without one, and the report does not say that it was.
+func TestLauncherRepairSaysNothingOfARestartWithANumber(t *testing.T) {
+	for _, sessions := range []int{1, 0} {
+		t.Run(fmt.Sprintf("sessions=%d", sessions), func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSpeaks(t, 100*time.Millisecond, nil)
+			a.repairUnasked = func(u launcherUnasked) { t.Errorf("said: %s", u.Reason) }
+			launcherTestSessions(t, f, sessions)
+			status := filepath.Join(f.paths.State, launcherStatusFile)
+			if err := os.Rename(status, filepath.Join(state, "said")); err != nil {
+				t.Fatal(err)
+			}
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("not deferred: %v", err)
+			}
+			launcherTestDeferredFor(t, art, 25*time.Hour)
+			launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/said" "$status"`)
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			if restarted := strings.Contains(launcherTestCommands(t, state), "--user restart "); restarted != (sessions == 0) || (err == nil) != restarted {
+				t.Fatalf("restarted: %t, %v", restarted, err)
+			}
+			if err != nil && (!errors.As(err, &deferred) || deferred.sessions != sessions) {
+				t.Fatalf("not deferred for the session: %v", err)
+			}
+		})
 	}
 }
 
