@@ -13,7 +13,8 @@ const HINT = 5000;
 function page(t, random = () => 0.5) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const stop = new AbortController(), held = new Set(), encode = text => new TextEncoder().encode(text);
-  const w = { up: true, only: '', asked: [], cutsHeld: false };
+  const w = { up: true, only: '', asked: [], cutsHeld: false, life: 0 };
+  const hold = cut => { held.add(cut); if (w.life) setTimeout(() => { if (held.has(cut)) cut(0); }, w.life); };
   const ask = what => { w.asked.push({ at: Date.now(), what }); if (!w.up || (w.only && !what.startsWith(w.only))) throw refused(); };
   const api = {
     async events({ signal, wait }) {
@@ -25,7 +26,7 @@ function page(t, random = () => 0.5) {
         const timer = setTimeout(() => end(() => resolve(page)), wait * 1000);
         const end = how => { clearTimeout(timer); held.delete(cut); how(); };
         const cut = ms => end(() => (ms ? resolve({ ...page, hub_restarting: { retry_after_ms: ms } }) : reject(refused())));
-        held.add(cut);
+        hold(cut);
         signal.addEventListener('abort', () => cut(0), { once: true });
       });
     },
@@ -36,7 +37,7 @@ function page(t, random = () => 0.5) {
           c.enqueue(encode('event: ready\ndata: {}\n\n'));
           if (w.cutsHeld) { c.close(); return; }
           const beat = setInterval(() => c.enqueue(encode(': hb\n\n')), 15000);
-          held.add(function cut(ms) {
+          hold(function cut(ms) {
             clearInterval(beat);
             held.delete(cut);
             if (ms) c.enqueue(encode(`event: hub_restarting\ndata: {"retry_after_ms":${ms}}\n\n`)); else c.error(refused());
@@ -95,6 +96,28 @@ for (const announced of [false, true]) {
     }
   });
 }
+
+test('a short stop soon after an outage does not keep the page from live', { timeout: 20000 }, async t => {
+  for (const random of [() => 0, () => 0.5, () => 1]) {
+    for (const [first, up, second] of [[8000, 3000, 1000], [20000, 3000, 1000], [3000, 4000, 5000], [8000, 1500, 1000], [8000, 500, 1000]]) {
+      const w = page(t, random);
+      await w.pass(1000);
+      await w.go(0);
+      await w.pass(first);
+      await w.back();
+      await w.pass(up);
+      assert.equal(w.state(), 'live');
+      await w.go(0);
+      await w.pass(second);
+      assert.equal(w.state(), 'reconnecting');
+      // A hub that lasted under a second may still hang up on everyone, so its
+      // next stop goes on with the tries of the one before.
+      const took = await w.back(), most = up < 1000 ? 4000 : 2000;
+      assert.ok(took <= most, `away ${first} ms, live ${up} ms, away ${second} ms, random ${random()}: live after ${took} ms`);
+      await w.close();
+    }
+  }
+});
 
 test('the page asks an absent hub no more often than two streams that double their waits', { timeout: 20000 }, async t => {
   const w = page(t);
@@ -201,6 +224,29 @@ test('a hub that answers and hangs up at once is not asked in a loop', { timeout
   await w.pass(31000);
   assert.equal(w.state(), 'live');
   await w.close();
+});
+
+test('a hub that cuts every stream after a few seconds is asked less and less', { timeout: 30000 }, async t => {
+  for (const life of [1500, 3000, 6000]) {
+    const w = page(t);
+    await w.pass(1000);
+    w.life = life;
+    await w.go(0);
+    w.up = true;
+    await w.pass(60000);
+    w.asked = [];
+    await w.pass(60000);
+    assert.ok(w.asked.length <= 12, `cut after ${life} ms: ${w.asked.length} requests in the second minute`);
+    // Once the hub has been calm for a while, a stop is an outage like any other.
+    w.life = 0;
+    await w.pass(90000);
+    assert.equal(w.state(), 'live');
+    await w.go(0);
+    await w.pass(1000);
+    const took = await w.back();
+    assert.ok(took <= 2000, `live after ${took} ms`);
+    await w.close();
+  }
 });
 
 test('the waits of the page keep their random part', { timeout: 20000 }, async t => {

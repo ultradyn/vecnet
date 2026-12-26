@@ -1,7 +1,10 @@
 // Retry timing shared by the durable event pump and ephemeral activity feed.
 const FIRST = 1000, MAX = 30000;
 const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
-const STEADY_MS = 5000; // a stream that lasted this long had a working hub
+// A stream that lasted this long had a working hub: at first the one, and twice as
+// long each time up to the other, or a hub that cuts every stream after a few
+// seconds would be asked about once a second.
+const STEADY_MS = 1000, CALM_MS = 10000;
 const HINT_MIN = 250; // a hub may ask for 0, and still be stopping
 // Between the tries of two streams that are both down. On average that is at no
 // time more tries than when each doubles its own wait from FIRST to MAX.
@@ -23,10 +26,11 @@ export function createOutage(now = Date.now) {
     or: (tab = SHOWN) => ({ onChange(fn) { const off = tab.onChange(fn); sleepers.add(fn); return () => { off(); sleepers.delete(fn); }; } }),
     stream(random) {
       const me = { wait: FIRST };
-      let since = -Infinity;
+      let since = -Infinity, steady = STEADY_MS;
       const fall = () => {
-        const at = now();
-        if (!down.has(me) && at - since >= STEADY_MS) {
+        const at = now(), life = at - since;
+        if (!down.has(me) && life >= steady) {
+          steady = life >= CALM_MS ? STEADY_MS : Math.min(steady * 2, CALM_MS);
           me.wait = FIRST;
           woken = false;
           tries = down.size;
@@ -44,9 +48,11 @@ export function createOutage(now = Date.now) {
           if (sure) me.wait = FIRST;
           if (!down.delete(me)) return;
           since = now();
-          if (woken || !sleepers.size) return;
-          woken = true;
+          if (woken) return;
           for (const other of down) other.wait = FIRST;
+          if (!sleepers.size) return;
+          woken = true;
+          last = tries = 0; // a try that the wake cuts short is not due any more
           for (const fn of [...sleepers]) fn();
         },
         // hint and lost return how long to wait: about what the hub asked for
