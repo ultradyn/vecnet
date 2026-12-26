@@ -1,0 +1,371 @@
+//go:build linux
+
+package cli
+
+// What the runtime snapshot and `claude deliver` say when something that
+// decides a binding could not be read: neither admitted nor withdrawn.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/XertroV/vecnet/internal/hubid"
+)
+
+// claudeUnreadFixture is one admitted binding owned by this test process.
+type claudeUnreadFixture struct {
+	t                         *testing.T
+	env                       map[string]string
+	dir, config, pins         string
+	sessions, session, socket string
+	key, generation           string
+	sink                      *deliverSink
+}
+
+func newClaudeUnreadFixture(t *testing.T) *claudeUnreadFixture {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	f := &claudeUnreadFixture{t: t}
+	f.env, f.dir, f.socket, f.key, f.generation, f.sink = deliverBindingFixtureSink(t)
+	f.config = filepath.Join(f.dir, "bind", "vecnet.toml")
+	f.pins = filepath.Join(f.dir, "bind", "state", "pins.json")
+	f.sessions = filepath.Join(f.dir, "claude-config", "sessions")
+	f.session = filepath.Join(f.sessions, strconv.Itoa(os.Getpid())+".json")
+	return f
+}
+
+func (f *claudeUnreadFixture) chmod(path string, mode os.FileMode) {
+	f.t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = os.Chmod(path, st.Mode().Perm()) })
+}
+
+// cut leaves the first n bytes of a file, as a save that has only begun.
+func (f *claudeUnreadFixture) cut(path string, n int64) {
+	f.t.Helper()
+	if err := os.Truncate(path, n); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *claudeUnreadFixture) saveConfig(edit func(*Profile)) {
+	f.t.Helper()
+	cfg := deliverBindConfig()
+	p := cfg.Profiles["p"]
+	edit(&p)
+	cfg.Profiles["p"] = p
+	if err := saveConfig(f.config, cfg); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// pinOnFirstUse moves the pin from the config to the saved hub keys.
+func (f *claudeUnreadFixture) pinOnFirstUse() {
+	f.t.Helper()
+	f.saveConfig(func(p *Profile) { p.HubPubkey = "" })
+	hub, err := hubid.NormalizeURL("https://hub.example.com")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(f.pins), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := writePins(f.pins, map[string]pinRecord{"p": {Hub: hub, Pubkey: claudeTestHubPin, How: "tofu"}}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *claudeUnreadFixture) rewrite(mutate func(*claudeBindingsFile)) {
+	f.t.Helper()
+	deliverRewriteBindings(f.t, f.dir, mutate)
+}
+
+type claudeUnreadRow struct {
+	Key       string         `json:"binding_key"`
+	State     string         `json:"state"`
+	Reason    string         `json:"reason"`
+	Admission map[string]any `json:"admission"`
+}
+
+func (r claudeUnreadRow) admitted() bool {
+	return r.State == "registered" && r.Admission["live"] == true && r.Admission["policy"] == true &&
+		r.Admission["canary"] == true && r.Admission["witness"] == true
+}
+
+func (f *claudeUnreadFixture) snapshot() []claudeUnreadRow {
+	f.t.Helper()
+	code, out, errs := claudeStatusRun(f.t, f.env, "claude", "runtime-snapshot")
+	if code != 0 {
+		f.t.Fatalf("runtime-snapshot exit %d: %s", code, errs)
+	}
+	var snap struct {
+		Bindings []claudeUnreadRow `json:"bindings"`
+	}
+	if err := json.Unmarshal([]byte(out), &snap); err != nil {
+		f.t.Fatalf("runtime-snapshot output: %q (%v)", out, err)
+	}
+	return snap.Bindings
+}
+
+func (f *claudeUnreadFixture) row() claudeUnreadRow {
+	f.t.Helper()
+	rows := f.snapshot()
+	if len(rows) != 1 {
+		f.t.Fatalf("snapshot rows = %+v, want one", rows)
+	}
+	return rows[0]
+}
+
+// claudeUnreadFaults are the faults that tell nothing about the binding, and
+// the word the snapshot has for each.
+var claudeUnreadFaults = map[string]struct {
+	want  string
+	fault func(*claudeUnreadFixture)
+}{
+	"config not readable":          {"config", func(f *claudeUnreadFixture) { f.chmod(f.config, 0) }},
+	"config directory closed":      {"config", func(f *claudeUnreadFixture) { f.chmod(filepath.Dir(f.config), 0) }},
+	"config half saved":            {"config", func(f *claudeUnreadFixture) { f.cut(f.config, 14) }},
+	"config emptied for a save":    {"config", func(f *claudeUnreadFixture) { f.cut(f.config, 0) }},
+	"pins not readable":            {"pins", func(f *claudeUnreadFixture) { f.pinOnFirstUse(); f.chmod(f.pins, 0) }},
+	"pins half saved":              {"pins", func(f *claudeUnreadFixture) { f.pinOnFirstUse(); f.cut(f.pins, 20) }},
+	"session row not readable":     {"session", func(f *claudeUnreadFixture) { f.chmod(f.session, 0) }},
+	"session row half saved":       {"session", func(f *claudeUnreadFixture) { f.cut(f.session, 9) }},
+	"session directory closed":     {"session", func(f *claudeUnreadFixture) { f.chmod(f.sessions, 0) }},
+	"claude config root not known": {"config_root", func(f *claudeUnreadFixture) { f.closeConfigRoot() }},
+}
+
+// closeConfigRoot puts the config root behind a directory that cannot be searched.
+func (f *claudeUnreadFixture) closeConfigRoot() {
+	f.t.Helper()
+	shut := filepath.Join(f.dir, "shut")
+	if err := os.Mkdir(shut, 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(f.dir, "claude-config"), filepath.Join(shut, "claude-config")); err != nil {
+		f.t.Fatal(err)
+	}
+	f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].ConfigRoot = filepath.Join(shut, "claude-config") })
+	f.chmod(shut, 0)
+}
+
+// TestClaudeSnapshotSaysWhatCouldNotBeRead: a binding is withdrawn only by what
+// was read. Any other fault is named, and the command still reports the row.
+func TestClaudeSnapshotSaysWhatCouldNotBeRead(t *testing.T) {
+	for name, c := range claudeUnreadFaults {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			if r := f.row(); !r.admitted() || r.Admission["unread"] != nil {
+				t.Fatalf("before the fault: %+v", r)
+			}
+			c.fault(f)
+			r := f.row()
+			if r.admitted() {
+				t.Fatalf("admitted without its evidence: %+v", r)
+			}
+			if r.Admission["unread"] != c.want {
+				t.Fatalf("unread = %v, want %q: %+v", r.Admission["unread"], c.want, r)
+			}
+			if strings.Contains(r.Reason, f.dir) || len(r.Reason) > 256 {
+				t.Fatalf("the reason names a path or is too long: %q", r.Reason)
+			}
+		})
+	}
+}
+
+// TestClaudeSnapshotRefusalWinsOverUnread: what was read and says no withdraws
+// the binding, also while its config cannot be read.
+func TestClaudeSnapshotRefusalWinsOverUnread(t *testing.T) {
+	first := func(edit func(*claudeBinding)) func(*claudeUnreadFixture) {
+		return func(f *claudeUnreadFixture) { f.rewrite(func(d *claudeBindingsFile) { edit(&d.Bindings[0]) }) }
+	}
+	for name, no := range map[string]func(*claudeUnreadFixture){
+		"opted out": func(f *claudeUnreadFixture) {
+			f.rewrite(func(d *claudeBindingsFile) { d.OptOuts = append(d.OptOuts, d.Bindings[0].claudeScope) })
+		},
+		"disabled for all": func(f *claudeUnreadFixture) {
+			claudeSeedLocalState(f.t, f.env, claudeSettingsName, []byte(`{"version":1,"disabled":true}`))
+		},
+		"canary withdrawn": func(f *claudeUnreadFixture) {
+			f.rewrite(func(d *claudeBindingsFile) { d.Canary = []claudeScope{} })
+		},
+		"process gone":       first(func(b *claudeBinding) { b.PID = 1 << 30 }),
+		"another start time": first(func(b *claudeBinding) { b.ProcessStart = "1" + b.ProcessStart }),
+		"another boot":       first(func(b *claudeBinding) { b.BootID = claudeTestOtherBoot }),
+		"another session": func(f *claudeUnreadFixture) {
+			if err := os.WriteFile(f.session, []byte(`{"sessionId":"0b7c2a7e-0000-4000-8000-000000000001"}`), 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"no session row": func(f *claudeUnreadFixture) {
+			if err := os.Remove(f.session); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			no(f)
+			f.chmod(f.config, 0)
+			if r := f.row(); r.admitted() || r.Admission["unread"] != nil {
+				t.Fatalf("a refusal that was read is not reported as one: %+v", r)
+			}
+		})
+	}
+}
+
+// TestClaudeSnapshotStillWithdrawsWhatWasRead: the files say no themselves.
+func TestClaudeSnapshotStillWithdrawsWhatWasRead(t *testing.T) {
+	for name, no := range map[string]func(*claudeUnreadFixture){
+		"config gone": func(f *claudeUnreadFixture) {
+			if err := os.Remove(f.config); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"config directory gone": func(f *claudeUnreadFixture) {
+			if err := os.RemoveAll(filepath.Dir(f.config)); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"profile gone": func(f *claudeUnreadFixture) {
+			if err := saveConfig(f.config, Config{Profiles: map[string]Profile{"r": {Hub: "https://hub.example.com", Secret: "x"}}}); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"hub moved":      func(f *claudeUnreadFixture) { f.saveConfig(func(p *Profile) { p.Hub = "https://other.example.com" }) },
+		"pin changed":    func(f *claudeUnreadFixture) { f.saveConfig(func(p *Profile) { p.HubPubkey = claudeTestHubPinOther }) },
+		"caller changed": func(f *claudeUnreadFixture) { f.saveConfig(func(p *Profile) { p.PeerID = claudeTestPeerB }) },
+		"pins gone": func(f *claudeUnreadFixture) {
+			f.pinOnFirstUse()
+			if err := os.Remove(f.pins); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		// The config names the pin itself, so the saved keys decide nothing.
+		"pin changed, saved keys not readable": func(f *claudeUnreadFixture) {
+			f.pinOnFirstUse()
+			f.saveConfig(func(p *Profile) { p.HubPubkey = claudeTestHubPinOther })
+			f.chmod(f.pins, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			no(f)
+			if r := f.row(); r.admitted() || r.Admission["witness"] != false || r.Admission["unread"] != nil {
+				t.Fatalf("a withdrawn scope is not reported as one: %+v", r)
+			}
+		})
+	}
+}
+
+// TestClaudeSnapshotUnreadStaysWithItsBinding: one unreadable config leaves the
+// other rows as they are.
+func TestClaudeSnapshotUnreadStaysWithItsBinding(t *testing.T) {
+	f := newClaudeUnreadFixture(t)
+	other := filepath.Join(f.dir, "bind", "other.toml")
+	cfg := deliverBindConfig()
+	p := cfg.Profiles["p"]
+	p.PeerID = claudeTestPeerB
+	if err := saveConfig(other, Config{Profiles: map[string]Profile{"p": p}}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := canonicalLocalSetupPath(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rewrite(func(d *claudeBindingsFile) {
+		b := d.Bindings[0]
+		b.ConfigPath, b.Caller, b.Recipient = other, claudeTestPeerB, claudeTestPeerB
+		b.PID, b.SessionID, b.Generation, b.UpdatedAt = 1<<30, "S2", strings.Repeat("e", 32), time.Now().UTC()
+		d.Bindings = append(d.Bindings, b)
+	})
+	f.chmod(other, 0)
+	rows := f.snapshot()
+	if len(rows) != 2 || !rows[0].admitted() || rows[0].Key != f.key {
+		t.Fatalf("the readable binding is not admitted: %+v", rows)
+	}
+	// It has no canary record and its process is gone, so it is a plain no.
+	if rows[1].admitted() || rows[1].Admission["unread"] != nil {
+		t.Fatalf("the other binding: %+v", rows[1])
+	}
+	f.chmod(other, 0o600)
+	f.chmod(f.config, 0)
+	if rows = f.snapshot(); len(rows) != 2 || rows[0].Admission["unread"] != "config" || rows[1].Admission["witness"] != true {
+		t.Fatalf("with the first config unreadable: %+v", rows)
+	}
+}
+
+// withoutDescriptors runs check while this process can open no file.
+func withoutDescriptors(t *testing.T, check func() error) error {
+	t.Helper()
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	err := check()
+	if e := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); e != nil {
+		t.Fatal(e)
+	}
+	return err
+}
+
+// TestClaudeRootUnreadIsNotDead: a shortage of descriptors hides the boot id and
+// the process entry of a root that lives. A root that is gone stays refused.
+func TestClaudeRootUnreadIsNotDead(t *testing.T) {
+	root := claudeRoot{ProcessStart: procStart(os.Getpid()), BootID: claudeBootID(), PID: os.Getpid(), UID: os.Geteuid()}
+	if err := claudeRootLive(root); err != nil {
+		t.Fatal(err)
+	}
+	gone := root
+	gone.PID = 1 << 30
+	for name, c := range map[string]struct {
+		check func() error
+		want  string
+	}{
+		"boot id": {func() error { return claudeRootLive(root) }, "boot_id"},
+		"process": {func() error { return claudeProcessIs(root.PID, root.ProcessStart) }, "process"},
+		"gone":    {func() error { return claudeRootLive(gone) }, ""},
+	} {
+		if err := withoutDescriptors(t, c.check); err == nil || claudeUnreadWhat(err) != c.want {
+			t.Errorf("%s: %v is unread %q, want %q", name, err, claudeUnreadWhat(err), c.want)
+		}
+	}
+}
+
+// TestClaudeStatusSaysWhatItCouldNotRead: status names a failed read as one, not
+// as a missing pin or a dead root.
+func TestClaudeStatusSaysWhatItCouldNotRead(t *testing.T) {
+	f := newClaudeUnreadFixture(t)
+	f.env["VECNET_CONFIG"] = f.config
+	f.pinOnFirstUse()
+	f.chmod(f.pins, 0)
+	if r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json"); r.Owner != "none" || !strings.Contains(r.Reason, "cannot read the saved hub keys") || !strings.Contains(r.Reason, "not shown") {
+		t.Fatalf("with unreadable saved keys: %+v", r)
+	}
+	f.chmod(f.pins, 0o600)
+	f.chmod(f.session, 0)
+	row := f.row()
+	host := holdClaudeStatusHost(t, f.dir)
+	host.writeLive([]claudeStatusBinding{{BindingKey: f.key, Generation: f.generation, State: row.State, Reason: row.Reason}})
+	r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json")
+	if r.Owner != "none" || strings.Contains(r.Reason, "not live") || !strings.Contains(r.Reason, "cannot read the claude session registry row") {
+		t.Fatalf("with an unreadable session row: %+v", r)
+	}
+}

@@ -61,39 +61,57 @@ func validateClaudeRoot(root claudeRoot) error {
 	if root.UID != os.Geteuid() {
 		return usageErr("claude root claims another OS user")
 	}
-	boot := claudeBootID()
-	if boot == "" || root.BootID != boot {
-		return usageErr("claude root boot identity is not this host's")
+	var socket error
+	if root.SocketPath != "" {
+		socket = claudeSocketValid(root.SocketPath, root.UID)
 	}
-	alive, known := procAlive(root.PID)
-	if !known || !alive {
+	return claudeVerdict(claudeRootLive(root), claudeConfigRootValid(root.ConfigRoot, root.UID), claudeSessionRecordValid(root), socket)
+}
+
+// claudeRootLive proves the root's process: this boot, a live pid with the
+// claimed start identity, owned by the claimed user.
+func claudeRootLive(root claudeRoot) error {
+	var boot error
+	switch claudeBootID() {
+	case "":
+		boot = claudeUnreadErr("boot_id", "cannot read this host's boot id")
+	case root.BootID:
+	default:
+		boot = usageErr("claude root boot identity is not this host's")
+	}
+	return claudeVerdict(boot, claudeProcessIs(root.PID, root.ProcessStart), claudeProcUser(root.PID, root.UID))
+}
+
+// claudeProcessIs proves that pid is live and is the process that started then.
+func claudeProcessIs(pid int, start string) error {
+	if pid <= 1 { // Zero and below name process groups.
 		return usageErr("claimed claude process is not live")
 	}
-	start := procStart(root.PID)
-	if start == "" || start != root.ProcessStart {
+	alive, known := procAlive(pid)
+	now, err := readProcStart(pid)
+	switch {
+	case known && !alive || claudeProcGone(err):
+		return usageErr("claimed claude process is not live")
+	case !known || err != nil:
+		return claudeUnreadErr("process", "cannot read the claimed claude process")
+	case now != start:
 		return usageErr("claimed claude process start identity mismatch (pid reuse?)")
-	}
-	if err := claudeProcUser(root.PID, root.UID); err != nil {
-		return err
-	}
-	if err := claudeConfigRootValid(root.ConfigRoot, root.UID); err != nil {
-		return err
-	}
-	if err := claudeSessionRecordValid(root); err != nil {
-		return err
-	}
-	if root.SocketPath != "" {
-		if err := claudeSocketValid(root.SocketPath, root.UID); err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
+// claudeProcGone tells a process that is gone by the error of its /proc entry,
+// which is ESRCH when it exits between the open and the read.
+func claudeProcGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
 func claudeProcUser(pid, uid int) error {
 	var st unix.Stat_t
-	if err := unix.Stat("/proc/"+strconv.Itoa(pid), &st); err != nil {
-		return usageErr("cannot inspect the claimed claude process")
+	if err := unix.Stat("/proc/"+strconv.Itoa(pid), &st); claudeProcGone(err) {
+		return usageErr("claimed claude process is not live")
+	} else if err != nil {
+		return claudeUnreadErr("process", "cannot read the owner of the claimed claude process")
 	}
 	if int(st.Uid) != uid {
 		return usageErr("claimed claude process belongs to another OS user")
@@ -105,8 +123,10 @@ func claudeProcUser(pid, uid int) error {
 // world-writable roots: the config root must be a private directory.
 func claudeConfigRootValid(path string, uid int) error {
 	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+	if err := unix.Lstat(path, &st); claudePathGone(err) {
 		return usageErr("claude config root is unavailable")
+	} else if err != nil {
+		return claudeUnreadErr("config_root", "cannot look up the claude config root: "+err.Error())
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return usageErr("claude config root must be a directory (no symlinks)")
@@ -121,6 +141,11 @@ func claudeConfigRootValid(path string, uid int) error {
 	return nil
 }
 
+// claudePathGone tells a path that leads nowhere from one that cannot be looked up.
+func claudePathGone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
+}
+
 // claudeSessionRecordValid ties the invocation to its root: Claude Code's
 // own session registry under the config root must hold a private row for
 // the exact pid reporting this conversation (and endpoint, when it names
@@ -132,35 +157,52 @@ func claudeConfigRootValid(path string, uid int) error {
 // row is opened through the directory that was checked, never by path again.
 func claudeSessionRecordValid(root claudeRoot) error {
 	const missing = "claude session registry has no row for this process under its config root"
+	unread := func(err error) error {
+		return claudeUnreadErr("session", "cannot read the claude session registry row: "+err.Error())
+	}
 	dir, err := unix.Open(filepath.Join(root.ConfigRoot, "sessions"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
+	if claudePathGone(err) {
 		return usageErr(missing)
+	} else if err != nil {
+		return unread(err)
 	}
 	defer unix.Close(dir)
 	name := strconv.Itoa(root.PID) + ".json"
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
+	if claudePathGone(err) || errors.Is(err, unix.ELOOP) { // ELOOP: the row is a symlink.
 		return usageErr(missing)
+	} else if err != nil {
+		return unread(err)
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID {
+	if err := unix.Fstat(fd, &st); err != nil {
+		return unread(err)
+	} else if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != root.UID {
 		return usageErr("claude session registry row must be a regular file owned by this user")
 	}
 	if st.Mode&0o022 != 0 {
 		var holder unix.Stat_t
-		if err := unix.Fstat(dir, &holder); err != nil || int(holder.Uid) != root.UID || holder.Mode&0o077 != 0 {
+		if err := unix.Fstat(dir, &holder); err != nil {
+			return unread(err)
+		} else if int(holder.Uid) != root.UID || holder.Mode&0o077 != 0 {
 			return usageErr("claude session registry row is writable by other users; make the config root's sessions directory owner-only (chmod 700)")
 		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 64<<10+1))
-	if err != nil || len(raw) > 64<<10 {
-		return usageErr("claude session registry row is unreadable")
+	if err != nil {
+		return unread(errors.New("read failed")) // The error itself names the row's file.
+	}
+	if len(raw) > 64<<10 {
+		return usageErr("claude session registry row is too large")
 	}
 	var record struct {
 		SessionID           string `json:"sessionId"`
 		MessagingSocketPath string `json:"messagingSocketPath"`
+	}
+	if !json.Valid(raw) { // Claude Code may be writing it.
+		return unread(errors.New("it is not complete"))
 	}
 	if err := json.Unmarshal(raw, &record); err != nil || record.SessionID != root.SessionID {
 		return usageErr("claude session registry does not report this session for this process")
@@ -176,8 +218,10 @@ func claudeSessionRecordValid(root claudeRoot) error {
 // the endpoint must be exactly what Claude bound.
 func claudeSocketValid(path string, uid int) error {
 	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+	if err := unix.Lstat(path, &st); claudePathGone(err) {
 		return usageErr("claude messaging socket is unavailable")
+	} else if err != nil {
+		return claudeUnreadErr("socket", "cannot look up the claude messaging socket: "+err.Error())
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		return usageErr("claude messaging endpoint must be a socket (symlinks and other types refuse)")
@@ -329,33 +373,16 @@ func claudeProcessAbsent(pid int, start string) bool {
 	return true
 }
 
-// claudeHostLive proves the status writer is this host's exact live process:
-// a live pid whose current start identity is the one the sidecar recorded.
-func claudeHostLive(pid int, start string) bool {
-	if pid <= 1 || start == "" {
-		return false
-	}
-	alive, known := procAlive(pid)
-	if !known || !alive {
-		return false
-	}
-	now := procStart(pid)
-	return now != "" && now == start
-}
-
 // claudeSingletonHeld gathers evidence that the shared delivery singleton is
 // held, without ever unlinking or creating the lock: a fresh read-only
-// descriptor must fail flock. Failure to probe fails closed.
-func claudeSingletonHeld(lock string) bool {
+// descriptor must fail flock. known is false when the probe itself failed.
+func claudeSingletonHeld(lock string) (held, known bool) {
 	fd, err := unix.Open(lock, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false
+		return false, claudePathGone(err)
 	}
 	defer unix.Close(fd)
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil {
-		return false // The probe acquired it: no host holds the singleton.
-	} else if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
-		return false
-	}
-	return true
+	err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+	held = errors.Is(err, unix.EWOULDBLOCK)
+	return held, held || err == nil // Acquired by the probe: no host holds it.
 }
