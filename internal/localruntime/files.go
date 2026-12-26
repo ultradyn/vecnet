@@ -38,8 +38,14 @@ func checkPath(home, path string) error {
 		if e != nil {
 			return e
 		}
-		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm()&0022 != 0 {
-			return fmt.Errorf("unsafe runtime directory %s", p)
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe runtime directory %s: it is a symbolic link; put a real directory in its place", p)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("unsafe runtime directory %s: it is no directory; move it away", p)
+		}
+		if st.Mode().Perm()&0022 != 0 {
+			return fmt.Errorf("unsafe runtime directory %s: other users can write to it; run chmod go-w '%s'", p, strings.ReplaceAll(p, "'", `'"'"'`))
 		}
 		if e = owned(st); e != nil {
 			return e
