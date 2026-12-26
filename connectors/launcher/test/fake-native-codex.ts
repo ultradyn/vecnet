@@ -23,7 +23,7 @@ export interface NativeThread {
   threadSource?: string;
 }
 type Peer = { socket: Socket; connection: number; send(value: unknown): void };
-type Failure = 'drop' | 'accept-drop' | { code: number; message: string };
+type Failure = 'drop' | 'accept-drop' | 'ignore' | { code: number; message: string };
 
 // Only the client frames used by this native-backend fixture are needed here.
 function frame(op: number, payload: Buffer): Buffer {
@@ -59,7 +59,8 @@ export async function startFakeNativeCodex(dir: string) {
   let startPolicy: ((policy: Params) => void) | undefined;
   let rejectZeroInputResumes = false;
   let connection = 0, threadId = 0, turnId = 0, requestId = 10000;
-  let listVisible = true, pageSize = 100;
+  let listVisible = true, pageSize = 100, replayPending = false;
+  const sizes = new Map<string, number>(), answers = new Set<string>();
   let threadPages: Params[] | undefined;
   const snapshot = (t: NativeThread, turns = true) => {
     const { effective: _, ...thread } = t;
@@ -68,6 +69,17 @@ export async function startFakeNativeCodex(dir: string) {
       sessionId: t.id, source: 'appServer', ...thread, turns: turns ? t.turns : [] };
   };
   const effective = (t: NativeThread) => ({ ...t.effective, thread: snapshot(t, false) });
+  /** The default view hides everything between the first input and the answer. */
+  const summary = (turn: NativeTurn) => ({ ...turn, itemsView: 'summary', items: [
+    ...turn.items.filter(i => i.type === 'userMessage').slice(0, 1), ...turn.items.filter(i => i.type === 'agentMessage').slice(-1)] });
+  const withoutItems = (turn: NativeTurn) => ({ ...turn, itemsView: 'notLoaded', items: [] });
+  /** A reply of the stated size, in the real field order, without building its JSON. */
+  function sendLarge(peer: Peer, id: number, bytes: number) {
+    const start = Buffer.from(`{"id":${id},"result":{"data":["`), header = Buffer.alloc(10), part = Buffer.alloc(1024 * 1024, 0x78);
+    header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(bytes), 2);
+    peer.socket.write(Buffer.concat([header, start]));
+    for (let left = bytes - start.length; left > 0; left -= part.length) peer.socket.write(part.subarray(0, Math.min(left, part.length)));
+  }
   function notice(method: string, params: Params) {
     for (const peer of peers) peer.send({ method, params });
   }
@@ -79,17 +91,24 @@ export async function startFakeNativeCodex(dir: string) {
     const method = message.method, params = message.params ?? {};
     requests.push({ method, params, connection: peer.connection });
     const fail = failures.get(method)?.shift() ?? unavailable.get(method);
+    const deliver = (reply: Params) => {
+      const hold = responseHolds.get(method)?.shift();
+      if (hold) { hold.reached(); void hold.ready.then(() => peer.send(reply)); }
+      else peer.send(reply);
+    };
     const respond = (result: Params) => {
       if (fail === 'accept-drop') peer.socket.destroy();
       else {
-        const reply = { id: message.id, result: responses.get(method)?.shift()?.(structuredClone(result)) ?? structuredClone(result) };
-        const hold = responseHolds.get(method)?.shift();
-        if (hold) { hold.reached(); void hold.ready.then(() => peer.send(reply)); }
-        else peer.send(reply);
+        deliver({ id: message.id, result: responses.get(method)?.shift()?.(structuredClone(result)) ?? structuredClone(result) });
+        // Codex replays a thread's open requests right behind the resume reply.
+        if (replayPending && method === 'thread/resume') for (const request of serverRequests) {
+          if (request.params.threadId === params.threadId && !replies.some(r => r.id === request.id)) peer.send(request);
+        }
       }
     };
-    const error = (code: number, text: string) => peer.send({ id: message.id, error: { code, message: text } });
+    const error = (code: number, text: string) => deliver({ id: message.id, error: { code, message: text } });
     if (fail === 'drop') { peer.socket.destroy(); return; }
+    if (fail === 'ignore') return;
     if (typeof fail === 'object') { error(fail.code, fail.message); return; }
     if (method === 'initialize') { respond({ userAgent: 'codex-tui/0.166.0 (native fake)' }); return; }
     if (method === 'initialized') return;
@@ -132,10 +151,16 @@ export async function startFakeNativeCodex(dir: string) {
         thread: snapshot(t, method === 'thread/read' ? params.includeTurns === true : params.excludeTurns !== true) }); return;
     }
     if (method === 'thread/turns/list') {
+      if (rejectZeroInputResumes && t.turns.length === 0) {
+        error(-32600, `thread ${t.id} is not materialized yet; thread/turns/list is unavailable before first user message`); return;
+      }
       const offset = params.cursor ? Number(String(params.cursor).replace('native-page:', '')) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) { error(-32602, 'bad cursor'); return; }
       const all = [...t.turns].reverse(), limit = Math.min(params.limit ?? 100, pageSize);
-      respond({ data: all.slice(offset, offset + limit), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
+      const page = all.slice(offset, offset + limit), view = params.itemsView ?? 'summary';
+      const bytes = page.reduce((sum, turn) => sum + (view === 'full' || view === 'summary' && answers.has(turn.id) ? sizes.get(turn.id) ?? 0 : 0), 0);
+      if (bytes > 64 * 1024 * 1024) { sendLarge(peer, message.id, bytes); return; }
+      respond({ data: view === 'full' ? page : page.map(view === 'summary' ? summary : withoutItems), nextCursor: offset + limit < all.length ? `native-page:${offset + limit}` : null }); return;
     }
     if (method === 'turn/start' || method === 'turn/steer') {
       // clientUserMessageId identifies a receipt; the real server does NOT
@@ -236,6 +261,11 @@ export async function startFakeNativeCodex(dir: string) {
       return { received, release };
     },
     setPageSize(value: number) { pageSize = value; },
+    /** The size that whole reads of this turn have on the wire. An answer of that size is in the summary view too. */
+    setTurnSize(id: string, bytes: number, answer = false) { sizes.set(id, bytes); if (answer) answers.add(id); else answers.delete(id); },
+    setReplayPending(value: boolean) { replayPending = value; },
+    connections: () => connection,
+    peers: () => peers.size,
     disconnect() { for (const p of peers) p.socket.destroy(); },
     serverRequest(method: string, params: Params, reusedId?: number | string) {
       const id = reusedId ?? ++requestId;
