@@ -42,8 +42,14 @@ export function parseManagedUnit(text, home) {
   check(env.VECNET_BIN === join(command[3].slice(0, -'/connectors/launcher/src/codex/delivery-main.ts'.length), 'vecnet'), 'private CLI differs from runtime release');
   return { executable: command[0], args: command.slice(1), env };
 }
+/** The group and start time in a /proc/PID/stat, or null for a process that has
+ * ended: a zombie (Z), or one that is being reaped (X), which still has both. */
+export function liveProcess(raw) {
+  const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
+  return ['Z', 'X'].includes(fields[0]) ? null : { group: Number(fields[2]), start: fields[19] };
+}
 async function processStamp(pid) {
-  try { const raw = await readFile(`/proc/${pid}/stat`, 'utf8'); const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' '); return fields[0] === 'Z' ? null : fields[19]; } catch { return null; }
+  try { return liveProcess(await readFile(`/proc/${pid}/stat`, 'utf8'))?.start ?? null; } catch { return null; }
 }
 async function fixturePid(root) {
   try {
@@ -175,8 +181,7 @@ async function fixtureGroupAlive(pid) {
   for (const name of await readdir('/proc')) {
     if (!/^\d+$/.test(name)) continue;
     try {
-      const raw = await readFile(`/proc/${name}/stat`, 'utf8'), fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-      if (fields[0] !== 'Z' && Number(fields[2]) === pid) return true;
+      if (liveProcess(await readFile(`/proc/${name}/stat`, 'utf8'))?.group === pid) return true;
     } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ESRCH') throw e; }
   }
   return false;

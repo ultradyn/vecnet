@@ -221,21 +221,35 @@ try {
     await shot('rx08-thread-error');
     await page.unroute('**/v1/reactions');
 
-    // On a narrow screen the open picker shows over the fixed Details button,
-    // also in the light theme, whose filters make layers of their own.
-    await page.setViewportSize({ width: 390, height: 800 });
+    // On the narrowest screen the open picker stays in the thread's column, clear
+    // of the fixed Details button.
+    await page.setViewportSize({ width: 320, height: 800 });
+    const narrow = await page.evaluate(id => {
+      const btn = document.getElementById('rx-btn-' + id);
+      if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
+      const box = el => { const r = el.getBoundingClientRect(); return [r.left, r.right]; }, pick = document.querySelector('.rx-pick');
+      return { pick: box(pick), view: box(document.getElementById('view')), tog: box(document.querySelector('.aside-toggle')), emo: [...pick.querySelectorAll('.rx-e,.seg')].map(box), wide: document.documentElement.scrollWidth };
+    }, target);
+    assert(narrow.pick[0] >= narrow.view[0] && narrow.pick[1] <= narrow.view[1] + 0.5 && narrow.pick[1] <= narrow.tog[0] && narrow.wide <= 320, 'the picker leaves the column at 320 px: ' + JSON.stringify(narrow));
+    assert(narrow.emo.every(([l, r], i) => l >= narrow.pick[0] && r <= narrow.pick[1] && (i === 0 || i > 7 || l >= narrow.emo[i - 1][1])), 'the picker buttons overlap or leave it at 320 px: ' + JSON.stringify(narrow));
+
+    // It shows over the open Details panel, also in the light theme, whose
+    // filters make layers of their own.
+    await page.setViewportSize({ width: 640, height: 800 });
+    await page.locator('.aside-toggle').click();
+    await page.locator('aside.open').waitFor();
     for (const theme of ['dark', 'light']) {
       await page.evaluate(name => { document.documentElement.dataset.theme = name; }, theme);
       const top = await page.evaluate(id => {
-        const btn = document.getElementById('rx-btn-' + id), tog = document.querySelector('.aside-toggle').getBoundingClientRect();
+        const btn = document.getElementById('rx-btn-' + id), panel = document.querySelector('aside.open').getBoundingClientRect();
         if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
         const pick = document.querySelector('.rx-pick');
         document.getElementById('app').style.minHeight = '300vh';
-        scrollBy(0, pick.getBoundingClientRect().top - tog.top - tog.height / 2);
+        scrollBy(0, pick.getBoundingClientRect().top - 200);
         const r = pick.getBoundingClientRect();
-        return { over: pick.contains(document.elementFromPoint(tog.left + tog.width / 2, tog.bottom - 4)), meet: r.top < tog.bottom - 4 && r.bottom > tog.bottom && r.right > tog.left + tog.width / 2, pick: [r.top, r.right, r.bottom], tog: [tog.top, tog.right, tog.bottom] };
+        return { over: pick.contains(document.elementFromPoint(r.right - 12, r.top + r.height / 2)), meet: r.top >= 0 && r.bottom <= innerHeight && r.right - 12 > panel.left, pick: [r.top, r.right, r.bottom], panel: panel.left };
       }, target);
-      assert(top.meet && top.over, `${theme}: the picker is not over the Details button: ` + JSON.stringify(top));
+      assert(top.meet && top.over, `${theme}: the picker is not over the Details panel: ` + JSON.stringify(top));
     }
     await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   });

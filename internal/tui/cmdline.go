@@ -372,8 +372,9 @@ var helpKeys = []helpRow{
 
 // viewHelp is the body while Help is open: the global keys, the active screen's
 // hints and every registered command. A command's Help is its usage, two
-// spaces, then what it does; with no two spaces it is all description.
-func viewHelp(m *Model) string {
+// spaces, then what it does; with no two spaces it is all description. What does
+// not fit in h rows scrolls (onHelpKey).
+func viewHelp(m *Model, w, h int) string {
 	lineOf(m)
 	commands := make([]helpRow, 0, len(m.Commands))
 	for _, name := range slices.Sorted(maps.Keys(m.Commands)) {
@@ -393,7 +394,11 @@ func viewHelp(m *Model) string {
 		}
 		lines := []string{sectionLabel(m.th, title)}
 		for _, row := range rows {
-			lines = append(lines, "  "+m.th.Fg(theme.Text).Render(fit(row.key, width))+"  "+m.th.Fg(theme.Muted).Render(row.text))
+			key := row.key
+			for _, text := range strings.Split(ansi.Wrap(row.text, max(w-2-width-4, 10), ""), "\n") {
+				lines = append(lines, "  "+m.th.Fg(theme.Text).Render(fit(key, width))+"  "+m.th.Fg(theme.Muted).Render(text))
+				key = ""
+			}
 		}
 		return lines
 	}
@@ -404,7 +409,14 @@ func viewHelp(m *Model) string {
 		lines = append(lines, "  "+m.th.Fg(theme.Muted).Render(hint))
 	}
 	lines = append(lines, section("commands", commands)...)
-	return strings.Join(lines, "\n")
+	m.helpRows = max(h-2, 1)
+	m.helpEnd = max(len(lines)-m.helpRows, 0)
+	m.helpTop = min(m.helpTop, m.helpEnd)
+	title := "help"
+	if m.helpEnd > 0 {
+		title += " · j/k scroll  pgup/pgdn page  esc close"
+	}
+	return Pane(m.th, title, w, h, true, strings.Join(lines[m.helpTop:], "\n"))
 }
 
 func runPeerLifecycle(m *Model, args []string) tea.Cmd {

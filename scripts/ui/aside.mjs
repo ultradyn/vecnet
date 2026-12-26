@@ -170,16 +170,24 @@ try {
     await page.evaluate(id => { location.hash = `#thread/${id}`; }, demo.threads.hark);
     await fileBtn(LOG).waitFor({ state: 'attached' });
     await escapeDetails();
-    // One column: the fixed toggle shares the top row with the brand, and
-    // must not cover the hub address.
-    for (const w of [720, 390, 320]) {
+    // The page scrolls under the fixed toggle, so a control that shares any
+    // column of pixels with it is covered at some point of the scroll.
+    for (const w of [1100, 900, 721, 720, 390, 320]) {
       await page.setViewportSize({ width: w, height: 844 });
-      await page.evaluate(() => scrollTo(0, 0));
+      await page.evaluate(() => { scrollTo(0, 0); document.getElementById('main').scrollTop = 0; });
       const over = await page.evaluate(() => {
-        const hub = document.getElementById('hubname').getBoundingClientRect(), tog = document.querySelector('.aside-toggle').getBoundingClientRect();
-        return { hit: hub.width > 0 && hub.right > tog.left && hub.left < tog.right && hub.bottom > tog.top && hub.top < tog.bottom, doc: document.documentElement.scrollWidth };
+        const tog = document.querySelector('.aside-toggle').getBoundingClientRect();
+        const hit = [...document.querySelectorAll('.notices *, .side *, #view *')]
+          .filter(el => el.matches('a,button,input,textarea,[tabindex],#hubname') && el.checkVisibility())
+          .map(el => ({ what: el.id || el.className || el.textContent.slice(0, 20), box: el.getBoundingClientRect() }))
+          .filter(({ box }) => box.width > 0 && box.right > tog.left && box.left < tog.right)
+          .map(({ what, box }) => `${what} ends at ${Math.round(box.right)}`);
+        return { hit, tog: [tog.left, tog.top, tog.width, tog.height].map(Math.round), seen: document.querySelectorAll('.msg .acts button').length, doc: document.documentElement.scrollWidth };
       });
-      assert(!over.hit && over.doc <= w, `Details covers the hub address or the page overflows at ${w}: ${JSON.stringify(over)}`);
+      assert(over.seen > 0, 'no message controls to compare');
+      assert(!over.hit.length && over.doc <= w, `Details can cover a control or the page overflows at ${w}: ${JSON.stringify(over)}`);
+      assert(over.tog[2] >= 24 && over.tog[3] >= 44 && over.tog[0] + over.tog[2] <= w && over.tog[1] >= 0, `Details is hard to hit at ${w}: ${JSON.stringify(over.tog)}`);
+      await shot(`10-aside-tab-${w}`);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
     await aside.getByRole('heading', { name: 'Participants' }).waitFor({ state: 'visible' });
