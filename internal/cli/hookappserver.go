@@ -155,7 +155,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	// Verify before update: refusal must not create, lock or rewrite
 	// a state or binding file, including when the flags themselves are invalid.
 	var id hookIdentity
-	var answered time.Duration // how long the hub took
+	var answered time.Duration // how long the last request took
 	{
 		if normalizeHub(c.base) != normalizeHub(o.str("expect-hub")) {
 			refuse()
@@ -262,8 +262,13 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	claimed := []envelope.Event{}
 	read := func(r hookRead) (hookEvents, error) {
 		r.by = readTime.save
-		return polled(a.hookPoll(c, r))
+		page, e := a.hookPoll(c, r)
+		if e == nil {
+			answered = page.took
+		}
+		return polled(page, e)
 	}
+	mayRead := func() bool { return readTime.more(len(claimed) > 0, answered) }
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
@@ -378,7 +383,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			// A claim that ends here has got something done, or the engine would
 			// repeat it without a pause. A page that was cut used up the time.
-			if (len(claimed) > 0 || dropped) && !readTime.more() {
+			if (len(claimed) > 0 || dropped) && !mayRead() {
 				waiting = true
 				break
 			}
@@ -434,7 +439,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 		}
 		// Saving the claims comes before a look at the newer messages.
-		if waiting || len(claimed) > 0 && !readTime.more() {
+		if waiting || len(claimed) > 0 && !mayRead() {
 			return finish(true)
 		}
 		after, size := s.AppCursor, readTime.limit(hookPollLimit, answered)
@@ -502,7 +507,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if page.NextCursor == start && !page.cut {
 				page.more = false // a full page that leads nowhere: another claim would get it too
 			}
-			if page.cut || len(claimed) == hookMaxItems || !page.more || !readTime.more() {
+			if page.cut || len(claimed) == hookMaxItems || !page.more || !mayRead() {
 				break
 			}
 			after, size = page.NextCursor, readTime.next(size, page, len(claimed) > before)

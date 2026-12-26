@@ -108,6 +108,15 @@ func endHookPollsAfter(t *testing.T, d time.Duration) {
 	awaitHookWorkers(t) // one left behind still reads the share
 }
 
+// keepHookSaveShare keeps another share of the runs for the save.
+func keepHookSaveShare(t *testing.T, share float64) {
+	t.Helper()
+	previous := hookSaveShare
+	hookSaveShare = share
+	t.Cleanup(func() { hookSaveShare = previous })
+	awaitHookWorkers(t) // one left behind still reads the share
+}
+
 func TestHookPollTime(t *testing.T) {
 	if got := hookPollTime(1500 * time.Millisecond); got != time.Second {
 		t.Fatalf("a read may take %s of 1.5 s, want 1 s", got)
@@ -115,7 +124,7 @@ func TestHookPollTime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	run := newHookReadTime(ctx)
-	if !run.more() || !newHookReadTime(t.Context()).more() {
+	if !run.more(true, 0) || !newHookReadTime(t.Context()).more(true, time.Hour) {
 		t.Fatal("no time at the start of a run")
 	}
 	end, _ := ctx.Deadline()
@@ -124,7 +133,7 @@ func TestHookPollTime(t *testing.T) {
 	}
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Hour))
 	defer cancel()
-	if newHookReadTime(expired).more() {
+	if newHookReadTime(expired).more(false, 0) {
 		t.Fatal("time left in an expired run")
 	}
 }
@@ -285,6 +294,22 @@ func TestHookLastReadAsksForAWholePage(t *testing.T) {
 	out, _ := runHook(t, env, "--event", "user-prompt")
 	if got := h.asked(); !strings.Contains(out, "behind the receipts") || !slices.Equal(got, []string{"e1.0 32", "e1.32 500"}) {
 		t.Fatalf("polls=%q out=%q", got, out)
+	}
+}
+
+// A run that holds messages starts no read that would end after it must save them.
+func TestHookSavesInPlaceOfAReadThatWouldNotEnd(t *testing.T) {
+	h := (&pagingHub{}).receipts(31).deliveries(1, "text").receipts(40)
+	h.answer = func(int, http.ResponseWriter, *http.Request) bool {
+		time.Sleep(1200 * time.Millisecond)
+		return false
+	}
+	env, path := hookFixture(t, h.serve)
+	seedHook(t, path, "e1.0")
+	keepHookSaveShare(t, 0.9) // 2 s of the fixture's 20 s are for reading
+	out, _ := runHook(t, env, "--event", "user-prompt")
+	if ctx := contextOf(t, out); len(h.asked()) != 1 || !strings.Contains(ctx, "delivery=dly_32 ") || !strings.Contains(ctx, "further messages may wait") {
+		t.Fatalf("polls=%q context=%q", h.asked(), ctx)
 	}
 }
 

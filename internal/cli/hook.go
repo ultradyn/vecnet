@@ -396,8 +396,12 @@ func newHookReadTime(ctx context.Context) hookReadTime {
 	return hookReadTime{last: end.Add(hookPollTime(left) - left), save: end.Add(-time.Duration(float64(left) * hookSaveShare))}
 }
 
-// more reports whether the run may start another read.
-func (t hookReadTime) more() bool { return t.last.IsZero() || time.Now().Before(t.last) }
+// more reports whether the run may start another read. One that holds messages must
+// also have time for a read like the last, which took took.
+func (t hookReadTime) more(holds bool, took time.Duration) bool {
+	now := time.Now()
+	return t.last.IsZero() || now.Before(t.last) && !(holds && now.Add(took).After(t.save))
+}
 
 // limit is how many events a read asks for: size, or a whole page when the time is
 // too short for this read and another, going by what the last request took.
@@ -1189,7 +1193,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			}
 			// A full page says nothing about what follows it: receipts can lie between
 			// two messages. One that was cut used up the time.
-			if cut || page.cut || len(items) == hookMaxItems || !page.more || processed == "" || processed == after || !readTime.more() {
+			if cut || page.cut || len(items) == hookMaxItems || !page.more || processed == "" || processed == after || !readTime.more(len(items) > 0, page.took) {
 				break
 			}
 			after, size = processed, readTime.next(size, page, len(items) > before)

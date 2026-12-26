@@ -303,6 +303,26 @@ func TestHookAppServerKeepsLogOrderWhenAnswersAreSlow(t *testing.T) {
 	}
 }
 
+// Nor does it start when, going by the last answer, it would end too late.
+func TestHookAppServerSavesInPlaceOfAReadThatWouldNotEnd(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake_idle", "when idle", "")
+	f.run(t, "c1", "wake")
+	f.add(t, "wake", "new", "")
+	f.answerWith(func(int, http.ResponseWriter, *http.Request) bool {
+		time.Sleep(1200 * time.Millisecond)
+		return false
+	})
+	keepHookSaveShare(t, 0.9) // 2 s of the fixture's 20 s are for reading
+	out, _ := runHook(t, f.env, f.claimArgs("c2", "wake,wake_idle")...)
+	if len(f.asked) != 1 || !strings.Contains(out, `"deliveries":["dly_1"]`) || !strings.Contains(out, `"again":true`) {
+		t.Fatalf("polls=%q output=%q", f.asked, out)
+	}
+	f.answerWith(nil)
+	got, _, _ := f.run(t, "c3", "wake,wake_idle")
+	appHookIDs(t, got, "dly_2")
+}
+
 // Once all that waited has arrived, the rest of a long page is not waited for.
 func TestHookAppServerStopsAfterTheLastMessageThatWaits(t *testing.T) {
 	f := newAppHookFixture(t)
@@ -337,10 +357,7 @@ func TestHookAppServerLeavesTimeToSave(t *testing.T) {
 		}
 		return n == 2
 	})
-	previous := hookSaveShare
-	t.Cleanup(func() { hookSaveShare = previous })
-	hookSaveShare = 0.9 // of 20 s, where a read may otherwise take 13 s
-	awaitHookWorkers(t)
+	keepHookSaveShare(t, 0.9) // of 20 s, where a read may otherwise take 13 s
 	start := time.Now()
 	out, _ := runHook(t, f.env, f.claimArgs("c2", "wake,wake_idle")...)
 	if took := time.Since(start); took > 10*time.Second || !strings.Contains(out, `"dly_1"`) || !strings.Contains(out, `"again":true`) {
