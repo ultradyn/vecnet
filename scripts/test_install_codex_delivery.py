@@ -39,6 +39,36 @@ class Installation(unittest.TestCase):
             self.assertIn('Environment="HOME=' + str(home).replace('%', '%%') + '"', lines)
             self.verify_program(unit, node)
 
+    def test_refuses_node_paths_that_systemd_does_not_start(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / 'home'
+            home.mkdir()
+
+            def install(node):
+                return subprocess.run([
+                    'python3', str(SCRIPT), '--binary', str(node), '--node', str(node), '--install-cli',
+                ], env={**os.environ, 'HOME': str(home)}, capture_output=True, text=True)
+
+            for directory, name in (('a "q" b', 'a quote (")'), ("it's", "an apostrophe (')"), ('b\\s', 'a backslash (\\)')):
+                node = Path(temporary) / directory / 'node'
+                node.parent.mkdir()
+                node.write_text(f'#!/bin/sh\nexec "{shutil.which("node")}" "$@"\n')
+                node.chmod(0o700)
+                link = Path(temporary) / f'link{len(directory)}'  # the unit names what it points to
+                link.symlink_to(node)
+                for given in (node, link):
+                    with self.subTest(given=given.name, directory=directory):
+                        result = install(given)
+                        self.assertEqual(result.returncode, 2, result.stdout)
+                        for want in (name, str(node), 'nothing was installed', 'Pass a Node'):
+                            self.assertIn(want, result.stderr)
+                        self.assertEqual(list(home.iterdir()), [])
+
+            link = Path(temporary) / 'b\\s' / 'link'
+            link.symlink_to(shutil.which('node'))
+            result = install(link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def verify_program(self, unit, node):
         """systemd's own parser, without the user's manager, has to find the program."""
         analyze = shutil.which('systemd-analyze')

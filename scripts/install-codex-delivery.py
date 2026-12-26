@@ -55,6 +55,11 @@ def main():
     for path in (binary, node):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error('binary and node must be executable files')
+    # However they are escaped, systemd starts no program with one of these in its path.
+    for character, name in (('"', 'a quote (")'), ("'", "an apostrophe (')"), ('\\', 'a backslash (\\)')):
+        if character in str(node):
+            parser.error(f'the path of Node has {name}, and systemd starts no such program: {node}; nothing was installed. '
+                         'Pass a Node at a path without it; a link to this one does not help')
     version = subprocess.check_output([node, '--version'], text=True).strip().lstrip('v').split('.')
     if tuple(map(int, version[:2])) < (22, 18):
         parser.error('Node >=22.18 is required')
