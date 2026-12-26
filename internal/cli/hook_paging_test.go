@@ -535,8 +535,14 @@ func TestHookSmallMark(t *testing.T) {
 		}
 	})
 	t.Run("the page arrived, and the check before the ack hangs", func(t *testing.T) {
-		_, out, s := run(t, hookState{PollShort: true}, func(h *stallHub, n int, _ http.ResponseWriter, r *http.Request) bool { return n == 2 && hang(h, r) }, "--auto-ack")
-		if !strings.Contains(out, "delivery=dly_41 ") || bool(s.PollSmall) || s.PollStalls != 1 {
+		// The messages do not all fit, so the run does not reach the end of the log.
+		_, out, s := run(t, hookState{PollShort: true}, func(h *stallHub, n int, _ http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				h.deliveries(7, strings.Repeat(`"`, 300))
+			}
+			return n == 2 && hang(h, r)
+		}, "--auto-ack")
+		if !strings.Contains(out, "delivery=dly_41 ") || !bool(s.PollShort) || bool(s.PollSmall) || s.PollStalls != 1 {
 			t.Fatalf("out=%q state=%+v", out, s)
 		}
 	})
