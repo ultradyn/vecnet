@@ -743,6 +743,19 @@ func TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing(t *testing.T) {
 	}
 }
 
+// Whoever adds --yes to a script finds in the help what that agrees to.
+func TestLauncherHelpSaysWhatYesEnds(t *testing.T) {
+	var out bytes.Buffer
+	if code := RunContext(t.Context(), []string{"help"}, strings.NewReader(""), &out, io.Discard, func(string) string { return "" }); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	_, text, _ := strings.Cut(out.String(), "\n  repair [--status] [--yes] [--json]\n")
+	text, _, _ = strings.Cut(text, "\n  hook rebind ")
+	if !strings.Contains(text, "--yes") || !strings.Contains(text, "ends active launcher sessions") {
+		t.Fatalf("the help of repair: %s", text)
+	}
+}
+
 func TestLauncherExplicitRepairSaysWhatItEnds(t *testing.T) {
 	for _, tc := range []struct {
 		sessions    int
