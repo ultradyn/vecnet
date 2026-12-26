@@ -427,7 +427,7 @@ Every CLI carries the launcher modules and schemas for direct Go installation. N
 
 Profile launchers use `vecnet-launcher-p-<id>.service`. Public install metadata lives beside the profile config in `launcher/p-<id>/install.json`, with `node`, `entry`, `vecnet_bin`, `source` and `snapshot` paths. Managed profile publications join the project software inventory. Safe automatic repair must verify the saved unit, config and manifest, stage matching embedded software, preserve enabled/stopped intent and verify activation before marking an upgrade applied. After the restart the repair watches the launcher until it has written its status and has run for 8 s, for up to 60 s. An upgrade whose launcher ends in that time stays pending, `vecnet repair --status` names the command that shows its journal, and a later version replaces it. One that is still starting after 60 s is looked at again by the next repair, without another restart.
 
-A launcher that is not running when an upgrade comes, or while one is pending, always gets the new version. Whether it is then started depends on its unit:
+A launcher that is not running when an upgrade comes, or while one is pending, gets the new version all the same. Whether it is then started depends on its unit:
 
 - **Stopped** (`inactive`): it stays stopped.
 - **Failed** (`failed`): it stays stopped, and its failed state is reset. It had ended for good, for example with code 3, or systemd had to kill it when you stopped it, and you may be running it by hand.

@@ -144,12 +144,13 @@ vecnet --net launch-host launcher status
 vecnet --net launch-host launcher check
 ```
 
-Profile launchers use separate owned per-user scheduled tasks. An upgrade always
-installs the new version and retains whether the task is enabled. Whether it starts
-the launcher depends on the task:
+Profile launchers use separate owned per-user scheduled tasks. An upgrade installs the
+new version and retains whether the task is enabled. Whether it starts the launcher
+depends on the task:
 
-- **Running**: it is restarted, once it has no active sessions or you agree. This also
-  holds for a task that you started while its upgrade was pending.
+- **Running**: it is restarted, but not before the check of its sessions that
+  [Launcher](connectors/launcher.md) describes. This also holds for a task that you
+  started while its upgrade was pending.
 - **Not running**: it stays stopped. Task Scheduler does not tell a launcher that you
   ended from one that ended by itself, also when that was a new version soon after its
   start.
