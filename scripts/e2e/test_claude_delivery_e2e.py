@@ -311,7 +311,7 @@ class TmuxTests(unittest.TestCase):
         fake = root / 'bin/tmux'
         fake.parent.mkdir()
         fake.write_text(f"""#!/bin/sh
-printf '%s|TMUX=%s|%s\\n' "$*" "${{TMUX-}}" "${{SSH_AUTH_SOCK-}}" >> {self.calls}
+printf '%s|TMUX=%s|%s|%s\\n' "$*" "${{TMUX-}}" "${{SSH_AUTH_SOCK-}}" "$PATH" >> {self.calls}
 case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
 """)
         fake.chmod(0o755)
@@ -341,7 +341,8 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
     def test_every_call_names_the_socket_and_inherits_nothing(self):
         self.harness.tmux('new-window', '-d')
         self.harness.stop_tmux()
-        self.assertEqual(self.recorded(), [f'-S {self.sock} -N {call}|TMUX=|' for call in
+        # Not the user's PATH either: tmux hands that of its caller to each new window.
+        self.assertEqual(self.recorded(), [f'-S {self.sock} -N {call}|TMUX=||/usr/bin:/bin' for call in
                                            ('new-window -d', 'kill-server', 'list-sessions')])
 
     def test_no_call_without_a_private_socket(self):
@@ -376,6 +377,16 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
         self.assertEqual(env, {'HOME': str(self.harness.home), 'PATH': f'{self.harness.bin}:/usr/bin:/bin',
                                'TERM': 'xterm-256color', 'LC_ALL': 'C.UTF-8',
                                'VECNET_LOCAL_MAINTENANCE': '0', 'DISABLE_AUTOUPDATER': '1'})
+
+    def test_the_sandbox_is_started_without_the_users_environment(self):
+        names = self.calls.with_name('names')
+        fake = self.calls.with_name('bin') / 'bwrap'  # process 1 of the sandbox, whose environment the client can read
+        fake.write_text(f"#!/bin/sh\ntr '\\0' '\\n' < /proc/$$/environ | sed 's/=.*//' > {names}\n")
+        fake.chmod(0o755)
+        self.harness.logs.mkdir()
+        with mock.patch.dict(os.environ, VE2E_TOKEN='x'):
+            self.assertEqual(self.harness.start_sandbox().wait(timeout=30), 0)
+        self.assertEqual(names.read_text().split(), ['PATH'])
 
 
 class ReportTests(unittest.TestCase):
@@ -497,9 +508,9 @@ class SandboxTests(unittest.TestCase):
         command = harness.sandbox_command(self.run_dir, self.reads)
         home = pwd.getpwuid(os.getuid()).pw_dir
 
-        def told(command, *env):
-            result = subprocess.run([*command, '--', 'env', '-i', 'PATH=/usr/bin:/bin', *env, 'python3', '-I', '-c',
-                                     harness.SANDBOX_CHECK_PY, home, str(self.run_dir)], capture_output=True, text=True)
+        def told(command, *env, start=harness.SANDBOX_ENV):
+            result = subprocess.run([*command, '--', 'env', '-i', 'PATH=/usr/bin:/bin', *env, *harness.sandbox_check(self.run_dir)],
+                                    capture_output=True, text=True, env=start)
             self.assertEqual(result.returncode, 1 if result.stdout else 0, result.stderr)
             return result.stdout
         self.assertEqual(told(command), '')
@@ -513,6 +524,9 @@ class SandboxTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertIn(reason, told(change))
         self.assertIn('DBUS_SESSION_BUS_ADDRESS', told(command, 'DBUS_SESSION_BUS_ADDRESS=unix:path=/x'))
+        leak = told(command, start=harness.SANDBOX_ENV | {'VE2E_TOKEN': 'the-value'})
+        self.assertIn('VE2E_TOKEN', leak)
+        self.assertNotIn('the-value', leak)
 
 
 class PageTests(unittest.TestCase):

@@ -42,7 +42,7 @@ end it is stopped, which stops the session, hub and stub with it, and asserted
 gone.
 
 The sandbox is checked from inside before the client is started for the first
-time, also for its version: no other network, no process, socket or home
+time, also for its version: no other network, no process, socket, variable or home
 directory of the host, no account file.
 
 Usage: python3 scripts/e2e/claude-delivery-e2e.py [--claude PATH] [--node PATH]
@@ -295,6 +295,11 @@ def client_version(text: str) -> str:
     return m[1]
 
 
+# What bubblewrap itself is started with. It is process 1 of the sandbox, so
+# the client can read this in /proc/1/environ.
+SANDBOX_ENV = {"PATH": "/usr/bin:/bin"}
+
+
 def sandbox_command(run, reads, writes=()):
     """The bubblewrap call for everything the run starts. It shares the system
     programs, `reads` (read-only, by their place in the sandbox), the run
@@ -316,12 +321,13 @@ def sandbox_command(run, reads, writes=()):
     return [*command, "--remount-ro", "/"]
 
 
-# Runs in the sandbox. Arguments: the user's home directory, then the directories
-# of the run. Prints what the sandbox lets through and exits 1 if there is any.
+# Runs in the sandbox. Arguments: the names in SANDBOX_ENV, the user's home directory,
+# then the directories of the run. Prints what the sandbox lets through, variables by
+# their names only, and exits 1 if there is any.
 SANDBOX_CHECK_PY = r'''
 import os, socket, subprocess, sys
 
-home, own = sys.argv[1], sys.argv[2:]
+start, home, own = set(sys.argv[1].split()), sys.argv[2], sys.argv[3:]
 bad = []
 networks = [name for _, name in socket.if_nameindex()]
 if networks != ["lo"]:
@@ -331,6 +337,11 @@ if any(row[1] == "00000000" for row in routes):
     bad.append("it has a default route in its network")
 if open("/proc/1/comm").read() != "bwrap\n":
     bad.append("it sees the host's processes")
+else:
+    rows = open("/proc/1/environ", "rb").read().split(b"\0")
+    leaked = {row.partition(b"=")[0].decode(errors="replace") for row in rows if row} - start
+    if leaked:
+        bad.append("its first process has the variables " + " ".join(sorted(leaked)))
 for path, what in ((home, "the user's home directory"), ("/run", "/run"), ("/etc/claude-code", "managed Claude Code settings")):
     if os.path.lexists(path):
         bad.append("it has " + what)
@@ -345,6 +356,11 @@ bad += ["it has " + path for path in found.stdout.splitlines()]
 print("\n".join(bad), end="")
 sys.exit(1 if bad else 0)
 '''
+
+
+def sandbox_check(*own) -> list:
+    return ["python3", "-I", "-c", SANDBOX_CHECK_PY, " ".join(SANDBOX_ENV), pwd.getpwuid(os.getuid()).pw_dir, *map(str, own)]
+
 
 # The variable names of one process, and whether it is the run's own client. No value leaves the sandbox.
 ENVIRON_NAMES_PY = r'''
@@ -800,6 +816,7 @@ class Harness:
         self.repo = repo
         self.run = run
         self.tmux_dir = tmux_dir
+        self.sandbox = None
         self.nonce = secrets.token_hex(4)
         self.session = f"vecnet-test-{self.nonce}"
         self.home = run / "home"
@@ -849,9 +866,9 @@ class Harness:
 
     def _tmux(self, *args) -> subprocess.CompletedProcess:
         # -N: new-session would start a missing server here, outside the sandbox.
-        # The environment is bare because tmux copies parts of it to new sessions.
+        # The environment is bare because tmux copies parts of it, PATH too, to new sessions and windows.
         return subprocess.run(["tmux", "-S", private_socket(self.tmux_dir), "-N", *args], capture_output=True, text=True,
-                              env={"PATH": os.environ["PATH"], "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"})
+                              executable=shutil.which("tmux"), env=SANDBOX_ENV | {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8"})
 
     def server_command(self) -> list:
         """The run's tmux server, in the sandbox. Everything else runs in its windows."""
@@ -860,6 +877,12 @@ class Harness:
                 "env", "-i", f"HOME={self.home}", f"PATH={self.bin}:/usr/bin:/bin", "TERM=xterm-256color",
                 "LC_ALL=C.UTF-8", "VECNET_LOCAL_MAINTENANCE=0", "DISABLE_AUTOUPDATER=1", "sh", "-c", 'umask 022; exec "$@"', "sh",
                 "tmux", "-D", "-f", "/dev/null", "-S", sock]
+
+    def start_sandbox(self) -> subprocess.Popen:
+        with open(self.logs / "tmux-entry.out", "w") as out:
+            self.sandbox = subprocess.Popen(self.server_command(), executable=shutil.which("bwrap"), env=SANDBOX_ENV,
+                                            start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        return self.sandbox
 
     def stop_tmux(self) -> str:
         """Stop the run's server; returns what its socket answers afterwards."""
@@ -932,8 +955,7 @@ class Harness:
 
     def client_check(self) -> None:
         """Nothing has started the client before this, and nothing does if the sandbox does not hold."""
-        rc, out = self.in_netns(shlex.join(["python3", "-I", "-c", SANDBOX_CHECK_PY, pwd.getpwuid(os.getuid()).pw_dir,
-                                            str(self.run), str(self.tmux_dir)]), name="sandbox-check")
+        rc, out = self.in_netns(shlex.join(sandbox_check(self.run, self.tmux_dir)), name="sandbox-check")
         if rc != 0 or out:
             raise Fail(f"the sandbox does not hold, so the client was not started: {out or f'exit code {rc}'}")
         rc, out = self.in_netns(f"{LAB_CLAUDE} --version", name="client-version")
@@ -980,9 +1002,7 @@ class Harness:
         # An extensionless launcher outside a package needs explicit ES-module mode.
         (self.bin / "package.json").write_text('{"type":"module"}\n')
         (self.bin / "systemctl").chmod(0o700)
-        with open(d / "logs/tmux-entry.out", "w") as out:
-            server = subprocess.Popen(self.server_command(), start_new_session=True, stdin=subprocess.DEVNULL,
-                                      stdout=out, stderr=subprocess.STDOUT)
+        server = self.start_sandbox()
         first = ("new-session", "-d", "-s", "svc", "-x", "200", "-y", "50")
         wait_until(lambda: self._tmux(*first).returncode == 0 or server.poll() is not None,
                    "private tmux server inside netns", timeout=20)
