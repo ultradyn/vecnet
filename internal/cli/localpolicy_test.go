@@ -27,7 +27,7 @@ import (
 func (a *app) repairLocalProjects() error { return a.repairLocalProjectsAfterRuntime(nil) }
 func (a *app) repairLocalProjectsAfterRuntime(runtimeErr error) error {
 	_, _, err := a.repairRegisteredProjects(runtimeErr, false)
-	return err
+	return errors.Join(runtimeErr, err)
 }
 func (a *app) retryLocalEnrollments() error {
 	_, err := a.retrySavedEnrollments(false)

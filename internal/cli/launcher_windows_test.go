@@ -3,8 +3,10 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +27,8 @@ type launcherFakeTasks struct {
 	state                     launcherTaskState
 	calls                     []string
 	failRegister, failRestart bool
+	ends                      bool // the launcher ends right after its start
+	earlier, seen             bool // for launcherWindowsRepairOfAStopped
 }
 
 func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
@@ -56,7 +60,7 @@ func (m *launcherFakeTasks) Restart(ctx context.Context, name string) error {
 	if m.failRestart {
 		return errors.New("injected restart failure")
 	}
-	m.state.Active = true
+	m.state.Active = !m.ends
 	return nil
 }
 func launcherUseFakeTasks(t *testing.T) *launcherFakeTasks {
@@ -65,6 +69,7 @@ func launcherUseFakeTasks(t *testing.T) *launcherFakeTasks {
 	original := newLauncherTaskController
 	newLauncherTaskController = func(*app) (launcherTaskController, error) { return manager, nil }
 	t.Cleanup(func() { newLauncherTaskController = original })
+	launcherTestWatch(t, 0, 0)
 	return manager
 }
 func launcherWindowsFixture(t *testing.T, nodeMode launcherFixtureNodeMode) (launcherFixture, *app, *launcherFakeTasks, []string) {
@@ -373,6 +378,324 @@ func TestLauncherWindowsRepairResumesInterruptedTaskPublication(t *testing.T) {
 		})
 	}
 }
+
+// The way back registers the original task again, which the scheduler accepts only
+// from a definition that it knows.
+func TestLauncherWindowsRepairSupersedesAFailedUpgrade(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			f, a, manager, project, art := launcherWindowsRepairFixture(t, active, false)
+			original := manager.state.Definition
+			current := launcherCurrentBinary
+			t.Cleanup(func() { launcherCurrentBinary = current })
+			program := func(raw string) { launcherCurrentBinary = func() ([]byte, error) { return []byte(raw), nil } }
+			program("the program of 0.2.9")
+			localVersion = "0.2.9"
+			manager.failRestart, manager.failRegister = active, !active
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("manager failure advanced repair")
+			}
+			manager.failRestart, manager.failRegister = false, false
+			if active && reflect.DeepEqual(original, manager.state.Definition) {
+				t.Fatal("the failed upgrade registered no task of its own")
+			}
+			program("the program of 0.3.0")
+			localVersion = "0.3.0"
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil {
+				t.Fatalf("%v; task calls: %v", err, manager.calls)
+			}
+			want, err := launcherDecodeTask(launcherTestRead(t, f.paths.Unit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done.Version != "0.3.0" || manager.state.Active != active || manager.state.Enabled || !reflect.DeepEqual(manager.state.Definition, want) {
+				t.Fatalf("not upgraded: %+v %+v", done, manager.state)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
+// Task Scheduler shows a launcher that ended by itself as it shows one that its user
+// ended. So only a restart by the repair that did not bring a launcher is made again.
+func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRegister = true }, false)
+}
+func TestLauncherWindowsRepairStartsAfterItWasKilled(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart = true }, true)
+}
+func TestLauncherWindowsRepairLeavesAReleaseThatEndedStopped(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.ends = true }, false)
+}
+
+// An upgrade of 0.3.0 or older does not say whether its restart had begun, and the
+// task does not say why it is down.
+func TestLauncherWindowsRepairLeavesWhatAnEarlierVersionLeftStopped(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart, m.earlier = true, true }, false)
+}
+
+// A pass that sees the task running after a failed restart takes it for started.
+func TestLauncherWindowsRepairLeavesAStoppedLauncherThatWasSeenRunning(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart, m.seen = true, true }, false)
+}
+func launcherWindowsRepairOfAStopped(t *testing.T, prepare func(*launcherFakeTasks), starts bool) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
+	var notes []string
+	a.repairNote = func(note string) { notes = append(notes, note) }
+	localVersion = "0.2.9"
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	prepare(manager)
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("not interrupted")
+	}
+	manager.failRegister, manager.failRestart, manager.ends = false, false, false
+	if manager.earlier {
+		root, err := launcherOpenDir(filepath.Dir(art.Path), filepath.Dir(art.Path), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		var intent launcherRepairIntent
+		if err := json.Unmarshal(launcherTestRead(t, filepath.Join(root.Name(), "repair-pending.json")), &intent); err != nil {
+			t.Fatal(err)
+		}
+		intent.Schema, intent.Restarting, intent.RestartAt = 1, false, time.Time{}
+		intent.Checksum = intent.checksum()
+		if err := launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if manager.seen {
+		manager.state.Active = true
+		a.launcherEnds = func(launcherManaged, launcherSays) error { return errors.New("not now") }
+		if _, err := a.repairLauncherArtifact(project, art); err == nil || !strings.Contains(err.Error(), "not now") {
+			t.Fatalf("not refused: %v", err)
+		}
+		a.launcherEnds = nil
+	}
+	manager.state.Active = false
+	localVersion = "0.3.0"
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("not upgraded: %+v %v", done, err)
+	}
+	if manager.state.Active != starts {
+		t.Fatalf("started: %t", manager.state.Active)
+	}
+	if said := strings.Join(notes, "\n"); (strings.Contains(said, "stays stopped") && strings.Contains(said, "launcher install --write --start")) == starts {
+		t.Fatalf("notes: %q", notes)
+	}
+}
+
+// A task that was stopped when its upgrade began and that its user started since is
+// upgraded like one that was running, and asked for its sessions like it.
+func TestLauncherWindowsRepairTakesOverThatTheTaskWasStarted(t *testing.T) {
+	_, a, manager, project, art := launcherWindowsStartedMeanwhile(t)
+	a.launcherEnds = func(launcherManaged, launcherSays) error {
+		manager.calls = append(manager.calls, "asks")
+		return nil
+	}
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil || done.Version != "0.3.0" || !manager.state.Active || manager.state.Enabled {
+		t.Fatalf("not upgraded: %+v %v; task %+v", done, err, manager.state)
+	}
+	calls := strings.Join(manager.calls, "\n")
+	restart := strings.Index(calls, "restart ")
+	if strings.Count(calls, "restart ") != 1 || !strings.Contains(calls, "register ") || !strings.Contains(calls[:restart], "asks") {
+		t.Fatalf("task calls: %s", calls)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+		t.Fatalf("still pending: %v", err)
+	}
+}
+func TestLauncherWindowsRepairWaitsForASessionOfAStartedTask(t *testing.T) {
+	f, a, manager, project, art := launcherWindowsStartedMeanwhile(t)
+	if err := platform.MkdirAll(f.paths.State, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := launcherOpenDir(f.paths.State, f.paths.State, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	status := launcherSessions{Schema: 1, PID: os.Getpid(), ProcessStart: procStart(os.Getpid()), WrittenAt: time.Now().UnixMilli(), Sessions: 1}
+	if err := launcherDurableWrite(root, launcherStatusFile, launcherManagedJSON(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || deferred.sessions != 1 {
+		t.Fatalf("not deferred: %v", err)
+	}
+	if calls := strings.Join(manager.calls, "\n"); strings.Contains(calls, "register ") || strings.Contains(calls, "restart ") || !manager.state.Active {
+		t.Fatalf("task calls: %s", calls)
+	}
+}
+
+// launcherWindowsStartedMeanwhile leaves an upgrade to 0.3.0 pending that began while
+// the task was stopped, and has its user start the task.
+func launcherWindowsStartedMeanwhile(t *testing.T) (launcherFixture, *app, *launcherFakeTasks, string, localArtifact) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	f, a, manager, project, art := launcherWindowsRepairFixture(t, false, false)
+	localVersion = "0.3.0"
+	manager.failRegister = true
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("did not leave pending repair")
+	}
+	manager.failRegister = false
+	manager.state.Active, manager.calls = true, nil
+	return f, a, manager, project, art
+}
+
+// The launcher and this CLI read each other's file, and each refuses one that
+// another user could have written. Only a real Node on Windows shows who owns the
+// files that it writes.
+func TestLauncherWindowsStatusAndDrainWithARealNode(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := filepath.Abs("../../connectors/launcher/src/restart-files.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	// As the launcher has its state directory made.
+	if code := RunContext(t.Context(), []string{"local-platform", "mkdir-private", f.paths.State}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] }); code != 0 {
+		t.Fatalf("exit %d: %s", code, &errs)
+	}
+	// Each question comes 2 s later for the launcher, which believes a request that it
+	// has seen for 1 s.
+	const script = `import { createInterface } from 'node:readline'; import { pathToFileURL } from 'node:url';
+const [source, dir] = process.argv.slice(1); let ahead = 0;
+const { createRestartFiles } = await import(pathToFileURL(source).href);
+const files = createRestartFiles({ dir, clock: { now: () => Date.now() + ahead }, log: { info() {}, error() {}, debug() {}, warn: m => console.log(m) }, sessions: () => ['a', 'b'], ends: () => true });
+files.publish(true); console.log('ready ' + process.pid);
+for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000; console.log('draining ' + files.draining() + ', accepts ' + files.accept('c', 'x', () => {})); }`
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", script, source, f.paths.State)
+	cmd.Env = launcherTaskEnvironment(map[string]string{"HOME": f.env["HOME"], "USERPROFILE": f.env["HOME"], "PATH": filepath.Dir(node), "VECNET_BIN": bin, "VECNET_CONFIG": f.env["VECNET_CONFIG"]})
+	cmd.Dir = f.env["HOME"] // as the task; under Wine a drive of the host has a /proc
+	cmd.Stderr = &errs
+	questions, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	lines := bufio.NewScanner(answers)
+	says := func(want string) {
+		t.Helper()
+		if !lines.Scan() || lines.Text() != want {
+			t.Fatalf("Node says %q, want %q: %v %s", lines.Text(), want, lines.Err(), &errs)
+		}
+	}
+	ask := func(want string) {
+		t.Helper()
+		if _, err := io.WriteString(questions, "?\n"); err != nil {
+			t.Fatal(err)
+		}
+		says(want)
+	}
+	says(fmt.Sprintf("ready %d", cmd.Process.Pid))
+	status := filepath.Join(f.paths.State, launcherStatusFile)
+	sd, err := windows.GetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the launcher's status: %s", sd) // an elevated process gives it to the group Administrators
+	ask("draining false, accepts true")
+	config, err := json.Marshal(map[string]string{"state_dir": f.paths.State})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drain launcherDrainRequest
+	if got := drain.ask(config); got != (launcherSays{sessions: 2}) || drain.pid != cmd.Process.Pid {
+		t.Fatalf("the CLI reads %+v of process %d", got, drain.pid)
+	}
+	ask("draining true, accepts false")
+	drain.end()
+	ask("draining false, accepts true")
+	// The number decides about a restart, so nobody else may be able to write it.
+	launcherTestOpenToAll(t, status)
+	if got := drain.ask(config); got.sessions != -1 || !strings.Contains(got.why, "accessible to another Windows user") {
+		t.Fatalf("a status that everyone can write: %+v", got)
+	}
+}
+
+// The restart of a launcher ends with this file, which the code of the task writes.
+func TestLauncherWindowsReadsTheStartOfARealNode(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(f.paths.Config)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(f.env["HOME"], "entry.mjs")
+	if err := os.WriteFile(entry, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	def := launcherTaskDefinition{Schema: 1, Name: "vecnet-launcher-test", Executable: node, Args: []string{"", entry, "run", "--config", f.paths.Config}}
+	request, path := launcherTaskStartRequest(def), filepath.Join(dir, "launcher-active.json")
+	boot := base64.StdEncoding.EncodeToString(launcherManagedJSON(map[string]any{"args": def.Args, "request": request, "host_pid": 1, "host_created": "1", "ack": path}))
+	cmd := exec.CommandContext(t.Context(), node, "--input-type=module", "--eval", launcherWindowsBootstrap)
+	cmd.Env = launcherTaskEnvironment(map[string]string{"HOME": f.env["HOME"], "USERPROFILE": f.env["HOME"], "PATH": filepath.Dir(node), "VECNET_LAUNCHER_BOOTSTRAP": boot})
+	cmd.Dir = f.env["HOME"]
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	t.Logf("as private state: %v", platform.CheckPath(path, false, true)) // refused after an elevated process
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if ack, err := launcherReadStartAck(root, request, def); err != nil || ack.PID == 0 {
+		t.Fatalf("the CLI reads %+v: %v", ack, err)
+	}
+	launcherTestOpenToAll(t, path)
+	if _, err := launcherReadStartAck(root, request, def); err == nil || !strings.Contains(err.Error(), "accessible to another Windows user") {
+		t.Fatalf("a start that everyone can write: %v", err)
+	}
+}
+
+// launcherTestOpenToAll lets every user write to the file.
+func launcherTestOpenToAll(t *testing.T, path string) {
+	t.Helper()
+	open, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := open.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestLauncherWindowsRepairRejectsTaskAndPublicationDrift(t *testing.T) {
 	for _, kind := range []string{"task-executable", "task-environment", "task-arguments", "task-missing", "config", "unit", "manifest", "snapshot", "metadata"} {
 		t.Run(kind, func(t *testing.T) {
@@ -654,12 +977,28 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 }
 
 // Each drift case is an independent root so native whole-root scheduling can
-// place it without a seven-fixture indivisible straggler. Assertions stay shared.
-func TestLauncherWindowsRepairPendingDriftEnabled(t *testing.T) {
-	launcherWindowsRepairPendingDrift(t, "enabled")
+// place it without a many-fixture indivisible straggler. Assertions stay shared.
+func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
+	launcherWindowsRepairOfADisabled(t, false, func(m *launcherFakeTasks) { m.failRegister = true })
 }
-func TestLauncherWindowsRepairPendingDriftActive(t *testing.T) {
-	launcherWindowsRepairPendingDrift(t, "active")
+func TestLauncherWindowsRepairLeavesAFailedRestartDisabled(t *testing.T) {
+	launcherWindowsRepairOfADisabled(t, true, func(m *launcherFakeTasks) { m.failRestart = true })
+}
+func launcherWindowsRepairOfADisabled(t *testing.T, active bool, prepare func(*launcherFakeTasks)) {
+	t.Helper()
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, active, true)
+	prepare(manager)
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("did not leave pending repair")
+	}
+	manager.failRegister, manager.failRestart = false, false
+	manager.state.Active, manager.state.Enabled = false, false
+	if _, err := a.repairLauncherArtifact(project, art); err != nil {
+		t.Fatal(err)
+	}
+	if manager.state.Enabled || manager.state.Active {
+		t.Fatalf("turned on again: %+v", manager.state)
+	}
 }
 func TestLauncherWindowsRepairPendingDriftTask(t *testing.T) {
 	launcherWindowsRepairPendingDrift(t, "task")
@@ -686,10 +1025,6 @@ func launcherWindowsRepairPendingDrift(t *testing.T, kind string) {
 	manager.failRegister = false
 	manager.calls = nil
 	switch kind {
-	case "enabled":
-		manager.state.Enabled = true
-	case "active":
-		manager.state.Active = true
 	case "task":
 		manager.state.Definition.Executable = `C:\custom\node.exe`
 	default:

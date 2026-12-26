@@ -107,7 +107,7 @@ func (a *app) cmdLauncher(args []string) error {
 		if runtime.GOOS == "windows" {
 			return a.launcherWindowsCheck(p, m)
 		}
-		return a.launcherRun(m.Node, "--disable-warning=ExperimentalWarning", m.Entry, "check", "--config", p.Config)
+		return a.launcherRunPinned(launcherPinNode, m.Node, "--disable-warning=ExperimentalWarning", m.Entry, "check", "--config", p.Config)
 	}
 }
 
@@ -179,7 +179,10 @@ func (a *app) launcherSetup(p launcherPaths, o opts) error {
 		}
 		command, err := launcherExecutable(command, a.getenv("PATH"))
 		if err != nil {
-			return usageErr("--acp-command must name an installed executable")
+			if _, missing := err.(*usageError); missing {
+				return usageErr("--acp-command must name an installed executable")
+			}
+			return usageErr("--acp-command: " + err.Error())
 		}
 		if strings.Contains(strings.ToLower(filepath.Base(command)), "codex") {
 			return usageErr("ACP must not use a Codex executable")
@@ -369,7 +372,10 @@ func (a *app) launcherRun(bin string, args ...string) error {
 		}
 		bin = resolved
 	}
-	release, err := launcherPinExecutable(bin)
+	return a.launcherRunPinned(launcherPinExecutable, bin, args...)
+}
+func (a *app) launcherRunPinned(pin func(string) (func(), error), bin string, args ...string) error {
+	release, err := pin(bin)
 	if err != nil {
 		return err
 	}

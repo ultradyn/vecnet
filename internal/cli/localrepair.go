@@ -556,7 +556,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: last.Unasked, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -662,8 +662,9 @@ func (a *app) dropLocalProjects(roots []string) error {
 }
 
 // repairRegisteredProjects returns the projects that are missing apart from the
-// failures. An automatic pass leaves artifacts of a build it may not replace,
-// and their project records, exactly as they are, and describes them in kept.
+// failures, and does not repeat runtimeErr in those. An automatic pass leaves
+// artifacts of a build it may not replace, and their project records, exactly as
+// they are, and describes them in kept.
 func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferred []localRepairDeferred, kept []string, err error) {
 	projects, err := a.localProjects()
 	if err != nil {
@@ -676,6 +677,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	}
 	installed := map[string]string{}
 	reported := map[string]bool{} // hook files whose failure names the command that fixes them
+	down := map[string]error{}    // launchers that this pass has restarted in vain
 	named := map[string]bool{}
 	keep := func(art localArtifact, version string) {
 		if !named[art.Path] {
@@ -686,6 +688,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	}
 	var failures []error
 	var gone []string
+	dropped := false
 	for _, p := range projects {
 		st, e := os.Stat(p.Root)
 		missing := errors.Is(e, os.ErrNotExist)
@@ -721,7 +724,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 			}
 			continue
 		}
-		status, why := "ready", ""
+		status, why, said := "ready", "", ""
 		completed := map[string]localArtifactRepair{}
 		if missing {
 			status = "deferred"
@@ -745,8 +748,21 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker := *a
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
-					done, e := worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					worker.repairNote = func(note string) {
+						said = joinLocalReasons(said, note)
+						if a.repairNote != nil {
+							a.repairNote(note)
+						}
+					}
+					done, e := art, down[art.Path]
+					if e == nil {
+						done, e = worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					}
+					if notUp := (*launcherDownError)(nil); errors.As(e, &notUp) {
+						down[art.Path] = e
+					}
 					if e == errLauncherLeft {
+						dropped = true
 						failures = append(failures, a.dropLocalLauncher(p.Root, art))
 						continue
 					}
@@ -791,7 +807,10 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		}
 		if status == "ready" && runtimeErr != nil && len(p.Artifacts) > 0 {
 			status = "pending"
-			why = "managed runtime upgrade pending: " + runtimeErr.Error()
+			why = runtimePending(runtimeErr)
+		}
+		if status == "ready" {
+			why = said
 		}
 		why, err = a.finishLocalProjectRepair(p.Root, completed, status, why, runtimeErr)
 		if err != nil {
@@ -799,8 +818,18 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		}
 		if missing {
 			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
-		} else if why != "" {
-			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why), a.claimLocalLaunchers(p.Root, completed))
+		} else if why != "" && why != said {
+			// The caller tells the failure of the runtime, once for all projects.
+			if runtimeErr == nil || why != runtimePending(runtimeErr) {
+				failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
+			}
+			failures = append(failures, a.claimLocalLaunchers(p.Root, completed))
+		}
+	}
+	if dropped {
+		// The last project may have gone with it, and then nothing upgrades it.
+		if e := a.unregisteredLocalLaunchers(); e != nil && (runtimeErr == nil || !strings.Contains(runtimeErr.Error(), e.Error())) {
+			failures = append(failures, e)
 		}
 	}
 	// Hook files outside the projects that registered them, such as the user-level
@@ -827,6 +856,8 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, kept, errors.Join(append(failures, a.dropLocalProjects(gone))...)
 }
+
+func runtimePending(err error) string { return "managed runtime upgrade pending: " + err.Error() }
 
 // keptLocalArtifact names an artifact and the build that it belongs to.
 func keptLocalArtifact(art localArtifact) string {
@@ -1008,7 +1039,7 @@ func (a *app) claimLocalLaunchers(root string, completed map[string]localArtifac
 }
 
 func (a *app) cmdLocalRepair(args []string) error {
-	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag})
+	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag, "yes": boolFlag})
 	if err != nil {
 		return err
 	}
@@ -1073,6 +1104,24 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	defer unlock()
 	a = &worker
+	a.launcherEnds = a.launcherEndsSessions(o.has("yes"))
+	var notes []string
+	a.repairNote = func(note string) {
+		if !slices.Contains(notes, note) {
+			notes = append(notes, note)
+		}
+	}
+	var unasked []launcherUnasked
+	a.repairUnasked = func(u launcherUnasked) {
+		unasked = append(unasked, u)
+		// At once, because this repair can end before its own report.
+		last, _ := a.lastLocalRepair()
+		if last.State == "" {
+			last.State = "not_run"
+		}
+		last.Unasked = a.unaskedStill(append(last.Unasked, u))
+		_ = a.writeLocalState("repair-status.json", mustLocalJSON(last))
+	}
 	automatic := o.has("background")
 	if automatic {
 		// An explicit repair, or one by a newer copy, may have run since this
@@ -1152,7 +1201,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	temporary := localTemporary()
 	last, _ := a.lastLocalRepair()
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary, Unasked: a.unaskedStill(append(last.Unasked, unasked...))}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
@@ -1172,6 +1221,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if len(failures) > 0 {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
+	}
+	for _, note := range notes {
+		result.Reason = joinLocalReasons(result.Reason, note)
 	}
 	if automatic && temporary != "" && a.workForInstalledCopy() {
 		result.keepEarlier(last)
@@ -1203,6 +1255,9 @@ func (a *app) printLocalRepair(report localRepairReport) {
 	fmt.Fprintln(a.stdout)
 	for _, d := range report.Deferred {
 		fmt.Fprintf(a.stdout, "deferred: %s: %s\n", d.Root, d.Reason)
+	}
+	for _, u := range report.Unasked {
+		fmt.Fprintln(a.stdout, u.Reason)
 	}
 }
 func mustLocalJSON(v any) []byte { raw, _ := json.Marshal(v); return raw }
@@ -1332,16 +1387,36 @@ func (a *app) unregisteredLocalLaunchers() error {
 		}
 		for _, name := range tasks {
 			if !taskNames[name] {
-				return usageErr("Windows profile launcher task is not registered for verified upgrades; preserve it and run vecnet --net PROFILE launcher install --write with its intended service state")
+				return usageErr("Windows profile launcher task is not registered for verified upgrades; preserve it and run " + a.launcherCommandOf(name) + " with its intended service state")
 			}
 		}
 	}
 	for _, unit := range units {
 		if !registered[unit] {
-			return usageErr("profile launcher installation is not registered for verified upgrades; run vecnet --net PROFILE launcher install --write from the updated CLI, preserving the intended service state; automatic repair has not upgraded it")
+			name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(unit), ".service"), ".task.json")
+			return usageErr("profile launcher installation is not registered for verified upgrades; run " + a.launcherCommandOf(name) + " from the updated CLI, preserving the intended service state; automatic repair has not upgraded it")
 		}
 	}
 	return nil
+}
+
+// launcherCommandOf installs the launcher with this service name again. Only its
+// own record names the profile.
+func (a *app) launcherCommandOf(name string) string {
+	const unknown = "vecnet --net PROFILE launcher install --write"
+	config, err := configPath(a.getenv)
+	if err == nil {
+		config, err = filepath.Abs(config)
+	}
+	if err != nil {
+		return unknown
+	}
+	raw, err := launcherReadPath(filepath.Join(filepath.Dir(config), "launcher", strings.TrimPrefix(name, "vecnet-launcher-"), "managed.json"), true)
+	var meta launcherManaged
+	if err != nil || launcherDecode(raw, &meta) != nil || meta.Profile == "" {
+		return unknown
+	}
+	return launcherInstallCommand(meta, false)
 }
 func (a *app) recordLocalCodexHooks(path string) {
 	err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now())
@@ -1386,6 +1461,9 @@ type localRepairReport struct {
 	// Earlier is the result of the last complete attempt, if this one left
 	// registered work alone. A failure in it is part of State and Reason.
 	Earlier *localSetupResult `json:"earlier,omitempty"`
+	// Unasked are launchers that were restarted although it was not known which
+	// sessions that ends. A user who misses one later finds the reason here.
+	Unasked []launcherUnasked `json:"unasked,omitempty"`
 }
 type localRepairAttempt struct {
 	Version      string    `json:"version"`
@@ -1424,7 +1502,7 @@ func (a *app) finishLocalProjectRepair(root string, completed map[string]localAr
 			}
 			if runtimeErr != nil && len(current.Artifacts) > 0 {
 				status = "pending"
-				why = "managed runtime upgrade pending: " + runtimeErr.Error()
+				why = runtimePending(runtimeErr)
 			}
 		}
 		if status == "ready" {

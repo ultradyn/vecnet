@@ -284,6 +284,24 @@ func TestWindowsSharedTaskDefinitionIsNamed(t *testing.T) {
 		t.Fatalf("the refusal must name %s, the reason and the next step: %v", p, e)
 	}
 }
+func TestWindowsUpgradeRemovesTheStartOfTheOldRelease(t *testing.T) {
+	o, h := windowsFixture(t)
+	ensureWindowsTest(t, o)
+	// As Node writes it: with the owner that Windows gives to the files of the
+	// process, the group Administrators for an elevated one.
+	ack := filepath.Join(root(o.Home), "delivery-active.json")
+	if e := os.WriteFile(ack, []byte("{}"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Logf("as private state: %v", platform.CheckPath(ack, false, true))
+	o.Version = "v2"
+	if r := ensureWindowsTest(t, o); !r.Changed || h.task.State != 4 {
+		t.Fatalf("not upgraded: %+v, task state %d", r, h.task.State)
+	}
+	if _, e := os.Lstat(ack); !errors.Is(e, os.ErrNotExist) {
+		t.Fatalf("the old start is still there: %v", e)
+	}
+}
 func TestWindowsRepairBacksUpAndRestarts(t *testing.T) {
 	o, h := windowsFixture(t)
 	r := ensureWindowsTest(t, o)

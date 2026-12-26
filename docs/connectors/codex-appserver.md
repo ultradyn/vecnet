@@ -286,7 +286,8 @@ First ordinary use after an npm update or direct binary replacement by a newer r
 background maintenance; any other version change needs an explicit `vecnet repair`
 ([which builds maintenance replaces](codex.md#local-inventory-and-maintenance)). Ordinary commands check local version metadata; complete integrity checks run in the background, with another check due after ten minutes of managed use. `vecnet repair --json` explicitly reconciles all
 registered managed artifacts, the managed runtime/private CLI and pending
-enrollments. `vecnet repair --status --json` reads the last maintenance result without changing files. `vecnet projects list --json` shows installation inventory and
+enrollments. It also restarts an outdated launcher, with only a warning when that
+does not say how many sessions it has. `vecnet repair --status --json` reads the last maintenance result without changing files. `vecnet projects list --json` shows installation inventory and
 pending/deferred project work; it is not a live owner-health check. Inspect
 `vecnet --net P codex status` for that. Updates preserve ownership, expiry,
 recovery and custom content; they cannot implicitly move a recipient.

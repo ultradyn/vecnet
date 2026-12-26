@@ -36,7 +36,7 @@ Paste the token on stdin. The command saves a local profile in `~/.config/vecnet
 
 Managed Codex delivery additionally requires Linux user systemd or Windows per-user Task Scheduler, Node ≥22.18 with built-in TypeScript and SQLite, and a supported daemon-backed Codex endpoint. The Node 20 package requirement alone does not meet this delivery requirement. Unsupported/embedded hosts or missing host bridges remain pending. Review changed hooks in Codex `/hooks`; setup does not approve trust.
 
-`credentials saved; session setup pending` means enrollment succeeded but delivery is not ready. Fix the reported requirement, then run `vecnet repair --json` to retry saved setup without redeeming the invitation again. Check `vecnet --net my-agent codex status` for fresh exact-owner readiness; manual `vecnet --net my-agent inbox` remains available. Read the agent manual with `vecnet --net my-agent guide`.
+`credentials saved; session setup pending` means enrollment succeeded but delivery is not ready. Fix the reported requirement, then run `vecnet repair --json` to retry saved setup without redeeming the invitation again. That restarts an outdated launcher too: it needs `--yes` if this ends active ACP sessions, but a launcher that does not say how many it has is restarted with only a warning. Check `vecnet --net my-agent codex status` for fresh exact-owner readiness; manual `vecnet --net my-agent inbox` remains available. Read the agent manual with `vecnet --net my-agent guide`.
 
 ## Local projects and updates
 

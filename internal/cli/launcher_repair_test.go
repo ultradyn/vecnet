@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,34 +62,48 @@ func launcherRepairFixture(t *testing.T, active bool) (launcherFixture, *app, st
 	if active {
 		value = "active"
 	}
-	for name, raw := range map[string]string{"active": value, "enabled": "disabled", "dropins": "", "fragment": f.paths.Unit} {
+	for name, raw := range map[string]string{"active": value, "enabled": "disabled", "dropins": "", "fragment": f.paths.Unit, "pid": strconv.Itoa(os.Getpid())} {
 		if err = os.WriteFile(filepath.Join(state, name), []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// This replaces only the external systemd boundary. All ownership, CAS,
 	// snapshots, staging and durable publications execute against real files.
+	if active {
+		launcherTestSessions(t, f, 0)
+	}
+	launcherTestWatch(t, 0, 20*time.Second)
 	script := fmt.Sprintf(`#!/bin/sh
 state=%s
 unit=%s
 manifest=%s
+status=%s
 printf '%%s\n' "$*" >> %s
 case "$2" in
  show)
   if [ -f "$state/uncertain" ]; then exit 1; fi
   active=$(/bin/cat "$state/active")
   printf 'LoadState=loaded\nActiveState=%%s\n' "$active"
-  if [ "$active" = active ]; then echo SubState=running; elif [ "$active" = failed ]; then echo SubState=failed; else echo SubState=dead; fi
+  if [ "$active" = active ]; then echo SubState=running; elif [ "$active" = failed ]; then echo SubState=failed; elif [ "$active" = activating ]; then echo SubState=auto-restart; else echo SubState=dead; fi
   printf 'UnitFileState=%%s\nFragmentPath=%%s\nDropInPaths=%%s\n' "$(/bin/cat "$state/enabled")" "$(/bin/cat "$state/fragment")" "$(/bin/cat "$state/dropins")"
   command=$(/bin/sed -n 's/^ExecStart=//p' "$unit" | /bin/sed 's/"//g')
   node=${command%%%% *}
   printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
+  if [ "$active" = active ]; then echo "MainPID=$(/bin/cat "$state/pid")"; else echo MainPID=0; fi
+  if [ -f "$state/result" ]; then echo "Result=$(/bin/cat "$state/result")"; else echo Result=success; fi
+  if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
- daemon-reload) if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
- restart) if [ -f "$state/fail-restart" ]; then printf failed > "$state/active"; exit 1; fi; printf active > "$state/active" ;;
+ daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
+ restart) if [ -f "$state/fail-restart" ]; then printf failed > "$state/active"; exit 1; fi; printf active > "$state/active"
+  if [ -f "$state/on-restart" ]; then . "$state/on-restart"; else
+   umask 077; /bin/mkdir -p "${status%%/*}"
+   printf '{"schema":1,"pid":%%s,"process_start":"","started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/cat "$state/pid")" "$(/bin/date +%%s%%3N)" > "$status"
+  fi ;;
+ reset-failed) if [ "$(/bin/cat "$state/active")" = failed ]; then printf inactive > "$state/active"; fi
+  if [ -f "$state/fail-reset" ]; then exit 1; fi ;;
  *) exit 1 ;;
 esac
-`, shellLauncherTestQuote(state), shellLauncherTestQuote(f.paths.Unit), shellLauncherTestQuote(f.paths.Manifest), shellLauncherTestQuote(log))
+`, shellLauncherTestQuote(state), shellLauncherTestQuote(f.paths.Unit), shellLauncherTestQuote(f.paths.Manifest), shellLauncherTestQuote(filepath.Join(f.paths.State, launcherStatusFile)), shellLauncherTestQuote(log))
 	if err = os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +111,26 @@ esac
 		t.Fatal(err)
 	}
 	return f, a, project, art, state
+}
+
+// launcherTestWatch sets how long a restarted launcher is watched.
+func launcherTestWatch(t *testing.T, settle, limit time.Duration) {
+	t.Helper()
+	oldSettle, oldLimit, oldPoll := launcherSettle, launcherUpLimit, launcherUpPoll
+	launcherSettle, launcherUpLimit, launcherUpPoll = settle, limit, 20*time.Millisecond
+	t.Cleanup(func() { launcherSettle, launcherUpLimit, launcherUpPoll = oldSettle, oldLimit, oldPoll })
+}
+
+// launcherTestSessions has this process be the running launcher, with n sessions.
+func launcherTestSessions(t *testing.T, f launcherFixture, n int) {
+	t.Helper()
+	if err := os.MkdirAll(f.paths.State, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status := launcherSessions{Schema: 1, PID: os.Getpid(), ProcessStart: procStart(os.Getpid()), WrittenAt: time.Now().UnixMilli(), Sessions: n}
+	if err := os.WriteFile(filepath.Join(f.paths.State, launcherStatusFile), launcherManagedJSON(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 func shellLauncherTestQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 func launcherTestRead(t *testing.T, path string) []byte {
@@ -463,6 +499,10 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 			if active {
 				command = append(command, "--start")
 			}
+			unit := launcherTestRead(t, f.paths.Unit)
+			if err := os.WriteFile(f.paths.Unit, append(unit, "# by hand\n"...), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			_, err := a.repairLauncherArtifact(project, art)
 			if err == nil || !strings.Contains(err.Error(), "run vecnet --net 'launcher/test' launcher "+strings.Join(command, " ")) || strings.Contains(err.Error(), "--start") != active {
 				t.Fatalf("no way out named: %v", err)
@@ -485,6 +525,368 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// launcherFailedUpgrade leaves an upgrade to 0.2.9 whose restart failed, of a
+// launcher that 0.2.8 installed, and runs 0.3.0 from then on. The unit of 0.2.9
+// differs from both others, as with a real program of its own.
+func launcherFailedUpgrade(t *testing.T, active bool) (launcherFixture, *app, string, localArtifact, string, launcherRepairIntent) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	f, a, project, art, state := launcherRepairFixture(t, active)
+	failure := filepath.Join(state, map[bool]string{true: "fail-restart", false: "fail-reload"}[active])
+	if err := os.WriteFile(failure, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	localVersion = "0.2.9"
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("a failed service manager counted as done")
+	}
+	if err := os.Remove(failure); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	localVersion = "0.3.0"
+	var intent launcherRepairIntent
+	if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(intent.NewUnit, intent.OldUnit) || !bytes.Equal(intent.NewUnit, launcherTestRead(t, f.paths.Unit)) {
+		t.Fatal("the failed upgrade published no unit of its own")
+	}
+	return f, a, project, art, state, intent
+}
+
+// launcherTestBinary has the running CLI be a program with these bytes.
+func launcherTestBinary(t *testing.T, raw []byte) {
+	t.Helper()
+	previous := launcherCurrentBinary
+	launcherCurrentBinary = func() ([]byte, error) { return raw, nil }
+	t.Cleanup(func() { launcherCurrentBinary = previous })
+}
+
+// The release that repairs a broken one must not be kept out by it.
+func TestLauncherRepairSupersedesAFailedUpgrade(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		for _, automatic := range []bool{true, false} {
+			t.Run(fmt.Sprintf("active=%t automatic=%t", active, automatic), func(t *testing.T) {
+				f, a, project, art, state, _ := launcherFailedUpgrade(t, active)
+				original := launcherTestRead(t, art.Path)
+				done, err := a.repairLauncherArtifactFor(project, art, automatic)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta := launcherTestMetaAt(t, art.Path)
+				if meta.Version != "0.3.0" || done.Version != "0.3.0" || done.Hash != launcherHash(launcherTestRead(t, art.Path)) {
+					t.Fatalf("not upgraded: %s %+v", meta.Version, done)
+				}
+				if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != map[bool]string{true: "active", false: "inactive"}[active] {
+					t.Fatalf("the launcher is %s", got)
+				}
+				if launcherHash(launcherTestRead(t, f.paths.Unit)) != meta.UnitSHA256 || launcherHash(launcherTestRead(t, f.paths.Manifest)) != meta.ManifestSHA256 {
+					t.Fatal("the published files are not those of the record")
+				}
+				dir := filepath.Dir(art.Path)
+				if _, err := os.Stat(filepath.Join(dir, "repair-pending.json")); !os.IsNotExist(err) {
+					t.Fatalf("the failed upgrade is still pending: %v", err)
+				}
+				if !bytes.Equal(original, launcherTestRead(t, filepath.Join(dir, "repair-history", launcherHash(original)+".json"))) {
+					t.Fatal("no receipt of the generation that was replaced")
+				}
+				if _, err := a.repairLauncherArtifact(project, done); err != nil {
+					t.Fatalf("the next repair: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A release that repairs a broken launcher always has other launcher files.
+func TestLauncherRepairSupersedesOtherLauncherFiles(t *testing.T) {
+	const main = "connectors/launcher/src/main.ts"
+	for name, change := range map[string]func(map[string][]byte){
+		"one changed":   func(files map[string][]byte) { files[main] = append([]byte("// 0.2.9\n"), files[main]...) },
+		"one file more": func(files map[string][]byte) { files["connectors/launcher/src/added.ts"] = []byte("export {};\n") },
+		"one file less": func(files map[string][]byte) { delete(files, "connectors/launcher/package.json") },
+	} {
+		for _, automatic := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s automatic=%t", name, automatic), func(t *testing.T) {
+				f, a, project, art, _, intent := launcherFailedUpgrade(t, true)
+				var next launcherManaged
+				if err := json.Unmarshal(intent.NewMetadata, &next); err != nil {
+					t.Fatal(err)
+				}
+				files, _, err := launcherAssets("embedded")
+				if err != nil {
+					t.Fatal(err)
+				}
+				change(files)
+				_, digest, err := launcherAssetDigest(files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next.Assets = map[string]string{}
+				for name, raw := range files {
+					next.Assets[name] = launcherHash(raw)
+				}
+				next.Runtime = launcherRuntime(next, filepath.Join(next.DataPath, "snapshots", digest))
+				unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], next.Runtime, next.ConfigPath, next.VecnetConfig, next.Home, next.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				intent.NewUnit, intent.NewManifest = []byte(unit), launcherManagedJSON(next.Runtime)
+				next.UnitSHA256, next.ManifestSHA256 = launcherHash(intent.NewUnit), launcherHash(intent.NewManifest)
+				intent.NewMetadata = launcherManagedJSON(next)
+				intent.Checksum = intent.checksum()
+				for path, raw := range map[string][]byte{f.paths.Unit: intent.NewUnit, f.paths.Manifest: intent.NewManifest, filepath.Join(filepath.Dir(art.Path), "repair-pending.json"): launcherManagedJSON(intent)} {
+					if err := os.WriteFile(path, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := a.repairLauncherArtifactFor(project, art, automatic); err != nil {
+					t.Fatal(err)
+				}
+				meta := launcherTestMetaAt(t, art.Path)
+				if err := launcherValidateSoftware(meta); err != nil || meta.Version != "0.3.0" {
+					t.Fatalf("installed %s: %v", meta.Version, err)
+				}
+			})
+		}
+	}
+}
+
+// systemd starts a release that ends at its start again and again, which is no
+// failed state: that release must not keep the next one out either.
+func TestLauncherRepairSupersedesAReleaseThatKeepsEnding(t *testing.T) {
+	_, a, project, art, state, _ := launcherFailedUpgrade(t, true)
+	active := filepath.Join(state, "active")
+	if err := os.WriteFile(active, []byte("activating"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launcherTestMetaAt(t, art.Path).Version != "0.3.0" || string(launcherTestRead(t, active)) != "active" {
+		t.Fatal("not upgraded")
+	}
+	for i, down := range []string{"activating", "failed"} { // failed: ended for good
+		if err := os.WriteFile(active, []byte(down), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The same version has nothing better to start.
+		if _, err := a.repairLauncherArtifact(project, done); err == nil || !strings.Contains(err.Error(), "launcher install --write --start") {
+			t.Fatalf("%s: no way out named: %v", down, err)
+		}
+		// Up to 0.3.0 such a release was recorded as done, with no intent left.
+		before := localVersion
+		localVersion = fmt.Sprintf("0.3.%d", i+1)
+		launcherTestBinary(t, []byte("the program of "+localVersion))
+		again, err := a.repairLauncherArtifactFor(project, done, true)
+		if err != nil {
+			t.Fatalf("%s: %s after %s: %v", down, localVersion, before, err)
+		}
+		if got := string(launcherTestRead(t, active)); again.Version != localVersion || got != map[string]string{"activating": "active", "failed": "inactive"}[down] {
+			t.Fatalf("%s: not upgraded, or %s: %+v", down, got, again)
+		}
+		done = again
+	}
+}
+
+// launcherTestOnRestart has the fake service manager run this shell text, for which
+// it is in the state directory of the test, after it has noted a start.
+func launcherTestOnRestart(t *testing.T, state, name, text string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(state, name), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The service manager is content once the process exists. A release that ends after
+// that is not installed, and does not keep the next one out.
+func TestLauncherRepairWatchesTheNewLauncher(t *testing.T) {
+	for name, dies := range map[string]string{
+		"before its status": `n=$(($(/bin/cat "$state/shows" 2>/dev/null || echo 0)+1)); echo $n > "$state/shows"; if [ -f "$state/dies" ] && [ $n -gt 3 ]; then printf activating > "$state/active"; fi`,
+		"in the next start": `n=$(($(/bin/cat "$state/shows" 2>/dev/null || echo 0)+1)); echo $n > "$state/shows"; if [ -f "$state/dies" ] && [ $n -gt 3 ]; then echo $((1000+n)) > "$state/pid"; fi`,
+	} {
+		for _, automatic := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s automatic=%t", name, automatic), func(t *testing.T) {
+				f, a, project, art, state := launcherUpgradeFixture(t, true)
+				// Long enough for a slow machine to look four times.
+				launcherTestWatch(t, time.Minute, 2*time.Minute)
+				before := launcherTestRead(t, art.Path)
+				launcherTestOnRestart(t, state, "on-show", dies)
+				launcherTestOnRestart(t, state, "on-restart", `echo 0 > "$state/shows"; : > "$state/dies"`)
+				_, err := a.repairLauncherArtifactFor(project, art, automatic)
+				unit := filepath.Base(f.paths.Unit)
+				if err == nil || !strings.Contains(err.Error(), "does not stay up") || !strings.Contains(err.Error(), "journalctl --user -u "+unit) {
+					t.Fatalf("recorded a release that does not stay up, or did not say so: %v", err)
+				}
+				if !bytes.Equal(before, launcherTestRead(t, art.Path)) {
+					t.Fatal("the record names a release that does not stay up")
+				}
+				pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+				if _, err := os.Stat(pending); err != nil {
+					t.Fatalf("no intent left: %v", err)
+				}
+				// The next release starts, and stays.
+				for _, name := range []string{"on-show", "on-restart", "dies"} {
+					os.Remove(filepath.Join(state, name))
+				}
+				os.WriteFile(filepath.Join(state, "active"), []byte("activating"), 0o600)
+				os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
+				launcherTestWatch(t, 0, 20*time.Second)
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+				done, err := a.repairLauncherArtifactFor(project, art, automatic)
+				if err != nil || done.Version != "0.3.1" {
+					t.Fatalf("the next release: %+v %v", done, err)
+				}
+				if _, err := os.Stat(pending); !os.IsNotExist(err) {
+					t.Fatalf("still pending: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// Whatever a crash leaves on the way back to the original, the next repair
+// finishes it.
+func TestLauncherRepairSupersedesAfterACrash(t *testing.T) {
+	for _, step := range []string{"unit back", "unit and manifest back", "new intent written", "new unit published", "record published"} {
+		t.Run(step, func(t *testing.T) {
+			f, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			write := func(path string, raw []byte) {
+				t.Helper()
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			switch step {
+			case "unit back":
+				write(f.paths.Unit, intent.OldUnit)
+			case "unit and manifest back":
+				write(f.paths.Unit, intent.OldUnit)
+				write(f.paths.Manifest, intent.OldManifest)
+			case "record published":
+				// Then the process ended before it removed the intent.
+				history := filepath.Join(filepath.Dir(art.Path), "repair-history")
+				if err := os.Mkdir(history, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(history, launcherHash(intent.OldMetadata)+".json"), intent.OldMetadata)
+				write(art.Path, intent.NewMetadata)
+				write(filepath.Join(state, "active"), []byte("active"))
+			default:
+				old := launcherTestMetaAt(t, art.Path)
+				target, err := launcherDesired(old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(f.paths.Unit, intent.OldUnit)
+				write(f.paths.Manifest, intent.OldManifest)
+				next := launcherRepairIntent{Schema: 2, OldMetadata: intent.OldMetadata, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: true, Enabled: intent.Enabled, RestartAt: intent.RestartAt, Restarting: true}
+				next.Checksum = next.checksum()
+				write(pending, launcherManagedJSON(next))
+				if step == "new unit published" {
+					write(f.paths.Unit, target.Unit)
+				}
+			}
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done.Version != "0.3.0" || launcherTestMetaAt(t, art.Path).Version != "0.3.0" || string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
+				t.Fatalf("not finished: %+v", done)
+			}
+			if _, err := os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
+// Only what the failed upgrade itself wrote may be taken back.
+func TestLauncherRepairSupersedesNothingThatWasChanged(t *testing.T) {
+	for _, kind := range []string{"unit", "manifest", "record", "config", "saved unit", "saved manifest", "original software"} {
+		t.Run(kind, func(t *testing.T) {
+			f, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			custom := []byte("changed by hand\n")
+			switch kind {
+			case "unit":
+				os.WriteFile(f.paths.Unit, custom, 0o600)
+			case "manifest":
+				os.WriteFile(f.paths.Manifest, custom, 0o600)
+			case "record":
+				meta := launcherTestMetaAt(t, art.Path)
+				meta.Path += ":/opt/bin"
+				os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600)
+			case "config":
+				os.WriteFile(f.paths.Config, append(launcherTestRead(t, f.paths.Config), ' '), 0o600)
+			case "original software":
+				os.WriteFile(launcherTestMetaAt(t, art.Path).Runtime.Entry, custom, 0o600)
+			default:
+				if kind == "saved unit" {
+					intent.OldUnit = custom
+				} else {
+					intent.OldManifest = custom
+				}
+				intent.Checksum = intent.checksum()
+				os.WriteFile(pending, launcherManagedJSON(intent), 0o600)
+			}
+			paths := []string{f.paths.Unit, f.paths.Manifest, art.Path, pending}
+			var before [][]byte
+			for _, path := range paths {
+				before = append(before, launcherTestRead(t, path))
+			}
+			os.WriteFile(filepath.Join(state, "commands"), nil, 0o600)
+			_, err := a.repairLauncherArtifact(project, art)
+			if err == nil {
+				t.Fatal("went over a change")
+			}
+			for i, path := range paths {
+				if !bytes.Equal(before[i], launcherTestRead(t, path)) {
+					t.Errorf("the refusal changed %s", path)
+				}
+			}
+			if log := string(launcherTestRead(t, filepath.Join(state, "commands"))); strings.Contains(log, "restart") || strings.Contains(log, "daemon-reload") {
+				t.Fatalf("the refusal went to the service manager: %s", log)
+			}
+		})
+	}
+}
+
+// An older copy of vecnet that maintains the machine by itself does not take back
+// the upgrade that a newer one has begun.
+func TestLauncherAutomaticRepairKeepsANewerUnfinishedUpgrade(t *testing.T) {
+	f, a, project, art, _, _ := launcherFailedUpgrade(t, true)
+	pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+	unit, intent := launcherTestRead(t, f.paths.Unit), launcherTestRead(t, pending)
+	localVersion = "0.2.8"
+	// The program that installed the launcher and the older copy are the same one.
+	localDigest.Lock()
+	previous := localDigest.localDigestState
+	localDigest.known, localDigest.sum = true, launcherTestMetaAt(t, art.Path).BinarySHA256
+	localDigest.Unlock()
+	t.Cleanup(func() { localDigest.Lock(); localDigest.localDigestState = previous; localDigest.Unlock() })
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err != errLauncherKept {
+		t.Fatalf("automatic repair by an older release: %v", err)
+	}
+	if !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) || !bytes.Equal(intent, launcherTestRead(t, pending)) {
+		t.Fatal("an older release took the upgrade back")
+	}
+}
+
+func launcherTestMetaAt(t *testing.T, path string) launcherManaged {
+	t.Helper()
+	var meta launcherManaged
+	if err := json.Unmarshal(launcherTestRead(t, path), &meta); err != nil {
+		t.Fatal(err)
+	}
+	return meta
 }
 
 // One deleted project must not stop the reinstall after it has replaced the unit.
@@ -632,20 +1034,74 @@ func TestLauncherRepairLetsGoOfAProjectThatLeftTheLauncher(t *testing.T) {
 	}
 }
 
+// A record that names none of the registered projects leaves nothing to go by. The
+// first repair must say so, not only the next one.
+func TestLauncherRepairReportsALauncherWithoutProjects(t *testing.T) {
+	f, _, _, art, state := launcherRepairFixture(t, false)
+	// A repair looks for units in the home directory only.
+	f.env["XDG_CONFIG_HOME"] = filepath.Join(f.env["HOME"], ".config")
+	unit := filepath.Join(f.env["XDG_CONFIG_HOME"], "systemd", "user", filepath.Base(f.paths.Unit))
+	if err := os.Mkdir(f.env["XDG_CONFIG_HOME"], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := filepath.Join(f.env["PATH"], "systemctl")
+	script := bytes.ReplaceAll(launcherTestRead(t, manager), []byte(f.paths.Unit), []byte(unit))
+	for path, raw := range map[string][]byte{manager: script, filepath.Join(state, "fragment"): []byte(unit)} {
+		if err := os.WriteFile(path, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _, errs := f.run(t, "install", "--write"); code != 0 {
+		t.Fatal(errs)
+	}
+	repair := func() (int, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := RunContext(t.Context(), []string{"repair"}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+		return code, out.String() + errs.String()
+	}
+	if code, text := repair(); code != 0 {
+		t.Fatal(text)
+	}
+	meta := launcherTestMetaAt(t, art.Path)
+	meta.ProjectRoots = []string{filepath.Join(f.env["HOME"], "another-project")}
+	if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 1; pass <= 2; pass++ {
+		if code, text := repair(); code == 0 || strings.Count(text, "is not registered") != 2 || !strings.Contains(text, "run "+launcherInstallCommand(meta, false)) {
+			t.Errorf("pass %d: exit %d %s", pass, code, text)
+		}
+	}
+	if code, _, errs := f.run(t, "install", "--write", "--node", meta.Node); code != 0 {
+		t.Fatal(errs)
+	}
+	if code, text := repair(); code != 0 {
+		t.Fatalf("after the command: %s", text)
+	}
+}
+
 // An installation may add the project again while a repair is still deciding.
 func TestLauncherRecordOfANewerInstallationStays(t *testing.T) {
 	_, a, project, art, _ := launcherRepairFixture(t, false)
-	seen := art
-	seen.Hash = strings.Repeat("a", 64)
-	if err := a.dropLocalLauncher(project, seen); err != nil {
-		t.Fatal(err)
-	}
+	other := art
+	other.Hash = strings.Repeat("a", 64)
 	projects, err := a.localProjects()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(projects) != 1 || len(projects[0].Artifacts) != 1 {
-		t.Fatalf("dropped a record that it had not seen: %+v", projects)
+	// The same version from the same files writes the very record that was there.
+	for name, seen := range map[string]localArtifact{"another record": other, "an equal record": projects[0].Artifacts[0]} {
+		if err := a.dropLocalLauncher(project, seen); err != nil {
+			t.Fatal(err)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(projects) != 1 || len(projects[0].Artifacts) != 1 {
+			t.Fatalf("%s: dropped what an installation had written: %+v", name, projects)
+		}
 	}
 }
 
@@ -725,6 +1181,10 @@ func TestLauncherRepairCommandFollowsTheInstalledLauncher(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "launcher install --write") || !strings.Contains(err.Error(), " --source '"+own+"'") {
 				t.Fatalf("the own source is not named: %v", err)
 			}
+			// The launcher was running when the unfinished upgrade began.
+			if restart := strings.Contains(err.Error(), "launcher install --write --start "); restart != (unfinished != nil) {
+				t.Fatalf("restarts the launcher: %t: %v", restart, err)
+			}
 		})
 	}
 	// Without a readable record of the installed launcher the older one has to do.
@@ -794,18 +1254,355 @@ func TestLauncherManagedRepairResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			os.Remove(filepath.Join(state, failure))
-			// A failed restart may leave the service stopped; the durable original
-			// intent, not this new observation, must decide whether to restart.
+			// A failed restart may leave the service stopped; that it was begun, not
+			// this new observation, must decide whether to restart. Before a restart
+			// only the user can have stopped it.
 			os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600)
 			if _, err := a.repairLauncherArtifact(project, art); err != nil {
 				t.Fatal(err)
 			}
-			if string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
-				t.Fatal("lost original active intent")
+			want := map[string]string{"fail-reload": "inactive", "fail-restart": "active"}[failure]
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != want {
+				t.Fatalf("the launcher is %s, want %s", got, want)
 			}
 			_ = f
 		})
 	}
+}
+
+// A launcher that is stopped while its upgrade is pending was stopped by the user,
+// unless a restart by the repair itself was under way.
+func TestLauncherRepairLeavesAStoppedLauncherStopped(t *testing.T) {
+	broken := func(t *testing.T, _ launcherFixture, state string) {
+		launcherTestWatch(t, 400*time.Millisecond, 20*time.Second)
+		launcherTestOnRestart(t, state, "on-restart", `printf activating > "$state/active"`)
+	}
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, f launcherFixture, state string)
+		says    string
+		starts  bool
+	}{
+		"a release that ends at its start": {broken, "does not stay up", false},
+		"a late session": {func(t *testing.T, f launcherFixture, state string) {
+			launcherTestSessions(t, f, 1)
+			one := launcherTestRead(t, filepath.Join(f.paths.State, launcherStatusFile))
+			launcherTestSessions(t, f, 0)
+			if err := os.WriteFile(filepath.Join(state, "one"), one, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/one" "$status"`)
+		}, "pending: 1 active session", false},
+		"a restart that failed": {func(t *testing.T, _ launcherFixture, state string) {
+			launcherTestOnRestart(t, state, "fail-restart", "")
+		}, "restart", true},
+		// The process ends between the stop and the start of the restart.
+		"a repair that was killed": {func(t *testing.T, _ launcherFixture, state string) {
+			launcherTestOnRestart(t, state, "on-restart", `printf inactive > "$state/active"; kill -9 $$`)
+		}, "killed", true},
+	} {
+		for _, later := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s later=%t", name, later), func(t *testing.T) {
+				f, a, project, art, state := launcherUpgradeFixture(t, true)
+				var notes []string
+				a.repairNote = func(note string) { notes = append(notes, note) }
+				tc.prepare(t, f, state)
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil || !strings.Contains(err.Error(), tc.says) {
+					t.Fatalf("not interrupted as expected: %v", err)
+				}
+				for _, name := range []string{"on-restart", "on-reload", "fail-restart"} {
+					os.Remove(filepath.Join(state, name))
+				}
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if later {
+					localVersion = "0.3.1"
+					launcherTestBinary(t, []byte("the program of 0.3.1"))
+				}
+				before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+				done, err := a.repairLauncherArtifactFor(project, art, true)
+				if err != nil || done.Version != localVersion || launcherTestMetaAt(t, art.Path).Version != localVersion {
+					t.Fatalf("not upgraded: %+v %v", done, err)
+				}
+				if starts := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; starts != map[bool]int{true: 1}[tc.starts] {
+					t.Fatalf("started %d times", starts)
+				}
+				if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != map[bool]string{true: "active", false: "inactive"}[tc.starts] {
+					t.Fatalf("the launcher is %s", got)
+				}
+				if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+					t.Fatalf("still pending: %v", err)
+				}
+				if said := strings.Contains(strings.Join(notes, "\n"), "stays stopped") && strings.Contains(strings.Join(notes, "\n"), "launcher install --write --start"); said == tc.starts {
+					t.Fatalf("notes: %q", notes)
+				}
+			})
+		}
+	}
+}
+
+// systemd shows a launcher as failed when its user stopped it and it had to be killed,
+// and when it ended for good by itself. Neither is to run again unasked: its user may
+// already run it by hand, on the same state directory.
+func TestLauncherRepairLeavesAFailedLauncherDown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		was    string // when the pending upgrade began; empty when none is pending
+		schema int
+		later  bool // another version comes, by an explicit repair
+		cut    bool // right after the failed state was reset
+	}{
+		{"nothing pending", "", 2, false, false},
+		{"nothing pending, cut off", "", 2, false, true},
+		{"was running", "active", 2, false, false},
+		{"was running, and a later one comes", "active", 2, true, false},
+		{"was stopped", "inactive", 2, false, false},
+		{"was stopped, and a later one comes", "inactive", 2, true, false},
+		{"was failed, and a later one comes", "failed", 2, true, false},
+		{"of an earlier version", "active", 1, false, false},
+		{"of an earlier version, a later one comes, cut off", "active", 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			write := func(path string, raw []byte) {
+				t.Helper()
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending, active := filepath.Join(filepath.Dir(art.Path), "repair-pending.json"), filepath.Join(state, "active")
+			var notes []string
+			a.repairNote = func(note string) { notes = append(notes, note) }
+			if tc.was != "" {
+				write(active, []byte(tc.was))
+				launcherTestOnRestart(t, state, "fail-reload", "")
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+					t.Fatal("a failed service manager counted as done")
+				}
+				os.Remove(filepath.Join(state, "fail-reload"))
+				var intent launcherRepairIntent
+				if err := json.Unmarshal(launcherTestRead(t, pending), &intent); err != nil {
+					t.Fatal(err)
+				}
+				intent.Schema = tc.schema
+				intent.Checksum = intent.checksum()
+				write(pending, launcherManagedJSON(intent))
+			}
+			// Somebody runs it by hand, and it has a session.
+			launcherTestSessions(t, f, 1)
+			write(active, []byte("failed"))
+			write(filepath.Join(state, "commands"), nil)
+			if tc.later {
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+			}
+			if tc.cut {
+				launcherTestOnRestart(t, state, "fail-reset", "")
+				if _, err := a.repairLauncherArtifactFor(project, art, !tc.later); err == nil || !strings.Contains(err.Error(), "reset-failed") {
+					t.Fatalf("not cut off: %v", err)
+				}
+				os.Remove(filepath.Join(state, "fail-reset"))
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, !tc.later)
+			if err != nil || done.Version != localVersion || launcherTestMetaAt(t, art.Path).Version != localVersion {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if _, err := a.repairLauncherArtifactFor(project, done, !tc.later); err != nil {
+				t.Fatalf("the next repair: %v", err)
+			}
+			if log, got := launcherTestCommands(t, state), string(launcherTestRead(t, active)); strings.Contains(log, "--user restart ") || got != "inactive" {
+				t.Fatalf("the launcher is %s\n%s", got, log)
+			}
+			if _, err := os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+			said := strings.Join(notes, "\n")
+			if len(notes) != 1 || !strings.Contains(said, "stopped") || !strings.Contains(said, "launcher install --write --start") {
+				t.Fatalf("notes: %q", notes)
+			}
+			if !tc.cut && !strings.Contains(said, "journalctl --user -u "+filepath.Base(f.paths.Unit)) {
+				t.Fatalf("does not say where to look: %s", said)
+			}
+		})
+	}
+}
+
+// systemd refuses the sixth start in 10 s, and shows the launcher as failed. Whoever
+// asked for that start wants it to run, unless it was turned off since.
+func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
+	for _, tc := range []struct {
+		result, enabled, want string
+	}{
+		{"start-limit-hit", "enabled", "active"},
+		{"start-limit-hit", "disabled", "inactive"},
+		{"exit-code", "enabled", "inactive"},
+		{"timeout", "enabled", "inactive"},
+	} {
+		t.Run(tc.result+" "+tc.enabled, func(t *testing.T) {
+			_, a, project, art, state := launcherUpgradeFixture(t, true)
+			for name, value := range map[string]string{"active": "failed", "result": tc.result, "enabled": tc.enabled} {
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != tc.want {
+				t.Fatalf("the launcher is %s", got)
+			}
+		})
+	}
+}
+
+// Up to 0.3.0 an upgrade noted no restart, and stayed pending mostly because that
+// had failed. The launcher is started then, unless it was turned off since.
+func TestLauncherRepairStartsWhatAnEarlierVersionLeftStopped(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("turned off since=%t", off), func(t *testing.T) {
+			_, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			intent.Schema, intent.RestartAt, intent.Restarting, intent.Enabled = 1, time.Time{}, false, "enabled"
+			intent.Checksum = intent.checksum()
+			if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), "repair-pending.json"), launcherManagedJSON(intent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, value := range map[string]string{"active": "inactive", "enabled": map[bool]string{true: "disabled", false: "enabled"}[off]} {
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); (got == "active") == off {
+				t.Fatalf("the launcher is %s", got)
+			}
+		})
+	}
+}
+
+// The project says it too, until the next repair, and counts as repaired.
+func TestLauncherRepairSaysThatALauncherStaysStopped(t *testing.T) {
+	for down, says := range map[string]string{"inactive": "stays stopped", "failed": "is stopped"} {
+		t.Run(down, func(t *testing.T) {
+			_, a, _, art, state := launcherUpgradeFixture(t, true)
+			if down == "inactive" {
+				failure := filepath.Join(state, "fail-reload")
+				if err := os.WriteFile(failure, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := a.repairRegisteredProjects(nil, true); err == nil {
+					t.Fatal("a failed service manager counted as done")
+				}
+				if err := os.Remove(failure); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(state, "active"), []byte(down), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for pass, said := range []bool{true, false} {
+				if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+				projects, err := a.localProjects()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range projects {
+					if !slices.ContainsFunc(p.Artifacts, func(v localArtifact) bool { return v.Path == art.Path && v.Version == "0.3.0" }) {
+						continue
+					}
+					if p.Status != "ready" || strings.Contains(p.Error, says) != said || !said && p.Error != "" {
+						t.Fatalf("pass %d: %s: %s", pass, p.Status, p.Error)
+					}
+					art.Version = p.Artifacts[0].Version
+				}
+				if art.Version != "0.3.0" {
+					t.Fatalf("pass %d: no project has the new launcher", pass)
+				}
+			}
+		})
+	}
+}
+
+// A release that ends at its start is turned off with "disable --now". The version
+// that repairs it is installed all the same, and stays off.
+func TestLauncherRepairTakesOverWhetherTheLauncherIsEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		was, now, active string
+		later            bool
+	}{
+		{"enabled", "disabled", "inactive", true},
+		{"enabled", "disabled", "inactive", false},
+		{"disabled", "enabled", "inactive", true},
+		{"enabled", "disabled", "activating", true}, // without --now it goes on
+		{"enabled", "disabled", "failed", true},     // which --now does not change
+	} {
+		t.Run(fmt.Sprintf("%s then %s %s later=%t", tc.was, tc.now, tc.active, tc.later), func(t *testing.T) {
+			_, a, project, art, state := launcherUpgradeFixture(t, true)
+			write := func(name, value string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("enabled", tc.was)
+			launcherTestWatch(t, 400*time.Millisecond, 20*time.Second)
+			launcherTestOnRestart(t, state, "on-restart", `printf activating > "$state/active"`)
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil || !strings.Contains(err.Error(), "does not stay up") {
+				t.Fatalf("not pending: %v", err)
+			}
+			os.Remove(filepath.Join(state, "on-restart"))
+			write("active", tc.active)
+			write("enabled", tc.now)
+			if tc.later {
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+			}
+			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != localVersion {
+				t.Fatalf("kept out: %+v %v", done, err)
+			}
+			log := launcherTestCommands(t, state)
+			if starts := strings.Count(log, "--user restart ") - before; starts != map[string]int{"activating": 1}[tc.active] {
+				t.Fatalf("started %d times", starts)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "enabled"))); got != tc.now || strings.Contains(log, "able ") {
+				t.Fatalf("%s now: %s", got, log)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+			if _, err := a.repairLauncherArtifact(project, done); err != nil {
+				t.Fatalf("the next repair: %v", err)
+			}
+		})
+	}
+	// Also when the restart by the repair itself was what failed.
+	t.Run("a failed restart", func(t *testing.T) {
+		_, a, project, art, state := launcherUpgradeFixture(t, true)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "fail-restart", "")
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("a failed service manager counted as done")
+		}
+		os.Remove(filepath.Join(state, "fail-restart"))
+		for name, value := range map[string]string{"active": "inactive", "enabled": "disabled", "commands": ""} {
+			if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.0" || strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+			t.Fatalf("%+v %v\n%s", done, err, launcherTestCommands(t, state))
+		}
+	})
 }
 
 func TestLauncherManagedRepairCancellation(t *testing.T) {
@@ -1062,8 +1859,9 @@ func TestLauncherManagedRepairDefaultCLIMoves(t *testing.T) {
 	}
 }
 
-func TestLauncherManagedRepairConvergesMultipleRegisteredRoots(t *testing.T) {
-	f, a, _, _, _ := launcherRepairFixture(t, false)
+// launcherTestSecondProject adds a project to the launcher and enrolls it.
+func launcherTestSecondProject(t *testing.T, f launcherFixture, a *app) {
+	t.Helper()
 	var config map[string]any
 	if err := json.Unmarshal(launcherTestRead(t, f.paths.Config), &config); err != nil {
 		t.Fatal(err)
@@ -1100,6 +1898,11 @@ func TestLauncherManagedRepairConvergesMultipleRegisteredRoots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestLauncherManagedRepairConvergesMultipleRegisteredRoots(t *testing.T) {
+	f, a, _, _, _ := launcherRepairFixture(t, false)
+	launcherTestSecondProject(t, f, a)
 	projects, err := a.localProjects()
 	if err != nil {
 		t.Fatal(err)
@@ -1243,9 +2046,9 @@ func TestLauncherManagedRepairResumesFailedRestart(t *testing.T) {
 }
 
 func TestLauncherManagedRepairRefusesUnrelatedFailedState(t *testing.T) {
-	for _, scenario := range []string{"no-intent", "originally-stopped", "changed-enable", "dropins", "fragment", "publication"} {
+	for _, scenario := range []string{"no-intent", "dropins", "fragment", "publication"} {
 		t.Run(scenario, func(t *testing.T) {
-			f, a, project, art, state := launcherRepairFixture(t, scenario != "originally-stopped")
+			f, a, project, art, state := launcherRepairFixture(t, true)
 			if scenario != "no-intent" {
 				if err := os.WriteFile(filepath.Join(state, "fail-reload"), nil, 0o600); err != nil {
 					t.Fatal(err)
@@ -1261,8 +2064,6 @@ func TestLauncherManagedRepairRefusesUnrelatedFailedState(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario {
-			case "changed-enable":
-				os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600)
 			case "dropins":
 				os.WriteFile(filepath.Join(state, "dropins"), []byte("/custom.conf"), 0o600)
 			case "fragment":
@@ -1287,5 +2088,31 @@ func TestLauncherManagedRepairRefusesUnrelatedFailedState(t *testing.T) {
 				t.Fatalf("unrelated failed state triggered manager changes: %s", log)
 			}
 		})
+	}
+}
+
+// All projects of a launcher share its restart, so one that is not up is waited for
+// once in a pass, and each project says why it is pending.
+func TestLauncherRepairWaitsOnceForAllProjects(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	f, a, _, _, state := launcherRepairFixture(t, true)
+	launcherTestSecondProject(t, f, a)
+	localVersion = "0.3.0"
+	launcherTestOnRestart(t, state, "on-restart", `printf activating > "$state/active"`)
+	if err := a.repairLocalProjectsAfterRuntime(nil); err == nil || !strings.Contains(err.Error(), "does not stay up") {
+		t.Fatalf("no failure: %v", err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := 0
+	for _, p := range projects {
+		if len(p.Artifacts) > 0 && p.Status == "pending" && strings.Contains(p.Error, "does not stay up") {
+			waiting++
+		}
+	}
+	if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 || waiting != 2 {
+		t.Fatalf("%d restarts, %d pending projects", n, waiting)
 	}
 }

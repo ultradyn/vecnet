@@ -32,6 +32,7 @@ import type { PresenceSnapshot } from './presence.ts';
 import { reattachAll, retryPending } from './reattach.ts';
 import type { ReattachOutcome } from './reattach.ts';
 import { redactingLog } from './redact.ts';
+import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
 import { createLane } from './session.ts';
@@ -289,7 +290,23 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       void tracked.finally(() => background.delete(tracked));
     }
     let presence: ReturnType<typeof createPresence> | undefined;
-    const changed = () => { if (!dead) presence?.changed(); };
+    /** Whether a session of this backend ends with the launcher. Not known before its first answer. */
+    const endsWithLauncher = (id: string) => { const caps = info.get(id)?.caps; return !!caps && caps !== noCaps && caps.resume === 'none'; };
+    const started = new Set<string>(); // The jobs that this process launched. Until its session is recorded, such a job can be marked as pending.
+    let up = false; // The jobs from before the start are sorted out, so the number is right.
+    const restartFiles = createRestartFiles({ dir: cfg.state_dir, clock, log, ends: endsWithLauncher,
+      // Any other pending job has lost its session already, or was not started yet.
+      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId))).map(j => j.jobId) });
+    /** The number goes out before the look at the drain file, as in accept. A job that is not pending is counted since it was accepted. */
+    function mayLaunch(job: JobRow): boolean {
+      started.add(job.jobId);
+      if (!up) return true;
+      restartFiles.publish();
+      if (!job.reattachPending || !restartFiles.draining()) return true;
+      started.delete(job.jobId); restartFiles.publish();
+      return false;
+    }
+    const changed = () => { if (dead) return; presence?.changed(); if (up) restartFiles.publish(); };
 
     const projects = (job: JobRow) => {
       const p = Object.hasOwn(cfg.projects, job.project) ? cfg.projects[job.project] : undefined;
@@ -297,7 +314,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       return { alias: job.project, repoRoot: p.repo_root, baseRef: job.input.base_ref ?? p.base_ref, ...(p.scratch === undefined ? {} : {scratch:p.scratch}) };
     };
     const launchDeps: LaunchDeps = {
-      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id),
+      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id), resumes: id => !endsWithLauncher(id), mayLaunch,
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
@@ -357,7 +374,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // 6. Lanes.
     function ended(jobId: string) {
       const lane = lanes.get(jobId);
-      lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId);
+      lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId); started.delete(jobId);
       idle.untrack(jobId);
       try { bridge.abandonAll(jobId, 'session_ended'); } catch { log.warn('parent rows not abandoned', { jobId }); }
       if (lane) detach(lane.stop(), 'session lane stop', jobId);
@@ -553,9 +570,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const reportLate = () => { for (const c of checks.values()) detach(c.done.then(changed), 'backend check'); };
     reportLate();
 
+    up = true; restartFiles.publish(true);
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
-      backends: () => info, lane: laneFor, changed,
+      backends: () => info, lane: laneFor, changed, accept: restartFiles.accept,
       accepted: jobId => detach(startJob(jobId), 'launch', jobId),
     });
     const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
@@ -596,6 +614,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         finally { pass.running = false; if (!dead) endUnattached(); }
       } while (due.size && !signal.aborted && !dead);
     }
+    every(STATUS_EVERY_MS, () => restartFiles.publish(true));
     every(RETRY_EVERY_MS, askAgain);
     look = () => { if (!signal.aborted) detach(askAgain(), 'reattach'); };
     if (due.size) look();
