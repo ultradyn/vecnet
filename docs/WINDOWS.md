@@ -138,6 +138,10 @@ then run a `vecnet.exe` that someone put there. The installer finds the program 
 directory. If there is no other it refuses: run `npm install -g vecnet`, or pass
 `--bin C:\...\vecnet.exe`.
 
+A version manager for Node can put a directory on `PATH` that goes away with the shell. The
+installer prints the path that it takes from `PATH`. If that one will not last, pass the
+lasting one with `--bin`.
+
 It writes only the path of an `.exe`. npm's `vecnet.cmd` starts `node` by its bare name, so
 a `node.exe` in the project could run. The same can happen with the path of the `vecnet`
 beside it, because Windows can add the `.cmd`, and pi can start none of npm's files. If

@@ -406,7 +406,7 @@ func TestHooksKeepTheNameElsewhere(t *testing.T) {
 	hookBinFile(t, filepath.Join(root, "installed", "vecnet"))
 	for _, goos := range []string{"linux", "darwin"} {
 		setHookInstallOS(t, goos)
-		for _, bin := range []string{"vecnet", "vecnet.exe", "./vecnet", "tools/vecnet", "/opt/vecnet", "/opt/vecnet.cmd", "/opt/vecnet.bat"} {
+		for _, bin := range []string{"vecnet", "vecnet.exe", "./vecnet", "tools/vecnet", "/opt/vecnet", "/opt/vecnet.cmd", "/opt/vecnet.bat", "/opt/vecnet.", "/opt/vecnet. . "} {
 			if got, err := windowsHookBin(root, bin, filepath.Join(root, "installed")); err != nil || got != bin {
 				t.Errorf("%s: %q became %q %v", goos, bin, got, err)
 			}
