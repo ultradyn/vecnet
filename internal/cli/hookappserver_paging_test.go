@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // The hub's pages are smaller than its log, so a claim reads on until it finds
@@ -219,6 +220,8 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	})
 	t.Run("later claim, nothing arrived", func(t *testing.T) {
 		f := fixture(t, "e1.0")
+		// Without this a slow runner asks for a whole page, and then leaves a mark.
+		f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.0","shown":[],"app_small":true}`)
 		before := string(f.bytes(t))
 		stall(f, 1, 0)
 		setHookBudget(t, time.Second)
@@ -608,7 +611,9 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 				w.WriteHeader(http.StatusConflict)
 				fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.0"}}}`)
 			case 3:
-				f.updateOwner(t, func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) })
+				if err := f.changeOwner(func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) }); err != nil {
+					t.Error(err)
+				}
 			}
 			return n == 2
 		})
@@ -621,7 +626,9 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 	})
 	t.Run("the binding changed", func(t *testing.T) {
 		f, before := setup(t, func(f *appHookFixture) {
-			f.updateOwner(t, func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) })
+			if err := f.changeOwner(func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) }); err != nil {
+				t.Error(err)
+			}
 		})
 		if out, _ := runHookFormatting(t, f.env, append([]string{"hook"}, f.claimArgs("c2", "wake,wake_idle")...)...); out != "" {
 			t.Fatalf("output=%q, want none", out)
@@ -632,17 +639,22 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 	})
 }
 
+// marked reports whether the state holds the mark of a claim. The hub's answers and the
+// claim's worker ask it too, and must not end the test.
 func (f *appHookFixture) marked(t *testing.T) bool {
 	t.Helper()
-	return strings.Contains(string(f.bytes(t)), `"app_small":true`)
+	raw, err := platform.ReadFile(f.path)
+	if err != nil {
+		t.Error(err)
+	}
+	return strings.Contains(string(raw), `"app_small":true`)
 }
 
 // untilMarked lets the hub's answer wait until the claim has written its mark.
 func (f *appHookFixture) untilMarked(t *testing.T) {
-	for end := time.Now().Add(15 * time.Second); !f.marked(t); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(15 * time.Second); !f.marked(t) && !t.Failed(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Error("no mark")
-			return
 		}
 	}
 }

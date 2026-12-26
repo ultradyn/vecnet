@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Each logical invocation exercises the real hook worker and a fake HTTP hub. Every
@@ -214,7 +215,7 @@ func (f *appHookFixture) seed(t *testing.T, raw string) {
 }
 func (f *appHookFixture) bytes(t *testing.T) []byte {
 	t.Helper()
-	b, e := os.ReadFile(f.path)
+	b, e := platform.ReadFile(f.path)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -967,22 +968,27 @@ func TestHookAppServerCorruptStateRechecksIdentity(t *testing.T) {
 
 func (f *appHookFixture) updateOwner(t *testing.T, change func(*codexBinding)) {
 	t.Helper()
+	if err := f.changeOwner(change); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// changeOwner is updateOwner for an answer of the hub, which must not end the test.
+func (f *appHookFixture) changeOwner(change func(*codexBinding)) error {
 	raw, err := os.ReadFile(f.env["VECNET_CODEX_BINDINGS"])
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	var file codexBindingsFile
 	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	change(&file.Bindings[0])
 	raw, err = json.Marshal(file)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	if err := cliFixtureWriteFile(f.env["VECNET_CODEX_BINDINGS"], raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	return cliFixtureWriteFile(f.env["VECNET_CODEX_BINDINGS"], raw, 0600)
 }
 
 func TestHookAppServerBacklogHintReplaysPastHubAck(t *testing.T) {
