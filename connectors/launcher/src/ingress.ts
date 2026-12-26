@@ -4,6 +4,9 @@ import type { Ledger } from './ledger.ts';
 
 const ACK_INTERVAL_MS = 1000;
 const LONGEST_ACK_WAIT_MS = 60_000;
+/** SQLite reads JSON of at most 1000 levels, and a ledger row adds one to those of its delivery.
+ * The hub refuses more than 256 since v0.3.0, but an older one lets them through. */
+const MAX_NESTING = 900;
 
 function isDelivery(x: unknown): x is Delivery {
   if (!x || typeof x !== 'object') return false;
@@ -13,6 +16,17 @@ function isDelivery(x: unknown): x is Delivery {
     typeof m.message_id === 'string' && typeof m.thread_id === 'string' && typeof m.sender === 'string' &&
     typeof m.kind === 'string' && !!m.content && typeof m.content.text === 'string' &&
     !!m.metadata && typeof m.metadata === 'object' && Array.isArray(m.attachments) && !!m.loop && typeof m.loop === 'object';
+}
+
+/** Level by level: a recursive walk could run out of stack here. */
+function nestedDeeper(value: unknown, limit: number): boolean {
+  const isObject = (x: unknown): x is object => typeof x === 'object' && x !== null;
+  let level = [value].filter(isObject);
+  for (let depth = 1; level.length; depth++) {
+    if (depth > limit) return true;
+    level = level.flatMap(x => Object.values(x).filter(isObject));
+  }
+  return false;
 }
 
 /**
@@ -51,6 +65,8 @@ export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; 
     if (e.type === 'delivery') {
       if (!isDelivery(e.data)) log.warn('dropping a malformed delivery', { cursor: e.cursor });
       else if (e.data.recipient !== deps.self) log.warn('dropping a delivery for another recipient', { cursor: e.cursor });
+      // The ledger could not take it, and the stream would bring it again and again.
+      else if (nestedDeeper(e.data, MAX_NESTING)) log.warn('dropping a delivery that is nested too deep', { cursor: e.cursor });
       else {
         const d = e.data;
         ledger.tx(() => {

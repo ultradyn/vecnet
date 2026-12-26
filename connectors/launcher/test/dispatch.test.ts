@@ -46,6 +46,23 @@ test('ingress: duplicate delivery admitted once; cursor saved then acked; receip
   assert.equal(ledger.cursor(), 'e1.9');
 });
 
+test('ingress: a delivery that is nested too deep for the ledger is dropped, and the next one is admitted', async t => {
+  const clock = fakeClock(), ledger = openLedger(':memory:', clock), log = memoryLog(); t.after(() => ledger.close());
+  const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, hub: { async ack() {} } });
+  const nested = (levels: number) => {
+    const d = message('thr_nested', REQUESTER, `${levels} levels`);
+    let value: unknown = 1;
+    for (let i = 0; i < levels; i++) value = i % 2 ? [value] : { a: value };
+    (d.message as { metadata: unknown }).metadata = { value };
+    return d;
+  };
+  const deep = [1100, 100_000].map(nested), fine = [600, 1].map(nested);
+  for (const [i, d] of [...deep, ...fine].entries()) await ingress.handler(event('delivery', d, `e1.${i + 1}`));
+  assert.deepEqual(ledger.queued(10).map(r => r.deliveryId), fine.map(d => d.delivery_id));
+  assert.equal(ledger.cursor(), 'e1.4');
+  assert.deepEqual(log.entries.map(e => [e.level, e.msg, e.meta]), ['e1.1', 'e1.2'].map(cursor => ['warn', 'dropping a delivery that is nested too deep', { cursor }]));
+});
+
 test('ingress: a refused ack is tried again after 1, 2, 4 seconds and so on, at most a minute apart, with one line for each outage', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
   t.after(() => ledger.close());
