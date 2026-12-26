@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -450,6 +451,94 @@ func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The launcher and this CLI read each other's file, and each refuses one that
+// another user could have written. Only a real Node on Windows shows who owns the
+// files that it writes.
+func TestLauncherWindowsStatusAndDrainWithARealNode(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := filepath.Abs("../../connectors/launcher/src/restart-files.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	// As the launcher has its state directory made.
+	if code := RunContext(t.Context(), []string{"local-platform", "mkdir-private", f.paths.State}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] }); code != 0 {
+		t.Fatalf("exit %d: %s", code, &errs)
+	}
+	// Each question comes 2 s later for the launcher, which believes a request that it
+	// has seen for 1 s.
+	const script = `import { createInterface } from 'node:readline'; import { pathToFileURL } from 'node:url';
+const [source, dir] = process.argv.slice(1); let ahead = 0;
+const { createRestartFiles } = await import(pathToFileURL(source).href);
+const files = createRestartFiles({ dir, clock: { now: () => Date.now() + ahead }, log: { info() {}, error() {}, debug() {}, warn: m => console.log(m) }, sessions: () => ['a', 'b'], ends: () => true });
+files.publish(true); console.log('ready ' + process.pid);
+for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000; console.log('draining ' + files.draining() + ', accepts ' + files.accept('c', 'x', () => {})); }`
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", script, source, f.paths.State)
+	cmd.Env = launcherTaskEnvironment(map[string]string{"HOME": f.env["HOME"], "USERPROFILE": f.env["HOME"], "PATH": filepath.Dir(node), "VECNET_BIN": bin, "VECNET_CONFIG": f.env["VECNET_CONFIG"]})
+	cmd.Dir = f.env["HOME"] // as the task; under Wine a drive of the host has a /proc
+	cmd.Stderr = &errs
+	questions, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	lines := bufio.NewScanner(answers)
+	says := func(want string) {
+		t.Helper()
+		if !lines.Scan() || lines.Text() != want {
+			t.Fatalf("Node says %q, want %q: %v %s", lines.Text(), want, lines.Err(), &errs)
+		}
+	}
+	ask := func(want string) {
+		t.Helper()
+		if _, err := io.WriteString(questions, "?\n"); err != nil {
+			t.Fatal(err)
+		}
+		says(want)
+	}
+	says(fmt.Sprintf("ready %d", cmd.Process.Pid))
+	status := filepath.Join(f.paths.State, launcherStatusFile)
+	if err := platform.CheckPath(status, false, true); err != nil {
+		sd, e := windows.GetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if e != nil {
+			t.Fatalf("%v; %v", err, e)
+		}
+		if owner, _, e := sd.Owner(); e == nil && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			t.Fatalf("the CLI refuses the status that the launcher wrote, because it belongs to the group Administrators, as the files of an elevated process do: %v; for a launcher that runs like this every automatic upgrade waits 24 hours; %s", err, sd)
+		}
+		t.Fatalf("the CLI refuses the status that the launcher wrote: %v; %s", err, sd)
+	}
+	ask("draining false, accepts true")
+	config, err := json.Marshal(map[string]string{"state_dir": f.paths.State})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drain launcherDrainRequest
+	if got := drain.ask(config); got != (launcherSays{sessions: 2}) || drain.pid != cmd.Process.Pid {
+		t.Fatalf("the CLI reads %+v of process %d", got, drain.pid)
+	}
+	ask("draining true, accepts false")
+	drain.end()
+	ask("draining false, accepts true")
 }
 func TestLauncherWindowsRepairRejectsTaskAndPublicationDrift(t *testing.T) {
 	for _, kind := range []string{"task-executable", "task-environment", "task-arguments", "task-missing", "config", "unit", "manifest", "snapshot", "metadata"} {
