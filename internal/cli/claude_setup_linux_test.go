@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -31,6 +33,11 @@ func (tr *claudeTree) claudeHookEnv(session string) map[string]string {
 		"CLAUDE_CODE_SESSION_ID":       session,
 		"CLAUDE_CODE_MESSAGING_SOCKET": tr.socket,
 	}
+}
+
+// rowPath is this tree's row in Claude Code's session registry.
+func (tr *claudeTree) rowPath() string {
+	return filepath.Join(tr.configRoot, "sessions", strconv.Itoa(tr.pid)+".json")
 }
 
 // sessionStartPayload is Claude Code's SessionStart hook input.
@@ -78,6 +85,185 @@ func TestClaudeSetupOwnedSessionStartMergeIsIdempotent(t *testing.T) {
 		t.Fatalf("merge disturbed the binding row: %+v", rows)
 	}
 	f.assertPassive()
+}
+
+// Claude Code can write the session's row a moment after it starts the hook.
+func TestClaudeSetupSessionStartWaitsForItsRow(t *testing.T) {
+	f := newClaudeRegFixture(t)
+	args := []string{"--profile", "p", "--event", "session-start"}
+	for _, c := range []struct {
+		name  string
+		event string // session-start unless set
+		row   string // what the row holds when the hook starts; "" is no row
+		late  []claudeRowStep
+		waits int
+		want  bool
+	}{
+		{name: "there at once", row: "whole", late: []claudeRowStep{{}}, want: true},
+		{name: "late", late: []claudeRowStep{{}, {}, {Row: "whole"}}, waits: 3, want: true},
+		{name: "in pieces", late: []claudeRowStep{{Row: "{"}, {Row: "half"}, {Row: "whole"}}, waits: 3, want: true},
+		{name: "half written", row: "half", late: []claudeRowStep{{Row: "whole"}}, waits: 1, want: true},
+		{name: "never", late: []claudeRowStep{{}, {}}, waits: 2},
+		{name: "never finished", row: "half", late: []claudeRowStep{{}, {}}, waits: 2},
+		{name: "another session", row: "other", late: []claudeRowStep{{Row: "whole"}}},
+		{name: "late, of another session", late: []claudeRowStep{{Row: "other"}, {Row: "whole"}}, waits: 1},
+		{name: "late, below a root open to others", late: []claudeRowStep{{Row: "whole", Root: 0o777}, {Root: 0o700}}, waits: 1},
+		{name: "prompt", event: "user-prompt", late: []claudeRowStep{{Row: "whole"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f.t = t
+			_ = os.Remove(f.registryPath())
+			a := f.startTree("t" + strconv.Itoa(f.seq))
+			whole := `{"sessionId":"S1","messagingSocketPath":"` + a.socket + `"}`
+			rows := map[string]string{"whole": whole, "half": whole[:len(whole)/2], "other": strings.Replace(whole, "S1", "S0", 1)}
+			for i, step := range c.late {
+				if text, ok := rows[step.Row]; ok {
+					c.late[i].Row = text
+				}
+			}
+			if c.row != "" {
+				a.sessionRecord(a.pid, "S1", a.socket)
+				if err := os.WriteFile(a.rowPath(), []byte(rows[c.row]), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args, payload := args, sessionStartPayload("S1")
+			if c.event != "" {
+				args = []string{"--profile", "p", "--event", c.event}
+				payload = `{"hook_event_name":"UserPromptSubmit","session_id":"S1"}`
+			}
+			out := a.hook(a.claudeHookEnv("S1"), args, payload, c.late...)
+			if c.event == "" && (out.Stdout != "" || out.Stderr != "") {
+				t.Errorf("session-start emitted output: %q / %q", out.Stdout, out.Stderr)
+			}
+			if out.Waits != c.waits {
+				t.Errorf("waited %d times for the row, want %d", out.Waits, c.waits)
+			}
+			if got := f.storedBindingCount(t) == 1; got != c.want {
+				t.Errorf("registered=%v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// What the hook will never accept is not waited for, and neither is a row that
+// an opt-out makes useless.
+func TestClaudeSetupSessionStartRefusesAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, f *claudeRegFixture, tr *claudeTree)
+	}{
+		{"linked row", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			elsewhere := f.file("elsewhere.json", `{"sessionId":"S1"}`)
+			if err := os.Remove(tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"row is a directory", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := os.Remove(tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(tr.rowPath(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"sessions is a file", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			sessions := filepath.Dir(tr.rowPath())
+			if err := os.RemoveAll(sessions); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sessions, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"row others can write", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := os.Chmod(tr.rowPath(), 0o666); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Dir(tr.rowPath()), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"opted out", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := f.app().setClaudeOptOut(t.Context(), f.scope("p"), true); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"opted out, no row", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := f.app().setClaudeOptOut(t.Context(), f.scope("p"), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"credentials of another peer, no row", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := saveConfig(f.config, Config{Profiles: map[string]Profile{
+				"p": {Hub: f.hub, HubPubkey: claudeTestHubPin, Secret: "vn_peer_test", PeerID: "peer_A", EnrollmentCaller: "peer_B"},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"disabled, no row", func(t *testing.T, f *claudeRegFixture, tr *claudeTree) {
+			if err := f.app().setClaudeGlobalDisable(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tr.rowPath()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newClaudeRegFixture(t)
+			a := f.startTree("a")
+			a.sessionRecord(a.pid, "S1", a.socket)
+			c.make(t, f, a)
+			out := a.hook(a.claudeHookEnv("S1"), []string{"--profile", "p", "--event", "session-start"}, sessionStartPayload("S1"), claudeRowStep{}, claudeRowStep{})
+			if out.Stdout != "" || out.Stderr != "" || out.Waits != 0 {
+				t.Errorf("stdout=%q stderr=%q waits=%d, want silence and no wait", out.Stdout, out.Stderr, out.Waits)
+			}
+			if n := f.storedBindingCount(t); n != 0 {
+				t.Errorf("registered %d rows", n)
+			}
+		})
+	}
+}
+
+// On the real clock: the wait for a row that never comes ends after half a second,
+// and the first prompt still registers the session.
+func TestClaudeSetupSessionStartGivesUp(t *testing.T) {
+	if claudeRowWait > 500*time.Millisecond {
+		t.Fatalf("waits %s for the row, want at most 500ms: each start of a session without one takes that long", claudeRowWait)
+	}
+	ended, end := context.WithCancel(t.Context())
+	end()
+	if !claudeRowPause(t.Context(), time.Now().Add(time.Minute)) || claudeRowPause(t.Context(), time.Now()) || claudeRowPause(ended, time.Now().Add(time.Minute)) {
+		t.Fatal("a pause must end with the wait and with the hook's own time limit, and not before")
+	}
+	hub, _ := claudeLegacyHub(t)
+	f := claudeLegacyEnv(t, hub)
+	a := f.startTree("a")
+	env := a.claudeHookEnv("S1")
+	out := a.hook(env, []string{"--profile", "p", "--event", "session-start"}, sessionStartPayload("S1"))
+	if out.Stdout != "" || out.Stderr != "" || f.storedBindingCount(t) != 0 {
+		t.Fatalf("a start without a row: %+v, %d rows", out, f.storedBindingCount(t))
+	}
+	// Every wait is at least claudeRowEvery long, so more would be over claudeRowWait.
+	if most := int(claudeRowWait / claudeRowEvery); out.Waits > most {
+		t.Errorf("waited %d times for the row in %s, want at most %d", out.Waits, out.Took, most)
+	}
+	t.Logf("gave up after %s and %d waits", out.Took, out.Waits)
+	a.sessionRecord(a.pid, "S1", a.socket)
+	a.hook(env, []string{"--profile", "p", "--event", "user-prompt"}, `{"hook_event_name":"UserPromptSubmit","session_id":"S1"}`)
+	if n := f.storedBindingCount(t); n != 1 {
+		t.Fatalf("the first prompt registered %d rows, want 1", n)
+	}
 }
 
 func TestClaudeSetupSessionStartEmitsNoContextOrNetwork(t *testing.T) {
