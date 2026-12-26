@@ -231,7 +231,12 @@ What an admitted scope does:
   and `claude_delivery_binding_recovered` when that is over. Then it goes on
   where it was, also with the wakes that came in meanwhile, but first it reads
   the inbox from the hub's acked cursor: a wake whose message was acked in the
-  meantime is not sent.
+  meantime is not sent. The wakes wait for that check, but not for long: when it
+  has failed twice, has taken 15 seconds, or needs more than 5 reads of at most
+  200 events, the host logs `claude_delivery_ack_check_given_up` once and sends
+  them all in their order, so one whose message was already acked can come once
+  more. A runtime snapshot that fails as a whole leads to no such check, so that
+  can happen after it too.
 - **Pinned children.** Every child the host runs for that scope (the inbox
   read, the watch and the ack-window read) runs with `VECNET_CONFIG` set to
   the binding's own config, never the daemon's default. A binding whose
@@ -296,8 +301,9 @@ The host also treats a signal, a timeout or any unmapped code as `uncertain`
 (4). If the child cannot be started, for example because the daemon is out of
 file descriptors, nothing was sent. The same holds when it exits with 5 and its
 stderr begins with `vecnet: claude deliver: not checked`: it could not read
-something that decides the binding, or not get the lock, and nothing that it did
-read refuses the binding. The claim stays `reserved` and is tried
+something that decides the binding, get the lock, or open a connection because
+the system is short of file descriptors or memory, and nothing that it did read
+refuses the binding. The claim stays `reserved` and is tried
 again after 1, 2, 4, 8, 15, 30 and then every 60 seconds, and later claims wait
 behind it. If it still cannot be started an hour after it was reserved, and
 later ones wait, it becomes `expired` with the reason `never_started`; its

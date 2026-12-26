@@ -32,6 +32,9 @@ const RELOAD_MS = 10_000, CHILD_TIMEOUT = 5000, FETCH_TIMEOUT = 8000, STAGE_BATC
  * most every ACK_OBSERVE_MS, of an ACK_WINDOW-event window from the hub's
  * acked cursor. */
 export const ACK_OBSERVE_MS = 60_000, ACK_WINDOW = 200;
+/** The ack check after a pause: reads for one answer, passes in which it may
+ * fail, and the time for all its reads together. */
+const ACK_CHECK_READS = 5, ACK_CHECK_TRIES = 2, ACK_CHECK_MS = 15_000;
 /** How long a claim that cannot be started may hold the ones behind it. */
 const START_HOLD_MS = 3_600_000;
 /** Settled states a confirmed hub ack may retire. `uncertain` waits for an
@@ -438,10 +441,13 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * than replaying the gap from a stale cursor); a pass with a proven
    * snapshot removes every key that it refused; stop clears the set. */
   const established = new Set<string>();
-  /** Established keys that a pass or a send could not check, until everything
+  /** Established keys that a snapshot or a send could not check, until everything
    * that came in meanwhile is staged. The hooks went on without this adapter,
-   * so a wake goes out only while the hub still has its message unacked. */
-  const paused = new Set<string>();
+   * so a wake whose message the hub no longer has unacked does not go out. That
+   * check is a help and no condition: `failed` and `spent` limit it, because a
+   * wake that comes twice costs less than one that never comes. */
+  const paused = new Map<string, { failed: number; spent: number }>();
+  const pause = (scope: string) => { if (!paused.has(scope)) paused.set(scope, { failed: 0, spent: 0 }); };
   const unreadLogged = new Set<string>();
 
   /** One pass's claim view: built by a single claimRows() scan, then kept
@@ -520,10 +526,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     try {
       const snapshot = await bounded(fetchSnapshot(), CHILD_TIMEOUT, clock);
       if (!running) return;
-      if (!snapshot || !Array.isArray(snapshot.bindings)) {
-        for (const key of established) paused.add(key);
-        throw new Error('snapshot_unavailable');
-      }
+      if (!snapshot || !Array.isArray(snapshot.bindings)) throw new Error('snapshot_unavailable');
       let admitted = snapshot.bindings.filter(admittedRow);
       unread = snapshot.bindings.filter(unreadRow);
       if (admitted.length > 1) {
@@ -542,7 +545,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       // next pass that admits the key again re-baselines. A binding that could
       // not be checked is only left alone in this pass.
       for (const key of [...established]) {
-        if (unknown.has(key)) paused.add(key);
+        if (unknown.has(key)) pause(key);
         else if (!admissions.has(key)) { established.delete(key); paused.delete(key); }
       }
       subscribeWatches(admitted, unread);
@@ -632,6 +635,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     for (const scope of [...unreadLogged]) {
       if (unknown.has(scope)) continue;
       unreadLogged.delete(scope);
+      failStreak = 0; // What fails from here on is tried again soon.
       log.warn('claude_delivery_binding_recovered', { scope, admitted: admissions.has(scope) });
     }
   }
@@ -723,20 +727,33 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
   }
 
-  /** Those of `wanted` that the hub still has unacked, and maybe others. Reads
-   * on from the acked cursor until it has met them all or the log ends. */
-  async function unackedOf(row: ClaudeSnapshotBinding, wanted: string[]): Promise<Set<string>> {
-    const seen = new Set<string>();
+  /** Those of `wanted` that the hub still has unacked, and maybe others, or
+   * undefined when that cannot be told and all of them go out. Reads on from the
+   * acked cursor until it has met them all or the log ends. The first pass in
+   * which it fails throws, so that the check is made once more. */
+  async function unackedOf(row: ClaudeSnapshotBinding, wanted: string[]): Promise<Set<string> | undefined> {
+    const scope = row.binding_key, check = paused.get(scope)!, seen = new Set<string>();
+    const giveUp = (reason: string) => {
+      paused.delete(scope);
+      log.warn('claude_delivery_ack_check_given_up', { scope, reason });
+      return undefined;
+    };
     let since: string | undefined, limit = ACK_WINDOW;
-    while (wanted.some(id => !seen.has(id))) {
-      const window = await bounded(fetchAckWindow(scopeCoordinates(row), since, limit), FETCH_TIMEOUT, clock);
+    for (let reads = 0; wanted.some(id => !seen.has(id)); reads++) {
+      if (reads === ACK_CHECK_READS) return giveUp('too_long');
+      const from = clock.now();
+      const window = await bounded(fetchAckWindow(scopeCoordinates(row), since, limit), Math.min(FETCH_TIMEOUT, ACK_CHECK_MS - check.spent), clock);
+      check.spent += Math.max(0, clock.now() - from);
+      if (!running) throw new Error('stopped');
+      const usable = window && window.deliveryIds instanceof Set && (window.complete === true || CURSOR.test(window.next ?? ''));
+      if (usable) for (const id of window.deliveryIds) seen.add(id);
+      if (usable && window.complete === true) break;
+      if (check.spent >= ACK_CHECK_MS) return giveUp('too_slow');
+      if (usable) { since = window.next; continue; }
       // A page of long messages can be more than the inbox child may answer.
-      if (running && !window && limit > STAGE_BATCH) { limit = STAGE_BATCH; continue; }
-      if (!running || !window || !(window.deliveryIds instanceof Set)) throw new Error('ack_window_unavailable');
-      for (const id of window.deliveryIds) seen.add(id);
-      if (window.complete === true) break;
-      if (!CURSOR.test(window.next ?? '') || window.next === since) throw new Error('ack_window_unavailable');
-      since = window.next;
+      if (!window && limit > STAGE_BATCH) { limit = STAGE_BATCH; continue; }
+      if (++check.failed >= ACK_CHECK_TRIES) return giveUp('failed');
+      throw new Error('ack_window_unavailable');
     }
     return seen;
   }
@@ -844,7 +861,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       typeof head.nextCursor !== 'string' || !CURSOR.test(head.nextCursor)) throw new Error('baseline_unavailable');
     kv.set(SCOPE_PREFIX + row.binding_key, JSON.stringify({ v: 1, generation: row.generation, cursor: head.nextCursor,
       blockedPendingLimit: record.blockedPendingLimit === true && record.generation === row.generation, updatedAt: clock.now() }));
-    paused.delete(row.binding_key); // Nothing from before is staged any more.
+    // After a refused cursor a claim from before can still wait, and is still checked.
+    if (!index.byScope.get(row.binding_key)?.some(({ claim }) => claim.state === 'reserved')) paused.delete(row.binding_key);
     log.info('claude_delivery_scope_baselined', { scope: row.binding_key, generation: row.generation });
   }
 
@@ -985,7 +1003,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         msgId: claim.msgId, threadId: claim.threadId, messageId: claim.messageId });
       if (typeof result === 'object' && 'notStarted' in result) {
         claim.state = 'reserved';
-        if (result.unread) paused.add(row.binding_key);
+        if (running && result.unread) pause(row.binding_key);
         log.info('claude_delivery_start_failed', { deliveryId: claim.deliveryId, scope: claim.scope, ...(result.reason ? { reason: result.reason } : {}) });
         if (running) starts.failed({ kind: 'reconnect', ...(result.reason ? { reason: result.reason } : {}) });
         // Without this it could hold the later ones for good, because nobody may ack its
