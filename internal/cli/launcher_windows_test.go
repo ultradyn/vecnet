@@ -541,16 +541,11 @@ for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000
 	}
 	says(fmt.Sprintf("ready %d", cmd.Process.Pid))
 	status := filepath.Join(f.paths.State, launcherStatusFile)
-	if err := platform.CheckPath(status, false, true); err != nil {
-		sd, e := windows.GetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-		if e != nil {
-			t.Fatalf("%v; %v", err, e)
-		}
-		if owner, _, e := sd.Owner(); e == nil && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
-			t.Fatalf("the CLI refuses the status that the launcher wrote, because it belongs to the group Administrators, as the files of an elevated process do: %v; for a launcher that runs like this every automatic upgrade waits 24 hours; %s", err, sd)
-		}
-		t.Fatalf("the CLI refuses the status that the launcher wrote: %v; %s", err, sd)
+	sd, err := windows.GetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Logf("the launcher's status: %s", sd) // an elevated process gives it to the group Administrators
 	ask("draining false, accepts true")
 	config, err := json.Marshal(map[string]string{"state_dir": f.paths.State})
 	if err != nil {
@@ -563,6 +558,21 @@ for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000
 	ask("draining true, accepts false")
 	drain.end()
 	ask("draining false, accepts true")
+	// The number decides about a restart, so nobody else may be able to write it.
+	open, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := open.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := drain.ask(config); got.sessions != -1 || !strings.Contains(got.why, "accessible to another Windows user") {
+		t.Fatalf("a status that everyone can write: %+v", got)
+	}
 }
 func TestLauncherWindowsRepairRejectsTaskAndPublicationDrift(t *testing.T) {
 	for _, kind := range []string{"task-executable", "task-environment", "task-arguments", "task-missing", "config", "unit", "manifest", "snapshot", "metadata"} {
