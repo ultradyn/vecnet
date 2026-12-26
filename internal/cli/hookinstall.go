@@ -119,6 +119,189 @@ var errHookInstallMCP = usageErr("hook install --mcp: profile must be 1-24 lette
 // hookClaudeTimeout bounds each `claude mcp` run of `hook install --mcp --write`.
 var hookClaudeTimeout = 10 * time.Second
 
+// hookInstallOS is the system that hooks are installed for; tests choose it.
+var hookInstallOS = runtime.GOOS
+
+// hookInstallBin returns the absolute path of the installed program that bin, a
+// name without a path, means on Windows. It looks in search, a PATH, for one that
+// skip does not refuse.
+func hookInstallBin(bin, search string, skip func(dir, program string) bool) (string, error) {
+	const why = "on Windows a hook names its program by an absolute path, because Windows can run one of the same name in the project instead"
+	if strings.ContainsAny(bin, `/\:`) {
+		return "", &refusedError{msg: "hook install: " + bin + " is not an absolute path: " + why + `; pass the whole path, as in --bin C:\...\vecnet.exe`}
+	}
+	name := hookProgramName(bin)
+	for _, dir := range windowsPathEntries(search) {
+		dir = filepath.Clean(dir)
+		// Package managers put the project's node_modules\.bin on PATH for what they run.
+		if !filepath.IsAbs(dir) || filepath.Base(dir) == ".bin" && filepath.Base(filepath.Dir(dir)) == "node_modules" {
+			continue
+		}
+		program := filepath.Join(dir, name+".exe")
+		if !hookRegularFile(program) && strings.EqualFold(name, "vecnet") && hookRegularFile(filepath.Join(dir, "vecnet.cmd")) {
+			program = hookNPMProgram(dir)
+		}
+		if hookRegularFile(program) && !inTemporary(program) && !skip(dir, program) {
+			return program, nil
+		}
+	}
+	return "", &refusedError{msg: "hook install: PATH has no installed .exe for " + bin + " outside the project: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
+}
+
+// hookNPMProgram is where npm keeps the program behind the vecnet, vecnet.cmd and
+// vecnet.ps1 in dir; npm/bin/run.cjs finds the same one.
+func hookNPMProgram(dir string) string {
+	return filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
+}
+
+// hookExe reports whether path names an .exe on Windows, which drops dots and spaces
+// at the end. npm's vecnet.cmd runs a bare node, so a node.exe in the project can run
+// instead, and Windows can run that file for the path of the vecnet beside it.
+func hookExe(path string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimRight(path, ". ")), ".exe")
+}
+
+// hookBin returns the program that hooks in the file target, and an MCP server,
+// name for bin; target is empty for the default file, and projects are more
+// directories that a session with them can start in. Windows can look for a bare
+// name in the working directory, which is the project, before PATH. So there it is
+// the absolute path of an .exe, or the installation is refused. A build in a
+// worktree gets a warning, and none is taken unattended, where nobody reads it.
+func (a *app) hookBin(bin, target string, unattended bool, projects ...string) (string, error) {
+	if hookInstallOS != "windows" {
+		return bin, nil
+	}
+	path := strings.TrimRight(bin, ". ") // what Windows starts, and hookProgramName knows
+	if filepath.IsAbs(bin) && hookExe(bin) {
+		return path, nil // the caller has warned about it
+	}
+	if filepath.IsAbs(bin) {
+		program := hookNPMProgram(filepath.Dir(path))
+		if name := strings.ToLower(filepath.Base(path)); name != "vecnet" && name != "vecnet.cmd" && name != "vecnet.ps1" || !hookRegularFile(program) {
+			program = path + ".exe"
+		}
+		if ext := filepath.Ext(path); ext != "" && program == path+".exe" || !hookRegularFile(program) {
+			return "", &refusedError{msg: "hook install: " + bin + " is no .exe: on Windows it can run a node.exe in the project, or not start at all" + `; name the program itself with --bin C:\...\vecnet.exe, or run ` + "`npm install -g vecnet` and leave out --bin"}
+		}
+		fmt.Fprintf(a.stderr, "using %s, the program behind %s\n", program, bin)
+		return program, nil
+	}
+	ofProject := a.hookProjectPrograms(target, unattended, projects...)
+	built := func(program string) bool { return inWorktree(program) || inWorktree(hookResolvePath(program)) }
+	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
+		return ofProject(dir, program) || unattended && built(program)
+	})
+	if err == nil && !unattended {
+		fmt.Fprintf(a.stderr, "using %s, found through PATH\n", program)
+	}
+	if err == nil && built(program) {
+		a.warn("%s", worktreeBinWarning)
+	}
+	return program, err
+}
+
+// hookProjectPrograms tells the programs that can be planted: those in the project
+// of the hooks in target, in the working directory and, unattended, in every project
+// of the inventory: the background repair does not know in which one the command ran
+// that started it. dir is the entry of PATH that led to program.
+func (a *app) hookProjectPrograms(target string, unattended bool, projects ...string) func(dir, program string) bool {
+	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
+	// npm and others install below the user's own directory. That one, or one above
+	// it, is no project, even if it is a repository.
+	aboveHome := func(project string) bool {
+		return slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) })
+	}
+	cwd, _ := os.Getwd()
+	projects = append(slices.Clone(projects), a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot)
+	starts := append(slices.Clone(projects), cwd)
+	// The directories of target, as given and resolved: a link can lead into a project
+	// or out of it, and both ends count.
+	var dirs []string
+	if target != "" {
+		starts = append(starts, target) // for pi it can be a directory
+		dir, _ := filepath.Abs(filepath.Dir(target))
+		dirs = []string{dir, hookResolvePath(dir), filepath.Dir(hookResolvePath(target))}
+	}
+	// The background repair starts in the root of a drive, which is a project only if
+	// the hooks go there. Without a target they go into the working directory.
+	if top := hookResolvePath(cwd); target == "" || filepath.Dir(top) != top || slices.ContainsFunc(dirs, func(dir string) bool { return hookSamePath(dir, top) }) {
+		projects = append(projects, cwd)
+	}
+	// The directory above every client directory on the way up is a project: pi also loads
+	// .pi/extensions/NAME/index.ts, and such an extension can be a project of its own.
+	for _, dir := range dirs {
+		for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+			if slices.ContainsFunc([]string{".claude", ".codex", ".pi"}, func(name string) bool { return strings.EqualFold(name, filepath.Base(dir)) }) {
+				projects, starts = append(projects, filepath.Dir(dir)), append(starts, filepath.Dir(dir))
+			}
+		}
+	}
+	for _, start := range starts {
+		if start == "" {
+			continue
+		}
+		given, _ := filepath.Abs(start)
+		for _, dir := range []string{given, hookResolvePath(start)} {
+			// Every checkout above counts: a planted .git must not end the search.
+			for ; ; dir = filepath.Dir(dir) {
+				git := filepath.Join(dir, ".git")
+				if _, err := os.Lstat(git); err == nil {
+					projects = append(projects, dir, hookGitFileCheckout(git, hookResolvePath(dir)))
+				}
+				if filepath.Dir(dir) == dir {
+					break
+				}
+			}
+		}
+	}
+	if unattended {
+		known, _ := a.localProjects() // An unreadable inventory must not stop a repair.
+		for _, p := range known {
+			if filepath.Dir(p.Root) != p.Root && !aboveHome(p.Root) {
+				projects = append(projects, p.Root)
+			}
+		}
+	}
+	projects = slices.DeleteFunc(projects, func(project string) bool { return project == "" })
+	return func(dir, program string) bool {
+		return hookSamePath(dir, cwd) || slices.ContainsFunc(projects, func(project string) bool {
+			if aboveHome(project) {
+				return hookSamePath(dir, project)
+			}
+			return hookPathBelow(program, project)
+		})
+	}
+}
+
+// hookProgramName is bin without the extension that Windows would add, or npm for
+// PowerShell.
+func hookProgramName(bin string) string {
+	if ext := strings.ToLower(filepath.Ext(bin)); slices.Contains([]string{".exe", ".cmd", ".bat", ".ps1"}, ext) {
+		return bin[:len(bin)-len(ext)]
+	}
+	return bin
+}
+
+func hookRegularFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+var windowsPathEntry = regexp.MustCompile(`(?:"[^"]*"|'[^']*')[^;]*|[^;]+`)
+var windowsPathQuote = regexp.MustCompile(`^["']|["']$`)
+
+// windowsPathEntries reads PATH as windowsPathEntries in
+// connectors/hub-client/src/platform.ts does, which says why.
+func windowsPathEntries(path string) []string {
+	var dirs []string
+	for _, entry := range windowsPathEntry.FindAllString(path, -1) {
+		if dir := windowsPathQuote.ReplaceAllString(entry, ""); dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
 // defaultBin returns a persistent executable path when it is the vecnet
 // binary. Test executables and go-run binaries use PATH's vecnet instead.
 // The warning is returned so installation can send it only to stderr.
@@ -147,7 +330,7 @@ func inTemporary(path string) bool {
 		return true
 	}
 	dirs := []string{os.TempDir()}
-	if runtime.GOOS != "windows" {
+	if hookInstallOS != "windows" {
 		dirs = append(dirs, "/tmp", "/private/tmp")
 	}
 	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })
@@ -310,6 +493,22 @@ func (a *app) cmdHookInstall(args []string) error {
 		bin, warning = defaultBin(exe)
 		if warning != "" {
 			a.warn("%s", warning)
+		}
+	}
+	if client != "codex" { // installCodexHooksExpected does it: a repair begins there.
+		target := o.str("settings")
+		if o.has("global") {
+			if dir, err := piAgentDir(a.getenv); err == nil { // Else installPiHooks says why.
+				target = filepath.Join(dir, "extensions", piExtensionName(profile))
+			}
+		}
+		var projects []string
+		if registerMCP { // for the working directory, also in the root of a drive
+			cwd, _ := os.Getwd()
+			projects = append(projects, cwd)
+		}
+		if bin, err = a.hookBin(bin, target, false, projects...); err != nil {
+			return err
 		}
 	}
 	if client == "pi" {
@@ -1112,7 +1311,15 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 		return false
 	}
 	base := filepath.Base(word)
-	return base == "vecnet" || base == "vecnet.exe" || word == bin
+	return base == "vecnet" || base == "vecnet.exe" || hookSameProgram(word, "vecnet") || hookSameProgram(word, bin)
+}
+
+// hookSameProgram reports whether two spellings name one program. On Windows only
+// the file name counts, without case: vecnet up to 0.3.0 wrote bare names and
+// relative paths there, and a renamed vecnet that moved replaces its own handlers.
+func hookSameProgram(a, b string) bool {
+	name := func(path string) string { return hookProgramName(path[strings.LastIndexAny(path, `/\:`)+1:]) }
+	return a == b || hookInstallOS == "windows" && strings.EqualFold(name(a), name(b))
 }
 
 func mergeHookSettings(existing []byte, bin, profile string, autoAck bool, mcp string) (out []byte, changed bool, err error) {
@@ -1356,11 +1563,25 @@ var errHooksKept = errors.New("hooks belong to a build that this one may not rep
 
 // An unattended repair carries the inspected preimage through lock acquisition.
 // check, if not nil, runs under the lock and stops the installation with its
-// error: an installer records its hooks before it releases the lock.
+// error: an installer records its hooks before it releases the lock. Without a
+// program to install it runs without the lock, and nothing is written.
 func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
 	target, err := hookTarget(path)
 	if err != nil {
 		return err
+	}
+	if !o.has("rollback") { // which restores a file and names no program
+		program, err := a.hookBin(bin, path, expected != "" || a.localEnrollmentRetry) // not target, which has lost the links
+		if err != nil {
+			// Hooks that are left alone need no program either.
+			if check != nil {
+				if left := check(); left != nil {
+					return left
+				}
+			}
+			return err
+		}
+		bin = program
 	}
 	if o.has("write") {
 		unlock, err := a.lockCodexTarget(target)
