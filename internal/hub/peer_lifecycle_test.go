@@ -22,11 +22,15 @@ func TestEnableArchivedPeerRefused(t *testing.T) {
 	}
 	// The operator can unarchive the peer and is told to. Its principal cannot, and
 	// gets the same answer as for any other stop of the operator.
-	refused := func(when string) {
+	operatorRefused := func(when string) {
 		t.Helper()
 		if e := provisionError(t, env.Hub.SetPeerDisabled(ctx, peer, false), 422, "invalid_value"); !strings.Contains(e.Message, "unarchive it first") {
 			t.Errorf("%s, operator: message = %q", when, e.Message)
 		}
+	}
+	refused := func(when string) {
+		t.Helper()
+		operatorRefused(when)
 		_, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false)
 		if e := provisionError(t, err, 403, "operator_disabled"); len(e.Details) != 1 || e.Details["peer_id"] != peer {
 			t.Errorf("%s, principal: details = %v, want peer_id alone", when, e.Details)
@@ -36,10 +40,23 @@ func TestEnableArchivedPeerRefused(t *testing.T) {
 	if n := count(t, env, `SELECT count(*) FROM peers WHERE peer_id = ? AND disabled = 1 AND archived_at IS NOT NULL`, peer); n != 1 {
 		t.Fatal("the refused enable changed the peer")
 	}
-	// A row that an older hub left archived and enabled is refused the same way:
-	// "already enabled" is no answer for it.
+	// An older hub could leave a peer archived and enabled. "Already enabled" is no
+	// answer for the operator, who can put that right. For the principal it is a
+	// request that changes nothing, as for any enabled peer.
 	archiveExec(t, env, `UPDATE peers SET disabled = 0 WHERE peer_id = ?`, peer)
-	refused("archived and enabled")
+	operatorRefused("archived and enabled")
+	audits := count(t, env, `SELECT count(*) FROM audit`)
+	if r, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, false); err != nil || r.Disabled {
+		t.Fatalf("archived and enabled, principal: %+v, %v; want the peer unchanged", r, err)
+	}
+	if n := count(t, env, `SELECT count(*) FROM audit`); n != audits {
+		t.Fatalf("a request that changes nothing wrote %d audit rows", n-audits)
+	}
+	// Its own disable of such a peer is no stop that it can undo.
+	if _, err := env.Hub.SetOwnPeerDisabled(ctx, c, peer, true); err != nil {
+		t.Fatal(err)
+	}
+	refused("archived, then stopped by its principal")
 }
 
 // Archiving again repairs a peer that is archived and enabled at once.

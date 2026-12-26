@@ -312,9 +312,9 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 		if err != nil {
 			return fmt.Errorf("hub: find own peer: %w", err)
 		}
-		// An archived peer counts as stopped by the operator whatever its row says: an
-		// older hub could leave it enabled.
-		if !disabled && (archived || result.Disabled && stoppedBy != c.PrincipalID) {
+		// An archived peer counts as stopped by the operator, also when an older hub
+		// had left it enabled and the principal disabled it then.
+		if !disabled && result.Disabled && (archived || stoppedBy != c.PrincipalID) {
 			api := E(http.StatusForbidden, "operator_disabled", "the operator stopped this peer; ask the operator to enable it")
 			api.Details["peer_id"] = peerID
 			return refuse(api)
