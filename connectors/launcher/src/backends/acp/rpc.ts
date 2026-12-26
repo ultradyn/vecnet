@@ -29,11 +29,11 @@ export class AcpRpc {
   private readonly seenIncoming = new Set<string>();
   private nextId = 1;
   private dead = false;
-  /** Nothing holds the agent's output any more: it and all that it started are gone. */
+  /** The agent has ended and nothing holds its output any more. A process that it started without its pipes is not seen. */
   private gone = false;
   /** Aborted when the agent's own process has ended. */
   private readonly ended = new AbortController();
-  /** Set when a pipe closed: lasts until the agent has ended, or for EXIT_WAIT_MS. */
+  /** Set when the agent seems to end: lasts until it has ended, or for EXIT_WAIT_MS. */
   private ending?: Promise<void>;
   private buffer = '';
   private readonly decoder = new StringDecoder('utf8');
@@ -42,7 +42,7 @@ export class AcpRpc {
   onNotification: (method: string, params: unknown) => void = () => {};
   onRequest: (method: string, params: unknown, id: RpcId) => Promise<unknown> = async () => { throw new Error('unsupported'); };
   onLost: () => void = () => {};
-  /** The agent and all that it started are gone: the backend records this as the confirmed exit. */
+  /** The agent has ended and nothing holds its pipes any more: the backend records this as the confirmed exit. */
   onExit: (code: number | null) => void = () => {};
 
   constructor(argv: string[], cwd: string, env: Record<string, string>, ctx: PluginContext) {
@@ -61,11 +61,11 @@ export class AcpRpc {
       this.ended.abort(); this.fail();
       terminateProcess(this.child, 'SIGKILL', true); // What it left in its process group, while the number is still its own.
     });
-    this.child.stdin.on('error', () => this.pipeClosed());
+    this.child.stdin.on('error', () => this.seemsToEnd());
     // Agent stderr can contain prompts, tool output and authentication details.
     this.child.stderr.resume();
     this.child.stdout.on('data', (chunk: Buffer) => this.read(this.decoder.write(chunk)));
-    this.child.stdout.once('end', () => { this.read(this.decoder.end()); this.pipeClosed(); });
+    this.child.stdout.once('end', () => { this.read(this.decoder.end()); this.seemsToEnd(); });
   }
   get alive(): boolean { return !this.dead; }
   private kill(signal: NodeJS.Signals): void {
@@ -73,8 +73,8 @@ export class AcpRpc {
     const kill = () => { if (!this.ended.signal.aborted) terminateProcess(this.child, signal, true); };
     if (this.ending) void this.ending.then(kill); else kill();
   }
-  /** An agent that ends closes its pipes, and Node can see that before the end. */
-  private pipeClosed(): void {
+  /** An agent that ends closes its pipes, often after a line of text that says why, and Node can see both before the end. */
+  private seemsToEnd(): void {
     // After a standstill of this process the end is seen between the timer and the immediate.
     this.ending ??= this.ctx.sleep(EXIT_WAIT_MS, this.ended.signal).then(() => new Promise<void>(resolve => { setImmediate(resolve); }), () => {});
     this.fail();
@@ -94,8 +94,10 @@ export class AcpRpc {
     let end: number;
     while ((end = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
-      if (Buffer.byteLength(line) > MAX_FRAME || !line.trim()) { this.fail(); return; }
-      try { this.message(JSON.parse(line)); } catch { this.fail(); return; }
+      if (Buffer.byteLength(line) > MAX_FRAME) { this.fail(); return; }
+      let frame: unknown;
+      try { frame = JSON.parse(line); } catch { this.seemsToEnd(); return; }
+      try { this.message(frame); } catch { this.fail(); return; }
       if (this.dead) return;
     }
     if (Buffer.byteLength(this.buffer) > MAX_FRAME) this.fail();

@@ -30,23 +30,43 @@ function windowsAgent(t: TestContext) {
   const rpc = new AcpRpc([process.execPath], tmpdir(), {}, { sleep: clock.sleep } as PluginContext);
   return { rpc, clock, child, ended, exit() { child.exitCode = 0; child.emit('exit', 0, null); child.emit('close', 0, null); } };
 }
-const pipes = { stdout: (child: { stdout: PassThrough }) => { child.stdout.end(); }, stdin: (child: { stdin: PassThrough }) => { child.stdin.destroy(new Error('EPIPE')); } };
+const text = (line: string) => (child: { stdout: PassThrough }) => { child.stdout.write(line); };
+/** What an agent that ends by itself can show before its end. */
+const signs: Array<[string, (child: { stdin: PassThrough; stdout: PassThrough }) => void]> = [
+  ['closes its stdout', child => { child.stdout.end(); }], ['closes its stdin', child => { child.stdin.destroy(new Error('EPIPE')); }],
+  ['prints a line of text', text('Error: not logged in\n')], ['prints an empty line', text('\n')],
+];
 
-for (const pipe of ['stdout', 'stdin'] as const) for (const busy of [false, true]) {
-  test(`an agent that ends by itself is not ended by its id, which Windows may have given away: ${pipe} closes first${busy ? ' in a turn' : ''}`, async t => {
+for (const [does, show] of signs) for (const busy of [false, true]) {
+  test(`an agent that ${does} and ends by itself is not ended by its id, which Windows may have given away${busy ? ', in a turn' : ''}`, async t => {
     const f = windowsAgent(t); let lost = false; f.rpc.onLost = () => { lost = true; };
     // The session stops the agent when its prompt fails.
     if (busy) void f.rpc.call('session/prompt', {}).catch(() => f.rpc.stop());
-    pipes[pipe](f.child); await turns(); assert.ok(lost, 'the loss of the connection waits');
+    show(f.child); await turns(); assert.ok(lost, 'the loss of the connection waits');
     f.clock.advance(99); await turns(); f.exit(); await turns();
     f.clock.advance(10_000); await turns(); assert.deepEqual(f.ended, []); await f.rpc.stop();
   });
-  test(`an agent that closes its ${pipe} and runs on is ended after 100 ms${busy ? ' in a turn' : ''}`, async t => {
+  test(`an agent that ${does} and runs on is ended after 100 ms${busy ? ', in a turn' : ''}`, async t => {
     const f = windowsAgent(t); if (busy) void f.rpc.call('session/prompt', {}).catch(() => f.rpc.stop());
-    pipes[pipe](f.child); await turns(); f.clock.advance(100); await turns();
+    show(f.child); await turns(); f.clock.advance(100); await turns();
     assert.deepEqual(f.ended, [['/pid', '4242', '/T', '/F']]); f.exit(); await f.rpc.stop();
   });
 }
+
+test('nothing that an agent writes after a line of text is acted on while its end is waited for', async t => {
+  const f = windowsAgent(t), seen: string[] = [], sent: string[] = [];
+  f.rpc.onNotification = method => { seen.push(method); }; f.rpc.onRequest = async method => { seen.push(method); return {}; };
+  f.child.stdin.on('data', (data: Buffer) => { sent.push(String(data)); });
+  const frames = (n: number) => `{"jsonrpc":"2.0","method":"note${n}"}\n{"jsonrpc":"2.0","id":${n},"method":"ask${n}"}\n`;
+  f.child.stdout.write('Error: not logged in\n' + frames(1)); await turns(); f.child.stdout.write(frames(2)); await turns();
+  assert.deepEqual([seen, sent, f.ended], [[], [], []]);
+  f.clock.advance(100); await turns(); assert.equal(f.ended.length, 1); f.exit(); await f.rpc.stop();
+});
+
+test('an agent whose frame breaks the protocol is ended at once', async t => {
+  const f = windowsAgent(t); f.child.stdout.write('{"jsonrpc":"1.0"}\n'); await turns();
+  assert.equal(f.ended.length, 1); f.exit(); await f.rpc.stop();
+});
 
 test('an agent whose end this process sees late, after a standstill, is not ended by its id', async t => {
   const f = windowsAgent(t);
