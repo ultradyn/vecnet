@@ -501,11 +501,14 @@ def check_unread_config(events, rows, scope, acked, waiting):
 
 def check_previews(frames, later):
     """The screen never shows a second preview of one wake. From frame `later`
-    on there is a second wake, after the session's own ack; the first one's
-    preview may have left the screen by then."""
+    on there is a second wake, whose preview comes below the session's own ack;
+    the first one's preview may have left the screen by then."""
     before = [text.count(PREVIEW) for text in frames[:later]]
-    after = [text.rpartition("Acknowledged.")[2].count(PREVIEW) for text in frames[later:] if "Acknowledged." in text]
-    if max(before, default=0) != 1 or max(after, default=0) != 1 or after[-1] != 1:
+    parts = [text.rpartition("Acknowledged.") for text in frames[later:]]
+    after = [below.count(PREVIEW) for _, ack, below in parts if ack]
+    # Without an ack on the screen, rpartition leaves the whole frame in the last part.
+    once = all(part.count(PREVIEW) <= 1 for above, _, below in parts for part in (above, below))
+    if max(before, default=0) != 1 or not once or not after or after[-1] != 1:
         raise Fail("expected one collapsed pointer preview, and one more after the unreadable config")
 
 

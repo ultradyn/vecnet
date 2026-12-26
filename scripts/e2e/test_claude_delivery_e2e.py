@@ -204,10 +204,13 @@ class UnreadConfigTests(unittest.TestCase):
 
     def test_the_screen_shows_each_wake_once(self):
         one, acked = 'x\n' + harness.PREVIEW, 'ACK: acknowledge\nAcknowledged.\n'
-        for frames in (['', one, one + acked, acked + harness.PREVIEW], ['', one, one, one + acked + harness.PREVIEW]):
+        for frames in (['', one, one + acked, acked + harness.PREVIEW], ['', one, one, one + acked + harness.PREVIEW],
+                       ['', one, one + acked + harness.PREVIEW, one]):
             harness.check_previews(frames, 2)
         for frames in (['', one * 2, one, acked + harness.PREVIEW], ['', '', '', acked + harness.PREVIEW], ['', one, one, one + acked],
-                       ['', one, one, one], ['', one, one, acked + harness.PREVIEW * 2], ['', one]):
+                       ['', one, one, one], ['', one, one, acked + harness.PREVIEW * 2], ['', one],
+                       ['', one, one * 2, acked + harness.PREVIEW], ['', one, one * 2 + acked, acked + harness.PREVIEW],
+                       ['', one, one + acked + one + acked + harness.PREVIEW, acked + harness.PREVIEW]):
             with self.subTest(frames=frames), self.assertRaises(harness.Fail):
                 harness.check_previews(frames, 2)
 
