@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, relative, isAbsolute } from 'node:path';
-import { definePlugin, localPlatform } from '../../backend.ts';
+import { basename, join, resolve, relative, isAbsolute } from 'node:path';
+import { cleanupGit, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -122,7 +122,7 @@ class PaseoBackend implements Backend {
     const preferred = saved ? (JSON.parse(saved) as SessionRef).id : undefined;
     return refs.find(r => r.extra?.tag === tag && r.id === preferred) ?? refs.find(r => owns(String(r.extra?.tag), tag)) ?? null;
   }
-  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string }> {
+  async cleanupWorkspace(ref: SessionRef): Promise<{ removed: boolean; reason?: string; path?: string }> {
     // A launch that failed before any agent existed leaves only the tag in the
     // ledger job; the worktree's provenance was saved here when it was created.
     // Only that exact tag's record counts (never the id index: a failed launch has no id).
@@ -132,21 +132,33 @@ class PaseoBackend implements Backend {
     }
     const workspace = ref.extra?.workspace, branch = ref.extra?.branch;
     if (typeof workspace !== 'string' || typeof branch !== 'string' || !branch.startsWith('launch/')) return { removed: false, reason: 'missing_workspace_metadata' };
+    let ws: string;
     try {
-      const root = await realpath(this.config.workspace_root), ws = await realpath(workspace);
+      if (await hasMount(workspace)) return { removed: false, reason: 'mounted_directory' };
+      ws = await realpath(workspace);
+    } catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
+    try {
+      const root = await realpath(this.config.workspace_root);
       if (!inside(root, ws) || resolve(workspace) !== ws) return { removed: false, reason: 'outside_workspace_root' };
-      const git = (args: string[]) => this.bridge.git(['-C', ws, ...args]);
-      if (await git(['status', '--porcelain'])) return { removed: false, reason: 'dirty_workspace' };
+      // The job can have ended here while its settle kept failing. Without an answer from the bridge the agent may still run.
+      const ids = [ref.id, this.stored(ref).id], tag = String(ref.extra?.tag ?? '');
+      const agents = await this.bridge.agents(true).catch(() => undefined);
+      if (!agents) return { removed: false, reason: 'unreachable' };
+      if (agents.some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
+      const git = cleanupGit(this.ctx, ws);
       await git(['show-ref', '--verify', `refs/heads/${branch}`]);
-      if (await git(['symbolic-ref', '--short', 'HEAD']) !== branch) return { removed: false, reason: 'branch_mismatch' };
-      const records = (await git(['worktree', 'list', '--porcelain'])).split('\n\n');
-      for (const record of records) {
-        const lines = record.split('\n');
-        if (lines.includes(`branch refs/heads/${branch}`) && resolve(lines[0].slice('worktree '.length)) !== ws) return { removed: false, reason: 'branch_checked_out_elsewhere' };
+      if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
+      // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
+      const own = basename(await realpath(resolve(ws, await git(['rev-parse', '--git-dir'])))), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
+      for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {
+        // Fails when that one is on no branch.
+        if (await git(['symbolic-ref', '--quiet', `${other}/HEAD`]).catch(() => '') === `refs/heads/${branch}`) return { removed: false, reason: 'branch_checked_out_elsewhere' };
       }
+      const unsaved = await unsavedWork(this.ctx, ws);
+      if (unsaved) return { removed: false, reason: unsaved };
       const repo = typeof ref.extra?.repoRoot === 'string' ? ref.extra.repoRoot : ws;
-      await this.bridge.git(['-C', repo, 'worktree', 'remove', ws]);
-      return { removed: true };
+      try { await removeWorktree(this.ctx, repo, ws); return { removed: true }; }
+      catch { return { removed: false, reason: 'removal_failed', path: ws }; }
     } catch { return { removed: false, reason: 'workspace_unverifiable' }; }
   }
 }
@@ -291,7 +303,7 @@ class PaseoSession implements SessionHandle {
     if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
     const git = (args: string[]) => this.backend.bridge.git(['-C', extra.workspace as string, ...args]);
     const headSha = await git(['rev-parse', extra.branch]);
-    const dirty = await git(['status', '--porcelain']);
+    const dirty = await git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
     const commits = (await git(['log', '--format=%H', `${extra.base}..${extra.branch}`])).split('\n').filter(Boolean);
     await this.backend.bridge.json(['settle', this.ref.id]);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };
