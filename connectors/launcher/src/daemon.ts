@@ -232,6 +232,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     }
     /** The checks that are not over. One can go on after refreshHealth() has stopped waiting for it, and counts when it ends. */
     const checks = new Map<string, { began: number; done: Promise<void> }>();
+    const unanswered = new Set(backends.keys()); // No check of these has ended since the start.
+    // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
+    let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
+    const due = new Set<string>();
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -240,9 +244,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         try { caps = await backend.capabilities(); } catch { log.warn('backend capabilities unavailable', { backend: id }); }
         try { health = await backend.health(); } catch { log.warn('backend health unavailable', { backend: id }); }
         if (dead || checks.get(id) !== entry) return;
-        checks.delete(id);
+        checks.delete(id); unanswered.delete(id);
         if (caps) learned(id, caps, health);
         else info.set(id, { caps: info.get(id)?.caps ?? noCaps, health });
+        if (first.get(id) === entry) { due.add(id); look(); }
       })();
     }
     async function refreshHealth(): Promise<void> {
@@ -260,6 +265,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       }
     }
     await refreshHealth();
+    first = new Map(checks);
 
     // 4. Directory, outbox, reports, parent bridge.
     const dir = createDirectory({ hub, log });
@@ -290,7 +296,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       return { alias: job.project, repoRoot: p.repo_root, baseRef: job.input.base_ref ?? p.base_ref, ...(p.scratch === undefined ? {} : {scratch:p.scratch}) };
     };
     const launchDeps: LaunchDeps = {
-      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(),
+      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id),
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
@@ -416,7 +422,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
-        jobs.report(job.jobId, 'failed', { error: 'outcome_unknown', reason: 'deadline' });
+        // A job that is still 'accepted' was never started, so its outcome is known.
+        jobs.report(job.jobId, 'failed', { error: job.state === 'accepted' ? 'backend_unhealthy' : 'outcome_unknown', reason: 'deadline' });
         outbox.kick();
         ended(job.jobId);
       }
@@ -577,13 +584,20 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const tick = () => { clock.timer(ms, () => { void (async () => { try { await fn(); } catch { if (!dead) log.warn('periodic task failed'); } tick(); })(); }); };
       tick();
     };
-    every(RETRY_EVERY_MS, async () => {
-      if (pass.running || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
-      pass = { began: clock.now(), running: true };
-      // A job is ended only after this pass, so that its backend is asked first.
-      try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }); }
-      finally { pass.running = false; if (!dead) endUnattached(); }
-    });
+    async function askAgain(): Promise<void> {
+      if (pass.running) return; // It goes on with the backends that are due.
+      do {
+        const now = new Set(due); due.clear();
+        if (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0) return;
+        pass = { began: clock.now(), running: true };
+        // A job is ended only after this pass, so that its backend is asked first.
+        try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }, now); }
+        finally { pass.running = false; if (!dead) endUnattached(); }
+      } while (due.size && !signal.aborted && !dead);
+    }
+    every(RETRY_EVERY_MS, askAgain);
+    look = () => { if (!signal.aborted) detach(askAgain(), 'reattach'); };
+    if (due.size) look();
     // A reattach that hangs must not hold up a deadline.
     every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
     every(HOURLY_MS, async () => {

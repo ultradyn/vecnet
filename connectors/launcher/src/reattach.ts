@@ -30,9 +30,16 @@ function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
   });
   return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
 }
+function unreachable(job: JobRow, deps: LaunchDeps): ReattachOutcome {
+  markPending(job.jobId,deps);
+  return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
+}
 async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome> {
   const backend = deps.backends.get(job.backend);
   if (!backend) return lost(job,deps,'backend_missing');
+  // Read before the backend is asked: what it says before its first check has ended ends no job.
+  const wait = deps.unanswered?.(job.backend) ?? false;
+  if (wait && (job.state === 'accepted' || deps.ledger.kv('launch-failure').get(job.jobId))) return unreachable(job,deps);
   if (job.state === 'accepted') return {job,outcome:'launch_started',result:await startLaunch(job,deps)};
   if (deps.ledger.kv('launch-failure').get(job.jobId)) {
     const outcome = await recoverFailedLaunch(job,backend,deps,false);
@@ -40,12 +47,12 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
   }
   try {
     const ref = job.sessionRef ?? await backend.findByTag(`vl-${job.jobId}`);
-    if (!ref) return lost(job,deps);
+    if (!ref) return wait ? unreachable(job,deps) : lost(job,deps);
     // Save a discovered ref before the next network call: if that call is
     // unreachable, subsequent retries address this exact session directly.
     if (!job.sessionRef) deps.ledger.updateJob(job.jobId,{sessionRef:ref});
     const result = await backend.reattach(ref,deps.hooks(deps.ledger.job(job.jobId)!));
-    if (result.found === 'none') return lost(job,deps);
+    if (result.found === 'none') return wait ? unreachable(job,deps) : lost(job,deps);
     if (!recordRunning(job,result.handle,deps)) {
       await settleLateHandle(deps.ledger.job(job.jobId)!,result.handle,deps);
       return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
@@ -55,7 +62,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     const refusal = error instanceof Error ? (error as Error & { [OWNED_LAUNCH_REFUSAL]?: OwnedLaunchRefusal })[OWNED_LAUNCH_REFUSAL] : undefined;
     const current = deps.ledger.job(job.jobId)!;
     const known = current.sessionRef, proof = refusal?.ref;
-    if (job.backend === 'codex-app-server' && current.state === 'launching' && current.terminal === null &&
+    if (!wait && job.backend === 'codex-app-server' && current.state === 'launching' && current.terminal === null &&
         refusal && ['effective_policy','no_rollout'].includes(refusal.reason) && known && proof &&
         known.backend === backend.id && proof.backend === known.backend && proof.host === known.host && proof.id === known.id &&
         Object.keys(known.extra ?? {}).length === Object.keys(proof.extra ?? {}).length &&
@@ -65,8 +72,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};
     }
-    markPending(job.jobId,deps);
-    return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
+    return unreachable(job,deps);
   }
 }
 /** The job with the nearest deadline has the least time to wait for the others. */
@@ -76,8 +82,11 @@ export async function reattachAll(deps: LaunchDeps, ready: (job: JobRow) => bool
   for (const job of byDeadline(deps.ledger.openJobs())) if (ready(job)) results.push(await reattach(job,deps));
   return results;
 }
-/** `each` gets every outcome at once: a later reattach of the same pass can take long, or hang. */
-export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome) => void): Promise<ReattachOutcome[]> {
+/**
+ * `each` gets every outcome at once: a later reattach of the same pass can take long, or hang.
+ * The jobs of the backends in `due` are asked for now, whenever their next look would be.
+ */
+export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome) => void, due?: ReadonlySet<string>): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
   const jobs = byDeadline(deps.ledger.openJobs());
   // A late handle may still need cleanup after its job released capacity.
@@ -87,7 +96,7 @@ export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome)
   }
   for (const {jobId} of jobs) {
     const job = deps.ledger.job(jobId)!; // It can have ended while the pass was at an earlier job.
-    if (!job.reattachPending || !pendingDue(job,deps)) continue;
+    if (!job.reattachPending || !(due?.has(job.backend) || pendingDue(job,deps))) continue;
     const result = await reattach(job,deps);
     results.push(result); each?.(result);
   }

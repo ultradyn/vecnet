@@ -343,7 +343,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 |---|---|
 | `policy_denied` | `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon` |
 | `cap_reached` | `details {limit, running, open}`; `limit` names the cap (`limits.max_sessions`, `max_open_sessions`, `launches_per_hour`, …) |
-| `backend_unhealthy` | The backend is down; retry later or pick another launcher |
+| `backend_unhealthy` | The backend is down; retry later or pick another launcher. With `reason: "deadline"` the job was accepted before a restart of the launcher, but its backend was not ready before the job's deadline; nothing was started |
 | `backend_error` | The launch call failed; `settled_orphan: true` when a half-started session was found and settled |
 | `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
@@ -409,7 +409,7 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 | `Event stream refused`, then nothing arrives | The hub or a proxy in front of it answered `GET /v1/events` with that status. The launcher keeps trying, and logs this once for each outage |
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
-| `backend not ready after 10 s` | The launcher starts without waiting longer for this backend. It refuses the backend's launches with `backend_unhealthy` until the check that is still running ends, and tries to reattach its open jobs every 30 s. `just ln-run check` shows what is wrong if it stays down |
+| `backend not ready after 10 s` | The launcher starts without waiting longer for this backend. It refuses the backend's launches with `backend_unhealthy` until the check that is still running ends. Meanwhile it looks for the sessions of the backend's open jobs every 30 s, and every 10 minutes once a job has waited for an hour, but ends no job as lost and starts none that it had accepted before. When the check ends it goes on with all of them at once. A check that takes over 10 minutes is given up for a new one, and then they go on at their next look after that has ended. `just ln-run check` shows what is wrong if the backend stays down |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |
 | `backend_error` on `full-access` (T3) | `vecnet-launcher` is not in `full_access.callers`; see [T3 prerequisites](#t3-prerequisites) |
 | A requester's replies get 422 `expired` | It replied to an old reply; reply to the launch message |
