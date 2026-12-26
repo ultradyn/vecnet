@@ -944,6 +944,12 @@ func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // Without git.
 	top := filepath.VolumeName(root) + string(filepath.Separator)
 	ofProject, ofUser := filepath.Join(project, ".codex", "hooks.json"), filepath.Join(root, "home", ".codex", "hooks.json")
+	inTop := root // or what is above it, directly in the root
+	for filepath.Dir(inTop) != top {
+		inTop = filepath.Dir(inTop)
+	}
+	link := filepath.Join(root, "link")
+	linked := os.Symlink(inTop, link) == nil && hookSamePath(link, inTop) // Windows can refuse it.
 	for _, tc := range []struct {
 		name, cwd, target, session, saved string
 		refused                           bool
@@ -956,6 +962,7 @@ func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
 		{"file for Codex in the root", top, filepath.Join(top, ".codex", "hooks.json"), "", "", true},
 		{"file for pi in the root", top, filepath.Join(top, ".pi", "extensions", "x.ts"), "", "", true},
 		{"another file in the root", top, filepath.Join(top, "x.ts"), "", "", true},
+		{"link into the root", top, link, "", "", linked},
 		{"file in the root from elsewhere", project, filepath.Join(top, ".codex", "hooks.json"), "", "", true},
 		{"session in the root", project, ofProject, top, "", true},
 		{"saved project in the root", project, ofProject, "", top, true},
