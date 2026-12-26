@@ -183,11 +183,11 @@ func TestCLITestsAreIsolated(t *testing.T) {
 // Without this a test that forgets a directory of its own would register the
 // checkout, or write hooks into it, and leave no trace beside its sources.
 func TestCLITestsDoNotFindTheCheckout(t *testing.T) {
-	here, err := filepath.EvalSymlinks(".")
+	here, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if here, err = filepath.Abs(here); err != nil {
+	if here, err = filepath.EvalSymlinks(here); err != nil { // The working directory can be a link.
 		t.Fatal(err)
 	}
 	a := &app{ctx: t.Context(), getenv: os.Getenv}
@@ -202,6 +202,9 @@ func TestCLITestsDoNotFindTheCheckout(t *testing.T) {
 // The inventory asks git with the caller's environment: a checkout named there
 // is not the project, but the limit of the search holds.
 func TestLocalProjectIdentityAndGitVariables(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
 	root, err := localRegistryCanonical(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
