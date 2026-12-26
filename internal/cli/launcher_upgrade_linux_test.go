@@ -506,14 +506,37 @@ func launcherTestProcess(t *testing.T, f launcherFixture) int {
 // A start that takes long is no failure: the next pass finds the launcher up, and
 // does not start it a second time.
 func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
-	for _, automatic := range []bool{true, false} {
-		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+	for _, tc := range []struct{ automatic, second bool }{{true, false}, {false, false}, {true, true}} {
+		automatic := tc.automatic
+		t.Run(fmt.Sprintf("automatic=%t second restart=%t", automatic, tc.second), func(t *testing.T) {
 			f, a, project, art, state := launcherUpgradeFixture(t, true)
 			launcherTestWatch(t, 200*time.Millisecond, 600*time.Millisecond)
 			before := launcherTestRead(t, art.Path)
 			pid := launcherTestProcess(t, f)
-			launcherTestOnRestart(t, state, "on-restart", fmt.Sprintf(`echo %d > "$state/pid"`, pid))
 			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			restarts := 1
+			if tc.second {
+				// The first one failed an hour ago, and its time is not that of the second.
+				restarts = 2
+				launcherTestOnRestart(t, state, "fail-restart", "")
+				if _, err := a.repairLauncherArtifactFor(project, art, automatic); err == nil {
+					t.Fatal("a failed service manager counted as done")
+				}
+				os.Remove(filepath.Join(state, "fail-restart"))
+				var intent launcherRepairIntent
+				if err := json.Unmarshal(launcherTestRead(t, pending), &intent); err != nil {
+					t.Fatal(err)
+				}
+				if !intent.Restarting || intent.RestartAt.IsZero() {
+					t.Fatalf("no restart noted: %+v", intent)
+				}
+				intent.RestartAt = intent.RestartAt.Add(-time.Hour)
+				intent.Checksum = intent.checksum()
+				if err := os.WriteFile(pending, launcherManagedJSON(intent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			launcherTestOnRestart(t, state, "on-restart", fmt.Sprintf(`echo %d > "$state/pid"`, pid))
 			// The upgrade can have waited for its restart much longer than the launcher
 			// has had for its start.
 			launcherTestOnRestart(t, state, "on-reload", `/bin/touch -d '1 hour ago' '`+pending+`'`)
@@ -550,7 +573,7 @@ func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
 			if _, err := os.Stat(pending); !os.IsNotExist(err) {
 				t.Fatalf("still pending: %v", err)
 			}
-			if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 {
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != restarts {
 				t.Fatalf("%d restarts", n)
 			}
 		})
