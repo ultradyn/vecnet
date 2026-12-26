@@ -143,3 +143,58 @@ func TestPrincipalAckOutlivesPeer(t *testing.T) {
 		t.Errorf("delivery = %q, want accepted", s)
 	}
 }
+
+// A receipt ends with its credential as an ack does.
+func TestReceiptEndsWithItsCredential(t *testing.T) {
+	for _, state := range []string{"processed", "read", "failed"} {
+		for _, how := range []string{"stopped", "archived", "rotated"} {
+			t.Run(state+", "+how, func(t *testing.T) {
+				env := testhub.Start(t)
+				a, aSec := env.NewPeer("grokbot", "a")
+				b, bSec := env.NewPeer("session", "b")
+				dly := mustSend(t, env, aSec, holdReq("hold-1", b)).Deliveries[0].DeliveryID
+				status, code, body := doMeanwhile(t, env, bSec, "POST", "/v1/receipts",
+					map[string]string{"delivery_id": dly, "state": state, "note": "late"}, endings(env, b)[how])
+				if status != http.StatusForbidden || code != "forbidden" {
+					t.Errorf("receipt = %d %s, want 403 forbidden", status, body)
+				}
+				if n := count(t, env, `SELECT count(*) FROM deliveries WHERE dly_id = ? AND state = 'queued' AND read_at IS NULL`, dly); n != 1 {
+					t.Error("the refused receipt changed the delivery")
+				}
+				if rs := receipts(t, env, a); len(rs) != 0 {
+					t.Errorf("a's receipts = %+v, want none", rs)
+				}
+				if n := count(t, env, `SELECT count(*) FROM audit WHERE action = 'receipt'`); n != 0 {
+					t.Errorf("receipt audit rows = %d, want 0", n)
+				}
+			})
+		}
+	}
+}
+
+// The principal of a peer stopped meanwhile still posts receipts for it, until its
+// own credential ends.
+func TestPrincipalReceiptOutlivesPeer(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, aSec := env.NewPeer("grokbot", "a")
+	prn, prnSec := env.NewPrincipal("owner")
+	b, _ := peerUnder(t, env, "session", "b", prn)
+	dly := mustSend(t, env, aSec, holdReq("hold-1", b)).Deliveries[0].DeliveryID
+	receipt := func(state string) map[string]string { return map[string]string{"delivery_id": dly, "state": state} }
+	if status, _, body := doMeanwhile(t, env, prnSec, "POST", "/v1/receipts", receipt("processed"), endings(env, b)["stopped"]); status != http.StatusNoContent {
+		t.Errorf("receipt for a peer stopped meanwhile = %d %s, want 204", status, body)
+	}
+	if status, code, body := doMeanwhile(t, env, prnSec, "POST", "/v1/receipts", receipt("failed"), func() error {
+		_, err := env.Hub.Auth.Rotate(ctx, "principal", prn)
+		return err
+	}); status != http.StatusForbidden || code != "forbidden" {
+		t.Errorf("receipt with a rotated principal credential = %d %s, want 403 forbidden", status, body)
+	}
+	if s, _ := deliveryState(t, env, dly); s != "processed" {
+		t.Errorf("delivery = %q, want processed", s)
+	}
+	if rs := receipts(t, env, a); len(rs) != 1 || rs[0].State != "processed" || rs[0].By != b {
+		t.Errorf("a's receipts = %+v, want processed by %s alone", rs, b)
+	}
+}
