@@ -74,6 +74,9 @@ def verify_proof(run):
         meta = read_json("00-run-meta.json")
         require(meta["nonce"] == summary["nonce"])
 
+    with gate("unchanged source"):
+        require(results["build"]["modified"] is False)
+
     with gate("no provision"):
         require(meta["provisions"] == [] and meta["canary_opt_in"] == harness.CANARY_ENABLE
                 and "claude_code_version_provision" not in meta)
@@ -518,6 +521,7 @@ def build_page(run, page_dir, summary, meta, index):
                 <dd>Wake <code>{E(results['backlog']['delivery_id'])}</code> was sent before the canary record existed. The first admission baselined at the hub head past it (<a href="assets/33-baseline.json">baseline</a>), it never entered the claim lifecycle, and no frame or transcript row carries a pointer for it. It stays on the legacy inbox path, so it remains readable and unacked.</dd>
                 <dt>A rejected stored cursor rebaselines</dt>
                 <dd>The hub came back with its event log under a new epoch, so it refuses the scope's stored cursor <code>{E(results['rebaseline']['stored_before'])}</code> with <code>cursor_purged</code>. The running daemon logged one <code>claude_delivery_cursor_rejected</code>, then one <code>claude_delivery_scope_baselined</code> at <code>{E(results['rebaseline']['stored_after'])}</code>, and no retry loop followed (<a href="assets/75-rebaseline.json">record</a>).</dd>
+                <dt>A hold message stays in the inbox</dt>
                 <dd>Delivery <code>{E(hold['delivery_id'])}</code> quarantined <code>{E(hold['state'])}</code>/<code>{E(hold['disposition'])}</code>; no native pointer in any captured frame, no transcript row, still readable in the inbox (<a href="assets/71-hold-inbox.json">inbox read</a>), never acked.</dd>
                 <dt>SIGKILL between <code>attempting</code> and the write</dt>
                 <dd>The canary crash seam killed the daemon after <code>attempting</code> was durable and before any byte could leave (exit 137). No captured frame contains a native pointer for this control message. The replacement host recovered the claim to <code>{E(crash['final_state'])}</code> (<code>{E(crash['reason'])}</code>) and never resent: the parsed claim is unchanged after a later reconcile tick and the transcript holds zero rows for the marker (<a href="assets/82-crash-claim.json">claim record</a>).</dd>

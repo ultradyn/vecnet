@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pwd
+import re
 import secrets
 import shutil
 import signal
@@ -521,6 +522,27 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.report(out=Gone(), **{'teardown.side_effect': lambda _: harness.log('phase 13')}), (0, None))
 
 
+class SourceTests(unittest.TestCase):
+    def test_a_tree_with_changes_is_not_reported_as_its_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*argv):
+                subprocess.run(['git', '-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.hooksPath=/dev/null',
+                                *argv], check=True, capture_output=True)
+            adapter = Path(tmp) / 'adapter.ts'
+            git('init', '-q')
+            adapter.write_text('one')
+            git('add', '.')
+            git('commit', '-q', '-m', 'one')
+            clean = harness.source_state(tmp)
+            self.assertRegex(clean['commit'], '^[0-9a-f]{40}$')
+            self.assertIs(clean['modified'], False)
+            adapter.write_text('two')
+            self.assertEqual(harness.source_state(tmp), clean | dict(modified=True))
+            git('checkout', '-q', '.')
+            adapter.with_name('new.go').write_text('package main')
+            self.assertIs(harness.source_state(tmp)['modified'], True)
+
+
 class ClientTests(unittest.TestCase):
     def test_only_scripted_versions_are_driven(self):
         for version in ('2.1.322', '2.1.357'):
@@ -659,7 +681,7 @@ class PageTests(unittest.TestCase):
         crash = claims['crash'] | dict(state='uncertain', disposition='uncertain', reason='restart_may_have_written')
         waited = [dict(marker=f'UNREAD-{n}-E2E-test', message_id=f'msg_{n}', delivery_id=f'dly_{n}') for n in ('acked', 'waiting')]
         delivered = dict(outcome='delivered', model_requests=2, turns=1, claim='released/attempted', in_inbox=True)
-        results = dict(build=dict(commit='test-commit', claude='2.1.322'), enrollment=dict(phase='registered'),
+        results = dict(build=dict(commit='test-commit', modified=False, claude='2.1.322'), enrollment=dict(phase='registered'),
                        admission=dict(binding_key=scope, generation=generation), positive=positive,
                        hold=hold, crash=crash | dict(final_state='uncertain'),
                        cap=claims['cap'] | dict(pending=129, blocked=True),
@@ -845,6 +867,21 @@ class PageTests(unittest.TestCase):
         claim['after_restart']['state'] = 'released'
         self.put(path.name, claim)
         self.assert_failed_build('control final states')
+
+    def change_results(self, **changes):
+        summary = json.loads((self.evidence / '98-summary.json').read_text())
+        for name, change in changes.items():
+            summary['results'][name] |= change
+        self.put('98-summary.json', summary)
+
+    def test_a_run_of_changed_code_withholds_proof(self):
+        self.change_results(build=dict(modified=True))
+        self.assert_failed_build('unchanged source')
+
+    def test_each_control_has_its_heading(self):
+        self.assertEqual(self.build().returncode, 0)
+        controls = (self.page / 'index.html').read_text().partition('<dl>')[2].partition('</dl>')[0]
+        self.assertEqual(re.findall(r'<(dt|dd)>', controls), ['dt', 'dd'] * controls.count('<dd>'))
 
     def test_provisioned_meta_withholds_proof(self):
         meta = json.loads((self.evidence / '00-run-meta.json').read_text())

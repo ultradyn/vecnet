@@ -317,6 +317,13 @@ def find_program(name: str, given: str) -> Path:
     return Path(found).resolve()
 
 
+def source_state(repo) -> dict:
+    """The commit that is built and run, and whether the tree has changes that it does not name."""
+    git = f"git --no-optional-locks -C {shlex.quote(str(repo))}"
+    return {"commit": must(f"{git} rev-parse HEAD", "git rev-parse").strip(),
+            "modified": bool(must(f"{git} status --porcelain", "git status").strip())}
+
+
 def client_version(text: str) -> str:
     """The version, if the dialogs and the transcript rows of this client are known here."""
     m = re.fullmatch(r"(\d+\.\d+\.\d+) \(Claude Code\)\s*", text)
@@ -981,11 +988,13 @@ class Harness:
         self.sockdir.chmod(0o700)
         self.cconfig.chmod(0o700)
         self.home.chmod(0o700)  # the local registry requires an owner-only HOME
-        commit = must(f"git -C {self.repo} rev-parse HEAD", "git rev-parse").strip()
+        build = source_state(self.repo)
+        if build["modified"]:
+            log(f"{self.repo} has changes that are not committed, so no proof page can be built from this run")
         must(f"cd {self.repo} && CGO_ENABLED=0 go build -o {self.bin / 'vecnet'} ./cmd/vecnet && "
              f"CGO_ENABLED=0 go build -o {self.bin / 'vecnet-hub'} ./cmd/vecnet-hub", "go build")
         (self.bin / "vecnet").chmod(0o755)
-        self.record("build", {"commit": commit})
+        self.record("build", build)
 
     def client_check(self) -> None:
         """Nothing has started the client before this, and nothing does if the sandbox does not hold."""
