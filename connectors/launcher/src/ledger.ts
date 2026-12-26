@@ -174,7 +174,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       result: r.result === null ? undefined : JSON.parse(r.result as string), createdAt: Number(r.created_at),
     }));
   }
-  let depth = 0;
+  let depth = 0, setAsideAt = -Infinity;
   const ledger: Ledger = {
     tx(fn) {
       const level = depth;
@@ -194,7 +194,17 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     cursor: () => ledger.kv('ledger').get('cursor') ?? null,
     setCursor(c) { ledger.kv('ledger').set('cursor', c); },
     admit: row => insert('ingress', row.deliveryId, { ...row, state: 'queued', note: null }),
-    queued: limit => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit),
+    queued(limit) {
+      const look = () => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit);
+      try { return look(); }
+      catch (err) {
+        // A row that cannot be read stayed there when the opening could not write. The look for it reads the whole table.
+        if (depth > 0 || clock.now() - setAsideAt < 60_000) throw err;
+        setAsideAt = clock.now();
+        try { setUnreadableAside(db, clock, log); } catch { throw err; }
+        return look();
+      }
+    },
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
     deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),
