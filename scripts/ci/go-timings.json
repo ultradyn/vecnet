@@ -4790,7 +4790,6 @@
         "TestLauncherWindowsRepairPendingDriftIntent": 16.75,
         "TestTwoWatchesFollowAtTime": 4.74,
         "TestLauncherWindowsRepairRejectsTaskAndPublicationDrift": 26.75,
-        "TestLauncherWindowsRepairPendingDriftActive": 17,
         "TestDispatchNoRetryAfterStdin": 3.81,
         "TestHookSessionStartFirstRun": 0.82,
         "TestLauncherWindowsRepairLockAndCancellation": 3.41,
@@ -9305,7 +9304,8 @@
         "raised": 1
       },
       "dropped": [
-        "windows TestLauncherWindowsRepairPendingDriftEnabled"
+        "windows TestLauncherWindowsRepairPendingDriftEnabled",
+        "windows TestLauncherWindowsRepairPendingDriftActive"
       ],
       "sources": [
         {

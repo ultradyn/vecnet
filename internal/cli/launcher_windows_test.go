@@ -478,6 +478,66 @@ func TestLauncherWindowsRepairStartsAReleaseThatWasSeenRunning(t *testing.T) {
 	}
 }
 
+// A task that was stopped when its upgrade began and that its user started since is
+// upgraded like one that was running, and asked for its sessions like it.
+func TestLauncherWindowsRepairTakesOverThatTheTaskWasStarted(t *testing.T) {
+	_, a, manager, project, art := launcherWindowsStartedMeanwhile(t)
+	a.launcherEnds = func(launcherManaged, launcherSays) error {
+		manager.calls = append(manager.calls, "asks")
+		return nil
+	}
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil || done.Version != "0.3.0" || !manager.state.Active || manager.state.Enabled {
+		t.Fatalf("not upgraded: %+v %v; task %+v", done, err, manager.state)
+	}
+	calls := strings.Join(manager.calls, "\n")
+	restart := strings.Index(calls, "restart ")
+	if strings.Count(calls, "restart ") != 1 || !strings.Contains(calls, "register ") || !strings.Contains(calls[:restart], "asks") {
+		t.Fatalf("task calls: %s", calls)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+		t.Fatalf("still pending: %v", err)
+	}
+}
+func TestLauncherWindowsRepairWaitsForASessionOfAStartedTask(t *testing.T) {
+	f, a, manager, project, art := launcherWindowsStartedMeanwhile(t)
+	if err := platform.MkdirAll(f.paths.State, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := launcherOpenDir(f.paths.State, f.paths.State, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	status := launcherSessions{Schema: 1, PID: os.Getpid(), ProcessStart: procStart(os.Getpid()), WrittenAt: time.Now().UnixMilli(), Sessions: 1}
+	if err := launcherDurableWrite(root, launcherStatusFile, launcherManagedJSON(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || deferred.sessions != 1 {
+		t.Fatalf("not deferred: %v", err)
+	}
+	if calls := strings.Join(manager.calls, "\n"); strings.Contains(calls, "register ") || strings.Contains(calls, "restart ") || !manager.state.Active {
+		t.Fatalf("task calls: %s", calls)
+	}
+}
+
+// launcherWindowsStartedMeanwhile leaves an upgrade to 0.3.0 pending that began while
+// the task was stopped, and has its user start the task.
+func launcherWindowsStartedMeanwhile(t *testing.T) (launcherFixture, *app, *launcherFakeTasks, string, localArtifact) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	f, a, manager, project, art := launcherWindowsRepairFixture(t, false, false)
+	localVersion = "0.3.0"
+	manager.failRegister = true
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("did not leave pending repair")
+	}
+	manager.failRegister = false
+	manager.state.Active, manager.calls = true, nil
+	return f, a, manager, project, art
+}
+
 // The launcher and this CLI read each other's file, and each refuses one that
 // another user could have written. Only a real Node on Windows shows who owns the
 // files that it writes.
@@ -901,7 +961,7 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 }
 
 // Each drift case is an independent root so native whole-root scheduling can
-// place it without a seven-fixture indivisible straggler. Assertions stay shared.
+// place it without a many-fixture indivisible straggler. Assertions stay shared.
 func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
 	launcherWindowsRepairOfADisabled(t, false, func(m *launcherFakeTasks) { m.failRegister = true })
 }
@@ -923,9 +983,6 @@ func launcherWindowsRepairOfADisabled(t *testing.T, active bool, prepare func(*l
 	if manager.state.Enabled || manager.state.Active {
 		t.Fatalf("turned on again: %+v", manager.state)
 	}
-}
-func TestLauncherWindowsRepairPendingDriftActive(t *testing.T) {
-	launcherWindowsRepairPendingDrift(t, "active")
 }
 func TestLauncherWindowsRepairPendingDriftTask(t *testing.T) {
 	launcherWindowsRepairPendingDrift(t, "task")
@@ -952,8 +1009,6 @@ func launcherWindowsRepairPendingDrift(t *testing.T, kind string) {
 	manager.failRegister = false
 	manager.calls = nil
 	switch kind {
-	case "active":
-		manager.state.Active = true
 	case "task":
 		manager.state.Definition.Executable = `C:\custom\node.exe`
 	default:
