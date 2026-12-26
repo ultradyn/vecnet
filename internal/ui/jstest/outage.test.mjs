@@ -271,6 +271,12 @@ test('a stream that missed the restart notice waits as the notice says too', () 
   assert.equal(b.lost(), 6000);
   at += 5000;
   assert.equal(a.lost(), 2000);
+  // The longest notice that the hub gives, at the end of its random part.
+  for (const random of [() => 0, () => 0.5, () => 1]) {
+    const outage = createOutage(() => at), [a, b] = [outage.stream(random), outage.stream(random)];
+    const heard = a.hint(60000), missed = b.lost();
+    assert.ok(missed > heard && missed <= heard + 2000, `heard ${heard} ms, missed ${missed} ms`);
+  }
 });
 
 test('an answer that a busy stream gets while the hub stops does not cut the announced wait short', () => {

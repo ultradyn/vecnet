@@ -89,8 +89,9 @@ export function createOutage(now = Date.now) {
           }
           if (quiet) tries = QUIET_TRIES;
           const gap = retryDelay(quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
-          // Never from a time far ahead, which a clock set back leaves.
-          last = (last > at && last - at <= 2 * MAX ? last : at) + gap;
+          // Never from a time further ahead than the longest hint (72 s with its
+          // random part), which a clock set back leaves.
+          last = (last > at && last - at <= 3 * MAX ? last : at) + gap;
           return last - at;
         },
       };
