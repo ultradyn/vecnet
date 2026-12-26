@@ -887,18 +887,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	defer func() { release() }()
 	mayRestart := func() error {
 		release()
-		sessions, end, e := launcherAskDrain(config)
+		says, end := launcherAskDrain(config)
 		release = end
 		if automatic {
-			if e == nil && sessions != 0 {
-				e = launcherDefer(root, target.Raw, sessions)
-			}
-			return e
+			return launcherDefer(root, target.Raw, says)
 		}
 		if a.launcherEnds == nil {
 			return nil
 		}
-		return a.launcherEnds(meta.Profile, sessions)
+		return a.launcherEnds(meta.Profile, says)
 	}
 	unitRoot, err := launcherOpenDir(filepath.Dir(meta.UnitPath), filepath.Dir(meta.UnitPath), false)
 	if err != nil {

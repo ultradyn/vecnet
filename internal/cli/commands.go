@@ -305,9 +305,9 @@ type app struct {
 	// for isolated repair fixtures. Nil retains native platform selection.
 	localLauncherTasks func(context.Context) ([]string, error)
 	localRepairStart   func(*exec.Cmd) error // process port for isolated maintenance tests
-	// launcherEnds is asked before an explicit repair restarts a launcher with that
-	// many sessions, -1 if it does not say. Nil agrees.
-	launcherEnds         func(profile string, sessions int) error
+	// launcherEnds is asked before an explicit repair restarts a launcher that says
+	// this. Nil agrees.
+	launcherEnds         func(profile string, says launcherSays) error
 	localProjectRoot     string // saved enrollment target during repair; never ownership
 	localEnrollmentRetry bool   // saved intent must never clear durable unbind opt-out
 }

@@ -42,11 +42,14 @@ type launcherDrain struct {
 
 // launcherDeferredError is an upgrade that waits for the sessions of a running
 // launcher. sessions is -1 when the launcher does not say how many it has.
-type launcherDeferredError struct{ sessions int }
+type launcherDeferredError struct {
+	sessions int
+	why      string
+}
 
 func (e *launcherDeferredError) Error() string {
 	if e.sessions < 0 {
-		return "pending: the running launcher does not say how many sessions a restart would end; run `vecnet repair` once they are done"
+		return "pending: the running launcher does not say how many sessions a restart would end (" + e.why + "); run `vecnet repair` once they are done"
 	}
 	return "pending: " + launcherSessionCount(e.sessions) + ", which a restart would end; automatic maintenance tries again later, and `vecnet repair` goes on now"
 }
@@ -89,76 +92,104 @@ func launcherReadStatus(config []byte) (status launcherSessions, err error) {
 	return status, launcherDecode(raw, &status)
 }
 
-// launcherReadSessions returns the status of the launcher that runs now. ok is
-// false without a current one: an older launcher writes none.
-func launcherReadSessions(root *launcherRoot) (status launcherSessions, ok bool) {
-	raw, err := launcherManagedRead(root, launcherStatusFile)
-	if err != nil || launcherDecode(raw, &status) != nil || status.Schema != 1 || status.PID <= 0 || status.Sessions < 0 {
-		return launcherSessions{}, false
-	}
-	if alive, known := procAlive(status.PID); known && !alive {
-		return launcherSessions{}, false
-	}
-	if start := procStart(status.PID); start != "" && status.ProcessStart != "" && start != status.ProcessStart {
-		return launcherSessions{}, false
-	}
-	age := time.Since(time.UnixMilli(status.WrittenAt))
-	return status, age <= launcherStatusAge && age >= -launcherStatusAge
+// launcherSays is what the running launcher says about its sessions.
+type launcherSays struct {
+	sessions int           // that a restart ends; -1 when it is not known
+	age      time.Duration // of a number that is not current
+	why      string        // what is wrong with the number; empty when it holds until the restart
 }
 
-// launcherAskDrain asks a running launcher to take no new job, and returns the
-// number of sessions that a restart ends, or -1 when it does not say. The number
-// is read after the request: the launcher announces a job before it looks for one,
-// so that no job starts unseen. end takes the request back.
-func launcherAskDrain(config []byte) (sessions int, end func(), err error) {
+// launcherReadSessions reads what the launcher says that runs now. pid is 0 when
+// the file is not from a process that still runs.
+func launcherReadSessions(root *launcherRoot) (says launcherSays, pid int) {
+	unknown := func(why string) (launcherSays, int) { return launcherSays{sessions: -1, why: why}, 0 }
+	raw, err := launcherManagedRead(root, launcherStatusFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return unknown("this version does not say how many")
+	}
+	if err != nil {
+		return unknown("its " + launcherStatusFile + " cannot be used: " + err.Error())
+	}
+	var status launcherSessions
+	if launcherDecode(raw, &status) != nil || status.Schema != 1 || status.PID <= 0 || status.Sessions < 0 {
+		return unknown("its " + launcherStatusFile + " is damaged")
+	}
+	start := procStart(status.PID)
+	if alive, known := procAlive(status.PID); known && !alive || start != "" && status.ProcessStart != "" && start != status.ProcessStart {
+		return unknown("it has not said yet how many")
+	}
+	age := time.Since(time.UnixMilli(status.WrittenAt)).Abs()
+	if age <= launcherStatusAge {
+		return launcherSays{sessions: status.Sessions}, status.PID
+	}
+	says = launcherSays{status.Sessions, age, "it last said how many " + age.Round(time.Second).String() + " ago"}
+	if says.sessions == 0 {
+		says.sessions = -1
+	}
+	return says, status.PID
+}
+
+// launcherAskDrain asks a running launcher to take no new job, and returns what it
+// says after that: the launcher announces a job before it looks for a request, so
+// that no job starts unseen. end takes the request back.
+func launcherAskDrain(config []byte) (says launcherSays, end func()) {
 	end = func() {}
 	dir, err := launcherStateDir(config)
-	if err != nil {
-		return -1, end, err
+	var root *launcherRoot
+	if err == nil {
+		root, err = launcherOpenDir(dir, dir, false)
 	}
-	root, err := launcherOpenDir(dir, dir, false)
 	if errors.Is(err, os.ErrNotExist) {
-		return -1, end, nil
+		return launcherSays{sessions: -1, why: "this version does not say how many"}, end
 	}
 	if err != nil {
-		return -1, end, err
+		return launcherSays{sessions: -1, why: err.Error()}, end
 	}
-	status, ok := launcherReadSessions(root)
-	if !ok {
+	says, pid := launcherReadSessions(root)
+	if pid == 0 {
 		root.Close()
-		return -1, end, nil
+		return says, end
+	}
+	if err = launcherDurableWrite(root, launcherDrainFile, launcherManagedJSON(launcherDrain{1, pid, time.Now().UnixMilli()}), 0o600); err != nil {
+		root.Close()
+		if says.why == "" {
+			says.why = "it could not be asked to take no new job: " + err.Error()
+		}
+		return says, end
 	}
 	end = func() {
 		_ = root.Remove(launcherDrainFile)
 		root.Close()
 	}
-	if err = launcherDurableWrite(root, launcherDrainFile, launcherManagedJSON(launcherDrain{1, status.PID, time.Now().UnixMilli()}), 0o600); err != nil {
-		end()
-		return -1, func() {}, err
-	}
-	if status, ok = launcherReadSessions(root); !ok {
-		return -1, end, nil
-	}
-	return status.Sessions, end, nil
+	says, _ = launcherReadSessions(root)
+	return says, end
 }
 
 // launcherEndsSessions tells the user of an explicit repair what the restart of a
 // launcher ends, and asks once for each launcher, or again when it became more.
-func (a *app) launcherEndsSessions(yes bool) func(profile string, sessions int) error {
+func (a *app) launcherEndsSessions(yes bool) func(profile string, says launcherSays) error {
 	agreed, refused := map[string]int{}, map[string]error{}
-	return func(profile string, sessions int) error {
+	return func(profile string, says launcherSays) error {
+		sessions := says.sessions
 		if refused[profile] != nil {
 			return refused[profile]
 		}
 		if before, ok := agreed[profile]; ok && sessions <= before {
 			return nil
 		}
-		what := "ends " + launcherSessionCount(sessions)
-		if sessions < 0 {
-			what = "ends its running ACP jobs, if it has any; this version does not say how many"
+		count := launcherSessionCount(max(sessions, 0))
+		if says.age > 0 {
+			count = "at least " + count
 		}
-		if sessions != 0 {
-			a.warn("the upgrade restarts launcher %s, which %s", profile, what)
+		switch {
+		case sessions < 0:
+			a.warn("the upgrade restarts launcher %s, which ends its running ACP jobs, if it has any; %s", profile, says.why)
+		case says.why != "" && sessions > 0:
+			a.warn("the upgrade restarts launcher %s, which ends %s; %s", profile, count, says.why)
+		case says.why != "":
+			a.warn("the upgrade restarts launcher %s, and a job that starts before that ends with it; %s", profile, says.why)
+		case sessions > 0:
+			a.warn("the upgrade restarts launcher %s, which ends %s", profile, count)
 		}
 		if sessions != 0 && !yes {
 			switch terminal := !a.json && isTerminal(a.stdin) && isTerminal(a.stdout); {
@@ -172,7 +203,7 @@ func (a *app) launcherEndsSessions(yes bool) func(profile string, sessions int) 
 					refused[profile] = errors.New("not restarted, as you chose; run `vecnet repair` again once its sessions are done")
 				}
 			case sessions > 0:
-				refused[profile] = fmt.Errorf("not restarted, because that ends %s; run `vecnet repair --yes` to go on, or wait until they are done", launcherSessionCount(sessions))
+				refused[profile] = fmt.Errorf("not restarted, because that ends %s; run `vecnet repair --yes` to go on, or wait until they are done", count)
 			}
 		}
 		if refused[profile] == nil {
@@ -187,6 +218,7 @@ type launcherDeferred struct {
 	At       time.Time `json:"at"`
 	Target   string    `json:"target"` // hash of the record that the upgrade makes
 	Sessions int       `json:"sessions"`
+	Why      string    `json:"why,omitempty"` // the number is not known
 }
 
 func launcherStillDeferred(root *launcherRoot, target []byte) error {
@@ -198,11 +230,23 @@ func launcherStillDeferred(root *launcherRoot, target []byte) error {
 	if age := time.Since(d.At); age < 0 || age >= launcherDeferral {
 		return nil
 	}
-	return &launcherDeferredError{d.Sessions}
+	return &launcherDeferredError{d.Sessions, d.Why}
 }
-func launcherDefer(root *launcherRoot, target []byte, sessions int) error {
-	if err := launcherAtomicWrite(root, launcherDeferredFile, launcherManagedJSON(launcherDeferred{1, time.Now().UTC(), launcherHash(target), sessions})); err != nil {
+
+// launcherDefer puts an automatic upgrade off, unless the launcher says that a
+// restart ends nothing.
+func launcherDefer(root *launcherRoot, target []byte, says launcherSays) error {
+	if says.sessions == 0 && says.why == "" {
+		return nil
+	}
+	d := launcherDeferred{1, time.Now().UTC(), launcherHash(target), says.sessions, says.why}
+	if says.sessions > 0 && says.age == 0 {
+		d.Why = ""
+	} else {
+		d.Sessions = -1
+	}
+	if err := launcherAtomicWrite(root, launcherDeferredFile, launcherManagedJSON(d)); err != nil {
 		return err
 	}
-	return &launcherDeferredError{sessions}
+	return &launcherDeferredError{d.Sessions, d.Why}
 }

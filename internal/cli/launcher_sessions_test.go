@@ -20,6 +20,20 @@ func launcherUpgradeFixture(t *testing.T, active bool) (launcherFixture, *app, s
 	localVersion = "0.3.0"
 	return f, a, project, art, state
 }
+
+// launcherTestStatus changes what the running launcher says.
+func launcherTestStatus(t *testing.T, f launcherFixture, change func(*launcherSessions)) {
+	t.Helper()
+	path := filepath.Join(f.paths.State, launcherStatusFile)
+	var s launcherSessions
+	if err := json.Unmarshal(launcherTestRead(t, path), &s); err != nil {
+		t.Fatal(err)
+	}
+	change(&s)
+	if err := os.WriteFile(path, launcherManagedJSON(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 func launcherTestCommands(t *testing.T, state string) string {
 	t.Helper()
 	return string(launcherTestRead(t, filepath.Join(state, "commands")))
@@ -28,22 +42,9 @@ func launcherTestCommands(t *testing.T, state string) string {
 // Only the user may end a session. Whatever automatic repair cannot be sure of
 // waits, and leaves no trace in what is installed.
 func TestLauncherAutomaticRepairWaitsForSessions(t *testing.T) {
-	stale := func(age time.Duration, change func(*launcherSessions)) func(*testing.T, launcherFixture) {
-		return func(t *testing.T, f launcherFixture) {
-			launcherTestSessions(t, f, 0)
-			path := filepath.Join(f.paths.State, launcherStatusFile)
-			var s launcherSessions
-			if err := json.Unmarshal(launcherTestRead(t, path), &s); err != nil {
-				t.Fatal(err)
-			}
-			s.WrittenAt = time.Now().Add(-age).UnixMilli()
-			change(&s)
-			if err := os.WriteFile(path, launcherManagedJSON(s), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+	changed := func(change func(*launcherSessions)) func(*testing.T, launcherFixture) {
+		return func(t *testing.T, f launcherFixture) { launcherTestStatus(t, f, change) }
 	}
-	same := func(*launcherSessions) {}
 	for name, tc := range map[string]struct {
 		prepare func(*testing.T, launcherFixture)
 		want    string
@@ -55,9 +56,15 @@ func TestLauncherAutomaticRepairWaitsForSessions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "does not say"},
-		"stale file":             {stale(2*time.Minute, same), "does not say"},
-		"file of a dead process": {stale(0, func(s *launcherSessions) { s.PID = 1 << 30 }), "does not say"},
-		"file of another start":  {stale(0, func(s *launcherSessions) { s.ProcessStart = "1" }), "does not say"},
+		"stale file":                {changed(func(s *launcherSessions) { s.WrittenAt -= 2 * time.Minute.Milliseconds() }), "does not say"},
+		"stale file with a session": {changed(func(s *launcherSessions) { s.WrittenAt -= 2 * time.Minute.Milliseconds(); s.Sessions = 1 }), "does not say"},
+		"file of a dead process":    {changed(func(s *launcherSessions) { s.PID = 1 << 30 }), "does not say"},
+		"file of another start":     {changed(func(s *launcherSessions) { s.ProcessStart = "1" }), "does not say"},
+		"damaged file": {func(t *testing.T, f launcherFixture) {
+			if err := os.WriteFile(filepath.Join(f.paths.State, launcherStatusFile), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "is damaged"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, a, project, art, state := launcherUpgradeFixture(t, true)
@@ -140,17 +147,32 @@ func TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing(t *testing.T) {
 
 func TestLauncherExplicitRepairSaysWhatItEnds(t *testing.T) {
 	for _, tc := range []struct {
-		sessions int
-		yes, ok  bool
-		says     string
+		sessions    int
+		stale, full bool // full: no drain file can be written, as on a full disk
+		yes, ok     bool
+		says        string
 	}{
-		{0, false, true, ""},
-		{2, false, false, "ends 2 active sessions"},
-		{2, true, true, "ends 2 active sessions"},
+		{0, false, false, false, true, ""},
+		{2, false, false, false, false, "ends 2 active sessions"},
+		{2, false, false, true, true, "ends 2 active sessions"},
+		// What was read counts, also when it is not certain any more.
+		{1, true, false, false, false, "ends at least 1 active session; it last said how many 2m"},
+		{1, true, false, true, true, "ends at least 1 active session; it last said how many 2m"},
+		{0, true, false, false, true, "if it has any; it last said how many 2m"},
+		{2, false, true, false, false, "ends 2 active sessions; it could not be asked to take no new job"},
+		{0, false, true, false, true, "a job that starts before that ends with it; it could not be asked"},
 	} {
-		t.Run(fmt.Sprintf("sessions=%d yes=%t", tc.sessions, tc.yes), func(t *testing.T) {
+		t.Run(fmt.Sprintf("sessions=%d stale=%t full=%t yes=%t", tc.sessions, tc.stale, tc.full, tc.yes), func(t *testing.T) {
 			f, _, _, art, state := launcherUpgradeFixture(t, true)
 			launcherTestSessions(t, f, tc.sessions)
+			if tc.stale {
+				launcherTestStatus(t, f, func(s *launcherSessions) { s.WrittenAt -= 2 * time.Minute.Milliseconds() })
+			}
+			if tc.full {
+				if err := os.Mkdir(filepath.Join(f.paths.State, launcherDrainFile), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			before := launcherTestRead(t, art.Path)
 			args := []string{"repair"}
 			if tc.yes {
