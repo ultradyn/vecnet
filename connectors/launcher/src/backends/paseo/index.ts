@@ -305,7 +305,7 @@ class PaseoSession implements SessionHandle {
     const headSha = await git(['rev-parse', extra.branch]);
     const dirty = await git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
     const commits = (await git(['log', '--format=%H', `${extra.base}..${extra.branch}`])).split('\n').filter(Boolean);
-    await this.backend.bridge.json(['settle', this.ref.id]);
+    await this.backend.bridge.json(['settle', this.ref.id, '--keep-worktree']);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };
     return { branch: extra.branch, headSha, commits, workspaceKept: true,
       summary: dirty ? this.backend.ctx.redact(`uncommitted changes left in ${extra.workspace}`) : undefined };

@@ -162,7 +162,7 @@ The launcher then shows in the directory with kind `launcher`, presence `idle`, 
 - The existing auto token (`~/.config/t3-bridge/token`) is enough for `ask` and `auto` launches. Nothing changes. (The T3 plugin does not offer `read-only`.)
 - **`full-access` is a manual step for Max:** add `vecnet-launcher` to `full_access.callers` in `~/.config/t3-bridge/config.json`. `token-full` already exists on xsm and is shared with `forge`, `xpp` and `xpp-eng-lead`; re-pairing full-access would replace it and break them, so pair full-access only on a box where `token-full` is missing. Caveat: once allowlisted, **every** launcher call goes through `token-full`, not only full-access ones.
 - Until Max does this, T3 refuses full-access launches and the job fails `backend_error`. The launcher looks for anything the failed call created (by its `vl-<job_id>` tag) and settles it at once (`settled_orphan: true`), so no session runs unsupervised.
-- The plugin uses only `t3-bridge` subcommands that exist today. It does not append Grok Bot wake instructions and registers no watcher wakes, so `t3-bridge outbox list` and `~/.local/state/t3-bridge/launches.json` never gain launcher entries.
+- The plugin needs a `t3-bridge` with the command `models --json`. No release that we tried has it; without it `check` says `models unavailable` and every T3 launch is refused with `backend_unhealthy`. The plugin does not append Grok Bot wake instructions and registers no watcher wakes, so `t3-bridge outbox list` and `~/.local/state/t3-bridge/launches.json` never gain launcher entries.
 
 ## Model routing (D11)
 
@@ -200,7 +200,7 @@ Policy keys on the authenticated sender (and the directory's `created_by` for `p
 
 ACP, native Codex and Paseo jobs work in a directory of their own, named after the job id. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago. The rules are the same for all three backends:
 
-- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the agent's commits. The worktree stays when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a new or changed file that `git status` does not show (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
+- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the commits that the agent made on it. The worktree stays when it is on another branch or on none, and when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a new or changed file that `git status` does not show (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
 - **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit, or less when the launch failed before it: commits, tags, a stash, ignored files and another worktree of it keep it, within the limits below.
 - A workspace stays while another file system or directory is mounted at it, below it or in the Git directory of the worktree (`.git/worktrees/<job id>` in the project's repository), because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
 - An existing project root is never touched.
@@ -228,6 +228,8 @@ git rev-parse --show-toplevel
 # Also says when a merge, a rebase or "git am" has stopped. Finish or abort it first: changes that it put aside go with the worktree.
 # On Windows leave core.ignoreCase out.
 git -c core.ignoreCase=false -c core.fsmonitor=false -c core.untrackedCache=false status --ignored --untracked-files=all
+# Commits that are on no branch. Keep them with: git branch NAME
+git log --oneline HEAD --not --branches --remotes --tags
 # Inner repositories. Look in each one with git status, git stash list and git log --all.
 find . -mindepth 2 -iname .git
 # Submodules. ls -A shows whether the directory of one has files.
@@ -280,7 +282,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
   "recipients": ["peer_<launcher>"],
   "priority": "wake",
   "locked_participants": true,
-  "expires_at": "2026-11-08T00:00:00Z",
+  "expires_at": "2026-11-08T00:00:00.000Z",
   "content": { "text": "launch: tidy the README" },
   "job_request": {
     "version": 1, "job_key": "tidy-readme-1", "operation": "launch",
@@ -406,6 +408,7 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 | `outbox failed; trying again`, `delivery queue not read; trying again` or `ingress row failure not recorded` | The launcher could not read or write its ledger. It tries again every 30 s, and nothing is lost. Check that the disk of `state_dir` has space and is writable. `outbox goes on` or `delivery queue read again` says that it is over |
 | `Event stream refused`, then nothing arrives | The hub or a proxy in front of it answered `GET /v1/events` with that status. The launcher keeps trying, and logs this once for each outage |
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
+| `vecnet repair` says `managed launcher upgrade pending` | The launcher stays on its version until this is settled; the message names what differs from the recorded installation. Compare the unit and `launcher/p-<id>/` with your own changes, and look for open jobs, because a restart ends ACP jobs. Then run the command in the message, or `vecnet --net PROFILE launcher install --write` with the `--node`, `--source` and `--vecnet-bin` that you chose before. A running launcher is restarted soon after it, with `--start` at once. A project that you took out of the launcher does not hold it back: the repair removes the launcher from the record of that project |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |
 | `backend_error` on `full-access` (T3) | `vecnet-launcher` is not in `full_access.callers`; see [T3 prerequisites](#t3-prerequisites) |
