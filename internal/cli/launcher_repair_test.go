@@ -679,6 +679,40 @@ func TestLauncherRepairNamesACommandThatHelps(t *testing.T) {
 	}
 }
 
+// A choice that the command left out would be undone by the installation.
+func TestLauncherInstallCommandKeepsTheChoices(t *testing.T) {
+	node, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := func(value string) string {
+		quoted, ok := shellQuote(value)
+		if !ok {
+			t.Skipf("no safe quotes for %s", value)
+		}
+		return quoted
+	}
+	gone := filepath.Join(t.TempDir(), "gone")
+	for name, tc := range map[string]struct {
+		meta  launcherManaged
+		start bool
+		want  string
+	}{
+		"defaults":    {launcherManaged{Node: gone, Source: "embedded", SourceDefault: true, PublicBin: "/opt/vecnet", PublicBinDefault: true}, false, ""},
+		"start":       {launcherManaged{Node: gone, SourceDefault: true, PublicBinDefault: true}, true, " --start"},
+		"node":        {launcherManaged{Node: node, SourceDefault: true, PublicBinDefault: true}, false, " --node " + quote(node)},
+		"own source":  {launcherManaged{Node: gone, Source: "/opt/own source", PublicBinDefault: true}, false, " --source '/opt/own source'"},
+		"own program": {launcherManaged{Node: gone, SourceDefault: true, PublicBin: "/opt/vecnet"}, false, " --vecnet-bin '/opt/vecnet'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.meta.Profile = "launcher/test"
+			if got := launcherInstallCommand(tc.meta, tc.start); got != "vecnet --net 'launcher/test' launcher install --write"+tc.want {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestLauncherManagedRepairResume(t *testing.T) {
 	for _, failure := range []string{"fail-reload", "fail-restart"} {
 		t.Run(failure, func(t *testing.T) {
