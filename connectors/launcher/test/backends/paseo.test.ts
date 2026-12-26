@@ -7,10 +7,13 @@ import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
 import { standInMounts } from '../fixtures/mounts.ts';
 import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import plugin from '../../src/backends/paseo/index.ts';
+import { validateSchema } from '../../src/contract/metadata.ts';
+import type { Schema } from '../../src/contract/metadata.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
@@ -46,13 +49,13 @@ async function harness(t: TestContext) {
     doctor:{ok:true, checks:[] as Array<{name:string; ok:boolean; detail:string}>}, launch:undefined as Record<string,unknown>|undefined,
     ambiguousLaunch:undefined as 'null'|'malformed'|'nonzero'|undefined, sendCode:0};
   await writeFile(logFile, '');
-  const saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [];
+  const saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [], sleeps:number[] = [];
   let failed = [] as string[], botActive = true;
   const ctx:PluginContext = {
     host:'test-host', redact:s => s.replaceAll('SECRET', '[redacted]'), now:() => new Date('2026-11-05T00:00:00Z'),
     store:{get:k=>saved.get(k), set:(k,v)=>{saved.set(k,v);}, delete:k=>{saved.delete(k);}, keys:(p='')=>[...saved.keys()].filter(k=>k.startsWith(p))},
     log:{info:s=>{logs.push(s);}, warn:s=>{logs.push(s);}, error:s=>{logs.push(s);}},
-    checkRoute:async()=>({ok:true, models:['gpt']}), readSecretFile:async()=>{throw new Error('unexpected secret read');}, sleep:async()=>{throw new Error('unexpected sleep');},
+    checkRoute:async()=>({ok:true, models:['gpt']}), readSecretFile:async()=>{throw new Error('unexpected secret read');}, sleep:async ms=>{sleeps.push(ms);},
     exec:async(argv, opts)=>{
       calls.push({argv, timeoutMs:opts.timeoutMs, env:opts.env});
       if (argv[0] === 'systemctl') {
@@ -71,7 +74,7 @@ async function harness(t: TestContext) {
   async function create() { await save(); return plugin.create(config, ctx); }
   // As a settle leaves the directory of the bridge.
   async function ended() { const now = JSON.parse(await readFile(stateFile,'utf8')); for (const agent of now.agents) agent.archived = true; await writeFile(stateFile, JSON.stringify(now)); }
-  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, git, save, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
+  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
 }
 async function take(handle:SessionHandle, count:number, after?:TurnCursor) {
   const it = handle.turns(after)[Symbol.asyncIterator](); const out=[];
@@ -155,6 +158,7 @@ test('turns: a wait with inner idle yields one turn_finished with the best-effor
   const e=rows[1].event; assert.equal(e.type,'turn_finished'); if(e.type!=='turn_finished') throw Error(); assert.equal(e.finalText,'final answer\nsecond line'); assert.equal(e.usage?.best_effort,1); assert.equal(e.outcome,'completed'); assert.deepEqual(e.consumed,[]); assert.equal(JSON.parse(rows[1].cursor.value).line,6); assert.match(JSON.parse(rows[1].cursor.value).last,/^[a-f0-9]{64}$/);
   const failure=rows[2].event; assert.equal(failure.type,'turn_finished'); if(failure.type!=='turn_finished') throw Error(); assert.equal(failure.outcome,'failed'); assert.equal(failure.finalText,'[redacted] failure');
   assert.equal((await h.entries()).filter(x=>x.args[1]==='wait').length,5); assert.ok(h.calls.filter(x=>x.argv.includes('wait')).every(x=>x.timeoutMs===32_000)); assert.equal(h.logs.length,1);
+  assert.deepEqual(h.sleeps,[3000,3000],'a pause after each permission wait, none after a timeout or a completion');
 });
 test('turns: merged lines and a re-read never yield the same turn twice (hash dedupe)', async t => {
   const h=await harness(t); h.state.waits=[{status:'idle'},{status:'idle'},{status:'error',message:'end'}]; h.state.reads=[['[User] x','same answer'],['same answer']]; const b=await h.create(), s=await b.launch(h.spec,h.hooks); const first=(await take(s,1))[0]; const rows=await take(s,1,first.cursor);
@@ -387,6 +391,46 @@ test('idle rereads with no new text emit no phantom completion and do not reset 
   };
   const rows=[]; for await(const row of s.turns(undefined,abort.signal)) rows.push(row);
   assert.equal(rows.length,1); assert.equal((await s.activity()).lastActivityAt,'2026-11-05T00:00:00.000Z');
+  assert.deepEqual(h.sleeps,[3000],'none after the wait that took hours, one after the same completion again');
+});
+
+test('the pause of an idle session is what is left of poll_ms after the wait, and never longer than that', async t => {
+  const h=await harness(t), abort=new AbortController(), config={...h.config,poll_ms:4000}; h.state.waits=[{agentId:'a1',status:'idle'}]; h.state.reads=[['answer']]; await h.save();
+  const s=await (await plugin.create(config,h.ctx)).launch(h.spec,h.hooks), original=h.ctx.exec, took=[0,1000,4000,9000,-3_600_000]; let now=0, waits=0;
+  h.ctx.now=()=>new Date(now);
+  h.ctx.exec=async(argv,opts)=>{ if(argv.includes('wait')) { if(waits>took.length) { abort.abort(); return {code:0,stdout:JSON.stringify({stdout:JSON.stringify({status:'timeout'})}),stderr:''}; } now+=took[waits-1]??0; waits++; } return original(argv,opts); };
+  const rows=[]; for await(const row of s.turns(undefined,abort.signal)) rows.push(row);
+  assert.equal(rows.length,1); assert.deepEqual(h.sleeps,[4000,3000,4000]);
+});
+
+test('the config takes poll_ms as a whole number of milliseconds above 0', () => {
+  const valid=(poll_ms:unknown)=>validateSchema(plugin.configSchema as Schema,{bridge_bin:'paseo-bridge',workspace_root:'/ws',presets:{},poll_ms}).length===0;
+  assert.deepEqual([1,3000,0,-1,1.5,'3s'].map(valid),[true,true,false,false,false,false]);
+});
+
+test('the pause of an idle session ends with its stream, and a send ends it at once', async t => {
+  const h=await harness(t), item=(id:string)=>({items:[{deliveryId:id,messageId:id,from:'peer',text:id,attachments:[]}]});
+  h.state.waits=[{status:'idle'},{status:'idle'},{status:'idle'},{status:'idle'},{status:'idle'}]; h.state.reads=[['one'],[],['two'],[]];
+  let paused!:()=>void, pause=new Promise<void>(resolve=>{paused=resolve;});
+  h.ctx.sleep=(_ms,signal)=>new Promise((_resolve,reject)=>{ signal!.addEventListener('abort',()=>reject(signal!.reason),{once:true}); paused(); });
+  const s=await (await h.create()).launch(h.spec,h.hooks), abort=new AbortController(), it=s.turns(undefined,abort.signal)[Symbol.asyncIterator]();
+  const text=(row:IteratorResult<{event:TurnEvent}>)=>row.done?undefined:'finalText' in row.value.event&&row.value.event.finalText;
+  assert.equal(text(await it.next()),'one');
+  const second=it.next(); await pause; pause=new Promise<void>(resolve=>{paused=resolve;});
+  await s.send(item('d1'),'start'); assert.equal(text(await second),'two');
+  const end=it.next(); await pause; assert.equal(getEventListeners(abort.signal,'abort').length,1);
+  abort.abort(); assert.equal((await end).done,true); assert.equal(getEventListeners(abort.signal,'abort').length,0);
+});
+
+test('a send during the wait of an idle session leaves out the pause', async t => {
+  const h=await harness(t); h.state.waits=[{status:'idle'},{status:'permission'},{status:'idle'}]; h.state.reads=[['one'],['two']];
+  const s=await (await h.create()).launch(h.spec,h.hooks), original=h.ctx.exec; let waits=0;
+  h.ctx.exec=async(argv,opts)=>{
+    const result=await original(argv,opts);
+    if(argv.includes('wait') && ++waits===2) await s.send({items:[{deliveryId:'d1',messageId:'d1',from:'peer',text:'next',attachments:[]}]},'start');
+    return result;
+  };
+  assert.deepEqual((await take(s,3)).map(x=>x.event.type),['turn_finished','progress','turn_finished']); assert.deepEqual(h.sleeps,[]);
 });
 
 test('different completions A B A have distinct turn ids while replay keeps the same id', async t => {
