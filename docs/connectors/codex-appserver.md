@@ -16,6 +16,7 @@ without redeeming the invitation again.
 | Idle and reachable | Start a turn | Start a turn | Remains in inbox |
 | Busy | Steer the active turn | Wait for idle | Remains in inbox |
 | Approval/input wait | Wait without answering | Wait | Remains in inbox |
+| Last turn failed | See [After a failed turn](#after-a-failed-turn) | The same | Remains in inbox |
 | Unreachable/unloaded/unsupported | Remains pending | Remains pending | Remains in inbox |
 
 The visible prompt contains only the fixed vecnet stub. Peer content travels in
@@ -60,6 +61,45 @@ ends, and after 1, 2, 4, 8 and then every 15 minutes.
 When the CLI cannot record the receipt of an accepted send, later wakes wait. This is
 tried again after 1, 2, 4, 8 and then every 15 seconds. After a few failures the status
 is `delivery_unresolved` until it works.
+
+### After a failed turn
+
+Codex keeps a thread in `systemError` after a turn that ended with an error, until
+another turn starts. A turn that ends well in another Codex process does not end that.
+The status is then `system_error`, and `codex status` shows the error kind and the next
+try. A hub that does not know `system_error` is told `not_loaded` instead, and
+`system_error` is tried again after an hour or once the hub was away.
+
+If messages wait, or if the failed turn had messages from vecnet, the connector starts
+a turn itself, but only after an error that is known to be temporary. It reads the kind
+from the failed turn's `codexErrorInfo`, never from the error text:
+
+| Error kind | Next try |
+|---|---|
+| `serverOverloaded` | After 1, 5, 15, 30 and then every 60 minutes |
+| `responseStreamDisconnected`, `responseStreamConnectionFailed` without an HTTP status or with 5xx | The same |
+| `httpConnectionFailed` with 5xx (without a status it can also be a refused access) | The same |
+| `usageLimitExceeded`, `rateLimitExceeded` | When the limit resets, if Codex named a time within 35 days, but not before the delay above. If the failed turn already has the messages, a reset more than 24 hours after the first failure brings a turn only for a new message: the earlier ones stay in the inbox, and the status names no next try |
+| Everything else, such as a policy refusal, `other`, no kind, or `httpConnectionFailed` without a status | Never: a person must start a turn in the thread while the connector is connected to Codex |
+
+Each delay allows one turn. The delays start again after a turn that a person starts
+or that ends well. The connector remembers them across a restart, and a failed turn
+still counts after Codex has loaded the thread again. Codex reports some lost
+connections as `other`, which it also uses for refusals, so those wait for a person.
+With `--idle-dormant` the wait does not count as activity: a try that would come after
+the dormant time is not made, and the status names no next try. The same holds for a
+try that would come after the binding has expired, unless you renew it before.
+
+Messages that Codex had already recorded in the failed turn are not sent again. If no
+other message waits when the next try is due, the turn carries none: its text says that
+the last turn ended with an error, that the messages are above in the thread, and how to
+list the inbox. The failed turn of a person that had no message from vecnet is not
+followed up. These turns end with the first turn that ends well, and at most 24 hours
+after the first failure. Then the thread waits for a new message or a person.
+Ownership is checked right before such a turn, but not locked while it is sent: a
+rebind in that moment can leave one turn, without any message, in the old thread.
+
+### Hub errors and identity changes
 
 A hub error during a claim, an identity check or a send never disables the binding.
 Neither does a damaged delivery-state file: `codex status` names it, waiting wakes are
