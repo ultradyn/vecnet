@@ -442,6 +442,53 @@ func TestLauncherAutomaticRepairLetsALauncherSpeak(t *testing.T) {
 	}
 }
 
+// A clock that was set forward and back again, and one that was set back, make no
+// silence of times that have not come yet.
+func TestLauncherAutomaticRepairIgnoresTimesToCome(t *testing.T) {
+	for name, tc := range map[string]struct {
+		written, since time.Duration // from now
+		sessions       int
+	}{
+		"both to come":            {25 * time.Hour, 25 * time.Hour, 1},
+		"the number to come":      {25 * time.Hour, -time.Hour, 1},
+		"the deferral to come":    {-2 * time.Minute, 25 * time.Hour, 1},
+		"set forward for a while": {-2 * time.Minute, -25 * time.Hour, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSpeaks(t, 100*time.Millisecond, nil)
+			says := func() {
+				launcherTestStatus(t, f, func(s *launcherSessions) {
+					s.Sessions, s.WrittenAt = tc.sessions, time.Now().Add(tc.written).UnixMilli()
+				})
+			}
+			says()
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("not deferred: %v", err)
+			}
+			launcherTestDeferredFor(t, art, -tc.since)
+			path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+			var d launcherDeferred
+			if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+				t.Fatal(err)
+			}
+			d.At = d.At.Add(-time.Hour)
+			if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			says()
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			if !errors.As(err, &deferred) || strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+				t.Fatalf("not deferred: %v", err)
+			}
+			if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil || d.Since.After(time.Now()) || time.Since(d.Since) > 23*time.Hour {
+				t.Fatalf("silent since %v: %v", d.Since, err)
+			}
+		})
+	}
+}
+
 // launcherTestDeferralOver has the last deferral be ten minutes old.
 func launcherTestDeferralOver(t *testing.T, art localArtifact) {
 	t.Helper()
