@@ -181,7 +181,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
   // 2. The ledger.
   if (process.platform === 'win32') localPlatform('mkdir-private', cfg.state_dir, { env: { ...process.env, ...o.env } });
   else await mkdir(cfg.state_dir, { recursive: true, mode: 0o700 });
-  const ledger = openLedger(join(cfg.state_dir, 'ledger.sqlite'), clock);
+  const ledger = openLedger(join(cfg.state_dir, 'ledger.sqlite'), clock, log);
   const daemonKv = ledger.kv('daemon');
   try {
     // The ledger belongs to the identity the credential proves (PROTOCOL 2.10, 13.9).

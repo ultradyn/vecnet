@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import type { Clock } from '../../hub-client/src/ports.ts';
+import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, Priority, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, KeyValue } from './backend.ts';
 import type { LaunchInput } from './contract/launch-input.ts';
@@ -69,7 +69,7 @@ export interface Ledger {
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
   kv(ns: string): KeyValue;
 }
-export function openLedger(path: string, clock: Clock): Ledger {
+export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>): Ledger {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
@@ -97,9 +97,16 @@ export function openLedger(path: string, clock: Clock): Ledger {
     }
     // Here, so that ledgers from before get them too. The version stays 1: older builds refuse any other, and can use these.
     // The first holds the state itself: SQLite does not use an index on the ids of the queued rows for this lookup.
-    db.exec(`CREATE INDEX IF NOT EXISTS ingress_state ON ingress(json_extract(data, '$.state'));
-      CREATE INDEX IF NOT EXISTS inputs_job_state ON inputs(json_extract(data, '$.jobId'), json_extract(data, '$.state'));
-      CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE state = 'pending';`);
+    try {
+      db.exec(`CREATE INDEX IF NOT EXISTS ingress_state ON ingress(json_extract(data, '$.state'));
+        CREATE INDEX IF NOT EXISTS inputs_job_state ON inputs(json_extract(data, '$.jobId'), json_extract(data, '$.state'));
+        CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE state = 'pending';`);
+    } catch (err) {
+      // They only make lookups faster. The low byte is the SQLite result code, without its extension.
+      const reason = new Map([[5, 'busy'], [13, 'disk full']]).get(Number((err as { errcode?: number }).errcode) & 0xff);
+      if (!reason) throw err;
+      log?.warn('ledger opened without its indexes, so its lookups are slower; the next start makes them', { reason });
+    }
   } catch (err) { db.close(); throw err; }
 
   // Table names here are constants owned by this module; caller data is always bound.

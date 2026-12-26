@@ -362,6 +362,13 @@ test('a backend check that never ends gets another one, and does not stop the ch
   await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'ready after the second check');
 });
 
+test('the launcher starts on a ledger whose indexes cannot be made, and logs it', async t => {
+  const h = await harness(t), exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) { if (/CREATE INDEX IF/.test(sql)) throw Object.assign(new Error('database or disk is full'), { errcode: 13 }); exec.call(this, sql); };
+  try { await h.restart(); } finally { DatabaseSync.prototype.exec = exec; }
+  assert.match(h.log.text(), /ledger opened without its indexes.*"disk full"/); await launched(h);
+});
+
 test('a requester that was removed is retired although the refresh for its directory event failed; a stop ends the wait for the second request', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h), failures = () => h.log.entries.filter(e => e.msg === 'directory refresh failed').length;
   h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' })]);
