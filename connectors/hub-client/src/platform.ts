@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { lstatSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, win32 } from 'node:path';
+import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export function envValue(env: Environment, name: string, platform = process.platform): string | undefined {
@@ -91,6 +92,14 @@ export function closeAfterExit(child: ChildProcess): void {
   child.once('exit', () => setTimeout(() => setImmediate(() => { child.stdout?.destroy(); child.stderr?.destroy(); }), 200).unref());
 }
 
+/** Give a command all its input and close the pipe. On Windows end() waits until the program has read what is in the pipe,
+ * and closing the pipe does not end that wait: a program that lives on and never reads would keep this process alive. What
+ * was written can still be read after the pipe is closed. */
+export function endInput(stdin: Writable, text = ''): void {
+  if (process.platform !== 'win32' || !text) stdin.end(text); // Without unread input end() does not wait.
+  else stdin.write(text, () => stdin.destroy());
+}
+
 /** Kill the owned process tree, not just a cmd/npm wrapper. Unix callers that
  * created a detached group retain their negative-PID termination semantics. */
 export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = 'SIGKILL', group = false): void {
@@ -104,7 +113,7 @@ export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = '
   const fallback = () => { if (!exited) try { child.kill(signal); } catch { /* already exited */ } };
   if (process.platform === 'win32') {
     const killer = spawn(join(systemRoot(process.env), 'System32', 'taskkill.exe'),
-      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', signal: AbortSignal.timeout(5000) }); // One that hangs would keep this process alive.
     killer.once('error', fallback);
     killer.once('close', code => { if (code !== 0) fallback(); });
   } else if (group) {
