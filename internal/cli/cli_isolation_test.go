@@ -33,7 +33,9 @@ var cliHookDirs = []string{".claude", ".codex", ".agents", ".pi"}
 // them: the AI clients and their settings, the home directory, the repository
 // and configuration of git, the service manager and the clipboard. A test that
 // forgets to replace them itself, or that fails before its own guard, would
-// otherwise change the real ones. It returns the directory to remove afterwards.
+// otherwise change the real ones. The Task Scheduler of Windows is not hidden:
+// it is found without any variable. It returns the directory to remove
+// afterwards, or none in a copy of the test binary.
 func isolateCLITests() (string, error) {
 	if os.Getenv(cliIsolated) != "" {
 		return "", nil
@@ -77,6 +79,10 @@ func isolateCLITests() (string, error) {
 
 // strayHooks names the hook directories that a test left beside its sources.
 func strayHooks(dir string) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	for _, name := range cliHookDirs {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			return fmt.Errorf("a test installed hooks in %s: give it --settings or a directory of its own, and remove this one", filepath.Join(dir, name))
@@ -174,6 +180,53 @@ func TestCLITestsAreIsolated(t *testing.T) {
 	}
 }
 
+// Without this a test that forgets a directory of its own would register the
+// checkout, or write hooks into it, and leave no trace beside its sources.
+func TestCLITestsDoNotFindTheCheckout(t *testing.T) {
+	here, err := filepath.EvalSymlinks(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if here, err = filepath.Abs(here); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{ctx: t.Context(), getenv: os.Getenv}
+	if p, err := a.localProjectIdentity(); err != nil || p.Root != here || p.Repository != "" {
+		t.Errorf("project of the tests: root %q, repository %q, %v; want %q alone", p.Root, p.Repository, err, here)
+	}
+	if top, err := a.hookGit(".", "--show-toplevel"); err == nil {
+		t.Errorf("a hook install finds the checkout: %s", top)
+	}
+}
+
+// The inventory asks git with the caller's environment: a checkout named there
+// is not the project, but the limit of the search holds.
+func TestLocalProjectIdentityAndGitVariables(t *testing.T) {
+	root, err := localRegistryCanonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, foreign := filepath.Join(root, "project"), filepath.Join(root, "foreign")
+	for _, dir := range []string{project, foreign} {
+		if out, err := exec.Command("git", "init", "--quiet", dir).CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v %s", err, out)
+		}
+	}
+	sub := filepath.Join(project, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(foreign, ".git"))
+	t.Setenv("GIT_WORK_TREE", foreign)
+	a := &app{ctx: t.Context(), getenv: os.Getenv, localProjectRoot: sub}
+	for ceiling, want := range map[string]string{root: project, project: sub} {
+		t.Setenv("GIT_CEILING_DIRECTORIES", ceiling)
+		if p, err := a.localProjectIdentity(); err != nil || p.Root != want {
+			t.Errorf("limit %s: root %q %v, want %q", ceiling, p.Root, err, want)
+		}
+	}
+}
+
 func TestClientVariable(t *testing.T) {
 	for _, key := range []string{"CLAUDECODE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "codex_home", "VECNET_CONFIG", "VECNET_PROFILE", "ANTIGRAVITY_X",
 		"GEMINI_API_KEY", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
@@ -198,9 +251,59 @@ func TestStrayHooks(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := strayHooks(dir); err == nil || !strings.Contains(err.Error(), name) {
+		if err := strayHooks(dir); err == nil || !strings.Contains(err.Error(), filepath.Join(dir, name)) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// The whole run, as TestMain does it: a child of this binary without the mark.
+func TestStrayHooksFailTheRun(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, temp := filepath.Join(root, "tools"), filepath.Join(root, "temp")
+	for _, dir := range []string{tools, temp} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tools, platform.Exe("claude")), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir, mark string) (string, error) {
+		cmd := exec.Command(exe, "-test.run=^$")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), cliIsolated+"="+mark, "PATH="+tools, "TMPDIR="+temp, "TMP="+temp, "TEMP="+temp)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	clean, stray := filepath.Join(root, "clean"), filepath.Join(root, "stray")
+	for _, dir := range []string{clean, filepath.Join(stray, ".claude")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := run(clean, "")
+	if err != nil {
+		t.Errorf("a run that leaves nothing: %v\n%s", err, out)
+	}
+	if links := runtime.GOOS != "windows"; links == strings.Contains(out, "tests run without") {
+		t.Errorf("links to the tools beside a client: want %v\n%s", links, out)
+	}
+	if out, err := run(stray, ""); err == nil || !strings.Contains(out, filepath.Join(stray, ".claude")) {
+		t.Errorf("a run that leaves hooks: %v\n%s", err, out)
+	}
+	if out, err := run(stray, "1"); err != nil {
+		t.Errorf("a copy that a test starts looks for hooks too: %v\n%s", err, out)
+	}
+	if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+		t.Errorf("left in the temporary directory: %v %v", left, err)
 	}
 }
 
