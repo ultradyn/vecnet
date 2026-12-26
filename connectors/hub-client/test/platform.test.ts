@@ -1,7 +1,8 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
-import type { SpawnOptions } from 'node:child_process';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -198,17 +199,32 @@ test('process termination kills an owned subprocess tree', { timeout: 10000 }, a
   const before = readFileSync(heartbeat, 'utf8'); await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(readFileSync(heartbeat, 'utf8'), before);
 });
-test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
-  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' });
+/** terminateProcess() as on Windows, with a script in the place of taskkill, and with 1/scale of its time limit. Returns the whole limit. */
+function terminateOnWindows(t: TestContext, child: ChildProcess, script: string, scale: number): number | undefined {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, { spawn: start } = childProcess, { timeout } = AbortSignal; let limit: number | undefined;
-  const mocks = [t.mock.method(childProcess, 'spawn', (_file: string, _args: string[], options: SpawnOptions) => start(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options)),
-    t.mock.method(AbortSignal, 'timeout', (ms: number) => { limit = ms; return Reflect.apply(timeout, AbortSignal, [ms / 50]); })];
-  const restore = () => { Object.defineProperty(process, 'platform', platform); for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); };
-  t.after(() => { restore(); child.kill('SIGKILL'); });
+  const mocks = [t.mock.method(childProcess, 'spawn', (file: string, args: string[], options: SpawnOptions) => start(process.execPath, ['-e', script, file, ...args], options)),
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => { limit = ms; return Reflect.apply(timeout, AbortSignal, [ms / scale]); })];
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
-  const ended = once(child, 'exit').then(() => 'ended'); terminateProcess(child); restore();
-  assert.equal(await Promise.race([ended, new Promise(resolve => { setTimeout(resolve, 5000, 'still runs').unref(); })]), 'ended');
-  assert.equal(limit, 5000);
+  try { terminateProcess(child); }
+  finally { Object.defineProperty(process, 'platform', platform); for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); }
+  return limit;
+}
+const within = (ms: number, ended: Promise<unknown>) => Promise.race([ended.then(() => 'ended'), new Promise(resolve => { setTimeout(resolve, ms, 'still runs').unref(); })]);
+test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' }), ended = once(child, 'exit');
+  t.after(() => { child.kill('SIGKILL'); });
+  const limit = terminateOnWindows(t, child, 'setTimeout(() => {}, 15000)', 50);
+  assert.equal(await within(5000, ended), 'ended'); assert.equal(limit, 30_000);
+});
+test('a taskkill that needs 6 seconds still ends the program behind the command on Windows', { timeout: 30000 }, async t => {
+  // The program holds the output of the command, so 'close' comes when both have ended.
+  const child = spawn(process.execPath, ['-e', `require('node:child_process').spawn(process.execPath, ['-e', "process.stdout.write('runs'); setTimeout(() => {}, 20000)"], { windowsHide: true, stdio: 'inherit' }); setTimeout(() => {}, 20000);`],
+    { windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'] });
+  const closed = once(child, 'close'), kill = t.mock.method(child, 'kill'); t.after(() => terminateProcess(child, 'SIGKILL', true));
+  await once(child.stdout, 'data');
+  terminateOnWindows(t, child, `const [, file, ...args] = process.argv;
+setTimeout(() => { if (process.platform === 'win32') require('node:child_process').spawnSync(file, args, { windowsHide: true }); else process.kill(-args[1], 'SIGKILL'); }, 6000 / 5);`, 5);
+  assert.equal(await within(10_000, closed), 'ended'); assert.equal(kill.mock.callCount(), 0);
 });
 test('a taskkill that cannot be started leaves no timer behind on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' }), root = process.env.SystemRoot;

@@ -112,8 +112,10 @@ export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = '
   if (exited && (!group || process.platform === 'win32')) return;
   const fallback = () => { if (!exited) try { child.kill(signal); } catch { /* already exited */ } };
   if (process.platform === 'win32') {
+    // A taskkill that hangs would keep this process alive and its caller waiting. The limit is long, because the fallback
+    // ends cmd.exe alone: one that is only slow must have the time to end the program behind the shim too.
     const killer = spawn(join(systemRoot(process.env), 'System32', 'taskkill.exe'),
-      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', signal: AbortSignal.timeout(5000) }); // One that hangs would keep this process alive.
+      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', signal: AbortSignal.timeout(30_000) });
     killer.once('error', fallback);
     killer.once('close', code => { if (code !== 0) fallback(); });
   } else if (group) {
