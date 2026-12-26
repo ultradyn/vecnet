@@ -141,6 +141,41 @@ func (a *app) launcherWindowsManagerInspect(meta launcherManaged, _ bool) (launc
 	}
 	return launcherManagerState{Active: active, Enabled: enabled, Fragment: meta.UnitPath, Exec: string(launcherManagedJSON(state.Definition))}, nil
 }
+
+// launcherInstallPending names the two tasks that an unfinished installation can
+// leave: the one that it found and the one that it was about to register.
+type launcherInstallPending struct {
+	Schema int                    `json:"schema"`
+	Live   launcherTaskDefinition `json:"live"`
+	New    launcherTaskDefinition `json:"new"`
+}
+
+const launcherInstallPendingFile = "install-pending.json"
+
+// launcherTaskIsOurs reports whether vecnet wrote this definition for the profile.
+// After an installation that failed, the unit file can be ahead of the task: then
+// managed.json or the note of that installation still has it.
+func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDefinition) bool {
+	if raw, err := launcherManagedRead(root, filepath.Base(p.Unit)); err == nil {
+		if def, err := launcherDecodeTask(raw); err == nil && reflect.DeepEqual(def, live) {
+			return true
+		}
+	}
+	if raw, err := launcherManagedRead(root, "managed.json"); err == nil {
+		var meta launcherManaged
+		if launcherDecode(raw, &meta) == nil && launcherValidateMetadata(meta, filepath.Join(filepath.Dir(p.Manifest), "managed.json")) == nil {
+			if def, err := launcherExpectedTask(meta); err == nil && reflect.DeepEqual(def, live) {
+				return true
+			}
+		}
+	}
+	raw, err := launcherManagedRead(root, launcherInstallPendingFile)
+	var pending launcherInstallPending
+	return err == nil && launcherDecode(raw, &pending) == nil && pending.Schema == 1 && (reflect.DeepEqual(pending.Live, live) || reflect.DeepEqual(pending.New, live))
+}
+
+// launcherWindowsPrepareInstall runs under the install lock, before the first file
+// is published. What it returns registers the task and checks it.
 func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable, start bool) (func() error, error) {
 	def, err := launcherDecodeTask(raw)
 	if err != nil {
@@ -155,21 +190,24 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		return nil, err
 	}
 	if before.Exists {
-		oldRaw, e := launcherReadPath(p.Unit, true)
-		if e != nil {
-			return nil, errors.New("launcher task already exists without private ownership evidence; preserve task")
+		root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+		if err != nil {
+			return nil, err
 		}
-		old, e := launcherDecodeTask(oldRaw)
-		if e != nil || !reflect.DeepEqual(old, before.Definition) {
+		defer root.Close()
+		if !launcherTaskIsOurs(root, p, before.Definition) {
 			return nil, errors.New("launcher task differs from installed definition; preserve custom task")
 		}
+		if err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(launcherInstallPending{1, before.Definition, def}), 0o600); err != nil {
+			return nil, err
+		}
 	}
-	return func() error {
+	apply := func() error {
 		now, e := ctl.Inspect(a.localRegistryContext(), def.Name)
 		if e != nil {
 			return e
 		}
-		if !reflect.DeepEqual(before, now) {
+		if now.Exists != before.Exists || now.Enabled != before.Enabled || !reflect.DeepEqual(now.Definition, before.Definition) {
 			return errors.New("launcher task changed during installation")
 		}
 		enabled := enable || before.Exists && before.Enabled
@@ -185,8 +223,19 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		if e != nil {
 			return e
 		}
-		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !before.Active && final.Active) {
+		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !now.Active && final.Active) {
 			return errors.New("launcher task final installation verification failed")
+		}
+		return nil
+	}
+	return func() error {
+		if err := apply(); err != nil {
+			return fmt.Errorf("%w; the launcher is not completely installed, so run the same launcher install --write command again", err)
+		}
+		// One that stays only names tasks that are vecnet's own.
+		if root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false); err == nil {
+			_ = root.Remove(launcherInstallPendingFile)
+			root.Close()
 		}
 		return nil
 	}, nil

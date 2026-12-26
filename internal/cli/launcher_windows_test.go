@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,8 @@ type launcherFakeTasks struct {
 	state                     launcherTaskState
 	calls                     []string
 	failRegister, failRestart bool
+	unanswered                bool // the scheduler registers the task, and the answer is lost
+	flip                      int  // the inspection before which the task starts or ends
 	ends                      bool // the launcher ends right after its start
 	earlier, seen             bool // for launcherWindowsRepairOfAStopped
 }
@@ -37,6 +40,11 @@ func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherT
 		return launcherTaskState{}, err
 	}
 	m.calls = append(m.calls, "inspect "+name)
+	if m.flip > 0 {
+		if m.flip--; m.flip == 0 {
+			m.state.Active = !m.state.Active
+		}
+	}
 	return m.state, nil
 }
 func (m *launcherFakeTasks) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
@@ -50,6 +58,9 @@ func (m *launcherFakeTasks) Register(ctx context.Context, def launcherTaskDefini
 	m.state.Exists = true
 	m.state.Definition = def
 	m.state.Enabled = enabled
+	if m.unanswered {
+		return errors.New("injected registration timeout")
+	}
 	return nil
 }
 func (m *launcherFakeTasks) Restart(ctx context.Context, name string) error {
@@ -974,6 +985,74 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 	}
 	if !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) || !bytes.Equal(manifest, launcherTestRead(t, f.paths.Manifest)) {
 		t.Fatal("custom task refusal republished profile")
+	}
+}
+
+// A registration that fails leaves the old task beside the new files, and one whose
+// answer is lost leaves the new task. Neither may keep out the next installation.
+func TestLauncherWindowsInstallAgainAfterAFailedRegistration(t *testing.T) {
+	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)
+	args = append(args, "--write")
+	path, pending := f.env["PATH"], filepath.Join(filepath.Dir(f.paths.Manifest), "install-pending.json")
+	install := func(name, result string) {
+		t.Helper()
+		f.env["PATH"] = path + `;C:\` + name
+		manager.failRegister, manager.unanswered = result == "fails", result == "is not answered"
+		code, _, errs := f.run(t, args...)
+		if (code == 0) != (result == "") {
+			t.Fatalf("installing %s, whose registration %s: exit %d: %s", name, result, code, errs)
+		}
+		if _, err := os.Stat(pending); (result == "") != os.IsNotExist(err) {
+			t.Fatalf("installing %s, whose registration %s: %s: %v", name, result, filepath.Base(pending), err)
+		}
+		if result == "" {
+			want, err := launcherDecodeTask(launcherTestRead(t, f.paths.Unit))
+			if err != nil || !reflect.DeepEqual(manager.state.Definition, want) || want.Environment["PATH"] != f.env["PATH"] {
+				t.Fatalf("installing %s left the task %+v: %v", name, manager.state.Definition, err)
+			}
+		} else if !strings.Contains(errs, "launcher install --write") {
+			t.Fatalf("the refusal does not say how to go on: %s", errs)
+		}
+	}
+	for _, step := range [][2]string{
+		{"one", ""},
+		{"two", "fails"}, {"two", ""}, // the same again
+		{"one", "fails"}, {"two", ""}, // back to the task that is still there
+		{"one", "is not answered"}, {"two", "fails"}, {"three", "fails"}, {"one", "fails"}, {"two", ""},
+	} {
+		install(step[0], step[1])
+	}
+	// An earlier version left no such file.
+	install("one", "fails")
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	install("one", "")
+
+	// A task that somebody has changed since is still theirs.
+	install("three", "fails")
+	manager.state.Definition.Environment = maps.Clone(manager.state.Definition.Environment)
+	manager.state.Definition.Environment["PATH"] = `C:\custom`
+	manager.failRegister, manager.calls = false, nil
+	if code, _, errs := f.run(t, args...); code == 0 || !strings.Contains(errs, "preserve custom task") {
+		t.Fatalf("custom task: exit %d: %s", code, errs)
+	}
+	if strings.Contains(strings.Join(manager.calls, "\n"), "register ") {
+		t.Fatal("custom task overwritten")
+	}
+}
+
+// The files take time to write, and the task may start or end meanwhile.
+func TestLauncherWindowsInstallBesideATaskThatStartsOrEnds(t *testing.T) {
+	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)
+	for _, active := range []bool{false, true} {
+		manager.state.Active, manager.flip = active, 2
+		if code, _, errs := f.run(t, append(args, "--write")...); code != 0 {
+			t.Errorf("the task was running: %t, and changed that: %s", active, errs)
+		}
+		if manager.state.Active == active {
+			t.Errorf("installation took back that the task was started or ended")
+		}
 	}
 }
 
