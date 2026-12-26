@@ -430,6 +430,52 @@ func TestLauncherRepairResumesFromAnUnrecordedGeneration(t *testing.T) {
 	}
 }
 
+// A restart that failed must not block every later release, and the command that
+// the refusal names must end it.
+func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			f, a, project, art, state := launcherRepairFixture(t, active)
+			failure := filepath.Join(state, map[bool]string{true: "fail-restart", false: "fail-reload"}[active])
+			if err := os.WriteFile(failure, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("a failed service manager counted as done")
+			}
+			if err := os.Remove(failure); err != nil {
+				t.Fatal(err)
+			}
+			localVersion = "0.3.0"
+			command := []string{"install", "--write"}
+			if active {
+				command = append(command, "--start")
+			}
+			_, err := a.repairLauncherArtifact(project, art)
+			if err == nil || !strings.Contains(err.Error(), "run vecnet --net 'launcher/test' launcher "+strings.Join(command, " ")) || strings.Contains(err.Error(), "--start") != active {
+				t.Fatalf("no way out named: %v", err)
+			}
+			if code, _, errs := f.run(t, command...); code != 0 {
+				t.Fatal(errs)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("the reinstall left the pending repair: %v", err)
+			}
+			if err := a.repairLocalProjectsAfterRuntime(nil); err != nil {
+				t.Fatalf("repair after the reinstall: %v", err)
+			}
+			var meta launcherManaged
+			if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); meta.Version != "0.3.0" || got != map[bool]string{true: "active", false: "inactive"}[active] {
+				t.Fatalf("launcher %s is %s", meta.Version, got)
+			}
+		})
+	}
+}
+
 func TestLauncherManagedRepairResume(t *testing.T) {
 	for _, failure := range []string{"fail-reload", "fail-restart"} {
 		t.Run(failure, func(t *testing.T) {

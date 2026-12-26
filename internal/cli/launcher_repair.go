@@ -587,12 +587,16 @@ func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
 	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
 }
 
-func launcherInstallCommand(profile string) string {
+func launcherInstallCommand(profile string, start bool) string {
 	quoted, ok := shellQuote(profile)
 	if !ok {
 		quoted = "PROFILE"
 	}
-	return "vecnet --net " + quoted + " launcher install --write"
+	command := "vecnet --net " + quoted + " launcher install --write"
+	if start {
+		command += " --start"
+	}
+	return command
 }
 
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
@@ -731,7 +735,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var oldRaw []byte
 	if intent != nil {
 		if !bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest) {
-			return done, errors.New("pending target differs from current software; inspect or reinstall explicitly")
+			return done, fmt.Errorf("an upgrade to another version was started and not finished; review the launcher, then run %s", launcherInstallCommand(meta.Profile, intent.WasActive))
 		}
 		if err = launcherDecode(intent.OldMetadata, &old); err != nil {
 			return done, err
@@ -754,7 +758,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart it)", launcherInstallCommand(meta.Profile))
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart it)", launcherInstallCommand(meta.Profile, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))

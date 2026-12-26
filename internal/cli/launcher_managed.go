@@ -244,6 +244,14 @@ func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, u
 	if err = launcherDurableWrite(root, "managed.json", launcherManagedJSON(meta), 0o600); err != nil {
 		return err
 	}
+	// A repair that did not finish is about the installation that this one
+	// replaces, and would refuse every later repair.
+	if err = root.Remove("repair-pending.json"); err == nil {
+		err = launcherSyncDir(root)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	now := time.Now()
 	for _, projectRoot := range roots {
 		worker := *a
