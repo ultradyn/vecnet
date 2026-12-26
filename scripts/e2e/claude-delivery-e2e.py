@@ -29,15 +29,16 @@ is the durable per-profile canary record; the daemon env never enables it.
 Real in-session enrollment stages the runtime via a private scheduler
 fixture, not the host systemd manager.
 
-Teardown is verified: the vecnet-test-<nonce> tmux session is killed on its
-private server, the server is asserted gone, hub/daemon/stub stop, and the
-default server is checked for stray vecnet-test-* sessions.
+The tmux server is the run's own: every call names its socket in a fresh
+/tmp/tmux-test.* directory, and no other server is asked for anything. At the
+end it is stopped, which stops the session, hub and stub with it, and asserted
+gone.
 
 Usage: python3 scripts/e2e/claude-delivery-e2e.py [--repo SRC] [--keep-evidence]
 The gallery is built separately from the finished run directory. By default
 only the private evidence/ and frames/ exports remain. --keep-evidence
 retains raw diagnostics and credentials in the mode-0700 run directory
-under /tmp/ve2e-runs; do not publish that directory.
+/tmp/vecnet-e2e.*; do not publish that directory.
 """
 
 import argparse
@@ -48,8 +49,10 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -242,12 +245,28 @@ CLAIM_KEY = "claude-claims:claim:"
 FOREIGN_CURSOR = "e999999.0"  # another epoch: what a rebuilt hub log leaves behind
 
 
-def sandbox_command(run, reads):
+TMUX_DIR = re.compile(r"/tmp/tmux-test\.[A-Za-z0-9_]{8}")
+
+
+def private_socket(directory) -> str:
+    """The socket in the run's own tmux directory, checked before every call:
+    without a socket of its own, tmux talks to the user's server."""
+    path = str(directory)
+    try:
+        info = os.lstat(path) if TMUX_DIR.fullmatch(path) else None
+    except OSError:
+        info = None
+    if not info or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Fail(f"not a private tmux directory of this run: {path!r}")
+    return path + "/sock"
+
+
+def sandbox_command(run, reads, writes=()):
     """The bubblewrap call for everything the run starts. It shares the system
-    programs, `reads` (read-only) and the run directory. Sharing the whole root
-    left every host socket outside /run and /tmp within reach: --unshare-net
-    does not cover sockets in the file system."""
-    command = ["bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    programs, `reads` (read-only), the run directory and `writes`. Sharing the
+    whole root left every host socket outside /run and /tmp within reach:
+    --unshare-net does not cover sockets in the file system."""
+    command = ["bwrap", "--die-with-parent", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind", f"{run}/hosts", "/etc/hosts"]
     for path in map(Path, ("/bin", "/sbin", "/lib", "/lib32", "/lib64")):
         if path.is_symlink():
@@ -259,7 +278,9 @@ def sandbox_command(run, reads):
         command += ["--ro-bind", str(real), str(real)]
         if real != path:
             command += ["--symlink", str(real), str(path)]
-    return [*command, "--bind", str(run), str(run), "--remount-ro", "/"]
+    for path in map(str, (run, *writes)):
+        command += ["--bind", path, path]
+    return [*command, "--remount-ro", "/"]
 
 
 def run_meta(nonce, session, commit, observed, started):
@@ -611,9 +632,10 @@ subjectAltName=DNS:api.anthropic.com,DNS:*.anthropic.com,DNS:anthropic.com,DNS:*
 
 
 class Harness:
-    def __init__(self, repo: Path, run: Path):
+    def __init__(self, repo: Path, run: Path, tmux_dir: Path):
         self.repo = repo
         self.run = run
+        self.tmux_dir = tmux_dir
         self.nonce = secrets.token_hex(4)
         self.session = f"vecnet-test-{self.nonce}"
         self.home = run / "home"
@@ -624,10 +646,8 @@ class Harness:
         self.logs = run / "logs"
         self.frames = run / "frames"
         self.evidence = run / "evidence"
-        self.tdir = run / "tdir"
         self.sockdir = run / "sockdir"
         self.cfg = self.home / ".config/vecnet/config.toml"
-        self.sock_name = f"ve2e{self.nonce}"
         self.claude_bin = Path("/home/xertrov/.local/bin/claude")
         self.node_bin = Path("/home/xertrov/.local/bin/node").resolve()
         self.fetch_cmd = f"{run}/vec.sh inbox --json --limit 8"
@@ -654,12 +674,37 @@ class Harness:
     # ----------------------------------------------------------- plumbing ---
 
     def tmux(self, *args, check=True) -> str:
-        env = dict(os.environ, TMUX_TMPDIR=str(self.tdir))
-        r = subprocess.run(["tmux", "-L", self.sock_name, *args],
-                           capture_output=True, text=True, env=env)
+        r = self._tmux(*args)
         if check and r.returncode != 0:
             raise Fail(f"tmux {' '.join(args)}: {r.stderr.strip()}")
         return r.stdout
+
+    def _tmux(self, *args) -> subprocess.CompletedProcess:
+        # -N: new-session would start a missing server here, outside the sandbox.
+        # The environment is bare because tmux copies parts of it to new sessions.
+        return subprocess.run(["tmux", "-S", private_socket(self.tmux_dir), "-N", *args], capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"})
+
+    def server_command(self) -> list:
+        """The run's tmux server, in the sandbox. Everything else runs in its windows."""
+        sock = private_socket(self.tmux_dir)
+        # The fixture scheduler imports from both source directories.
+        reads = [self.claude_bin, self.node_bin, self.repo / "scripts", self.repo / "connectors"]
+        return [*sandbox_command(self.run, reads, [self.tmux_dir]), "--",
+                "env", "-i", f"HOME={self.home}", f"PATH={self.bin}:/usr/bin:/bin", "TERM=xterm-256color",
+                "LC_ALL=C.UTF-8", "sh", "-c", 'umask 022; exec "$@"', "sh",
+                "tmux", "-D", "-f", "/dev/null", "-S", sock]
+
+    def stop_tmux(self) -> str:
+        """Stop the run's server; returns what its socket answers afterwards."""
+        self.tmux("kill-server", check=False)
+
+        def gone():
+            probe = self._tmux("list-sessions")
+            # The second one: it never started.
+            ended = re.search(r"no server running|No such file or directory", probe.stderr)
+            return probe.stderr.strip() if probe.returncode and ended else None
+        return wait_until(gone, "the private tmux server to end", timeout=20, interval=0.2)
 
     def pane_text(self) -> str:
         return self.tmux("capture-pane", "-t", self.session, "-p", "-S", "-3000", check=False)
@@ -715,7 +760,7 @@ class Harness:
         if noderun.returncode != 0 or tuple(int(x) for x in noderun.stdout.strip().lstrip("v").split(".")[:2]) < (22, 18):
             raise Fail(f"node >= 22.18 required, found {noderun.stdout!r}")
         for d in (self.home, self.cconfig, self.workdir, self.hubdir, self.bin,
-                  self.logs, self.frames, self.evidence, self.tdir, self.sockdir):
+                  self.logs, self.frames, self.evidence, self.sockdir):
             d.mkdir(parents=True, exist_ok=True)
         self.sockdir.chmod(0o700)
         self.cconfig.chmod(0o700)
@@ -761,17 +806,14 @@ class Harness:
         # An extensionless launcher outside a package needs explicit ES-module mode.
         (self.bin / "package.json").write_text('{"type":"module"}\n')
         (self.bin / "systemctl").chmod(0o700)
-        # The fixture scheduler above imports from both source directories.
-        reads = [self.claude_bin, self.node_bin, self.repo / "scripts", self.repo / "connectors"]
-        entry = (f"{shlex.join(sandbox_command(d, reads))} -- "
-                 f"env -i HOME={self.home} PATH={self.bin}:/usr/bin:/bin TERM=xterm-256color "
-                 f"TMUX_TMPDIR={d}/tdir LC_ALL=C.UTF-8 "
-                 f"sh -c 'umask 022; exec tmux -f /dev/null -L {self.sock_name} "
-                 f"new-session -d -s svc -x 200 -y 50'")
-        subprocess.Popen(entry, shell=True, start_new_session=True,
-                         stdout=open(d / "logs/tmux-entry.out", "w"), stderr=subprocess.STDOUT)
-        wait_until(lambda: self.tmux("list-sessions", check=False).startswith("svc"),
+        with open(d / "logs/tmux-entry.out", "w") as out:
+            server = subprocess.Popen(self.server_command(), start_new_session=True, stdin=subprocess.DEVNULL,
+                                      stdout=out, stderr=subprocess.STDOUT)
+        first = ("new-session", "-d", "-s", "svc", "-x", "200", "-y", "50")
+        wait_until(lambda: self._tmux(*first).returncode == 0 or server.poll() is not None,
                    "private tmux server inside netns", timeout=20)
+        if server.poll() is not None:
+            raise Fail(f"the sandbox did not start: {(d / 'logs/tmux-entry.out').read_text().strip()}")
         self.tmux("new-window", "-d", "-n", "proxy",
                   f"python3 {d}/proxy.py {PROXY_PORT} {d} {d}/logs/proxy-observed.jsonl > {d}/logs/proxy.out 2>&1")
         self.tmux("new-window", "-d", "-n", "stub",
@@ -1095,7 +1137,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         cmd = (f"sh -c 'env {env} {self.claude_bin} --messaging-socket-path "
                f"{self.sockdir}/claude.sock; echo EXIT=$?; sleep 100000'")
         self.tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50",
-                  "-c", str(self.workdir), "-e", f"TMUX_TMPDIR={self.tdir}", cmd)
+                  "-c", str(self.workdir), cmd)
         self.start_frame_capture()
         wait_until(lambda: "Yes, I trust this folder" in self.pane_text(),
                    "folder trust dialog", timeout=120)
@@ -1623,25 +1665,10 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         except Exception as e:  # noqa: BLE001
             errors.append(f"daemon teardown: {e}")
         try:
-            self.tmux("kill-session", "-t", self.session, check=False)
-            time.sleep(1)
-            listed = self.tmux("list-sessions", check=False)
-            if self.session in listed:
-                errors.append(f"session {self.session} still listed: {listed!r}")
-            self.tmux("kill-server", check=False)
-            time.sleep(1)
-            env = dict(os.environ, TMUX_TMPDIR=str(self.tdir))
-            probe = subprocess.run(["tmux", "-L", self.sock_name, "list-sessions"],
-                                   capture_output=True, text=True, env=env)
-            gone = (probe.stderr or probe.stdout).strip()
-            if probe.returncode == 0 or "no server running" not in gone:
-                errors.append(f"private tmux server still up: {gone!r}")
+            gone = self.stop_tmux()
+            shutil.rmtree(self.tmux_dir)
         except Exception as e:  # noqa: BLE001
             errors.append(f"tmux teardown: {e}")
-        names = sh(["tmux", "list-sessions", "-F", "#{session_name}"]).stdout.splitlines()
-        stray = [name for name in names if name.startswith("vecnet-test-")]
-        if stray:
-            errors.append("stray vecnet-test-* sessions on the default server")
         for src, dst in (("logs/daemon.log", "50-daemon.log"),
                          ("logs/hub.log", "11-hub-serve.log"),
                          ("logs/stub-observed.jsonl", "31-stub-observed.jsonl"),
@@ -1656,11 +1683,9 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         if errors:
             raise Fail("teardown errors: " + "; ".join(errors))
         disposition = dispose_run(self.run, keep_evidence)
-        self.record("teardown", {"private_server_stopped": True, "default_server_strays": 0,
-                                 "raw_disposition": disposition})
+        self.record("teardown", {"private_server_stopped": True, "raw_disposition": disposition})
         self.evidence.mkdir(exist_ok=True)
         self.evidence_write("99-teardown.txt", f"private server: {gone}\n"
-                            f"default server vecnet-test-* sessions: {len(stray)}\n"
                             f"raw run state (hub DB, profiles, credentials, cert keys): {disposition}\n")
         log(f"teardown verified; raw run state {disposition}")
 
@@ -1680,11 +1705,9 @@ def main() -> int:
                     help="retain raw lab state (contains credentials) under the private run directory; never publish it")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
-    base = Path("/tmp/ve2e-runs")
-    base.mkdir(parents=True, exist_ok=True)
-    run = base / (time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))
-    run.mkdir(mode=0o700)
-    h = Harness(repo, run)
+    run = Path(tempfile.mkdtemp(prefix="vecnet-e2e.", dir="/tmp"))
+    h = Harness(repo, run, Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp")))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so that the teardown runs
     exit_code = 0
     try:
         h.preflight()

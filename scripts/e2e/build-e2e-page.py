@@ -256,9 +256,8 @@ def verify_proof(run):
             require("credentials saved; claude setup registered:" in text("21-enrol-claude-rx.txt")
                     and "Automatic enrollment staged the embedded delivery runtime" in text("23-runtime-stage.txt"))
         teardown = results["teardown"]
-        require(teardown["private_server_stopped"] is True and teardown["default_server_strays"] == 0
-                and "private server: no server running" in text("99-teardown.txt")
-                and "default server vecnet-test-* sessions: 0" in text("99-teardown.txt"))
+        require(teardown["private_server_stopped"] is True
+                and "private server: no server running" in text("99-teardown.txt"))
 
     return summary, meta, index
 
@@ -510,7 +509,7 @@ def build_page(run, page_dir, summary, meta, index):
             <section class="workspace-section prose" id="evidence" aria-labelledby="evidence-title">
               <h2 id="evidence-title">Evidence &amp; teardown</h2>
               <p>Every published evidence artifact sits beside this page under <code>assets/</code>; the committed index with SHA-256 digests is <code>docs/research/evidence/claude-delivery-e2e-phase2-2026-11-21.json</code> in the vecnet repository. Full daemon log: <a href="assets/50-daemon.log">50-daemon.log</a>; enrolments and receipts: <a href="assets/20-enrol-sender.txt">sender</a> · <a href="assets/21-enrol-claude-rx.txt">receiver</a> · <a href="assets/40b-send-wake-cli.txt">send output</a>; transcript rows: <a href="assets/60-transcript-rows.json">60-transcript-rows.json</a>.</p>
-              <p>Teardown was verified in the same run: the <code>vecnet-test-*</code> tmux session was killed on its private server, the server itself reported <em>no server running</em>, and the default server listed no <code>vecnet-test-*</code> sessions (<a href="assets/99-teardown.txt">teardown record</a>). Raw lab state: <strong>{E(results.get("teardown", {}).get("raw_disposition", "not disposed by this historical harness"))}</strong>.</p>
+              <p>Teardown was verified in the same run: the private tmux server was stopped with everything in it, and its socket then answered <em>no server running</em> (<a href="assets/99-teardown.txt">teardown record</a>). Raw lab state: <strong>{E(results.get("teardown", {}).get("raw_disposition", "not disposed by this historical harness"))}</strong>.</p>
               <details class="disclosure-row">
                 <summary>How the run was isolated</summary>
                 <div class="disclosure-row__content"><p>Fresh hub (<code>vecnet-hub init</code> + loopback listen), two freshly enrolled throwaway peers, a private HOME for the registry/ledger, a private Claude config root with an explicit private messaging socket, and a bubblewrap network namespace whose only interface is loopback. The model backend is a scripted Messages-API stub on loopback; stray vendor probes were answered by a lab-CA TLS catch-all proxy so nothing ever left the namespace. No user hub identity, user session, or paid provider was involved.</p></div>

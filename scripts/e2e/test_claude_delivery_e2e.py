@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('harness', Path(__file__).with_name('claude-delivery-e2e.py'))
 harness = importlib.util.module_from_spec(spec)
@@ -156,6 +159,76 @@ class ProvisionFreeTests(unittest.TestCase):
                 harness.check_rebaseline(bad, 's', 'g')
 
 
+class TmuxTests(unittest.TestCase):
+    """Every call names the run's own socket, whatever server this test was started in."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.tmux_dir = Path(tempfile.mkdtemp(prefix='tmux-test.', dir='/tmp'))
+        self.addCleanup(shutil.rmtree, self.tmux_dir, ignore_errors=True)
+        self.sock = f'{self.tmux_dir}/sock'
+        self.calls = root / 'calls'
+        fake = root / 'bin/tmux'
+        fake.parent.mkdir()
+        fake.write_text(f"""#!/bin/sh
+printf '%s|TMUX=%s|%s\\n' "$*" "${{TMUX-}}" "${{SSH_AUTH_SOCK-}}" >> {self.calls}
+case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
+""")
+        fake.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, {
+            'PATH': f'{fake.parent}:{os.environ["PATH"]}', 'TMUX': '/tmp/tmux-0/default,1,0', 'SSH_AUTH_SOCK': '/agent'}))
+        run = root / 'run'
+        run.mkdir()
+        self.harness = harness.Harness(Path('/repo'), run, self.tmux_dir)
+
+    def recorded(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_only_a_private_socket_is_accepted(self):
+        self.assertEqual(harness.private_socket(self.tmux_dir), self.sock)
+        link = Path(f'/tmp/tmux-test.{secrets.token_hex(4)}')
+        link.symlink_to(self.tmux_dir)
+        self.addCleanup(link.unlink)
+        for bad in ('', '.', '/', '/tmp', f'/tmp/tmux-{os.getuid()}', self.tmux_dir.name, '/tmp/tmux-test.',
+                    f'{self.tmux_dir}/..', f'{self.tmux_dir}/../tmux-0', f'{self.tmux_dir}\n',
+                    f'/tmp/tmux-test.{secrets.token_hex(4)}', None, link):
+            with self.subTest(directory=bad), self.assertRaises(harness.Fail):
+                harness.private_socket(bad)
+        self.tmux_dir.chmod(0o755)
+        with self.assertRaises(harness.Fail):
+            harness.private_socket(self.tmux_dir)
+
+    def test_every_call_names_the_socket_and_inherits_nothing(self):
+        self.harness.tmux('new-window', '-d')
+        self.harness.stop_tmux()
+        self.assertEqual(self.recorded(), [f'-S {self.sock} -N {call}|TMUX=|' for call in
+                                           ('new-window -d', 'kill-server', 'list-sessions')])
+
+    def test_no_call_without_a_private_socket(self):
+        for bad in ('', '/tmp', f'/tmp/tmux-{os.getuid()}'):
+            self.harness.tmux_dir = bad
+            for call in (self.harness.stop_tmux, self.harness.server_command,
+                         lambda: self.harness.tmux('list-sessions', check=False)):
+                with self.subTest(directory=bad), self.assertRaises(harness.Fail):
+                    call()
+        self.assertEqual(self.recorded(), [])
+
+    def test_teardown_asks_no_other_server(self):
+        self.harness.evidence.mkdir()
+        self.harness.teardown(keep_evidence=False)
+        self.assertTrue(self.recorded())
+        for call in self.recorded():
+            self.assertTrue(call.startswith(f'-S {self.sock} -N '), call)
+        self.assertFalse(self.tmux_dir.exists())
+        self.assertTrue(self.harness.results['teardown']['private_server_stopped'])
+
+    def test_the_server_reads_no_configuration_of_the_user(self):
+        command = self.harness.server_command()
+        at = command.index('tmux')
+        self.assertEqual(command[at:], ['tmux', '-D', '-f', '/dev/null', '-S', self.sock])
+        self.assertIn(str(self.tmux_dir), command[:at])
+
+
 class SandboxTests(unittest.TestCase):
     def setUp(self):
         # Not under /tmp, which the sandbox replaces anyway.
@@ -242,7 +315,7 @@ class PageTests(unittest.TestCase):
                        canary_off=claims['canary_off'] | dict(mode='legacy', canary_opt_in=False,
                                                               fenced='fence-0000', claims_for_wake=0),
                        kill_switch=claims['kill_switch'] | dict(adapter_events=0, mode='legacy', canary_opt_in=True),
-                       teardown=dict(private_server_stopped=True, default_server_strays=0, raw_disposition='disposed'))
+                       teardown=dict(private_server_stopped=True, raw_disposition='disposed'))
         self.put('98-summary.json', dict(results=results, nonce='test', frames=2, run_dir=str(self.run)))
         self.put('00-run-meta.json', harness.run_meta('test', 'vecnet-test-test', 'c', '2.1.322',
                                                       '2026-11-19T00:00:00+00:00'))
@@ -299,7 +372,7 @@ class PageTests(unittest.TestCase):
         (self.frames / 'frame-0001.txt').write_text(body + '\nWAKE-E2E-test: wake')
         (self.evidence / '21-enrol-claude-rx.txt').write_text('credentials saved; claude setup registered: fixture\n')
         (self.evidence / '23-runtime-stage.txt').write_text('Automatic enrollment staged the embedded delivery runtime\n')
-        (self.evidence / '99-teardown.txt').write_text('private server: no server running\ndefault server vecnet-test-* sessions: 0\n')
+        (self.evidence / '99-teardown.txt').write_text('private server: no server running\n')
         for name in ('10-hub-init.txt', '11-hub-serve.log', '20-enrol-sender.txt', '40b-send-wake-cli.txt',
                      '33b-head-read-cli.txt'):
             (self.evidence / name).touch()
