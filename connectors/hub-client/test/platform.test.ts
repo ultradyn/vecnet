@@ -6,7 +6,7 @@ import fs, { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs
 import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
@@ -85,6 +85,8 @@ test('the entries of a Windows PATH may be quoted, whole or at one end, and hold
     ['"C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ["'C:\\b c';D:\\d", ['C:\\b c', 'D:\\d']],
     ['C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ['"C:\\b c;D:\\d', ['C:\\b c', 'D:\\d']],
     ['"C:\\semi;colon";D:\\d', ['C:\\semi;colon', 'D:\\d']], ["'C:\\semi;colon';D:\\d", ['C:\\semi;colon', 'D:\\d']], ["C:\\it's;D:\\d", ["C:\\it's", 'D:\\d']], ['"";D:\\d', ['D:\\d']],
+    ['C:\\a";D:\\b"', ['C:\\a', 'D:\\b']], ['"C:\\a"\\b;D:\\d', ['C:\\a"\\b', 'D:\\d']], ['"C:\\it\'s;x";D:\\d', ["C:\\it's;x", 'D:\\d']],
+    ['""C:\\a"";D:\\d', ['"C:\\a"', 'D:\\d']], [' C:\\a ;D:\\d', [' C:\\a ', 'D:\\d']],
   ] as const) assert.deepEqual(windowsPathEntries(path), entries, path);
 });
 test('on Windows a program is found through a quoted entry of PATH, and through one with a stray quote', t => {

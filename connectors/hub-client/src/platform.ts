@@ -32,8 +32,8 @@ function isProgram(path: string): boolean {
   } catch { return false; }
 }
 /** The directories in a Windows PATH, as Node and libuv find them: an entry that begins with a quote may hold a semicolon,
- * and one quote goes from each end. A quote that nothing closes ends with its entry. Without the empty entries, which would
- * mean the working directory. */
+ * and one quote goes from each end. Unlike there, a quote that nothing closes ends with its entry, and the empty entries,
+ * which would mean the working directory, are left out. */
 export function windowsPathEntries(path: string): string[] {
   return (path.match(/(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
 }
