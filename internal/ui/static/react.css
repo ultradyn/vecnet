@@ -8,10 +8,10 @@
 .rx-chip:hover,.rx-e:hover{border-color:var(--line2);background:#1a2139}
 .rx-chip.mine,.rx-e[aria-pressed=true]{border-color:transparent;background:linear-gradient(#1a2139,#1a2139) padding-box,var(--grad) border-box;color:var(--text)}
 #view:has(>.rx-pick){position:relative}
-.rx-pick{position:absolute;top:var(--rx-top,0);left:var(--rx-left,0);z-index:45;display:flex;flex-direction:column;gap:8px;padding:8px;border:1px solid var(--line2);border-radius:10px;background:var(--panel);box-shadow:0 14px 34px #000b}
+.rx-pick{position:absolute;top:var(--rx-top,0);left:var(--rx-left,0);z-index:45;display:flex;flex-direction:column;gap:8px;width:max-content;max-width:100%;padding:8px;border:1px solid var(--line2);border-radius:10px;background:var(--panel);box-shadow:0 14px 34px #000b}
 .rx-pick[hidden]{display:none}
-.rx-es{display:grid;grid-template-columns:repeat(8,34px);gap:4px}
-.rx-e{width:34px;height:34px;border-color:transparent;background:none;border-radius:8px;font-size:18px;padding:0}
+.rx-es{display:grid;grid-template-columns:repeat(8,minmax(0,34px));gap:4px}
+.rx-e{height:34px;border-color:transparent;background:none;border-radius:8px;font-size:18px;padding:0}
 .rx-e i,.rx-pick button::before{width:6px;height:6px;border-radius:50%;background:var(--c)}
 .rx-e i{position:absolute;right:3px;bottom:3px}
 .rx-e[data-p=wake],.rx-pick [value=wake]{--c:var(--wake)}.rx-e[data-p=wake_idle],.rx-pick [value=wake_idle]{--c:var(--widle)}

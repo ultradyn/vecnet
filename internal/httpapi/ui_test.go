@@ -79,7 +79,10 @@ import (
 // merge; next 16 KiB boundary, all files still counted.
 // Raised to 864 KiB on 2026-12-25 for the Hosts page, measured at 874,377 bytes;
 // next 16 KiB boundary, all files still counted.
-const uiMaxBytes = 864 << 10
+// Raised to 880 KiB on 2026-12-26 for the tries that a page's two streams share
+// while the hub is away, measured at 888,260 bytes; next 16 KiB boundary, all
+// files still counted.
+const uiMaxBytes = 880 << 10
 
 var (
 	scriptTag   = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)

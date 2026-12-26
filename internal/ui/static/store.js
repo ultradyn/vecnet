@@ -1,5 +1,5 @@
 // Cached views, the event pump and the hub clock. No DOM: covered by node.
-import { deadline, retryDelay, SHOWN, waitFor } from './connection-model.js';
+import { createOutage, deadline, SHOWN, waitFor } from './connection-model.js';
 import { isNoticeEvent, validNotice } from './notice-model.js';
 
 // Seconds: a poll's wait, and how long it may take in all, as other calls may
@@ -9,8 +9,6 @@ const WAIT = 25, LIMIT = 75;
 const HIDDEN_MS = 45000; // between the polls of a hidden tab
 const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
 const BACKLOG_PAGES = 20; // read before what they touched is shown and acked
-const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
-const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
 const RECEIPT_GAP = 250; // receipts for one message come one by one
 
 // The causes that change only delivery state, for a resource that shows none.
@@ -48,7 +46,7 @@ export function tagsFor(ev) {
   return thread ? [...THREAD_TAGS[type], 'thread:' + thread] : [];
 }
 
-export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random, tab = SHOWN }) {
+export function createStore({ api, now = Date.now, sleep = waitFor, random = Math.random, tab = SHOWN, outage = createOutage(now) }) {
   const live = new Set();       // resources invalidation reaches
   const inflight = new Set();   // running load cycles
   const connWatchers = new Set();
@@ -248,7 +246,8 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         );
       });
     };
-    let after, first = true, owed, backoff = BACKOFF_FIRST, quietUntil = 0, gap = 0;
+    const line = outage.stream(random);
+    let after, first = true, owed, gap = 0;
     let unshown; // { cursor, rs }: snapshots not all loaded, and the ack they hold, if any
     const accepting = new Set(); // thread tags of delivery events no paid ack covers yet
     const unpaid = () => [...live].filter(r => accepting.has(r.tag));
@@ -331,7 +330,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         // A poll on a dead connection ends too: its abort is an error with
         // status 0, which the catch below takes for an outage. One that ends
         // because the tab was hidden is not.
-        const query = first ? { wait: 0 } : { after, wait: batch.size || tab.hidden() ? 0 : WAIT };
+        // The first one after an outage does not wait either, or the page would
+        // hear that the hub is back only at its end.
+        const was = line.down();
+        const query = first ? { wait: 0 } : { after, wait: was || batch.size || tab.hidden() ? 0 : WAIT };
         const limit = deadline(LIMIT * 1000, signal);
         let page, hid = false;
         const off = tab.onChange(() => { if (query.wait && tab.hidden()) { hid = true; limit.stop(); } });
@@ -347,20 +349,18 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         if (page === undefined) continue;
         if (page === null) break; // 204: peer disabled
         first = false;
-        backoff = BACKOFF_FIRST;
         if (conn === 'reconnecting') noteReconnect();
         setConn('live');
         retryFailed();
         // A drain answers the parked poll with hub_restarting (PROTOCOL §21).
         const hint = page.hub_restarting, ms = isObject(hint) && Number.isFinite(hint.retry_after_ms) ? hint.retry_after_ms : null;
+        if (ms === null) line.up(!was);
         for (const fn of [...restartWatchers]) fn(ms);
         after = page.next_cursor || after;
         const n = collect(page.events || []);
         page = null;
-        // Wait the hint ±20%; meanwhile failures do not grow the backoff.
         if (!n && ms !== null) {
-          quietUntil = now() + ms + GRACE_MS;
-          await sleep(Math.round(Math.max(0, ms) * (0.8 + 0.4 * random())), signal);
+          await sleep(line.hint(ms), signal, outage.or());
           continue;
         }
         if (!batch.size) { pages = 0; continue; }
@@ -393,11 +393,10 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           if (owed) unshown = refused();
           owed = undefined;
         }
-        await sleep(retryDelay(backoff, random), signal, tab);
-        // Inside a restart's grace, failures do not grow the backoff.
-        backoff = now() < quietUntil ? BACKOFF_FIRST : Math.min(backoff * 2, BACKOFF_MAX);
+        await sleep(line.lost(), signal, outage.or(tab));
       }
     }
+    line.pause(); // the feed is down alone from here on
     setConn('stopped');
   }
 

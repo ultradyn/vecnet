@@ -670,11 +670,18 @@ replayed, frames carry no `id`, and `Last-Event-ID` is ignored. Frames, after
 A reconnect is a new subscription: the client refetches on its `ready`.
 There is no activity replay cursor. The web nav shows a subtle amber
 `reconnecting` indicator if either this feed or its durable long-poll pump
-is recovering, and returns to `live` once both recover. Each uses an initial
-0.8–1.2 s delay, exponential backoff with ±20% jitter capped at 30 s, reset
-by `ready` or a successful events page respectively. Activity still reopens
-after 45 s of silence; readers, watchdogs and abort listeners are released
-on each attempt. A 401/403 or disabled 204 stops reconnecting.
+is recovering, and returns to `live` once both recover. While both are down
+they take turns, 1 s, then five times 1.6 s, then 6 to 15 s apart (±20%), and
+the first that gets through wakes the other. After a restart hint (§21.3) they
+take turns every 1.6 s for 38 tries, about a minute, then every 15 s. Hiding the
+tab ends that pace: once shown they wait out what is left of the hint, ask about
+once a second until 30 s after it, then go on 1.6 to 15 s apart. A stream that is
+down alone, also because the other has stopped for good, doubles its own wait
+from 0.8–1.2 s up to 30 s. A stream that lasted 1 s (up to 5 s while the hub
+keeps cutting it) starts the waits afresh, and the first events page after an
+outage is asked with `wait=0`. Activity still reopens after 45 s of silence;
+readers, watchdogs and abort listeners are released on each attempt. A 401/403
+or disabled 204 stops reconnecting.
 Idempotent replays, rejected sends and rate-limit cuts publish nothing. The
 credential is checked again on each heartbeat; a peer or principal credential
 is 403 `forbidden`.
@@ -1250,7 +1257,7 @@ When R2 transfers are installed, auto-spilled full message text and raw source w
 - [ ] Persist the cursor durably per stream owner; advance only after the handler succeeds.
 - [ ] Parse SSE with a fetch-based parser (Authorization header, comments visible); handle CR/LF/CRLF, multi-line `data`, the `id` NULL rule, empty-`id` reset, empty-data priming events.
 - [ ] Resume with `Last-Event-ID` (or `?after=` on first connect only).
-- [ ] Reconnect after ~45 s of silence; parse SSE `retry` and `hub_restarting` as transport controls, never Events. Use short jittered exponential retries for clean end, unexpected EOF, HTTP/2 reset, refused/reset connections and proxy 502/503/504; retain cursor and owed ack. The CLI watch, MCP relay and TUI start at 0.8–1.2 s with ±20% jitter and a hard 24 s cap; the web UI uses the same initial range with a 30 s cap. These bounded policies override the ordinary `retry:3000` preface. Stop on 401/403/204; re-sync on 409.
+- [ ] Reconnect after ~45 s of silence; parse SSE `retry` and `hub_restarting` as transport controls, never Events. Use short jittered exponential retries for clean end, unexpected EOF, HTTP/2 reset, refused/reset connections and proxy 502/503/504; retain cursor and owed ack. The CLI watch, MCP relay and TUI start at 0.8–1.2 s with ±20% jitter and a hard 24 s cap; the web UI uses the same initial range with a 30 s cap, and its two streams share their tries (section 2.13). These bounded policies override the ordinary `retry:3000` preface. Stop on 401/403/204; re-sync on 409.
 - [ ] Keep outage status separate from event output. Watch, the MCP relay and `diag mcp --follow` keep outages silent until the first failed attempt at or after 5 s, then write one `vecnet: <name>: hub unreachable for <N>s; reconnecting…` line (`<name>` is `watch`, `mcp` or `diag mcp`; `<N>` is elapsed whole seconds). Only an announced outage gets `vecnet: <name>: reconnected after <N>s` on recovery; an unannounced outage resets silently. Watch recovers after a valid stream frame/heartbeat or successful poll, or, while it waits for local state, once the hub proves its key (a held-back delivery) or answers the identity request (saved hub keys it cannot read). All status goes to stderr (`--for-monitor` stdout keeps its event format). Detailed errors resume after 60 s without recovery. The TUI and web UI retain their views and show `reconnecting`; a successful response restores the TUI, and both web streams must recover for its indicator to read `live`.
 - [ ] Dedupe on `delivery_id` within a bounded window.
 - [ ] Label the sender from `message.sender_info`, not a directory lookup per Delivery; fall back to the directory only when it is absent (§8.2, §14 invariant 10).

@@ -88,7 +88,7 @@ validate-protocol:
     if python3 -I -c 'import jsonschema' 2>/dev/null; then build2 python3 -I scripts/validate_examples.py docs/protocol; else echo "skip: python3 jsonschema not installed (examples are also checked by go test ./internal/envelope)"; fi
     just validate-blob-fixtures
 
-# R2 worked examples, reference schema and CLI dependency boundary (build box only).
+# R2 worked examples and reference schema (build box only).
 validate-blob-fixtures:
     build2 python3 -I scripts/validate_blob_examples.py
 

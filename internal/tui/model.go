@@ -110,6 +110,9 @@ type Model struct {
 	Input string
 	// Help replaces the body with viewHelp.
 	Help bool
+	// The help's first line on show, its last possible one and the rows it had
+	// in the last frame.
+	helpTop, helpEnd, helpRows int
 
 	screens []Screen
 	// prefs is the read-only preferences view. It is not a numbered tab:

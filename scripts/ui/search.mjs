@@ -238,7 +238,7 @@ try {
     assert(searchUrls().every(u => [...(u.searchParams.get('q') || '')].length <= 128), 'the UI sent q over 128 characters');
 
     // Narrow: the 220 px sidebar (1000 px) and a phone, on the inbox (the
-    // thread view's Details button floats over the top of a phone page).
+    // thread view gives a strip of a phone page to its Details button).
     await page.evaluate(() => { location.hash = '#inbox'; });
     await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
     await box.fill('hark');
