@@ -4,7 +4,7 @@ const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
 // A stream that lasted this long had a working hub: at first the one, and twice as
 // long each time up to the other, or a hub that cuts every stream after a few
 // seconds would be asked about once a second.
-const STEADY_MS = 1000, CALM_MS = 10000;
+const STEADY_MS = 1000, CALM_MS = 5000;
 const HINT_MIN = 250; // a hub may ask for 0, and still be stopping
 // Between the tries of two streams that are both down. On average that is at no
 // time more tries than when each doubles its own wait from FIRST to MAX.

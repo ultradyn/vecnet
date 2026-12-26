@@ -673,7 +673,7 @@ is recovering, and returns to `live` once both recover. While both are down
 they take turns, 1 s, then five times 1.6 s, then 6 to 15 s apart (±20%), and
 the first that gets through wakes the other. A stream that is down alone
 doubles its own wait from 0.8–1.2 s up to 30 s. A stream that lasted 1 s (up to
-10 s while the hub keeps cutting it) starts the waits afresh, and the first
+5 s while the hub keeps cutting it) starts the waits afresh, and the first
 events page after an outage is asked with `wait=0`. Activity still reopens
 after 45 s of silence; readers, watchdogs and abort listeners are released
 on each attempt. A 401/403 or disabled 204 stops reconnecting.

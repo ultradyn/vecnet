@@ -120,6 +120,23 @@ test('a short stop soon after an outage does not keep the page from live', { tim
   }
 });
 
+test('stops with a few calm seconds between them do not add up', { timeout: 30000 }, async t => {
+  for (const random of [() => 0, () => 0.5, () => 1]) {
+    const w = page(t, random);
+    await w.pass(1000);
+    for (let round = 1; round <= 4; round++) {
+      for (const [away, most, calm] of [[20000, 10000, 3000], [1000, 2000, 7000]]) {
+        await w.go(0);
+        await w.pass(away);
+        const took = await w.back();
+        assert.ok(took <= most, `round ${round}, away ${away} ms, random ${random()}: live after ${took} ms`);
+        await w.pass(calm);
+      }
+    }
+    await w.close();
+  }
+});
+
 test('a tab that is hidden while the hub is away asks no more often than its pump alone', { timeout: 30000 }, async t => {
   const tab = fakeTab(), w = page(t, undefined, tab);
   await w.pass(1000);
@@ -264,7 +281,7 @@ test('a hub that answers and hangs up at once is not asked in a loop', { timeout
 });
 
 test('a hub that cuts every stream after a few seconds is asked less and less', { timeout: 30000 }, async t => {
-  for (const life of [1500, 3000, 6000]) {
+  for (const life of [1500, 3000]) {
     const w = page(t);
     await w.pass(1000);
     w.life = life;
