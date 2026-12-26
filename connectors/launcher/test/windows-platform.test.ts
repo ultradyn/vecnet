@@ -717,6 +717,8 @@ test('Windows custom CODEX_HOME finds the native install under USERPROFILE witho
 
 /** Where npm puts the native Codex, below APPDATA. */
 const npmCodex = join('npm', 'node_modules', '@openai', 'codex', 'vendor', `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`, 'codex');
+/** Where the daemon puts a managed release of Codex, below the user's directory. */
+const managedCodex = join('.codex', 'packages', 'app-server-daemon', 'releases', `1.2.3-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`, 'bin');
 /** Looks for the native Codex as on Windows, from a working directory, where every file passes the native check. */
 function lookupIn(cwd: string, env: NodeJS.ProcessEnv): string {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, before = process.cwd(), spawnSync = childProcess.spawnSync;
@@ -730,7 +732,7 @@ test('the native Codex lookup never takes a codex.exe through the working direct
   // A drive without a slash means the working directory on it. Elsewhere it is the name of a directory.
   // A path without its drive is on that of the working directory.
   const driveless = windows ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/')] : [];
-  for (const planted of ['', 'tools', npmCodex, join('roaming', npmCodex), join('AppData', 'Roaming', npmCodex), ...(windows ? [] : [drive, join(drive, npmCodex)])]) {
+  for (const planted of ['', 'tools', npmCodex, join('roaming', npmCodex), join('AppData', 'Roaming', npmCodex), managedCodex, ...(windows ? [] : [drive, join(drive, npmCodex)])]) {
     mkdirSync(join(dir, planted), { recursive: true }); writeFileSync(join(dir, planted, 'codex.exe'), '');
   }
   for (const entry of ['', '""', "''", '"', "'", ';', '.', '"."', './', drive, `"${drive}"`, 'tools', '"tools"', '"tools', '.\\tools', './tools', ...driveless]) for (const PATH of [entry, `${entry};${join(dir, 'missing')}`, `${join(dir, 'missing')};${entry}`]) {
