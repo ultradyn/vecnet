@@ -300,7 +300,7 @@ func TestLauncherInstallSnapshotAndExplicitServiceActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(unit), "/usr/bin/node") || !strings.Contains(string(unit), "runtime %%$$ spaces/node") || !strings.Contains(string(unit), "VECNET_BIN=") || strings.Contains(string(unit), "delivery-main") {
+	if strings.Contains(string(unit), "/usr/bin/node") || !strings.Contains(string(unit), "runtime %%$ spaces/node") || !strings.Contains(string(unit), "VECNET_BIN=") || strings.Contains(string(unit), "delivery-main") {
 		t.Fatalf("wrong service:\n%s", unit)
 	}
 	before, err := os.ReadFile(first.Entry)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/XertroV/vecnet/internal/platform"
@@ -50,5 +51,18 @@ func TestLauncherRenameIfAsksCheck(t *testing.T) {
 				t.Fatalf("the file holds %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// systemd takes $$ in the path of a program as two dollars, and finds no program.
+func TestLauncherUnitKeepsADollarInTheNodePath(t *testing.T) {
+	template := launcherTestRead(t, "../../connectors/launcher/systemd/vecnet-launcher-profile.service.in")
+	unit, err := launcherUnit(template, launcherInstall{Node: "/opt/$node/node", Entry: "/data/$x/main.ts", VecnetBin: "/opt/$bin/vecnet"}, "/etc/$c/config.json", "/etc/$c/config.toml", "/home/a", "/usr/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `ExecStart="/opt/$node/node" --disable-warning=ExperimentalWarning "/data/$$x/main.ts" run --config "/etc/$$c/config.json"`
+	if !strings.Contains(unit, want+"\n") {
+		t.Fatalf("want %s in\n%s", want, unit)
 	}
 }

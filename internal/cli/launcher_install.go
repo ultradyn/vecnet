@@ -474,13 +474,14 @@ func launcherAtomicWrite(root *launcherRoot, name string, data []byte) error {
 	return launcherDurableWrite(root, name, data, 0o600)
 }
 
-// systemd expands percent specifiers everywhere and dollars in ExecStart.
-func launcherSystemdQuote(s string, command bool) (string, error) {
+// systemd expands percent specifiers everywhere, and dollars in the arguments of
+// a command but not in the path of its program.
+func launcherSystemdQuote(s string, argument bool) (string, error) {
 	if strings.ContainsAny(s, "\x00\r\n") {
 		return "", usageErr("launcher service paths and environment must not contain control characters")
 	}
 	s = strings.ReplaceAll(s, "%", "%%")
-	if command {
+	if argument {
 		s = strings.ReplaceAll(s, "$", "$$")
 	}
 	s = strings.ReplaceAll(s, `\`, `\\`)
@@ -495,7 +496,7 @@ func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home
 	unit := string(template)
 	replacements := []string{}
 	for key, value := range map[string]string{"NODE": m.Node, "ENTRY": m.Entry, "CONFIG": config, "ENV_VECNET_BIN": "VECNET_BIN=" + m.VecnetBin, "ENV_VECNET_CONFIG": "VECNET_CONFIG=" + vecnetConfig, "ENV_HOME": "HOME=" + home, "ENV_PATH": "PATH=" + path} {
-		q, err := launcherSystemdQuote(value, key == "NODE" || key == "ENTRY" || key == "CONFIG")
+		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG")
 		if err != nil {
 			return "", err
 		}
