@@ -1545,6 +1545,14 @@ test('a settle waits for the text of a turn that ended a moment before, for 10 s
   for (let n = 0; n < 9; n++) { late.clock.advance(1000); await tick(); } assert.deepEqual(late.statuses(), []);
   late.clock.advance(1000); await tick(); assert.deepEqual(results(late), []); assert.deepEqual(late.statuses().map(x => x.state), ['succeeded']);
 });
+test('a settle asks the backend whether the turn has ended: what the session last heard can be older', async t => {
+  const s = await slowRead(t, 1500); s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' }) as SessionState;
+  await s.lane.settle('requested', 'settled'); assert.deepEqual(s.statuses(), []);
+  for (let n = 0; n < 6; n++) { s.clock.advance(500); await tick(); } assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+  // A turn that waits for an approval has not ended, whatever else the backend says of it.
+  const open = await setup(t, { kind: 'turn_running' }), activity = open.handle.activity.bind(open.handle); await open.emit({ type: 'turn_started', turnId: 'one', at: 'now', consumed: [] });
+  open.handle.activity = async () => ({ ...await activity(), turnRunning: false, openApprovals: 1 }); await open.lane.settle('requested', 'settled'); assert.deepEqual(open.statuses().map(x => x.state), ['succeeded']);
+});
 for (const [state, goes] of [[{ kind: 'ended', reason: 'exited', resumable: false }, false], [{ kind: 'ended', reason: 'lost', resumable: false }, false],
   [{ kind: 'ended', reason: 'exited', resumable: true }, true], [{ kind: 'ended', reason: 'settled', resumable: true }, true], [{ kind: 'ended', reason: 'settled', resumable: false }, true]] as Array<[SessionState, boolean]>) {
   const name = state.kind === 'ended' ? `${state.reason}, ${state.resumable ? '' : 'not '}resumable` : '';

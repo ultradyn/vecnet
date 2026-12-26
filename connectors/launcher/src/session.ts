@@ -412,12 +412,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (promptOpen || unrecorded || !handle) return false;
     // A stream that failed may have failed on that turn. One that is still reading it holds up an orderly end, but no cancel.
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
-    const sure = recovering || missed, perhaps = streamBroken || orderly && handle.state().kind === 'idle';
-    if (!sure && !(perhaps && store.get('awaitingTurn') === '1')) return false;
+    const sure = recovering || missed;
+    if (!sure && !((streamBroken || orderly) && store.get('awaitingTurn') === '1')) return false;
     if (unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
     startPump();
     let running = false;
-    try { running = (await handle.activity()).turnRunning; }
+    // Asked, not read from state(): behind a restart that can still name a turn which has ended.
+    try { const a = await handle.activity(); running = a.turnRunning || a.openApprovals > 0; }
     catch {
       // Codex can refuse to resume a session that it still lets the launcher end.
       try { await handle.interrupt('settle'); } catch (error) { unreadUntil = undefined; throw error; }
