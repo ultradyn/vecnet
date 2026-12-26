@@ -597,7 +597,8 @@ countdowns. View types are defined in `internal/opapi`:
 - Loop-cut `recent` entries carry `at`, `thread_id`, actor and reason;
   `by_reason` maps reason codes to counts. Delivery-health `blocked` entries
   carry recipient, thread/delivery ids, attempt and waiting counts, nullable
-  next-attempt time, last status and last error. `failed` entries carry
+  next-attempt time, last status and last error; a delivery held for a disabled
+  or archived peer (section 3.6) is not listed. `failed` entries carry
   delivery id, recipient, thread id, update time, nullable last status/error.
 
 `GET /v1/admin/subscriptions` retains its array response and existing fields
@@ -793,7 +794,7 @@ Rotating a route key issues a new `whsec_`; the old key stays valid for 24 h, an
 
 ### 3.6 Disabled and archived recipients
 
-The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1).
+The hub does not push to a peer that is disabled or archived, on a webhook or a Grok Bot route. This includes a peer that the hub archived because it was idle ([automatic archival](#automatic-peer-and-thread-archival-2026-11-15)). Sends to it are still accepted, directly or through a group. Its Deliveries stay `queued` and spend no attempt, so the sender sees no `accepted` receipt, and one that reaches `expires_at` becomes `expired` as usual (section 5.1). The exception is a peer whose principal reads its merged stream (section 2.3): that stream still carries the peer's Deliveries, and the principal's ack accepts them.
 
 Enabling the peer releases its unexpired Deliveries, in thread order. One that was already waiting for a retry keeps that wait. An archived peer must be unarchived and then enabled. A push already in flight when the peer is disabled still completes.
 
@@ -900,7 +901,7 @@ Implements OpenAI's ChatGPT profile in webhook mode [T02, DOTS]:
 - **`events/subscribe`:** params `name`, `arguments`, `delivery:{mode:"webhook", url, secret}`, `cursor`, optional `ttlMs`; result `{id, refreshBefore, cursor, truncated}`. Store subscriptions durably keyed by `(principal, url, name, arguments)`; `id` is a routing handle, not a credential. Accept omitted/null TTL or a positive integer number of milliseconds; clamp TTL to ≤ 24 h and ≤ the access-token expiry. Unknown parameter/delivery keys remain rejected; object-valued `_meta` and null cursor are accepted. Return a replay cursor; set `truncated` honestly. `secret` MUST be `whsec_` + base64 decoding to 24–64 bytes [DOTS §2].
 - **`events/unsubscribe`:** idempotent, authorised against the connected account [DOTS §2].
 - **Challenge:** before first delivery POST `{"type":"verification","challenge":"<single-use>"}` signed with the subscription secret plus `X-MCP-Subscription-Id`; the callback echoes `{"challenge":…}`, compared in constant time. Failure: JSON-RPC `-32015` `CallbackEndpointError` with `data.reason` (`challenge_failed`, `timeout`) [DOTS §2]. A callback proof stands for five minutes and ends early if the signing key changes; a short subscription lease may expire and refresh within that bound without another challenge. Identical refreshes keep the same subscription id and reuse verification without extending its cache age. Successful callback proofs are also cached across argument identities for the same principal, callback URL and signing key, under bounded per-principal and global limits. A signing-key change always needs a fresh proof; nothing is sent until it passes. Failing a first challenge removes the new row; failing a later one keeps the row, its cursor and its queue, unverified, for the next subscribe.
-- **Push:** one event per POST, ≤ 256 KiB: `{eventId, name, timestamp, data, cursor}`; headers `webhook-id` (= `eventId`), `webhook-timestamp`, `webhook-signature`, `X-MCP-Subscription-Id`. Egress MUST resolve and pin DNS to public IPs only and MUST NOT follow redirects, including for challenges. Re-check authorisation before each send: the subscription is live, verified and unpaused, its peer is enabled and bound as it was, and the access token that subscribed stands unrevoked. Rotating a bearer pauses what it subscribed in the same transaction (`paused_reason: credential_rotated`), since rotation answers a leak; the holder of the new bearer subscribes again. Retry with backoff keeping `eventId`; never retry 410 or 413. On secret refresh, dual-sign for a short window [DOTS §2, §5].
+- **Push:** one event per POST, ≤ 256 KiB: `{eventId, name, timestamp, data, cursor}`; headers `webhook-id` (= `eventId`), `webhook-timestamp`, `webhook-signature`, `X-MCP-Subscription-Id`. Egress MUST resolve and pin DNS to public IPs only and MUST NOT follow redirects, including for challenges. Re-check authorisation before each send: the subscription is live, verified and unpaused, its peer is enabled and bound as it was, and the access token that subscribed stands unrevoked. Rotating a peer's bearer, linking the peer (section 4.5) or archiving it pauses what that bearer subscribed in the same transaction (`paused_reason: credential_rotated`), since each cuts off whoever held the bearer; the holder of the new credential subscribes again. A subscribe that still waits for its challenge when its credential ends, OAuth tokens included, is answered 401 and leaves no new subscription. Rotating a principal's bearer does the same for that principal's subscriptions, which a link leaves alone. Retry with backoff keeping `eventId`; never retry 410 or 413. On secret refresh, dual-sign for a short window [DOTS §2, §5].
 - **Refresh:** `refreshBefore` is the earlier of subscription expiry minus 10 minutes and now plus the refresh interval, clamped to now so short leases never return a past deadline. The interval defaults to 30 minutes; operators can set `VECNET_EVENTS_REFRESH_INTERVAL` / `--events-refresh-interval` to a Go duration from `1m` through `24h` (flags override the environment). This cadence does not shorten the subscription lease or extend the access token. Status displays preserve the deadline returned by the last successful subscription; existing rows without a saved deadline show expiry minus 10 minutes until re-subscribed. ChatGPT calls `events/subscribe` again before `refreshBefore` with the last cursor; resume after it [DOTS §2].
 - **Model-visible status:** `vecnet_subscriptions` takes no arguments and creates nothing. It reports only subscriptions belonging to the caller's own peer, including for an operator; it never exposes another owned peer, callback path/query, signing secret or token. An empty `subscriptions` list means no active subscription. A non-empty list still needs its verification, paused state, expiry and delivery attempts checked; it is not proof of successful processing. Use the operator subscriptions API/CLI for a hub-wide view (§2.12).
 - **Outage:** while no live subscription exists, queue durably and drain from the cursor on re-subscribe [DOTS].
@@ -922,7 +923,7 @@ For OAuth-linked `dot` and `grokbot` peers the hub is both an OAuth **resource s
 - RFC 8414 authorization-server metadata [R15].
 - RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource`; ChatGPT sends `resource=`; validate `aud`, issuer, expiry and scope on every call, and on each wake and heartbeat of a stream, which has no calls of its own (section 4.2) [DOTS §4, R15].
 - Metadata advertises `vecnet`, `events:read` and `events:write`. Fresh dot consent issues all three (the consent page names them). Old grants remain valid for tools but `events/subscribe` and `events/unsubscribe` require `events:write`: absent scope yields HTTP 403 / JSON-RPC `-32003` and `WWW-Authenticate: Bearer error="insufficient_scope", scope="events:write", resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`. Native bearer authorization is unchanged. Refresh preserves or narrows its original grant and cannot add event rights; old clients must authorize again.
-- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code ended.
+- Access tokens live 1 h; refresh tokens live 30 d and rotate on every use [R15]. Presenting a spent refresh token or code, one that was already exchanged, revokes its whole family, is audited as `oauth_token_reuse` each time, and stops the Events subscriptions that family's access tokens made. A refresh token that was revoked before it was spent, by a newer link code, by archiving the peer or by reuse elsewhere in its family, is refused with the same `invalid_grant` and is not audited. So is a code that a newer link code or archiving the peer ended. A code whose peer is disabled, or has been moved to another principal, is `invalid_grant` too, but stays unspent until it expires. A refresh token of a disabled peer still rotates, but the new access token is refused until the peer is enabled.
 - Default redirect URIs: `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/{callback_id}` [DOTS §4], plus `https://www.cursor.com/agents/mcp/oauth/callback` for [Cursor Web and Agents](https://cursor.com/docs/mcp#static-redirect-url).
 - RFC 9207: every authorization response redirected to the client, the `code` and each `error` alike, carries `iss` equal to the issuer, and the authorization-server metadata advertises `authorization_response_iss_parameter_supported: true`, so a client can reject a response that another server forged. A redirect URI that is not registered is never redirected to [DOTS §4].
 - No machine-to-machine grants exist for ChatGPT [DOTS §4].
@@ -1649,6 +1650,7 @@ Further reason codes, introduced by the launcher plan (2026-11-03, §18.4):
 - `kind_not_allowed` (403): `POST /v1/peers` names a kind that is never provisionable or not in the principal's allowed kinds; `details.kind`.
 - `peer_cap_reached` (429): the principal's active created peers are at `max_peers`, on a create or a re-enable; `details {limit, active, disabled}`.
 - `peer_create_rate_limited` (429): the principal reached `creates_per_hour`; `details.retry_after_seconds`, plus `Retry-After`.
+- `operator_disabled` (403): a principal re-enables a disabled peer that is archived or that it did not stop itself; `details.peer_id`. Only the operator can enable it.
 
 Further reason codes, introduced by peer avatars (2026-11-04, §8.1):
 
@@ -1844,7 +1846,7 @@ The hub MUST check in this order, steps 2–8 in one transaction:
 7. The principal created `creates_per_hour` peers in the last hour: 429 `peer_create_rate_limited` with `details.retry_after_seconds` and `Retry-After`.
 8. Writes: the peer under this principal with `created_by` = the principal, the principal's default scopes copied into it, the stored response, a `directory_updated` Event (`change: "enrolled"`, §8), and an audit row.
 
-**`PATCH /v1/peers/{id}`**, principal credential only. Body `{disabled: true|false}`, required; a malformed body (for example `{disabled: "yes"}`) is 400 `invalid_body`. Response **200** `{"peer": {…}}`, the same object with the current `disabled`. Only a peer the caller created **and** still owns (`created_by` = caller and the peer's principal = caller) qualifies; any other id is 404 `not_found`, whether it exists or not. A non-principal credential is 403 `forbidden`. Re-enabling a peer counts toward `max_peers`, so re-enabling at the cap is 429 `peer_cap_reached`. A request that changes nothing returns the peer unchanged. A disable or enable emits `directory_updated` (`removed` / `enrolled`, as an operator disable or enable does) and ends the peer's streams as §2.3 describes. `PATCH /v1/peers/me` (§2.10) is unchanged.
+**`PATCH /v1/peers/{id}`**, principal credential only. Body `{disabled: true|false}`, required; a malformed body (for example `{disabled: "yes"}`) is 400 `invalid_body`. Response **200** `{"peer": {…}}`, the same object with the current `disabled`. Only a peer the caller created **and** still owns (`created_by` = caller and the peer's principal = caller) qualifies; any other id is 404 `not_found`, whether it exists or not. A non-principal credential is 403 `forbidden`. Re-enabling a peer counts toward `max_peers`, so re-enabling at the cap is 429 `peer_cap_reached`. A principal can undo only its own stop: re-enabling a disabled peer that is archived, or whose latest stop was the operator's or the hub's idle archive, is 403 `operator_disabled` with `details.peer_id` until the operator enables it, also if the principal had disabled the peer before that. A request that changes nothing returns the peer unchanged. A disable or enable emits `directory_updated` (`removed` / `enrolled`, as an operator disable or enable does) and ends the peer's streams as §2.3 describes. `PATCH /v1/peers/me` (§2.10) is unchanged.
 
 **Limits** are operator-set per principal (`vecnet principal limits`, §2.12, §13.7):
 - **Default off.** A principal with no limits row has `max_peers` 0 and no allowed kinds, so every create is 403 `kind_not_allowed`.
@@ -2093,15 +2095,36 @@ MCP. `POST /v1/admin/peers/{id}/disable`, `/enable`, `/archive`, and
 `peer_id` and action `disable`, `enable`, `archive`, or `unarchive`.
 
 Archive is a reversible soft state: the peer row and all message/thread history
-remain, but credentials, OAuth tokens, unused enrolment tokens and link codes
-are revoked immediately. An archived peer is disabled and absent from the
+remain, but credentials, unused enrolment tokens and link codes are revoked
+immediately, and an OAuth login ends whole: its tokens, its unused
+authorization codes, its consent cookie and its binding to the peer, audited as
+`oauth_principal_retire` (actor `hub`), as when a newer link code replaces it. An archived peer is disabled and absent from the
 public directory. Unarchive never revives credentials: it leaves the peer
-disabled and it must receive a new invite before use. The operator/bootstrap
+disabled and it must receive a new invite before use. An invite or credential
+issued while the peer was archived ends with the unarchive. It keeps `enrolled_at`,
+the time the peer was added; where that is not known the field is `null`. The operator's enable of
+an archived peer is 422 `invalid_value`: unarchive it first. The enable by the
+principal that created it and still owns it is 403 `operator_disabled` (section 18.4). The operator/bootstrap
 peer cannot be disabled or archived. Actions audit as `peer_disable`,
 `peer_enable`, `peer_archive`, and `peer_unarchive`.
 
-Disabling or archiving a peer also holds its pushes until it is enabled again
-(section 3.6).
+Disabling or archiving a peer ends sending messages as it, by anyone, and the use
+of its own credentials, and holds its pushes until it is enabled again (section 3.6).
+Its principal keeps the receiving side: it reads the peer's threads, also what is
+sent after the stop, and posts receipts for its deliveries (section 2.5), which
+reach the sender, with their note, as from the peer. It also reads and acknowledges
+the peer's mail in its merged stream (section 2.3). That stream has one position for
+all peers of the principal: if a stopped peer were left out, the position would pass
+its waiting messages and they would not arrive after the enable. To end all of this
+for one peer, move it to another principal (`peer move`); to end it for the whole
+principal, replace its credential with `POST /v1/admin/principals/{id}/rotate`, which returns the new secret once.
+A `blob_url` that the peer was sent before the stop is refused while the peer is
+stopped. It works again after the enable, also after an archive, until it expires
+(section 11), and opens only that one file.
+
+A hub up to 0.2.8 left the OAuth login bound when it archived a peer. The upgrade
+ends such a login, unless it was used again since that archive and the peer was
+enabled after it. A new link code, once used, or another archive ends that one too.
 
 #### Automatic peer and thread archival (2026-11-15)
 
@@ -2121,7 +2144,10 @@ With the default scope only `session` peers qualify; widening includes every
 kind except `operator` and `source`. Disabled and already archived peers, and
 peers with an open in-memory stream, are skipped. Idle means the latest parsed
 hub-observed `last_seen`, `enrolled_at`, or `unarchived_at` is strictly older than
-`now - agents.auto_archive_after`. Missing times are ignored; no known time or
+`now - agents.auto_archive_after`. A peer whose push route (its own, else its
+principal's) is verified and works is skipped too: the route accepted a push
+within that time or, if no push was tried since it was verified, was verified
+within it. A route that only fails protects nobody. Missing times are ignored; no known time or
 a malformed time is conservatively left alone. Peer-supplied `presence_at` is
 not an observation and is deliberately excluded, so future reports cannot pin
 agents indefinitely. `enrolled_at` remains the peer-add/provisioning time, not
@@ -2137,7 +2163,7 @@ observation or action committed before that transaction protects the peer, and a
 sweep committed first wins. A repeated call may leave the persisted `last_seen` up
 to 10 seconds old (section 8), so a peer can be archived that much early. No
 action takes the stream lock while holding the writer transaction.
-The exact manual archive effects (credential, OAuth token, enrol-token and
+The exact manual archive effects (credential, OAuth login, enrol-token and
 link-code revocation, directory removal and notification) run in the same
 transaction. Each archival audits `peer_archive`, actor `hub`, detail
 `{auto:true,idle_seconds:N}`. Unarchive also records `peers.unarchived_at=now`,

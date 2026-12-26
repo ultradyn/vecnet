@@ -284,7 +284,8 @@ func principalPeerCap(ctx context.Context, tx *sql.Tx, prn string, limit int) (*
 }
 
 // SetOwnPeerDisabled requires both immutable creator provenance and current
-// ownership. Even a moved operator-enrolled peer remains outside this power.
+// ownership. Even a moved operator-enrolled peer remains outside this power, and
+// so does the enable of a peer that the principal did not stop itself.
 func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID string, disabled bool) (*ProvisionedPeer, error) {
 	var result ProvisionedPeer
 	var cut *APIError
@@ -302,12 +303,21 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 		if c.Kind != "principal" {
 			return refuse(E(http.StatusForbidden, "forbidden", "a principal credential is required"))
 		}
-		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled)
+		var archived bool
+		var stoppedBy string
+		err := tx.QueryRowContext(ctx, `SELECT peer_id,kind,name,created_by,disabled,coalesce(disabled_by,?),archived_at IS NOT NULL FROM peers WHERE peer_id = ? AND prn_id = ? AND created_by = ?`, stoppedByOperator, peerID, c.PrincipalID, c.PrincipalID).Scan(&result.PeerID, &result.Kind, &result.Name, &result.CreatedBy, &result.Disabled, &stoppedBy, &archived)
 		if errors.Is(err, sql.ErrNoRows) {
 			return refuse(unknownPeer(peerID))
 		}
 		if err != nil {
 			return fmt.Errorf("hub: find own peer: %w", err)
+		}
+		// An archived peer counts as stopped by the operator, also when an older hub
+		// had left it enabled and the principal disabled it then.
+		if !disabled && result.Disabled && (archived || stoppedBy != c.PrincipalID) {
+			api := E(http.StatusForbidden, "operator_disabled", "the operator stopped this peer; ask the operator to enable it")
+			api.Details["peer_id"] = peerID
+			return refuse(api)
 		}
 		if result.Disabled == disabled {
 			return nil
