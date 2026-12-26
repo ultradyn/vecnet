@@ -663,7 +663,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (fresh && wrapping) {
         // The wrap-up turn finished: settle now, unless new input arrived meanwhile.
         if (pending().length === 0) { await end('wrapup', 'idle_wrapup', wrapup()!.extra); return; }
-        store.delete('wrapup');
+        // Asked for once: a backend takes its input id only once. Its text is no summary of what comes now.
+        store.set('wrapup', JSON.stringify({ state: 'done', extra: {} } satisfies Wrapup));
       }
       if (fresh) {
         deps.onActivity(jobId);

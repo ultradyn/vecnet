@@ -351,8 +351,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       async park(jobId) { await lanes.get(jobId)?.park(); changed(); },
       async settle(jobId, why) {
         const lane = lanes.get(jobId);
-        if (!lane) return;
+        if (!lane) return false;
         await lane.settle('wrapup', why.reason === 'deadline' ? 'deadline' : 'idle_wrapup', why.reason === 'idle' ? { quiescence: why.quiescence } : {});
+        return ledger.job(jobId)?.state !== 'ended';
       },
     });
 

@@ -1397,6 +1397,12 @@ test('idle.wrapup_turn: an idle settle first runs one wrap-up turn, then settles
   assert.equal(out.summary,'Committed abc. Bearer [redacted]');
   assert.equal(s.replies().length,1,'the wrap-up turn reply is posted like any turn');
 });
+test('a wrap-up turn that new input overtakes is not asked for again, and its text is no summary of what came later',async t=>{
+  const s=await setup(t,{input:{idle:{wrapup_turn:true}}});await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,1);
+  await s.lane.handleMessage(s.message('wait, more','wake_idle'));await s.emit(finished('wrap','Committed abc.'));assert.equal(s.sends.length,2);assert.deepEqual(s.statuses(),[]);
+  await s.emit(finished('more','more done'));await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,2);
+  assert.deepEqual(s.statuses().map(x=>x.state),['succeeded']);assert.equal((s.statuses()[0].output as Record<string,unknown>).summary,'Bearer [redacted]');
+});
 test('without idle.wrapup_turn an idle settle settles at once; the deadline never waits for a wrap-up turn',async t=>{
   const s=await setup(t);await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,0);assert.deepEqual(s.calls,['settle:wrapup']);
   const d=await setup(t,{input:{idle:{wrapup_turn:true}}});await d.lane.settle('wrapup','deadline');assert.equal(d.sends.length,0);assert.deepEqual(d.calls,['settle:wrapup']);

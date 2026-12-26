@@ -77,7 +77,8 @@ export function createIdleClock(deps: {
   cfg: LauncherConfig['idle'];
   probe(jobId: string): Promise<IdleInput | undefined>;
   park(jobId: string): Promise<void>;
-  settle(jobId: string, why: SettleReason): Promise<void>;
+  /** True when the job is still open: a wrap-up turn runs first, or the lane tries the end again. */
+  settle(jobId: string, why: SettleReason): Promise<boolean | void>;
 }): IdleClock {
   const { clock, cfg, log } = deps;
   const jobs = new Map<string, Tracked>();
@@ -108,19 +109,16 @@ export function createIdleClock(deps: {
     job.settleReason = why;
     job.timer?.cancel();
     job.timer = undefined;
-    try {
-      await deps.settle(jobId, why);
-      if (live(jobId, job)) untrack(jobId);
-    } catch {
-      if (live(jobId, job)) {
-        // An idle verdict expires with a failed attempt: retry through probe so
-        // new work and activity timestamps can veto it. Keep deadline attempts
-        // latched to fence any older probe or park still completing.
-        if (why.reason === 'idle') job.settleReason = undefined;
-        log.warn('idle clock check failed', { jobId });
-        arm(jobId, job, clock.now() + cfg.check_every_ms);
-      }
-    }
+    let open: boolean | void = true;
+    try { open = await deps.settle(jobId, why); }
+    catch { if (live(jobId, job)) log.warn('idle clock check failed', { jobId }); }
+    if (!live(jobId, job)) return;
+    if (!open) { untrack(jobId); return; }
+    // An idle verdict expires with an attempt that did not end the job: retry through
+    // probe so new work and activity timestamps can veto it. Keep deadline attempts
+    // latched to fence any older probe or park still completing.
+    if (why.reason === 'idle') job.settleReason = undefined;
+    arm(jobId, job, clock.now() + cfg.check_every_ms);
   }
   async function check(jobId: string, job: Tracked) {
     // Keep the sole timer on the known deadline throughout asynchronous work.

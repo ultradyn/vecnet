@@ -1346,6 +1346,19 @@ for (const when of ['before the ledger works again', 'before the exit'] as const
     assert.deepEqual([finals(h, d), finals(h, late)], [['processed undefined'], ['failed session_ended']]); assert.equal(h.backend.sessions()[0].sent.length, sent);
   });
 }
+for (const then of ['ends', 'runs on'] as const) {
+  test(`a job whose wrap-up turn was overtaken by a message ends ${then === 'ends' ? 'when it is idle again' : 'at its deadline when that turn runs on'}`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } }), deadline = h.inspect(l => l.job(jobId)!.deadlineAt);
+    const sent = () => h.backend.sessions()[0].sent.length, more = message(thread, REQUESTER, 'wait, more'); more.message.priority = 'wake_idle';
+    h.backend.finishTurn(jobId, 'one'); await until(() => h.replies(thread).length === 1, 'the first reply');
+    for (let n = 0; n < 180 && !sent(); n++) await tick(h, 60_000, 3); assert.equal(sent(), 1, 'the wrap-up turn');
+    await h.push('delivery', more); await settle(20); h.backend.finishTurn(jobId, 'wrapped'); await until(() => sent() === 2, 'the message');
+    if (then === 'ends') { h.backend.finishTurn(jobId, 'more done'); await until(() => h.replies(thread).length === 3, 'the last reply'); }
+    for (let n = 0; n < (then === 'ends' ? 180 : 24 * 60) && h.statuses(jobId).length < 3; n++) await tick(h, 60_000, 3);
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', then === 'ends' ? 'idle_wrapup' : 'deadline']]);
+    assert.ok(h.inspect(l => l.job(jobId)!.endedAt!) < deadline); assert.equal(sent(), 2); await until(() => finals(h, more).length === 1, 'the receipt');
+  });
+}
 test('a cancel that is stored has no failed receipt when the write of its receipt fails', async t => {
   const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let refused = 0;
   backend.launch = async (...args) => { const x = await launchIt(...args), end = x.settle.bind(x); x.settle = async mode => { if (!refused++) throw new Error('busy'); return end(mode); }; return x; };
