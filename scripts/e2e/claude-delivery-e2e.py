@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end canary proof of Vecnet's native Claude delivery chain (Phase 2).
 
-One disposable run, entirely inside a loopback-only network namespace
-(bubblewrap), proves every link of the pointer-only native delivery chain
+One disposable run, entirely inside a bubblewrap sandbox with processes and a
+loopback-only network of its own, proves every link of the pointer-only native delivery chain
 against a real Claude Code interactive session, with no test-env provision:
 
   per-profile `claude canary enable` -> daemon admission and a real
@@ -34,7 +34,12 @@ The tmux server is the run's own: every call names its socket in a fresh
 end it is stopped, which stops the session, hub and stub with it, and asserted
 gone.
 
-Usage: python3 scripts/e2e/claude-delivery-e2e.py [--repo SRC] [--keep-evidence]
+The sandbox is checked from inside before the client is started for the first
+time, also for its version: no other network, no process, socket or home
+directory of the host, no account file.
+
+Usage: python3 scripts/e2e/claude-delivery-e2e.py [--claude PATH] [--node PATH]
+                                                  [--repo SRC] [--keep-evidence]
 The gallery is built separately from the finished run directory. By default
 only the private evidence/ and frames/ exports remain. --keep-evidence
 retains raw diagnostics and credentials in the mode-0700 run directory
@@ -44,6 +49,7 @@ retains raw diagnostics and credentials in the mode-0700 run directory
 import argparse
 import json
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -261,26 +267,86 @@ def private_socket(directory) -> str:
     return path + "/sock"
 
 
+CLIENTS = ("2.1.322", "2.1.357")
+# Where the sandbox has the programs under test. Their places on the host are below a home directory.
+LAB_CLAUDE, LAB_NODE, LAB_REPO = "/lab/claude", "/lab/node", "/lab/repo"
+
+
+def find_program(name: str, given: str) -> Path:
+    found = shutil.which(given or name)
+    if not found:
+        raise Fail(f"{given or name} was not found; pass --{name} PATH")
+    return Path(found).resolve()
+
+
+def client_version(text: str) -> str:
+    """The version, if the dialogs and the transcript rows of this client are known here."""
+    m = re.fullmatch(r"(\d+\.\d+\.\d+) \(Claude Code\)\s*", text)
+    if not m or m[1] not in CLIENTS:
+        raise Fail(f"this proof is scripted for Claude Code {' or '.join(CLIENTS)}, found {text.strip()!r}; "
+                   "pass one of them with --claude PATH")
+    return m[1]
+
+
 def sandbox_command(run, reads, writes=()):
     """The bubblewrap call for everything the run starts. It shares the system
-    programs, `reads` (read-only), the run directory and `writes`. Sharing the
-    whole root left every host socket outside /run and /tmp within reach:
-    --unshare-net does not cover sockets in the file system."""
-    command = ["bwrap", "--die-with-parent", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    programs, `reads` (read-only, by their place in the sandbox), the run
+    directory and `writes`. Sharing the whole root left every host socket
+    outside /run and /tmp within reach: --unshare-net does not cover sockets in
+    the file system."""
+    command = ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+               "--hostname", "vecnet-lab", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind", f"{run}/hosts", "/etc/hosts"]
     for path in map(Path, ("/bin", "/sbin", "/lib", "/lib32", "/lib64")):
         if path.is_symlink():
             command += ["--symlink", os.readlink(path), str(path)]
         elif path.exists():
             command += ["--ro-bind", str(path), str(path)]
-    for path in map(Path, reads):
-        real = path.resolve()
-        command += ["--ro-bind", str(real), str(real)]
-        if real != path:
-            command += ["--symlink", str(real), str(path)]
+    for place, path in reads.items():
+        command += ["--ro-bind", str(Path(path).resolve()), place]
     for path in map(str, (run, *writes)):
         command += ["--bind", path, path]
     return [*command, "--remount-ro", "/"]
+
+
+# Runs in the sandbox. Arguments: the user's home directory, then the directories
+# of the run. Prints what the sandbox lets through and exits 1 if there is any.
+SANDBOX_CHECK_PY = r'''
+import os, socket, subprocess, sys
+
+home, own = sys.argv[1], sys.argv[2:]
+bad = []
+networks = [name for _, name in socket.if_nameindex()]
+if networks != ["lo"]:
+    bad.append("it has a network besides lo: " + " ".join(networks))
+routes = [line.split() for line in open("/proc/net/route")][1:]
+if any(row[1] == "00000000" for row in routes):
+    bad.append("it has a default route in its network")
+if open("/proc/1/comm").read() != "bwrap\n":
+    bad.append("it sees the host's processes")
+for path, what in ((home, "the user's home directory"), ("/run", "/run"), ("/etc/claude-code", "managed Claude Code settings")):
+    if os.path.lexists(path):
+        bad.append("it has " + what)
+known = {"PATH", "HOME", "TERM", "LC_ALL", "LC_CTYPE", "PWD", "OLDPWD", "SHLVL", "_", "TMUX", "TMUX_PANE", "TERM_PROGRAM",
+         "TERM_PROGRAM_VERSION", "COLORTERM", "SHELL", "VECNET_LOCAL_MAINTENANCE", "DISABLE_AUTOUPDATER"}
+if set(os.environ) - known:
+    bad.append("it has the variables " + " ".join(sorted(set(os.environ) - known)))
+skip = [word for path in ("/proc", *own) for word in ("-path", path, "-o")][:-1]
+found = subprocess.run(["find", "/", "(", *skip, ")", "-prune", "-o", "(", "-type", "s", "-o", "-name", ".credentials.json",
+                        "-o", "-name", ".claude.json", ")", "-print"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+bad += ["it has " + path for path in found.stdout.splitlines()]
+print("\n".join(bad), end="")
+sys.exit(1 if bad else 0)
+'''
+
+# The variable names of one process, and whether it is the run's own client. No value leaves the sandbox.
+ENVIRON_NAMES_PY = r'''
+import json, sys
+
+rows = open(f"/proc/{sys.argv[1]}/environ").read().split("\0")
+print(json.dumps({"names": sorted({row.partition("=")[0] for row in rows if row}),
+                  "own": "CLAUDE_CONFIG_DIR=" + sys.argv[2] in rows}))
+'''
 
 
 def run_meta(nonce, session, commit, observed, started):
@@ -632,7 +698,7 @@ subjectAltName=DNS:api.anthropic.com,DNS:*.anthropic.com,DNS:anthropic.com,DNS:*
 
 
 class Harness:
-    def __init__(self, repo: Path, run: Path, tmux_dir: Path):
+    def __init__(self, repo: Path, run: Path, tmux_dir: Path, claude: Path, node: Path):
         self.repo = repo
         self.run = run
         self.tmux_dir = tmux_dir
@@ -648,8 +714,9 @@ class Harness:
         self.evidence = run / "evidence"
         self.sockdir = run / "sockdir"
         self.cfg = self.home / ".config/vecnet/config.toml"
-        self.claude_bin = Path("/home/xertrov/.local/bin/claude")
-        self.node_bin = Path("/home/xertrov/.local/bin/node").resolve()
+        self.reads = {LAB_CLAUDE: claude, LAB_NODE: node,
+                      # The fixture scheduler imports from both source directories.
+                      f"{LAB_REPO}/scripts": repo / "scripts", f"{LAB_REPO}/connectors": repo / "connectors"}
         self.fetch_cmd = f"{run}/vec.sh inbox --json --limit 8"
         self.enrol_cmd = f"{run}/enrol-receiver.sh"
         self.unit = "vecnet-codex-delivery.service"
@@ -688,11 +755,9 @@ class Harness:
     def server_command(self) -> list:
         """The run's tmux server, in the sandbox. Everything else runs in its windows."""
         sock = private_socket(self.tmux_dir)
-        # The fixture scheduler imports from both source directories.
-        reads = [self.claude_bin, self.node_bin, self.repo / "scripts", self.repo / "connectors"]
-        return [*sandbox_command(self.run, reads, [self.tmux_dir]), "--",
+        return [*sandbox_command(self.run, self.reads, [self.tmux_dir]), "--",
                 "env", "-i", f"HOME={self.home}", f"PATH={self.bin}:/usr/bin:/bin", "TERM=xterm-256color",
-                "LC_ALL=C.UTF-8", "sh", "-c", 'umask 022; exec "$@"', "sh",
+                "LC_ALL=C.UTF-8", "VECNET_LOCAL_MAINTENANCE=0", "DISABLE_AUTOUPDATER=1", "sh", "-c", 'umask 022; exec "$@"', "sh",
                 "tmux", "-D", "-f", "/dev/null", "-S", sock]
 
     def stop_tmux(self) -> str:
@@ -744,21 +809,9 @@ class Harness:
 
     def preflight(self) -> None:
         log("phase 0: preflight + build")
-        ver = must(f"{self.claude_bin} --version", "claude --version")
-        m = re.search(r"(\d+\.\d+\.\d+)", ver)
-        # Build gating is parked, so no build is qualified or hashed here. The
-        # dialog automation and stub are scripted against this lab build.
-        if not m or m.group(1) != "2.1.322":
-            raise Fail(f"the scripted lab session targets Claude Code 2.1.322, found: {ver!r}")
-        self.claude_version = m.group(1)
-        for tool, label in ((shutil.which("bwrap"), "bwrap"), (shutil.which("tmux"), "tmux"),
-                            (shutil.which("sqlite3"), "sqlite3"), (shutil.which("openssl"), "openssl"),
-                            (self.node_bin, "node")):
-            if not tool:
-                raise Fail(f"missing required tool: {label}")
-        noderun = sh(f"{self.node_bin} --version")
-        if noderun.returncode != 0 or tuple(int(x) for x in noderun.stdout.strip().lstrip("v").split(".")[:2]) < (22, 18):
-            raise Fail(f"node >= 22.18 required, found {noderun.stdout!r}")
+        for tool in ("bwrap", "tmux", "sqlite3", "openssl"):
+            if not shutil.which(tool):
+                raise Fail(f"missing required tool: {tool}")
         for d in (self.home, self.cconfig, self.workdir, self.hubdir, self.bin,
                   self.logs, self.frames, self.evidence, self.sockdir):
             d.mkdir(parents=True, exist_ok=True)
@@ -769,11 +822,26 @@ class Harness:
         must(f"cd {self.repo} && CGO_ENABLED=0 go build -o {self.bin / 'vecnet'} ./cmd/vecnet && "
              f"CGO_ENABLED=0 go build -o {self.bin / 'vecnet-hub'} ./cmd/vecnet-hub", "go build")
         (self.bin / "vecnet").chmod(0o755)
-        self.record("build", {"commit": commit, "claude": self.claude_version,
-                              "node": noderun.stdout.strip()})
+        self.record("build", {"commit": commit})
+
+    def client_check(self) -> None:
+        """Nothing has started the client before this, and nothing does if the sandbox does not hold."""
+        rc, out = self.in_netns(shlex.join(["python3", "-I", "-c", SANDBOX_CHECK_PY, pwd.getpwuid(os.getuid()).pw_dir,
+                                            str(self.run), str(self.tmux_dir)]), name="sandbox-check")
+        if rc != 0 or out:
+            raise Fail(f"the sandbox does not hold, so the client was not started: {out or f'exit code {rc}'}")
+        rc, out = self.in_netns(f"{LAB_CLAUDE} --version", name="client-version")
+        self.claude_version = client_version(out)
+        rc, node = self.in_netns(f"{LAB_NODE} --version", name="node-version")
+        found = re.fullmatch(r"v(\d+)\.(\d+)\.\d+\s*", node)
+        if rc != 0 or not found or (int(found[1]), int(found[2])) < (22, 18):
+            raise Fail(f"node >= 22.18 required, found {node!r}; pass one with --node PATH")
+        build = self.results["build"]
+        build.update(claude=self.claude_version, node=node.strip())
         self.evidence_write("00-run-meta.json", json.dumps(run_meta(
-            self.nonce, self.session, commit, self.claude_version,
+            self.nonce, self.session, build["commit"], self.claude_version,
             time.strftime("%Y-%m-%dT%H:%M:%S%z")), indent=2))
+        log(f"sandbox holds; Claude Code {self.claude_version}")
 
     def lab_stack(self) -> None:
         log("phase 1: loopback netns, tmux server, certs, stub + proxy")
@@ -797,10 +865,10 @@ class Harness:
         # Use the existing acceptance fixture for scheduler commands, never
         # the host systemd user bus. The fixture starts the real staged runtime.
         (d / ".automatic-session-fixture").write_text("fixture-v1")
-        adapter = (self.repo / 'scripts/automatic-session-smoke.mjs').as_uri()
+        adapter = f"file://{LAB_REPO}/scripts/automatic-session-smoke.mjs"
         fixture = json.dumps({"root": str(d), "home": str(self.home)})
         (self.bin / "systemctl").write_text(
-            f"#!{self.node_bin}\n"
+            f"#!{LAB_NODE}\n"
             f"import {{ fixtureSystemctl }} from {json.dumps(adapter)};\n"
             f"process.stdout.write(await fixtureSystemctl({fixture}, process.argv.slice(2)));\n")
         # An extensionless launcher outside a package needs explicit ES-module mode.
@@ -903,7 +971,7 @@ else
   printf '%s\n' 'Session ID source: Claude Bash environment'
 fi
 export CLAUDE_CODE_SESSION_ID
-export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
+export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
 {self.bin / 'vecnet'} enrol --hub {self.hub_url} --token - --profile claude-rx --allow-insecure-http < {token_file}
 """)
         enrol.chmod(0o700)
@@ -919,7 +987,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         (self.cconfig / ".claude.json").write_text(json.dumps({
             "userID": str(uuid.uuid4()), "machineID": str(uuid.uuid4()),
             "firstStartTime": "2026-11-01T00:00:00.000Z", "firstStartVersion": "2.1.300",
-            "hasCompletedOnboarding": True, "lastOnboardingVersion": "2.1.322",
+            "hasCompletedOnboarding": True, "lastOnboardingVersion": self.claude_version,
             "numStartups": 3, "installMethod": "unknown", "autoUpdates": False}))
         self.launch_claude()
         self.send_prompt("SETUP: enroll the disposable receiver.")
@@ -976,14 +1044,14 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
     def provision_check(self) -> None:
         log("phase 4b: no provision in the disposable Claude process")
         pid = int((self.logs / "claude.pid").read_text().strip())
-        environ = Path(f"/proc/{pid}/environ").read_bytes()
-        names = sorted({e.split(b"=", 1)[0].decode() for e in environ.split(b"\0") if e})
-        config = [e.split(b"=", 1)[1].decode() for e in environ.split(b"\0") if e.startswith(b"CLAUDE_CONFIG_DIR=")]
-        if config != [str(self.cconfig)]:
+        rc, out = self.in_netns(shlex.join(["python3", "-I", "-c", ENVIRON_NAMES_PY, str(pid), str(self.cconfig)]),
+                                name="claude-environ")
+        if rc != 0 or not (environ := parse_json_output(out))["own"]:
             raise Fail(f"pid {pid} is not the disposable Claude process")
+        names = environ["names"]
         if "CLAUDE_CODE_VERSION" in names:
             raise Fail("CLAUDE_CODE_VERSION is present in the disposable Claude process environment")
-        self.claude_environ = environ
+        self.claude_environ = "".join(name + "=\0" for name in names).encode()
         # Names only: values carry lab paths and the dummy key.
         self.evidence_write("24-claude-environ-names.txt",
                             f"/proc/<disposable claude pid>/environ variable names (values withheld)\n"
@@ -1087,7 +1155,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         script = self.run / f"{tag}.sh"
         script.write_text(f"cd {self.runtime}/connectors/launcher\n"
                           f"echo $$ > {self.logs / (tag + '.pid')}\n"
-                          f"exec env {env} {self.node_bin} --disable-warning=ExperimentalWarning "
+                          f"exec env {env} {LAB_NODE} --disable-warning=ExperimentalWarning "
                           f"--experimental-strip-types src/codex/delivery-main.ts\n")
         script.chmod(0o755)
         rcfile = self.logs / f"{tag}.rc"
@@ -1114,27 +1182,14 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
         # sqlite ledger cleanly), then force if needed.
         self.tmux("kill-window", "-t", f"svc:{tag}", check=False)
         if pid and pid > 1:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.3)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            # The pid is one of the sandbox's own.
+            self.in_netns(f"kill -TERM {pid}; for i in $(seq 40); do kill -0 {pid} || break; sleep 0.25; done; "
+                          f"kill -KILL {pid}", name=f"stop-{tag}")
         time.sleep(1.0)
 
     def launch_claude(self) -> None:
         env = " ".join(claude_launch_env(self.home, self.cconfig, self.sockdir, self.run, self.cfg))
-        cmd = (f"sh -c 'env {env} {self.claude_bin} --messaging-socket-path "
+        cmd = (f"sh -c 'env {env} {LAB_CLAUDE} --messaging-socket-path "
                f"{self.sockdir}/claude.sock; echo EXIT=$?; sleep 100000'")
         self.tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50",
                   "-c", str(self.workdir), cmd)
@@ -1700,18 +1755,26 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={self.node_bin}
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--claude", default="", metavar="PATH",
+                    help=f"Claude Code {' or '.join(CLIENTS)}; default: the installed one")
+    ap.add_argument("--node", default="", metavar="PATH")
     ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
     ap.add_argument("--keep-evidence", action="store_true",
                     help="retain raw lab state (contains credentials) under the private run directory; never publish it")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
+    try:
+        claude, node = find_program("claude", args.claude), find_program("node", args.node)
+    except Fail as e:
+        ap.error(str(e))
     run = Path(tempfile.mkdtemp(prefix="vecnet-e2e.", dir="/tmp"))
-    h = Harness(repo, run, Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp")))
+    h = Harness(repo, run, Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp")), claude, node)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so that the teardown runs
     exit_code = 0
     try:
         h.preflight()
         h.lab_stack()
+        h.client_check()
         h.hub_up()
         h.enrol()
         h.claude_session_up()

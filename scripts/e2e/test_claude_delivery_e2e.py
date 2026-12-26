@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import pwd
 import secrets
 import shutil
 import socket
@@ -179,7 +180,7 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
             'PATH': f'{fake.parent}:{os.environ["PATH"]}', 'TMUX': '/tmp/tmux-0/default,1,0', 'SSH_AUTH_SOCK': '/agent'}))
         run = root / 'run'
         run.mkdir()
-        self.harness = harness.Harness(Path('/repo'), run, self.tmux_dir)
+        self.harness = harness.Harness(Path('/repo'), run, self.tmux_dir, '/claude', '/node')
 
     def recorded(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
@@ -228,6 +229,38 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
         self.assertEqual(command[at:], ['tmux', '-D', '-f', '/dev/null', '-S', self.sock])
         self.assertIn(str(self.tmux_dir), command[:at])
 
+    def test_everything_in_the_sandbox_gets_a_named_environment(self):
+        command = self.harness.server_command()
+        at = command.index('env')
+        self.assertEqual(command[at + 1], '-i')
+        env = dict(word.split('=', 1) for word in command[at + 2:command.index('sh')])
+        self.assertEqual(env, {'HOME': str(self.harness.home), 'PATH': f'{self.harness.bin}:/usr/bin:/bin',
+                               'TERM': 'xterm-256color', 'LC_ALL': 'C.UTF-8',
+                               'VECNET_LOCAL_MAINTENANCE': '0', 'DISABLE_AUTOUPDATER': '1'})
+
+
+class ClientTests(unittest.TestCase):
+    def test_only_scripted_versions_are_driven(self):
+        for version in ('2.1.322', '2.1.357'):
+            self.assertEqual(harness.client_version(f'{version} (Claude Code)\n'), version)
+        for text in ('2.1.333 (Claude Code)', '2.1.3570 (Claude Code)', '2.1.357-beta', 'warning: 2.1.357', ''):
+            with self.subTest(text=text), self.assertRaisesRegex(harness.Fail, r'2\.1\.322 or 2\.1\.357.*--claude'):
+                harness.client_version(text)
+
+    def test_the_default_client_is_the_installed_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp).resolve() / 'claude'
+            other = installed.with_name('other')
+            for path in (installed, other):
+                path.write_text('#!/bin/sh\n')
+                path.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=tmp):
+                self.assertEqual(harness.find_program('claude', ''), installed)
+                self.assertEqual(harness.find_program('claude', str(other)), other)
+                for name, given in (('node', ''), ('claude', f'{tmp}/missing')):
+                    with self.subTest(name=name), self.assertRaisesRegex(harness.Fail, f'--{name} PATH'):
+                        harness.find_program(name, given)
+
 
 class SandboxTests(unittest.TestCase):
     def setUp(self):
@@ -241,43 +274,76 @@ class SandboxTests(unittest.TestCase):
         (self.run_dir / 'hosts').write_text('127.0.0.1 fixture-host\n')
         (self.outside / 'private').write_text('private')
         (tools / 'source/adapter.mjs').write_text('source')
-        self.tool = tools / 'tool'
+        tool = tools / 'tool'
         (tools / 'versions/1.0').write_text('#!/bin/sh\necho tool\n')
         (tools / 'versions/1.0').chmod(0o755)
-        self.tool.symlink_to(tools / 'versions/1.0')
-        self.reads = [self.tool, tools / 'source']
+        tool.symlink_to(tools / 'versions/1.0')
+        self.reads = {'/lab/tool': tool, '/lab/source': tools / 'source'}
 
     def test_shares_only_named_host_directories(self):
         command = harness.sandbox_command(self.run_dir, self.reads)
-        shared = {command[i + 1] for i, word in enumerate(command) if word in ('--bind', '--ro-bind')}
-        self.assertEqual(shared - {'/usr', '/etc', '/bin', '/sbin', '/lib', '/lib32', '/lib64'}, {
-            str(self.run_dir), str(self.run_dir / 'hosts'), str(self.tool.resolve()), str(self.reads[1])})
+        shared = {(command[i + 1], command[i + 2]) for i, word in enumerate(command) if word in ('--bind', '--ro-bind')}
+        self.assertEqual({pair for pair in shared if pair[0] not in ('/usr', '/etc', '/bin', '/sbin', '/lib', '/lib32', '/lib64')}, {
+            (str(self.run_dir), str(self.run_dir)), (str(self.run_dir / 'hosts'), '/etc/hosts'),
+            (str(self.reads['/lab/tool'].resolve()), '/lab/tool'), (str(self.reads['/lab/source']), '/lab/source')})
         self.assertEqual([command[i + 1] for i, word in enumerate(command) if word == '--bind'], [str(self.run_dir)])
-        self.assertIn('--unshare-net', command)
+        for name in ('net', 'pid', 'ipc', 'uts'):
+            self.assertIn(f'--unshare-{name}', command)
 
-    def test_programs_run_but_cannot_reach_host_sockets(self):
-        probe = subprocess.run(['bwrap', '--ro-bind', '/', '/', '--unshare-net', 'true'], capture_output=True) \
+    def need_bubblewrap(self):
+        probe = subprocess.run(['bwrap', '--ro-bind', '/', '/', '--unshare-net', '--unshare-pid', 'true'], capture_output=True) \
             if shutil.which('bwrap') else None
         if probe is None or probe.returncode:
             self.skipTest('this host has no usable bubblewrap')
-        with socket.socket(socket.AF_UNIX) as listener:
-            listener.bind(str(self.outside / 'host.sock'))
-            listener.listen()
 
-            def inside(*argv):
-                return subprocess.run([*harness.sandbox_command(self.run_dir, self.reads), '--', *argv],
-                                      capture_output=True, text=True)
-            connect = 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
-            self.assertNotEqual(inside('python3', '-I', '-c', connect, listener.getsockname()).returncode, 0)
-            self.assertNotEqual(inside('cat', self.outside / 'private').returncode, 0)
-            for argv, output in (((self.tool,), 'tool\n'), (('cat', self.reads[1] / 'adapter.mjs'), 'source'),
-                                 (('cat', '/etc/hosts'), '127.0.0.1 fixture-host\n')):
-                result = inside(*argv)
-                self.assertEqual((result.returncode, result.stdout), (0, output), result.stderr)
-            self.assertEqual(inside('touch', self.run_dir / 'written').returncode, 0)
-            self.assertTrue((self.run_dir / 'written').exists())
-            for path in ('/written', '/etc/written', self.reads[1] / 'written'):
-                self.assertNotEqual(inside('touch', path).returncode, 0, path)
+    def host_socket(self):
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(str(self.outside / 'host.sock'))
+        listener.listen()
+        return listener.getsockname()
+
+    def test_programs_run_but_cannot_reach_host_sockets(self):
+        self.need_bubblewrap()
+        address = self.host_socket()
+
+        def inside(*argv):
+            return subprocess.run([*harness.sandbox_command(self.run_dir, self.reads), '--', *argv],
+                                  capture_output=True, text=True)
+        connect = 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
+        self.assertNotEqual(inside('python3', '-I', '-c', connect, address).returncode, 0)
+        self.assertNotEqual(inside('cat', self.outside / 'private').returncode, 0)
+        self.assertNotEqual(inside('kill', '-0', str(os.getpid())).returncode, 0)
+        for argv, output in ((('/lab/tool',), 'tool\n'), (('cat', '/lab/source/adapter.mjs'), 'source'),
+                             (('cat', '/etc/hosts'), '127.0.0.1 fixture-host\n'), (('uname', '-n'), 'vecnet-lab\n')):
+            result = inside(*argv)
+            self.assertEqual((result.returncode, result.stdout), (0, output), result.stderr)
+        self.assertEqual(inside('touch', self.run_dir / 'written').returncode, 0)
+        self.assertTrue((self.run_dir / 'written').exists())
+        for path in ('/written', '/etc/written', '/lab/source/written'):
+            self.assertNotEqual(inside('touch', path).returncode, 0, path)
+
+    def test_a_sandbox_that_does_not_hold_is_told_from_inside(self):
+        self.need_bubblewrap()
+        self.host_socket()
+        command = harness.sandbox_command(self.run_dir, self.reads)
+        home = pwd.getpwuid(os.getuid()).pw_dir
+
+        def told(command, *env):
+            result = subprocess.run([*command, '--', 'env', '-i', 'PATH=/usr/bin:/bin', *env, 'python3', '-I', '-c',
+                                     harness.SANDBOX_CHECK_PY, home, str(self.run_dir)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1 if result.stdout else 0, result.stderr)
+            return result.stdout
+        self.assertEqual(told(command), '')
+        extra = command.index('--remount-ro')
+        for change, reason in (
+                ([word for word in command if word != '--unshare-net'], 'network'),
+                ([word for word in command if word != '--unshare-pid'], "host's processes"),
+                ([*command[:extra], '--ro-bind', str(self.outside), '/outside', *command[extra:]], '/outside/host.sock'),
+                ([*command[:extra], '--dir', home, *command[extra:]], 'home directory'),
+                ([*command[:extra], '--dir', '/run', *command[extra:]], '/run')):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, told(change))
+        self.assertIn('DBUS_SESSION_BUS_ADDRESS', told(command, 'DBUS_SESSION_BUS_ADDRESS=unix:path=/x'))
 
 
 class PageTests(unittest.TestCase):
