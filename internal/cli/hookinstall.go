@@ -195,8 +195,13 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 // that led to program.
 func (a *app) hookProjectPrograms(target string) func(dir, program string) bool {
 	cwd, _ := os.Getwd()
-	projects := []string{cwd, claudeSessionStart(a.getenv), a.localProjectRoot}
-	starts := slices.Clone(projects)
+	projects := []string{a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot}
+	starts := append(slices.Clone(projects), cwd)
+	// The background repair starts in the root of a drive, which is a project only if
+	// the hooks go there. Without a target they go into the working directory.
+	if top := hookResolvePath(cwd); target == "" || filepath.Dir(top) != top || hookSamePath(filepath.Dir(target), top) {
+		projects = append(projects, cwd)
+	}
 	if target != "" {
 		starts = append(starts, target) // for pi it can be a directory
 		dir := hookResolvePath(filepath.Dir(target))
@@ -225,13 +230,10 @@ func (a *app) hookProjectPrograms(target string) func(dir, program string) bool 
 	projects = slices.DeleteFunc(projects, func(project string) bool { return project == "" })
 	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
 	return func(dir, program string) bool {
-		return slices.ContainsFunc(projects, func(project string) bool {
+		return hookSamePath(dir, cwd) || slices.ContainsFunc(projects, func(project string) bool {
 			// npm and others install below the user's own directory. That one, or
-			// one above it, is no project, even if it is a repository. Nor is the
-			// root of a drive, where the background repair starts, unless it is one.
-			top := hookResolvePath(project)
-			_, err := os.Lstat(filepath.Join(top, ".git"))
-			if filepath.Dir(top) == top && err != nil || slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
+			// one above it, is no project, even if it is a repository.
+			if slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
 				return hookSamePath(dir, project)
 			}
 			return hookPathBelow(program, project)
@@ -461,7 +463,13 @@ func (a *app) cmdHookInstall(args []string) error {
 		}
 	}
 	if client != "codex" { // installCodexHooksExpected does it: a repair begins there.
-		if bin, err = a.hookBin(bin, o.str("settings"), false); err != nil {
+		target := o.str("settings")
+		if o.has("global") {
+			if dir, err := piAgentDir(a.getenv); err == nil { // Else installPiHooks says why.
+				target = filepath.Join(dir, "extensions", piExtensionName(profile))
+			}
+		}
+		if bin, err = a.hookBin(bin, target, false); err != nil {
 			return err
 		}
 	}

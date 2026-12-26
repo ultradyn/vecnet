@@ -146,6 +146,7 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"working directory", "vecnet", []string{"."}, ""},
 		{"working directory by its path", "vecnet", []string{project}, ""},
 		{"relative entry", "vecnet", []string{"tools"}, ""},
+		{"relative entry outside the project", "vecnet", []string{filepath.Join("..", "installed")}, ""},
 		{"packages of the project", "vecnet", []string{at("project/node_modules/.bin")}, ""},
 		{"packages above the project", "vecnet", []string{at("above/node_modules/.bin")}, ""},
 		{"packages with a separator at the end", "vecnet", []string{at("above/node_modules/.bin") + string(filepath.Separator)}, ""},
@@ -693,24 +694,66 @@ func TestWindowsRepairSkipsALinkToAWorktree(t *testing.T) {
 }
 
 // The background repair starts in the root of a drive. Programs elsewhere on that
-// drive are not planted because of it.
+// drive are not planted because of it. They can be if the hooks are for the root.
 func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
-	root, _ := windowsHookProject(t)
+	root, project := windowsHookProject(t)
 	installed := filepath.Join(root, "installed", "vecnet.exe")
 	hookBinFile(t, installed)
+	t.Setenv("PATH", t.TempDir()) // Without git.
 	top := filepath.VolumeName(root) + string(filepath.Separator)
+	ofProject, ofUser := filepath.Join(project, ".codex", "hooks.json"), filepath.Join(root, "home", ".codex", "hooks.json")
+	for _, tc := range []struct {
+		name, cwd, target, session, saved string
+		refused                           bool
+	}{
+		{"file of a project", top, ofProject, "", "", false},
+		{"file of the user", top, ofUser, "", "", false},
+		{"file of a project for its session", top, ofProject, project, project, false},
+		{"default file", top, "", "", "", true},
+		{"file for Claude Code in the root", top, filepath.Join(top, ".claude", "settings.local.json"), "", "", true},
+		{"file for Codex in the root", top, filepath.Join(top, ".codex", "hooks.json"), "", "", true},
+		{"file for pi in the root", top, filepath.Join(top, ".pi", "extensions", "x.ts"), "", "", true},
+		{"another file in the root", top, filepath.Join(top, "x.ts"), "", "", true},
+		{"file in the root from elsewhere", project, filepath.Join(top, ".codex", "hooks.json"), "", "", true},
+		{"session in the root", project, ofProject, top, "", true},
+		{"saved project in the root", project, ofProject, "", top, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliFixtureChdir(t, tc.cwd)
+			env := map[string]string{"PATH": filepath.Dir(installed), "CLAUDE_PROJECT_DIR": tc.session} // The user's own directory is on another drive.
+			a := &app{stderr: io.Discard, localProjectRoot: tc.saved, getenv: func(k string) string { return env[k] }}
+			got, err := a.hookBin("vecnet", tc.target, false)
+			if !tc.refused {
+				if err != nil || got != installed {
+					t.Fatalf("got %q %v, want %s", got, err, installed)
+				}
+				return
+			}
+			var refused *refusedError
+			if !errors.As(err, &refused) || got != "" || !strings.Contains(err.Error(), "--bin") {
+				t.Fatalf("got %q %v, want a refusal", got, err)
+			}
+		})
+	}
 	cliFixtureChdir(t, top)
-	env := map[string]string{"PATH": filepath.Dir(installed)} // The user's own directory is on another drive.
-	a := &app{stderr: io.Discard, getenv: func(k string) string { return env[k] }}
-	for _, target := range []string{"", filepath.Join(root, "project", ".codex", "hooks.json"), filepath.Join(top, ".codex", "hooks.json")} {
-		if got, err := a.hookBin("vecnet", target, true); err != nil || got != installed {
-			t.Errorf("for %q: %q %v, want %s", target, got, err, installed)
+	a := &app{getenv: func(string) string { return "" }}
+	planted := a.hookProjectPrograms(ofProject)
+	for dir, want := range map[string]bool{top: true, filepath.Join(project, "tools"): true, filepath.Join(root, "installed"): false} {
+		if got := planted(dir, filepath.Join(dir, "vecnet.exe")); got != want {
+			t.Errorf("a program in %s is the project's: %t", dir, got)
 		}
 	}
-	ofProject := a.hookProjectPrograms(filepath.Join(root, "project", ".codex", "hooks.json"))
-	for dir, want := range map[string]bool{top: true, filepath.Join(root, "project", "tools"): true, filepath.Join(root, "installed"): false} {
-		if got := ofProject(dir, filepath.Join(dir, "vecnet.exe")); got != want {
-			t.Errorf("a program in %s is the project's: %t", dir, got)
+	// All clients write their default file into the root, and pi's global one elsewhere.
+	for _, client := range []string{"pi", "claude", "codex", "pi --global"} {
+		env := map[string]string{"PATH": filepath.Dir(installed), "PI_CODING_AGENT_DIR": filepath.Join(root, "agent")}
+		a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return env[k] }}
+		args := append([]string{"--client"}, strings.Fields(client)...)
+		if client != "codex" {
+			args = append(args, "--profile", "p")
+		}
+		var refused *refusedError
+		if err := a.cmdHookInstall(args); client == "pi --global" && err != nil || client != "pi --global" && !errors.As(err, &refused) {
+			t.Errorf("%s: %v", client, err)
 		}
 	}
 }
