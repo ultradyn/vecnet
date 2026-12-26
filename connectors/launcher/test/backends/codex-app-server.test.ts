@@ -2470,3 +2470,38 @@ test('a thread/start without an answer is not given up on the connection that ca
   const { f, h, look } = await lostStart(t, 'ignore'); for (let n = 0; n < 4; n++) assert.equal(await look(), 'unreachable');
   assert.equal(f.daemon.connections(), 1); f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection'); assert.equal(await look(), 'lost'); assert.deepEqual(h.reports(), ['accepted', 'failed']);
 });
+
+const ended = (row: IteratorResult<Awaited<ReturnType<typeof take>>[number]>) => { const ev = row.value!.event; return ev.type === 'turn_finished' ? [ev.turnId, ev.outcome, ev.finalText] : ev.type; };
+/** The history shows the turn that runs as interrupted, without a time and without a text. */
+async function shownInterrupted(t: TestContext, change: (s: Awaited<ReturnType<typeof sleepingStream>>) => void = () => {}) {
+  const s = await sleepingStream(t); s.turn.status = 'interrupted'; change(s); let row: unknown; const asleep = s.asleep(), pending = s.turns.next().then(r => { row = ended(r); return r; });
+  return { ...s, pending, row: () => row, first: asleep, async pass(ms: number) { const again = s.asleep(); s.f.clock.advance(ms); await Promise.race([again, pending]); await settle(5); } };
+}
+test('a turn that the history shows as interrupted while it still runs is reported once, when it has ended', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await shownInterrupted(t); await s.first; await s.pass(1000); assert.equal(s.row(), undefined);
+  s.turn.status = 'inProgress'; await s.pass(1000); s.f.clock.advance(1000); await settle(10); assert.equal(s.row(), undefined);
+  s.f.daemon.complete(s.turn.id, [final('the result')]); assert.deepEqual(ended(await s.pending), [s.turn.id, 'completed', 'the result']);
+});
+test('a turn that the history shows as interrupted until its failure is stored is reported as failed', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await shownInterrupted(t); await s.first; const again = s.asleep(); s.f.daemon.notify('turn/completed', { threadId: s.handle.ref.id, turn: { id: s.turn.id, status: 'failed' } });
+  await again; assert.equal(s.row(), undefined); s.turn.status = 'failed'; s.f.clock.advance(1000); assert.deepEqual(ended(await s.pending), [s.turn.id, 'failed', '']);
+});
+test('a turn that stays interrupted without a time and a text is reported after 5 s', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await shownInterrupted(t); await s.first; for (let n = 0; n < 4; n++) await s.pass(1000); s.f.clock.advance(999); await settle(10); assert.equal(s.row(), undefined);
+  s.f.clock.advance(1); assert.deepEqual(ended(await s.pending), [s.turn.id, 'interrupted', '']);
+});
+for (const [name, change] of [['has the time of its end', s => { s.turn.completedAt = 1794096000; }], ['has a text', s => { s.turn.items.push(final('half')); }],
+  ['is not the newest', s => { s.f.daemon.threads.get(s.handle.ref.id)!.turns.push({ id: 'next', status: 'inProgress', items: [] }); }]] as [string, (s: Awaited<ReturnType<typeof sleepingStream>>) => void][]) {
+  test(`an interrupted turn that ${name} is reported at once`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => { const s = await shownInterrupted(t, change); assert.equal(ended(await s.pending)[1], 'interrupted'); assert.deepEqual(s.sleeps, []); });
+}
+for (const who of ['the launcher', 'another client'] as const) {
+  test(`a turn that ${who} interrupts is reported at once`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await sleepingStream(t), asleep = s.asleep(), pending = s.turns.next(); await asleep;
+    if (who === 'the launcher') await s.handle.interrupt('requested'); else { s.turn.status = 'interrupted'; s.f.daemon.notify('turn/completed', { threadId: s.handle.ref.id, turn: { id: s.turn.id, status: 'interrupted' } }); }
+    assert.deepEqual(ended(await pending), [s.turn.id, 'interrupted', '']); assert.deepEqual(s.sleeps, [10_000]);
+  });
+}
+test('an interrupted turn of a parked session, which hears no announcements, is reported at once', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await sleepingStream(t); s.f.daemon.complete(s.turn.id, [final('one')]); await s.turns.next(); await s.handle.park!();
+  s.f.daemon.threads.get(s.handle.ref.id)!.turns.push({ id: 'by-hand', status: 'interrupted', items: [] }); assert.deepEqual(ended(await s.turns.next()), ['by-hand', 'interrupted', '']); assert.deepEqual(s.sleeps, [10_000]); // Ended by the first turn's announcement.
+});

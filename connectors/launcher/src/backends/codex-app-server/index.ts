@@ -22,6 +22,8 @@ class PromptNeverTaken extends Error {}
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
 /** After this time, and with its connection gone, a thread/start that Codex does not list has started nothing. */
 const START_LOST_MS = 60_000;
+/** So long the history can show a turn as interrupted that has only begun, or whose failure is not stored yet. */
+const UNSURE_MS = 5000;
 // The hub takes attachments up to 25 MiB, and redaction can add to a text.
 const textLimit = 24 * 1024 * 1024, keptText = 8 * 1024 * 1024;
 /** A result as it waits to be handed on: in UTF-8, because one character outside
@@ -183,11 +185,12 @@ export default definePlugin<CodexConfig>({
     }
     /** The finished turns after the cursor, oldest first. Whole turns are read
      * only when there is one, and no further back than needed. With long texts
-     * it returns only the oldest, and more: ask again from the last of them. */
-    async function finishedTurns(id: string, stop: AbortSignal, last?: string) {
+     * it returns only the oldest, and more: ask again from the last of them.
+     * unsure: the newest turn is left out, because it may not be over. */
+    async function finishedTurns(id: string, stop: AbortSignal, holds: (turn: ReturnType<typeof finishedTurn>) => boolean, last?: string) {
       const recent = await readInTurn(() => recentTurns(id), stop);
       const at = last ? recent.turns.findIndex(t => t.id === last) : recent.next ? -1 : recent.turns.length;
-      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return { turns: [], more: false };
+      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return { turns: [], more: false, unsure: false };
       const oldest = recent.turns[at - 1]?.id, turns: ReturnType<typeof finishedTurn>[] = [];
       let reached = !last, more = false, kept = 0;
       for await (const turn of wholeTurns(id, finishedTurn, stop, { slowTries: 3, ...(at > 0 ? { limit: at } : {}) })) {
@@ -198,8 +201,9 @@ export default definePlugin<CodexConfig>({
       }
       if (!reached) throw new Error('Codex turn history gap');
       turns.reverse();
-      const running = turns.findIndex(t => t.status === 'inProgress');
-      return { turns: running < 0 ? turns : turns.slice(0, running), more: more && running !== 0 };
+      const running = turns.findIndex(t => t.status === 'inProgress'), newest = more || running >= 0 ? undefined : turns.at(-1);
+      const unsure = newest?.status === 'interrupted' && typeof newest.completedAt !== 'number' && !newest.text.length && holds(newest);
+      return { turns: running < 0 ? unsure ? turns.slice(0, -1) : turns : turns.slice(0, running), more: more && running !== 0, unsure };
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
@@ -272,6 +276,10 @@ export default definePlugin<CodexConfig>({
       private o: Owned;
       private current: SessionState = { kind: 'starting' };
       private activeTurn?: string;
+      /** The last turn that this session interrupted, or that Codex announced as interrupted. */
+      private interrupted?: string;
+      /** The turn that may not be over, and when that was first seen. */
+      private doubt?: { id: string; since: number };
       private lastActivity = ctx.now().toISOString();
       private pending = new Map<number | string, AbortController>();
       private subscribedTo?: CodexRpc;
@@ -328,7 +336,7 @@ export default definePlugin<CodexConfig>({
         if (method === 'item/started' && item.type === 'fileChange' && typeof item.id === 'string' && Array.isArray(item.changes)) this.changes.set(String(p.turnId) + ':' + item.id, item.changes);
         if (method === 'thread/status/changed') this.update({ status: p.status });
         if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
-        if (method === 'turn/completed') { this.activeTurn = undefined; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
+        if (method === 'turn/completed') { this.activeTurn = undefined; if (obj(p.turn).status === 'interrupted') this.interrupted = obj(p.turn).id; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
       }
       private async ensure(unpark = true) {
         if (this.o.parked && !unpark) return;
@@ -521,6 +529,12 @@ export default definePlugin<CodexConfig>({
         };
         const wake = (why: 'news' | 'lost') => { if (why === 'news') news = true; else if (lost) return; else lost = true; wait.abort(); };
         const end = () => wait.abort();
+        const doubtLeft = () => { const age = ctx.now().getTime() - this.doubt!.since; return age < 0 ? 0 : UNSURE_MS - age; };
+        const holds = ({ id }: { id: string }) => {
+          if (id === this.interrupted || this.o.parked) return false; // A parked session hears no announcements, and has started nothing.
+          if (this.doubt?.id !== id) this.doubt = { id, since: ctx.now().getTime() };
+          return doubtLeft() > 0;
+        };
         const sleep = async (ms: number) => {
           try { await ctx.sleep(ms, wait.signal); }
           catch { if (!wait.signal.aborted) throw new Error('Codex polling interrupted'); }
@@ -530,14 +544,14 @@ export default definePlugin<CodexConfig>({
           for (let woken = false, retry = soon; !stop.aborted && !this.o.settled;) {
             wait = new AbortController(); news = lost = false; // Before the read: a notice during it counts.
             await this.ensure(false);
-            const finished = await finishedTurns(this.ref.id, stop, last).catch(e => { if (stop.aborted) return; throw e; });
+            const finished = await finishedTurns(this.ref.id, stop, holds, last).catch(e => { if (stop.aborted) return; throw e; });
             if (!finished) return;
             // Not a for loop: its variable would keep the last text in memory until the next result.
             while (finished.turns.length) yield row(finished.turns.shift()!);
             if (finished.more) continue;
             const looked = ctx.now().getTime();
             // The notice can come before the history shows its turn: look again soon.
-            await sleep(woken ? soon : interval);
+            await sleep(finished.unsure ? Math.max(1, Math.min(soon, doubtLeft())) : woken ? soon : interval);
             woken = news || lost;
             if (!lost || news) { retry = soon; continue; }
             // A connection that is lost behind each read must not make this loop spin.
@@ -550,7 +564,9 @@ export default definePlugin<CodexConfig>({
       }
       async interrupt(_reason: string) {
         const active = await activeTurn(this.ref.id);
-        if (active) await call('turn/interrupt', { threadId: this.ref.id, turnId: active.id });
+        if (!active) return;
+        this.interrupted = active.id;
+        await call('turn/interrupt', { threadId: this.ref.id, turnId: active.id });
       }
       async activity() {
         await this.refresh(); const active = await activeTurn(this.ref.id);
