@@ -681,6 +681,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	}
 	var failures []error
 	var gone []string
+	dropped := false
 	for _, p := range projects {
 		st, e := os.Stat(p.Root)
 		missing := errors.Is(e, os.ErrNotExist)
@@ -748,6 +749,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 						down[art.Path] = e
 					}
 					if e == errLauncherLeft {
+						dropped = true
 						failures = append(failures, a.dropLocalLauncher(p.Root, art))
 						continue
 					}
@@ -806,6 +808,12 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 				failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
 			}
 			failures = append(failures, a.claimLocalLaunchers(p.Root, completed))
+		}
+	}
+	if dropped {
+		// The last project may have gone with it, and then nothing upgrades it.
+		if e := a.unregisteredLocalLaunchers(); e != nil && (runtimeErr == nil || !strings.Contains(runtimeErr.Error(), e.Error())) {
+			failures = append(failures, e)
 		}
 	}
 	// Hook files outside the projects that registered them, such as the user-level
@@ -1349,16 +1357,36 @@ func (a *app) unregisteredLocalLaunchers() error {
 		}
 		for _, name := range tasks {
 			if !taskNames[name] {
-				return usageErr("Windows profile launcher task is not registered for verified upgrades; preserve it and run vecnet --net PROFILE launcher install --write with its intended service state")
+				return usageErr("Windows profile launcher task is not registered for verified upgrades; preserve it and run " + a.launcherCommandOf(name) + " with its intended service state")
 			}
 		}
 	}
 	for _, unit := range units {
 		if !registered[unit] {
-			return usageErr("profile launcher installation is not registered for verified upgrades; run vecnet --net PROFILE launcher install --write from the updated CLI, preserving the intended service state; automatic repair has not upgraded it")
+			name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(unit), ".service"), ".task.json")
+			return usageErr("profile launcher installation is not registered for verified upgrades; run " + a.launcherCommandOf(name) + " from the updated CLI, preserving the intended service state; automatic repair has not upgraded it")
 		}
 	}
 	return nil
+}
+
+// launcherCommandOf installs the launcher with this service name again. Only its
+// own record names the profile.
+func (a *app) launcherCommandOf(name string) string {
+	const unknown = "vecnet --net PROFILE launcher install --write"
+	config, err := configPath(a.getenv)
+	if err == nil {
+		config, err = filepath.Abs(config)
+	}
+	if err != nil {
+		return unknown
+	}
+	raw, err := launcherReadPath(filepath.Join(filepath.Dir(config), "launcher", strings.TrimPrefix(name, "vecnet-launcher-"), "managed.json"), true)
+	var meta launcherManaged
+	if err != nil || launcherDecode(raw, &meta) != nil || meta.Profile == "" {
+		return unknown
+	}
+	return launcherInstallCommand(meta, false)
 }
 func (a *app) recordLocalCodexHooks(path string) {
 	err := a.registerLocalArtifact(path, "codex-hooks", localSoftwareVersion(), time.Now())

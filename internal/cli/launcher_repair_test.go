@@ -1028,6 +1028,53 @@ func TestLauncherRepairLetsGoOfAProjectThatLeftTheLauncher(t *testing.T) {
 	}
 }
 
+// A record that names none of the registered projects leaves nothing to go by. The
+// first repair must say so, not only the next one.
+func TestLauncherRepairReportsALauncherWithoutProjects(t *testing.T) {
+	f, _, _, art, state := launcherRepairFixture(t, false)
+	// A repair looks for units in the home directory only.
+	f.env["XDG_CONFIG_HOME"] = filepath.Join(f.env["HOME"], ".config")
+	unit := filepath.Join(f.env["XDG_CONFIG_HOME"], "systemd", "user", filepath.Base(f.paths.Unit))
+	if err := os.Mkdir(f.env["XDG_CONFIG_HOME"], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := filepath.Join(f.env["PATH"], "systemctl")
+	script := bytes.ReplaceAll(launcherTestRead(t, manager), []byte(f.paths.Unit), []byte(unit))
+	for path, raw := range map[string][]byte{manager: script, filepath.Join(state, "fragment"): []byte(unit)} {
+		if err := os.WriteFile(path, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _, errs := f.run(t, "install", "--write"); code != 0 {
+		t.Fatal(errs)
+	}
+	repair := func() (int, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := RunContext(t.Context(), []string{"repair"}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+		return code, out.String() + errs.String()
+	}
+	if code, text := repair(); code != 0 {
+		t.Fatal(text)
+	}
+	meta := launcherTestMetaAt(t, art.Path)
+	meta.ProjectRoots = []string{filepath.Join(f.env["HOME"], "another-project")}
+	if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 1; pass <= 2; pass++ {
+		if code, text := repair(); code == 0 || strings.Count(text, "is not registered") != 2 || !strings.Contains(text, "run "+launcherInstallCommand(meta, false)) {
+			t.Errorf("pass %d: exit %d %s", pass, code, text)
+		}
+	}
+	if code, _, errs := f.run(t, "install", "--write", "--node", meta.Node); code != 0 {
+		t.Fatal(errs)
+	}
+	if code, text := repair(); code != 0 {
+		t.Fatalf("after the command: %s", text)
+	}
+}
+
 // An installation may add the project again while a repair is still deciding.
 func TestLauncherRecordOfANewerInstallationStays(t *testing.T) {
 	_, a, project, art, _ := launcherRepairFixture(t, false)
