@@ -55,9 +55,10 @@ type hookState struct {
 	// PollShort says that the last hook run had no time to read to the end of the
 	// log, so the next one asks for a whole page at once.
 	PollShort hookMark `json:"poll_short,omitempty"`
-	// PollSmall says that such a page was too much for the time of a run, so the runs
-	// ask for a small one first, whatever PollShort says. AppSmall says it for the
-	// claims of the Codex app-server, which read from cursors of their own.
+	// PollSmall says that a run's time was up before it had one event of such a page:
+	// the page was too much for it, or the hub did not answer. The runs then ask for a
+	// small one first, whatever PollShort says. AppSmall says it for the claims of the
+	// Codex app-server, which read from cursors of their own.
 	PollSmall   hookMark `json:"poll_small,omitempty"`
 	AppSmall    hookMark `json:"app_small,omitempty"`
 	hookBinding `json:"-"`

@@ -1023,7 +1023,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		s.LastPostToolPoll = now
 		// A run whose time is up saves nothing more, so what the next run must know is
-		// written now: that this one stalled, and that a whole page was too much for it.
+		// written now: that this one stalled, and that it got nothing of a whole page.
 		s.PollStalls++
 		if s.PollShort && !s.PollSmall {
 			s.PollSmall, wholeFirst = true, true

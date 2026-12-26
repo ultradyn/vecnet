@@ -323,8 +323,8 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			return a.ctx.Err()
 		}
-		// small says that the first read asks for a small page, because a whole one was
-		// too much for the time of an earlier claim.
+		// small says that the first read asks for a small page, because the time of an
+		// earlier claim was up before it had anything of a whole one.
 		small := func() bool { return bool(s.AppSmall) && len(claimed) == 0 }
 		s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool { return s.has(r.ID) })
 		// Count eligible items cut by either the item or encoded pipe cap. A map
