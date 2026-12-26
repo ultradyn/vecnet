@@ -23,6 +23,12 @@ import type { Harness } from './daemon-harness.ts';
 import type { Delivery } from '../../hub-client/src/wire.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
+test('a launch that is nested too deep gets a failed receipt at once, although nothing else wakes the outbox', async t => {
+  const h = await harness(t), d = launch(h.clock.now()); let value: unknown = 1; for (let i = 0; i < 1000; i++) value = [value];
+  d.message.metadata = { ...d.message.metadata, value }; await settle(); await h.push('delivery', d);
+  await until(() => h.receipts().length > 0, 'the receipt'); assert.deepEqual(h.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'nested too deep' }]); assert.equal(h.launches(), 0);
+});
+
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
   const h = await harness(t);
   // After startup, hang the launch path's capability read: the accept tx has

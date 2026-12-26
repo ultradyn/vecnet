@@ -47,9 +47,9 @@ test('ingress: duplicate delivery admitted once; cursor saved then acked; receip
   assert.equal(ledger.cursor(), 'e1.9');
 });
 
-test('ingress: a delivery that is nested too deep for the ledger is dropped, and the next one is admitted', async t => {
+test('ingress: a delivery that is nested too deep for the ledger is dropped, its sender is told, and the next one is admitted', async t => {
   const clock = fakeClock(), ledger = openLedger(':memory:', clock), log = memoryLog(); t.after(() => ledger.close());
-  const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, hub: { async ack() {} } });
+  let kicks = 0; const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, kick: () => { kicks++; }, hub: { async ack() {} } });
   /** A delivery of so many levels: three are the delivery, its message and the metadata. */
   const nested = (levels: number) => {
     const d = message('thr_nested', REQUESTER, `${levels} levels`);
@@ -65,6 +65,12 @@ test('ingress: a delivery that is nested too deep for the ledger is dropped, and
   }
   assert.deepEqual(ledger.queued(10).map(r => r.deliveryId), fine.map(d => d.delivery_id));
   assert.deepEqual(log.entries.map(e => [e.level, e.msg, e.meta]), ['e1.1', 'e1.2'].map(cursor => ['warn', 'dropping a delivery that is nested too deep', { cursor }]));
+  const told = () => ledger.pendingOutbox(10, clock.now()).map(r => [r.kind, r.key, r.payload]), receipts = deep.map(d => ['receipt', `vl.rc.${d.delivery_id}.failed`, { delivery_id: d.delivery_id, state: 'failed', note: 'nested too deep' }]);
+  assert.deepEqual(told(), receipts); assert.equal(kicks, 2); await ingress.handler(event('delivery', deep[0], 'e1.1')); assert.deepEqual(told(), receipts);
+  // The receipt and the cursor are stored together, or the stream brings the delivery again.
+  const enqueue = ledger.enqueue, last = nested(1000); ledger.enqueue = () => { throw new Error('disk full'); };
+  await assert.rejects(ingress.handler(event('delivery', last, 'e1.5'))); assert.equal(ledger.cursor(), 'e1.1');
+  ledger.enqueue = enqueue; await ingress.handler(event('delivery', last, 'e1.5')); assert.equal(ledger.cursor(), 'e1.5'); assert.equal(told().length, 3);
 });
 
 test('ingress: a refused ack is tried again after 1, 2, 4 seconds and so on, at most a minute apart, with one line for each outage', async t => {

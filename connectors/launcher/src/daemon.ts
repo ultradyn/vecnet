@@ -558,7 +558,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       backends: () => info, lane: laneFor, changed,
       accepted: jobId => detach(startJob(jobId), 'launch', jobId),
     });
-    const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
+    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
       baseUrl: cfg.hub.url, credential: credential!, cursors: ingress.cursors, clock, log,
       onCursorPurged: cursorPurgedHook(daemonKv, log, clock),
