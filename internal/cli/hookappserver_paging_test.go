@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/envelope"
 )
 
 // The hub's pages are smaller than its log, so a claim reads on until it finds
@@ -510,6 +512,32 @@ func TestHookAppServerGathersMessagesFromSeveralPages(t *testing.T) {
 	}
 	got, _, _ := f.run(t, "c1", "wake")
 	appHookIDs(t, got, want...)
+}
+
+// An event that cannot be read does not take the messages before it along, whatever
+// lies between them.
+func TestHookAppServerKeepsWhatComesBeforeAnUnreadableEvent(t *testing.T) {
+	for _, between := range []int{0, 40, 560} {
+		t.Run(fmt.Sprint(between), func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "first", "")
+			for range between {
+				f.add(t, "hold", "later", "")
+			}
+			f.events = append(f.events, envelope.Event{Cursor: fmt.Sprintf("e1.%d", between+2), Type: "delivery", Data: []byte(`{"delivery_id":"dly_bad","message":7}`)})
+			got, out, _ := f.run(t, "c1", "wake")
+			appHookIDs(t, got, "dly_1")
+			place := fmt.Sprintf("e1.%d", between+1)
+			if s := f.state(t); !got.Again || s.AppCursor != place || len(s.Claims) != 1 {
+				t.Fatalf("output=%q state=%+v, want %s", out, s, place)
+			}
+			// The next claim meets it first. The engine then waits before it asks again.
+			got, out, _ = f.run(t, "c2", "wake")
+			if s := f.state(t); !got.Retry || got.Again || len(got.Deliveries) != 0 || s.AppCursor != place {
+				t.Fatalf("next claim: output=%q state=%+v", out, s)
+			}
+		})
+	}
 }
 
 // The same for the read of new messages that follows the replay.

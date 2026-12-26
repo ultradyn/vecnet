@@ -1180,15 +1180,21 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 					return unconfirmed()
 				}
 				id := page.ids[i]
-				if s.has(id) {
-					if !slices.Contains(shown, id) && !slices.Contains(s.Displayed, id) {
-						return unproved(s, id) // preserve the cursor before unproved output
-					}
+				if slices.Contains(shown, id) || slices.Contains(s.Displayed, id) {
 					processed = ev.Cursor
 					continue
 				}
 				item, e := hookItemOf(ev, names)
-				if e != nil {
+				if e != nil || s.has(id) {
+					// The cursor stays before this one. Messages from before it are
+					// shown all the same, and the next run then stops here.
+					if len(items) > 0 {
+						cut, more = true, waiting
+						break
+					}
+					if s.has(id) {
+						return unproved(s, id)
+					}
 					return e
 				}
 				// Count after the candidate as though it had been claimed, including

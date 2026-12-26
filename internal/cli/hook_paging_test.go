@@ -471,6 +471,50 @@ func TestHookLeavesTimeToSave(t *testing.T) {
 	}
 }
 
+// An event that stops the hook does not take the messages before it along, whatever
+// lies between them.
+func TestHookShowsWhatComesBeforeAnEventThatStopsIt(t *testing.T) {
+	for _, between := range []int{0, 40, 560} {
+		for name, bad := range map[string]func(h *pagingHub) []claimRef{
+			"claimed for Codex": func(h *pagingHub) []claimRef {
+				h.deliveries(1, "claimed")
+				return []claimRef{{ID: fmt.Sprintf("dly_%d", len(h.events)), After: "e1.0", Priority: "wake", Claim: "c1"}}
+			},
+			"unreadable": func(h *pagingHub) []claimRef {
+				h.events = append(h.events, envelope.Event{Cursor: fmt.Sprintf("e1.%d", len(h.events)+1), Type: "delivery", Data: []byte(`{"delivery_id":"dly_bad","message":7}`)})
+				return nil
+			},
+		} {
+			t.Run(fmt.Sprintf("%s after %d others", name, between), func(t *testing.T) {
+				h := (&pagingHub{}).deliveries(1, "first").receipts(between)
+				claims := bad(h)
+				h.deliveries(1, "behind it")
+				env, path := hookFixture(t, h.serve)
+				seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, Claims: claims})
+				out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+				left := 2 // the event itself and the one behind it
+				if claims != nil {
+					left = 1
+				}
+				if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 1 || !strings.Contains(ctx, "delivery=dly_1 ") || !strings.Contains(ctx, fmt.Sprintf("(+%d more not shown yet:", left)) {
+					t.Fatalf("context=%q", ctx)
+				}
+				place := fmt.Sprintf("e1.%d", between+1)
+				if s := readHookState(t, path); s.PollCursor != place || !slices.Equal(s.Displayed, []string{"dly_1"}) {
+					t.Fatalf("state=%+v, want %s", s, place)
+				}
+				if claims != nil && len(h.acks) != 0 {
+					t.Fatalf("acks=%q", h.acks)
+				}
+				out, errs := runHook(t, env, "--event", "user-prompt")
+				if s := readHookState(t, path); out != "" || s.PollCursor != place || claims != nil && !strings.Contains(errs, "is paused") {
+					t.Fatalf("next run: out=%q stderr=%q state=%+v", out, errs, s)
+				}
+			})
+		}
+	}
+}
+
 // A run that holds messages starts no read that would end after it must save them.
 func TestHookSavesInPlaceOfAReadThatWouldNotEnd(t *testing.T) {
 	h := (&pagingHub{}).receipts(31).deliveries(1, "text").receipts(40)

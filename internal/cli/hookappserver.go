@@ -491,18 +491,18 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 					return a.ctx.Err()
 				}
 				if delivery := page.ids[i]; ev.Type == "delivery" && !s.has(delivery) {
+					ok := false
 					p, e := priorityOf(ev)
+					if e == nil && allowed[p] && !cut {
+						ok, e = claim(ev, after, p)
+					}
+					if e != nil && len(claimed) > 0 {
+						return finish(true) // the next claim meets this event first
+					}
 					if e != nil {
 						return e
 					}
 					if allowed[p] {
-						ok := false
-						if !cut {
-							ok, e = claim(ev, after, p)
-							if e != nil {
-								return e
-							}
-						}
 						if !ok {
 							cut = true
 							more[delivery] = true
