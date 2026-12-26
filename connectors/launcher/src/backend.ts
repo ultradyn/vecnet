@@ -1,7 +1,7 @@
 import type { Log } from "../../hub-client/src/ports.ts";
 
 // Process utilities are part of the plugin boundary, not access to daemon internals.
-export { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../hub-client/src/platform.ts';
+export { cliEnvironment, commandInvocation, terminateProcess, userHome, windowsPathEntries } from '../../hub-client/src/platform.ts';
 export { localPlatform } from './private-files.ts';
 export { cleanupGit, hasMount, removeWorktree, unsavedInTemporary, unsavedWork } from './worktrees.ts';
 

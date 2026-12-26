@@ -82,7 +82,8 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const out: Buffer[] = [], err: Buffer[] = [];
         let size = 0, settled = false, cut = false, drained = false;
         const kill = () => {
-          // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace.
+          // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace. Only a worker
+          // that outlives its command and has written nothing since is missed: it looks like a helper that only holds the pipes.
           cut ||= !drained;
           terminateProcess(child, 'SIGKILL', true);
           // A process that left the group can still hold these, and 'close' would wait for it.
@@ -100,7 +101,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         }
         function collect(into: Buffer[]) {
           return (chunk: Buffer) => {
-            size += chunk.length;
+            size += chunk.length; drained = false; // After the end of the command: a worker behind it writes, and there can be more.
             if (size > MAX_EXEC_OUTPUT) { cut = true; kill(); return; }
             into.push(chunk);
           };

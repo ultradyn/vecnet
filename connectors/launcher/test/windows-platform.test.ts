@@ -715,6 +715,41 @@ test('Windows custom CODEX_HOME finds the native install under USERPROFILE witho
     VECNET_BIN: process.env.VECNET_BIN }), executable);
 });
 
+/** Where npm puts the native Codex, below APPDATA. */
+const npmCodex = join('npm', 'node_modules', '@openai', 'codex', 'vendor', `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`, 'codex');
+/** Where the daemon puts a managed release of Codex, below the user's directory. */
+const managedCodex = join('.codex', 'packages', 'app-server-daemon', 'releases', `1.2.3-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`, 'bin');
+/** Looks for the native Codex as on Windows, from a working directory, where every file passes the native check. */
+function lookupIn(cwd: string, env: NodeJS.ProcessEnv): string {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, before = process.cwd(), spawnSync = childProcess.spawnSync;
+  childProcess.spawnSync = (() => ({ status: 0, stdout: '' })) as unknown as typeof spawnSync; syncBuiltinESMExports();
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); process.chdir(cwd);
+  try { return nativeCodexBinary(join(cwd, 'no-codex-home'), env); }
+  finally { process.chdir(before); Object.defineProperty(process, 'platform', platform); childProcess.spawnSync = spawnSync; syncBuiltinESMExports(); }
+}
+test('the native Codex lookup never takes a codex.exe through the working directory of the launcher', t => {
+  const dir = sandbox(t), drive = windows ? dir.slice(0, 2) : 'C:';
+  // A drive without a slash means the working directory on it. Elsewhere it is the name of a directory.
+  // A path without its drive is on that of the working directory.
+  const driveless = windows ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/')] : [];
+  for (const planted of ['', 'tools', npmCodex, join('roaming', npmCodex), join('AppData', 'Roaming', npmCodex), managedCodex, ...(windows ? [] : [drive, join(drive, npmCodex)])]) {
+    mkdirSync(join(dir, planted), { recursive: true }); writeFileSync(join(dir, planted, 'codex.exe'), '');
+  }
+  for (const entry of ['', '""', "''", '"', "'", ';', '.', '"."', './', drive, `"${drive}"`, 'tools', '"tools"', '"tools', '.\\tools', './tools', ...driveless]) for (const PATH of [entry, `${entry};${join(dir, 'missing')}`, `${join(dir, 'missing')};${entry}`]) {
+    assert.throws(() => lookupIn(dir, { PATH }), { message: 'codex_native_binary_unavailable' }, PATH);
+  }
+  for (const APPDATA of ['', '.', drive, 'roaming', './roaming', ...driveless.map(path => path + '/roaming')]) assert.throws(() => lookupIn(dir, { APPDATA }), { message: 'codex_native_binary_unavailable' }, APPDATA);
+  for (const user of ['', '.', drive, ...driveless]) for (const key of ['HOME', 'USERPROFILE']) assert.throws(() => lookupIn(dir, { [key]: user }), { message: 'codex_native_binary_unavailable' }, `${key}=${user}`);
+});
+test('the native Codex lookup takes an absolute entry of PATH, also a quoted one, and an absolute APPDATA and HOME', t => {
+  const dir = sandbox(t), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon'), npm = join(dir, 'roaming', npmCodex), home = join(dir, 'user', 'AppData', 'Roaming', npmCodex);
+  for (const path of [plain, semi, npm, home]) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'codex.exe'), ''); }
+  for (const entry of [plain, `"${plain}"`, `'${plain}'`, `${plain}"`, `"${plain}`]) assert.equal(lookupIn(dir, { PATH: `${join(dir, 'missing')};${entry}` }), join(plain, 'codex.exe'), entry);
+  assert.equal(lookupIn(dir, { PATH: `"${semi}";${plain}` }), join(semi, 'codex.exe'));
+  assert.equal(lookupIn(dir, { APPDATA: join(dir, 'roaming') }), join(npm, 'codex.exe'));
+  for (const key of ['HOME', 'USERPROFILE']) assert.equal(lookupIn(dir, { [key]: join(dir, 'user') }), join(home, 'codex.exe'), key);
+});
+
 test('Windows held helper receives only the CLI environment allowlist, not session or auth data', { skip: !windows }, async t => {
   const dir = sandbox(t), path = join(dir, 'bindings'); writePrivate(path, '{}');
   const spawn = childProcess.spawn; let observed: NodeJS.ProcessEnv | undefined;

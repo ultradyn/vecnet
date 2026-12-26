@@ -139,18 +139,17 @@ const state = (pid: number) => (spawnSync('ps', ['-o', 'stat=', '-p', String(pid
 const ended = (pid: number) => state(pid).startsWith('Z');
 const groups = { skip: process.platform === 'win32' ? 'no process groups' : false };
 const states = { skip: groups.skip || (state(process.pid) ? false : '"ps" shows no process states') };
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-test('exec ends at its time limit although a process that left the group still holds its output', groups, async t => {
+test('exec ends at its time limit although a process that left the group still holds its output', async t => {
   const f = execLab(t), running = f.start('setTimeout(() => {}, 5000);');
   await f.started(); const from = performance.now(); f.clock.advance(1000);
   assert.equal((await running).code, -1);
   assert.ok(performance.now() - from < 3000, 'it waited for the helper');
 });
 
-test('exec keeps the answer of a command that ended before the limit and left such a process behind', groups, async t => {
-  const f = execLab(t), running = f.start('process.exit(0);'), command = await f.started();
-  while (alive(command)) await new Promise(resolve => setTimeout(resolve, 10));
+test('exec keeps the answer of a command that ended before the limit and left such a process behind', async t => {
+  const f = execLab(t), running = f.start('process.exit(0);'); await f.started();
+  while (process.getActiveResourcesInfo().includes('ProcessWrap')) await new Promise(resolve => setTimeout(resolve, 10)); // Until Node has seen the exit.
   f.clock.advance(1000);
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
@@ -235,6 +234,21 @@ test('exec ends soon after its limit although a helper writes on in every turn o
   exit(); f.clock.advance(1000);
   for (let i = 0; i < 60 && !child.stdout.destroyed; i++) { child.stdout.write('more'); await turn(); }
   assert.ok(child.stdout.destroyed, 'it waits for the helper'); await running; assert.equal(code, -1);
+});
+
+// The answer comes from a program behind the command, as with a wrapper that starts one and ends.
+for (const what of ['limit', 'abort', 'end of the worker']) test(`exec gives a good code only with all that a worker writes after the end of its command: ${what}`, async t => {
+  const f = execLab(t), { child, exit } = childLab(t), stop = new AbortController();
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000, signal: stop.signal }); exit();
+  const lines = Array.from({ length: 20 }, (_, n) => `line ${n + 1}\n`);
+  for (const [n, line] of lines.entries()) {
+    for (let i = 0; i < 10; i++) await turn(); // The pipes are empty for a while before each line.
+    if (n === 7) if (what === 'limit') f.clock.advance(1000); else if (what === 'abort') stop.abort();
+    if (!child.stdout.destroyed) child.stdout.write(line);
+  }
+  if (what === 'end of the worker') { child.stdout.end(); child.stderr.end(); child.stdout.resume(); child.stderr.resume(); }
+  const { code, stdout } = await running;
+  if (what === 'end of the worker') assert.deepEqual([code, stdout], [0, lines.join('')]); else assert.equal(code, -1);
 });
 
 test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
