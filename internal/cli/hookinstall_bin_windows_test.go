@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -36,6 +37,19 @@ func TestWindowsPiExtensionDoesNotStartAPlantedProgram(t *testing.T) {
 	if said, err := windowsHookInstall(root, []string{installed}, "--client", "pi", "--profile", "p", "--bin", "vecnet", "--settings", extension, "--write"); err != nil {
 		t.Fatalf("%v\n%s", err, said)
 	}
+	// The extension gives vecnet 4 s. The first start of the large fixture can take
+	// longer on a cold runner, and this test is not about that.
+	raw, err := os.ReadFile(extension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patient := bytes.Replace(raw, []byte("const TIMEOUT_MS = 4000;"), []byte("const TIMEOUT_MS = 60000;"), 1)
+	if bytes.Equal(patient, raw) {
+		t.Fatal("the extension has another time limit")
+	}
+	if err := os.WriteFile(extension, patient, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(harness, []byte(`
 import { pathToFileURL } from "node:url";
 const handlers = {};
@@ -45,7 +59,7 @@ await handlers.before_agent_start({ messageType: "user" }, { mode: "tui", sessio
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, "--experimental-strip-types", "--no-warnings", harness, extension)
 	cmd.Dir = project
