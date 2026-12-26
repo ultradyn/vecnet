@@ -2047,7 +2047,7 @@ def main() -> int:
     run = Path(tempfile.mkdtemp(prefix="vecnet-e2e.", dir="/tmp"))
     h = Harness(repo, run, Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp")), claude, node)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # so that the teardown runs
-    exit_code = 0
+    exit_code = 1  # also what an interrupted run reports
     try:
         h.preflight()
         h.lab_stack()
@@ -2068,11 +2068,11 @@ def main() -> int:
         h.bypass_control()
         h.stop_daemon()
         h.finalize_proof()
+        exit_code = 0
     except Exception as e:  # noqa: BLE001
         import traceback
         log(f"FAIL: {type(e).__name__}: {e}")
         traceback.print_exc()
-        exit_code = 1
     finally:
         try:
             h.stop_frame_capture()

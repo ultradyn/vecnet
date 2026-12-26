@@ -1,9 +1,12 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pwd
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -370,6 +373,31 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
         self.assertEqual(env, {'HOME': str(self.harness.home), 'PATH': f'{self.harness.bin}:/usr/bin:/bin',
                                'TERM': 'xterm-256color', 'LC_ALL': 'C.UTF-8',
                                'VECNET_LOCAL_MAINTENANCE': '0', 'DISABLE_AUTOUPDATER': '1'})
+
+
+class ReportTests(unittest.TestCase):
+    def report(self, **steps):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        run = mock.MagicMock(**steps)
+        run.finish.return_value = dict(run_dir='/run', results={})
+        out = io.StringIO()
+        with mock.patch.multiple(harness, Harness=mock.Mock(return_value=run), find_program=mock.Mock()), \
+                mock.patch.object(harness.tempfile, 'mkdtemp', return_value='/nonexistent'), \
+                mock.patch.object(sys, 'argv', ['e2e']), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = harness.main()
+            except SystemExit as e:
+                code = e.code
+        run.teardown.assert_called_once()
+        return code, json.loads(out.getvalue()[out.getvalue().index('{\n'):])['exit']
+
+    def test_only_a_run_that_reached_its_end_reports_0(self):
+        self.assertEqual(self.report(), (0, 0))
+        self.assertEqual(self.report(**{'hold_control.side_effect': harness.Fail('no')}), (1, 1))
+        self.assertEqual(self.report(**{'teardown.side_effect': harness.Fail('no')}), (2, 2))
+        code, reported = self.report(**{'hold_control.side_effect': SystemExit(143)})
+        self.assertEqual(code, 143)
+        self.assertNotEqual(reported, 0)
 
 
 class ClientTests(unittest.TestCase):
