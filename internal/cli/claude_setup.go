@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -305,11 +304,9 @@ func (a *app) claudeRootEvidence(session string) (claudeRoot, error) {
 	if start == "" {
 		return none, usageErr("claude registration cannot observe the claimed process")
 	}
-	boot := claudeBootID()
-	if boot == "" && runtime.GOOS == "linux" {
-		return none, claudeUnreadErr("boot_id", "cannot read this host's boot id")
-	} else if boot == "" {
-		return none, errClaudeUnsupported
+	boot, err := claudeBootEvidence()
+	if err != nil {
+		return none, err
 	}
 	root, err := a.claudeConfigRoot()
 	if err != nil {

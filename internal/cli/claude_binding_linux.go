@@ -32,6 +32,15 @@ func claudeBootID() string {
 	return strings.TrimSpace(string(raw))
 }
 
+// claudeBootEvidence is claudeBootID, or why there is none.
+func claudeBootEvidence() (string, error) {
+	boot := claudeBootID()
+	if boot == "" {
+		return "", claudeUnreadErr("boot_id", "cannot read this host's boot id")
+	}
+	return boot, nil
+}
+
 // claudeBootTime is when this host booted, or the zero time when unknown.
 func claudeBootTime() time.Time {
 	raw, err := os.ReadFile("/proc/stat")
@@ -75,12 +84,8 @@ func validateClaudeRoot(root claudeRoot) error {
 // claudeRootLive proves the root's process: this boot, a live pid with the
 // claimed start identity, owned by the claimed user.
 func claudeRootLive(root claudeRoot) error {
-	var boot error
-	switch claudeBootID() {
-	case "":
-		boot = claudeUnreadErr("boot_id", "cannot read this host's boot id")
-	case root.BootID:
-	default:
+	id, boot := claudeBootEvidence()
+	if boot == nil && id != root.BootID {
 		boot = usageErr("claude root boot identity is not this host's")
 	}
 	return claudeVerdict(boot, claudeProcessIs(root.PID, root.ProcessStart), claudeProcUser(root.PID, root.UID))

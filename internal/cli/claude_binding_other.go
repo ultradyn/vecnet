@@ -20,6 +20,8 @@ func claudePIDNamespace() string { return "" }
 // builder returns the same typed unsupported refusal as validateClaudeRoot.
 func claudeBootID() string { return "" }
 
+func claudeBootEvidence() (string, error) { return "", errClaudeUnsupported }
+
 // Without qualified platform evidence no heartbeat can name a live writer
 // and no singleton probe can confirm the shared host, so status fails closed.
 func claudeProcessIs(pid int, start string) error { return errClaudeUnsupported }

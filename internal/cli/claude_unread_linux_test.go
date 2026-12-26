@@ -366,6 +366,11 @@ func TestClaudeRootUnreadIsNotDead(t *testing.T) {
 			t.Errorf("%s: %v is unread %q, want %q", name, err, claudeUnreadWhat(err), c.want)
 		}
 	}
+	// Setup tries again later. It does not call the platform unsupported.
+	err := withoutDescriptors(t, func() error { _, err := claudeBootEvidence(); return err })
+	if got := claudeSetupResultFor(err); got.State != claudeEnrollmentPending || got.Reason != "cannot read this host's boot id" {
+		t.Errorf("setup without a boot id: %+v", got)
+	}
 }
 
 // TestClaudeStatusSaysWhatItCouldNotRead: status names a failed read as one, not
