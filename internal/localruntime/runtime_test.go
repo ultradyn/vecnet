@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -399,7 +400,7 @@ func TestSystemdFindsNode(t *testing.T) {
 // installed for such a Node, and the error names the way out.
 func TestNodeThatSystemdDoesNotStartIsRefused(t *testing.T) {
 	for dir, name := range map[string]string{`a "q" b`: `a quote (")`, "it's": "an apostrophe (')", `b\s`: `a backslash (\)`,
-		"a tab\there": "a control character", "del\x7fete": "a control character"} {
+		"a tab\there": "a control character", "del\x7fete": "a control character", "it's\x1b[2J": "an apostrophe (')"} {
 		for _, from := range []string{"VECNET_NODE", "PATH"} {
 			t.Run(from+" "+dir, func(t *testing.T) {
 				o, _ := fixture(t)
@@ -416,9 +417,13 @@ func TestNodeThatSystemdDoesNotStartIsRefused(t *testing.T) {
 				if e == nil {
 					t.Fatal("accepted")
 				}
-				for _, want := range []string{node, name, "set VECNET_NODE", "`vecnet repair`"} {
+				shown := node
+				if strings.ContainsAny(node, "\t\x1b\x7f") {
+					shown = strconv.Quote(node)
+				}
+				for _, want := range []string{"cannot use " + shown + ": ", name, "set VECNET_NODE", "`vecnet repair`"} {
 					if !strings.Contains(e.Error(), want) {
-						t.Errorf("error without %q: %v", want, e)
+						t.Errorf("error without %q: %q", want, e)
 					}
 				}
 				if entries, _ := os.ReadDir(o.Home); len(entries) != 0 {
@@ -620,6 +625,7 @@ func TestInstallerScriptUnitIsAdopted(t *testing.T) {
 		{"written before", before, true},
 		{"written before, Node that systemd does not start", strings.ReplaceAll(before, quoted, apostrophe), true},
 		{"Node that the script refuses now", strings.ReplaceAll(now, quoted, apostrophe), false},
+		{"Node with a control character", strings.ReplaceAll(now, quoted, "a\tb"), false},
 		{"$ doubled in the path of Node", head + "\nExecStart=" + strings.Replace(start, "node $x", "node $$x", 1), false},
 		{"$ doubled in the environment", strings.Replace(now, "a $HOME", "a $$HOME", 1), false},
 		{"$ doubled everywhere", strings.ReplaceAll(before, "$", "$$"), false},

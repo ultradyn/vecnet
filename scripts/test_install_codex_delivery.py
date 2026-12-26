@@ -50,7 +50,7 @@ class Installation(unittest.TestCase):
                 ], env={**os.environ, 'HOME': str(home)}, capture_output=True, text=True)
 
             for directory, name in (('a "q" b', 'a quote (")'), ("it's", "an apostrophe (')"), ('b\\s', 'a backslash (\\)'),
-                                    ('a tab\there', 'a control character'), ('del\x7fete', 'a control character')):
+                                    ('a tab\there', 'a control character'), ('del\x7fete', 'a control character'), ("it's\x1b[2J", "an apostrophe (')")):
                 node = Path(temporary) / directory / 'node'
                 node.parent.mkdir()
                 node.write_text(f'#!/bin/sh\nexec "{shutil.which("node")}" "$@"\n')
@@ -61,8 +61,10 @@ class Installation(unittest.TestCase):
                     with self.subTest(given=given.name, directory=directory):
                         result = install(given)
                         self.assertEqual(result.returncode, 2, result.stdout)
-                        for want in (name, repr(str(node)) if 'control' in name else str(node), 'nothing was installed', 'Pass a Node'):
+                        shown = str(node) if str(node).isprintable() else repr(str(node))
+                        for want in (name, f'program: {shown};', 'nothing was installed', 'Pass a Node'):
                             self.assertIn(want, result.stderr)
+                        self.assertTrue(result.stderr.replace('\n', '').isprintable(), repr(result.stderr))
                         self.assertEqual(list(home.iterdir()), [])
 
             link = Path(temporary) / 'b\\s' / 'link'

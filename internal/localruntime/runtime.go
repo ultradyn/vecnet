@@ -619,6 +619,9 @@ func selectNode(ctx context.Context, named string, recorded [2]string, search fu
 		if ce := ctx.Err(); ce != nil {
 			e = fmt.Errorf("its check did not finish: %w", ce)
 		}
+		if strings.ContainsFunc(node, func(r rune) bool { return !strconv.IsPrint(r) }) {
+			node = strconv.Quote(node) // it goes to a terminal
+		}
 		return fmt.Errorf("cannot use %s: %w; to use another Node, set VECNET_NODE to its executable and run `vecnet repair`", node, e)
 	}
 	node := named

@@ -59,7 +59,7 @@ def main():
     for characters, name in (('"', 'a quote (")'), ("'", "an apostrophe (')"), ('\\', 'a backslash (\\)'),
                              ([*map(chr, range(32)), '\x7f'], 'a control character')):
         if any(character in str(node) for character in characters):
-            shown = repr(str(node)) if name == 'a control character' else node
+            shown = node if str(node).isprintable() else repr(str(node))
             parser.error(f'the path of Node has {name}, and systemd starts no such program: {shown}; nothing was installed. '
                          'Pass a Node at a path without it; a link to this one does not help')
     version = subprocess.check_output([node, '--version'], text=True).strip().lstrip('v').split('.')
