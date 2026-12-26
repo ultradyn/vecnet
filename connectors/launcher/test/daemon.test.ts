@@ -1422,6 +1422,17 @@ for (const what of ['settle', 'cancel'] as const) for (const fault of ['one writ
     assert.equal(h.inspect(l => l.queued(9).length), 0);
   });
 }
+for (const what of ['interrupt', 'settle'] as const) {
+  test(`${what === 'interrupt' ? 'an interrupt' : 'a settle'} that the backend answers only behind the deadline has one final receipt`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let answer = () => {}, asked = 0;
+    backend.launch = async (...args) => { const x = await launchIt(...args), own = x[what].bind(x) as (...a: unknown[]) => Promise<never>; Object.assign(x, { [what]: async (...a: unknown[]) => { asked++; await new Promise<void>(resolve => { answer = resolve; }); return own(...a); } }); return x; };
+    const h = await harness(t, { backend }), { jobId, thread } = await launched(h), d = message(thread, REQUESTER, what); d.message.metadata = { 'launch.control': what };
+    await tick(h, h.inspect(l => l.job(jobId)!.deadlineAt) - 6 * 60_000 - h.clock.now()); await h.push('delivery', d); await until(() => asked > 0, 'the call to the backend');
+    for (let n = 0; n < 90 && h.statuses(jobId).length < 3; n++) await tick(h, 5000, 5);
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.output), [{ error: 'outcome_unknown', reason: 'deadline' }]); await until(() => finals(h, d).length > 0, 'the receipt');
+    answer(); for (let n = 0; n < 5; n++) await tick(h, 5000); assert.deepEqual(finals(h, d), ['processed undefined']); assert.equal(h.inspect(l => l.queued(9).length), 0);
+  });
+}
 for (const when of ['before the ledger works again', 'before the exit'] as const) {
   test(`a session that exited for good ends its job by itself, with its last result, also when a message came ${when}`, async t => {
     const h = await harness(t), { d, jobId, thread } = await launched(h), heal = failWrites(h, 'INSERT ON turns'), late = message(thread, REQUESTER, 'go on');

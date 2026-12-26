@@ -52,13 +52,13 @@ const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
 export const storedCancel = (ledger: Pick<Ledger, 'kv'>, jobId: string) => laneStore(ledger, jobId).get('cancel') !== undefined;
-/** For the transaction that ends a job: it answers the settles and cancels that are still open. Finishes their
+/** For the transaction that ends a job: it answers the controls and cancels that are still open. Finishes their
  * ingress rows and returns their deliveries. A second receipt would come from a write that fails behind it. */
 export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
   const store = laneStore(ledger, job.jobId), ids: string[] = [];
   for (const key of store.keys('control:')) {
     const decision = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-    if (decision.command !== 'settle' || decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
+    if (decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
     store.set(key, JSON.stringify({ ...decision, state: 'done' })); ids.push(id);
   }
   // The end does not depend on this look: the dispatcher answers a cancel that is left.
@@ -814,7 +814,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (decision.command === 'settle') await control('settle', from);
       else if (decision.command === 'interrupt' && decision.turnId && decision.turnSeq === job().turns &&
           state?.kind === 'turn_running' && state.turnId === decision.turnId) await control('interrupt', from);
-      if (decision.command === 'settle' && (ending || jobOver)) return; // The end of the job answers it.
+      if (jobOver || decision.command === 'settle' && ending) return; // The end of the job answers it.
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
     }
@@ -836,7 +836,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     store.set(key, JSON.stringify(decision));
     await control(command, from);
-    if (command === 'settle' && (ending || jobOver)) return;
+    if (jobOver || command === 'settle' && ending) return;
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }
   /** One try of what has to end the job: a stored cancel, or an end that the ledger did not take. */
