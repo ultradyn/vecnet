@@ -118,7 +118,9 @@ after 1 second, then after 2, 4, 8, 15, 30 and 60 seconds. It starts within abou
 second of a change to the config file, and the delays begin again after a wake or once
 a watch has run for a minute. The third failure in a row is logged once as
 `codex_watch_failing`, with the exit code, and `codex_watch_recovered` follows when the
-watch works again. To see why it fails, run `vecnet --net P watch --json`.
+watch works again. To see why it fails, run `vecnet --net P watch --json`. Add the
+binding's `--as PEER` if it is delegated, and set `VECNET_CONFIG` to its config file if
+it was bound with another one: otherwise you test a different watch.
 
 A hub answer that names another identity stops delivery at once. If the send guard
 sees it first, the status is `identity_unverified` and delivery resumes once the

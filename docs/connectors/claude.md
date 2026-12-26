@@ -225,6 +225,13 @@ What an admitted scope does:
   read, the watch and the ack-window read) runs with `VECNET_CONFIG` set to
   the binding's own config, never the daemon's default. A binding whose
   config path is missing or not absolute is never admitted.
+- **A watch that keeps ending** is started again after 1, 2, 4, 8, 15, 30 and
+  then every 60 seconds, while the host still reads the inbox every 10
+  seconds. The third failure in a row is logged once as
+  `claude_delivery_watch_failing`, with the exit code, and
+  `claude_delivery_watch_recovered` follows when the watch works again. To see
+  why it fails, run `vecnet --net P watch --json`, with `VECNET_CONFIG` set to
+  the binding's config file if that is not your default one.
 - **New arrivals only.** Every admission baselines at head. A scope's first
   admission, every re-admission after the canary or policy was withdrawn and
   returned (including a config-witness lapse), and the first admitted pass
