@@ -30,7 +30,7 @@ export interface LaneDeps {
 export interface SessionLane {
   readonly jobId: string;
   attach(handle: SessionHandle): void;
-  /** The backend does not give the session back with the permissions of the job. Until it does, messages are refused. */
+  /** The backend does not give the session back with the permissions of the job. Until it does, messages are refused. An end that is stored goes on. */
   refuse(reason: string): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
@@ -943,7 +943,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       });
       attempt();
     },
-    refuse: reason => serial(() => { if (!handle && !stopped && job().state !== 'ended') { refused = reason; refuseInputs(reason); } }),
+    refuse: reason => serial(async () => {
+      if (handle || stopped || job().state === 'ended') return;
+      refused = reason; refuseInputs(reason);
+      if (closing()) await endNow(); // An end that was stored has nothing to wait for.
+    }),
     handleMessage(d) {
       return serial(async () => {
         const m = d.message;

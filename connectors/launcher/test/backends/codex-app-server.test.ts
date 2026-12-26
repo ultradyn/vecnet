@@ -1167,6 +1167,30 @@ for (const how of ['settle', 'cancel'] as const) {
     const count = s.f.methods('thread/resume').length; for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); } assert.equal(s.f.methods('thread/resume').length, count); assert.equal(h.inspect(l => l.job(job.jobId)!.reattachPending), false);
   });
 }
+/** No connection to Codex can be made until the function that this returns is called. */
+function codexAway(f: Awaited<ReturnType<typeof fixture>>) {
+  for (let n = 0; n < 200; n++) f.daemon.failNext('initialize', 'drop');
+  f.daemon.disconnect(); return () => { f.daemon.clearFailures('initialize'); f.daemon.disconnect(); };
+}
+for (const how of ['settle', 'cancel'] as const) for (const turn of ['runs', 'has ended'] as const) {
+  test(`a stored ${how} ends the job behind a restart of the launcher when Codex then has the session with other permissions, and its turn ${turn}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), [first] = s.thread().turns;
+    if (turn === 'has ended') { f.daemon.complete(first.id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply'); }
+    await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent');
+    const back = codexAway(f), { d, state } = await askEnd(s, how, job); await until(() => /session (?:end not finished|cancel failed)/.test(h.log.text()), 'the first try'); await settle(20);
+    assert.equal(h.statuses(job.jobId).length, 2); h.daemon.crash(); s.thread().effective!.approvalPolicy = 'never'; back(); await s.restart();
+    for (let n = 0; n < 60 && !(s.thread().archived && h.statuses(job.jobId).length > 2); n++) { h.clock.advance(5000); await settle(5); }
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [state]); assert.deepEqual([first.status, s.thread().archived], [turn === 'runs' ? 'interrupted' : 'completed', true]);
+    await until(() => s.receipts(d!.delivery_id).length > 0 && s.receipts(job.d.delivery_id).length > 0, 'the receipts'); for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); }
+    assert.deepEqual([s.receipts(d!.delivery_id), s.receipts(job.d.delivery_id)].map(r => r.map(x => x.state)), [['processed'], [turn === 'runs' ? 'failed' : 'processed']]);
+    assert.equal(h.statuses(job.jobId).length, 3); assert.equal(s.thread().turns.length, 1);
+  });
+}
+test('a turn is stopped as soon as Codex refuses its session for a stored settle, also when Codex was away for hours', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), [turn] = s.thread().turns, back = codexAway(f); await askEnd(s, 'settle', job); await until(() => /session end not finished/.test(h.log.text()), 'the first try');
+  await s.restart(); await settle(20); for (let n = 0; n < 12; n++) { h.clock.advance(600_000); await settle(5); } assert.equal(h.statuses(job.jobId).length, 2); s.thread().effective!.approvalPolicy = 'never'; back();
+  await until(() => { if (h.statuses(job.jobId).length < 3) h.clock.advance(30_000); return h.statuses(job.jobId).length > 2; }, 'the end'); await until(() => s.thread().archived === true, 'the archive, without another look of the clock'); assert.equal(turn.status, 'interrupted');
+});
 test('a message that waits for the end of a turn fails when Codex starts again and the session has other permissions than its job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), d = message(job.thread, REQUESTER, 'next'); d.message.priority = 'wake_idle'; await h.push('delivery', d);
   await until(() => h.inspect(l => l.inputs(job.jobId, ['buffered'])).length === 1, 'the message that waits'); s.thread().effective!.approvalPolicy = 'never'; f.daemon.startAgain();

@@ -1624,6 +1624,19 @@ test('a turn that ends while a cancel from before a restart is tried again is re
   await s.emit(finished('T', 'the result')); s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
   assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
 });
+/** A lane behind a restart, without its session. The end that was `stored` before could not be finished. */
+async function storedBefore(t: TestContext, stored: 'settle' | 'cancel' | 'settle and cancel') {
+  const s = await setup(t, { kind: 'turn_running' }); s.ledger.updateJob('job_one', { sessionRef: s.handle.ref }); s.handle.settle = async () => { throw new SettleUnfinished('connection_closed'); };
+  if (stored !== 'cancel') await s.lane.settle('requested', 'settled'); if (stored !== 'settle') await s.lane.cancel('req'); await s.lane.stop();
+  const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); await tick(); assert.deepEqual(s.statuses(), []); return { ...s, next };
+}
+for (const [stored, state] of [['settle', 'succeeded'], ['cancel', 'cancelled'], ['settle and cancel', 'cancelled']] as const) {
+  test(`a stored ${stored} ends the job at once when the backend refuses the session behind a restart, and what waited has one receipt`, async t => {
+    const s = await storedBefore(t, stored); s.ledger.addInput({ deliveryId: 'dly_waits', jobId: 'job_one', messageId: 'msg_waits', sender: 'req', text: '', priority: 'wake', createdAt: 100 });
+    await s.next.refuse('other permissions'); assert.deepEqual(s.statuses().map(x => x.state), [state]); s.clock.advance(120_000); await tick();
+    assert.equal(s.statuses().length, 1); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]), [['dly_waits', 'failed']]); assert.match(s.receipts()[0].note!, /other permissions/); assert.equal(s.ended(), 1);
+  });
+}
 test('a thread that expired ends the job, although an idle settle that still wants a wrap-up turn waits for the ledger', async t => {
   const s = await setup(t, { input: { idle: { wrapup_turn: true } } }), set = s.ledger.updateJob, tx = s.ledger.tx; let bad = true;
   s.ledger.tx = fn => { if (bad) throw new Error('disk full'); return tx(fn); }; await s.lane.settle('wrapup', 'idle_wrapup'); bad = false; s.ledger.updateJob = set;
