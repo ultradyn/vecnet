@@ -287,6 +287,18 @@ class BypassTests(unittest.TestCase):
             with self.subTest(snapshot=bad):
                 self.assertFalse(harness.start_hook_missed(bad, 'peer_1'))
 
+    def test_each_missed_start_is_named_and_eight_in_a_row_end_the_run(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = harness.Harness(Path('/repo'), root, Path('/nonexistent'), Path('/claude'), Path('/node'))
+        run.cconfig.mkdir()
+        (run.cconfig / 'settings.json').write_text('{}')
+        run.start_bypass = mock.Mock(return_value=None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaisesRegex(harness.Fail, 'no start hook'):
+            run.bypass_session('unset')
+        self.assertEqual(run.start_bypass.call_count, 8)
+        self.assertEqual(re.findall(r'did not register session (\d) of unset', out.getvalue()), list('12345678'))
+
     def test_what_fits_neither_is_not_given_a_name(self):
         for change in (dict(dialog=False), dict(requests=[self.request]), dict(rows=self.rows),
                        dict(dialog=False, requests=[self.request]), dict(dialog=False, requests=[self.request], rows=self.rows * 2)):

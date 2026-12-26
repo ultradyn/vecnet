@@ -1979,7 +1979,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         while (generation := self.start_bypass(f"{inbound}-{missed}")) is None:
             missed += 1
             log(f"the start hook did not register session {missed} of {inbound}; starting another one")
-            if missed == 4:
+            if missed == 8:  # with 2.1.322 a miss is common, see docs/connectors/claude.md
                 raise Fail("no start hook registered its session")
         wait_until(lambda: any(e.get("msg") == "claude_delivery_scope_baselined" and e.get("generation") == generation
                                for e in self.daemon_events()), "the baseline of the new session", timeout=60)
