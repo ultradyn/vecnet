@@ -168,11 +168,14 @@ func hookExe(path string) bool {
 // the absolute path of an .exe, or the installation is refused. A build in a
 // worktree gets a warning, and none is taken unattended, where nobody reads it.
 func (a *app) hookBin(bin, target string, unattended bool, projects ...string) (string, error) {
-	if hookInstallOS != "windows" || filepath.IsAbs(bin) && hookExe(bin) {
-		return bin, nil // the caller has warned about it
+	if hookInstallOS != "windows" {
+		return bin, nil
+	}
+	path := strings.TrimRight(bin, ". ") // what Windows starts, and hookProgramName knows
+	if filepath.IsAbs(bin) && hookExe(bin) {
+		return path, nil // the caller has warned about it
 	}
 	if filepath.IsAbs(bin) {
-		path := strings.TrimRight(bin, ". ")
 		program := hookNPMProgram(filepath.Dir(path))
 		if name := strings.ToLower(filepath.Base(path)); name != "vecnet" && name != "vecnet.cmd" && name != "vecnet.ps1" || !hookRegularFile(program) {
 			program = path + ".exe"

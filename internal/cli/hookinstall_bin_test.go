@@ -146,7 +146,8 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"npm package by the path of its script for PowerShell", at("npm/vecnet.ps1"), nil, native},
 		{"npm package by its script for PowerShell", "vecnet.ps1", []string{at("npm")}, native},
 		{"absolute in other letters", at("anywhere/Vecnet.EXE"), nil, at("anywhere/Vecnet.EXE")},
-		{"absolute with a dot that Windows drops", at("anywhere/vecnet.exe."), nil, at("anywhere/vecnet.exe.")},
+		{"absolute with a dot that Windows drops", at("anywhere/vecnet.exe."), nil, at("anywhere/vecnet.exe")},
+		{"absolute with dots and spaces that Windows drops", at("anywhere/vecnet.exe. . "), nil, at("anywhere/vecnet.exe")},
 		{"absolute without the extension", at("tool/other"), nil, at("tool/other.exe")},
 		{"absolute vecnet without the extension", at("installed/vecnet"), nil, installed},
 
@@ -602,6 +603,35 @@ func TestWindowsSettingsNameAnAbsoluteProgram(t *testing.T) {
 					t.Fatalf("hooks call %q, want only %s", got, tc.want)
 				}
 			})
+		}
+	}
+}
+
+// Windows drops a dot or a space at the end, and the next installation has to know
+// the handlers as its own.
+func TestWindowsHooksDropWhatWindowsDrops(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	installed := filepath.Join(root, "installed", "vecnet.exe")
+	hookBinFile(t, installed)
+	for _, client := range []string{"claude", "codex"} {
+		for _, end := range []string{".", " ", ". ."} {
+			path := filepath.Join(t.TempDir(), "hooks.json")
+			args := []string{"--client", client, "--settings", path, "--write"}
+			if client == "claude" {
+				args = append(args, "--profile", "p")
+			}
+			for _, more := range [][]string{{"--bin", installed + end}, nil} {
+				if said, err := windowsHookInstall(root, []string{filepath.Dir(installed)}, append(args, more...)...); err != nil {
+					t.Fatalf("%v\n%s", err, said)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := hookPrograms(t, raw); !slices.Equal(got, []string{installed, installed, installed}) {
+					t.Errorf("%s with %q at the end, then %q: hooks call %q, want only %s", client, end, more, got, installed)
+				}
+			}
 		}
 	}
 }
