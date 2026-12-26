@@ -890,7 +890,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			asked := time.Now()
 			says := drain.ask(config)
 			if automatic {
-				return launcherDefer(root, target.Raw, says)
+				overdue, err := launcherDefer(root, target.Raw, says)
+				if overdue && a.repairNote != nil {
+					a.repairNote(fmt.Sprintf("the upgrade of launcher %s went on without knowing which sessions it ends, because the launcher had not said for %.0f hours how many it has: %s", meta.Profile, launcherUnknownLimit.Hours(), says.why))
+				}
+				return err
 			}
 			if a.launcherEnds == nil {
 				return nil

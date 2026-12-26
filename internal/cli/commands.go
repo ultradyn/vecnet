@@ -308,8 +308,9 @@ type app struct {
 	// launcherEnds is asked before an explicit repair restarts a launcher that says
 	// this. Nil agrees.
 	launcherEnds         func(profile string, says launcherSays) error
-	localProjectRoot     string // saved enrollment target during repair; never ownership
-	localEnrollmentRetry bool   // saved intent must never clear durable unbind opt-out
+	repairNote           func(string) // takes what a repair did that its report has to say
+	localProjectRoot     string       // saved enrollment target during repair; never ownership
+	localEnrollmentRetry bool         // saved intent must never clear durable unbind opt-out
 }
 
 // exit prints err and maps it to an exit code. Preferences commands use the

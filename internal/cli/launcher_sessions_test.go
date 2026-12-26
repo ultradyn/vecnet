@@ -174,6 +174,81 @@ func TestLauncherAutomaticRepairWaitsForALateSession(t *testing.T) {
 	}
 }
 
+// An upgrade does not wait for ever for a number that never comes, whatever the
+// reason, and also not when other versions come out meanwhile. A session that the
+// launcher does name is waited for.
+func TestLauncherAutomaticRepairDoesNotWaitForever(t *testing.T) {
+	status := func(f launcherFixture) string { return filepath.Join(f.paths.State, launcherStatusFile) }
+	for name, tc := range map[string]struct {
+		prepare func(*testing.T, launcherFixture)
+		waits   bool
+	}{
+		"no file": {func(t *testing.T, f launcherFixture) { os.Remove(status(f)) }, false},
+		"hangs": {func(t *testing.T, f launcherFixture) {
+			launcherTestStatus(t, f, func(s *launcherSessions) { s.WrittenAt -= time.Hour.Milliseconds(); s.Sessions = 1 })
+		}, false},
+		"damaged":         {func(t *testing.T, f launcherFixture) { os.WriteFile(status(f), []byte("{"), 0o600) }, false},
+		"readable by all": {func(t *testing.T, f launcherFixture) { os.Chmod(status(f), 0o644) }, false},
+		"takes no request": {func(t *testing.T, f launcherFixture) {
+			os.Mkdir(filepath.Join(f.paths.State, launcherDrainFile), 0o700)
+		}, false},
+		"names one session": {func(t *testing.T, f launcherFixture) { launcherTestSessions(t, f, 1) }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			var notes []string
+			a.repairNote = func(note string) { notes = append(notes, note) }
+			tc.prepare(t, f)
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || !strings.Contains(err.Error(), "tries again after about 10 minutes") {
+				t.Fatalf("not deferred: %v", err)
+			}
+			path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+			since := func(age time.Duration) {
+				var d launcherDeferred
+				if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+					t.Fatal(err)
+				}
+				if d.Since.IsZero() != tc.waits {
+					t.Fatalf("%+v", d)
+				}
+				d.At = time.Now().Add(-10 * time.Minute)
+				if !tc.waits {
+					d.Since = time.Now().Add(-age)
+				}
+				if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			since(23 * time.Hour)
+			if tc.waits {
+				launcherTestSessions(t, f, 1)
+			}
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || len(notes) != 0 {
+				t.Fatalf("23 hours: %v %v", err, notes)
+			}
+			since(25 * time.Hour)
+			localVersion = "0.3.1"
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if tc.waits {
+				if !errors.As(err, &deferred) || deferred.sessions != 1 {
+					t.Fatalf("did not wait for a session: %v", err)
+				}
+				return
+			}
+			if err != nil || done.Version != "0.3.1" || !strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+				t.Fatalf("25 hours: %+v %v", done, err)
+			}
+			if len(notes) == 0 || !strings.Contains(notes[0], "had not said for 24 hours how many it has") {
+				t.Fatalf("nothing said about it: %q", notes)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("the deferral is left: %v", err)
+			}
+		})
+	}
+}
+
 // launcherTestDeferralOver has the last deferral be ten minutes old.
 func launcherTestDeferralOver(t *testing.T, art localArtifact) {
 	t.Helper()

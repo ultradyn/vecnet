@@ -1075,6 +1075,12 @@ func (a *app) cmdLocalRepair(args []string) error {
 	defer unlock()
 	a = &worker
 	a.launcherEnds = a.launcherEndsSessions(o.has("yes"))
+	var notes []string
+	a.repairNote = func(note string) {
+		if !slices.Contains(notes, note) {
+			notes = append(notes, note)
+		}
+	}
 	automatic := o.has("background")
 	if automatic {
 		// An explicit repair, or one by a newer copy, may have run since this
@@ -1174,6 +1180,9 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if len(failures) > 0 {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
+	}
+	for _, note := range notes {
+		result.Reason = joinLocalReasons(result.Reason, note)
 	}
 	if automatic && temporary != "" && a.workForInstalledCopy() {
 		result.keepEarlier(last)

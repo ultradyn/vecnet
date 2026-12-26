@@ -28,6 +28,8 @@ const (
 	// which must not find it a few seconds too young.
 	launcherDeferredFile = "repair-deferred.json"
 	launcherDeferral     = 9 * time.Minute
+	// A launcher that never says how many sessions it has is not waited for longer.
+	launcherUnknownLimit = 24 * time.Hour
 )
 
 type launcherSessions struct {
@@ -49,13 +51,14 @@ type launcherDrain struct {
 type launcherDeferredError struct {
 	sessions int
 	why      string
+	until    time.Time // when an unknown number does not count any more
 }
 
 func (e *launcherDeferredError) Error() string {
 	if e.sessions < 0 {
-		return "pending: the running launcher does not say how many sessions a restart would end (" + e.why + "); run `vecnet repair` once they are done"
+		return "pending: the running launcher does not say how many sessions a restart would end (" + e.why + "); automatic maintenance tries again after about 10 minutes, and restarts it after " + e.until.Local().Format("2006-01-02 15:04") + " in any case; `vecnet repair` goes on now"
 	}
-	return "pending: " + launcherSessionCount(e.sessions) + ", which a restart would end; automatic maintenance tries again later, and `vecnet repair` goes on now"
+	return "pending: " + launcherSessionCount(e.sessions) + ", which a restart would end; automatic maintenance tries again after about 10 minutes, and `vecnet repair` goes on now"
 }
 func launcherSessionCount(n int) string {
 	if n == 1 {
@@ -277,34 +280,46 @@ type launcherDeferred struct {
 	Target   string    `json:"target"` // hash of the record that the upgrade makes
 	Sessions int       `json:"sessions"`
 	Why      string    `json:"why,omitempty"` // the number is not known
+	// Since is when the number was first not known, through all versions since then.
+	Since time.Time `json:"since,omitzero"`
+}
+
+func launcherReadDeferral(root *launcherRoot) (d launcherDeferred, ok bool) {
+	raw, err := launcherManagedRead(root, launcherDeferredFile)
+	return d, err == nil && launcherDecode(raw, &d) == nil && d.Schema == 1
 }
 
 func launcherStillDeferred(root *launcherRoot, target []byte) error {
-	raw, err := launcherManagedRead(root, launcherDeferredFile)
-	var d launcherDeferred
-	if err != nil || launcherDecode(raw, &d) != nil || d.Schema != 1 || d.Target != launcherHash(target) {
+	d, ok := launcherReadDeferral(root)
+	if !ok || d.Target != launcherHash(target) {
 		return nil
 	}
 	if age := time.Since(d.At); age < 0 || age >= launcherDeferral {
 		return nil
 	}
-	return &launcherDeferredError{d.Sessions, d.Why}
+	return &launcherDeferredError{d.Sessions, d.Why, d.Since.Add(launcherUnknownLimit)}
 }
 
 // launcherDefer puts an automatic upgrade off, unless the launcher says that a
-// restart ends nothing.
-func launcherDefer(root *launcherRoot, target []byte, says launcherSays) error {
+// restart ends nothing. overdue is set when it has not said anything of use for so
+// long that the upgrade goes on.
+func launcherDefer(root *launcherRoot, target []byte, says launcherSays) (overdue bool, err error) {
 	if says.sessions == 0 && says.why == "" {
-		return nil
+		return false, nil
 	}
-	d := launcherDeferred{1, time.Now().UTC(), launcherHash(target), says.sessions, says.why}
-	if says.sessions > 0 && says.age == 0 {
-		d.Why = ""
-	} else {
-		d.Sessions = -1
+	now := time.Now().UTC()
+	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions}
+	if says.sessions < 0 || says.age > 0 || says.sessions == 0 {
+		d.Sessions, d.Why, d.Since = -1, says.why, now
+		if last, ok := launcherReadDeferral(root); ok && !last.Since.IsZero() && !last.Since.After(now) {
+			d.Since = last.Since
+		}
+		if now.Sub(d.Since) >= launcherUnknownLimit {
+			return true, nil
+		}
 	}
 	if err := launcherAtomicWrite(root, launcherDeferredFile, launcherManagedJSON(d)); err != nil {
-		return err
+		return false, err
 	}
-	return &launcherDeferredError{d.Sessions, d.Why}
+	return false, &launcherDeferredError{d.Sessions, d.Why, d.Since.Add(launcherUnknownLimit)}
 }
