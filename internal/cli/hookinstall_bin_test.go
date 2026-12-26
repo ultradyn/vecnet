@@ -128,6 +128,8 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 			at("temp/x"), at("temp/npm"), at("cache/_npx/01/node_modules/.bin"), at("directory"), at("unknown shim"), at("no command"), at("script"), at("com"), at("missing"), at("installed")}, installed},
 		{"npm package", "vecnet", []string{at("npm"), at("installed")}, native},
 		{"npm package by its command", "vecnet.cmd", []string{at("npm")}, native},
+		{"npm package in other letters", "Vecnet", []string{at("npm")}, native},
+		{"npm package by its command in other letters", "VECNET.CMD", []string{at("npm")}, native},
 		{"another name", "vecnet-dev", []string{at("npm"), at("installed")}, at("installed/vecnet-dev.exe")},
 		{"quoted", "vecnet", []string{`"` + at("with space") + `"`}, at("with space/vecnet.exe")},
 		{"stray quote", "vecnet", []string{at("with space") + `"`}, at("with space/vecnet.exe")},
@@ -150,13 +152,14 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"package without its command", "vecnet", []string{at("no command")}, ""},
 		{"other files of that name", "vecnet", []string{at("script"), at("com")}, ""},
 		{"another name in the npm package", "vecnet-dev", []string{at("npm")}, ""},
+		{"another kind of program", "vecnet.com", []string{at("com"), at("installed")}, ""},
 		{"relative path", "tools/vecnet.exe", []string{at("installed")}, ""},
 		{"relative path below an entry", "installed/vecnet.exe", []string{root}, ""},
 		{"relative path of Windows", `.\vecnet.exe`, []string{at("installed")}, ""},
 		{"working directory of a drive", "C:vecnet.exe", []string{at("installed")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := hookInstallBin(tc.bin, strings.Join(tc.search, ";"))
+			got, err := windowsHookBin(root, tc.bin, tc.search...)
 			if tc.want != "" {
 				if err != nil || got != tc.want {
 					t.Fatalf("got %q %v, want %q", got, err, tc.want)
@@ -167,12 +170,128 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 			if !errors.As(err, &refused) || got != "" {
 				t.Fatalf("got %q %v, want a refusal", got, err)
 			}
-			for _, part := range []string{"absolute path", "project", `--bin C:\...\vecnet.exe`} {
+			for _, part := range []string{tc.bin, "absolute path", "project", `--bin C:\...\vecnet.exe`} {
 				if !strings.Contains(err.Error(), part) {
 					t.Errorf("%q does not say %q", err, part)
 				}
 			}
 		})
+	}
+}
+
+// windowsHookBin resolves bin for hooks in the default file, with PATH search.
+func windowsHookBin(root, bin string, search ...string) (string, error) {
+	env := map[string]string{"HOME": filepath.Join(root, "home"), "PATH": strings.Join(search, ";")}
+	a := &app{stderr: io.Discard, getenv: func(k string) string { return env[k] }}
+	return a.hookBin(bin, "", false)
+}
+
+// The refusal names what was typed, not a file name made from it.
+func TestWindowsHookRefusalNamesWhatWasTyped(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	for _, bin := range []string{"vecnet", "vecnet.com", "vecnet.bat", "VECNET.cmd", "vecnet-0.3.1"} {
+		_, err := windowsHookBin(root, bin)
+		if err == nil || !strings.Contains(err.Error(), " .exe for "+bin+" ") {
+			t.Errorf("%s: %v", bin, err)
+		}
+	}
+}
+
+// All of the project can hold a planted program, not only the directory that the
+// installer was started in.
+func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
+	root, project := windowsHookProject(t)
+	at := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
+	for _, name := range []string{"project/sub/deep/vecnet.exe", "plain/vecnet.exe", "plain/bin/vecnet.exe", "elsewhere/vecnet.exe", "elsewhere/bin/vecnet.exe",
+		"beside/vecnet.exe", "project-tools/vecnet.exe", "home/vecnet.exe", "home/bin/vecnet.exe", "profile/vecnet.exe", "profile/bin/vecnet.exe"} {
+		hookBinFile(t, at(name))
+	}
+	npmVecnet(t, at("project/npm"))
+	native := npmVecnet(t, at("home/AppData/Roaming/npm"))
+	// The second is no repository, and git goes on above it.
+	for _, name := range []string{"project/.git", "project/sub/.git", "home/.git"} {
+		if err := os.Mkdir(at(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookBinFile(t, at("linked/vecnet.exe"))
+	if err := os.WriteFile(at("linked/.git"), []byte("gitdir: "+at("project/.git/worktrees/linked")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ofProject := []string{project, at("project/tools"), at("project/sub/deep"), at("project/npm")}
+	if os.Symlink(at("project/tools"), at("link")) == nil { // Windows can refuse it.
+		hookBinFile(t, at("links/other"))
+		if err := os.Symlink(at("project/vecnet.exe"), at("links/vecnet.exe")); err != nil {
+			t.Fatal(err)
+		}
+		ofProject = append(ofProject, at("link"), at("links"))
+	}
+	t.Setenv("PATH", t.TempDir()) // Without git, which would answer that project is no repository.
+	ofBoth := append(slices.Clone(ofProject), at("elsewhere"), at("elsewhere/bin"))
+	all := []string{"pi", "claude", "codex"}
+	for _, tc := range []struct {
+		name, cwd, session, settings string // home is HOME, and profile is USERPROFILE
+		clients, skipped             []string
+	}{
+		{"at the top", "project", "", "", all, ofProject},
+		{"in a subdirectory", "project/sub", "", "", all, ofProject},
+		{"in a linked worktree", "linked", "", "", all, append(slices.Clone(ofProject), at("linked"))},
+		{"elsewhere for the project of a session", "elsewhere", "project/sub", "", []string{"claude"}, ofBoth},
+		{"elsewhere for a file of the project", "elsewhere", "", "project/.x/hooks.ts", all, ofBoth},
+		{"elsewhere for a directory without a repository", "elsewhere", "", "plain/.codex/hooks.json", []string{"claude", "codex"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"elsewhere for the extensions of a directory", "elsewhere", "", "plain/.pi/extensions/x.ts", []string{"pi"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"without a repository", "plain", "", "", all, []string{at("plain"), at("plain/bin")}},
+		// Programs are installed below the user's own directory, so it is no project.
+		{"at home", "home", "", "user.ts", all, []string{at("home")}},
+		{"at home with another HOME", "profile", "", "user.ts", all, []string{at("profile")}},
+		{"at home for the settings of the user", "home", "", "home/.codex/hooks.json", []string{"claude", "codex"}, []string{at("home")}},
+	} {
+		for _, client := range tc.clients {
+			t.Run(tc.name+" "+client, func(t *testing.T) {
+				cliFixtureChdir(t, at(tc.cwd))
+				env := map[string]string{"HOME": at("home"), "USERPROFILE": at("profile")}
+				if tc.session != "" {
+					env["CLAUDE_PROJECT_DIR"] = at(tc.session)
+				}
+				install := func(search ...string) (string, error) {
+					var said bytes.Buffer
+					env["PATH"] = strings.Join(search, ";")
+					a := &app{ctx: context.Background(), stdout: &said, stderr: &said, getenv: func(k string) string { return env[k] }}
+					args := []string{"--client", client}
+					if client != "codex" {
+						args = append(args, "--profile", "p")
+					}
+					if tc.settings != "" {
+						args = append(args, "--settings", at(tc.settings))
+					}
+					err := a.cmdHookInstall(args)
+					return said.String(), err
+				}
+				for _, dir := range tc.skipped {
+					var refused *refusedError
+					if said, err := install(dir); !errors.As(err, &refused) {
+						t.Errorf("PATH %s: got %v, want a refusal\n%.400s", dir, err, said)
+					}
+				}
+				installed := map[string]string{"beside": at("beside/vecnet.exe"), "project-tools": at("project-tools/vecnet.exe"), "home/AppData/Roaming/npm": native,
+					"home/bin": at("home/bin/vecnet.exe"), "profile/bin": at("profile/bin/vecnet.exe")}
+				for dir, want := range installed {
+					quoted, err := json.Marshal(want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					said, err := install(append(slices.Clone(tc.skipped), at(dir))...)
+					if err != nil || !strings.Contains(said, strings.Trim(string(quoted), `"`)) {
+						t.Errorf("PATH with %s at its end: %v\n%.400s", dir, err, said)
+					}
+				}
+			})
+		}
+	}
+	// What a person names is taken as it is.
+	named := at("project/vecnet.exe")
+	if got, err := windowsHookBin(root, named); err != nil || got != named {
+		t.Errorf("--bin %s became %q %v", named, got, err)
 	}
 }
 
@@ -183,7 +302,7 @@ func TestHooksKeepTheNameElsewhere(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		setHookInstallOS(t, goos)
 		for _, bin := range []string{"vecnet", "vecnet.exe", "./vecnet", "tools/vecnet", "/opt/vecnet"} {
-			if got, err := hookInstallBin(bin, filepath.Join(root, "installed")); err != nil || got != bin {
+			if got, err := windowsHookBin(root, bin, filepath.Join(root, "installed")); err != nil || got != bin {
 				t.Errorf("%s: %q became %q %v", goos, bin, got, err)
 			}
 		}
@@ -406,6 +525,47 @@ func TestWindowsRepairNamesAnAbsoluteProgram(t *testing.T) {
 		t.Errorf("a refused repair left a lock: %v", err)
 	}
 	search = filepath.Join(root, "npm")
+	if err := a.repairLocalProjects(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+		t.Fatalf("hooks call %q, want only %s", got, native)
+	}
+}
+
+// Nobody reads a warning of repair, so it leaves out a build that will disappear.
+func TestWindowsRepairSkipsAProgramInAWorktree(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	worktree, npm := filepath.Join(root, ".worktrees", "x"), filepath.Join(root, "npm")
+	hookBinFile(t, filepath.Join(worktree, "vecnet.exe"))
+	native := npmVecnet(t, npm)
+	a, project, _ := localRegistryFixture(t)
+	search, getenv := worktree, a.getenv
+	a.getenv = func(k string) string {
+		if k == "PATH" {
+			return search
+		}
+		return getenv(k)
+	}
+	path := localPolicyHook(t, a, project, "0.2.9")
+	if err := a.repairLocalProjects(); err == nil || !strings.Contains(err.Error(), "npm install -g vecnet") {
+		t.Errorf("repair with only a build in a worktree: %v", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+		t.Fatalf("a refused repair changed the hooks: %s %v", raw, err)
+	}
+	// Nor does it take a program of the project whose hooks it repairs.
+	hookBinFile(t, filepath.Join(project, "vecnet.exe"))
+	elsewhere := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cliFixtureChdir(t, elsewhere)
+	search += ";" + project + ";" + npm
 	if err := a.repairLocalProjects(); err != nil {
 		t.Fatal(err)
 	}

@@ -122,14 +122,10 @@ var hookClaudeTimeout = 10 * time.Second
 // hookInstallOS is the system that hooks are installed for; tests choose it.
 var hookInstallOS = runtime.GOOS
 
-// hookInstallBin returns the program that installed hooks and MCP servers name.
-// Windows can look for a bare name in the working directory, which is the
-// project, before PATH. So there it is an absolute path, found through search,
-// or the installation is refused.
-func hookInstallBin(bin, search string) (string, error) {
-	if hookInstallOS != "windows" || filepath.IsAbs(bin) {
-		return bin, nil
-	}
+// hookInstallBin returns the absolute path of the installed program that bin, a
+// name without a path, means on Windows. It looks in search, a PATH, for one that
+// skip does not refuse.
+func hookInstallBin(bin, search string, skip func(dir, program string) bool) (string, error) {
 	const why = "on Windows a hook names its program by an absolute path, because Windows can run one of the same name in the project instead"
 	if strings.ContainsAny(bin, `/\:`) {
 		return "", &refusedError{msg: "hook install: " + bin + " is not an absolute path: " + why + `; pass the whole path, as in --bin C:\...\vecnet.exe`}
@@ -138,30 +134,85 @@ func hookInstallBin(bin, search string) (string, error) {
 	for _, dir := range windowsPathEntries(search) {
 		dir = filepath.Clean(dir)
 		// Package managers put the project's node_modules\.bin on PATH for what they run.
-		if !filepath.IsAbs(dir) || filepath.Base(dir) == ".bin" && filepath.Base(filepath.Dir(dir)) == "node_modules" || hookSamePath(dir, ".") {
+		if !filepath.IsAbs(dir) || filepath.Base(dir) == ".bin" && filepath.Base(filepath.Dir(dir)) == "node_modules" {
 			continue
 		}
 		program := filepath.Join(dir, name+".exe")
-		if !hookRegularFile(program) && name == "vecnet" && hookRegularFile(filepath.Join(dir, "vecnet.cmd")) {
+		if !hookRegularFile(program) && strings.EqualFold(name, "vecnet") && hookRegularFile(filepath.Join(dir, "vecnet.cmd")) {
 			// npm's command is a batch file. Node cannot start it without a shell,
 			// and it runs a bare node; npm/bin/run.cjs finds the same program.
 			program = filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
 		}
-		if hookRegularFile(program) && !inTemporary(program) {
+		if hookRegularFile(program) && !inTemporary(program) && !skip(dir, program) {
 			return program, nil
 		}
 	}
-	return "", &refusedError{msg: "hook install: PATH leads to no installed " + name + ".exe: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
+	return "", &refusedError{msg: "hook install: PATH has no installed .exe for " + bin + " outside the project: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
 }
 
-// hookBin is hookInstallBin with the caller's PATH. It warns about a program that
-// only PATH led to; the caller has warned about bin itself.
-func (a *app) hookBin(bin string) (string, error) {
-	program, err := hookInstallBin(bin, a.getenv("PATH"))
-	if err == nil && program != bin && inWorktree(program) {
+// hookBin returns the program that hooks in the file target, and an MCP server,
+// name for bin; target is empty for the default file. Windows can look for a bare
+// name in the working directory, which is the project, before PATH. So there it is
+// an absolute path, or the installation is refused. A build in a worktree gets a
+// warning, and none is taken unattended, where nobody reads it.
+func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
+	if hookInstallOS != "windows" || filepath.IsAbs(bin) {
+		return bin, nil // the caller has warned about it
+	}
+	ofProject := a.hookProjectPrograms(target)
+	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
+		return ofProject(dir, program) || unattended && inWorktree(program)
+	})
+	if err == nil && inWorktree(program) {
 		a.warn("%s", worktreeBinWarning)
 	}
 	return program, err
+}
+
+// hookProjectPrograms tells the programs that can be planted: those in the project
+// of the hooks in target, and in the working directory. dir is the entry of PATH
+// that led to program.
+func (a *app) hookProjectPrograms(target string) func(dir, program string) bool {
+	cwd, _ := os.Getwd()
+	projects := []string{cwd, claudeSessionStart(a.getenv), a.localProjectRoot}
+	starts := slices.Clone(projects)
+	if target != "" {
+		dir := hookResolvePath(filepath.Dir(target))
+		starts = append(starts, dir)
+		if filepath.Base(dir) == "extensions" { // of pi
+			dir = filepath.Dir(dir)
+		}
+		if slices.Contains([]string{".claude", ".codex", ".pi"}, filepath.Base(dir)) {
+			projects = append(projects, filepath.Dir(dir))
+		}
+	}
+	for _, start := range starts {
+		if start == "" {
+			continue
+		}
+		// Every checkout above counts: a planted .git must not end the search.
+		for dir := hookResolvePath(start); ; dir = filepath.Dir(dir) {
+			git := filepath.Join(dir, ".git")
+			if _, err := os.Lstat(git); err == nil {
+				projects = append(projects, dir, hookGitFileCheckout(git, dir))
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+		}
+	}
+	projects = slices.DeleteFunc(projects, func(project string) bool { return project == "" })
+	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
+	return func(dir, program string) bool {
+		return slices.ContainsFunc(projects, func(project string) bool {
+			// npm and others install below the user's own directory. That one, or
+			// one above it, is no project, even if it is a repository.
+			if slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
+				return hookSamePath(dir, project)
+			}
+			return hookPathBelow(program, project)
+		})
+	}
 }
 
 // hookProgramName is bin without the extension that Windows would add.
@@ -386,7 +437,7 @@ func (a *app) cmdHookInstall(args []string) error {
 		}
 	}
 	if client != "codex" { // installCodexHooksExpected does it: a repair begins there.
-		if bin, err = a.hookBin(bin); err != nil {
+		if bin, err = a.hookBin(bin, o.str("settings"), false); err != nil {
 			return err
 		}
 	}
@@ -1448,7 +1499,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		return err
 	}
 	if !o.has("rollback") { // which restores a file and names no program
-		program, err := a.hookBin(bin)
+		program, err := a.hookBin(bin, target, expected != "" || a.localEnrollmentRetry)
 		if err != nil {
 			// Hooks that are left alone need no program either.
 			if check != nil {
