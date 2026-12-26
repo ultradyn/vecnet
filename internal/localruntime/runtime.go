@@ -329,6 +329,9 @@ func Ensure(ctx context.Context, o Options) (Result, error) {
 		if !filepath.IsAbs(node) || unsafeString(node) {
 			return errors.New("Node must be an absolute executable path")
 		}
+		if name := unstartable(node); name != "" {
+			return fmt.Errorf("its path has %s, and systemd starts no such program", name)
+		}
 		o.Node = node
 		return nodeCapabilities(ctx, o)
 	}
@@ -786,6 +789,17 @@ func quote(s string, argument bool) string {
 	return "\"" + s + "\""
 }
 
+// unstartable names the character for which systemd does not start the program at
+// path, however the unit escapes it, or returns "".
+func unstartable(path string) string {
+	for _, c := range [][2]string{{`"`, `a quote (")`}, {"'", "an apostrophe (')"}, {`\`, `a backslash (\)`}} {
+		if strings.Contains(path, c[0]) {
+			return c[1]
+		}
+	}
+	return ""
+}
+
 // makeUnit generates the managed unit. A release may change the text: an installed
 // unit is recognized by its recorded hash. Tests replace it to be such a release.
 var makeUnit = func(home, node, release string) []byte {
@@ -797,14 +811,15 @@ var makeUnit = func(home, node, release string) []byte {
 	return []byte(strings.Join(lines, "\n"))
 }
 
-// standaloneUnit is the unit that scripts/install-codex-delivery.py has written.
+// standaloneUnit is the unit that scripts/install-codex-delivery.py has written,
+// with doubled as it doubles $ in the script's path since that is an argument.
 // Nothing else records those, so this text stays as it is when makeUnit changes.
-func standaloneUnit(home, node, release string) string {
+func standaloneUnit(home, node, release string, doubled bool) string {
 	return strings.Join([]string{"[Unit]", "Description=vecnet isolated Codex delivery", "After=network-online.target", "[Service]", "Type=simple", "UMask=0077",
 		"Environment=" + quote("HOME="+home, false),
 		"Environment=" + quote("VECNET_BIN="+filepath.Join(release, "vecnet"), false),
 		"Environment=" + quote("PATH="+filepath.Dir(node)+":/usr/local/bin:/usr/bin:/bin", false),
-		"ExecStart=" + quote(node, false) + " --disable-warning=ExperimentalWarning --experimental-strip-types " + quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), false),
+		"ExecStart=" + quote(node, false) + " --disable-warning=ExperimentalWarning --experimental-strip-types " + quote(filepath.Join(release, "connectors/launcher/src/codex/delivery-main.ts"), doubled),
 		"Restart=on-failure", "RestartSec=5", "TimeoutStopSec=45", "[Install]", "WantedBy=default.target", ""}, "\n")
 }
 
@@ -838,7 +853,11 @@ func legacyUnit(home string, b []byte) bool {
 	release := filepath.Dir(bin)
 	base := filepath.Base(release)
 	_, e := hex.DecodeString(base)
-	return node != "" && filepath.IsAbs(node) && len(base) == 20 && e == nil && filepath.Dir(release) == root(home) && filepath.Base(bin) == "vecnet" && text == standaloneUnit(home, node, release)
+	if node == "" || !filepath.IsAbs(node) || len(base) != 20 || e != nil || filepath.Dir(release) != root(home) || filepath.Base(bin) != "vecnet" {
+		return false
+	}
+	// The script that doubles $ also refuses a Node that systemd does not start.
+	return text == standaloneUnit(home, node, release, false) || unstartable(node) == "" && text == standaloneUnit(home, node, release, true)
 }
 
 // Preview checks installation prerequisites and reports the proposed software

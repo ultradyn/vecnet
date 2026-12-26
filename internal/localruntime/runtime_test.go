@@ -365,7 +365,7 @@ func TestSystemdFindsNode(t *testing.T) {
 		t.Skip("no systemd-analyze")
 	}
 	localruntime.StageFewAssets(t)
-	const missing = "is not executable"
+	const missing, refused = "is not executable", "Executable path contains special characters"
 	verify := func(t *testing.T, unit string) string {
 		t.Helper()
 		dir := privateHome(t)
@@ -379,7 +379,7 @@ func TestSystemdFindsNode(t *testing.T) {
 	if out := verify(t, "[Service]\nExecStart=/nonexistent/node\n"); !strings.Contains(out, "/nonexistent/node "+missing) {
 		t.Skipf("systemd-analyze does not look for the program here: %s", out)
 	}
-	for _, dir := range []string{"plain", "a $NODE b", "a ${NODE} b", "a $$ b", "a %n b", "a %% b", `a "q" \ b`} {
+	for _, dir := range []string{"plain", "a $NODE b", "a ${NODE} b", "a $$ b", "a %n b", "a %% b"} {
 		t.Run(dir, func(t *testing.T) {
 			o := o
 			o.Home = privateHome(t)
@@ -388,10 +388,43 @@ func TestSystemdFindsNode(t *testing.T) {
 			if err := os.Chmod(o.Node, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if out := verify(t, string(read(t, ensure(t, o).Unit))); strings.Contains(out, missing) {
-				t.Errorf("systemd does not find %s: %s", o.Node, out)
+			if out := verify(t, string(read(t, ensure(t, o).Unit))); strings.Contains(out, missing) || strings.Contains(out, refused) {
+				t.Errorf("systemd does not start %s: %s", o.Node, out)
 			}
 		})
+	}
+}
+
+// systemd starts no program with one of these characters in its path, so nothing is
+// installed for such a Node, and the error names the way out.
+func TestNodeThatSystemdDoesNotStartIsRefused(t *testing.T) {
+	for dir, name := range map[string]string{`a "q" b`: `a quote (")`, "it's": "an apostrophe (')", `b\s`: `a backslash (\)`} {
+		for _, from := range []string{"VECNET_NODE", "PATH"} {
+			t.Run(from+" "+dir, func(t *testing.T) {
+				o, _ := fixture(t)
+				node := filepath.Join(t.TempDir(), dir, "node")
+				write(t, node, "never executed")
+				if e := os.Chmod(node, 0700); e != nil {
+					t.Fatal(e)
+				}
+				o.Node = node
+				if from == "PATH" {
+					o.Node, o.Getenv = "", func(k string) string { return map[string]string{"PATH": filepath.Dir(node)}[k] }
+				}
+				_, e := localruntime.Ensure(context.Background(), o)
+				if e == nil {
+					t.Fatal("accepted")
+				}
+				for _, want := range []string{node, name, "set VECNET_NODE", "`vecnet repair`"} {
+					if !strings.Contains(e.Error(), want) {
+						t.Errorf("error without %q: %v", want, e)
+					}
+				}
+				if entries, _ := os.ReadDir(o.Home); len(entries) != 0 {
+					t.Error("the refusal wrote to HOME")
+				}
+			})
+		}
 	}
 }
 func TestConcurrentEnsureSerializesActivation(t *testing.T) {
@@ -539,6 +572,71 @@ func TestCompatibleStandaloneInstallerUnitIsAdopted(t *testing.T) {
 	write(t, unit, standaloneUnit(o.Home))
 	if r := ensure(t, o); !r.Changed {
 		t.Fatal("legacy standalone not adopted")
+	}
+}
+
+// The unit that the installer script writes is adopted, and so is the one that it wrote
+// before it doubled $ in the path of its script. Any other text is somebody's edit. The
+// script runs here, so that a change of its unit is seen.
+func TestInstallerScriptUnitIsAdopted(t *testing.T) {
+	o, _ := fixture(t)
+	python, e := exec.LookPath("python3")
+	if e != nil {
+		t.Skip("no python3")
+	}
+	localruntime.StageFewAssets(t)
+	o.Home = filepath.Join(o.Home, `a $HOME %n "q" it's \ b`)
+	if e := os.Mkdir(o.Home, 0700); e != nil {
+		t.Fatal(e)
+	}
+	const dir = "node $x %h"
+	node := filepath.Join(t.TempDir(), dir, "node")
+	write(t, node, "#!/bin/sh\necho v22.18.0\n")
+	if e := os.Chmod(node, 0700); e != nil {
+		t.Fatal(e)
+	}
+	const script = "../../scripts/install-codex-delivery.py"
+	read(t, script) // so that go test does not answer from its cache once the script has changed
+	// The managed runtime refuses directories that a group can write to.
+	c := exec.Command("/bin/sh", "-c", `umask 022 && exec "$@"`, "sh", python, script, "--binary", o.Binary, "--node", node)
+	c.Env = []string{"HOME=" + o.Home, "PATH=/usr/bin:/bin"}
+	if out, e := c.CombinedOutput(); e != nil {
+		t.Fatalf("installer script: %v\n%s", e, out)
+	}
+	unit := filepath.Join(o.Home, ".config/systemd/user/vecnet-codex-delivery.service")
+	now := string(read(t, unit))
+	before := strings.Replace(now, "$$HOME", "$HOME", 1)
+	quoted, apostrophe := strings.ReplaceAll(dir, "%", "%%"), "it's"
+	head, start, _ := strings.Cut(now, "\nExecStart=")
+	if before == now || strings.Contains(before, "$$") || strings.Count(now, quoted) != 2 {
+		t.Fatalf("the script's unit is not what the cases below change:\n%s", now)
+	}
+	for _, tc := range []struct {
+		name, unit string
+		adopted    bool
+	}{
+		{"written now", now, true},
+		{"written before", before, true},
+		{"written before, Node that systemd does not start", strings.ReplaceAll(before, quoted, apostrophe), true},
+		{"Node that the script refuses now", strings.ReplaceAll(now, quoted, apostrophe), false},
+		{"$ doubled in the path of Node", head + "\nExecStart=" + strings.Replace(start, "node $x", "node $$x", 1), false},
+		{"$ doubled in the environment", strings.Replace(now, "a $HOME", "a $$HOME", 1), false},
+		{"$ doubled everywhere", strings.ReplaceAll(before, "$", "$$"), false},
+		{"another setting", now + "Nice=5\n", false},
+		{"another setting, written before", before + "Nice=5\n", false},
+		{"another option of Node", strings.Replace(now, " --experimental", " --inspect --experimental", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(t, unit, tc.unit)
+			_, e := localruntime.Preview(context.Background(), o)
+			if tc.adopted != (e == nil) || e != nil && !strings.Contains(e.Error(), "custom or modified") {
+				t.Errorf("adopted = %t, want %t: %v", e == nil, tc.adopted, e)
+			}
+		})
+	}
+	write(t, unit, now)
+	if r := ensure(t, o); !r.Changed || string(read(t, unit)) == now {
+		t.Errorf("the managed unit did not replace the script's: %+v", r)
 	}
 }
 func TestForeignSymlinkAndEmptyUnitsAreRefused(t *testing.T) {
