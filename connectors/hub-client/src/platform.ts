@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { lstatSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, win32 } from 'node:path';
+import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export function envValue(env: Environment, name: string, platform = process.platform): string | undefined {
@@ -89,6 +90,14 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
 export function closeAfterExit(child: ChildProcess): void {
   // After a standstill of this process the pipe is read between the timer and the immediate.
   child.once('exit', () => setTimeout(() => setImmediate(() => { child.stdout?.destroy(); child.stderr?.destroy(); }), 200).unref());
+}
+
+/** Give a command all its input and close the pipe. On Windows end() waits in a thread until the program has read
+ * everything, and neither destroy() nor unref() ends that wait: one that lives on and never reads would keep this process
+ * alive. What is in the pipe can still be read after it is closed. */
+export function endInput(stdin: Writable, text = ''): void {
+  if (process.platform !== 'win32' || !text) stdin.end(text); // Without unread input end() does not wait.
+  else stdin.write(text, () => stdin.destroy());
 }
 
 /** Kill the owned process tree, not just a cmd/npm wrapper. Unix callers that

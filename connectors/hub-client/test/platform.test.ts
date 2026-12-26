@@ -7,7 +7,7 @@ import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, endInput, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -177,6 +177,14 @@ test('the wait for held output does not keep this process alive', async () => {
   const count = () => { counts.push(process.getActiveResourcesInfo().filter(name => name === 'Timeout').length); };
   child.once('exit', count); closeAfterExit(child); child.once('exit', count); // Only what closeAfterExit() does lies between the two.
   await once(child, 'exit'); assert.equal(counts[1], counts[0]);
+});
+test('a command gets its whole input and its end, although it reads late', { timeout: 20000 }, async () => {
+  for (const size of [0, 10, 200_000]) {
+    const child = spawn(process.execPath, ['-e', "setTimeout(() => { let n = 0; process.stdin.on('data', part => { n += part.length; }).on('end', () => process.stdout.write(String(n))); }, 300);"],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = ''; child.stdout.on('data', part => { out += part; });
+    endInput(child.stdin, 'x'.repeat(size)); assert.deepEqual(await once(child, 'close'), [0, null]); assert.equal(out, String(size));
+  }
 });
 test('process termination kills an owned subprocess tree', { timeout: 10000 }, async t => {
   const dir = directory(t), heartbeat = join(dir, 'heartbeat');
