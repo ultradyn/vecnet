@@ -119,9 +119,25 @@ func TestLauncherAutomaticRepairWaitsForSessionsOnResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcherTestSessions(t, f, 1)
+	// It had not published anything yet, and nothing is published now.
+	var intent launcherRepairIntent
+	if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{f.paths.Unit: intent.OldUnit, f.paths.Manifest: intent.OldManifest}
+	for path, raw := range files {
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var deferred *launcherDeferredError
 	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
 		t.Fatalf("not deferred: %v", err)
+	}
+	for path, raw := range files {
+		if !bytes.Equal(raw, launcherTestRead(t, path)) {
+			t.Errorf("the deferral published %s", path)
+		}
 	}
 	if strings.Contains(launcherTestCommands(t, state), "restart") {
 		t.Fatal("restarted a launcher with a session")

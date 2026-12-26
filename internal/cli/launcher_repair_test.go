@@ -860,6 +860,12 @@ func TestLauncherAutomaticRepairKeepsANewerUnfinishedUpgrade(t *testing.T) {
 	pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
 	unit, intent := launcherTestRead(t, f.paths.Unit), launcherTestRead(t, pending)
 	localVersion = "0.2.8"
+	// The program that installed the launcher and the older copy are the same one.
+	localDigest.Lock()
+	previous := localDigest.localDigestState
+	localDigest.known, localDigest.sum = true, launcherTestMetaAt(t, art.Path).BinarySHA256
+	localDigest.Unlock()
+	t.Cleanup(func() { localDigest.Lock(); localDigest.localDigestState = previous; localDigest.Unlock() })
 	if _, err := a.repairLauncherArtifactFor(project, art, true); err != errLauncherKept {
 		t.Fatalf("automatic repair by an older release: %v", err)
 	}

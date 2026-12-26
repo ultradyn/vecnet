@@ -240,6 +240,38 @@ func TestLauncherPrivateGroup(t *testing.T) {
 	}
 }
 
+// With an access list the group bits stand for everyone whom the list names.
+func TestLauncherPrivateDirRefusesAnAccessList(t *testing.T) {
+	dir := t.TempDir()
+	launcherTestChmod(t, dir, 0o775)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me, group := os.Geteuid(), int(info.Sys().(*syscall.Stat_t).Gid)
+	launcherTestGroups(t, fmt.Sprintf("ada:x:%d:%d::/home/ada:/bin/sh\n", me, group), fmt.Sprintf("ada:x:%d:\n", group))
+	if !launcherPrivateDir(dir, info) {
+		t.Fatal("refused a directory of the user's own group")
+	}
+	list := binary.LittleEndian.AppendUint32(nil, 2) // the version
+	for _, entry := range [][3]uint32{{1, 7, ^uint32(0)}, {2, 7, 12345}, {4, 7, ^uint32(0)}, {16, 7, ^uint32(0)}, {32, 5, ^uint32(0)}} {
+		list = binary.LittleEndian.AppendUint16(list, uint16(entry[0])) // owner, a user, group, mask, others
+		list = binary.LittleEndian.AppendUint16(list, uint16(entry[1]))
+		list = binary.LittleEndian.AppendUint32(list, entry[2])
+	}
+	if err := unix.Lsetxattr(dir, "system.posix_acl_access", list, 0); errors.Is(err, unix.ENOTSUP) {
+		t.Skip("this file system has no access lists")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if info, err = os.Lstat(dir); err != nil || info.Mode().Perm() != 0o775 {
+		t.Fatalf("%v %v", info, err)
+	}
+	if launcherPrivateDir(dir, info) {
+		t.Fatal("accepted a directory that another user may write to")
+	}
+}
+
 // A version manager makes the directories of Node group-writable under umask 002.
 // That is safe only while nobody else is in the group.
 func TestLauncherNodeInAGroupWritableDirectory(t *testing.T) {
