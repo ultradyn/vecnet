@@ -338,7 +338,7 @@ func TestLauncherUpgradeRemovesOldPrivateCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	// It waits for input that never comes.
-	child := exec.Command("/bin/sh", "-c", "read line", filepath.Join(f.paths.Data, "snapshots", digest("7"), "connectors/launcher/src/main.ts"))
+	child := exec.Command("/bin/sh", "-c", "read line", filepath.Join(f.paths.Data, "snapshots", digest("7"), "connectors/launcher/src/main.ts"), "run")
 	child.Env = []string{"VECNET_BIN=" + running}
 	if _, err := child.StdinPipe(); err != nil {
 		t.Fatal(err)
@@ -447,6 +447,55 @@ func TestLauncherRepairAcceptsASlowRestart(t *testing.T) {
 	}
 	if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 {
 		t.Fatalf("%d restarts", n)
+	}
+}
+
+// The environment of a process can hold secrets. Only that of a launcher of the same
+// data directory is read, whatever else the user runs.
+func TestLauncherReadsNoOtherEnvironment(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	entry := func(data string) string {
+		return filepath.Join(data, "snapshots", strings.Repeat("7", 64), "connectors/launcher/src/main.ts")
+	}
+	start := func(args ...string) int {
+		t.Helper()
+		child := exec.Command("/bin/sh", append([]string{"-c", "read line", "node"}, args...)...)
+		child.Env = []string{"HOME=/"}
+		if _, err := child.StdinPipe(); err != nil {
+			t.Fatal(err)
+		}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+		return child.Process.Pid
+	}
+	launcher := start(entry(data), "run", "--config", "/c")
+	others := map[int]string{
+		start(): "no launcher", start(entry(data)): "an editor of its files", start(entry(data), "check"): "another command",
+		start(entry(data+"2"), "run"): "another data directory", start("--config="+entry(data), "run"): "a path within an argument",
+	}
+	previous := launcherEnvironment
+	t.Cleanup(func() { launcherEnvironment = previous })
+	var read []int
+	launcherEnvironment = func(pid int) ([]byte, error) { read = append(read, pid); return nil, nil }
+	if !launcherProcessTexts(t.Context(), data, func([]byte) {}) {
+		t.Fatal("not all processes were seen")
+	}
+	if !slices.Equal(read, []int{launcher}) {
+		for _, pid := range read {
+			t.Errorf("read the environment of %d: %s", pid, others[pid])
+		}
+		t.Fatalf("read %v, want only %d", read, launcher)
+	}
+	read = nil
+	meta := launcherManaged{ConfigPath: "/c", Runtime: launcherInstall{Entry: entry(data)}}
+	for pid := range others {
+		launcherRuns(pid, meta)
+	}
+	launcherRuns(os.Getpid(), meta)
+	if len(read) != 0 {
+		t.Fatalf("read %v", read)
 	}
 }
 

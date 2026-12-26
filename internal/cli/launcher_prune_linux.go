@@ -120,6 +120,25 @@ func launcherPruneBinaries(ctx context.Context, meta launcherManaged) {
 	}
 }
 
+// launcherEnvironment reads the environment of a launcher process. It holds secrets
+// of whoever started a process, so no other one is ever read.
+var launcherEnvironment = func(pid int) ([]byte, error) {
+	return os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+}
+
+// launcherOfData reports whether this command line runs a launcher from a snapshot
+// in data.
+func launcherOfData(command []byte, data string) bool {
+	args := bytes.Split(command, []byte{0})
+	for i, arg := range args[:len(args)-1] {
+		name, ok := strings.CutPrefix(string(arg), filepath.Join(data, "snapshots")+string(filepath.Separator))
+		if digest, rest, _ := strings.Cut(name, string(filepath.Separator)); ok && len(digest) == 64 && launcherCopyName.MatchString(digest) && rest == "connectors/launcher/src/main.ts" && string(args[i+1]) == "run" {
+			return true
+		}
+	}
+	return false
+}
+
 // launcherProcessTexts passes on the program and command line of each process of
 // this user. A running launcher names the copy that it started with only in its
 // environment, so that is read too, for the launchers of data and nothing else.
@@ -148,8 +167,8 @@ func launcherProcessTexts(ctx context.Context, data string, note func([]byte)) b
 			continue
 		}
 		note(command)
-		if bytes.Contains(command, []byte("\x00"+filepath.Join(data, "snapshots")+string(filepath.Separator))) {
-			environment, err := os.ReadFile(filepath.Join(dir, "environ"))
+		if launcherOfData(command, data) {
+			environment, err := launcherEnvironment(pid)
 			if err != nil {
 				return false
 			}
@@ -163,11 +182,10 @@ func launcherProcessTexts(ctx context.Context, data string, note func([]byte)) b
 // and the program of meta. Only then is its environment read, which alone names
 // the program.
 func launcherRuns(pid int, meta launcherManaged) bool {
-	dir := filepath.Join("/proc", strconv.Itoa(pid))
-	command, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	command, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err != nil || !bytes.Contains(command, []byte("\x00"+strings.Join([]string{meta.Runtime.Entry, "run", "--config", meta.ConfigPath}, "\x00")+"\x00")) {
 		return false
 	}
-	environment, err := os.ReadFile(filepath.Join(dir, "environ"))
+	environment, err := launcherEnvironment(pid)
 	return err == nil && bytes.Contains(append([]byte{0}, environment...), []byte("\x00VECNET_BIN="+meta.Runtime.VecnetBin+"\x00"))
 }
