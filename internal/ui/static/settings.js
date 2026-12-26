@@ -569,7 +569,9 @@ function paintDialog(store, dialog, ui) {
     })));
   // No method=dialog: Enter in the typed field must not close the dialog
   // behind the store's back. Only Cancel/Escape/confirm change state.
-  dialog.replaceChildren(h('form', { class: 'st-cf-in', onsubmit: e => e.preventDefault() },
+  // Only the form goes: a toast may be showing in the dialog.
+  dialog.querySelector('.st-cf-in')?.remove();
+  dialog.append(h('form', { class: 'st-cf-in', onsubmit: e => e.preventDefault() },
     h('div', { class: 'st-cf-ic', 'aria-hidden': 'true', text: '!' }),
     h('h2', { id: 'st-cf-title', text: title }),
     changes,
@@ -597,9 +599,9 @@ export function mount(root, ctx) {
   const ui = { cancel: null, sig: '', said: 0, seenSaved: null, flash: null, backFk: '', noteSig: null, parked: '', closing: false };
   const focusFor = { key: '' };
   root.classList.add('st-col');
-  root.replaceChildren(page, live);
+  root.replaceChildren(page);
   page.append(notesEl);
-  document.body.append(dialog);
+  document.body.append(dialog, live);
   const usable = k => { const n = k ? page.querySelector(`[data-fk="${CSS.escape(k)}"]`) : null; return n && !n.disabled ? n : null; };
   // fallbackFor: where focus goes when the focused control is gone or
   // disabled after a render (drawer closed, link reverted, Apply done).
@@ -695,6 +697,7 @@ export function mount(root, ctx) {
     if (!dialog.open) {
       const a = document.activeElement;
       ui.backFk = (a && page.contains(a) ? a.getAttribute('data-fk') : '') || ui.parked || '';
+      document.body.append(dialog); // behind any dialog that is open: a toast goes into the last one
       dialog.showModal();
       if (ui.cancel) ui.cancel.focus();
     }
@@ -731,6 +734,7 @@ export function mount(root, ctx) {
     if (ctx.setLeaveGuard) ctx.setLeaveGuard(null);
     if (dialog.open) dialog.close();
     dialog.remove();
+    live.remove();
     root.classList.remove('st-col', 'st-wide');
     delete document.body.dataset.stView;
     const count = document.getElementById('settings-count');

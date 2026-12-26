@@ -19,8 +19,8 @@ import { createIdleClock } from './idle.ts';
 import type { IdleInput } from './idle.ts';
 import { createIngress } from './ingress.ts';
 import { createJobReporter } from './jobs.ts';
-import { startLaunch } from './launch.ts';
-import type { LaunchDeps } from './launch.ts';
+import { clearPending, markPending, RETRY_EVERY_MS, settleUnattached, startLaunch, unattachedOver } from './launch.ts';
+import type { LaunchDeps, ReattachPass } from './launch.ts';
 import { openLedger } from './ledger.ts';
 import type { JobRow } from './ledger.ts';
 import { createOutbox } from './outbox.ts';
@@ -68,7 +68,6 @@ export function cursorPurgedHook(kv: { set(k: string, v: string): void }, log: L
   };
 }
 
-const RETRY_EVERY_MS = 30_000;
 const HOURLY_MS = 3_600_000;
 const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
@@ -248,12 +247,14 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const home = (userHome(o.env ?? process.env) ?? homedir());
     const bridge = createParentBridge({ ledger, outbox, clock, log, cfg, self, home, dir, route: (p, job, requested) => routeApproval(p, job, dir, cfg, home, requested) });
 
+    const controller = new AbortController(); // Ends the loops of step 10 and the uploads of the lanes.
+    const signal = controller.signal;
     const lanes = new Map<string, SessionLane>();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
     const background = new Set<Promise<unknown>>();
-    function detach<T>(p: Promise<T>, what: string): void {
-      const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`); });
+    function detach<T>(p: Promise<T>, what: string, jobId?: string): void {
+      const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`, jobId ? { jobId } : undefined); });
       background.add(tracked);
       void tracked.finally(() => background.delete(tracked));
     }
@@ -329,7 +330,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId);
       idle.untrack(jobId);
       try { bridge.abandonAll(jobId, 'session_ended'); } catch { log.warn('parent rows not abandoned', { jobId }); }
-      if (lane) detach(lane.stop(), 'session lane stop');
+      if (lane) detach(lane.stop(), 'session lane stop', jobId);
       changed();
     }
     function laneFor(jobId: string): SessionLane | undefined {
@@ -338,22 +339,27 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
-        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver,
+        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
         onActivity: id => idle.touch(id), onEnded: ended,
       });
       lanes.set(jobId, lane);
       return lane;
     }
-    function attach(jobId: string, handle: SessionHandle) {
+    function attach(jobId: string, handle: SessionHandle, resumed = false) {
       const lane = laneFor(jobId);
+      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle', jobId);
       if (!lane || attached.has(jobId)) return;
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
-      idle.track(jobId);
+      // A turn that ended while nobody listened is read first. The idle clock
+      // could settle the session at once, and its reply would be lost.
+      const left = ledger.job(jobId)!.deadlineAt - clock.now();
+      if (resumed && left > RETRY_EVERY_MS) clock.timer(Math.min(RETRY_EVERY_MS, left - RETRY_EVERY_MS), () => idle.track(jobId));
+      else idle.track(jobId);
       changed();
     }
     function outcome(r: ReattachOutcome) {
-      if (r.outcome === 'live' || r.outcome === 'parked' || r.outcome === 'adopted') attach(r.job.jobId, r.handle);
+      if (r.outcome === 'live' || r.outcome === 'parked' || r.outcome === 'adopted') attach(r.job.jobId, r.handle, true);
       else if (r.outcome === 'launch_started' && r.result.ok) attach(r.job.jobId, r.result.handle);
       const job = ledger.job(r.job.jobId);
       if (job?.state === 'ended' && lanes.has(job.jobId)) ended(job.jobId);
@@ -378,6 +384,29 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else if (ledger.job(jobId)?.state === 'ended') ended(jobId);
     }
 
+    // The idle clock enforces the deadline of attached sessions only. A job that
+    // is still waiting for its reattach ends here, while the hub still takes a
+    // post into its thread. It stays marked, so that retryPending settles the
+    // session if the backend ever finds it again.
+    let pass: ReattachPass = { began: clock.now(), running: false };
+    function endUnattached(): void {
+      for (const job of ledger.openJobs()) {
+        if (!unattachedOver(job, launchDeps, pass)) continue;
+        log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
+        jobs.report(job.jobId, 'failed', { error: 'outcome_unknown', reason: 'deadline' });
+        outbox.kick();
+        ended(job.jobId);
+      }
+      // A backend that never resumes (ACP) cannot find the session again after a restart.
+      for (const jobId of ledger.kv('reattach').keys()) {
+        const job = ledger.job(jobId), caps = job && info.get(job.backend)?.caps;
+        if (job?.state !== 'ended' || !job.reattachPending || !caps || caps === noCaps || caps.resume !== 'none' ||
+            clock.now() - (job.endedAt ?? 0) < SWEEP_GRACE_MS) continue;
+        clearPending(jobId, launchDeps);
+        log.warn('ended session given up', { jobId, backend: job.backend });
+      }
+    }
+
     // 7. Outbox rejections: an expired job thread ends its session.
     outbox.onRejected((row, err) => {
       if (dead || row.kind !== 'send' || err.status !== 422 || err.code !== 'expired') return;
@@ -385,7 +414,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = threadId ? ledger.jobByThread(threadId) : undefined;
       if (!job || job.state === 'ended') return;
       const lane = laneFor(job.jobId);
-      if (lane) detach(lane.settle('wrapup', 'expired'), 'expired settle');
+      if (lane) detach(lane.settle('wrapup', 'expired'), 'expired settle', job.jobId);
     });
 
     // 8. Retired requesters (F5 backstop): interrupt, note, cancel after a grace.
@@ -399,7 +428,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         if (!job || job.state === 'ended') return;
         if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }
         const lane = laneFor(jobId);
-        if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle');
+        if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
       }));
     }
     function retire(peer: string) {
@@ -414,7 +443,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
             priority: 'wake_idle', content: { text: 'The requester was retired. The session is interrupted and will be cancelled in 10 minutes.' } }, job.jobId);
         });
         const lane = laneFor(job.jobId);
-        if (lane) detach(lane.control('interrupt', self), 'retired requester interrupt');
+        if (lane) detach(lane.control('interrupt', self), 'retired requester interrupt', job.jobId);
         armRetire(job.jobId, at);
       }
     }
@@ -425,9 +454,14 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // reattach is never mistaken for one of them.
     for (const job of ledger.openJobs()) {
       try { bridge.abandonAll(job.jobId, 'restart'); } catch { log.warn('parent rows not abandoned', { jobId: job.jobId }); }
-      laneFor(job.jobId);
+      // An earlier version could reopen a finished job, which then held its
+      // slot for good. Its session may still run: retryPending settles it.
+      if (job.terminal !== null) ledger.tx(() => { markPending(job.jobId, launchDeps); ledger.updateJob(job.jobId, { state: 'ended' }); });
+      else laneFor(job.jobId);
     }
+    pass.began = clock.now();
     for (const r of await reattachAll(launchDeps)) outcome(r);
+    endUnattached();
     for (const key of daemonKv.keys('retire:')) armRetire(key.slice('retire:'.length), Number(daemonKv.get(key)));
     // A requester retired while the daemon was down never leaves a later
     // snapshot: compare the open jobs with the directory loaded at startup.
@@ -442,11 +476,23 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     dir.onRefreshed?.(checkRetired);
 
     // 10. Outbox, idle clock (tracked on attach), presence, stream, dispatcher.
-    const controller = new AbortController();
-    const signal = controller.signal;
     const loops = new Set<Promise<unknown>>();
-    const outboxLoop = outbox.run(signal).catch(() => { if (!dead) log.error('outbox stopped'); });
-    loops.add(outboxLoop);
+    // It ends by itself only when the ledger fails, and logs that. The row it was
+    // at stays pending and may be at the hub already, which knows its key for a
+    // day: so nothing is sent again before the ledger takes a write.
+    async function sendOutbox(): Promise<void> {
+      for (let failed = false; !signal.aborted;) {
+        try {
+          if (failed) daemonKv.set('outbox.retried', String(clock.now()));
+          await outbox.run(signal);
+        } catch {
+          if (dead || signal.aborted) return;
+          failed = true;
+          await clock.sleep(RETRY_EVERY_MS, signal).catch(() => {});
+        }
+      }
+    }
+    loops.add(sendOutbox());
     const modes = (): PermissionMode[] => {
       const offered = new Set([...info.values()].flatMap(i => i.caps.permissionModes));
       const allowed = new Set(Object.values(cfg.policies).flatMap(p => p.permission_modes ?? []));
@@ -473,7 +519,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
       backends: () => info, lane: laneFor, changed,
-      accepted: jobId => detach(startJob(jobId), 'launch'),
+      accepted: jobId => detach(startJob(jobId), 'launch', jobId),
     });
     const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
@@ -498,17 +544,19 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     dispatcher.kick();
 
     // 11. Timers.
-    let retrying = false;
     const every = (ms: number, fn: () => Promise<void> | void) => {
       const tick = () => { clock.timer(ms, () => { void (async () => { try { await fn(); } catch { if (!dead) log.warn('periodic task failed'); } tick(); })(); }); };
       tick();
     };
     every(RETRY_EVERY_MS, async () => {
-      if (retrying || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
-      retrying = true;
-      try { for (const r of await retryPending(launchDeps)) { if (!dead) outcome(r); } }
-      finally { retrying = false; }
+      if (pass.running || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
+      pass = { began: clock.now(), running: true };
+      // A job is ended only after this pass, so that its backend is asked first.
+      try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }); }
+      finally { pass.running = false; if (!dead) endUnattached(); }
     });
+    // A reattach that hangs must not hold up a deadline.
+    every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
     every(HOURLY_MS, async () => {
       try { await dir.refresh(); } catch { /* logged by the directory */ }
       const report = await sweep({ ...launchDeps, graceMs: SWEEP_GRACE_MS, retentionMs: cfg.limits.workspace_retention_ms, firstSeen: ledger.kv('sweep:first-seen') });

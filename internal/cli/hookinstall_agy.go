@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
-
-	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // The Antigravity (agy) installer. agy reads workspace hooks from
@@ -253,51 +250,38 @@ func (a *app) installAgyHooks(path, mcpPath, root string, unknown error, bin, pr
 // reported and left alone. Symlinked explicit targets are written through,
 // never replaced.
 func (a *app) updateAgyJSON(path string, merge func([]byte) ([]byte, bool, error), wrote string, o opts) error {
-	target, err := platform.Canonical(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		// Do not replace a dangling symlink with an ordinary file.
-		if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return err
-		}
-		target = path
-	}
-	mode := os.FileMode(0644)
-	if runtime.GOOS == "windows" {
-		mode = 0666
-	}
-	existing, err := platform.ReadFile(target)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err == nil {
-		info, err := os.Stat(target)
+	if !o.has("write") {
+		target, err := hookTarget(path)
 		if err != nil {
 			return err
 		}
-		mode = info.Mode().Perm()
-	}
-	merged, changed, err := merge(existing)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
-		return nil
-	}
-	if !o.has("write") {
+		existing, _, err := readHookSettings(target)
+		if err != nil {
+			return err
+		}
+		merged, changed, err := merge(existing)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+			return nil
+		}
 		if err := printHookDiff(a.stdout, path, existing, merged); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.stderr, "would update %s; rerun with --write\n", path)
 		return nil
 	}
-	if err := writeHookSettings(target, merged, mode, unchangedSettings(target, path, existing)); err != nil {
+	changed, err := a.updateHookSettings(path, merge)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.stderr, "wrote %s %s\n", path, wrote)
+	if !changed {
+		fmt.Fprintf(a.stderr, "unchanged %s\n", path)
+	} else {
+		fmt.Fprintf(a.stderr, "wrote %s %s\n", path, wrote)
+	}
 	return nil
 }
 

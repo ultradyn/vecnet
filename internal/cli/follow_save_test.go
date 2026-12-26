@@ -31,6 +31,7 @@ type movingHubs struct {
 	served   atomic.Int32     // requests other than for the identity at the second hub
 	verify   func(first bool) // runs when a client asks a hub for its identity
 	gone     func()           // runs before the first hub answers 410
+	answered func()           // runs after another answer of the first hub
 	path     string
 	env      func(string) string
 }
@@ -38,10 +39,10 @@ type movingHubs struct {
 func newMovingHubs(t *testing.T) *movingHubs {
 	t.Helper()
 	key := testIdentityKey(t, "1")
-	h := &movingHubs{verify: func(bool) {}, gone: func() {}}
+	h := &movingHubs{verify: func(bool) {}, gone: func() {}, answered: func() {}}
 	serve := func(first bool) string {
 		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv = ownPathServer(t, "/hub", func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/v1/hub/identity":
 				h.verify(first)
@@ -62,12 +63,14 @@ func newMovingHubs(t *testing.T) *movingHubs {
 					h.streams.Add(1)
 				}
 			default:
-				if !first {
+				if first {
+					defer h.answered()
+				} else {
 					h.served.Add(1)
 				}
-				fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_A","peers":[{"peer_id":"peer_A","kind":"launcher"}],"events":[],"notices":[]}`)
+				fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_A","peers":[{"peer_id":"peer_A","kind":"launcher"}],"events":[],"next_cursor":"e1.0","notices":[]}`)
 			}
-		}))
+		})
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
@@ -703,6 +706,16 @@ func TestFollowRulesHoldForEveryCommand(t *testing.T) {
 					t.Fatalf("exit %d, %d requests at the new hub: %s", code, h.served.Load(), errs)
 				}
 			})
+			// These two ask the hub twice.
+			if name == "codex bind" || name == "codex setup" {
+				t.Run("moved after the first answer", func(t *testing.T) {
+					h := newMovingHubs(t)
+					h.answered = func() { h.moved.Store(true) }
+					if code, _, errs := pinRun(h.env, args...); code != 0 || h.hub(t) != h.to || h.served.Load() == 0 {
+						t.Fatalf("exit %d, %d requests at the new hub, profile on %s: %s", code, h.served.Load(), h.hub(t), errs)
+					}
+				})
+			}
 			// The command reads the config anew when it runs again, after every check.
 			t.Run("credential replaced before the rerun", func(t *testing.T) {
 				h := newMovingHubs(t)

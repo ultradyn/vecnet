@@ -113,8 +113,13 @@ try {
     assert(label(CHECK)[1] === 'check, wakes if idle' && label(CHECK)[2] === 'wake_idle', 'check is not marked wake_idle: ' + label(CHECK));
     assert(label(PLUS)[1] === '+1, no wake' && label(PLUS)[2] === 'hold', '+1 is not marked hold: ' + label(PLUS));
     assert(label(EYES)[1] === 'eyes, remove yours', 'the own 👀 is not marked as yours: ' + label(EYES));
-    const pb = await picker.boundingBox(), bb = await btn.boundingBox();
-    assert(Math.abs(pb.x - bb.x) < 2 && (pb.y >= bb.y + bb.height || pb.y + pb.height <= bb.y), 'the picker is not beside the button: ' + JSON.stringify({ pb, bb }));
+    // Both in one step: each redraw of the thread puts a new button in, and one
+    // that is gone by the time it is measured has no box.
+    const { pb, bb } = await page.evaluate(id => {
+      const box = el => { const { x, y, width, height } = el.getBoundingClientRect(); return { x, y, width, height }; };
+      return { pb: box(document.querySelector('.rx-pick')), bb: box(document.getElementById('rx-btn-' + id)) };
+    }, target);
+    assert(bb.width > 0 && Math.abs(pb.x - bb.x) < 2 && (pb.y >= bb.y + bb.height || pb.y + pb.height <= bb.y), 'the picker is not beside the button: ' + JSON.stringify({ pb, bb }));
 
     // A peer reacts while the picker is open: the thread rebuilds, the picker
     // stays open with focus kept, and the new chip appears.
@@ -215,6 +220,24 @@ try {
     await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.getElementById('toast')).transform).m42 === 0);
     await shot('rx08-thread-error');
     await page.unroute('**/v1/reactions');
+
+    // On a narrow screen the open picker shows over the fixed Details button,
+    // also in the light theme, whose filters make layers of their own.
+    await page.setViewportSize({ width: 390, height: 800 });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(name => { document.documentElement.dataset.theme = name; }, theme);
+      const top = await page.evaluate(id => {
+        const btn = document.getElementById('rx-btn-' + id), tog = document.querySelector('.aside-toggle').getBoundingClientRect();
+        if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
+        const pick = document.querySelector('.rx-pick');
+        document.getElementById('app').style.minHeight = '300vh';
+        scrollBy(0, pick.getBoundingClientRect().top - tog.top - tog.height / 2);
+        const r = pick.getBoundingClientRect();
+        return { over: pick.contains(document.elementFromPoint(tog.left + tog.width / 2, tog.bottom - 4)), meet: r.top < tog.bottom - 4 && r.bottom > tog.bottom && r.right > tog.left + tog.width / 2, pick: [r.top, r.right, r.bottom], tog: [tog.top, tog.right, tog.bottom] };
+      }, target);
+      assert(top.meet && top.over, `${theme}: the picker is not over the Details button: ` + JSON.stringify(top));
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   });
   console.log('ok - rx-thread: chips, react button, picker under churn, override, remove, focus, rate-limit toast');
 } finally {

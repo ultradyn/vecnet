@@ -102,7 +102,7 @@ func runtimeInterposeSQL(t *testing.T, env *testhub.Env, hooks runtimeSQLHooks) 
 	// goes without the writers' turns: a commit hook stands for the moment after a
 	// write, and other writes run in it, but the turn is given back only later.
 	*env.Hub.DB = store.DB{DB: wrapped}
-	t.Cleanup(func() { wrapped.Close(); *env.Hub.DB = original })
+	t.Cleanup(func() { wrapped.Close(); env.Hub.DB.DB, env.Hub.DB.Writer = original.DB, original.Writer })
 }
 
 // Return only once the patch is durable but Current is still the old revision.

@@ -54,6 +54,10 @@ func newBindFixture(t *testing.T) *bindFixture {
 			_ = json.NewEncoder(w).Encode(map[string]string{"kind": "peer", "peer_id": peer})
 			return
 		}
+		if r.URL.Path == "/v1/events" && r.URL.Query().Get("after") == "head" {
+			hookPage(w, nil, "e1.0")
+			return
+		}
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(f.server.Close)
@@ -445,6 +449,8 @@ func TestCodexBindTOFU(t *testing.T) {
 						t.Errorf("identity lookup preceded TOFU bookkeeping: records=%+v err=%v", records, err)
 					}
 					_ = json.NewEncoder(w).Encode(map[string]string{"kind": "peer", "peer_id": "peer_A"})
+				case "/v1/events":
+					hookPage(w, nil, "e1.0")
 				default:
 					http.NotFound(w, r)
 				}
@@ -505,6 +511,8 @@ func TestCodexBindFollowsSignedMove(t *testing.T) {
 						t.Error("retry did not authenticate after destination verification")
 					}
 					_ = json.NewEncoder(w).Encode(map[string]string{"kind": "peer", "peer_id": "peer_A"})
+				case "/v1/events":
+					hookPage(w, nil, "e1.0")
 				default:
 					http.NotFound(w, r)
 				}
@@ -647,6 +655,10 @@ func TestCodexBindCallerKinds(t *testing.T) {
 					} else {
 						_, _ = fmt.Fprint(w, tc.body)
 					}
+					return
+				}
+				if r.URL.Path == "/v1/events" {
+					hookPage(w, nil, "e1.0")
 					return
 				}
 				http.NotFound(w, r)

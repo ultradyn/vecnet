@@ -41,6 +41,8 @@ export interface EngineDeps {
 export interface Engine {
   start(): void; stop(): Promise<void>; state(): 'connecting' | 'ready' | 'unreachable' | 'refused_version';
   liveness(): Liveness; runtimeStatus(): RuntimeSnapshot; subscribed(): boolean; setOverLimit(over: boolean): void;
+  /** Deliveries that Codex took from an earlier binding of this thread and that have no recorded receipt. */
+  setAside(): string[];
 }
 /** The Go CLI's `configPath`: VECNET_CONFIG, else XDG_CONFIG_HOME, else HOME. It holds the profiles' credentials. */
 export function vecnetConfigPath(env: Record<string, string | undefined>): string | undefined {
@@ -51,8 +53,14 @@ export function vecnetConfigPath(env: Record<string, string | undefined>): strin
 type RecordValue = Record<string, any>;
 type Batch = { stub: string; entries: { key: string; value: string }[]; deliveries: string[]; more: boolean };
 /** The newest turn, which failed. `step` counts the wakes since turns began to fail, at
- * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn. */
-type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number };
+ * `since`, and `key` is the last of them. Without `retryAt` only a person starts the next turn.
+ * If that is when a limit resets, and not the end of a delay, `reset` is the same time.
+ * `stopped`: Codex said systemError and the turn does not show why, so it does not end the note
+ * of that error, also when the ledger took this record and refused the note. */
+type FailedTurn = { turnId: string; kind?: string; step: number; since: number; key?: string; retryAt?: number; reset?: number; stopped?: true };
+/** An error that no turn shows. `turnId` is the newest turn that history had while Codex
+ * said systemError, or else at the first read after that. Until a read, `at` tells what is newer. */
+type ThreadError = { at: number; turnId?: string };
 const obj = (x: unknown): RecordValue => x !== null && typeof x === 'object' && !Array.isArray(x) ? x as RecordValue : {};
 const timeout = 5000, blockedMs = 600_000, day = 86_400_000;
 const failureDelay = (step: number) => [1, 5, 15, 30, 60][Math.min(step, 4)] * 60_000;
@@ -117,7 +125,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let completionProbe: CodexRpc | undefined, completionRetry: { cancel(): void } | undefined, completionRetryIndex = 0, completionScans = 0;
   const completionRows = new Set<string>();
   const settlementProofs = new Map<string, InflightRow>();
-  const receiptClears = new Map<string, { row: InflightRow; confirmed: boolean }>();
+  const receiptClears = new Map<string, { row: InflightRow; done?: 'accepted' | 'released' }>();
   let settlementRetry: { cancel(): void } | undefined, settlementRetryIndex = 0;
   const children = new Set<ChildProcess>();
   const unresolvedLogged = new Set<string>(), pendingLogged = new Set<string>(), unreadable = new Set<string>();
@@ -137,6 +145,26 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     heldTurn = held(turnId);
     try { kv.set(heldKey, heldTurn); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
   }
+  // Kept until a turn shows the error or a newer one ends well. The connector may not read
+  // history when it comes, and once the thread is loaded again its status is idle.
+  const errorKey = 'thread_error:' + JSON.stringify([b.configPath, b.codexHome, b.threadId]);
+  let threadError: ThreadError | undefined, lastStart = -Infinity;
+  let noted = kv.get(errorKey); // What the ledger has. Not caught: a note that could not be read would be taken for none.
+  try { const r = obj(JSON.parse(noted ?? 'null')); if (dateTime(r.at) !== undefined) threadError = r as ThreadError; } catch { /* As if there were none. */ }
+  function noteError(next?: ThreadError) {
+    threadError = next;
+    const text = next && JSON.stringify(next);
+    if (text === noted) return;
+    try { if (text) kv.set(errorKey, text); else kv.delete(errorKey); noted = text; } catch {
+      log.warn('codex_engine_operation_failed', { threadId: b.threadId });
+      try { if (kv.get(errorKey) === text) noted = text; } catch { /* Unknown. */ } // The launcher's second ledger can fail after the first has it.
+    }
+  }
+  /** Makes up for a write that failed, unless another connector has noted something since. */
+  function noteErrorAgain() {
+    try { if (kv.get(errorKey) !== noted) return; } catch { return; }
+    noteError(threadError);
+  }
 
   function enqueue(fn: () => Promise<void>) {
     queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
@@ -148,6 +176,102 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     ownershipChanged = true; stopWatch();
     if (!quarantined.has(key)) { quarantined.add(key); log.warn('codex_recovery_quarantined', { threadId: b.threadId }); }
   }
+  /** Rows of an earlier binding of this thread, by ledger key. They are no longer this
+   * engine's to release, and Codex may have their messages. */
+  const setAside = new Map<string, InflightRow>();
+  /** Of those, the ones whose message is in the thread, and the ones that Go has no proof for. */
+  const arrived = new Set<string>(), unproven = new Set<string>(), carriedOver = new Set<string>(), unsettledLogged = new Set<string>();
+  let searchedTo: unknown; // The newest turn that findArrived() has seen.
+  const ownersKey = 'owners:' + JSON.stringify([owner.configPath, owner.codexHome, owner.threadId]);
+  /** Only an owner that the authority file has named before can have ended. A row of
+   * any other one, or a file that cannot be read, is left for parseRow() to quarantine. */
+  function recallEarlierBindings() {
+    setAside.clear(); searchedTo = undefined;
+    if (ownershipChanged || !ownsBinding()) return;
+    let owners: Owner[] = [];
+    try { owners = (JSON.parse(kv.get(ownersKey) ?? '[]') as unknown[]).filter(validOwner); } catch { /* Start a new list. */ }
+    for (const prefix of ['claiming:', 'releasing:', 'inflight:']) for (const key of kv.keys(prefix)) {
+      let r: RecordValue;
+      try { r = obj(JSON.parse(kv.get(key)!)); } catch { continue; }
+      if (r.threadId !== owner.threadId || !validOwner(r.owner) || r.owner.generation === owner.generation || !owners.some(o => sameOwner(o, r.owner)) || !wellFormed(key, r)) continue;
+      if (prefix === 'inflight:') {
+        setAside.set(key, r as InflightRow);
+        if (r.state === 'pending' && r.acceptedAt === null) arrived.add(key); // Seen in the thread, but never settled.
+        continue;
+      }
+      // Codex did not get these, and Go took their claims back when the binding ended.
+      const sent = prefix === 'releasing:' ? obj(JSON.parse(kv.get('inflight:' + r.key) ?? '{}')) : {};
+      if (sent.claim === r.claim) { kv.delete('inflight:' + r.key); kv.delete('diagnostic:unresolved:' + r.key); }
+      kv.delete(key);
+    }
+    if (sameOwner(owners.at(-1), owner)) return;
+    // A receipt that never comes keeps its row, and that row needs its owner here.
+    const earlier = owners.filter(o => !sameOwner(o, owner)), open = [...setAside.values()];
+    kv.set(ownersKey, JSON.stringify([...earlier.filter((o, i) => i >= earlier.length - 31 || open.some(r => sameOwner(r.owner, o))), owner]));
+  }
+  function forget(key: string) {
+    kv.delete('diagnostic:unresolved:' + key.slice('inflight:'.length)); kv.delete(key);
+    setAside.delete(key); arrived.delete(key); unproven.delete(key);
+  }
+  /** The thread can be many turns further by now, so look as far back as scan()
+   * does, but read no turn again that an earlier look has read. */
+  async function findArrived() {
+    let open = [...setAside].filter(([key]) => !arrived.has(key)), cursor: string | undefined, limit = 5, newest: unknown;
+    try {
+      for (let turns = 0, seen = false; open.length && !seen && turns < 100; turns += limit) {
+        const result = await historyPage(limit, cursor).catch(e => { if (limit === 1 || !(tooLarge(e) || timedOut(e))) throw e; limit = 1; return historyPage(limit, cursor); });
+        if (!Array.isArray(result.data)) return;
+        newest ??= result.data[0]?.id;
+        for (const turn of result.data) {
+          open = open.filter(([key, r]) => {
+            if (holds(turn, r.key)) arrived.add(key);
+            return !arrived.has(key) && turn.id !== (r.attemptTurnId ?? r.priorTurnId); // No older turn can hold it.
+          });
+          if (turn.id === searchedTo) seen = true;
+        }
+        if (typeof result.nextCursor !== 'string') break;
+        cursor = result.nextCursor;
+      }
+      searchedTo = newest ?? searchedTo;
+    } catch { /* The next connection looks again. */ }
+  }
+  /** The accepted claim that Go keeps of an ended binding proves the receipt. Without
+   * one Go gave the deliveries back, and withoutCarriedOver() stops a second send. */
+  async function settleArrived() {
+    for (const [key, r] of [...setAside]) {
+      if (!arrived.has(key) || unproven.has(key)) continue;
+      const of = r.owner!;
+      try {
+        const result = obj(await runHook(['settle', '--ended', '--outcome', 'accepted', ...ownerArgs(of), '--claim', r.claim, '--attempt', r.attempt!,
+          '--receipt-key', r.key, '--delivery-ids', r.deliveries.join(',')], false, 'codex', ['--net', of.profile, ...(of.as ? ['--as', of.as] : [])]));
+        if (result.unproven === true) unproven.add(key); else forget(key);
+      } catch { // The heartbeat tries again, for as long as it takes.
+        if (!unsettledLogged.has(key)) { unsettledLogged.add(key); log.warn('codex_receipt_settlement_failed', { threadId: b.threadId }); }
+      }
+    }
+  }
+  /** What is left to send of a claim, without the messages that the thread already
+   * has from an earlier binding. If that is all of it, there is nothing to send. */
+  function withoutCarriedOver(r: InflightRow, batch: Batch): Batch | undefined {
+    const has = new Map<string, boolean>(); // Delivery id, and whether its receipt was seen.
+    for (const [key, old] of setAside) if (arrived.has(key) || old.acceptedAt !== null) for (const id of old.deliveries) has.set(id, arrived.has(key));
+    if (!batch.deliveries.some(id => has.has(id))) return batch;
+    if (batch.deliveries.every(id => has.has(id))) {
+      if (batch.deliveries.every(id => has.get(id))) receipts.add(r.key);
+      return;
+    }
+    return { ...batch, entries: batch.entries.filter(e => !batch.deliveries.some(id => has.has(id) && e.key === 'vecnet_' + id)) };
+  }
+  function wellFormed(key: string, r: RecordValue): boolean {
+    if (key.startsWith('claiming:')) return Number.isFinite(r.at) && key !== 'claiming:';
+    return typeof r.attempt === 'string' && /^[a-f0-9]{32}$/.test(r.attempt) && typeof r.key === 'string' && !!r.key && typeof r.claim === 'string' && !!r.claim &&
+      Array.isArray(r.deliveries) && r.deliveries.every((id: unknown) => typeof id === 'string') &&
+      ['turn/start', 'turn/steer'].includes(r.method) && ['sending', 'pending', 'unresolved'].includes(r.state) &&
+      (r.attemptTurnId === null || typeof r.attemptTurnId === 'string') &&
+      (r.priorTurnId === null || typeof r.priorTurnId === 'string') &&
+      (r.acceptedAt === null || Number.isFinite(r.acceptedAt)) &&
+      key === (key.startsWith('releasing:') ? 'releasing:' + r.claim : 'inflight:' + r.key);
+  }
   function parseRow(key: string): InflightRow | undefined {
     const raw = kv.get(key);
     if (raw === undefined) return undefined;
@@ -157,18 +281,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       // using this engine's profile, config, credentials, or home.
       if (validOwner(r.owner) && (r.owner.configPath !== owner.configPath || r.owner.codexHome !== owner.codexHome || r.owner.threadId !== owner.threadId)) return;
       if (typeof r.threadId === 'string' && r.threadId !== owner.threadId && !sameOwner(r.owner, owner)) return;
-      if (r.threadId !== owner.threadId || !sameOwner(r.owner, owner)) { quarantine(key); return; }
-      if (key.startsWith('claiming:')) {
-        if (!Number.isFinite(r.at) || !key.slice('claiming:'.length)) { quarantine(key); return; }
-      } else if (typeof r.attempt !== 'string' || !/^[a-f0-9]{32}$/.test(r.attempt) || typeof r.key !== 'string' || !r.key || typeof r.claim !== 'string' || !r.claim ||
-        !Array.isArray(r.deliveries) || !r.deliveries.every((id: unknown) => typeof id === 'string') ||
-        !['turn/start', 'turn/steer'].includes(r.method) || !['sending', 'pending', 'unresolved'].includes(r.state) ||
-        !(r.attemptTurnId === null || typeof r.attemptTurnId === 'string') ||
-        !(r.priorTurnId === null || typeof r.priorTurnId === 'string') ||
-        !(r.acceptedAt === null || Number.isFinite(r.acceptedAt)) ||
-        key !== (key.startsWith('releasing:') ? 'releasing:' + r.claim : 'inflight:' + r.key)) {
-        quarantine(key); return;
-      }
+      if (setAside.has(key)) return;
+      if (r.threadId !== owner.threadId || !sameOwner(r.owner, owner) || !wellFormed(key, r)) { quarantine(key); return; }
       return r as InflightRow;
     } catch { quarantine(key); return; }
   }
@@ -227,16 +341,19 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       receipts.add(r.key);
       if (!settlementProofs.has(r.key)) settlementProofs.set(r.key, { ...r, owner: { ...owner }, deliveries: [...r.deliveries] });
       const proof = settlementProofs.get(r.key)!;
+      const settleReceipt = (...flags: string[]) => runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
+        '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(','), ...flags], true, 'codex');
       try {
-        if (proof.acceptedAt === null) {
-          // Go takes a receipt only for a claim that a guard has marked, and after
-          // an error or a crash the mark can be missing. If it is there, this
-          // guard fails, and the receipt is enough.
+        // After an error or a crash the claim can lack the mark of a guard, and an
+        // expired binding gets no guard any more.
+        if (proof.acceptedAt !== null) await settleReceipt();
+        else await settleReceipt('--unmarked').catch(async () => {
+          // An older CLI does not know the flag, so mark the claim first. If it has
+          // its mark, this guard fails, and the receipt is enough.
           const guard = await acquireGuard(d.vecnetBin, env, proof.owner!, proof.claim, proof.attempt!, clock).catch(() => undefined);
           await guard?.finish('accepted').catch(() => {});
-        }
-        await runHook(['settle', '--outcome', 'accepted', ...ownerArgs(proof.owner!), '--claim', proof.claim, '--attempt', proof.attempt!,
-          '--receipt-key', proof.key, '--delivery-ids', proof.deliveries.join(',')], true, 'codex');
+          await settleReceipt();
+        });
       } catch { scheduleSettlementRetry(); throw new SettlementDeferred('receipt_settlement_failed'); }
     }
     // The row that a retry starts from goes last, in case the ledger fails here.
@@ -245,8 +362,12 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     catch (e) { if (outcome === 'accepted') scheduleSettlementRetry(); throw e; }
     waitingRetry.delete(r.key); waitForIdle.delete(r.key); receipts.delete(r.key); unresolvedLogged.delete(r.key); pendingLogged.delete(r.key); unreadable.delete(r.key);
     if (!unresolved().length) { scanRetry?.cancel(); scanRetry = undefined; scanRetryIndex = 0; }
+    if (outcome === 'accepted' && setAside.size) {
+      for (const id of r.deliveries) carriedOver.add(id);
+      for (const [key, old] of [...setAside]) if (old.deliveries.every(id => carriedOver.has(id))) forget(key);
+    }
     const pending = receiptClears.get(r.key);
-    if (outcome === 'accepted' && pending && sameProofAttempt(pending.row, r)) pending.confirmed = true;
+    if (pending && sameProofAttempt(pending.row, r)) pending.done = outcome;
     if (settlementProofs.delete(r.key)) settlementRetryIndex = 0;
     if (!settlementProofs.size) { settlementRetry?.cancel(); settlementRetry = undefined; }
   }
@@ -261,7 +382,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function forgetFailure() { failed = undefined; failedRetry?.cancel(); failedRetry = undefined; }
   function setFailure(next: FailedTurn) {
     // First, because without the record no wake may use the delay.
-    const { kind: _, ...saved } = next; kv.set(failedKey, JSON.stringify(saved));
+    const { kind: _, ...saved } = next;
+    // Again in seconds: until then a crash loses this failure, and the heartbeat is a minute away.
+    try { kv.set(failedKey, JSON.stringify(saved)); } catch (e) { scheduleDeliveryRetry(); throw e; }
     forgetFailure(); failed = next;
     if (phase() === 'idle') arm(0); else scheduleFailedRetry();
   }
@@ -270,7 +393,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!running || failedRetry || failed?.retryAt === undefined || clock.now() >= failed.retryAt) return;
     let wait = failed.retryAt - clock.now();
     // A clock that is set back would stretch a delay. The reset of a limit is a time of its own.
-    if (wait > failureDelay(failed.step) && !failed.kind?.endsWith('LimitExceeded')) {
+    if (wait > failureDelay(failed.step) && failed.retryAt !== failed.reset) {
       wait = failureDelay(failed.step); failed = { ...failed, retryAt: clock.now() + wait };
     }
     failedRetry = clock.timer(Math.min(wait, 60_000), () => {
@@ -289,10 +412,15 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   /** The newest turn of the history decides whether, and when, vecnet starts another. */
   function observeTurn(turn: RecordValue | undefined) {
     const shown = parseTurnFailure(turn), turnId = String(turn?.id ?? ''), saved = savedFailure(), known = saved?.turnId === turnId;
+    const stopped = mapStatus(status) === 'system_error', startedAt = turnTime(turn?.startedAt) ?? -Infinity; lastStart = Math.max(lastStart, startedAt);
     // Codex can stop on an error that no turn shows, and forgets it when it loads the
-    // thread again. Until there is a newer turn, that is an error without a kind.
-    if (!shown && !known && mapStatus(status) !== 'system_error') {
-      const waited = failed !== undefined; forgetFailure();
+    // thread again. Until a newer turn has ended well, that is an error without a kind.
+    const over = !stopped && !(known && saved.stopped) && threadError !== undefined && turn?.status === 'completed' &&
+      (threadError.turnId === undefined ? !known && startedAt > threadError.at : turnId !== threadError.turnId);
+    if (shown) noteError();
+    else if (threadError && turn && (stopped || threadError.turnId === undefined) && threadError.turnId !== turnId) noteError({ ...threadError, turnId });
+    if (!shown && (over || (!known && !stopped && !threadError))) {
+      const waited = failed !== undefined; forgetFailure(); noteError();
       if (turn?.status === 'completed' && kv.get(failedKey) !== undefined) kv.delete(failedKey);
       if (waited) arm(0);
       return;
@@ -300,15 +428,20 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (isActive(mapStatus(status))) return; // The list does not have the running turn yet.
     unexplained = !shown;
     const { kind, retry } = shown ?? { retry: 'never' };
-    if (failed?.turnId === turnId && (failed.kind === kind || !shown)) { scheduleFailedRetry(); return; }
+    if (failed?.turnId === turnId && (failed.kind === kind || !shown)) {
+      // The record can be older than this error, and the ledger can refuse the note.
+      if (stopped && !shown && !failed.stopped) setFailure({ ...failed, stopped: true }); else scheduleFailedRetry();
+      return;
+    }
     // A turn that began with vecnet's last wake goes on with the delays.
     const began = turn !== undefined && saved?.key !== undefined && holds(turn, saved.key), before = known || began ? saved : undefined;
     if (began) noteHeld(turnId);
     const now = clock.now(), ended = Math.min(turnTime(turn?.completedAt) ?? now, now), step = before?.step ?? 0, delayed = ended + failureDelay(step);
-    const retryAt = retry === 'never' ? undefined : known && saved.retryAt !== undefined ? saved.retryAt
+    const kept = known && saved.retryAt !== undefined, reset = kept ? saved.reset : limitReset;
+    const retryAt = retry === 'never' ? undefined : kept ? saved.retryAt
       : retry === 'delay' ? delayed : limitReset === undefined || limitReset > now + 35 * day ? undefined : Math.max(limitReset, delayed);
     if (shown && (!known || failed?.turnId === turnId)) log.warn('codex_turn_failed', { threadId: b.threadId, error: kind ?? 'unknown', ...(retryAt !== undefined ? { retryAt: new Date(retryAt).toISOString() } : {}) });
-    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
+    setFailure({ turnId, step, since: Math.min(before?.since ?? ended, now), ...(kind ? { kind } : {}), ...(known && saved.key !== undefined ? { key: saved.key } : {}), ...(retryAt !== undefined ? { retryAt } : {}), ...(retryAt !== undefined && retryAt === reset ? { reset } : {}), ...(!shown && (stopped || (known && saved.stopped)) ? { stopped: true } : {}) });
   }
   function reason(requireSubscription = true): DormantReason | undefined {
     if (ownershipChanged || !sameOwner(ownerOf(b), owner)) return 'ownership_changed';
@@ -338,8 +471,11 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const r = reason();
     if (!r) return { live: true };
     if (r !== 'system_error' || !failed) return { live: false, reason: r };
-    // Idle dormancy ends this wait too, and then no try comes.
-    const { kind, retryAt } = failed, comes = retryAt !== undefined && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs);
+    // Idle dormancy and the end of the binding end this wait too, and then no try comes.
+    // Nor does one after a day for messages that the failed turn has, see push(). A watch
+    // that starts announces those again, so it cannot tell whether a new one waits.
+    const { kind, retryAt, since } = failed, comes = retryAt !== undefined && retryAt < b.expiresAt && (b.idleDormantMs === undefined || retryAt < lastActivity + b.idleDormantMs) &&
+      (retryAt - since < day || heldTurn !== held(failed.turnId));
     return { live: false, reason: r, ...(kind ? { error: kind } : {}), ...(comes ? { retry_at: new Date(retryAt).toISOString() } : {}) };
   }
   function runtimeStatus(): RuntimeSnapshot {
@@ -366,10 +502,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     }
     return result;
   }
-  function runHook(args: string[], cleanup = false, command = 'hook'): Promise<unknown> {
+  function runHook(args: string[], cleanup = false, command = 'hook', base = baseArgs): Promise<unknown> {
     if (!running && !cleanup) return Promise.reject(new Error('engine_stopped'));
     return new Promise((resolve, reject) => {
-      const invocation = commandInvocation([d.vecnetBin, ...baseArgs, command, ...args], env);
+      const invocation = commandInvocation([d.vecnetBin, ...base, command, ...args], env);
       const child = spawn(invocation.file, invocation.args, { ...invocation, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
       children.add(child); let text = '', tooLarge = false;
       child.stdout!.setEncoding('utf8');
@@ -559,7 +695,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const before = mapStatus(status); status = value;
     if (recordActivity) lastActivity = clock.now();
     const s = mapStatus(status);
-    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); }
+    if (isActive(s) && !isActive(before)) { turnEpoch++; limitReset = undefined; forgetFailure(); noteError(); lastStart = clock.now(); }
+    // Not before the newest turn began or the time noted already, in case the clock was set back.
+    if (s === 'system_error' && before !== s) noteError({ at: Math.max(clock.now(), lastStart, threadError?.at ?? -Infinity) });
     // An unloaded thread can have had a turn elsewhere.
     if (before !== s && (s === 'system_error' || before === 'not_loaded')) lookForFailure = true;
     if (s === 'not_loaded') {
@@ -713,20 +851,24 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (parseRow('inflight:' + key)) {
         receipts.add(key); noteHeld(p.turnId);
         const r = JSON.parse(kv.get('inflight:' + key)!) as InflightRow;
-        if (r.state !== 'sending' && !receiptClears.has(key)) {
-          const pending = { row: r, confirmed: false }; receiptClears.set(key, pending);
+        const queued = receiptClears.get(key);
+        // A released attempt does not stand in for a newer one of the same key.
+        if (r.state !== 'sending' && (!queued || queued.done === 'released')) {
+          const pending: { row: InflightRow; done?: 'accepted' | 'released' } = { row: r }; receiptClears.set(key, pending);
           enqueue(async () => {
             try {
               // A history scan ahead of this queued receipt can confirm the
-              // same attempt. Only that exact successful retirement is stale.
-              if (pending.confirmed) {
+              // same attempt. Only that exact successful retirement is stale. It
+              // can also find nothing and release the attempt just before the
+              // message arrives: then its deliveries may be claimed again already.
+              if (pending.done === 'accepted') {
                 if (kv.get('inflight:' + key) !== undefined) { quarantine('inflight:' + key); return; }
-              } else await clear(r);
+              } else if (!pending.done) await clear(r);
               await verifyWatch(); arm(0);
             } finally { if (receiptClears.get(key) === pending) receiptClears.delete(key); }
           });
         }
-      }
+      } else if (setAside.has('inflight:' + key)) { arrived.add('inflight:' + key); enqueue(settleArrived); }
     }
     if (method === 'turn/completed') { completionScans = 0; lookForFailure = true; recoverCompletion(obj(p.turn).id ?? p.turnId); return; }
     enqueue(reconcile);
@@ -868,6 +1010,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     await recoverClaims();
     if (!rootVerified) return;
     for (const r of rows()) if (!waitingRetry.has(r.key)) await scan(r);
+    await findArrived(); await settleArrived();
   }
   async function connect() {
     if (!running || rpc) return;
@@ -900,6 +1043,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   function pushRest(batch: Batch) { if (batch.more || announced.has('wake')) arm(0); }
   async function transmit(r: InflightRow, batch: Batch) {
     let mismatches = 0, fallback = false, looked = false;
+    const rest = withoutCarriedOver(r, batch);
+    batch = rest ?? batch;
     while (running && rpc) {
       if (!liveness().live || proofBlocksDelivery()) {
         waitingRetry.set(r.key, batch);
@@ -943,7 +1088,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const waited = failed;
       try {
         write(r); lastPush = clock.now();
-        const found = receipts.has(r.key);
+        const found = !rest || receipts.has(r.key);
         // The wake uses up its delay first, so that no crash and no lost answer can
         // bring a second one.
         // After a day without a good turn, a new message begins another one.
@@ -1030,7 +1175,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const why = reason();
     if (why) { pushLater(why); return; }
     if (proofBlocksDelivery()) return; // Settling the receipt pushes.
-    const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - clock.now();
+    // Neither is ahead of now, unless the clock was set back.
+    const now = clock.now(); lastPush = Math.min(lastPush, now); resumeAt = Math.min(resumeAt, now);
+    const wait = Math.max(lastPush + (d.minGapMs ?? 5000), resumeAt + 2000) - now;
     if (wait > 0) {
       if (!gap) gap = clock.timer(wait, () => { gap = undefined; arm(0); });
       return;
@@ -1125,30 +1272,39 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function configSignature(): string {
     if (configPath === undefined) return 'unlocatable';
-    try { const st = statSync(configPath); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':'); }
-    catch { return 'missing'; }
+    try {
+      if (!statSync(b.codexHome).isDirectory()) return 'missing';
+      const st = statSync(configPath); return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+    } catch { return 'missing'; }
   }
   async function verifyAdmission(force = false) {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
     if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
     const signature = configSignature();
-    if (!force && authenticatedConfig === signature) return;
-    try {
+    if (force || authenticatedConfig !== signature) try {
+      if (signature === 'missing') throw new Error('binding_path_missing');
       const result = obj(await runHook(['verify', ...ownerArgs(owner)], false, 'codex'));
       if (result.verified !== true || signature !== configSignature()) throw new Error('ownership_unverified');
       authenticatedConfig = signature;
     } catch {
       authenticatedConfig = undefined; stopWatch();
       log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
-      // A waiting wake does not wait for the heartbeat. After a refused
-      // credential (watchStopped) only a config change or a renewal helps.
-      if ((announced.size || waitingRetry.size || deliveryRetryIndex) && !watchStopped) scheduleDeliveryRetry();
+      // Without a watch no wake announces itself, so do not wait for the heartbeat.
+      // After a refused credential (watchStopped) only a config change or a renewal helps.
+      if (!watchStopped) scheduleDeliveryRetry();
+      return;
     }
+    // The binding can be live again from here on, as after an outage or a renewal, and
+    // perhaps no other event follows. connect() opens the watch itself, after recovery.
+    if (connectionState === 'ready' && !watchSub && !watchStopped) openWatch();
   }
   async function verifyWatch() {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
     await verifyAdmission();
-    if (authenticatedConfig !== configSignature()) return;
+    openWatch();
+  }
+  function openWatch() {
+    if (watchRetry || authenticatedConfig !== configSignature()) return;
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;
@@ -1210,9 +1366,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   function heartbeat() {
     minute = clock.timer(60_000, () => {
-      resumeWatch(); lookForFailure ||= !failed || unexplained;
+      resumeWatch(); noteErrorAgain(); lookForFailure ||= !failed || unexplained;
       enqueue(async () => {
-        try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); }
+        try { await verifyAdmission(true); await reconcile(); if (!watchStopped) await verifyWatch(); await settleArrived(); }
         finally { if (running) heartbeat(); }
       });
     });
@@ -1221,6 +1377,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
+      // Before anything that is queued already can read the rows.
+      try { recallEarlierBindings(); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
       running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry = undefined; watchVerified = false; heartbeat(); scheduleSettlementRetry();
       // Unsent claims need only Go, including when Codex is unreachable or
       // refused by the version gate. Release them before any RPC recovery.
@@ -1246,8 +1404,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       await recoverClaims(Infinity);
       for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
+      noteErrorAgain();
     },
     state: () => connectionState, liveness, runtimeStatus, subscribed: () => attached,
+    setAside: () => [...new Set([...setAside].filter(([key, r]) => r.acceptedAt !== null || arrived.has(key)).flatMap(([, r]) => r.deliveries))].sort(),
     setOverLimit(value) { overLimit = value; enqueue(async () => { await reconcile(); if (!value) arm(0); }); },
   };
 }

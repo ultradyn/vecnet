@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -92,13 +93,34 @@ func foreignLock(t *testing.T, path string) (release func()) {
 	return release
 }
 
+// waitWaiting waits until n writes are in line for their turn. A write is counted a
+// moment before it is in line, and until then the next one can still get before it.
 func waitWaiting(t *testing.T, db *DB, n int) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() != n; time.Sleep(time.Millisecond) {
+	for end := time.Now().Add(10 * time.Second); db.WritesWaiting() != n || !countedWritesInLine(); time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("%d writes wait, want %d", db.WritesWaiting(), n)
 		}
 	}
+}
+
+// countedWritesInLine reports whether no write is on its way into the line.
+func countedWritesInLine() bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if _, state, _ := strings.Cut(g, " ["); strings.Contains(g, "store.(*gate).enter(") && !strings.HasPrefix(state, "select") {
+			return false
+		}
+	}
+	return true
 }
 
 func TestQueuedWritesLeaveReadsTheirConnections(t *testing.T) {

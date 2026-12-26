@@ -1,11 +1,14 @@
 import { realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Binding } from './engine.ts';
 import { PrivateFileError, readPrivateFileSync } from '../private-files.ts';
 import type { Environment } from '../../../hub-client/src/platform.ts';
 
 export type FileState = { state: 'absent' | 'refused' | 'invalid' | 'unlocatable'; reason?: string }
-  | { state: 'ok'; bindings: Binding[] };
+  | { state: 'ok'; bindings: Binding[]; unusable: UnusableBinding[]; stored: Binding[] };
+/** A row whose config or home is not there now. Nothing may run for it, but it
+ * still reserves its recipient, thread and delivery state. */
+export type UnusableBinding = { threadId: string; missing: 'config' | 'codex_home' };
 const maxBytes = 1_048_576, maxBindings = 1024;
 const threadPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -37,6 +40,21 @@ export function bindingFingerprint(b: Binding): string {
 }
 
 export function parseBinding(x: unknown): Binding | undefined {
+  const row = parseRow(x);
+  return row?.missing ? undefined : row?.binding;
+}
+
+/** Resolve what exists of a path, so that a deleted one can still be compared. */
+function resolvedPath(path: string): string {
+  const absolute = resolve(path), parent = dirname(absolute);
+  try { return realpathSync(absolute); }
+  catch { return parent === absolute ? absolute : join(resolvedPath(parent), basename(absolute)); }
+}
+function present(path: string, kind: 'isFile' | 'isDirectory'): boolean {
+  try { return statSync(path)[kind](); } catch { return false; }
+}
+
+function parseRow(x: unknown): { binding: Binding; stored: Binding; stateDir: string; missing?: UnusableBinding['missing'] } | undefined {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return;
   const r = x as Record<string, unknown>;
   const { profile, hub, caller, config_path: config, codex_home: home, thread_id: thread,
@@ -51,13 +69,13 @@ export function parseBinding(x: unknown): Binding | undefined {
   if (!normalizedHub || !Number.isFinite(createdAt) || !Number.isFinite(expiresAt) || expiresAt <= createdAt) return;
   if (idle !== undefined && (typeof idle !== 'number' || !Number.isFinite(idle) || idle < 0 || !Number.isSafeInteger(Math.round(idle * 3_600_000)))) return;
   if (attended !== undefined && typeof attended !== 'boolean') return;
-  try {
-    const configPath = realpathSync(config), codexHome = realpathSync(home);
-    if (!statSync(configPath).isFile() || !statSync(codexHome).isDirectory()) return;
-    return { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
-      threadId: thread, createdAt, expiresAt, attended: attended === true, origin: 'explicit',
-      ...(typeof idle === 'number' && idle > 0 ? { idleDormantMs: Math.round(idle * 3_600_000) } : {}) };
-  } catch { return; }
+  const configPath = resolvedPath(config), codexHome = resolvedPath(home);
+  const missing = !present(configPath, 'isFile') ? 'config' : !present(codexHome, 'isDirectory') ? 'codex_home' : undefined;
+  const binding: Binding = { configPath, generation, profile, ...(as ? { as } : {}), hub: normalizedHub, caller, codexHome,
+    threadId: thread, createdAt, expiresAt, attended: attended === true, origin: 'explicit',
+    ...(typeof idle === 'number' && idle > 0 ? { idleDormantMs: Math.round(idle * 3_600_000) } : {}) };
+  // As in the CLI: the state is beside the config path as it was bound, not beside what a symlink there leads to.
+  return { missing, binding, stored: { ...binding, configPath: resolve(config), codexHome: resolve(home) }, stateDir: resolvedPath(dirname(config)) };
 }
 
 /** JSON.parse validates syntax, but silently keeps the last duplicate property.
@@ -86,7 +104,9 @@ function parseAuthorityJSON(raw: string): unknown {
   return value;
 }
 
-/** A single bad row invalidates the authority; never choose a winner by file order. */
+/** `stored` is every row with its paths as they are written, wherever they lead now.
+ * A single malformed or conflicting row invalidates the authority; never choose a
+ * winner by file order. A row whose paths are gone is only set aside. */
 export function readBindings(path: string | undefined, euid: number, env?: Environment, noFollow = false): FileState {
   if (path === undefined) return { state: 'unlocatable' };
   let raw: string;
@@ -100,14 +120,17 @@ export function readBindings(path: string | undefined, euid: number, env?: Envir
   try { file = parseAuthorityJSON(raw); } catch { return { state: 'invalid', reason: 'json' }; }
   const f = file as { version?: unknown; bindings?: unknown };
   if (!f || typeof f !== 'object' || f.version !== 1 || !Array.isArray(f.bindings) || f.bindings.length > maxBindings) return { state: 'invalid', reason: 'shape' };
-  const bindings: Binding[] = [], recipients = new Set<string>(), threads = new Set<string>(), profiles = new Set<string>();
+  const bindings: Binding[] = [], unusable: UnusableBinding[] = [], stored: Binding[] = [], recipients = new Set<string>(), threads = new Set<string>(), profiles = new Set<string>();
   for (const row of f.bindings) {
-    const b = parseBinding(row);
-    if (!b) return { state: 'invalid', reason: 'binding' };
+    const parsed = parseRow(row);
+    if (!parsed) return { state: 'invalid', reason: 'binding' };
+    const { binding: b, missing, stateDir } = parsed;
     const recipient = JSON.stringify([b.hub, b.as || b.caller]), thread = threadKey(b);
-    const profile = JSON.stringify([dirname(b.configPath!), b.profile, b.as ?? '']);
+    const profile = JSON.stringify([stateDir, b.profile, b.as ?? '']);
     if (recipients.has(recipient) || threads.has(thread) || profiles.has(profile)) return { state: 'invalid', reason: 'conflict' };
-    recipients.add(recipient); threads.add(thread); profiles.add(profile); bindings.push(b);
+    recipients.add(recipient); threads.add(thread); profiles.add(profile);
+    stored.push(parsed.stored);
+    if (missing) unusable.push({ threadId: b.threadId, missing }); else bindings.push(b);
   }
-  return { state: 'ok', bindings };
+  return { state: 'ok', bindings, unusable, stored };
 }

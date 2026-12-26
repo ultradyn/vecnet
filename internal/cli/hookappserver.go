@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
 	"github.com/XertroV/vecnet/internal/envelope"
-	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const appServerEntryBytes = 1000
@@ -122,8 +122,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	defer unlock()
 	owner, ownerErr := a.codexOwner(o, hookNow(), o.has("release"))
 	if ownerErr != nil {
-		// A binding that only expired still has its owner, and can be renewed.
-		if _, e := a.codexOwner(o, hookNow(), true); e == nil {
+		// A binding that only expired still has its owner, and can be renewed. One
+		// whose config or home is gone can get it back.
+		if _, e := a.codexOwner(o, hookNow(), true); e == nil || errors.As(e, new(codexRowError)) {
 			retry()
 		} else {
 			refuse()
@@ -157,12 +158,11 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			refuse()
 			return hookResult{}
 		}
-		var previous hookState
-		if raw, e := platform.ReadFile(path); e == nil {
-			if json.Unmarshal(raw, &previous) != nil {
-				refuse()
-				return hookResult{}
-			}
+		if codexStateDamage(path) != nil {
+			// No identity changed, so the engine must go on asking: it works again
+			// once the file is out of the way. `codex status` names the file.
+			_ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"state_damaged\",\"retry\":true}\n"))
+			return hookResult{}
 		}
 		caller, e := a.codexBindCaller(c)
 		if errors.As(e, new(codexCallerMismatch)) {
@@ -225,7 +225,8 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			a.appServerBound(s)
 			return a.ctx.Err()
 		})
-		if err == nil {
+		// Without a state file, as after a damaged one was moved away, nothing is claimed.
+		if _, e := os.Stat(path); err == nil || errors.Is(err, os.ErrNotExist) && errors.Is(e, os.ErrNotExist) {
 			_ = publish(appServerJSON(struct {
 				Released  int `json:"released"`
 				Remaining int `json:"remaining"`

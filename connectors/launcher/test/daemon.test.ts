@@ -1,19 +1,22 @@
 import { writePrivate, makePublicReadable, removeTree, symlinkSync } from './fixtures/platform.ts';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import type { BackendCapabilities, BackendHealth } from '../src/backend.ts';
+import type { BackendCapabilities, BackendHealth, PermissionDecision } from '../src/backend.ts';
 import { createHubClient } from '../../hub-client/src/client.ts';
 import type { HubApi } from '../../hub-client/src/ports.ts';
 import { cursorPurgedHook, DaemonError, RECOVERY_EXIT, startDaemon, startFailure } from '../src/daemon.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import { createFakeBackend } from './fake-backend.ts';
-import { harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
+import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
+import type { Harness } from './daemon-harness.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
@@ -78,7 +81,8 @@ test('a crash after HTTP status acceptance but before durable acknowledgement re
     }
     return count;
   };
-  const { jobId } = await launched(h);
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; // Not launched(): that waits for the acknowledgement.
+  await h.push('delivery', d); await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'running job_status');
   assert.equal(crashed, true);
   const snapshot = () => {
     const db = new DatabaseSync(join(h.dir, 'ledger.sqlite'), { readOnly: true });
@@ -191,6 +195,564 @@ test('a fatal event stream end stops the daemon: stopped settles, exit code 1, o
   process.exitCode = previous;
   // One offline report from the harness daemon's stop, one from this daemon stopping itself.
   assert.equal(h.presence().filter(p => p.state === 'offline').length, 2);
+});
+
+for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'hub_moved', 'moved']] as const) {
+  test(`a turn that ends while the hub answers ${status} ${code} is kept: the daemon stops with ${reason}, and a restart sends the reply and its receipt once`, async t => {
+    const h = await harness(t);
+    const { d, jobId, thread } = await launched(h);
+    await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+    await h.daemon.stop();
+    const previous = process.exitCode;
+    t.after(() => { process.exitCode = previous; });
+    const body = { error: { code, details: { new_url: 'https://elsewhere.invalid' } } };
+    h.hub.failNext('/v1/events', 503); h.hub.failNext('/v1/events', status, body);
+    h.hub.failNext('/v1/messages', status, body);
+    h.backend.finishTurn(jobId, 'the result');
+    // The real client and event stream, against the fake hub.
+    const credential = join(h.dir, 'credential'); writePrivate(credential, h.hub.bearer);
+    const client: HubApi & { me(): Promise<unknown> } = { ...createHubClient({ baseUrl: h.hub.url, credential: h.hub.bearer }), me: async () => ({ kind: 'peer', peer_id: LAUNCHER }) };
+    const daemon = await startDaemon({ cfg: { ...h.cfg, hub: { url: h.hub.url, credential_file: credential } }, hub: client, clock: h.clock, log: h.log,
+      env: { VECNET_CODEX_BINDINGS: join(h.dir, 'codex-bindings.json') }, backends: new Map([['fake', h.backend]]) });
+    t.after(() => daemon.stop());
+    await until(() => h.log.entries.some(e => e.msg === 'outbox blocked'), 'the outbox to be refused');
+    let stopped = false; void daemon.stopped.then(() => { stopped = true; });
+    for (let n = 0; n < 10 && !stopped; n++) { h.clock.advance(1000); await settle(20); }
+    await until(() => stopped, 'the daemon to stop itself');
+    assert.equal(process.exitCode, 1); process.exitCode = previous;
+    assert.deepEqual(h.log.entries.find(e => e.msg === 'event stream stopped'), { level: 'error', msg: 'event stream stopped', meta: { reason } });
+    assert.ok(!h.log.text().includes('elsewhere'));
+    const before = h.replies(thread).length;
+    assert.equal(before, 1, 'only the refused attempt');
+    assert.deepEqual(h.inspect(l => l.pendingOutbox(10, h.clock.now()).map(r => r.kind)), ['send', 'receipt']);
+    // The clock stands still: a restart does not wait out the last refusal.
+    await h.restart();
+    await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt after the restart');
+    await settle();
+    assert.equal(h.replies(thread).length, before + 1);
+    assert.equal(h.replies(thread).at(-1)!.content.text, 'the result');
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+  });
+}
+
+test('a reply over the hub\'s daily quota for long text holds its own job only; the other job\'s reply and receipt go out', async t => {
+  const h = await harness(t);
+  const held = await launched(h), other = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  h.hub.failNext('/v1/messages', 429, { error: { code: 'upload_quota_exceeded', message: 'quota', details: { field: 'content.text', retry_after_seconds: 1200 } } }, { 'Retry-After': '1200' });
+  h.backend.finishTurn(held.jobId, 'long reply');
+  await until(() => h.log.entries.some(e => e.msg === 'outbox rate limited'), 'the refusal');
+  h.backend.finishTurn(other.jobId, 'short reply');
+  await until(() => h.receipts().some(r => r.delivery_id === other.d.delivery_id), 'the other job\'s receipt'); await settle();
+  assert.deepEqual(h.replies().map(r => r.content.text), ['long reply', 'short reply']);
+  assert.equal(h.receipts().some(r => r.delivery_id === held.d.delivery_id), false, 'the receipt stays behind its reply');
+  h.clock.advance(1_200_000);
+  await until(() => h.receipts().some(r => r.delivery_id === held.d.delivery_id), 'the held job\'s receipt');
+  assert.deepEqual(h.replies(held.thread).map(r => r.content.text), ['long reply', 'long reply']);
+});
+
+const MARGIN = 5 * 60_000, DAY = 86_400_000;
+/** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
+async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000, real = 20) { h.clock.advance(ms); await settle(real); }
+
+test('jobs that cannot be reattached end as outcome_unknown before their deadline and free their slots; a late session is still settled', async t => {
+  const h = await harness(t);
+  const jobs = [await launched(h), await launched(h), await launched(h)];
+  // A status not yet acknowledged would be sent again after the crash.
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const reattach = h.backend.reattach.bind(h.backend);
+  h.backend.reattach = async () => { throw new Error('fake backend unreachable'); };
+  await h.restart();
+  // Each launch expires a day after T0, and the clock has not moved.
+  await tick(h, DAY - MARGIN - 30_000);
+  for (const { jobId } of jobs) assert.equal(h.inspect(l => l.job(jobId)!.state), 'running');
+  const refused = launch(h.clock.now()), refusedId = refused.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', refused);
+  await until(() => h.statuses(refusedId).length > 0, 'cap_reached while the slots are held');
+  assert.equal((h.statuses(refusedId)[0].output as { error: string }).error, 'cap_reached');
+  await tick(h);
+  for (const { jobId } of jobs) {
+    await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'failed job_status');
+    assert.deepEqual(h.statuses(jobId).at(-1)!.output, { error: 'outcome_unknown', reason: 'deadline' });
+  }
+  assert.equal(h.clock.now(), T0 + DAY - MARGIN, 'posted while the hub still takes a reply to the launch');
+  h.inspect(l => { assert.equal(l.counts().open, 0); for (const { jobId } of jobs) assert.equal(l.job(jobId)!.reattachPending, true); });
+  const next = await launched(h);
+  // The backend returns after the jobs have ended: their sessions are settled, and nothing is reported again.
+  h.backend.reattach = reattach;
+  const settled = () => h.backend.sessions().filter(s => s.settles === 1).map(s => s.spec.jobId).sort();
+  for (let n = 0; n < 100 && settled().length < 3; n++) await tick(h);
+  assert.deepEqual(settled(), jobs.map(j => j.jobId).sort());
+  for (const { jobId } of jobs) {
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', 'failed']);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  assert.equal(h.inspect(l => l.job(next.jobId)!.state), 'running');
+});
+
+/** A running job whose launcher has restarted without its backend, and whose turn has finished meanwhile. */
+async function unattached(t: TestContext, opts: Parameters<typeof harness>[1] = {}) {
+  const h = await harness(t, opts), { d, jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  h.backend.failReattach(Infinity);
+  await h.restart();
+  h.backend.finishTurn(jobId, 'the finished result');
+  return { h, d, jobId, thread, left: () => T0 + DAY - h.clock.now(),
+    outcome: () => ({ statuses: h.statuses(jobId).map(s => s.state), replies: h.replies(thread).map(r => r.content.text).filter(text => !/^backend unreachable/.test(text)),
+      receipts: h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), settles: h.backend.sessions()[0].settles }) };
+}
+const DELIVERED = { statuses: ['accepted', 'running', 'succeeded'], replies: ['the finished result'], receipts: ['processed'], settles: 1 };
+const GIVEN_UP = { statuses: ['accepted', 'running', 'failed'], replies: [], receipts: ['failed'], settles: 1 };
+
+// The last try before the return sets the phase: the next one is due ten minutes later.
+for (const [phase, lastTry] of [['2 minutes before the deadline', 12], ['at the deadline', 10]] as const) {
+  test(`a backend that returns 4 minutes before the margin delivers its finished result, with the next retry due ${phase}`, async t => {
+    const j = await unattached(t);
+    await tick(j.h, DAY - lastTry * 60_000);
+    while (j.left() > 9 * 60_000) await tick(j.h);
+    j.h.backend.failReattach(0);
+    while (j.left() > 0) await tick(j.h);
+    await settle();
+    assert.deepEqual(j.outcome(), DELIVERED);
+  });
+}
+
+/**
+ * Jobs whose backend is away until `back` s before their deadline, with their turn finished meanwhile. A try takes `away` s
+ * while it is away and `own` s after that; `neighbour` adds a job whose backend stays away, at that many seconds a try.
+ */
+async function slowReattach(t: TestContext, o: { jobs?: number; away?: number; own?: number; neighbour?: number; back: number; phase: number }) {
+  const h = await harness(t), jobs: Awaited<ReturnType<typeof launched>>[] = [];
+  const other = o.neighbour ? await launched(h) : undefined; // Launched first, so it is asked first.
+  for (let n = 0; n < (o.jobs ?? 1); n++) jobs.push(await launched(h));
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const left = () => T0 + DAY - h.clock.now(), reattach = h.backend.reattach.bind(h.backend);
+  let starting = true;
+  h.backend.reattach = async (ref, hooks) => {
+    const mine = ref.id !== other?.jobId, reachable = mine && !starting && left() <= o.back * 1000;
+    if (!starting) await h.clock.sleep((!mine ? o.neighbour! : reachable ? o.own ?? 0 : o.away ?? 0) * 1000);
+    if (!reachable) throw new Error('fake backend unreachable');
+    return reattach(ref, hooks);
+  };
+  await h.restart(); starting = false;
+  for (const { jobId } of jobs) h.backend.finishTurn(jobId, 'the finished result');
+  h.clock.advance(DAY - 900_000 - o.phase * 1000); await settle(20);
+  const posted = new Map<string, number>();
+  while (left() > 0) {
+    h.clock.advance(10_000); await settle(5);
+    for (const { jobId, thread } of jobs) if (!posted.has(jobId) && h.replies(thread).some(r => r.content.text === 'the finished result')) posted.set(jobId, left());
+  }
+  await settle();
+  for (const { d, jobId, thread } of jobs) {
+    assert.ok((posted.get(jobId) ?? 0) > 0, `the reply was posted before the deadline; the job ended as ${h.statuses(jobId).at(-1)!.state}`);
+    assert.equal(h.replies(thread).filter(r => r.content.text === 'the finished result').length, 1);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', 'succeeded']);
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+  }
+  return h;
+}
+for (const [name, opts] of [
+  ['another job\'s tries take 90 s', { neighbour: 90 }], ['its own reattach takes 60 s', { own: 60 }], ['its own reattach takes 90 s', { own: 90 }],
+  ['two jobs share a backend whose tries take 90 s while it is away', { jobs: 2, away: 90 }],
+] as const) for (const phase of [0, 40, 80]) { // A test each, so that CI can share them out.
+  test(`a finished result is delivered when its backend is back 40 s before the margin, although ${name} (phase ${phase} s)`, async t => { await slowReattach(t, { ...opts, back: 340, phase }); });
+}
+
+for (const phase of [0, 10, 20]) test(`a finished result is delivered when its backend is back at the margin, although its own reattach takes 90 s (phase ${phase} s)`, async t => {
+  await slowReattach(t, { own: 90, back: 300, phase });
+});
+
+test('a pass that began in the last two minutes has 30 s to find the session before the look beside it ends the job', async t => {
+  const j = await unattached(t, { cfg: { idle: { park_after_ms: '30m', settle_opaque_ms: '1h', settle_observable_ms: '2h', check_every_ms: '60s', deadline_margin_ms: '1s' } } });
+  const { h } = j, reattach = h.backend.reattach.bind(h.backend);
+  await tick(h, DAY - 170_000);
+  // A try of 10 s puts the next pass between two looks: they come 110 and 80 s before the deadline, the pass begins at 100 s.
+  h.backend.reattach = async () => { await h.clock.sleep(10_000); throw new Error('fake backend unreachable'); };
+  await tick(h); await tick(h, 10_000);
+  let asked = 0; h.backend.failReattach(0);
+  h.backend.reattach = async (...args) => { asked = j.left(); await h.clock.sleep(25_000); return reattach(...args); };
+  await tick(h, 20_000); await tick(h, 10_000); assert.equal(asked, 100_000);
+  await tick(h, 20_000); assert.deepEqual(j.outcome().statuses, ['accepted', 'running']);
+  await tick(h, 5000); await until(() => j.outcome().replies.length === 1, 'the reply');
+  await tick(h); await tick(h, j.left() - 1000); // Attached now, so it ends at its own margin.
+  await until(() => j.outcome().statuses.length === 3, 'the end'); await settle(); assert.deepEqual(j.outcome(), DELIVERED);
+});
+
+test('a session resumed in the last minute is ended 30 s before its deadline, after its reply', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  await h.daemon.stop();
+  h.backend.finishTurn(jobId, 'the finished result');
+  h.clock.advance(DAY - 45_000);
+  await h.restart(); await until(() => h.replies(thread).length === 1, 'the reply');
+  await tick(h, 14_000); assert.equal(h.statuses(jobId).length, 2);
+  await tick(h, 1000); await until(() => h.statuses(jobId).length === 3, 'the end');
+  assert.equal(h.statuses(jobId)[2].state, 'succeeded');
+});
+
+test('a reattach pass asks for the job with the nearest deadline first, and for ended jobs last', async t => {
+  const h = await harness(t), late = await launched(h), ended = await launched(h);
+  h.clock.advance(1000);
+  const d = launch(h.clock.now() - DAY / 2), soon = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d); await until(() => h.statuses(soon).some(s => s.state === 'running'), 'the job with the nearer deadline');
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const asked: string[] = [];
+  h.backend.reattach = async ref => { asked.push(ref.id); throw new Error('fake backend unreachable'); };
+  await h.restart();
+  h.inspect(l => l.updateJob(ended.jobId, { state: 'ended', terminal: 'cancelled', endedAt: h.clock.now(), deadlineAt: h.clock.now() }));
+  asked.length = 0; await tick(h);
+  assert.deepEqual(asked, [soon, late.jobId, ended.jobId]);
+});
+
+test('a job cancelled while a reattach pass is at another job gets no note that its backend is unreachable', async t => {
+  const h = await harness(t), first = await launched(h), second = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  h.backend.failReattach(Infinity);
+  await h.restart();
+  await tick(h, 280_000); // A note is due 5 minutes after the outage began.
+  const asked: string[] = [];
+  h.backend.reattach = async ref => { asked.push(ref.id); await h.clock.sleep(90_000); throw new Error('fake backend unreachable'); };
+  await tick(h); assert.deepEqual(asked, [first.jobId]);
+  const cancel = message(second.thread, REQUESTER, 'cancel');
+  cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: second.jobId, sequence: 1, state: 'cancelled' };
+  await h.push('delivery', cancel); await until(() => h.statuses(second.jobId).some(s => s.state === 'cancelled'), 'the cancelled status');
+  await tick(h, 90_000); await settle();
+  assert.deepEqual(h.replies(second.thread), []);
+  assert.equal(h.replies(first.thread).length, 1, 'the open job has its note');
+});
+
+test('a launcher that starts within the margin asks its backend again before it ends the job', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  await h.daemon.stop();
+  h.backend.finishTurn(jobId, 'the finished result'); h.backend.failReattach(1);
+  h.clock.advance(DAY - 4 * 60_000);
+  await h.restart(); await settle();
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+  await tick(h); await until(() => h.replies(thread).length === 1, 'the reply');
+  await tick(h); await until(() => h.statuses(jobId).length === 3, 'the end'); await settle();
+  assert.equal(h.statuses(jobId)[2].state, 'succeeded'); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the finished result']);
+});
+
+// The second margin is shorter than the launcher needs, so it takes 2 minutes; its looks do not fall on the end itself.
+for (const [margin, end, phase] of [['5m', 300_000, 0], ['1s', 120_000, 10_000]] as const) {
+  // Seconds from the look that ends the job at which the backend is back; that look asks the backend first.
+  for (const [back, expected] of [[-60, DELIVERED], [-30, DELIVERED], [0, DELIVERED], [30, GIVEN_UP]] as const) {
+    test(`a backend back ${back} s from the last look at an unattached job (margin ${margin}): one end, at most one reply`, async t => {
+      const j = await unattached(t, { cfg: { idle: { park_after_ms: '30m', settle_opaque_ms: '1h', settle_observable_ms: '2h', check_every_ms: '60s', deadline_margin_ms: margin } } });
+      await tick(j.h, DAY - end - 600_000 - phase);
+      while (j.left() - end > 30_000 - back * 1000) await tick(j.h);
+      j.h.backend.failReattach(0);
+      while (j.left() > -DAY / 24) await tick(j.h, j.left() > 0 ? 30_000 : 600_000);
+      await settle();
+      assert.deepEqual(j.outcome(), expected);
+      j.h.inspect(l => { assert.equal(l.counts().open, 0); assert.equal(l.job(j.jobId)!.reattachPending, false); });
+    });
+  }
+  test(`a backend that stays away ends the job before the deadline (margin ${margin})`, async t => {
+    const j = await unattached(t, { cfg: { idle: { park_after_ms: '30m', settle_opaque_ms: '1h', settle_observable_ms: '2h', check_every_ms: '60s', deadline_margin_ms: margin } } });
+    await tick(j.h, DAY - end - 600_000 - phase);
+    while (j.h.inspect(l => l.job(j.jobId)!.state) !== 'ended' && j.left() > 0) await tick(j.h);
+    await until(() => j.h.statuses(j.jobId).length === 3, 'the failed status');
+    assert.ok(j.left() >= 60_000 && j.left() <= end, `${j.left()} ms left`);
+    assert.deepEqual(j.h.statuses(j.jobId).at(-1), { job_id: j.jobId, sequence: 3, state: 'failed', output: { error: 'outcome_unknown', reason: 'deadline' } });
+  });
+}
+
+for (const minutes of [600, 10, 4]) {
+  test(`a turn that ended while the launcher was down is delivered although its backend needs time to read it (${minutes} minutes before the deadline)`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h);
+    await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+    await h.daemon.stop();
+    h.backend.finishTurn(jobId, 'the finished result');
+    const reattach = h.backend.reattach.bind(h.backend);
+    h.backend.reattach = async (...args) => {
+      const result = await reattach(...args);
+      if (result.found !== 'none') {
+        const turns = result.handle.turns.bind(result.handle);
+        result.handle.turns = async function* (after, signal) { await settle(50); yield* turns(after, signal); };
+      }
+      return result;
+    };
+    h.clock.advance(DAY - minutes * 60_000); // Longer than the session may be idle.
+    await h.restart();
+    for (let n = 0; n < 30; n++) { h.clock.advance(10); await settle(5); }
+    await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+    for (let n = 0; n < 12; n++) await tick(h);
+    await settle();
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the finished result']);
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running', ...(minutes <= 10 ? ['succeeded'] : [])]);
+  });
+}
+
+test('a reattach that hangs does not hold the result of a job reattached before it', async t => {
+  const h = await harness(t), first = await launched(h), second = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running statuses acknowledged');
+  const reattach = h.backend.reattach.bind(h.backend);
+  h.backend.failReattach(2);
+  await h.restart();
+  h.backend.finishTurn(first.jobId, 'the finished result');
+  h.backend.reattach = (ref, hooks) => ref.id === second.jobId ? new Promise(() => {}) : reattach(ref, hooks);
+  await tick(h);
+  await until(() => h.replies(first.thread).length === 1, 'the reply of the first job');
+  assert.equal(h.inspect(l => l.job(second.jobId)!.reattachPending), true);
+  await until(() => h.receipts().some(r => r.delivery_id === first.d.delivery_id), 'its receipt');
+});
+
+test('an unattached job that ends closes the approval its backend asked for on the way', async t => {
+  const h = await harness(t), { jobId } = await launched(h);
+  const options = [{ id: 'allow', label: 'Allow once', grants: 'once' as const }, { id: 'deny', label: 'Deny', grants: 'deny' as const }];
+  let answer: PermissionDecision | undefined;
+  h.backend.reattach = async (_ref, hooks) => {
+    if (!answer && h.inspect(l => l.openApprovals(jobId).length === 0)) void hooks.onPermissionRequest({ requestId: 'p1', summary: 'Write', options, defaultOnExpiry: 'deny',
+      permission: { kind: 'edit', backend_method: 'file/edit', scope: 'once', options, paths: [{ path: '/repo/file', access: 'write' }],
+        fidelity: { kind: 'enforced', command: 'none', paths: 'enforced', host: 'none' }, backend_raw: {} } }, new AbortController().signal).then(d => { answer = d; });
+    throw new Error('fake backend unreachable');
+  };
+  await tick(h, DAY - MARGIN - 60_000); await h.daemon.stop(); await h.restart();
+  await until(() => h.inspect(l => l.openApprovals(jobId).length === 1), 'the open approval');
+  // Looked at as soon as the job has ended: a later retry of its session would close it as well.
+  let open: number | undefined;
+  const ended = () => h.inspect(l => { if (l.job(jobId)!.state === 'ended') open = l.openApprovals(jobId).length; return open !== undefined; });
+  for (let n = 0; n < 6 && !ended(); n++) await tick(h);
+  assert.equal(open, 0); await settle(); assert.equal(answer?.optionId, 'deny');
+});
+
+test('a finished job that an earlier version left running gives its slot back at the start, and its session is settled', async t => {
+  const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } }), { jobId } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  await h.daemon.stop();
+  h.inspect(l => l.updateJob(jobId, { state: 'running', terminal: 'cancelled', endedAt: h.clock.now() }));
+  await h.restart();
+  assert.equal(h.inspect(l => l.counts().open), 0);
+  await launched(h);
+  await tick(h); await until(() => h.backend.sessions()[0].settles === 1, 'the settled session'); await settle();
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+  h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.reattachPending], ['ended', false]); });
+});
+
+test('while the ledger takes no write at all the outbox sends nothing again: the hub forgets a key after a day', async t => {
+  const h = await harness(t), { d, jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  const heal = failWrites(h, 'UPDATE ON outbox'), healKv = failWrites(h, 'INSERT ON kv', "NEW.key = 'outbox.retried'");
+  h.backend.finishTurn(jobId, 'the result');
+  await until(() => outboxLines(h).length === 1, 'the failed write');
+  for (let n = 1; n <= 4; n++) await tick(h);
+  assert.equal(h.replies(thread).length, 1);
+  heal(); healKv();
+  await tick(h); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.equal(h.replies(thread).length, 2); assert.equal(h.replies(thread)[0].idempotency_key, h.replies(thread)[1].idempotency_key);
+});
+
+/** What the outbox logged about its ledger. */
+const outboxLines = (h: Harness) => h.log.entries.filter(e => /^outbox (failed|goes on)/.test(e.msg)).map(e => [e.level, e.msg, e.meta]);
+for (const [name, on, reply] of [['the write after a send', 'UPDATE ON outbox', true], ['the read of the waiting posts', undefined, false]] as const) {
+  test(`${name} fails ten times: one line names the job, the posts go out without a restart, and one line says that it is over`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h);
+    await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+    const key = `vl.tr.${jobId}.${createHash('sha256').update('turn-1').digest('hex').slice(0, 24)}`;
+    for (let outage = 1; outage <= 2; outage++) {
+      const heal = on ? failWrites(h, on) : failReads(/^SELECT \* FROM outbox/);
+      t.after(() => { try { heal(); } catch { /* Healed below. */ } });
+      if (outage === 1) h.backend.finishTurn(jobId, 'the result'); else { h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result'); }
+      await until(() => outboxLines(h).length === 2 * outage - 1, 'the first failure');
+      for (let n = 0; n < 9; n++) await tick(h);
+      assert.equal(outboxLines(h).length, 2 * outage - 1, 'one line for the outage');
+      heal();
+      await tick(h); await until(() => new Set(h.replies(thread).map(r => r.idempotency_key)).size === outage, 'the reply');
+      await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'nothing left'); await settle();
+    }
+    assert.deepEqual(outboxLines(h).slice(0, 2), [['error', 'outbox failed; trying again', reply ? { key, tag: jobId } : undefined], ['info', 'outbox goes on', undefined]]);
+    assert.equal(outboxLines(h).length, 4);
+    assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+  });
+}
+
+test('a long turn that cannot be recorded for 5 minutes is uploaded once, and is posted once when the ledger takes it', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h);
+  await settle(); // The start of the turn is read.
+  const heal = failWrites(h, 'INSERT ON turns'), uploads = () => h.hub.requests.filter(r => r.method === 'PUT' && r.path === '/v1/blobs').length;
+  const before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => h.log.entries.length > before, 'the first failure'); // The hub has answered: from here the clock may move.
+  for (let s = 0; s < 300; s++) await tick(h, 1000, 2);
+  assert.equal(uploads(), 1); assert.deepEqual(h.replies(thread), []);
+  heal(); await tick(h, 1000);
+  await until(() => h.replies(thread).length > 0, 'the reply'); await tick(h); await settle();
+  assert.equal(h.replies(thread).length, 1); assert.deepEqual(h.replies(thread)[0].attachments?.map(a => a.name), ['turn-1.md']); assert.equal(uploads(), 1);
+  assert.deepEqual(h.log.entries.slice(before).map(e => e.msg).filter(m => m !== 'turn consumed mismatch'), ['session turn stream failed; retrying', 'session turn stream goes on']);
+});
+
+for (const [what, rows] of [['the requester settles', [[10, 1], [40, 5], [100, 20]]], ['the requester cancels', [[10, 2], [40, 20]]],
+  ['the job is settled for its deadline', [[45, 10], [100, 20]]], ['the launcher stops, and its backend loses the session', [[10, 2], [40, 10]]]] as const) {
+  for (const [down, after] of rows) test(`a turn that the ledger did not take for ${down} s is posted although ${what} ${after} s after it works again`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    if (/deadline/.test(what)) { h.clock.advance(DAY - 5 * 60_000 - (down + after) * 1000); await settle(); }
+    const heal = failWrites(h, 'INSERT ON turns'); h.backend.finishTurn(jobId, 'the finished result'); await settle(20);
+    for (let s = 0; s < down; s++) await tick(h, 1000, 2);
+    assert.deepEqual(h.replies(thread), []); heal();
+    for (let s = 0; s < after; s++) await tick(h, 1000, 3);
+    const m = message(thread, REQUESTER, 'end');
+    if (/settles$/.test(what)) m.message.metadata['launch.control'] = 'settle';
+    else Object.assign(m.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (/requester/.test(what)) await h.push('delivery', m);
+    if (/stops/.test(what)) { await h.daemon.stop(); h.backend.lose(jobId); await h.restart(); }
+    await until(() => h.statuses(jobId).length === 3, 'the final status'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt'); await settle();
+    // A stop can cut off the answer to a post, which then goes out again with its key.
+    assert.deepEqual([...new Map(h.replies(thread).map(r => [r.idempotency_key, r.content.text])).values()], ['the finished result']);
+    assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => `${r.state} ${r.note}`))], ['processed undefined']);
+  });
+}
+
+/** For a harness made after it: every upload is refused, or gets no answer. Returns how many there were. */
+function failUploads(t: TestContext, answer: 'refused' | 'unanswered'): () => number {
+  const real = globalThis.fetch; let uploads = 0;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => {
+    // No request of an upload reaches the hub, so none is under way while the clock moves.
+    if (new URL(String(url)).pathname === '/v1/blob-capabilities') return Promise.resolve(new Response('{}', { status: 404 }));
+    if (init?.method !== 'PUT') return real(url, init);
+    uploads++;
+    if (answer === 'refused') return Promise.resolve(new Response('{"error":{"code":"blob_unavailable"}}', { status: 503 }));
+    return new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+  };
+  return () => uploads;
+}
+for (const answer of ['refused', 'unanswered'] as const) for (const margin of [1, 20, 30]) for (const before of [5, 20]) {
+  test(`the reply is out before the deadline although its upload is ${answer} (margin ${margin} s, the turn ends ${before} s before it)`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t, { cfg: { idle: { settle_opaque_ms: '1h', settle_observable_ms: '2h', deadline_margin_ms: `${margin}s` } } });
+    const { jobId, thread } = await launched(h);
+    await settle(); h.clock.advance(DAY - (margin + before) * 1000); await settle();
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result');
+    let left = 0;
+    for (let n = 0; n < 2 * (before + 40) && h.statuses(jobId).length < 3; n++) {
+      await tick(h, 500, 5);
+      if (left || !h.log.entries.some(e => e.msg === 'turn text attachment upload failed')) continue;
+      left = T0 + DAY - h.clock.now(); await until(() => h.replies(thread).length > 0, 'the reply');
+    }
+    assert.ok(left > margin * 1000, `${left} ms left`); await until(() => h.statuses(jobId).length === 3, 'the final status');
+    assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[1]?.content.text, 'the second result');
+  });
+}
+
+for (const what of ['stop', 'cancel'] as const) for (const answer of ['refused', 'unanswered'] as const) for (const waiting of [false, true]) {
+  test(`a ${what} ends an upload that is ${answer} at once${waiting ? ', also when a follow-up waits for the session' : ''}`, async t => {
+    const uploads = failUploads(t, answer), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    // The clock does not move. A daemon that waits for it could not stop at the end of the test either.
+    const soon = (cond: () => boolean, name: string) => until(cond, name).catch(err => { h.daemon.crash(); throw err; });
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    const m = message(thread, REQUESTER, 'next'), c = message(thread, REQUESTER, 'cancel');
+    Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    if (waiting) { await h.push('delivery', m); await settle(); }
+    let expected: string[] = [];
+    if (what === 'cancel') { await h.push('delivery', c); await soon(() => h.statuses(jobId).length === 3, 'the final status'); expected = ['cancelled']; }
+    else {
+      let stopped = false; void h.daemon.stop().then(() => { stopped = true; }); await soon(() => stopped, 'the stop');
+      await h.restart(); await until(() => h.replies(thread).length > 0, 'the reply');
+      if (waiting) { h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply'); expected = ['the second result']; }
+    }
+    await settle(); const [reply, ...rest] = h.sends().filter(s => s.thread_id === thread).slice(2);
+    assert.match(reply.content.text, /the full text could not be attached\]$/); assert.deepEqual(rest.map(s => s.job_status?.state ?? s.content.text), expected);
+    const receipts = (id: string) => [...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))];
+    assert.deepEqual([receipts(d.delivery_id), receipts(m.delivery_id)], [['processed'], !waiting ? [] : what === 'cancel' ? ['failed session_ended'] : ['processed']]);
+  });
+}
+
+test('a long reply is posted although its file is deleted on the hub before the ledger takes the turn', async t => {
+  const real = globalThis.fetch; let gone = false; t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (url, init) => gone && /"turn-1\.md"/.test(String(init?.body)) ? Promise.resolve(new Response('{"error":{"code":"unknown_blob"}}', { status: 422 })) : real(url, init);
+  const h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+  const heal = failWrites(h, 'INSERT ON turns'), before = h.log.entries.length; h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024));
+  await until(() => h.log.entries.length > before, 'the first failure'); gone = true; heal(); await tick(h, 1000);
+  await until(() => h.replies(thread).length > 0, 'the reply'); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.match(h.replies(thread)[0].content.text, /the full text could not be attached\]$/); assert.equal(h.replies(thread)[0].attachments, undefined);
+  h.backend.startTurn(jobId); h.backend.finishTurn(jobId, 'the second result'); await until(() => h.replies(thread).length > 1, 'the second reply');
+  assert.deepEqual(h.replies(thread).slice(1).map(r => r.content.text), ['the second result']);
+});
+
+for (const answer of ['refused', 'unanswered'] as const) {
+  test(`a cancel behind a follow-up also ends an upload that has not begun when it comes and is then ${answer}`, async t => {
+    let go: (() => void) | undefined, held: Promise<void> | undefined, asked = 0;
+    const uploads = failUploads(t, answer), backend = createFakeBackend(), start = backend.launch.bind(backend);
+    backend.launch = async (...args) => { const s = await start(...args), activity = s.activity.bind(s); s.activity = async () => { if (held) { asked++; await held; } return activity(); }; return s; };
+    const h = await harness(t, { backend }), { jobId, thread } = await launched(h); await settle();
+    held = new Promise(resolve => { go = resolve; }); h.clock.advance(60_000); await until(() => asked > 0, 'the idle probe'); // The lane waits for the backend.
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await settle(); await h.push('delivery', message(thread, REQUESTER, 'next')); await settle();
+    const c = message(thread, REQUESTER, 'cancel'); Object.assign(c.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', c); await settle(); assert.equal(uploads(), 0); held = undefined; go!(); // From here the clock does not move.
+    await until(() => h.statuses(jobId).length === 3, 'the final status').catch(err => { h.daemon.crash(); throw err; });
+    assert.deepEqual(h.sends().filter(s => s.thread_id === thread).slice(2).map(s => s.job_status?.state ?? /the full text could not be attached\]$/.test(s.content.text)), [true, 'cancelled']);
+  });
+}
+
+for (const when of ['before the turn ends', 'during the upload'] as const) {
+  test(`a follow-up that came ${when} is not sent to the backend while the launcher stops, but at the next start`, async t => {
+    const uploads = failUploads(t, 'unanswered'), h = await harness(t), { d, jobId, thread } = await launched(h); await settle();
+    const m = message(thread, REQUESTER, 'next'); m.message.priority = 'wake_idle';
+    if (/before/.test(when)) { await h.push('delivery', m); await settle(); }
+    h.backend.finishTurn(jobId, 'x'.repeat(100 * 1024)); await until(() => uploads() > 0, 'the upload');
+    if (/during/.test(when)) { await h.push('delivery', m); await settle(); }
+    let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+    await until(() => stopped, 'the stop').catch(err => { h.daemon.crash(); throw err; });
+    assert.equal(h.backend.sessions()[0].sent.length, 0); assert.deepEqual(h.inspect(l => l.inputs(jobId, ['buffered', 'sending', 'sent']).map(i => [i.deliveryId, i.state])), [[m.delivery_id, 'buffered']]);
+    await h.restart(); await until(() => h.backend.sessions()[0].sent.length > 0, 'the follow-up'); h.backend.finishTurn(jobId, 'the second result');
+    await until(() => h.replies(thread).length > 1, 'the second reply'); await until(() => h.receipts().some(r => r.delivery_id === m.delivery_id), 'its receipt'); await settle();
+    assert.equal(h.backend.sessions()[0].sent.length, 1); assert.equal(h.replies(thread)[1].content.text, 'the second result');
+    for (const id of [d.delivery_id, m.delivery_id]) assert.deepEqual([...new Set(h.receipts().filter(r => r.delivery_id === id).map(r => `${r.state} ${r.note ?? ''}`.trim()))], ['processed']);
+  });
+}
+
+test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
+  const h = await harness(t), { d, jobId, thread } = await launched(h);
+  await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
+  const heal = failWrites(h, 'UPDATE ON outbox'); h.backend.finishTurn(jobId, 'the result');
+  await until(() => outboxLines(h).length === 1, 'the failed write');
+  let stopped = false; void h.daemon.stop().then(() => { stopped = true; });
+  await until(() => stopped, 'the stop, without the clock moving');
+  heal(); await h.restart(); await until(() => h.receipts().some(r => r.delivery_id === d.delivery_id), 'the receipt');
+  assert.equal(new Set(h.replies(thread).map(r => r.idempotency_key)).size, 1);
+});
+
+test('an unattached job also ends in time when its reattach hangs, and at once when the launcher starts in the last minute', async t => {
+  const h = await harness(t);
+  const { jobId } = await launched(h);
+  let hang = false;
+  h.backend.reattach = () => hang ? new Promise(() => {}) : Promise.reject(new Error('fake backend unreachable'));
+  await h.restart();
+  hang = true;
+  await tick(h); // The retry task now waits for ever.
+  // The pass may still find the session, so the job is not ended at its margin but two minutes before its deadline.
+  await tick(h, DAY - MARGIN - 30_000);
+  while (T0 + DAY - h.clock.now() > 150_000) await tick(h);
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+  await tick(h); await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'the job of the hanging reattach');
+
+  hang = false;
+  const late = await launched(h);
+  await h.daemon.stop();
+  h.clock.advance(DAY - 59_000);
+  await h.restart();
+  await until(() => h.statuses(late.jobId).some(s => s.state === 'failed'), 'the job with less than a minute left');
+  assert.deepEqual(h.statuses(late.jobId).at(-1)!.output, { error: 'outcome_unknown', reason: 'deadline' });
+});
+
+test('an ended job on a backend that never resumes is not looked up for ever', async t => {
+  const h = await harness(t, { backend: createFakeBackend({ caps: { resume: 'none' } }) });
+  const { jobId } = await launched(h);
+  let calls = 0;
+  h.backend.reattach = async () => { calls++; throw new Error('acp_reconnect_outcome_unknown: stdio owner unavailable'); };
+  await h.restart();
+  await tick(h, DAY - MARGIN); await tick(h);
+  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'failed job_status');
+  await tick(h, DAY - 90_000); await tick(h);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'kept for a day');
+  await tick(h); await tick(h);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  assert.deepEqual(h.log.entries.filter(e => e.msg === 'ended session given up').map(e => e.meta), [{ jobId, backend: 'fake' }]);
+  const before = calls;
+  for (let n = 0; n < 3; n++) await tick(h, 600_000);
+  assert.equal(calls, before);
 });
 
 test('daemon idle clock parks at 2 s and settles at 4 s of logical time', async t => {

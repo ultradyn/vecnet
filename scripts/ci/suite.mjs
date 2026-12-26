@@ -12,7 +12,7 @@ import { exportWindowsOwner } from './windows-owner.mjs';
 import {prepareLauncherNode, borrowedLauncherNode, cleanupLauncherNode} from './launcher-node-fixture.mjs';
 import { partition } from './partition.mjs';
 import { bounded, runGoGroup, planGo, unweightedGoRoots, nativeGoLanes, nativeGoWorkers, goGroups, goCompileJobs, goCompileEnvironment } from './schedule.mjs';
-import {planNode} from './node-schedule.mjs';
+import {nodeWorkers,planNode} from './node-schedule.mjs';
 import {fileURLToPath} from 'node:url';
 
 const [kind, laneText = '0', groupText = '0'] = process.argv.slice(2);
@@ -174,6 +174,6 @@ if (kind === 'prepare-go') {
         child.once('close',(code,signal)=>code===0?resolve():reject(new Error(`${task.file} failed: exit=${code} signal=${signal}`)));
       });
       console.log(`ci-node-file file=${task.file} shard=${task.shard}/${task.shards} elapsed_ms=${Math.round(performance.now()-started)}`);
-    });
+    },nodeWorkers(process.platform));
   }
 } else throw new Error(`unknown suite: ${kind}`);

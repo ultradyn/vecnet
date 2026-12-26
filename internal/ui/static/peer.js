@@ -573,7 +573,7 @@ export function mount(root, ctx) {
     fill('presence', [res.peers], 'Presence', drawPresence);
     fill('access', [res.peers], 'Scopes and limits', drawAccess);
     fill('principal', [res.peers, res.principals], 'Principal', drawPrincipal);
-    { const f = facts(); routesSec.draw(f, res.routes.get() ? peerRoutes(res.routes.get(), id, f ? f.principalId : '') : null, res.routes.error()); }
+    { const f = facts(); routesSec.draw(f, res.routes.get() ? peerRoutes(res.routes.get(), id, f ? f.principalId : '') : null, res.routes.error(), res.subs.get()); }
     subsSec.draw(res.subs.get(), res.subs.error());
     fill('health', [res.health], 'Delivery health', drawHealth); // titles join in once threads load
     if (res.threads) fill('threads', [res.threads], 'Recent threads', drawThreads);

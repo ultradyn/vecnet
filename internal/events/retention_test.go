@@ -77,9 +77,7 @@ func TestRetentionHardExpiryResubscribeReportsTruncation(t *testing.T) {
 	}
 	// The subscription expires without scanning or accepting this event.
 	env.Now.Advance(31 * 24 * time.Hour)
-	if _, err := env.Hub.PruneEventSlice(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	pruneEvents(context.Background(), t, env.Hub)
 	floor, err := env.Hub.Log.OldestFor(context.Background(), []string{dot})
 	if err != nil || floor != c {
 		t.Fatalf("hard expiry floor=%v err=%v", floor, err)

@@ -54,7 +54,7 @@ func identityStub(t *testing.T, k hubid.Key, mutate func(*envelope.HubIdentity))
 	t.Helper()
 	calls := &atomic.Int32{}
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/hub/identity" {
 			if r.URL.Path == "/v1/peers" {
 				w.Write([]byte(`{"peers":[]}`))
@@ -197,7 +197,7 @@ func TestVerifyHubChecks(t *testing.T) {
 	t.Run("relay", func(t *testing.T) {
 		const publicURL = "https://relay.example"
 		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			if r.URL.Path != "/v1/hub/identity" || r.Header.Get("Authorization") != "" || r.Header.Get("X-Vecnet-Client") != "" {
 				t.Error("unexpected identity request or credential")
@@ -239,9 +239,9 @@ func TestVerifyHubChecks(t *testing.T) {
 		t.Fatalf("public http was not refused before a request: %v, %d requests", publicErr, publicRequests.Load())
 	}
 	var redirected atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { redirected.Add(1) }))
+	target := receivedDestination(t, &redirected)
 	defer target.Close()
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
+	relay := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
 	defer relay.Close()
 	if _, _, e := verifyHub(ctx, relay.URL, k.Pubkey(), false); e == nil || redirected.Load() != 0 {
 		t.Fatalf("followed identity redirect: %v %d", e, redirected.Load())
@@ -337,7 +337,7 @@ func TestMCPTOFUAfterPreflight(t *testing.T) {
 	key := testIdentityKey(t, "1")
 	var identities, posts atomic.Int32
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/hub/identity" {
 			identities.Add(1)
 			if r.Header.Get("Authorization") != "" {

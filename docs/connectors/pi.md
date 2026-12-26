@@ -85,7 +85,7 @@ Binding follows [PROTOCOL §13.9](../PROTOCOL.md#139-claude-code-hook-vecnet-hoo
 
 ## Qualification
 
-The end-to-end probe `scripts/pi-hook-probe.py` runs real `pi --mode rpc` against an isolated `PI_CODING_AGENT_DIR`, a loopback OpenAI-compatible stub model, a disposable hub, and this checkout's binaries. It checks five things:
+The end-to-end probe `scripts/pi-hook-probe.py` runs real `pi --mode rpc` against an isolated `PI_CODING_AGENT_DIR`, a loopback OpenAI-compatible stub model, a disposable hub, and this checkout's binaries. It checks seven things:
 
 1. The installed extension binds the profile to the session and records pi's own pid.
 2. A message sent before a prompt reaches the model in that prompt's first request.
@@ -93,4 +93,4 @@ The end-to-end probe `scripts/pi-hook-probe.py` runs real `pi --mode rpc` agains
 4. The bash tool's `PI_SESSION_ID` equals the bound session.
 5. The bash tool's `PI_SESSION_FILE` is that session's `.jsonl`.
 6. A post-tool poll that is still running when the session is replaced (`new_session` over RPC) is not stored into the abandoned transcript: the new session's first prompt carries the delivery.
-7. A carried delivery whose replacement session is quit before its first prompt is persisted in the sidecar beside that session file and delivered by a later `pi --session <file>` on its first prompt.
+7. A carried delivery whose replacement session is quit before its first prompt is persisted in the sidecar beside that session file and delivered by a later `pi --session <file>`. Without `VECNET_PROFILE`, that session's first prompt only binds the profile, so the delivery comes with its second.

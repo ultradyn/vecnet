@@ -39,6 +39,7 @@ export interface Ledger {
   cursor(): string | null; setCursor(c: string): void;
   admit(row: Omit<IngressRow, "state" | "note">): boolean;                 // false: duplicate delivery_id
   queued(limit: number): IngressRow[]; finishIngress(deliveryId: string, state: "done" | "failed", note?: string): void;
+  deliveryThread(deliveryId: string): string | undefined;                   // the thread of an admitted Delivery
   createJob(row: Omit<JobRow, "statusSeq" | "terminal" | "turns" | "updatedAt" | "reattachPending" | "endedAt">): boolean; // false: job_id exists
   job(jobId: string): JobRow | undefined; jobByThread(threadId: string): JobRow | undefined;
   jobByEscalationThread(threadId: string): JobRow | undefined;
@@ -62,6 +63,7 @@ export interface Ledger {
   counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): number; // unique key: a second enqueue of a key is a no-op returning the first id
+  enqueued(key: string): boolean;                                           // in any state: sent rows stay
   pendingOutbox(limit: number, now: number): OutboxRow[];                   // state pending and notBefore <= now, in id order
   markOutbox(id: number, state: "sent" | "failed", result?: unknown): void; deferOutbox(id: number, notBefore: number): void;
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
@@ -147,6 +149,7 @@ export function openLedger(path: string, clock: Clock): Ledger {
     admit: row => insert('ingress', row.deliveryId, { ...row, state: 'queued', note: null }),
     queued: limit => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit),
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
+    deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),
     job: id => get<JobRow>('jobs', id),
     jobByThread: id => rows<JobRow>('jobs', "json_extract(data, '$.threadId') = ?", [id])[0],
@@ -201,6 +204,7 @@ export function openLedger(path: string, clock: Clock): Ledger {
         .run(kind, key, JSON.stringify(payload), tag, clock.now(), clock.now());
       return Number(db.prepare('SELECT id FROM outbox WHERE key = ?').get(key)!.id);
     },
+    enqueued: key => db.prepare('SELECT 1 FROM outbox WHERE key = ?').get(key) !== undefined,
     pendingOutbox: (limit, now) => outboxRows('state = ? AND not_before <= ?', ['pending', now], limit),
     // attempts counts completed dispatch cycles (retryHub's internal retries share a cycle).
     markOutbox(id, state, result) { db.prepare('UPDATE outbox SET state = ?, result = ?, attempts = attempts + 1 WHERE id = ?').run(state, JSON.stringify(result) ?? null, id); },
