@@ -330,6 +330,10 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	code := m.Run()
+	if err := strayHooks("."); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
 	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir, home} {
 		if dir == "" {
 			continue

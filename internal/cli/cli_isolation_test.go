@@ -18,21 +18,25 @@ import (
 // variables that its test chose.
 const cliIsolated = "CLI_TEST_ISOLATED"
 
-// cliRealClients are the programs that vecnet looks for on PATH and that would
-// change the settings of the person who runs the tests.
-var cliRealClients = []string{"claude", "codex", "agy", "gemini", "pi"}
+// cliRealClients are the programs that must not be on the PATH of the tests:
+// they would change the settings of the person who runs them. vecnet itself
+// runs claude; the others are a precaution. pi is not here, because Linux
+// distributions have another program of that name; its settings are hidden by
+// the private home.
+var cliRealClients = []string{"claude", "codex", "agy", "gemini"}
 
-// isolateCLITests hides the AI clients, their settings and the home directory
-// of the person who runs the tests. A test that forgets to set them itself, or
-// that fails before its own guard, would otherwise run the real claude and
-// write to its real settings. It returns the directory to remove afterwards.
+// cliHookDirs are where a hook install without --settings writes. A test that
+// forgets the option finds no repository and would write them beside its sources.
+var cliHookDirs = []string{".claude", ".codex", ".agents", ".pi"}
+
+// isolateCLITests hides from the tests what belongs to the person who runs
+// them: the AI clients and their settings, the home directory, the repository
+// and configuration of git, the service manager and the clipboard. A test that
+// forgets to replace them itself, or that fails before its own guard, would
+// otherwise change the real ones. It returns the directory to remove afterwards.
 func isolateCLITests() (string, error) {
 	if os.Getenv(cliIsolated) != "" {
 		return "", nil
-	}
-	path, err := pathWithoutClients(os.Getenv("PATH"), []string{"git", "node", "sh"})
-	if err != nil {
-		return "", err
 	}
 	base, err := filepath.EvalSymlinks(os.TempDir())
 	if err != nil {
@@ -41,6 +45,14 @@ func isolateCLITests() (string, error) {
 	home, err := platform.MkdirTemp(base, "vecnet-cli-home-")
 	if err != nil {
 		return "", err
+	}
+	path, err := pathWithoutClients(os.Getenv("PATH"), filepath.Join(home, "path"), runtime.GOOS != "windows")
+	if err != nil {
+		return home, err
+	}
+	above, err := filepath.Abs("..")
+	if err != nil {
+		return home, err
 	}
 	for _, entry := range os.Environ() {
 		if key, _, _ := strings.Cut(entry, "="); clientVariable(key) {
@@ -53,6 +65,8 @@ func isolateCLITests() (string, error) {
 	if runtime.GOOS == "windows" {
 		set["USERPROFILE"] = home
 	}
+	set["GIT_CONFIG_GLOBAL"], set["GIT_CONFIG_NOSYSTEM"] = os.DevNull, "1"
+	set["GIT_CEILING_DIRECTORIES"] = above // The checkout is not found from the package's directory.
 	for key, value := range set {
 		if err := os.Setenv(key, value); err != nil {
 			return home, err
@@ -61,72 +75,132 @@ func isolateCLITests() (string, error) {
 	return home, nil
 }
 
-// clientVariable reports whether a variable points vecnet or a client at
-// settings or at a session. VECNET_TEST_ and VECNET_LOCAL_MAINTENANCE are
-// switches for the tests.
+// strayHooks names the hook directories that a test left beside its sources.
+func strayHooks(dir string) error {
+	for _, name := range cliHookDirs {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("a test installed hooks in %s: give it --settings or a directory of its own, and remove this one", filepath.Join(dir, name))
+		}
+	}
+	return nil
+}
+
+// clientVariable reports whether a variable leads vecnet, a client, git or a
+// service manager to something of the person who runs the tests. VECNET_TEST_
+// and VECNET_LOCAL_MAINTENANCE are switches for the tests.
 func clientVariable(key string) bool {
 	key = strings.ToUpper(key)
 	if strings.HasPrefix(key, "VECNET_TEST_") || key == "VECNET_LOCAL_MAINTENANCE" {
 		return false
 	}
-	return key == "CLAUDECODE" || slices.Contains([]string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"}, key) ||
-		slices.ContainsFunc([]string{"CLAUDE_", "CODEX_", "VECNET_", "ANTIGRAVITY_", "GEMINI_", "PI_"}, func(p string) bool { return strings.HasPrefix(key, p) })
+	return slices.Contains([]string{"CLAUDECODE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+		"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY"}, key) ||
+		slices.ContainsFunc([]string{"CLAUDE_", "CODEX_", "VECNET_", "ANTIGRAVITY_", "GEMINI_", "PI_", "GIT_"}, func(p string) bool { return strings.HasPrefix(key, p) })
 }
 
-// pathWithoutClients leaves out every directory of path that holds a client. A
-// tool that only such a directory had is looked up through its links: a link in
-// ~/.local/bin often leads to a directory of its own.
-func pathWithoutClients(path string, tools []string) (string, error) {
+// pathWithoutClients replaces every directory of path that holds a client by a
+// directory of links to its other files, made below links, so that the tests
+// find the same tools in the same order. Without link such a directory is left
+// out: programs on Windows look for their files beside themselves.
+func pathWithoutClients(path, links string, link bool) (string, error) {
 	var keep []string
-	find := func(dirs []string, name string) string {
-		for _, dir := range dirs {
-			if file, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
-				return file
-			}
-		}
-		return ""
-	}
-	hasClient := func(dir string) bool {
-		return slices.ContainsFunc(cliRealClients, func(name string) bool { return find([]string{dir}, name) != "" })
-	}
-	all := slices.DeleteFunc(filepath.SplitList(path), func(dir string) bool { return !filepath.IsAbs(dir) })
-	for _, dir := range all {
-		if !hasClient(dir) {
-			keep = append(keep, dir)
-		}
-	}
-	for _, tool := range tools {
-		had := find(all, tool)
-		if had == "" || find(keep, tool) != "" {
+	for i, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
 			continue
 		}
-		file, err := filepath.EvalSymlinks(had)
+		client := slices.IndexFunc(cliRealClients, func(name string) bool { return clientIn(dir, name) })
+		if client < 0 {
+			keep = append(keep, dir)
+			continue
+		}
+		if !link {
+			fmt.Fprintf(os.Stderr, "tests run without %s on PATH: it holds %s\n", dir, cliRealClients[client])
+			continue
+		}
+		files, err := os.ReadDir(dir)
 		if err != nil {
 			return "", err
 		}
-		if dir := filepath.Dir(file); !hasClient(dir) && find([]string{dir}, tool) != "" {
-			keep = append(keep, dir)
-			continue
+		mirror := filepath.Join(links, fmt.Sprint(i))
+		if err := os.MkdirAll(mirror, 0o700); err != nil {
+			return "", err
 		}
-		return "", fmt.Errorf("%s is only in a directory that also holds an AI client (%s); put it in another directory of PATH to run these tests", tool, filepath.Dir(had))
+		for _, file := range files {
+			if slices.Contains(cliRealClients, file.Name()) {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(dir, file.Name()), filepath.Join(mirror, file.Name())); err != nil {
+				return "", err
+			}
+		}
+		keep = append(keep, mirror)
 	}
 	return strings.Join(keep, string(os.PathListSeparator)), nil
 }
 
+func clientIn(dir, name string) bool {
+	_, err := exec.LookPath(filepath.Join(dir, name))
+	return err == nil
+}
+
 func TestCLITestsAreIsolated(t *testing.T) {
-	for _, name := range cliRealClients {
+	for _, name := range []string{"claude", "codex", "agy", "gemini"} {
 		if file, err := exec.LookPath(name); err == nil {
 			t.Errorf("the tests can run the real %s: %s", name, file)
 		}
 	}
+	above, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]string{"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CEILING_DIRECTORIES": above}
+	for key, want := range set {
+		if got := os.Getenv(key); got != want {
+			t.Errorf("%s=%q, want %q", key, got, want)
+		}
+	}
 	for _, entry := range os.Environ() {
-		if key, _, _ := strings.Cut(entry, "="); clientVariable(key) {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, ours := set[key]; !ours && clientVariable(key) {
 			t.Errorf("%s reaches the tests", key)
 		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || !strings.HasPrefix(filepath.Base(home), "vecnet-cli-home-") {
 		t.Errorf("home of the tests: %s %v", home, err)
+	}
+	if out, err := exec.Command("git", "rev-parse", "--show-toplevel").CombinedOutput(); err == nil {
+		t.Errorf("git finds the checkout of the tests: %s", out)
+	}
+}
+
+func TestClientVariable(t *testing.T) {
+	for _, key := range []string{"CLAUDECODE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "codex_home", "VECNET_CONFIG", "VECNET_PROFILE", "ANTIGRAVITY_X",
+		"GEMINI_API_KEY", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+		"DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "GIT_DIR", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"} {
+		if !clientVariable(key) {
+			t.Errorf("%s would reach the tests", key)
+		}
+	}
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "SystemRoot", "GITHUB_ACTIONS", "VECNET_TEST_X", "VECNET_LOCAL_MAINTENANCE", "CI_LAUNCHER_NODE_FIXTURE"} {
+		if clientVariable(key) {
+			t.Errorf("%s would be taken from the tests", key)
+		}
+	}
+}
+
+func TestStrayHooks(t *testing.T) {
+	for _, name := range []string{".claude", ".codex", ".agents", ".pi"} {
+		dir := t.TempDir()
+		if err := strayHooks(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := strayHooks(dir); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
@@ -135,16 +209,15 @@ func TestPathWithoutClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	program := func(dir, name string) string {
+	program := func(dir, name string) {
 		t.Helper()
 		file := filepath.Join(root, dir, platform.Exe(name))
-		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(file, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		if err := os.WriteFile(file, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		return file
 	}
 	list := func(dirs ...string) string {
 		for i, dir := range dirs {
@@ -153,23 +226,33 @@ func TestPathWithoutClients(t *testing.T) {
 		return strings.Join(dirs, string(os.PathListSeparator))
 	}
 	program("plain", "git")
-	program("mixed", "claude")
-	program("mixed", "tool")
-	program("other", "tool")
-	node := program("node", "node")
-
-	got, err := pathWithoutClients(list("mixed", "plain", "other"), []string{"git", "tool", "absent"})
-	if want := list("plain", "other"); err != nil || got != want {
+	for _, name := range []string{"claude", "codex", "agy", "gemini"} {
+		program(name, name)
+		program(name, "node")
+		got, err := pathWithoutClients(list(name, "plain"), "", false)
+		if want := list("plain"); err != nil || got != want {
+			t.Errorf("%s: got %q %v, want %q", name, got, err, want)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	relative := "relative" + string(os.PathListSeparator)
+	got, err := pathWithoutClients(relative+list("plain", "claude", "codex"), filepath.Join(root, "links"), true)
+	if want := list("plain", "links/2", "links/3"); err != nil || got != want {
 		t.Fatalf("got %q %v, want %q", got, err, want)
 	}
-	if got, err = pathWithoutClients(list("mixed", "plain"), []string{"tool"}); err == nil || !strings.Contains(err.Error(), "tool is only in a directory") {
-		t.Fatalf("a tool that would be lost: %q %v", got, err)
+	for _, dir := range []string{"links/2", "links/3"} {
+		files, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil || len(files) != 1 || files[0].Name() != "node" {
+			t.Errorf("%s holds %v %v, want node alone", dir, files, err)
+		}
 	}
-	if err := os.Symlink(node, filepath.Join(root, "mixed", platform.Exe("node"))); err != nil {
-		t.Skipf("no links here: %v", err)
+	link, err := os.Stat(filepath.Join(root, "links/2/node"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err = pathWithoutClients(list("mixed", "plain"), []string{"node"})
-	if want := list("plain", "node"); err != nil || got != want {
-		t.Fatalf("got %q %v, want %q", got, err, want)
+	if real, err := os.Stat(filepath.Join(root, "claude/node")); err != nil || !os.SameFile(link, real) {
+		t.Errorf("another node than the one beside claude: %v", err)
 	}
 }
