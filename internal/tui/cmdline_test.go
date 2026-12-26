@@ -637,6 +637,125 @@ func TestHelpGolden(t *testing.T) {
 	})
 }
 
+// helpText is every line of the help that scrolling shows, without the frame.
+func helpText(t *testing.T, m *Model, p *pump, w, h int) string {
+	t.Helper()
+	var lines []string
+	for range 200 {
+		frame := strings.Split(plainAt(t, m, w, h), "\n")
+		assertFrame(t, strings.Join(frame, "\n"), w, h)
+		body := frame[2 : h-3]
+		if len(lines) == 0 {
+			lines = append(lines, body...)
+		} else if last := body[len(body)-1]; last != lines[len(lines)-1] {
+			lines = append(lines, last)
+		} else {
+			return strings.Join(lines, "\n")
+		}
+		p.press("j")
+	}
+	t.Fatal("the help never ends")
+	return ""
+}
+
+func TestHelpScrolls(t *testing.T) {
+	open := func(t *testing.T, w, h int) (*Model, *pump) {
+		_, m, p := chatOpen(t)
+		p.press("?")
+		plainAt(t, m, w, h)
+		return m, p
+	}
+	t.Run("every command and description at 80x24", func(t *testing.T) {
+		m, p := open(t, 80, 24)
+		text := helpText(t, m, p, 80, 24)
+		if !m.Help {
+			t.Fatal("scrolling closed the help")
+		}
+		words := strings.Join(strings.Fields(strings.ReplaceAll(text, "┃", " ")), " ")
+		for name, c := range m.Commands {
+			if c.Hidden {
+				continue
+			}
+			if !strings.Contains(text, ":"+name) {
+				t.Errorf("no :%s in the help:\n%s", name, text)
+			}
+			_, desc, ok := strings.Cut(c.Help, "  ")
+			if !ok {
+				desc = c.Help
+			}
+			for _, word := range strings.Fields(desc) {
+				if !strings.Contains(words, word) {
+					t.Errorf(":%s: %q is cut:\n%s", name, word, text)
+				}
+			}
+		}
+	})
+	t.Run("keys", func(t *testing.T) {
+		m, p := open(t, 80, 24)
+		body := func() string { return strings.Join(strings.Split(plainAt(t, m, 80, 24), "\n")[2:21], "\n") }
+		first := body()
+		for _, keys := range [][2]string{{"j", "k"}, {"down", "up"}, {"pgdown", "pgup"}, {"space", "pgup"}, {"ctrl+d", "ctrl+u"}, {"G", "g"}, {"end", "home"}} {
+			p.press(keys[0])
+			if !m.Help || body() == first {
+				t.Fatalf("%s: Help %v, or the help did not move", keys[0], m.Help)
+			}
+			p.press(keys[1])
+			if !m.Help || body() != first {
+				t.Fatalf("%s: Help %v, or the help is not back at its start", keys[1], m.Help)
+			}
+		}
+		p.press("k", "x")
+		if !m.Help || body() != first {
+			t.Fatalf("Help %v after keys that have no use here", m.Help)
+		}
+		p.press("G", "j")
+		last := body()
+		p.press("j", "pgdown")
+		if body() != last {
+			t.Fatal("the help scrolls past its end")
+		}
+		p.press("?", "?")
+		if !m.Help || body() != first {
+			t.Fatal("the help does not open at its start")
+		}
+	})
+	t.Run("a key before the first frame", func(t *testing.T) {
+		_, m, p := chatOpen(t)
+		plainAt(t, m, 80, 24)
+		p.press("?", "j")
+		if !m.Help || m.helpTop != 1 {
+			t.Fatalf("Help %v, first line %d", m.Help, m.helpTop)
+		}
+	})
+	t.Run("says how", func(t *testing.T) {
+		m, _ := open(t, 80, 24)
+		if head := strings.Split(plainAt(t, m, 80, 24), "\n")[1]; !strings.Contains(head, "j/k scroll  pgup/pgdn page  esc close") {
+			t.Fatalf("title %q", head)
+		}
+	})
+	for _, key := range []string{"esc", "q", "?"} {
+		t.Run(key+" closes", func(t *testing.T) {
+			m, p := open(t, 80, 24)
+			p.press("j", key)
+			if m.Help || m.ctx.Err() != nil {
+				t.Fatalf("Help %v, quit %v", m.Help, m.ctx.Err())
+			}
+		})
+	}
+	t.Run("a taller window shows the rest", func(t *testing.T) {
+		m, p := open(t, 80, 24)
+		p.press("G")
+		frame := plainAt(t, m, 140, 60)
+		if !strings.Contains(frame, "global keys") || !strings.Contains(frame, ":thread") || strings.Contains(frame, "j/k scroll") {
+			t.Fatalf("not the whole help:\n%s", frame)
+		}
+		p.press("x")
+		if m.Help {
+			t.Fatal("a help that shows whole closes on any key")
+		}
+	})
+}
+
 func TestCommands(t *testing.T) {
 	t.Run("q", func(t *testing.T) {
 		m, p, _ := cmdModel(t, newClock())

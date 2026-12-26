@@ -39,7 +39,7 @@ func (m *Model) updateKey(msg tea.KeyPressMsg) tea.Cmd {
 		if key == "ctrl+c" {
 			return m.quit()
 		}
-		m.Help = false
+		m.onHelpKey(key)
 		return nil
 	}
 	switch key {
@@ -55,6 +55,7 @@ func (m *Model) updateKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case "?":
 		m.Help = true
+		m.helpTop, m.helpEnd, m.helpRows = 0, 0, 0
 		return nil
 	case "ctrl+l":
 		return m.reloadAll()
@@ -68,6 +69,39 @@ func (m *Model) updateKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	return m.active().Update(msg, m)
+}
+
+// onHelpKey scrolls a help that is longer than the screen. One that shows whole
+// closes on any key.
+func (m *Model) onHelpKey(key string) {
+	if m.helpRows == 0 { // the key came before the first frame of the help
+		m.render()
+	}
+	top := m.helpTop
+	switch key {
+	case "j", "down":
+		top++
+	case "k", "up":
+		top--
+	case "pgdown", "space":
+		top += m.helpRows
+	case "pgup":
+		top -= m.helpRows
+	case "ctrl+d":
+		top += m.helpRows / 2
+	case "ctrl+u":
+		top -= m.helpRows / 2
+	case "g", "home":
+		top = 0
+	case "G", "end":
+		top = m.helpEnd
+	case "esc", "q", "?":
+		m.Help = false
+	}
+	if m.helpEnd == 0 {
+		m.Help = false
+	}
+	m.helpTop = min(max(top, 0), m.helpEnd)
 }
 
 // updatePaste sends bracketed paste to whatever is taking text.

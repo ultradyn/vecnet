@@ -79,7 +79,7 @@ The six-rule JSON above is a **merge fragment, not a replacement lifecycle docum
 
 Rollback must keep remote reads and delete jobs operating: switching to `disk` only changes new uploads. The hub refuses to abandon retained remote objects without usable R2 config/credentials. Back up the complete SQLite metadata and hub namespace; neither a DB backup nor a Fly volume snapshot backs up R2 object bytes. Restore planning must preserve object references, immutable deadlines, quota reservations, tombstones and delete jobs. Existing disk blobs still need volume backups; durable spills/source JSON and avatars are in the DB.
 
-For offline verification use `BB_HOST=x-p35 BB_JOBS=2 just bb just test`, `just test-ui`, `just ln-check` and `just validate-protocol` through the same wrapper. The protocol gate validates synthetic redacted grant/complete/get/error fixtures and rejects CLI SQLite dependencies. The coordinator owns fixture-only UI screenshots at the master merge; do not substitute those for the separately authorized real-provider/browser acceptance above.
+For offline verification use `BB_HOST=x-p35 BB_JOBS=2 just bb just test`, `just test-ui`, `just ln-check` and `just validate-protocol` through the same wrapper. The protocol gate validates synthetic redacted grant/complete/get/error fixtures. The coordinator owns fixture-only UI screenshots at the master merge; do not substitute those for the separately authorized real-provider/browser acceptance above.
 
 ## First deploy
 
