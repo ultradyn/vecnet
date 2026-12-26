@@ -1,7 +1,7 @@
 // DOM helpers. Peer-supplied strings become text nodes and attribute values
 // here; nothing in the UI parses a string into markup (PROTOCOL §14.2). Text
-// and the attributes a reader sees or hears pass through clean(), so a control or bidi override in a peer's
-// name cannot reorder the words around it.
+// and the attributes a reader sees or hears pass through clean(), so a control
+// or bidi override in a peer's name cannot reorder the words around it.
 import { clean, idParts } from './format.js';
 import { peerHref } from './peer-model.js';
 
