@@ -93,7 +93,7 @@
         "seconds": 0.527
       },
       "connectors/hub-client/test/platform.test.ts": {
-        "seconds": 0.979
+        "seconds": 3.7
       },
       "connectors/hub-client/test/stream.test.ts": {
         "seconds": 0.541
@@ -166,6 +166,9 @@
       },
       "connectors/launcher/test/plugins.test.ts": {
         "seconds": 0.646
+      },
+      "connectors/launcher/test/cancelled-command.test.ts": {
+        "seconds": 3.3
       },
       "connectors/launcher/test/redact.test.ts": {
         "seconds": 9.9
@@ -342,6 +345,9 @@
       },
       "connectors/launcher/test/plugins.test.ts": {
         "seconds": 1.266
+      },
+      "connectors/launcher/test/cancelled-command.test.ts": {
+        "seconds": 7.2
       },
       "connectors/launcher/test/redact.test.ts": {
         "seconds": 5.8

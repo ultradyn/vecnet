@@ -213,7 +213,7 @@ const within = (ms: number, ended: Promise<unknown>) => Promise.race([ended.then
 test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' }), ended = once(child, 'exit');
   t.after(() => { child.kill('SIGKILL'); });
-  const limit = terminateOnWindows(t, child, 'setTimeout(() => {}, 15000)', 50);
+  const limit = terminateOnWindows(t, child, 'setTimeout(() => {}, 15000)', 300);
   assert.equal(await within(5000, ended), 'ended'); assert.equal(limit, 30_000);
 });
 test('a taskkill that needs 6 seconds still ends the program behind the command on Windows', { timeout: 30000 }, async t => {
