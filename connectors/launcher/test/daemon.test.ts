@@ -4,7 +4,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1265,4 +1265,82 @@ test('the daemon routes on the path as requested, so a link out of ~/.config sti
       fidelity: { kind: 'reported', command: 'none', paths: 'reported', host: 'none' }, backend_raw: {} } });
   await until(() => h.sends().some(s => s.kind === 'approval_request'), 'approval_request');
   assert.deepEqual(h.sends().find(s => s.kind === 'approval_request')!.recipients, [OPERATOR]);
+});
+
+/** What `vecnet repair` reads before it restarts the launcher. */
+function restartStatus(h: Harness): { sessions: number; written_at: number; pid: number; process_start: string } {
+  return JSON.parse(readFileSync(join(h.dir, 'status.json'), 'utf8'));
+}
+const endsWithLauncher = () => createFakeBackend({ caps: { resume: 'none' } });
+
+test('the status file counts the sessions that a restart ends, at each change and at least every 30 s', async t => {
+  const h = await harness(t, { backend: endsWithLauncher() });
+  assert.equal(restartStatus(h).sessions, 0);
+  assert.equal(restartStatus(h).pid, process.pid);
+  if (process.platform === 'linux') {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    assert.equal(restartStatus(h).process_start, stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+  }
+  if (process.platform !== 'win32') assert.equal(statSync(join(h.dir, 'status.json')).mode & 0o7777, 0o600);
+  const { jobId } = await launched(h);
+  assert.equal(restartStatus(h).sessions, 1);
+  const before = restartStatus(h).written_at;
+  await tick(h);
+  assert.equal(restartStatus(h).written_at, before + 30_000);
+  assert.equal(restartStatus(h).sessions, 1);
+  // The next process has not this session, and nothing is left to end.
+  h.backend.failReattach(1);
+  await h.restart();
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+  assert.equal(restartStatus(h).sessions, 0);
+});
+
+test('a session that the backend can resume does not count for a restart', async t => {
+  const h = await harness(t);
+  await launched(h);
+  assert.equal(restartStatus(h).sessions, 0);
+});
+
+test('a drain file holds back a new job, at most 60 s, and only one for this process', async t => {
+  const h = await harness(t, { backend: endsWithLauncher() });
+  const drain = (pid: number, at: number) => writePrivate(join(h.dir, 'drain.json'), JSON.stringify({ schema: 1, pid, written_at: at }));
+  const waits = async () => {
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d); await settle();
+    return { jobId, held: h.statuses(jobId).length === 0 };
+  };
+  drain(process.pid, h.clock.now());
+  const first = await waits();
+  assert.equal(first.held, true);
+  assert.equal(restartStatus(h).sessions, 0, 'a job that waits is not running');
+  for (let n = 0; n < 59; n++) { h.clock.advance(1000); await settle(0); }
+  assert.equal(h.statuses(first.jobId).length, 0);
+  for (let n = 0; n < 2; n++) { h.clock.advance(1000); await settle(0); }
+  await until(() => h.statuses(first.jobId).some(s => s.state === 'running'), 'the job after the drain');
+  assert.equal(restartStatus(h).sessions, 1);
+  drain(process.pid + 1, h.clock.now());
+  const other = await waits();
+  await until(() => h.statuses(other.jobId).some(s => s.state === 'running'), 'a drain for another process');
+});
+
+test('a job that a drain held back is accepted by the launcher that starts next', async t => {
+  const h = await harness(t, { backend: endsWithLauncher() });
+  writePrivate(join(h.dir, 'drain.json'), JSON.stringify({ schema: 1, pid: process.pid, written_at: h.clock.now() }));
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d); await settle();
+  assert.equal(h.statuses(jobId).length, 0);
+  await h.restart();
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the held job');
+  assert.equal(h.launches(), 1);
+});
+
+test('the note about a lost session of a backend without resume promises no reattach', async t => {
+  const h = await harness(t, { backend: endsWithLauncher() });
+  const { thread } = await launched(h);
+  h.backend.failReattach(100);
+  await h.restart();
+  for (let n = 0; n < 11; n++) await tick(h);
+  await until(() => h.replies(thread).length === 1, 'the note');
+  const text = h.replies(thread)[0].content.text!;
+  assert.match(text, /cannot resume a session/); assert.match(text, /cancel it/); assert.doesNotMatch(text, /reattached/);
 });

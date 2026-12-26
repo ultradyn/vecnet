@@ -24,6 +24,8 @@ export interface DispatchDeps {
   backends(): Map<string, { caps: BackendCapabilities; health: BackendHealth }>;
   /** The lane of an open job (created on demand); undefined once the job has ended. */
   lane(jobId: string): SessionLane | undefined;
+  /** Asked before a job is accepted. Waits while the launcher is about to be restarted, and rejects when it stops. */
+  mayStart?(jobId: string, backend: string, signal: AbortSignal): Promise<void>;
   /** Called after an accept has committed: create the lane, launch, attach and track. */
   accepted(jobId: string): void;
   /** Called after each row, so presence can report a changed load. */
@@ -171,6 +173,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (!parsed.ok) { refuse(row, jobId, { error: parsed.error, reason: parsed.reason }); return; }
     const req = parsed.req;
     if (!await requesterResolved(row, req, signal)) return;
+    // The row stays queued if the launcher stops first, for the one that starts then.
+    try { await deps.mayStart?.(req.jobId, req.input.backend, signal); } catch (err) { if (signal.aborted) return; throw err; }
     // No await between the gate and its commit: concurrent lanes cannot both take the last slot.
     const account = accountKeyFor(policyKeyFor(req.requester, dir, cfg), req.requester), now = clock.now();
     const gate = gateLaunch({ sender: req.requester, req, dir, cfg, counts: ledger.counts(), launchesLastHour: ledger.launchesSince(account, now - 3_600_000),
