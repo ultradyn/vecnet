@@ -120,10 +120,13 @@ repair with it still updates the managed runtime, which keeps a private copy, an
 hooks and saved enrollments that need the installed CLI. Enrollment through a temporary or
 `npx` copy writes hooks that call `vecnet` from `PATH`, and warns if there is none: install
 it with `npm install -g vecnet`. On Windows such hooks name the installed `vecnet.exe` by its
-absolute path, and setup stays pending while there is none; write that path in hooks that you
-add by hand too, because Windows can run a `vecnet.exe` planted in the project for a bare
-name. Enrollment through a build in a worktree writes hooks that
-call that build, and warns: run `vecnet repair` with the installed CLI before you delete it.
+absolute path, because Windows can run a `vecnet.exe` planted in the project for a bare
+name. Setup stays pending while there is none, also over older hooks with the bare name.
+Hooks that you add by hand need the path too, quoted for PowerShell:
+`"command": "& 'C:\\path\\to\\vecnet.exe' hook --client codex --event user-prompt"`. The
+[Claude Code guide](claude-code.md#set-up) lists the commands that replace an old
+installation of any client. Enrollment through a build in a worktree writes hooks that call
+that build, and warns: run `vecnet repair` with the installed CLI before you delete it.
 
 While registered hooks call a missing executable, for example a development build that
 you have since deleted, `vecnet repair --status` says `pending` and names the project. Run
