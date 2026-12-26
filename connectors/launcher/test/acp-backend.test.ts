@@ -13,6 +13,7 @@ import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import { PermissionRefused } from '../src/backend.ts';
 import { redactText } from '../src/redact.ts';
+import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
 
@@ -168,6 +169,22 @@ for (const scenario of ['v2', 'auth', 'no-mode', 'new-exit', 'init-hold']) test(
   assert.equal((await f.calls()).filter(c => c.method === 'initialize').length, 1);
 });
 
+test('only a claude preset disallows the plan mode tools in session/new', async t => {
+  for (const [provider, meta] of [['claude', { claudeCode: { options: { disallowedTools: ['EnterPlanMode', 'ExitPlanMode'] } } }], ['agy', undefined]] as const) {
+    const f = await fixture(t); f.config.presets.fake.provider = provider;
+    const h = await f.launch(); await eventsUntil(h, finished);
+    assert.deepEqual((await f.calls()).find(c => c.method === 'session/new')?.params._meta, meta, provider);
+  }
+});
+
+for (const [scenario, warned] of [['mode-change', 1], ['mode-change-idle', 1], ['plan-mode', 1], ['exit', 0]] as const) test(`a session stopped for its permission mode says so in the log and at its end: ${scenario}`, async t => {
+  const f = await fixture(t, scenario), order: string[] = [];
+  f.ctx.log.warn = (msg, meta) => { order.push(JSON.stringify([msg, meta])); };
+  const h = await f.launch(), exit = (await eventsUntil(h, e => { if (e.type === 'process_exited') order.push('exit'); return e.type === 'process_exited'; })).at(-1);
+  assert.equal(exit?.type === 'process_exited' && exit.reason, warned ? 'acp_permission_mode_changed' : undefined);
+  assert.deepEqual(order, [...(warned ? ['["acp session stopped",{"code":"acp_permission_mode_changed"}]'] : []), 'exit']);
+});
+
 for (const scenario of ['bad-stdout', 'exit', 'mode-change']) test(`transport or permission-policy loss ends unknown, without synthetic completed turn: ${scenario}`, async t => {
   const f = await fixture(t, scenario), h = await f.launch();
   const events = await eventsUntil(h, e => e.type === 'state' && e.state.kind === 'ended');
@@ -176,6 +193,58 @@ for (const scenario of ['bad-stdout', 'exit', 'mode-change']) test(`transport or
   await eventsUntil(h, e => e.type === 'process_exited');
   assert.equal((await f.backend.reattach(h.ref, f.hooks)).found, 'none');
   await assert.rejects(f.launch(), /outcome_unknown/);
+});
+
+// One word for each event: the text of a progress event, or the kind of any other one.
+const outline = (events: TurnEvent[]) => events.map(e => e.type === 'progress' ? e.summary.replace(/^ACP text: /, '') : e.type === 'state' ? e.state.kind : e.type);
+
+for (const [advance, after] of [[999, ['three four']], [1000, ['three ', 'four']], [-3600000, ['three ', 'four']]] as const) {
+  test(`streamed text is one progress event a second, and none is held back when an approval is asked or the turn ends: ${advance} ms`, async t => {
+    const f = await fixture(t, 'stream-ask'); let now = Date.parse('2026-11-08T00:00:00Z'), asked: string[] = [];
+    f.ctx.now = () => new Date(now);
+    f.hooks.onPermissionRequest = async () => { now += advance; asked = [...f.values.keys()]; return { optionId: 'yes', decidedBy: 'peer_parent' }; };
+    const h = await f.launch(), events = await eventsUntil(h, finished), final = events.at(-1);
+    assert.deepEqual(outline(events), ['idle', 'turn_running', 'turn_started', 'one ', 'two ', 'waiting_approval', 'turn_running', ...after, 'turn_finished']);
+    assert.equal(final?.type === 'turn_finished' && final.finalText, 'one two three four');
+    assert.deepEqual(asked.filter(k => k.startsWith('event:')), []);
+    assert.deepEqual(await eventsUntil(h, finished), events, 'a second reader gets the same events from the start');
+  });
+}
+
+test('the backend drops an ended session, and with it the events it holds in memory', async t => {
+  for (const [scenario, preset] of [['normal', true], ['exit', true], ['no-mode', false]] as const) {
+    const f = await fixture(t, scenario), { handles } = f.backend as unknown as { handles: Map<string, SessionHandle> };
+    if (!preset) await assert.rejects(f.launch(), /launch_failed/);
+    else { const h = await f.launch(); if (scenario === 'normal') { await eventsUntil(h, finished); assert.equal(handles.size, 1); await h.settle('requested'); } await eventsUntil(h, e => e.type === 'process_exited'); }
+    assert.equal(handles.size, 0, scenario);
+  }
+});
+
+test('hundreds of streamed chunks and tool updates are neither hundreds of events nor of ledger writes', async t => {
+  const f = await fixture(t, 'stream-many'), store = f.ctx.store, set = store.set; let writes = 0;
+  store.set = (k, v) => { writes++; set(k, v); };
+  f.ctx.now = () => new Date('2026-11-08T00:00:00Z');
+  const h = await f.launch(), events = await eventsUntil(h, finished), final = events.at(-1);
+  const text = 'one two ' + Array.from({ length: 300 }, (_, i) => i + ' ').join('');
+  assert.equal(final?.type === 'turn_finished' && final.finalText, text);
+  assert.deepEqual(outline(events), ['idle', 'turn_running', 'turn_started', 'one ', text.slice(4) + '\nACP tool in_progress', 'turn_finished']);
+  assert.ok(writes < 10, `${writes} ledger writes`);
+});
+
+for (const scenario of ['stream-lost', 'stream-hold']) {
+  test(`text that is still held back comes before the end of the session: ${scenario}`, async t => {
+    const f = await fixture(t, scenario); f.ctx.now = () => new Date('2026-11-08T00:00:00Z');
+    const h = await f.launch();
+    if (scenario === 'stream-hold') { await eventsUntil(h, e => e.type === 'progress'); await h.settle('cancel'); }
+    const events = await eventsUntil(h, e => e.type === 'state' && e.state.kind === 'ended');
+    assert.deepEqual(outline(events).map(e => e.replace(/\nACP tool failed$/, '')), ['idle', 'turn_running', 'turn_started', 'one ', 'two ', 'ended']);
+  });
+}
+
+test('streamed text is never taken for the note that a backend waits for an approval in its own interface', async t => {
+  const f = await fixture(t, 'stream-wait'), h = await f.launch(), events = await eventsUntil(h, finished);
+  assert.ok(events.some(e => e.type === 'progress'));
+  assert.deepEqual(events.filter(e => e.type === 'progress' && APPROVAL_WAIT.test(e.summary)), []);
 });
 
 test('unknown client request receives JSON-RPC method-not-found; no terminal code executes', async t => {

@@ -1219,6 +1219,8 @@ test('ack observation never posts ack or receipts', unixChild, async t => {
     assert.ok(!argv.includes('--ack') && !argv.includes('ack') && !argv.includes('receipt') && !argv.includes('--auto-ack'),
       `a child acked or posted a receipt: ${line}`);
   }
+  // The child logs its arguments before it answers.
+  for (let i = 0; i < 200 && f.kv.claim('dly_s1') !== undefined; i++) await settle(25);
   assert.equal(f.kv.claim('dly_s1'), undefined, 'an empty complete window retires the settled tombstone');
 });
 
