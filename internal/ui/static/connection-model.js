@@ -48,6 +48,7 @@ export function createOutage(now = Date.now) {
         pause() {
           down.delete(me);
           lost = true;
+          last = 0; // hiding the tab cut both waits short: no planned try is due any more
           for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
         },
         // up: the hub answered. Only a sure answer starts the waits afresh, and

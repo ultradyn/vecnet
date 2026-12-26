@@ -160,6 +160,29 @@ test('a tab that is hidden while the hub is away asks no more often than its pum
   await w.close();
 });
 
+test('a tab that is left for a moment while the hub is away goes on asking', { timeout: 30000 }, async t => {
+  for (const random of [() => 0, () => 0.5, () => 1]) {
+    for (const [times, away] of [[1, 3000], [5, 5000]]) {
+      const tab = fakeTab(), w = page(t, random, tab);
+      await w.pass(1000);
+      await w.go(0);
+      await w.pass(60000);
+      for (let i = 0; i < times; i++) {
+        if (i) await w.pass(away);
+        tab.set(true);
+        await w.pass(away);
+        tab.set(false);
+      }
+      w.asked = [];
+      await w.pass(90000);
+      // 15 s and a fifth is the longest wait between two tries, 50 ms a step of the clock.
+      const gaps = w.asked.slice(1).map((a, i) => a.at - w.asked[i].at), most = Math.max(...gaps);
+      assert.ok(gaps.length > 4 && most <= 18050, `left ${times} times, random ${random()}: no request for ${most} ms`);
+      await w.close();
+    }
+  }
+});
+
 test('a stream that the other one leaves alone goes on with its own long wait, until the hub answers', () => {
   let at = 1e12;
   const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
