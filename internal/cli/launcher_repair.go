@@ -652,7 +652,8 @@ var errLauncherLeft = errors.New("project is no longer in the launcher")
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
-		if err != nil && err != errLauncherKept && err != errLauncherLeft {
+		var deferred *launcherDeferredError
+		if err != nil && err != errLauncherKept && err != errLauncherLeft && !errors.As(err, &deferred) {
 			err = fmt.Errorf("managed launcher upgrade pending: %w", err)
 		}
 	}()
@@ -860,6 +861,25 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if launcherHash(config) != meta.ConfigSHA256 {
 		return done, errors.New("launcher config changed; review and reinstall explicitly")
 	}
+	// mayRestart asks what a restart ends. From then on the launcher takes no new
+	// job, until this returns or 60 s are over.
+	release := func() {}
+	defer func() { release() }()
+	mayRestart := func() error {
+		release()
+		sessions, end, e := launcherAskDrain(config)
+		release = end
+		if automatic {
+			if e == nil && sessions != 0 {
+				e = launcherDefer(root, target.Raw, sessions)
+			}
+			return e
+		}
+		if a.launcherEnds == nil {
+			return nil
+		}
+		return a.launcherEnds(meta.Profile, sessions)
+	}
 	unitRoot, err := launcherOpenDir(filepath.Dir(meta.UnitPath), filepath.Dir(meta.UnitPath), false)
 	if err != nil {
 		return done, err
@@ -872,6 +892,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	manifest, err := launcherManagedRead(root, "install.json")
 	if err != nil {
 		return done, err
+	}
+	if automatic {
+		if err = launcherStillDeferred(root, target.Raw); err != nil {
+			return done, err
+		}
 	}
 	if intent == nil && bytes.Equal(current, target.Raw) {
 		if !bytes.Equal(unit, target.Unit) || !bytes.Equal(manifest, target.Manifest) {
@@ -956,6 +981,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if !bytes.Equal(configNow, config) || !bytes.Equal(unitNow, unit) || !bytes.Equal(manifestNow, manifest) || !bytes.Equal(metadataNow, baseline) {
 			return done, errors.New("launcher files changed during staging; preserve installation")
 		}
+		if state.Active == "active" {
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			return done, err
 		}
@@ -976,6 +1006,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		if err = launcherStage(target); err != nil {
 			return done, err
+		}
+		if state.Active == "active" {
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
 		}
 		if superseded {
 			if err = ctx.Err(); err != nil {
@@ -1013,6 +1048,12 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	if intent.WasActive {
+		if state.Active == "active" {
+			// A job may have come in after all, when the steps above took long.
+			if err = mayRestart(); err != nil {
+				return done, err
+			}
+		}
 		if err = a.launcherManagerRestart(target.Meta); err != nil {
 			return done, err
 		}
@@ -1074,6 +1115,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherSyncDir(root); err != nil {
 		return done, err
 	}
+	_ = root.Remove(launcherDeferredFile)
 	launcherPruneBinaries(ctx, target.Meta)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version

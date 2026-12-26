@@ -67,6 +67,9 @@ func launcherRepairFixture(t *testing.T, active bool) (launcherFixture, *app, st
 	}
 	// This replaces only the external systemd boundary. All ownership, CAS,
 	// snapshots, staging and durable publications execute against real files.
+	if active {
+		launcherTestSessions(t, f, 0)
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 state=%s
 unit=%s
@@ -95,6 +98,18 @@ esac
 		t.Fatal(err)
 	}
 	return f, a, project, art, state
+}
+
+// launcherTestSessions has this process be the running launcher, with n sessions.
+func launcherTestSessions(t *testing.T, f launcherFixture, n int) {
+	t.Helper()
+	if err := os.MkdirAll(f.paths.State, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status := launcherSessions{Schema: 1, PID: os.Getpid(), ProcessStart: procStart(os.Getpid()), WrittenAt: time.Now().UnixMilli(), Sessions: n}
+	if err := os.WriteFile(filepath.Join(f.paths.State, launcherStatusFile), launcherManagedJSON(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 func shellLauncherTestQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 func launcherTestRead(t *testing.T, path string) []byte {

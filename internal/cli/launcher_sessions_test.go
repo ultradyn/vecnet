@@ -1,0 +1,184 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// launcherUpgradeFixture is a launcher of 0.2.8 that 0.3.0 may upgrade by itself.
+func launcherUpgradeFixture(t *testing.T, active bool) (launcherFixture, *app, string, localArtifact, string) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	f, a, project, art, state := launcherRepairFixture(t, active)
+	localVersion = "0.3.0"
+	return f, a, project, art, state
+}
+func launcherTestCommands(t *testing.T, state string) string {
+	t.Helper()
+	return string(launcherTestRead(t, filepath.Join(state, "commands")))
+}
+
+// Only the user may end a session. Whatever automatic repair cannot be sure of
+// waits, and leaves no trace in what is installed.
+func TestLauncherAutomaticRepairWaitsForSessions(t *testing.T) {
+	stale := func(age time.Duration, change func(*launcherSessions)) func(*testing.T, launcherFixture) {
+		return func(t *testing.T, f launcherFixture) {
+			launcherTestSessions(t, f, 0)
+			path := filepath.Join(f.paths.State, launcherStatusFile)
+			var s launcherSessions
+			if err := json.Unmarshal(launcherTestRead(t, path), &s); err != nil {
+				t.Fatal(err)
+			}
+			s.WrittenAt = time.Now().Add(-age).UnixMilli()
+			change(&s)
+			if err := os.WriteFile(path, launcherManagedJSON(s), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	same := func(*launcherSessions) {}
+	for name, tc := range map[string]struct {
+		prepare func(*testing.T, launcherFixture)
+		want    string
+	}{
+		"two sessions": {func(t *testing.T, f launcherFixture) { launcherTestSessions(t, f, 2) }, "pending: 2 active sessions"},
+		"one session":  {func(t *testing.T, f launcherFixture) { launcherTestSessions(t, f, 1) }, "pending: 1 active session,"},
+		"no file": {func(t *testing.T, f launcherFixture) {
+			if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+				t.Fatal(err)
+			}
+		}, "does not say"},
+		"stale file":             {stale(2*time.Minute, same), "does not say"},
+		"file of a dead process": {stale(0, func(s *launcherSessions) { s.PID = 1 << 30 }), "does not say"},
+		"file of another start":  {stale(0, func(s *launcherSessions) { s.ProcessStart = "1" }), "does not say"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			tc.prepare(t, f)
+			before := [][]byte{launcherTestRead(t, f.paths.Unit), launcherTestRead(t, f.paths.Manifest), launcherTestRead(t, art.Path)}
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			var deferred *launcherDeferredError
+			if !errors.As(err, &deferred) || !strings.HasPrefix(err.Error(), "pending: ") || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "vecnet repair") {
+				t.Fatalf("not deferred: %v", err)
+			}
+			for i, path := range []string{f.paths.Unit, f.paths.Manifest, art.Path} {
+				if !bytes.Equal(before[i], launcherTestRead(t, path)) {
+					t.Errorf("the deferral published %s", path)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Errorf("the deferral left an intent: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(f.paths.State, launcherDrainFile)); !os.IsNotExist(err) {
+				t.Errorf("the launcher still takes no job: %v", err)
+			}
+			if log := launcherTestCommands(t, state); strings.Contains(log, "restart") || strings.Contains(log, "daemon-reload") {
+				t.Fatalf("the deferral went to the service manager: %s", log)
+			}
+			// Other passes within the next minutes do not ask again, a later one does.
+			launcherTestSessions(t, f, 0)
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("asked again at once: %v", err)
+			}
+			path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+			var d launcherDeferred
+			if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+				t.Fatal(err)
+			}
+			d.At = d.At.Add(-10 * time.Minute)
+			if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
+				t.Fatalf("after ten minutes: %v", err)
+			}
+			if !strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+				t.Fatal("not restarted")
+			}
+		})
+	}
+}
+
+// The same holds when an earlier repair stopped before its restart.
+func TestLauncherAutomaticRepairWaitsForSessionsOnResume(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	failure := filepath.Join(state, "fail-reload")
+	if err := os.WriteFile(failure, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+		t.Fatal("a failed service manager counted as done")
+	}
+	if err := os.Remove(failure); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestSessions(t, f, 1)
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	if strings.Contains(launcherTestCommands(t, state), "restart") {
+		t.Fatal("restarted a launcher with a session")
+	}
+}
+
+// A stopped launcher has no sessions, whatever its last file says.
+func TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing(t *testing.T) {
+	f, a, project, art, _ := launcherUpgradeFixture(t, false)
+	launcherTestSessions(t, f, 3)
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLauncherExplicitRepairSaysWhatItEnds(t *testing.T) {
+	for _, tc := range []struct {
+		sessions int
+		yes, ok  bool
+		says     string
+	}{
+		{0, false, true, ""},
+		{2, false, false, "ends 2 active sessions"},
+		{2, true, true, "ends 2 active sessions"},
+	} {
+		t.Run(fmt.Sprintf("sessions=%d yes=%t", tc.sessions, tc.yes), func(t *testing.T) {
+			f, _, _, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSessions(t, f, tc.sessions)
+			before := launcherTestRead(t, art.Path)
+			args := []string{"repair"}
+			if tc.yes {
+				args = append(args, "--yes")
+			}
+			var out, errs bytes.Buffer
+			code := RunContext(t.Context(), args, strings.NewReader("y\n"), &out, &errs, func(k string) string { return f.env[k] })
+			restarted := strings.Contains(launcherTestCommands(t, state), "--user restart ")
+			if (code == 0) != tc.ok || restarted != tc.ok || bytes.Equal(before, launcherTestRead(t, art.Path)) == tc.ok {
+				t.Fatalf("exit %d, restarted %t\n%s\n%s", code, restarted, &out, &errs)
+			}
+			if !strings.Contains(errs.String(), tc.says) || !tc.ok && !strings.Contains(out.String()+errs.String(), "vecnet repair --yes") {
+				t.Fatalf("%s\n%s", &out, &errs)
+			}
+		})
+	}
+}
+
+// A launcher of an earlier version cannot say what a restart ends. The user is
+// told so, and is not kept from the upgrade that brings the answer.
+func TestLauncherExplicitRepairGoesOnWithoutAStatus(t *testing.T) {
+	f, _, _, _, state := launcherUpgradeFixture(t, true)
+	if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	code := RunContext(t.Context(), []string{"repair"}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+	if code != 0 || !strings.Contains(launcherTestCommands(t, state), "--user restart ") || !strings.Contains(errs.String(), "does not say how many") {
+		t.Fatalf("exit %d\n%s\n%s", code, &out, &errs)
+	}
+}

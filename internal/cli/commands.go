@@ -107,7 +107,7 @@ messaging:
        one peer recipient per user, never --as or a principal; never clears an opt-out
   projects list [--json] | projects forget PATH
        private local installation inventory; forgetting leaves hooks and ownership intact
-  repair [--status] [--json]
+  repair [--status] [--yes] [--json]
        reconcile all registered managed files/runtime and retry pending enrollment; --status reads the last result
   hook rebind [--profile P] [--client pi|claude]
        hand off the profile's hook to this agent session (run from its tool)
@@ -303,10 +303,13 @@ type app struct {
 	localRuntime        func(context.Context) error // runtime port for disposable setup fixtures
 	// An explicit per-app inventory also enters the task check on other OSes
 	// for isolated repair fixtures. Nil retains native platform selection.
-	localLauncherTasks   func(context.Context) ([]string, error)
-	localRepairStart     func(*exec.Cmd) error // process port for isolated maintenance tests
-	localProjectRoot     string                // saved enrollment target during repair; never ownership
-	localEnrollmentRetry bool                  // saved intent must never clear durable unbind opt-out
+	localLauncherTasks func(context.Context) ([]string, error)
+	localRepairStart   func(*exec.Cmd) error // process port for isolated maintenance tests
+	// launcherEnds is asked before an explicit repair restarts a launcher with that
+	// many sessions, -1 if it does not say. Nil agrees.
+	launcherEnds         func(profile string, sessions int) error
+	localProjectRoot     string // saved enrollment target during repair; never ownership
+	localEnrollmentRetry bool   // saved intent must never clear durable unbind opt-out
 }
 
 // exit prints err and maps it to an exit code. Preferences commands use the

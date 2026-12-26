@@ -1002,7 +1002,7 @@ func (a *app) claimLocalLaunchers(root string, completed map[string]localArtifac
 }
 
 func (a *app) cmdLocalRepair(args []string) error {
-	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag})
+	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag, "yes": boolFlag})
 	if err != nil {
 		return err
 	}
@@ -1067,6 +1067,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	defer unlock()
 	a = &worker
+	a.launcherEnds = a.launcherEndsSessions(o.has("yes"))
 	automatic := o.has("background")
 	if automatic {
 		// An explicit repair, or one by a newer copy, may have run since this
