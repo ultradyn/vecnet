@@ -38,7 +38,7 @@ const START_HOLD_MS = 3_600_000;
  * operator; `reserved`/`attempting` are live. */
 const RETIRABLE = new Set<ClaudeClaimState>(['released', 'refused', 'held', 'expired']);
 const BACKOFF = [1000, 2000, 4000, 8000, 15_000];
-const KEY = /^[0-9a-f]{64}$/, GENERATION = /^[0-9a-f]{32}$/, CURSOR = /^e\d{1,19}\.\d{1,19}$/, HUB_ID = /^[\x21-\x7e]{1,256}$/, DELIVERY = /^[A-Za-z0-9_-]{1,128}$/, NATIVE = /^[A-Za-z0-9._:-]{1,128}$/, THREAD = /^thr_[A-HJKMNP-TV-Z0-9]{26}$/, MESSAGE = /^msg_[A-HJKMNP-TV-Z0-9]{26}$/;
+const KEY = /^[0-9a-f]{64}$/, GENERATION = /^[0-9a-f]{32}$/, CURSOR = /^e\d{1,19}\.\d{1,19}$/, HUB_ID = /^[\x21-\x7e]{1,256}$/, DELIVERY = /^[A-Za-z0-9_-]{1,128}$/, NATIVE = /^[A-Za-z0-9._:-]{1,128}$/, UNREAD = /^[a-z_]{1,32}$/, THREAD = /^thr_[A-HJKMNP-TV-Z0-9]{26}$/, MESSAGE = /^msg_[A-HJKMNP-TV-Z0-9]{26}$/;
 /** Known message kinds. Only `message` is ever a native candidate; the others
  * are known non-instructions and are staged past, while an unlisted kind
  * stalls the window (fail closed). */
@@ -132,8 +132,9 @@ export interface ClaudeCandidatePage {
 
 /** One ack-observation window: the delivery ids the hub still holds unacked
  * from the scope's acked cursor. `complete` only when the window was not
- * truncated, so absence proves the hub acked (or expired) the delivery. */
-export interface ClaudeAckWindow { deliveryIds: Set<string>; complete: boolean }
+ * truncated, so absence proves the hub acked (or expired) the delivery.
+ * `next` is the cursor after it, where a truncated one goes on. */
+export interface ClaudeAckWindow { deliveryIds: Set<string>; complete: boolean; next?: string }
 
 export interface ClaudeDeliveryAdapterDeps {
   pool: WatchPool;
@@ -145,8 +146,9 @@ export interface ClaudeDeliveryAdapterDeps {
   fetchSnapshot?: () => Promise<ClaudeSnapshot | undefined>;
   fetchCandidates?: (coordinates: ClaudeDeliveryScopeCoordinates, cursor: string | undefined) => Promise<ClaudeCandidatePage | undefined>;
   /** The read-only ack-observation read. Defaults to the pinned inbox child
-   * with no `--since` (the hub's acked cursor) and a 200-event limit. */
-  fetchAckWindow?: (coordinates: ClaudeDeliveryScopeCoordinates) => Promise<ClaudeAckWindow | undefined>;
+   * from the hub's acked cursor, or from `since`, with a limit of ACK_WINDOW
+   * events unless the caller names one. */
+  fetchAckWindow?: (coordinates: ClaudeDeliveryScopeCoordinates, since?: string, limit?: number) => Promise<ClaudeAckWindow | undefined>;
   /** Process port for the scoped inbox and watch children and the default
    * transport (node's spawn unless a test injects one). */
   spawnChild?: typeof spawn;
@@ -381,10 +383,10 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
   const inbox = spawnClaudeInbox(env, clock, spawnChild);
   const fetchCandidates = deps.fetchCandidates ?? inbox;
   // The ack read is the same pinned inbox child (the binding's VECNET_CONFIG,
-  // the invalid-config refusal): no --since, so it reads from the hub's
+  // the invalid-config refusal): without --since it reads from the hub's
   // acked cursor, and never --ack.
-  const fetchAckWindow = deps.fetchAckWindow ?? (async (coordinates: ClaudeDeliveryScopeCoordinates): Promise<ClaudeAckWindow | undefined> => {
-    const page = await inbox(coordinates, undefined, ACK_WINDOW);
+  const fetchAckWindow = deps.fetchAckWindow ?? (async (coordinates: ClaudeDeliveryScopeCoordinates, since?: string, limit = ACK_WINDOW): Promise<ClaudeAckWindow | undefined> => {
+    const page = await inbox(coordinates, since, limit);
     if (!page || page.cursorRejected === true || !Array.isArray(page.events)) return undefined;
     const deliveryIds = new Set<string>();
     for (const event of page.events) {
@@ -392,7 +394,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       if (!DELIVERY.test(event.deliveryId)) return undefined; // An unreadable row proves nothing.
       deliveryIds.add(event.deliveryId);
     }
-    return { deliveryIds, complete: page.events.length < ACK_WINDOW };
+    return { deliveryIds, complete: page.events.length < limit, ...(page.nextCursor ? { next: page.nextCursor } : {}) };
   });
   const transport = deps.transport ?? spawnClaudeDeliver(env, clock, spawnChild);
   const baseEnv = cliEnvironment(Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => typeof e[1] === 'string')));
@@ -427,8 +429,13 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * predates the gap. A key enters only once its baseline read has persisted
    * (a failed read leaves it out, so the next pass retries the head rather
    * than replaying the gap from a stale cursor); a pass with a proven
-   * snapshot removes every key it did not admit; stop clears the set. */
+   * snapshot removes every key that it refused; stop clears the set. */
   const established = new Set<string>();
+  /** Established keys that a pass could not check, until everything that came
+   * in meanwhile is staged. The hooks went on without this adapter, so a wake
+   * goes out only while the hub still has its message unacked. */
+  const paused = new Set<string>();
+  const unreadLogged = new Set<string>();
 
   /** One pass's claim view: built by a single claimRows() scan, then kept
    * current in memory by every save and delete this adapter makes, so no
@@ -502,12 +509,16 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
   async function runPass(): Promise<void> {
     passRunning = true;
     scopeFailures = 0;
-    let failed = false;
+    let failed = false, unread: ClaudeSnapshotBinding[] = [];
     try {
       const snapshot = await bounded(fetchSnapshot(), CHILD_TIMEOUT, clock);
       if (!running) return;
-      if (!snapshot || !Array.isArray(snapshot.bindings)) throw new Error('snapshot_unavailable');
+      if (!snapshot || !Array.isArray(snapshot.bindings)) {
+        for (const key of established) paused.add(key);
+        throw new Error('snapshot_unavailable');
+      }
       let admitted = snapshot.bindings.filter(admittedRow);
+      unread = snapshot.bindings.filter(unreadRow);
       if (admitted.length > 1) {
         // The first canary is a single scope. More than one qualifying row
         // means the record cannot be trusted: admit none (fail closed).
@@ -518,17 +529,23 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         admitted = [];
       } else ambiguousLogged = false;
       admissions = new Map(admitted.map(row => [row.binding_key, row.generation]));
-      // A proven snapshot ends any previous admission this pass does not
-      // repeat: the next pass that admits the key again re-baselines.
-      for (const key of [...established]) if (!admissions.has(key)) established.delete(key);
-      subscribeWatches(admitted);
+      const unknown = new Set(unread.map(row => row.binding_key));
+      tellUnread(unread, unknown);
+      // A proven snapshot ends any previous admission that it refuses: the
+      // next pass that admits the key again re-baselines. A binding that could
+      // not be checked is only left alone in this pass.
+      for (const key of [...established]) {
+        if (unknown.has(key)) paused.add(key);
+        else if (!admissions.has(key)) { established.delete(key); paused.delete(key); }
+      }
+      subscribeWatches(admitted, unread);
       // The snapshot is proven, so the admitted set is known (possibly
       // empty): one scan builds this pass's index, then the fence sweep
       // drains every claim of a scope that is no longer admitted, in its
       // own lane, even when nothing is admitted at all.
       index = buildIndex(claimRows());
-      const keys = new Set(admitted.map(row => row.binding_key));
-      await enqueue(FENCE_LANE, async () => fenceSweep(keys));
+      const keep = new Set([...admitted, ...unread].map(row => row.binding_key));
+      await enqueue(FENCE_LANE, async () => fenceSweep(keep));
       if (admitted.length) {
         await Promise.all(admitted.map(row => enqueue(row.binding_key, () =>
           {
@@ -541,9 +558,10 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       admissions = new Map(); // An unproven pass marks nothing native.
     } finally {
       passRunning = false;
-      if (failed || scopeFailures > 0) {
+      // One that could not be checked is looked at again soon, if no other one needs the passes.
+      if (failed || scopeFailures > 0 || (unread.length > 0 && admissions.size === 0)) {
         failStreak++;
-        log.warn('claude_delivery_reconcile_failed', { streak: failStreak });
+        if (failed || scopeFailures > 0) log.warn('claude_delivery_reconcile_failed', { streak: failStreak });
         if (running && backoff === undefined) scheduleBackoff();
       } else failStreak = 0;
       if (running && passQueued && backoff === undefined) schedulePass();
@@ -574,20 +592,48 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * Every flag must be exactly `true`: a snapshot from an older CLI without
    * `canary` or `witness` admits nothing. Anything else stays legacy. */
   function admittedRow(row: ClaudeSnapshotBinding): boolean {
+    const admission = obj(row?.admission);
+    return eligibleRow(row) && row.state === 'registered' && admission.live === true && admission.witness === true && admission.unread === undefined;
+  }
+
+  /** Neither admitted nor refused: the CLI could not read something that
+   * decides it, and nothing that it did read says no. */
+  function unreadRow(row: ClaudeSnapshotBinding): boolean {
+    const { unread } = obj(row?.admission);
+    return eligibleRow(row) && (row.state === 'registered' || row.state === 'blocked') && typeof unread === 'string' && UNREAD.test(unread);
+  }
+
+  /** The part of the admission that needs no file of the binding's own. */
+  function eligibleRow(row: ClaudeSnapshotBinding): boolean {
     const admission = obj(row?.admission), scope = obj(row?.scope);
-    return row.state === 'registered' && typeof row.binding_key === 'string' && KEY.test(row.binding_key) &&
+    return typeof row.binding_key === 'string' && KEY.test(row.binding_key) &&
       typeof row.generation === 'string' && GENERATION.test(row.generation) &&
-      admission.live === true && admission.policy === true && admission.version_qualified === true &&
-      admission.canary === true && admission.witness === true && row.scope !== undefined && scope.as === undefined &&
+      admission.policy === true && admission.version_qualified === true &&
+      admission.canary === true && row.scope !== undefined && scope.as === undefined &&
       claudeConfigPathValid(scope.config) && HUB_ID.test(scope.hub_identity ?? '') &&
       HUB_ID.test(scope.profile ?? '') && HUB_ID.test(scope.hub_endpoint ?? '') &&
       HUB_ID.test(scope.caller ?? '') && scope.caller.startsWith('peer_') && scope.recipient === scope.caller;
   }
 
-  function subscribeWatches(admitted: ClaudeSnapshotBinding[]): void {
+  /** One line when a binding cannot be checked, and one when it can again. */
+  function tellUnread(unread: ClaudeSnapshotBinding[], unknown: Set<string>): void {
+    for (const row of unread) {
+      if (unreadLogged.has(row.binding_key)) continue;
+      unreadLogged.add(row.binding_key);
+      log.warn('claude_delivery_binding_unread', { scope: row.binding_key, unread: row.admission!.unread });
+    }
+    for (const scope of [...unreadLogged]) {
+      if (unknown.has(scope)) continue;
+      unreadLogged.delete(scope);
+      log.warn('claude_delivery_binding_recovered', { scope, admitted: admissions.has(scope) });
+    }
+  }
+
+  function subscribeWatches(admitted: ClaudeSnapshotBinding[], unread: ClaudeSnapshotBinding[]): void {
     // A watch is pinned to the generation and config it was opened under: a
     // change to either reopens it, so it never outlives its binding config.
-    const wanted = new Map(admitted.map(row => [row.binding_key, row.generation + '\0' + row.scope!.config!]));
+    // That of a binding that could not be checked stays, but none is opened.
+    const wanted = new Map([...admitted, ...unread].map(row => [row.binding_key, row.generation + '\0' + row.scope!.config!]));
     for (const [key, was] of [...opened]) {
       if (wanted.get(key) === was) continue;
       releases.get(key)?.(); releases.delete(key); opened.delete(key);
@@ -649,14 +695,14 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     return next;
   }
 
-  /** The disable drain: every claim whose scope is not admitted this pass
-   * (a disabled, opted-out, unwitnessed or vanished scope) and is not in
+  /** The disable drain: every claim whose scope this pass refused (a
+   * disabled, opted-out, unwitnessed or vanished scope) and that is not in
    * flight is fenced, never resent. A `reserved` claim was proven unwritten
    * and is released; an `attempting` one may have written bytes and becomes
    * `uncertain`. Settled tombstones are left as they are. */
-  function fenceSweep(admitted: Set<string>): void {
+  function fenceSweep(keep: Set<string>): void {
     for (const [scope, rows] of [...index.byScope]) {
-      if (admitted.has(scope)) continue;
+      if (keep.has(scope)) continue;
       for (const { claim, raw } of [...rows]) {
         if (inFlight.has(claim.deliveryId)) continue;
         let next: ClaudeClaimRecord;
@@ -668,6 +714,30 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         if (saveIfCurrent(next, raw)) log.info('claude_delivery_claim_fenced', { deliveryId: next.deliveryId, scope, state: next.state });
       }
     }
+  }
+
+  /** Those of `wanted` that the hub still has unacked, and maybe others. Reads
+   * on from the acked cursor until it has met them all or the log ends. */
+  async function unackedOf(row: ClaudeSnapshotBinding, wanted: string[]): Promise<Set<string>> {
+    const seen = new Set<string>();
+    let since: string | undefined, limit = ACK_WINDOW;
+    while (wanted.some(id => !seen.has(id))) {
+      const window = await bounded(fetchAckWindow(scopeCoordinates(row), since, limit), FETCH_TIMEOUT, clock);
+      // A page of long messages can be more than the inbox child may answer.
+      if (running && !window && limit > STAGE_BATCH) { limit = STAGE_BATCH; continue; }
+      if (!running || !window || !(window.deliveryIds instanceof Set)) throw new Error('ack_window_unavailable');
+      for (const id of window.deliveryIds) seen.add(id);
+      if (window.complete === true) break;
+      if (!CURSOR.test(window.next ?? '') || window.next === since) throw new Error('ack_window_unavailable');
+      since = window.next;
+    }
+    return seen;
+  }
+
+  /** End a claim that was never sent and whose message the hub no longer has unacked. */
+  function endGone(claim: ClaudeClaimRecord, raw: string): void {
+    const gone: ClaudeClaimRecord = { ...claim, state: 'expired', dispositionReason: 'gone_before_start', hubAckObserved: true, updatedAt: clock.now() };
+    if (saveIfCurrent(gone, raw)) log.info('claude_delivery_absent_from_acked_window', { deliveryId: claim.deliveryId, scope: claim.scope });
   }
 
   /** Read-only hub ack observation for one admitted scope, at most every
@@ -692,9 +762,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
           // Live work is never marked. But a claim that waits because no send
           // can be started has nothing left to send without its message.
           if (claim.state === 'attempting' || (claim.state === 'reserved' && !starts.waiting())) continue;
-          const over = claim.state === 'reserved' ? { state: 'expired' as const, dispositionReason: 'gone_before_start' } : {};
+          if (claim.state === 'reserved') { endGone(claim, raw); continue; }
           // Mark a copy: a refused (superseded) write leaves no flag behind.
-          const marked: ClaudeClaimRecord = { ...claim, ...over, hubAckObserved: true, updatedAt: clock.now() };
+          const marked: ClaudeClaimRecord = { ...claim, hubAckObserved: true, updatedAt: clock.now() };
           if (saveIfCurrent(marked, raw)) log.info('claude_delivery_absent_from_acked_window', { deliveryId: claim.deliveryId, scope });
         }
       }
@@ -715,12 +785,15 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * admission this process established for the key) it is always released
    * fenced: it was staged before a not-admitted gap — a stop, crash or
    * kill-switch outage of any length — and its message has been on the
-   * legacy path since. A foreign `attempting` claim may have written bytes:
-   * retain and surface `uncertain`, never resend. */
+   * legacy path since. After a pause (see `paused`) one whose message the hub
+   * no longer has unacked ends unsent. A foreign `attempting` claim may have
+   * written bytes: retain and surface `uncertain`, never resend. */
   async function recoverScope(row: ClaudeSnapshotBinding, rebaseline: boolean): Promise<void> {
     // The ledger gives them by delivery id, which falls when the hub's clock is set back.
     // stageScope() gives each a later createdAt than the ones that waited before it.
     const waiting = [...(index.byScope.get(row.binding_key) ?? [])].sort((a, b) => a.claim.createdAt - b.claim.createdAt);
+    const unacked = paused.has(row.binding_key)
+      ? await unackedOf(row, waiting.filter(({ claim }) => claim.state === 'reserved' && claim.generation === row.generation).map(({ claim }) => claim.deliveryId)) : undefined;
     for (const { claim, raw } of waiting) {
       if (inFlight.has(claim.deliveryId)) continue;
       if (claim.state === 'attempting') {
@@ -739,6 +812,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
           }
           continue;
         }
+        if (unacked && !unacked.has(claim.deliveryId)) { endGone(claim, raw); continue; }
         await attempt(row, { ...claim }, raw); // Reschedule with the current owner, on a copy.
       }
     }
@@ -762,6 +836,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       typeof head.nextCursor !== 'string' || !CURSOR.test(head.nextCursor)) throw new Error('baseline_unavailable');
     kv.set(SCOPE_PREFIX + row.binding_key, JSON.stringify({ v: 1, generation: row.generation, cursor: head.nextCursor,
       blockedPendingLimit: record.blockedPendingLimit === true && record.generation === row.generation, updatedAt: clock.now() }));
+    paused.delete(row.binding_key); // Nothing from before is staged any more.
     log.info('claude_delivery_scope_baselined', { scope: row.binding_key, generation: row.generation });
   }
 
@@ -801,6 +876,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       return;
     }
     if (!page || !Array.isArray(page.events)) throw new Error('candidates_unavailable');
+    const unacked = paused.has(row.binding_key) ? await unackedOf(row, page.events.slice(0, STAGE_BATCH).map(obj)
+      .filter(({ type, priority, deliveryId }) => type === 'delivery' && priority === 'wake' && DELIVERY.test(deliveryId ?? '') && !index.ids.has(deliveryId))
+      .map(event => event.deliveryId)) : undefined;
     const existing = index.ids;
     // The delay of an earlier claim can end during that read. The pass that its end
     // has queued sends that claim first, and then the ones staged here.
@@ -836,6 +914,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         continue;
       }
       if (event.priority !== 'wake') { cursor = event.cursor; continue; } // wake_idle stays legacy.
+      if (unacked && !unacked.has(event.deliveryId)) { cursor = event.cursor; continue; } // Acked during the pause.
       if (index.pending(row.binding_key) >= CLAUDE_PENDING_LIMIT) {
         progress.blockedPendingLimit = true;
         if (!blockedLogged.has(row.binding_key)) {
@@ -862,6 +941,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     progress.cursor = cursor;
     kv.set(scopeKey, JSON.stringify(progress));
+    if (page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
     if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
@@ -957,6 +1037,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       running = false;
       admissions = new Map();
       established.clear(); // A restart of this adapter re-baselines first.
+      paused.clear(); unreadLogged.clear();
       backoff?.cancel(); backoff = undefined;
       reload?.cancel(); reload = undefined;
       passQueued = false;

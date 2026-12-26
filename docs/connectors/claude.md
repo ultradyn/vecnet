@@ -221,6 +221,17 @@ What an admitted scope does:
   inbox, and still witnessed by the config at the binding's own stored path
   (the profile, hub, pinned identity and caller witness). More than one
   qualifying row admits none.
+- **A binding that cannot be checked** is neither admitted nor withdrawn. That
+  is so when nothing that was read refuses it, but its config, the saved hub
+  keys, the boot id, the process entry, the Claude config directory, the session
+  row or the socket could not be read, or a file is empty or only half written.
+  A file that is gone does refuse it. Until it can be checked the host sends and
+  stages nothing for it, and keeps its claims, its cursor and its watch. It logs
+  `claude_delivery_binding_unread` once, with a word for what could not be read,
+  and `claude_delivery_binding_recovered` when that is over. Then it goes on
+  where it was, also with the wakes that came in meanwhile, but first it reads
+  the inbox from the hub's acked cursor: a wake whose message was acked in the
+  meantime is not sent.
 - **Pinned children.** Every child the host runs for that scope (the inbox
   read, the watch and the ack-window read) runs with `VECNET_CONFIG` set to
   the binding's own config, never the daemon's default. A binding whose
@@ -305,8 +316,8 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   expired or purged unacked; it is not a confirmation the hub sent. A
   truncated or failed read marks nothing. Live (`reserved`/`attempting`)
   claims are never marked, except that a `reserved` claim whose send cannot
-  be started becomes `expired` (`gone_before_start`) once its delivery is
-  absent.
+  be started, or that waited while its binding could not be checked, becomes
+  `expired` (`gone_before_start`) once its delivery is absent.
 - **Retirement.** In the claim's own scope only, a marked claim in a settled
   state (`released`, `refused`, `held` or `expired`) is deleted, and only if
   its stored bytes are unchanged since the host read them, so an operator
@@ -317,10 +328,10 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   canary-opted, unwitnessed or gone), even when nothing is admitted: a
   `reserved` claim becomes `released` with the reason
   `fenced_scope_not_admitted`, and an `attempting` one becomes `uncertain`
-  (`restart_may_have_written`). A pass whose snapshot cannot be read changes
-  nothing, and it does not end an admission: if the scope is admitted again
-  on the next readable pass, the host resumes its stored cursor rather than
-  rebaselining. A withdrawal hidden entirely behind unreadable passes can
+  (`restart_may_have_written`). A pass whose snapshot cannot be read, or says
+  that the binding could not be checked, changes nothing, and it does not end an
+  admission: if the scope is admitted again on the next readable pass, the host
+  resumes its stored cursor rather than rebaselining. A withdrawal hidden entirely behind unreadable passes can
   therefore still be promoted when it ends; any pass that proves the scope
   withdrawn drains it and forces a rebaseline.
 

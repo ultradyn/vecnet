@@ -157,6 +157,16 @@ test('an old snapshot without admission.canary stays valid as canary=false and n
   }
 });
 
+test('what the CLI could not read keeps the row valid and never reaches the strict sidecar', unix, async t => {
+  const s = fixture(t), lease = await openDeliveryLease(s.authority, euid, { env: s.env });
+  assert.ok(lease); t.after(() => lease!.close());
+  const row = { binding_key: 'ab'.repeat(32), generation: '01'.repeat(16), state: 'blocked' as const, reason: 'cannot read the claude session registry row' };
+  const status = createClaudeStatus({ ...s, fetchSnapshot: async () => ({ version: 1, bindings: [{ ...row,
+    admission: { live: true, policy: true, version_qualified: true, canary: true, witness: true, unread: 'session' } }] }) });
+  status.start(); await until(() => existsSync(s.sidecar), 'sidecar published');
+  assert.deepEqual(JSON.parse(readFileSync(s.sidecar, 'utf8')).bindings, [row]); await status.stop();
+});
+
 test('the status publisher takes the snapshot of the delivery adapter only while that is recent and good', async () => {
   const clock = fakeClock(100_000), good = (generation: string) => ({ version: 1 as const, bindings: [{ binding_key: 'ab'.repeat(32), generation: generation.repeat(32), state: 'registered' as const }] });
   const answers: (() => Promise<ClaudeSnapshot | undefined>)[] = []; let runs = 0;
