@@ -1,9 +1,11 @@
 // DOM helpers. Peer-supplied strings become text nodes and attribute values
 // here; nothing in the UI parses a string into markup (PROTOCOL §14.2). Text
-// and titles pass through clean(), so a control or bidi override in a peer's
+// and the attributes a reader sees or hears pass through clean(), so a control or bidi override in a peer's
 // name cannot reorder the words around it.
 import { clean, idParts } from './format.js';
 import { peerHref } from './peer-model.js';
+
+const SHOWN_ATTRS = ['title', 'aria-label', 'placeholder', 'alt', 'label'];
 
 // attrs: `class`, `text` (textContent), on<event> listeners, or an attribute.
 // null, undefined and false leave an attribute off.
@@ -14,7 +16,7 @@ export function h(tag, attrs, ...kids) {
     if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = clean(v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'title' || k === 'aria-label') el.setAttribute(k, clean(v));
+    else if (SHOWN_ATTRS.includes(k)) el.setAttribute(k, clean(v));
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat()) {
