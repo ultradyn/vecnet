@@ -64,9 +64,10 @@ export type DeliverExit = 0 | 3 | 4 | 5;
  * helper's captured stderr (bounded at capture) when any was written — the
  * adapter surfaces that text, trimmed to one line, only on a pre-write
  * refusal (exit 5). It is a log-line diagnostic: never a claim-record field,
- * never the status sidecar. `notStarted`: the helper never ran, so no byte
- * can have left and nobody refused anything. */
-export type DeliverResult = DeliverExit | { exit: DeliverExit; stderr: string } | { notStarted: true; reason?: string };
+ * never the status sidecar. `notStarted`: the helper never ran, or it stopped
+ * before any write because it could not read what decides the binding
+ * (`unread`). No byte can have left and nobody refused anything. */
+export type DeliverResult = DeliverExit | { exit: DeliverExit; stderr: string } | { notStarted: true; reason?: string; unread?: true };
 
 /** Durable claim record under `claude-claims:claim:<deliveryId>`: opaque ids,
  * cursors, states and bounded timestamps only — no body, no credentials, no
@@ -245,6 +246,10 @@ function bounded<T>(p: Promise<T>, ms: number, clock: Clock): Promise<T | undefi
   });
 }
 
+/** How the helper's stderr begins at exit 5 when it could not read something
+ * (claudeDeliverRefusalOf in claude_deliver.go). An older CLI never says it. */
+const NOT_CHECKED = /^vecnet: claude deliver: not checked \(([a-z_]{1,32})\): /m;
+
 /** The default transport: one bounded `claude deliver` child per attempt.
  * Stdout is never read; up to 512 bytes of stderr are captured so a refusal
  * can say why, and are surfaced (trimmed to one line) only in the adapter's
@@ -280,7 +285,9 @@ export function spawnClaudeDeliver(env: NodeJS.ProcessEnv, clock: Clock, spawnCh
     // may still be writing, so the outcome is unknown.
     child.once('error', error => { if (child.pid === undefined) settle({ notStarted: true, ...systemCode(error) }); else finish(4); });
     child.once('close', code => {
-      if (code === 0 || code === 3 || code === 4 || code === 5) finish(code);
+      const unread = code === 5 ? NOT_CHECKED.exec(err)?.[1] : undefined;
+      if (unread) settle({ notStarted: true, reason: unread, unread: true });
+      else if (code === 0 || code === 3 || code === 4 || code === 5) finish(code);
       else finish(4); // Exit 2 (fatal panic), a signal or an unmapped death: uncertain.
     });
   });
@@ -431,8 +438,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * than replaying the gap from a stale cursor); a pass with a proven
    * snapshot removes every key that it refused; stop clears the set. */
   const established = new Set<string>();
-  /** Established keys that a pass could not check, until everything that came
-   * in meanwhile is staged. The hooks went on without this adapter, so a wake
+  /** Established keys that a pass or a send could not check, until everything
+   * that came in meanwhile is staged. The hooks went on without this adapter, so a wake
    * goes out only while the hub still has its message unacked. */
   const paused = new Set<string>();
   const unreadLogged = new Set<string>();
@@ -792,7 +799,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     // The ledger gives them by delivery id, which falls when the hub's clock is set back.
     // stageScope() gives each a later createdAt than the ones that waited before it.
     const waiting = [...(index.byScope.get(row.binding_key) ?? [])].sort((a, b) => a.claim.createdAt - b.claim.createdAt);
-    const unacked = paused.has(row.binding_key)
+    // Without a read while nothing can be started: attempt() then sends nothing.
+    const unacked = paused.has(row.binding_key) && !starts.waiting()
       ? await unackedOf(row, waiting.filter(({ claim }) => claim.state === 'reserved' && claim.generation === row.generation).map(({ claim }) => claim.deliveryId)) : undefined;
     for (const { claim, raw } of waiting) {
       if (inFlight.has(claim.deliveryId)) continue;
@@ -941,7 +949,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     progress.cursor = cursor;
     kv.set(scopeKey, JSON.stringify(progress));
-    if (page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
+    // Not while an earlier claim waits: that one is checked again before it goes out.
+    if (!earlier && page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
     if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
@@ -953,7 +962,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * disposition. Exit 0 is write-completed and never presentation proof. The
    * durable row is re-read before every write: an operator resolution that
    * landed mid-attempt supersedes this copy and is never overwritten. A
-   * helper that never ran leaves the claim reserved for a later pass, but not
+   * helper that never ran, or could not check the binding, leaves the claim reserved for a later pass, but not
    * for longer than START_HOLD_MS while others wait behind it. */
   async function attempt(row: ClaudeSnapshotBinding, claim: ClaudeClaimRecord, baseline?: string): Promise<void> {
     if (!running || starts.waiting()) return;
@@ -975,6 +984,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         msgId: claim.msgId, threadId: claim.threadId, messageId: claim.messageId });
       if (typeof result === 'object' && 'notStarted' in result) {
         claim.state = 'reserved';
+        if (result.unread) paused.add(row.binding_key);
         log.info('claude_delivery_start_failed', { deliveryId: claim.deliveryId, scope: claim.scope, ...(result.reason ? { reason: result.reason } : {}) });
         if (running) starts.failed({ kind: 'reconnect', ...(result.reason ? { reason: result.reason } : {}) });
         // Without this it could hold the later ones for good, because nobody may ack its

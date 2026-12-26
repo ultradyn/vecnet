@@ -288,13 +288,16 @@ window. Exit codes:
 | ---- | ------- | -------------------- |
 | 0 | Full write and EOF flush. Never proof the session showed it. | `released` / `attempted` |
 | 3 | Connect failed; zero bytes. | `refused` / `connect_refused_or_timeout` |
-| 5 | Refused before any write: resolution, admission, generation, config witness, lock wait (one second), socket type, frame size, peer identity, the pre-write recheck, or the one-second window expiring before the write began; zero bytes. | `refused` / `refused_before_write` |
+| 5 | Refused before any write: resolution, admission, generation, config witness, lock wait (one second), socket type, frame size, peer identity, the pre-write recheck, or the one-second window expiring before the write began; zero bytes. | `refused` / `refused_before_write`, or none if stderr says `not checked` (below) |
 | 4 | Write failure, partial write, or a recovered internal fault: bytes may have left. | `uncertain` / `write_failed_or_outcome_unknown` |
 | 2 | Flag parsing only. | as 4 |
 
 The host also treats a signal, a timeout or any unmapped code as `uncertain`
 (4). If the child cannot be started, for example because the daemon is out of
-file descriptors, nothing was sent: the claim stays `reserved` and is tried
+file descriptors, nothing was sent. The same holds when it exits with 5 and its
+stderr begins with `vecnet: claude deliver: not checked`: it could not read
+something that decides the binding, or not get the lock, and nothing that it did
+read refuses the binding. The claim stays `reserved` and is tried
 again after 1, 2, 4, 8, 15, 30 and then every 60 seconds, and later claims wait
 behind it. If it still cannot be started an hour after it was reserved, and
 later ones wait, it becomes `expired` with the reason `never_started`; its

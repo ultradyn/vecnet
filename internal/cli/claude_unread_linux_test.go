@@ -7,6 +7,8 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -367,5 +369,106 @@ func TestClaudeStatusSaysWhatItCouldNotRead(t *testing.T) {
 	r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json")
 	if r.Owner != "none" || strings.Contains(r.Reason, "not live") || !strings.Contains(r.Reason, "cannot read the claude session registry row") {
 		t.Fatalf("with an unreadable session row: %+v", r)
+	}
+}
+
+// deliver runs one attempt and returns its exit code, its stderr and the bytes
+// that each connection brought.
+func (f *claudeUnreadFixture) deliver() (int, string, [][]byte) {
+	f.t.Helper()
+	code, _, errs := claudeDeliverRun(f.t, f.env, deliverBindingArgs(f.key, f.generation)...)
+	return code, errs, deliverSinkBarrier(f.t, f.sink, f.socket)
+}
+
+// TestClaudeDeliverSaysWhatItCouldNotRead: the attempt is refused before any
+// write as always, and the first words tell the host that nobody said no.
+func TestClaudeDeliverSaysWhatItCouldNotRead(t *testing.T) {
+	faults := maps.Clone(claudeUnreadFaults)
+	registry := func(f *claudeUnreadFixture) string { return claudeStatePath(f.dir, claudeBindingsName) }
+	faults["registry not readable"] = struct {
+		want  string
+		fault func(*claudeUnreadFixture)
+	}{"registry", func(f *claudeUnreadFixture) { f.chmod(registry(f), 0) }}
+	faults["lock held"] = struct {
+		want  string
+		fault func(*claudeUnreadFixture)
+	}{"lock", func(f *claudeUnreadFixture) {
+		unlock, err := deliverHoldLock(f.t, f.env, time.Second)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		f.t.Cleanup(unlock)
+	}}
+	for name, c := range faults {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			c.fault(f)
+			code, errs, got := f.deliver()
+			if code != 5 || !strings.HasPrefix(errs, "vecnet: claude deliver: not checked ("+c.want+"): ") {
+				t.Fatalf("exit %d %q, want 5, not checked (%s)", code, errs, c.want)
+			}
+			if len(got) != 0 {
+				t.Fatalf("it connected: %q", got)
+			}
+		})
+	}
+	for name, no := range map[string]func(*claudeUnreadFixture){
+		"config gone": func(f *claudeUnreadFixture) {
+			if err := os.Remove(f.config); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"opted out, config not readable": func(f *claudeUnreadFixture) {
+			f.rewrite(func(d *claudeBindingsFile) { d.OptOuts = append(d.OptOuts, d.Bindings[0].claudeScope) })
+			f.chmod(f.config, 0)
+		},
+		"another start time, config not readable": func(f *claudeUnreadFixture) {
+			f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].ProcessStart = "1" + d.Bindings[0].ProcessStart })
+			f.chmod(f.config, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			no(f)
+			if code, errs, got := f.deliver(); code != 5 || strings.Contains(errs, "not checked") || len(got) != 0 {
+				t.Fatalf("exit %d %q %q, want a plain refusal", code, errs, got)
+			}
+		})
+	}
+}
+
+// TestClaudeDeliverUnreadBeforeTheWrite: the same on the open connection. Not a
+// byte leaves, and the next attempt delivers.
+func TestClaudeDeliverUnreadBeforeTheWrite(t *testing.T) {
+	f := newClaudeUnreadFixture(t)
+	old := claudeDeliverNow
+	t.Cleanup(func() { claudeDeliverNow = old })
+	claudeDeliverNow = func() time.Time { // Resolved, not yet connected.
+		claudeDeliverNow = old
+		f.chmod(f.config, 0)
+		return time.Now()
+	}
+	code, errs, got := f.deliver()
+	if code != 5 || !strings.Contains(errs, "not checked (config): ") || len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("exit %d %q %q, want 5, not checked and an empty connection", code, errs, got)
+	}
+	f.chmod(f.config, 0o600)
+	if code, errs, got = f.deliver(); code != 0 || len(got) != 1 || string(got[0]) != deliverWantFrame {
+		t.Fatalf("afterwards: exit %d %q %q", code, errs, got)
+	}
+}
+
+// TestClaudeDeliverWithoutDescriptors: no connection can be made, which says
+// nothing about the owner of the socket.
+func TestClaudeDeliverWithoutDescriptors(t *testing.T) {
+	_, dir := claudeDeliverFixture(t)
+	newDeliverSink(t, dir, "short.sock")
+	in := deliverAttemptInput(filepath.Join(dir, "short.sock"))
+	err := withoutDescriptors(t, func() error {
+		return (&app{}).claudeDeliverAttempt(t.Context(), in, []byte("x"), func() error { return nil })
+	})
+	var de *claudeDeliverError
+	if !errors.As(err, &de) || de.code != 5 || !strings.Contains(de.msg, "not checked (socket): ") {
+		t.Fatalf("%v, want exit 5, not checked", err)
 	}
 }

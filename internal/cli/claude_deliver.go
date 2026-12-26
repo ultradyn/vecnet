@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/ids"
@@ -83,7 +84,8 @@ func claudeDeliverRefusal(msg string) error {
 // claudeDeliverRefusalOf marks any error raised before the first byte as a
 // pre-write refusal (5); an already-coded error keeps its code. The message
 // is normalised to claudeDeliverRefusal's form, named once: a message that
-// already starts with "claude deliver: " is not prefixed twice.
+// already starts with "claude deliver: " is not prefixed twice. One that is
+// claudeUnread says so first: nobody refused, so the host keeps the claim.
 func claudeDeliverRefusalOf(err error) error {
 	var de *claudeDeliverError
 	if errors.As(err, &de) {
@@ -94,7 +96,11 @@ func claudeDeliverRefusalOf(err error) error {
 	if errors.As(err, &ue) {
 		msg = ue.msg
 	}
-	return claudeDeliverRefusal(strings.TrimPrefix(msg, "claude deliver: "))
+	msg = strings.TrimPrefix(msg, "claude deliver: ")
+	if what := claudeUnreadWhat(err); what != "" {
+		msg = "not checked (" + what + "): " + msg // claude-adapter.ts reads this.
+	}
+	return claudeDeliverRefusal(msg)
 }
 
 // claudeDeliverBody is the tested adapter's message wrapper: role user and
@@ -187,14 +193,15 @@ func claudeDeliverFrame(in claudeDeliverInput) ([]byte, error) {
 // past the adapter's fence, or whose stored scope the config at its own
 // stored path no longer witnesses, is refused. The caller holds the
 // claude-bindings lock; resolution and the pre-write recheck both use this.
+// The error is claudeUnread when nothing that was read refuses the binding.
 func (a *app) claudeDeliverAdmitted(key, expectGeneration string) (claudeBinding, error) {
 	rows, err := a.readClaudeBindingsDocument()
 	if err != nil {
-		return claudeBinding{}, err
+		return claudeBinding{}, &claudeUnread{err, "registry"}
 	}
 	settings, err := a.claudeSettings()
 	if err != nil {
-		return claudeBinding{}, err
+		return claudeBinding{}, &claudeUnread{err, "settings"}
 	}
 	for _, b := range rows.Bindings {
 		if claudeBindingKey(b.claudeScope) != key {
@@ -205,19 +212,24 @@ func (a *app) claudeDeliverAdmitted(key, expectGeneration string) (claudeBinding
 		}
 		// The canary opt-in is checked first: with build gating parked it
 		// is the only production gate on a native write.
-		if evidence := claudeAdmissionEvidence(b, rows.OptOuts, rows.Canary, settings.Disabled); !evidence.Canary {
+		evidence := claudeAdmissionEvidence(b, rows.OptOuts, rows.Canary, settings.Disabled)
+		if !evidence.Canary {
 			return claudeBinding{}, usageErr("claude deliver: " + errClaudeCanaryNotOptIn.Error())
-		} else if !evidence.Live {
-			return claudeBinding{}, usageErr("claude deliver: the registered claude root is not live")
 		} else if !evidence.Policy {
 			return claudeBinding{}, usageErr("claude deliver: the recipient opted out of native delivery")
 		} else if !evidence.VersionQualified {
 			return claudeBinding{}, usageErr("claude deliver: the registered build is not a qualified native target")
 		}
-		if err := a.claudeScopeWitnessAt(b.claudeScope); err != nil {
+		switch err := claudeVerdict(evidence.notLive, a.claudeScopeWitnessAt(b.claudeScope)); {
+		case err == nil:
+			return b, nil
+		case claudeUnreadWhat(err) != "":
+			return claudeBinding{}, err
+		case err == evidence.notLive:
+			return claudeBinding{}, usageErr("claude deliver: the registered claude root is not live")
+		default:
 			return claudeBinding{}, usageErr("claude deliver: the binding's stored config no longer witnesses its scope (config witness): " + err.Error())
 		}
-		return b, nil
 	}
 	return claudeBinding{}, usageErr("claude deliver: no registered binding matches the key")
 }
@@ -231,7 +243,9 @@ func (a *app) claudeDeliverResolveLocked(key, expectGeneration string) (claudeDe
 	if err != nil {
 		return claudeDeliverInput{}, err
 	}
-	if err := validateClaudeRoot(b.claudeRoot); err != nil {
+	if err := validateClaudeRoot(b.claudeRoot); claudeUnreadWhat(err) != "" {
+		return claudeDeliverInput{}, err
+	} else if err != nil {
 		return claudeDeliverInput{}, usageErr("claude deliver: the registered root no longer validates: " + err.Error())
 	}
 	if b.SocketPath == "" {
@@ -305,7 +319,7 @@ func (a *app) cmdClaudeDeliver(args []string) (err error) {
 	unlock, err := a.lockLocalState(ctx, claudeLockName)
 	cancel()
 	if err != nil {
-		return claudeDeliverRefusal("the claude-bindings lock is unavailable: " + err.Error())
+		return claudeDeliverRefusalOf(claudeUnreadErr("lock", "the claude-bindings lock is unavailable: "+err.Error()))
 	}
 	defer unlock()
 	in, err := a.claudeDeliverResolveLocked(key, generation)
@@ -341,7 +355,9 @@ func (a *app) claudeDeliverAttempt(ctx context.Context, in claudeDeliverInput, f
 	deadline := claudeDeliverNow().Add(claudeDeliverWindow)
 	dialer := &net.Dialer{Deadline: deadline}
 	conn, err := dialer.DialContext(ctx, "unix", in.socket)
-	if err != nil {
+	if claudeShortage(err) {
+		return claudeDeliverRefusalOf(claudeUnreadErr("socket", "cannot open a connection: "+err.Error()))
+	} else if err != nil {
 		return claudeDeliverConnectFailure(err)
 	}
 	defer conn.Close()
@@ -380,6 +396,12 @@ func (a *app) claudeDeliverAttempt(ctx context.Context, in claudeDeliverInput, f
 		return claudeDeliverWriteFailure("could not close the write side cleanly: " + err.Error())
 	}
 	return nil
+}
+
+// claudeShortage reports that this machine had nothing left to connect with,
+// which says nothing about the other end.
+func claudeShortage(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM)
 }
 
 // exitClaudeDeliver maps the helper's failures onto its private exit

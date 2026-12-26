@@ -1020,6 +1020,19 @@ test('after such a pause a page of messages that is too long to read is read in 
   f.setSnapshot([unreadRow()]); await seconds(f, 20); f.setSnapshot([admittedRow()]); await seconds(f, 16); assert.deepEqual(s.sent, [1]);
 });
 
+test('a send that could not check its binding is sent later, but not for a message acked meanwhile', unixChild, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-claude-unread-')), shut = join(dir, 'shut'); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = deliverStub(t, `if [ -e ${shut} ]; then echo 'vecnet: claude deliver: not checked (config): cannot read the config file' >&2; exit 5; fi; exit 0`);
+  const { h, fetchAckWindow } = ackedHub(), { f, wake } = shortage(t, { fetchAckWindow, transport: undefined, env: { HOME: dir, PATH: process.env.PATH, VECNET_BIN: bin } });
+  const claim = (n: number) => f.kv.claim('dly_' + ulid(n)), done = async (ok: () => boolean) => { for (let i = 0; i < 200 && !ok(); i++) await settle(10); assert.ok(ok()); };
+  f.adapter.start(); await settle(); writeFileSync(shut, ''); h.unacked = [1, 2];
+  await wake(); await done(() => count(f, 'claude_delivery_start_failed') === 1); await wake();
+  assert.deepEqual([claim(1)!.state, claim(2)!.state], ['reserved', 'reserved']);
+  assert.deepEqual(f.log.entries.find(e => e.msg === 'claude_delivery_start_failed')!.meta, { deliveryId: 'dly_' + ulid(1), scope: KEY, reason: 'config' });
+  h.unacked = [2]; rmSync(shut); await seconds(f, 1); await done(() => claim(2)?.state === 'released');
+  assert.equal(claim(2)!.disposition, 'attempted'); assert.notEqual(claim(1)?.disposition, 'attempted'); assert.equal(count(f, 'claude_delivery_disposition'), 1);
+});
+
 test('a binding that cannot be read does not stop another one', async t => {
   const { f, wake, s } = shortage(t); f.adapter.start(); await settle();
   f.setSnapshot([admittedRow(), { ...unreadRow(), binding_key: 'cd'.repeat(32) }]); await seconds(f, 30);
