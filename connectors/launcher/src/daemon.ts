@@ -76,6 +76,8 @@ const PUSH_TIMEOUT_MS = 300_000;
 const READY_MS = 10_000;
 /** A job whose backend has not let it end is given up so long before its deadline: the hub takes no post into its thread after that. */
 const LAST_CALL_MS = 15_000;
+/** What a launcher that comes too late for that has to end the session: more than the 10 s for which a settle waits for a turn. */
+const LATE_CALL_MS = 20_000;
 /** The wait for a ledger that has failed so often. */
 const ledgerWait = (failures: number) => Math.min(30_000, 1000 * 2 ** failures);
 // Longer than the time limits of all the commands in one check of a backend together.
@@ -366,12 +368,12 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || lastCalls.has(jobId)) return;
       // A launcher that starts later than that, or slept until then, first has a moment to end the session.
-      const soon = () => { const left = job.deadlineAt - clock.now(); return clock.now() + (left > 0 ? Math.min(READY_MS, left / 2) : READY_MS); };
+      const soon = () => { const left = job.deadlineAt - clock.now(); return clock.now() + (left > 0 ? Math.min(LATE_CALL_MS, left / 2) : LATE_CALL_MS); };
       let at = Math.max(job.deadlineAt - Math.min(LAST_CALL_MS, cfg.idle.deadline_margin_ms / 2), soon()), slept = false, failures = 0;
       // In steps: a timer does not count the time in which the machine slept.
       const wait = () => { lastCalls.set(jobId, clock.timer(Math.min(at - clock.now(), 60_000), look)); };
       const look = () => {
-        if (!slept && clock.now() > at + 1000) { slept = true; at = soon(); }
+        if (!slept && clock.now() > at + 1000) { slept = true; at = soon(); idle.touch(jobId); } // The idle clock could look a minute later.
         if (clock.now() < at) { wait(); return; }
         // The settle for the deadline can have become due in the same turn of the event loop.
         setImmediate(() => void (async () => { if (!dead) await laneFor(jobId)?.expire(); })().catch(() => {

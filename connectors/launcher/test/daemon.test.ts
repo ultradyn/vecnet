@@ -1368,6 +1368,16 @@ test('a settle that waits for its session is kept over a restart although the le
   for (let n = 0; n < 8; n++) await tick(h, 5000, 5); await h.restart(); s.back(); for (let n = 0; n < 60 && !s.end().length; n++) await tick(h, 2000, 5);
   assert.deepEqual(s.end(), [['succeeded', 'settled']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, stop), ['processed undefined']);
 });
+for (const how of ['the machine sleeps over the deadline', 'the launcher starts behind the deadline'] as const) {
+  test(`a session that waits for a turn which never comes is settled for its deadline when ${how}`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h), now = h.clock.now; h.backend.setActivity(jobId, { turnRunning: false }); await tick(h, 1000);
+    const d = message(thread, REQUESTER, 'for later', {}); d.message.priority = 'hold'; await h.push('delivery', d); await settle(); await tick(h, 30_000); // The idle clock then looks half a minute behind the last call.
+    if (how === 'the machine sleeps over the deadline') h.clock.now = () => now() + 2 * DAY; // A timer does not count that time.
+    else { h.daemon.crash(); h.clock.advance(2 * DAY); await h.restart(); await settle(); }
+    for (let n = 0; n < 90 && h.statuses(jobId).length < 3; n++) await tick(h, 1000, 10);
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', 'deadline']]); assert.equal(h.backend.sessions()[0].settles, 1);
+  });
+}
 test('a settle whose backend stays away ends with the job at its deadline, with one receipt', async t => {
   const s = await sessionAway(t), { h, thread, jobId } = s, stop = control(thread, jobId, 'settle'), late = message(thread, REQUESTER, 'go on'); await h.push('delivery', stop); await h.push('delivery', late); await until(() => finals(h, late).length > 0, 'the refusal');
   for (let n = 0; n < 24 * 60 && !s.end().length; n++) await tick(h, 60_000, 2); const job = h.inspect(l => l.job(jobId)!); assert.ok(h.clock.now() < job.deadlineAt);
