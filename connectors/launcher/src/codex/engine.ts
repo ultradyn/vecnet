@@ -172,7 +172,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   /** Expiry is not a new owner: reason() reports it, and a renewal ends it. Without the
    * file nobody knows, so that counts as a failed check, and only a new owner is final. */
   function ownsBinding(): boolean {
-    const found = verifyOwner(env, owner, d.euid, -Infinity);
+    const found = verifyOwner(d.env, owner, d.euid, -Infinity); // `env` has no override of the file.
     if (found === 'owner') return true;
     if (found === 'unknown') { unverified(); return false; }
     if (!ownershipChanged) log.warn('codex_binding_ownership_changed', { threadId: b.threadId });
