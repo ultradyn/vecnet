@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1085,6 +1086,77 @@ func TestLauncherWindowsTaskHostRoundTripAndTamperRefusal(t *testing.T) {
 				t.Fatal("accepted custom scheduler host")
 			}
 		})
+	}
+}
+
+// The text that 0.2.5 to 0.3.0 put after the line with the definition.
+func launcherTestEarlierHost(t *testing.T) string {
+	t.Helper()
+	return string(launcherTestRead(t, filepath.Join("testdata", "launcher-host-0.2.5.ps1")))
+}
+
+// A task keeps the script of the release that registered it, so inspection, repair
+// and installation have to know that script too.
+func TestLauncherWindowsTaskOfAnEarlierReleaseIsRecognized(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := controller.(*launcherScheduler)
+	raw, err := launcherWindowsUnit(launcherInstall{Node: `C:\Program Files\nodejs\node.exe`, Entry: filepath.Join(f.paths.Data, "main.ts"), VecnetBin: filepath.Join(f.env["HOME"], "vecnet.exe")}, f.paths.Config, f.env["VECNET_CONFIG"], f.env["HOME"], f.env["PATH"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, err := launcherDecodeTask([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := launcherTaskHost(def)
+	data, _, _ := strings.Cut(current, "\n")
+	earlier := launcherTestEarlierHost(t)
+	with := func(script string) launcherSchedulerTask {
+		task := scheduler.definition(def)
+		task.Arguments = strings.TrimSuffix(task.Arguments, launcherEncodePowerShell(current)) + launcherEncodePowerShell(script)
+		return task
+	}
+	if got, err := scheduler.project(with(data + "\n" + earlier)); err != nil || !reflect.DeepEqual(got, def) {
+		t.Fatalf("the task of an earlier release: %+v %v", got, err)
+	}
+	for name, script := range map[string]string{
+		"another word in a comment": data + "\n" + strings.Replace(earlier, "# Keep the job handle", "# Hold the job handle", 1),
+		"another definition line":   strings.Replace(data, "='", "= '", 1) + "\n" + earlier,
+		"something after it":        data + "\n" + earlier + "exit 0\n",
+		"no script":                 data + "\n",
+	} {
+		if _, err := scheduler.project(with(script)); err == nil {
+			t.Errorf("accepted a script with %s", name)
+		}
+	}
+	moved := with(data + "\n" + earlier)
+	moved.Directory = filepath.Dir(moved.Directory)
+	if _, err := scheduler.project(moved); err == nil {
+		t.Error("accepted an earlier script in another directory")
+	}
+}
+
+// A changed script must not make vecnet refuse the tasks that it registered before.
+func TestLauncherWindowsKnowsEveryReleasedHost(t *testing.T) {
+	// Every text that a release has registered, oldest first, and then the current one.
+	released := []string{
+		"45f04ae3fb1d468f19165d5e7b64d0ef9d4241de45cb7f4db91eca719f59baa5", // 0.2.5 to 0.3.0
+	}
+	if got := launcherHash([]byte(launcherTestEarlierHost(t))); got != released[0] {
+		t.Fatalf("the fixture is not what 0.2.5 registered: %s", got)
+	}
+	current := launcherHash([]byte(launcherTaskScript()))
+	if released[len(released)-1] != current {
+		t.Errorf("the script of the launcher task changed to %s. Add this hash at the end of the list in this test. Replace the last one only if no release has it", current)
+	}
+	for _, hash := range released {
+		if hash != current && !slices.Contains(launcherReleasedHosts, hash) {
+			t.Errorf("tasks with the script %s would be refused; add this hash to launcherReleasedHosts", hash)
+		}
 	}
 }
 

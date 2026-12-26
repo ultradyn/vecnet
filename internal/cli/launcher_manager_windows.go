@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -73,23 +74,42 @@ func launcherDecodePowerShell(encoded string) (string, error) {
 	}
 	return string(utf16.Decode(units)), nil
 }
+
+// launcherReleasedHosts are the SHA-256 of the scripts that earlier releases
+// registered: what launcherTaskScript was in them. A task keeps its script until
+// the next repair or installation, and only a known one is replaced. The settings
+// that ProjectTask checks are not in here: a release that changes them has to
+// accept the earlier ones there.
+var launcherReleasedHosts = []string{
+	"45f04ae3fb1d468f19165d5e7b64d0ef9d4241de45cb7f4db91eca719f59baa5", // 0.2.5 to 0.3.0
+}
+
+const launcherHostArguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand "
+
 func launcherTaskHost(def launcherTaskDefinition) string {
 	raw, _ := json.Marshal(def)
-	return "$launcherData='" + base64.StdEncoding.EncodeToString(raw) + "'\n$launcherBootstrap='" + base64.StdEncoding.EncodeToString([]byte(launcherWindowsBootstrap)) + "'\n" + launcherWindowsHost
+	return "$launcherData='" + base64.StdEncoding.EncodeToString(raw) + "'\n" + launcherTaskScript()
+}
+
+// launcherTaskScript is all of the host that does not depend on the launcher.
+func launcherTaskScript() string {
+	return "$launcherBootstrap='" + base64.StdEncoding.EncodeToString([]byte(launcherWindowsBootstrap)) + "'\n" + launcherWindowsHost
 }
 func (c *launcherScheduler) definition(def launcherTaskDefinition) launcherSchedulerTask {
-	return launcherSchedulerTask{Name: def.Name, SID: c.sid, Description: "vecnet managed profile launcher v1", Command: c.powershell, Arguments: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + launcherEncodePowerShell(launcherTaskHost(def)), Directory: def.Directory}
+	return launcherSchedulerTask{Name: def.Name, SID: c.sid, Description: "vecnet managed profile launcher v1", Command: c.powershell, Arguments: launcherHostArguments + launcherEncodePowerShell(launcherTaskHost(def)), Directory: def.Directory}
 }
+
+// project returns the definition in a task that this or an earlier release has
+// registered, and refuses every other task.
 func (c *launcherScheduler) project(task launcherSchedulerTask) (launcherTaskDefinition, error) {
-	prefix := "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand "
-	if task.SID != c.sid || task.Description != "vecnet managed profile launcher v1" || !strings.EqualFold(task.Command, c.powershell) || !strings.HasPrefix(task.Arguments, prefix) {
+	if task.SID != c.sid || task.Description != "vecnet managed profile launcher v1" || !strings.EqualFold(task.Command, c.powershell) || !strings.HasPrefix(task.Arguments, launcherHostArguments) {
 		return launcherTaskDefinition{}, errors.New("launcher scheduler action changed")
 	}
-	script, err := launcherDecodePowerShell(strings.TrimPrefix(task.Arguments, prefix))
+	script, err := launcherDecodePowerShell(strings.TrimPrefix(task.Arguments, launcherHostArguments))
 	if err != nil {
 		return launcherTaskDefinition{}, err
 	}
-	header, _, ok := strings.Cut(script, "\n")
+	header, body, ok := strings.Cut(script, "\n")
 	if !ok || !strings.HasPrefix(header, "$launcherData='") || !strings.HasSuffix(header, "'") {
 		return launcherTaskDefinition{}, errors.New("launcher host changed")
 	}
@@ -101,7 +121,13 @@ func (c *launcherScheduler) project(task launcherSchedulerTask) (launcherTaskDef
 	if err != nil {
 		return def, err
 	}
-	if script != launcherTaskHost(def) || task != c.definition(def) {
+	if body != launcherTaskScript() && !slices.Contains(launcherReleasedHosts, launcherHash([]byte(body))) {
+		return def, errors.New("launcher host changed")
+	}
+	// Everything but the script is what this release would register.
+	want := c.definition(def)
+	want.Arguments = launcherHostArguments + launcherEncodePowerShell(strings.TrimSuffix(launcherTaskHost(def), launcherTaskScript())+body)
+	if task != want {
 		return def, errors.New("launcher host or task definition changed")
 	}
 	return def, nil
