@@ -294,7 +294,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       for (const row of inputs) receipt(row.deliveryId, 'failed', 'session_ended');
       ledger.markInputs(inputs.map(r => r.deliveryId), { state: 'failed' });
       ledger.updateJob(jobId, { sessionKind: 'ended' });
-      if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { error: ended });
+      if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { ...extra, error: ended });
       else if (ended === 'requester_retired') deps.jobs.report(jobId, 'cancelled', { reason: ended });
       else if (ended === 'cancel') deps.jobs.report(jobId, 'cancelled', { branch: result.branch ?? job().branch, head_sha: result.headSha, workspace_kept: result.workspaceKept });
       else deps.jobs.report(jobId, 'succeeded', {
@@ -420,7 +420,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         await drive();
       }
       else {
-        await end('lost', 'session_exited');
+        await end('lost', 'session_exited', ev.reason ? { reason: ev.reason } : {});
         // A failed settle must leave this event replayable after a restart.
         ledger.updateJob(jobId, { turnCursor: cursor });
       }

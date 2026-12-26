@@ -10,12 +10,24 @@ const orphanHooks: SessionHooks = {
   async onPermissionRequest(req) { return {optionId:req.defaultOnExpiry,decidedBy:'expired'}; },
   async onQuestion() { return {answers:{},answeredBy:'timeout'}; },
 };
+// What stays until a person acts. The log names each such workspace once for each reason.
+const byHand: Record<string, string> = {
+  temp_workspace_not_empty: 'temporary workspace is not empty and stays; look at what is in it as the launcher guide says, then remove it by hand when you no longer need that',
+  workspace_unverifiable: 'workspace could not be checked and stays; Git reported an error or a directory in it cannot be read; repair that, and the next look decides again; if an earlier line says that it could not be removed, remove it by hand as the launcher guide says',
+  workspace_mismatch: 'workspace is not the directory below workspace_root that the launcher made, or core.worktree in its Git configuration names another one, and stays; look at what is in it as the launcher guide says, then remove it by hand when you no longer need that',
+  branch_mismatch: 'worktree no longer has the branch of its job checked out and stays; save the commits that you need on a branch, then remove the worktree by hand as the launcher guide says',
+  removal_failed: 'workspace could not be removed and stays; look at what is left in it, then remove it by hand',
+  mounted_directory: 'workspace has another file system or directory mounted in it or in its own Git directory and stays; unmount it, and the next look decides again',
+  nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
+  submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
+  files_hidden_from_status: 'workspace has new or changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',
+};
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {
   const report: SweepReport = {settled:[],workspacesRemoved:[],skipped:[]};
   for (const backend of deps.backends.values()) {
     let refs: SessionRef[];
     try { refs = await backend.listOwned(); }
-    catch { report.skipped.push({reason:'unreachable'}); continue; }
+    catch { report.skipped.push({reason:'unreachable'}); refs = []; } // Workspaces of ended jobs do not depend on the list.
     for (const ref of refs) {
       const tag = ref.extra?.tag;
       if (typeof tag !== 'string' || !tag.startsWith('vl-')) { report.skipped.push({ref,reason:'untagged'}); continue; }
@@ -61,6 +73,13 @@ export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: nu
         const result = await backend.cleanupWorkspace(ref);
         if (result.removed) report.workspacesRemoved.push(path);
         else report.skipped.push({ref,path,reason:result.reason ?? 'kept'});
+        if (!result.removed && result.reason !== undefined && Object.hasOwn(byHand,result.reason)) {
+          const named = deps.ledger.kv('sweep:workspace-named'), kept = result.path ?? job.workspace; // A failed launch left no path in the ledger.
+          if (named.get(job.jobId) !== result.reason) {
+            deps.log.info(byHand[result.reason],{jobId:job.jobId,...(kept ? {path:kept} : {})});
+            named.set(job.jobId,result.reason);
+          }
+        }
         // Without a ref there is nothing else to retry once the plugin has no worktree for the tag.
         if (!job.ref && (result.removed || result.reason === 'missing_workspace_metadata')) done.set(job.jobId,'1');
       } catch { report.skipped.push({ref,path,reason:'unreachable'}); }

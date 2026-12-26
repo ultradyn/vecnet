@@ -428,6 +428,9 @@ test('cancel → interrupt then settle(cancel) then cancelled with branch and wo
 test('settle table: deadline → succeeded ended deadline; requester_retired → cancelled reason requester_retired',async t=>{
   for(const reason of ['deadline','requester_retired'] as const){const s=await setup(t);await s.lane.settle('requested',reason);const p=s.statuses()[0];assert.equal(p.state,reason==='deadline'?'succeeded':'cancelled');assert.equal((p.output as Record<string,unknown>)[reason==='deadline'?'ended':'reason'],reason);assert.equal(s.ended(),1);}
 });
+test('a process exit that names its reason passes it to the requester',async t=>{
+  const s=await setup(t,{kind:'turn_running'});await s.emit({type:'process_exited',at:new Date(0).toISOString(),code:null,resumable:false,reason:'acp_permission_mode_changed'});assert.deepEqual(s.statuses()[0].output,{error:'session_exited',reason:'acp_permission_mode_changed'});
+});
 test('non-resumable process exit → failed session_exited, pending inputs get failed receipts',async t=>{
   const s=await setup(t,{kind:'turn_running'}),d=s.message('pending','hold');await s.lane.handleMessage(d);await s.emit({type:'process_exited',at:new Date(0).toISOString(),code:1,resumable:false});assert.equal(s.statuses()[0].state,'failed');assert.deepEqual(s.statuses()[0].output,{error:'session_exited'});assert.deepEqual(s.calls,['settle:lost']);assert.deepEqual(s.receipts(),[{delivery_id:d.delivery_id,state:'failed',note:'session_ended'}]);assert.equal(s.ledger.inputs('job_one',['failed']).length,1);
 });

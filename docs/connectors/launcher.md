@@ -67,7 +67,7 @@ The launcher retains the generation-fenced exact-root connector. It never implic
 
 ## Set up Claude through ACP
 
-A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. Claude ACP exposes only ask permissions. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
+A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. Claude ACP exposes only ask permissions. For a preset with provider `claude` the launcher also disallows the tools `EnterPlanMode` and `ExitPlanMode`: in plan mode Claude lets its own classifier approve commands instead of asking. Check that the adapter still honours this (`_meta.claudeCode.options.disallowedTools` in `session/new`) when you change its version. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
 
 ```sh
 vecnet --net PROFILE launcher setup --backend acp \
@@ -82,7 +82,7 @@ The integrated tested runtime is `@agentclientprotocol/claude-agent-acp@0.101.0`
 
 Repeat `--acp-arg=VALUE` for exact, ordered argv entries, for example `--acp-arg=--json --acp-arg='two words'`. The separate form also consumes exactly the next shell argument as child data: `--acp-arg -h`, `--acp-arg --help`, `--acp-arg --json`, and `--acp-arg --net=other` preserve those literal values. Vecnet global flags outside these operands retain their usual meaning. A `--` used as an ACP operand is literal child data; a standalone `--` ends vecnet flag parsing, so put setup flags such as `--write` before it. Setup writes only with its own `--write`; `--acp-arg=--write` passes a child argument and does not authorize writing.
 
-ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. Such a job stays open until you cancel or settle it, and ends as `failed` `outcome_unknown` 5 minutes before its deadline. This backend advertises `resume: none`; persistent native Codex restart continuity is separate.
+ACP stdio sessions remain attached to the launcher process. Hub reconnect preserves the live process, but a launcher process restart cannot resume it: recovery remains outcome unknown and never spawns a replacement for the same job. Such a job stays open until you cancel or settle it, and ends as `failed` `outcome_unknown` 5 minutes before its deadline. This backend advertises `resume: none`; persistent native Codex restart continuity is separate. When its workspaces are removed is under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
 ## Set up Antigravity (`agy`) through ACP
 
@@ -162,7 +162,7 @@ The launcher then shows in the directory with kind `launcher`, presence `idle`, 
 - The existing auto token (`~/.config/t3-bridge/token`) is enough for `ask` and `auto` launches. Nothing changes. (The T3 plugin does not offer `read-only`.)
 - **`full-access` is a manual step for Max:** add `vecnet-launcher` to `full_access.callers` in `~/.config/t3-bridge/config.json`. `token-full` already exists on xsm and is shared with `forge`, `xpp` and `xpp-eng-lead`; re-pairing full-access would replace it and break them, so pair full-access only on a box where `token-full` is missing. Caveat: once allowlisted, **every** launcher call goes through `token-full`, not only full-access ones.
 - Until Max does this, T3 refuses full-access launches and the job fails `backend_error`. The launcher looks for anything the failed call created (by its `vl-<job_id>` tag) and settles it at once (`settled_orphan: true`), so no session runs unsupervised.
-- The plugin uses only `t3-bridge` subcommands that exist today. It does not append Grok Bot wake instructions and registers no watcher wakes, so `t3-bridge outbox list` and `~/.local/state/t3-bridge/launches.json` never gain launcher entries.
+- The plugin needs a `t3-bridge` with the command `models --json`. No release that we tried has it; without it `check` says `models unavailable` and every T3 launch is refused with `backend_unhealthy`. The plugin does not append Grok Bot wake instructions and registers no watcher wakes, so `t3-bridge outbox list` and `~/.local/state/t3-bridge/launches.json` never gain launcher entries.
 
 ## Model routing (D11)
 
@@ -179,7 +179,7 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 | `limits.max_sessions` / `max_open_sessions` | 6 / 24 | Running (unparked) and open sessions on this launcher |
 | `limits.max_idle_wrapup_ms` | 8h | Largest `input.idle.wrapup_after` a requester may ask for |
 | `limits.max_session_lifetime_ms` | 72h | Hard bound on a session, whatever `expires_at` says |
-| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only if clean and its branch exists) |
+| `limits.workspace_retention_ms` | 7d | How long a settled workspace is kept before the sweep may reclaim it (only when nothing in it would be lost; the rules are under [Workspaces of finished jobs](#workspaces-of-finished-jobs)) |
 | `policies.default` | backends `t3`, `paseo`; every mode; **no projects**; 3 running, 12 open, 30 launches/hour | The ceiling for every requester without its own entry |
 | `policies.<peer_…\|prn_…>` | inherits `default` per field | A ceiling for one peer, or for every peer a principal created (keyed on the hub-set `created_by`) |
 | `approvals.parent_expires_ms` | 15m | How long the requester has to answer a permission prompt |
@@ -196,6 +196,77 @@ Durations take `"30m"`, `"2h"`, `"7d"` or a number of milliseconds. An unknown o
 
 Policy keys on the authenticated sender (and the directory's `created_by` for `prn_` keys), never on names, content or tags.
 
+## Workspaces of finished jobs
+
+ACP, native Codex and Paseo jobs work in a directory of their own, named after the job id. The launcher looks once an hour for jobs that ended more than `limits.workspace_retention_ms` ago. The rules are the same for all three backends:
+
+- **A worktree is removed when everything in it is in its last commit or is ignored by Git**, it still has `launch/<job id>` checked out and that branch exists. The branch always stays, with the commits that the agent made on it. The worktree stays when it is on another branch or on none, and when it has uncommitted or untracked files, changes that a stopped merge or rebase put aside, the notes of a stopped `git notes merge`, a patch that `git am` could not apply, a new or changed file that `git status` does not show (for example one marked `assume-unchanged` or `skip-worktree`), a file in the directory of a submodule, a checked-out submodule, or a `.git` of another repository, clone or worktree anywhere inside it, also in an ignored directory. It stays too when it is locked, when Git reports an error and when a directory in it cannot be read.
+- **A temporary workspace is removed only when it is empty.** For Codex, which makes a Git repository there, that means nothing but the launcher's own first commit, or less when the launch failed before it: commits, tags, a stash, ignored files and another worktree of it keep it, within the limits below.
+- A workspace stays while another file system or directory is mounted at it, below it or in the Git directory of the worktree (`.git/worktrees/<job id>` in the project's repository), because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
+- An existing project root is never touched.
+- A workspace stays while its session may still run: an ACP session that was open when the launcher stopped, a Codex thread that is not settled, and a Paseo agent that the bridge lists as live or cannot be asked about.
+
+These limits are accepted:
+
+- Files that Git ignores go with a worktree, unless a `.git` lies among them. A bare repository and a store made with `git init --separate-git-dir` have no `.git` and go too, with commits that are nowhere else: package managers keep bare clones in their caches, and such a cache in an ignored directory would keep every workspace. The same holds for a directory of objects that the project's own repository borrows from (`objects/info/alternates`).
+- What a clean filter of the repository leaves out of a commit goes too, for example notebook output under `nbstripout`: Git calls such a file unchanged.
+- With `core.fileMode=false` a changed file mode alone does not count.
+- In a worktree a commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
+- What a tool keeps in the Git directory of a worktree or in the `.git` of a temporary Codex workspace goes with it. So do commits in a temporary workspace that only `FETCH_HEAD` names. When the project's repository has lost the object of a committed file, the copy in the worktree goes all the same.
+- Something that is written between the check and the removal can be lost.
+- On a system without `/proc/self/mountinfo` another directory of the same file system that is mounted in a workspace is not found, nor is any mount in the Git directory of a worktree, and the files there go too. A mount that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted. On Linux a mount at the Git directory of a worktree itself, or one that holds the project's repository or a part of it that Git reads, still does that. There the look goes on only when the server of the mount answers or its process ends; after a lazy unmount (`umount -l`, `fusermount -uz`) alone, restart the launcher.
+- When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
+
+For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first: `git status` alone does not show all that `worktree remove` can delete without a question. In a worktree:
+
+```sh
+# Mounts. Unmount each one first: a removal deletes the files in it.
+mount | grep JOB_ID
+cd /path/to/workspaces/JOB_ID
+# Must name this directory. If core.worktree names another one, Git looks for changes there: run git config --worktree --unset core.worktree and start again.
+git rev-parse --show-toplevel
+# Also says when a merge, a rebase or "git am" has stopped. Finish or abort it first: changes that it put aside go with the worktree.
+# On Windows leave core.ignoreCase out.
+git -c core.ignoreCase=false -c core.fsmonitor=false -c core.untrackedCache=false status --ignored --untracked-files=all
+# Commits that are on no branch. Keep them with: git branch NAME
+git log --oneline HEAD --not --branches --remotes --tags
+# Inner repositories. Look in each one with git status, git stash list and git log --all.
+find . -mindepth 2 -iname .git
+# Submodules. ls -A shows whether the directory of one has files.
+git ls-tree -r -d HEAD | grep '^160000'
+# Repositories of submodules, also of those that were taken out. Look in each DIR with git --git-dir=DIR --work-tree=. log --all --reflog.
+ls -A "$(git rev-parse --git-path modules)"
+# Notes of a stopped "git notes merge". Finish it with git notes merge --commit.
+ls -A "$(git rev-parse --git-path NOTES_MERGE_WORKTREE)"
+# Changes that git status does not show. "A" is a new file that Git was told of, also with "git add -N".
+git diff-index --cached --ignore-submodules=none --name-status HEAD
+# The same for changed files. " D" is a file that a sparse checkout leaves out.
+export GIT_INDEX_FILE=$(mktemp -d)/index
+git -c core.sparseCheckout=false read-tree HEAD
+git -c core.sparseCheckout=false -c core.fsmonitor=false status --short --untracked-files=no
+unset GIT_INDEX_FILE
+```
+
+`No such file or directory` from `ls` means that there is nothing of that kind. Save what you need, make sure that no agent still works there, and run `git -C /absolute/repository worktree remove /path/to/workspaces/JOB_ID`. It refuses when it sees uncommitted files or a submodule; `--force` deletes them, with every commit that only a submodule has. After a removal that stopped part way, use `--force`; if Git then says that `.git` does not exist or that the path is not a working tree, run `rm -r /path/to/workspaces/JOB_ID` and `git -C /absolute/repository worktree prune`. If `rm` says `Permission denied`, for example at a Go module cache, run `chmod -R u+w /path/to/workspaces/JOB_ID` first. `git -C /absolute/repository branch -d launch/JOB_ID` deletes the branch too and refuses when its commits are not merged; leave it out to keep them.
+
+A temporary workspace belongs to no other repository, so all that is in it goes. Only Codex makes a Git repository there:
+
+```sh
+# Mounts. Unmount each one first: a removal deletes the files in it.
+mount | grep JOB_ID
+cd /path/to/workspaces/JOB_ID
+ls -A
+# The rest is for Codex. Staged files, also those that are gone from the directory, and a merge or rebase that has stopped.
+git status
+# Commits with their files, also those that no branch has any more, then branches, tags and a stash. The launcher's own commit has no file.
+git log --all --reflog --oneline --stat
+git for-each-ref
+# Submodules, also those that were taken out, other worktrees, and notes of a stopped "git notes merge".
+ls -A .git/modules .git/worktrees .git/NOTES_MERGE_WORKTREE
+```
+
+Then run `rm -r /path/to/workspaces/JOB_ID`.
+
 ## Requester guide
 
 The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26); this is the short version.
@@ -211,7 +282,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
   "recipients": ["peer_<launcher>"],
   "priority": "wake",
   "locked_participants": true,
-  "expires_at": "2026-11-08T00:00:00Z",
+  "expires_at": "2026-11-08T00:00:00.000Z",
   "content": { "text": "launch: tidy the README" },
   "job_request": {
     "version": 1, "job_key": "tidy-readme-1", "operation": "launch",
@@ -279,7 +350,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
-| `session_exited` | A non-resumable agent process ended |
+| `session_exited` | A non-resumable agent process ended. `reason` is `acp_permission_mode_changed` when the launcher stopped it because the agent left the permission mode of its preset |
 | `expired` | A post into the job thread was refused 422 `expired`; the session ended |
 | `outcome_unknown` | A session was lost across a restart; the launcher never relaunches. With `reason: "deadline"` its backend could not be reached again before the job's deadline, so its slot was freed |
 
@@ -292,7 +363,7 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`.
 3. `just ln-run check --config …` must show `paseo` healthy with its presets; then restart the unit.
 
-A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms`, only if it is clean and its branch is present.
+A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms` and by the rules under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
 **Build boxes x-tuf, x-p35, x-tall**, one at a time (coordinator-only):
 1. Clone `t3-bridge` unmodified. Pairing an auto token there is Max's step; no shared token is touched.
@@ -337,6 +408,7 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 | `outbox failed; trying again`, `delivery queue not read; trying again` or `ingress row failure not recorded` | The launcher could not read or write its ledger. It tries again every 30 s, and nothing is lost. Check that the disk of `state_dir` has space and is writable. `outbox goes on` or `delivery queue read again` says that it is over |
 | `Event stream refused`, then nothing arrives | The hub or a proxy in front of it answered `GET /v1/events` with that status. The launcher keeps trying, and logs this once for each outage |
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
+| `vecnet repair` says `managed launcher upgrade pending` | The launcher stays on its version until this is settled; the message names what differs from the recorded installation. Compare the unit and `launcher/p-<id>/` with your own changes, and look for open jobs, because a restart ends ACP jobs. Then run the command in the message, or `vecnet --net PROFILE launcher install --write` with the `--node`, `--source` and `--vecnet-bin` that you chose before. A running launcher is restarted soon after it, with `--start` at once. A project that you took out of the launcher does not hold it back: the repair removes the launcher from the record of that project |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |
 | `backend_error` on `full-access` (T3) | `vecnet-launcher` is not in `full_access.callers`; see [T3 prerequisites](#t3-prerequisites) |

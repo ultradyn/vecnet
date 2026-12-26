@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { definePlugin, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -76,7 +76,7 @@ export default definePlugin<CodexConfig>({
     async function git(args: string[], signal?: AbortSignal): Promise<string> {
       const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
       if (r.code !== 0) throw new Error('Codex workspace git operation failed');
-      return r.stdout.trim();
+      return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
     }
     function ref(o: Owned): SessionRef {
       if (!o.id) throw new Error('Codex launch outcome unknown');
@@ -481,15 +481,28 @@ export default definePlugin<CodexConfig>({
         if (o.workspaceMode === 'project-root') return { removed: false, reason: 'project_root_retained' };
         if (!o.settled && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
         let workspace: string;
-        try { workspace = await realpath(o.workspace); }
-        catch { return { removed: false, reason: 'missing_workspace_metadata' }; }
-        if (workspace !== o.workspace || await git(['-C', workspace, 'rev-parse', '--show-toplevel']) !== workspace) return { removed: false, reason: 'workspace_mismatch' };
-        if (await git(['-C', workspace, 'status', '--porcelain'])) return { removed: false, reason: 'dirty_workspace' };
-        if (await git(['-C', workspace, 'branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
-        await git(['-C', o.workspaceMode === 'temp' ? workspace : o.repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
-        if (o.workspaceMode === 'temp') await rm(workspace, { recursive: true });
-        else await git(['-C', o.repo, 'worktree', 'remove', '--', workspace]);
-        return { removed: true };
+        try {
+          if (await hasMount(o.workspace)) return { removed: false, reason: 'mounted_directory' };
+          workspace = await realpath(o.workspace);
+        }
+        catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
+        if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
+        try {
+          if (o.workspaceMode === 'temp') {
+            // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.
+            if (await rmdir(workspace).then(() => true, () => false)) return { removed: true };
+            const unsaved = await unsavedInTemporary(ctx, workspace);
+            if (unsaved) return { removed: false, reason: unsaved, path: workspace };
+            try { await rm(workspace, { recursive: true }); return { removed: true }; }
+            catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
+          }
+          if (await cleanupGit(ctx, workspace)(['branch', '--show-current']) !== o.branch) return { removed: false, reason: 'branch_mismatch' };
+          await cleanupGit(ctx, o.repo)(['show-ref', '--verify', '--quiet', 'refs/heads/' + o.branch]);
+          const unsaved = await unsavedWork(ctx, workspace);
+          if (unsaved) return { removed: false, reason: unsaved };
+          try { await removeWorktree(ctx, o.repo, workspace); return { removed: true }; }
+          catch { return { removed: false, reason: 'removal_failed', path: workspace }; }
+        } catch { return { removed: false, reason: 'workspace_unverifiable' }; }
       },
     };
     return backend;

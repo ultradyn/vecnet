@@ -73,7 +73,8 @@ messaging:
   ack <cursor>
   watch [--for-monitor] [--since CURSOR] [--auto-ack] [--deliveries-only] [--once]
        does not ack; use --auto-ack or vecnet ack <cursor> to avoid replaying
-       the log after a restart
+       the log after a restart. No --auto-ack in a Claude Code Monitor: it can
+       cut or drop lines, which would then be acked unseen
        --once exits 0 right after the first printed wake/wake_idle delivery;
        never with --auto-ack
   hook [--event user-prompt|post-tool|session-start|app-server] [--profile P] [--auto-ack] [--mcp vecnet-P]
