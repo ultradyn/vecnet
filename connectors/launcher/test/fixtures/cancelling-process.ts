@@ -1,7 +1,8 @@
 // A process that starts a command, cancels it, and then has nothing left to do.
 // node cancelling-process.ts <report|exec|guard> <command> <file that the program writes> <bytes of input> [<ms> ...]
 // Without times it cancels once the program behind the command runs, and that one lives on. With times it starts one
-// command for each, and cancels it that long after its start with the real taskkill.
+// command for each, and cancels it that long after its start with the real taskkill. At the end it says for how many
+// of its commands the output was closed before its end, because something still held it. exec closes it in any case.
 import childProcess from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -13,14 +14,15 @@ import { openLedger } from '../../src/ledger.ts';
 import { pluginContext } from '../../src/plugins.ts';
 
 const [caller, bin, file, bytes, ...times] = process.argv.slice(2), input = 'x'.repeat(Number(bytes));
-if (!times.length) {
-  // taskkill looks at the tree, and then ends what it saw. This one saw cmd.exe before that had started the program.
-  const { spawn } = childProcess; let command: ChildProcess;
-  childProcess.spawn = ((...args: Parameters<typeof spawn>) => {
-    if (!/taskkill\.exe$/i.test(args[0])) return command = Reflect.apply(spawn, childProcess, args);
-    command.kill('SIGKILL'); return spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });
-  }) as typeof spawn; syncBuiltinESMExports();
-}
+const { spawn } = childProcess, commands: ChildProcess[] = [];
+childProcess.spawn = ((...args: Parameters<typeof spawn>) => {
+  const killer = /taskkill\.exe$/i.test(args[0]);
+  if (killer && !times.length) {
+    // taskkill looks at the tree, and then ends what it saw. This one saw cmd.exe before that had started the program.
+    commands[0]!.kill('SIGKILL'); return spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });
+  }
+  const child: ChildProcess = Reflect.apply(spawn, childProcess, args); if (!killer) commands.push(child); return child;
+}) as typeof spawn; syncBuiltinESMExports();
 
 const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
 const owner = { configPath: file + '.toml', profile: 'p', as: '', hub: 'https://hub.invalid', caller: 'peer', codexHome: file, threadId: 't', generation: 'a'.repeat(32) };
@@ -43,4 +45,4 @@ async function cancelled(when: () => Promise<unknown>): Promise<void> {
 }
 if (times.length) await Promise.all(times.map(ms => cancelled(() => new Promise(resolve => setTimeout(resolve, Number(ms))))));
 else await cancelled(running);
-process.stdout.write('answered\n');
+process.stdout.write(`answered, ${commands.filter(({ stdout }) => !stdout!.readableEnded).length} held\n`);
