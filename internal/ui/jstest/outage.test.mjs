@@ -228,6 +228,46 @@ test('a tab that is shown long after an announced restart does not make up for i
   }
 });
 
+test('a tab that is left for a moment after a restart notice does not go on with the longest waits', { timeout: 30000 }, async t => {
+  for (const random of [() => 0, () => 0.5, () => 1]) {
+    const tab = fakeTab(), w = page(t, random, tab);
+    await w.pass(1000);
+    await w.go(HINT);
+    await w.pass(37000);
+    tab.set(true);
+    await w.pass(3000);
+    tab.set(false);
+    await w.pass(500);
+    const took = await w.back();
+    assert.ok(took <= 8000, `random ${random()}: live ${took} ms after the hub is back`);
+    await w.close();
+  }
+});
+
+test('a long restart notice holds after the tab was left for a moment, until the hub answers', () => {
+  let at = 1e12;
+  const pair = () => { const outage = createOutage(() => at); return [outage, outage.stream(() => 0.5), outage.stream(() => 0.5)]; };
+  // Only the poll hears it, and waits it out; the feed pauses while the tab is hidden.
+  const [, pump, feed] = pair();
+  assert.equal(pump.hint(60000), 60000);
+  feed.lost();
+  feed.pause();
+  at += 3000;
+  assert.equal(feed.lost(), 58000);
+  // A hub that is back before the time that it gave has nothing left to wait for.
+  const [outage, poll, other] = pair();
+  poll.hint(60000);
+  other.lost();
+  outage.or().onChange(() => {});
+  at += 10000;
+  poll.up(true);
+  at += 500;
+  poll.lost();
+  other.pause();
+  const wait = other.lost();
+  assert.ok(wait <= 3000, `the notice is over: ${wait} ms`);
+});
+
 test('a stream that has ended for good leaves the other one its own long waits', { timeout: 30000 }, async t => {
   for (const ends of ['activity', 'events']) {
     for (const status of [403, 204]) {

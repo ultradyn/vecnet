@@ -24,7 +24,8 @@ function retryDelay(ms, random) {
 // that timers follow: the wall clock may be set back, and the tries put off.
 export function createOutage(now = () => Math.round(performance.now())) {
   const down = new Set(), sleepers = new Set();
-  let tries = 0, last = 0, quietUntil = 0, even = 0, woken = false; // last: when the latest planned try is due; even: tries left at that pace
+  // last: when the latest planned try is due; heard: until when a hint asked to wait; even: tries left at that pace
+  let tries = 0, last = 0, heard = 0, quietUntil = 0, even = 0, woken = false;
   return {
     // For waitFor: ends a wait when tab does, or when the other stream is back.
     or: (tab = SHOWN) => ({ onChange(fn) { const off = tab.onChange(fn); sleepers.add(fn); return () => { off(); sleepers.delete(fn); }; } }),
@@ -52,9 +53,12 @@ export function createOutage(now = () => Math.round(performance.now())) {
         pause() {
           down.delete(me);
           lost = true;
-          // Hiding the tab cut both waits short: no planned try is due any more. The
-          // even pace ends too: once shown both ask at once, on top of its count.
-          last = even = 0;
+          // Hiding the tab cut both waits short: no planned try is due any more, but a
+          // hint still holds. The even pace ends too: once shown both ask at once, on
+          // top of its count, and go on where GAPS does after a hint.
+          if (even) tries = QUIET_TRIES;
+          last = heard;
+          even = 0;
           for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
         },
         // up: the hub answered. Only a sure answer starts the waits afresh, and
@@ -65,6 +69,7 @@ export function createOutage(now = () => Math.round(performance.now())) {
           if (!lost) return;
           lost = false;
           down.delete(me);
+          heard = 0;
           since = now();
           if (woken) return;
           for (const other of down) other.wait = FIRST;
@@ -82,7 +87,7 @@ export function createOutage(now = () => Math.round(performance.now())) {
           quietUntil = at + ms + GRACE_MS;
           even = EVEN_TRIES;
           me.wait = FIRST;
-          last = again && last > at ? Math.min(last, due) : due;
+          last = heard = again && last > at ? Math.min(last, due) : due;
           return due - at;
         },
         lost() {
