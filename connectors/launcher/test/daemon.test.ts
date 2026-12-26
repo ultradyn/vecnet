@@ -62,7 +62,8 @@ test('a crash after the accept tx and before startLaunch → restart launches ex
 
 test('a kill between launch and recording the ref adopts the session by tag on restart', async t => {
   let die = true;
-  const h = await harness(t, { beforeRecordRef: () => { if (die) throw new Error('process died'); } });
+  // A launcher that lives on would adopt the session itself.
+  const h: Harness = await harness(t, { beforeRecordRef: () => { if (die) { h.daemon.crash(); throw new Error('process died'); } } });
   const d = launch(h.clock.now());
   const jobId = d.message.metadata['vecnet.job_id'] as string;
   await h.push('delivery', d);
@@ -1319,6 +1320,33 @@ for (const how of ['a turn is unread after a restart', 'its first write failed']
     assert.equal(h.inspect(l => l.queued(9).length), 0);
   });
 }
+/** Makes the nth ledger statement fail that a function of the launcher, named by `from`, asks for. Says whether there was one. */
+function failNth(nth: number, from: RegExp) {
+  const proto = DatabaseSync.prototype as unknown as Record<'prepare' | 'exec', (this: DatabaseSync, sql: string) => unknown>, own = { prepare: proto.prepare, exec: proto.exec }; let left = nth;
+  for (const key of ['prepare', 'exec'] as const) proto[key] = function (sql) {
+    if (left > 0 && !/^(?:COMMIT|ROLLBACK|RELEASE|SAVEPOINT|PRAGMA)/.test(sql) && from.test(new Error().stack!) && --left === 0) throw new Error('injected');
+    return own[key].call(this, sql);
+  };
+  return { hit: () => left === 0, end() { Object.assign(proto, own); } };
+}
+test('one failed ledger call anywhere in the start of a job: it is started once and its result is posted once, or it fails and says so', { timeout: 120_000 }, async t => {
+  let nth = 1, failed = 0;
+  for (; ; nth++) {
+    const h = await harness(t), d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id, fault = failNth(nth, /startJob|startAgain|startLaunch/);
+    t.after(() => fault.end()); await h.push('delivery', d);
+    try { await until(() => { h.clock.advance(1000); return h.statuses(jobId).length > 1; }, `the start with statement ${nth} failed`); } finally { fault.end(); }
+    if (h.statuses(jobId)[1].state === 'failed') { failed++; assert.equal(h.launches(), 0, `statement ${nth}`); assert.equal((h.statuses(jobId)[1].output as Record<string, unknown>).error, 'backend_error'); }
+    else {
+      h.backend.finishTurn(jobId, 'the result'); await until(() => { h.clock.advance(1000); return h.replies(thread).length > 0; }, `the result with statement ${nth} failed`);
+      for (let n = 0; n < 24 * 60 && h.statuses(jobId).length < 3; n++) { h.clock.advance(60_000); if (n % 10 === 0) await settle(5); }
+      assert.deepEqual(h.statuses(jobId).slice(1).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['running', undefined], ['succeeded', 'idle_wrapup']], `statement ${nth}`);
+      assert.equal(h.launches(), 1); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
+    }
+    await until(() => finals(h, d).length === 1, 'the receipt'); assert.equal(finals(h, d)[0], h.launches() ? 'processed undefined' : 'failed session_ended'); await h.daemon.stop();
+    if (!fault.hit()) break;
+  }
+  assert.ok(nth > 10, `${nth} places`); assert.ok(failed <= 2, `${failed} failed`); // The branch is read and written before the backend is asked.
+});
 for (const before of ['', 'a message, '] as const) {
   test(`a launcher that died while it ended a session which cannot come back: ${before}then a settle ends the job at once, with one receipt`, async t => {
     const backend = createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }), launchIt = backend.launch.bind(backend);

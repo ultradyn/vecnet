@@ -235,6 +235,8 @@ export default definePlugin<CodexConfig>({
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
+      const own = [...handles.values()].find(h => h.o.tag === o.tag)?.o;
+      if (own) { save(own); return own; } // The ledger did not take its id.
       if (o.phase === 'allocated') return undefined; // No thread/start was dispatched, or it left no thread with the instructions.
       if (!o.threadSource) throw new Error('Codex launch ownership unresolved');
       const now = ctx.now().getTime();
@@ -489,12 +491,15 @@ export default definePlugin<CodexConfig>({
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
         while (ending.has(this.ref.id)) await ending.get(this.ref.id);
         if (this.o.settled || this.o.archiving || this.closed.signal.aborted) return;
-        this.o.initialSending = true; save(this.o);
+        const again = this.o.initialSending;
+        this.o.initialSending = true;
+        try { save(this.o); } catch (e) { this.o.initialSending = again; throw e; } // Nothing was sent.
         const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });
-        unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn }); this.initialDone();
+        unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn });
+        try { this.initialDone(); } catch { /* The ledger has the prompt as on its way, so a restart looks for its turn. */ }
       }
-      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; save(this.o); this.prompted(); }
+      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; this.prompted(); save(this.o); }
       promptArrival() { return this.o.initialSent ? undefined : this.prompt; }
       async send(input: TurnInput, mode: SendMode) {
         if (this.o.settled) throw new Error('Codex session settled');
@@ -676,8 +681,9 @@ export default definePlugin<CodexConfig>({
         o.model = typeof result.model === 'string' ? result.model : typeof result.thread.model === 'string' ? result.thread.model : preset.model;
         o.provider = typeof result.modelProvider === 'string' ? result.modelProvider : result.thread.modelProvider;
         o.effort = typeof result.reasoningEffort === 'string' ? result.reasoningEffort : preset.effort;
-        save(o);
-        const h = new NativeSession(o, hooks); handles.set(o.id!, h); h.update(await h.subscribe(r, result));
+        const h = new NativeSession(o, hooks); handles.set(o.id!, h);
+        try { save(o); } catch { /* The next note has the id too, and without that note no prompt goes out. */ }
+        h.update(await h.subscribe(r, result));
         await call('thread/name/set', { threadId: o.id, name: spec.title });
         try { await h.startInitial(); }
         // Codex may have the prompt: turns() finds out, as after a restart.

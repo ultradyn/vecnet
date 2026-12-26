@@ -76,6 +76,8 @@ const PUSH_TIMEOUT_MS = 300_000;
 const READY_MS = 10_000;
 /** A job whose backend has not let it end is given up so long before its deadline: the hub takes no post into its thread after that. */
 const LAST_CALL_MS = 15_000;
+/** The wait for a ledger that has failed so often. */
+const ledgerWait = (failures: number) => Math.min(30_000, 1000 * 2 ** failures);
 // Longer than the time limits of all the commands in one check of a backend together.
 const CHECK_LIMIT_MS = 600_000;
 
@@ -374,7 +376,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         // The settle for the deadline can have become due in the same turn of the event loop.
         setImmediate(() => void (async () => { if (!dead) await laneFor(jobId)?.expire(); })().catch(() => {
           if (!failures) log.warn('job not ended at its deadline; trying again', { jobId });
-          at = clock.now() + Math.min(30_000, 1000 * 2 ** failures++); if (lastCalls.has(jobId)) wait();
+          at = clock.now() + ledgerWait(failures++); if (lastCalls.has(jobId)) wait();
         }));
       };
       wait();
@@ -400,15 +402,21 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       lanes.set(jobId, lane);
       return lane;
     }
-    function attach(jobId: string, handle: SessionHandle, resumed = false) {
-      const lane = laneFor(jobId);
-      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle', jobId);
-      if (!lane || attached.has(jobId)) return;
+    /** A ledger that fails is asked again: nobody else has the handle, and without the idle clock an idle session would never end. */
+    function attach(jobId: string, handle: SessionHandle, resumed = false, failures = 0) {
+      if (dead || attached.has(jobId)) return;
+      const later = () => { clock.timer(ledgerWait(failures), () => attach(jobId, handle, resumed, failures + 1)); };
+      let lane: SessionLane | undefined, job: JobRow | undefined;
+      try { lane = laneFor(jobId); job = ledger.job(jobId); } catch { later(); return; }
+      if (!lane) {
+        if (job?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps).catch(error => { later(); throw error; }), 'late session settle', jobId);
+        return;
+      }
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
       // A turn that ended while nobody listened is read first. The idle clock
       // could settle the session at once, and its reply would be lost.
-      const { deadlineAt } = ledger.job(jobId)!, left = deadlineAt - clock.now();
+      const { deadlineAt } = job!, left = deadlineAt - clock.now();
       const track = () => idle.track(jobId, deadlineAt);
       if (resumed && left > RETRY_EVERY_MS) clock.timer(Math.min(RETRY_EVERY_MS, left - RETRY_EVERY_MS), track);
       else track();
@@ -439,6 +447,18 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (dead) return;
       if (result.ok) attach(jobId, result.handle);
       else if (ledger.job(jobId)?.state === 'ended') ended(jobId);
+    }
+
+    /** The ledger failed at the start of a job, and the backend may have its session. So the job waits for it as after a
+     * restart, from the moment the ledger works again, also when it has ended meanwhile: its agent must stop. */
+    function startAgain(jobId: string, failures = 0): void {
+      if (dead) return;
+      try {
+        armLastCall(jobId);
+        if (attached.has(jobId)) return;
+        markPending(jobId, launchDeps);
+        due.add(ledger.job(jobId)!.backend); look();
+      } catch { clock.timer(ledgerWait(failures), () => startAgain(jobId, failures + 1)); }
     }
 
     // The idle clock enforces the deadline of attached sessions only. A job that
@@ -582,7 +602,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
       backends: () => info, lane: laneFor, changed,
-      accepted: jobId => detach(startJob(jobId), 'launch', jobId),
+      accepted: jobId => detach(startJob(jobId).catch(error => { startAgain(jobId); throw error; }), 'launch', jobId),
     });
     const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({

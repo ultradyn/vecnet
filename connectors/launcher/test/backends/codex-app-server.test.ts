@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import fsPromises, { chmod, mkdtemp, mkdir, readFile, realpath, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
@@ -2523,6 +2524,47 @@ for (const lost of ['before Codex took them', 'after Codex took them', 'before C
     await until(() => s.receipts(d.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
   });
 }
+/** Every statement of the ledger fails for `ms`, also those of the backend, from the moment on in which Codex has a request. */
+async function ledgerAway(s: Awaited<ReturnType<typeof daemonHarness>>, method: string, ms: number) {
+  const proto = DatabaseSync.prototype as unknown as Record<string, (...args: unknown[]) => unknown>, own = { prepare: proto.prepare, exec: proto.exec }, { store } = s.f.ctx, kept = { ...store };
+  const hold = s.f.daemon.holdNextResponse(method);
+  return hold.received.then(async () => {
+    const fail = () => { throw new Error('database or disk is full'); }; proto.prepare = proto.exec = fail; Object.assign(store, { get: fail, set: fail, delete: fail, keys: fail });
+    const end = () => { Object.assign(proto, own); Object.assign(store, kept); }; const until = new Promise<void>(resolve => setTimeout(() => { end(); resolve(); }, ms)); hold.release(); await until;
+  });
+}
+for (const method of ['thread/start', 'thread/name/set', 'turn/start']) for (const ms of [60, 1500]) for (const then of ['nothing', 'cancel', 'settle'] as const) {
+  test(`the ledger fails for ${ms} ms as Codex answers the ${method} of a launch, then ${then}: the job goes on with that thread, and its agent ends with it`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    const back = ledgerAway(s, method, ms); await h.push('delivery', d); const away = await back; assert.equal(away, undefined);
+    const over = () => h.statuses(jobId).filter(x => ['succeeded', 'failed', 'cancelled'].includes(x.state)); let stop: Awaited<ReturnType<typeof askEnd>> | undefined;
+    if (then !== 'nothing') stop = await askEnd(s, then, { jobId, thread });
+    else {
+      await until(() => { h.clock.advance(500); return s.thread().turns.length > 0 && h.statuses(jobId).some(x => x.state === 'running'); }, 'the turn'); assert.ok(h.clock.now() - h.inspect(l => l.job(jobId)!.createdAt) < 60_000);
+      f.daemon.complete(s.thread().turns[0].id, [final('the result')]); await s.pass(() => h.replies(thread).length > 0, 'the result'); await until(() => s.receipts(d.delivery_id).length > 0, 'the receipt');
+      assert.deepEqual(s.receipts(d.delivery_id).map(r => r.state), ['processed']); stop = await askEnd(s, 'settle', { jobId, thread });
+    }
+    for (let n = 0; n < 120 && !(over().length && s.thread().archived); n++) { h.clock.advance(1000); await settle(10); }
+    for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); }
+    assert.deepEqual(over().map(x => [x.state, (x.output as { ended?: string }).ended]), [[stop.state, stop.ended]]); assert.equal(s.thread().archived, true); assert.equal(f.daemon.threads.size, 1);
+    assert.ok(s.thread().turns.length < 2); assert.ok(s.thread().turns.every(x => x.status !== 'inProgress'), 'the agent has stopped'); assert.deepEqual(s.receipts(stop.d!.delivery_id).map(r => r.state), ['processed']);
+    assert.equal(h.replies(thread).filter(r => r.content.text === 'the result').length, then === 'nothing' ? 1 : 0); assert.equal(f.owned(`vl-${jobId}`).settled, true);
+  });
+}
+for (const nth of [1, 2, 3, 4, 5]) test(`a launch of which the ledger did not take note ${nth} of the backend goes on, or it fails and leaves no agent`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id, set = f.ctx.store.set; let left = nth;
+  f.ctx.store.set = (key, value) => { if (key.startsWith('session:') && --left === 0) throw new Error('injected'); set(key, value); };
+  await h.push('delivery', d); await s.pass(() => h.statuses(jobId).length > 1, 'the start'); assert.ok(left <= 0); const goesOn = nth === 3 || nth === 5; // Its thread, and that the prompt has arrived.
+  assert.equal(h.statuses(jobId)[1].state, goesOn ? 'running' : 'failed'); assert.equal(f.methods('turn/start').length, goesOn ? 1 : 0); if (!goesOn) { assert.ok(!s.thread() || s.thread().archived); return; }
+  f.daemon.complete(s.thread().turns[0].id, [final('the result')]); await s.pass(() => h.replies(thread).length > 0, 'the result'); const more = message(thread, REQUESTER, 'go on'); await h.push('delivery', more);
+  await s.pass(() => s.thread().turns.length === 2, 'the next turn'); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
+});
+test('later messages go out although the ledger did not take the note that a lost launch prompt had arrived', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, set = f.ctx.store.set; let refused = 0; f.daemon.failNext('turn/start', 'accept-drop');
+  f.ctx.store.set = (key, value) => { if (key.startsWith('session:') && JSON.parse(value).initialSent && !refused++) throw new Error('injected'); set(key, value); };
+  const { thread } = await launched(h, s.input); await s.pass(() => refused > 0, 'the refused note'); f.daemon.complete(s.thread().turns[0].id, [final('the result')]); await s.pass(() => h.replies(thread).length > 0, 'the result');
+  await h.push('delivery', message(thread, REQUESTER, 'go on')); await s.pass(() => s.thread().turns.length === 2, 'the next turn'); assert.equal(f.methods('turn/start').length, 2);
+});
 test('a launcher that restarts before it found out that Codex never took the launch instructions ends the job and says so', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), h = await launchHarness(t, f); f.daemon.rejectZeroInputResume(true); f.daemon.failNext('turn/start', 'drop');
   assert.equal((await startLaunch(h.job(), h.deps)).ok, true); assert.equal(h.job().state, 'running'); await h.restart();
