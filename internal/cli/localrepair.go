@@ -656,8 +656,9 @@ func (a *app) dropLocalProjects(roots []string) error {
 }
 
 // repairRegisteredProjects returns the projects that are missing apart from the
-// failures, which leave out runtimeErr. An automatic pass leaves artifacts of a build it may not replace,
-// and their project records, exactly as they are, and describes them in kept.
+// failures, and does not repeat runtimeErr in those. An automatic pass leaves
+// artifacts of a build it may not replace, and their project records, exactly as
+// they are, and describes them in kept.
 func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferred []localRepairDeferred, kept []string, err error) {
 	projects, err := a.localProjects()
 	if err != nil {
