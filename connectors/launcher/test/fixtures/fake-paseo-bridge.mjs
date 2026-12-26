@@ -35,6 +35,8 @@ else if (command === 'stop') { const agent = state.agents.find(a => a.id === arg
 else if (command === 'settle') {
   const agent = state.agents.find(a => a.id === args[1]);
   if (agent?.status === 'running') { code = 1; out = { ok: false, error: 'refusing to settle running agent without --force' }; }
+  // Else the bridge deletes the worktree, or refuses as here when its commits are on no remote.
+  else if (!args.includes('--keep-worktree')) { code = 1; out = { ok: false, error: 'unpushed=true (use --force or --keep-worktree)' }; }
   else if (agent) agent.archived = true;
 } else throw new Error('unexpected command');
 appendFileSync(process.env.FAKE_PASEO_LOG, JSON.stringify(record) + '\n');

@@ -241,10 +241,13 @@ Most Windows timing hints still come from the system disk and are about three
 times too high. Placement mostly compares hints with each other, so this matters
 little. Do not reset them from a few runs: see the last refresh above.
 
-Node file discovery remains exhaustive. R6 measured file costs place whole files
-across four groups with two workers and positive unknown fallback. One measured
-indivisible file, backends/paseo.test.ts (x6446s, ARM incomplete at50s), has four
-registration shards. The CI-only loader wraps actual node:test registration,
+Node file discovery remains exhaustive. Measured file costs place whole files
+across five groups with a positive fallback for unknown files. A hosted Linux or
+Windows group runs three files at once, every other place two (`nodeWorkers`).
+Files too long for one group have up to four registration shards; the `split` map
+in node-schedule.test.mjs lists them. In node-timings.json `seconds` is the cost
+of the whole file, spread evenly over its `shards`, or a list with one cost for
+each shard, for files whose shards differ much. The CI-only loader wraps actual node:test registration,
 including parameterized/new roots; ordinal modulo selects each root once, while
 nested assertions and hooks stay with the selected root. No source-name parser,
 case allowlist, connector edits or suite timeout changes. A future suite-shaped
@@ -275,9 +278,10 @@ Acceptance restores the same verified archive; the GitHub Release CLI uses
 explicit `GH_REPO` without requiring a checkout. Source producers retain all
 build and test inputs and the tag/master ancestry check.
 
-The installed package is tested in two files that run beside each other:
+The installed package is tested in two files, each in a step of its own:
 `package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
-(launcher install). Each installs the tarball for itself. Both print the time of
+(launcher install). Each installs the tarball for itself, on the slow system disk
+of the Windows runners. Beside each other they took up to 53s there. Both print the time of
 each phase to stderr as it ends, so a step that is cut off still shows how far it
 got and what was slow.
 
@@ -598,8 +602,9 @@ steps took 29s and 22s. The change targets that startup variance and does not
 establish a median speedup or a successful overall budget.
 
 On Linux and Windows ARM64, Node groups 0, 1 and 2 run with the helper guards;
-only group 3 follows the four E2E groups. Windows x64 runs groups 0 and 1 with
-the guards, and groups 2 and 3 after E2E. R26's previous x64 layout put all
+groups 3 and 4 follow the four E2E groups. Windows x64 runs groups 0 and 1 with
+the guards, and groups 2, 3 and 4 after E2E. There were four groups until
+2026-12-26, when a slow Linux runner took 50 of the 53 seconds for one. R26's previous x64 layout put all
 four Node groups after E2E, producing a 209s job and the final test completion
 at +314s. Returning groups 0 and 1 to the Node job moves 52s in that fixed
 duration comparison; package eligibility also moves later and runner queues

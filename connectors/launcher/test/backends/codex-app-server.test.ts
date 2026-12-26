@@ -3,7 +3,8 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import fsPromises, { chmod, mkdtemp, mkdir, readFile, realpath, writeFile, rm, stat, lstat, readlink, symlink } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setFlagsFromString } from 'node:v8';
@@ -35,6 +36,7 @@ import { harness, launch, launched, message, settle, until, REQUESTER } from '..
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
+import { standInMounts } from '../fixtures/mounts.ts';
 
 const timeout = { timeout: 10000 };
 const input = (ids = ['delivery-1', 'delivery-2']): TurnInput => ({ items: ids.map((deliveryId, i) => ({
@@ -65,7 +67,7 @@ async function fixture(t: TestContext) {
       execFile(argv[0], argv.slice(1), { timeout: opts.timeoutMs, signal: opts.signal, maxBuffer: 1024 * 1024,
         env: { PATH: process.env.PATH, HOME: daemon.home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_AUTHOR_NAME: 'Native test', GIT_AUTHOR_EMAIL: 'native@example.invalid',
-          GIT_COMMITTER_NAME: 'Native test', GIT_COMMITTER_EMAIL: 'native@example.invalid' },
+          GIT_COMMITTER_NAME: 'Native test', GIT_COMMITTER_EMAIL: 'native@example.invalid', ...opts.env },
       }, (error, stdout, stderr) => {
         if (error && typeof error.code !== 'number') { reject(error); return; }
         resolve({ code: error?.code as number ?? 0, stdout, stderr });
@@ -239,6 +241,192 @@ test('temp with temporary alias creates a fresh Git repo and empty initial commi
   assert.deepEqual(await resumed.backend.cleanupWorkspace(resumed.handle.ref), { removed: true });
   await assert.rejects(stat(workspace), { code: 'ENOENT' });
   assert.equal(await f.git('-C', f.repo, 'rev-parse', 'HEAD'), f.head);
+});
+
+test('cleanup keeps a worktree while another one lies in an ignored directory of it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('outer'), f.hooks);
+  const workspace = String(handle.ref.extra!.workspace), side = join(workspace, '.worktrees', 'side');
+  await writeFile(join(f.repo, '.git', 'info', 'exclude'), '.worktrees/\n');
+  await f.git('-C', workspace, 'worktree', 'add', '-b', 'side', side);
+  await writeFile(join(side, 'tracked.txt'), 'changed\n'); await writeFile(join(side, 'new.txt'), 'uncommitted\n');
+  await handle.settle('requested'); assert.ok(backend.cleanupWorkspace);
+  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: false, reason: 'nested_repository' });
+  assert.equal(await readFile(join(side, 'tracked.txt'), 'utf8'), 'changed\n'); assert.equal(await readFile(join(side, 'new.txt'), 'utf8'), 'uncommitted\n');
+  await f.git('-C', workspace, 'worktree', 'remove', '--force', side);
+  assert.deepEqual(await backend.cleanupWorkspace(handle.ref), { removed: true });
+  await assert.rejects(stat(workspace), { code: 'ENOENT' });
+});
+
+test('cleanup keeps a worktree with work that "git status" does not show', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('hidden'), f.hooks);
+  const workspace = String(handle.ref.extra!.workspace), clean = () => backend.cleanupWorkspace!(handle.ref);
+  await handle.settle('requested');
+  await f.git('-C', workspace, 'config', 'status.showUntrackedFiles', 'no'); await writeFile(join(workspace, 'new.txt'), 'uncommitted\n');
+  assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
+  assert.deepEqual(await clean(), { removed: false, reason: 'dirty_workspace' });
+  await rm(join(workspace, 'new.txt')); await f.git('-C', workspace, 'update-index', '--assume-unchanged', 'tracked.txt'); await writeFile(join(workspace, 'tracked.txt'), 'changed\n');
+  assert.equal(await f.git('-C', workspace, 'status', '--porcelain'), '');
+  assert.deepEqual(await clean(), { removed: false, reason: 'files_hidden_from_status' });
+  assert.equal(await readFile(join(workspace, 'tracked.txt'), 'utf8'), 'changed\n');
+  await f.git('-C', workspace, 'update-index', '--no-assume-unchanged', 'tracked.txt'); await f.git('-C', workspace, 'checkout', '--', 'tracked.txt');
+  assert.deepEqual(await clean(), { removed: true });
+});
+
+test('a removal gets ten minutes, and one that fails is reported with its path', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('locked'), f.hooks), path = String(handle.ref.extra!.workspace);
+  await handle.settle('requested'); await f.git('-C', f.repo, 'worktree', 'lock', path);
+  const exec = f.ctx.exec, limits: number[] = []; f.ctx.exec = (argv, opts) => { if (argv.includes('remove')) limits.push(opts.timeoutMs); return exec(argv, opts); };
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path });
+  assert.deepEqual(limits, [600000]);
+  await f.git('-C', f.repo, 'worktree', 'unlock', path); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+});
+
+for (const mode of ['worktree', 'temp'] as const) {
+  test(`cleanup keeps a ${mode} workspace with a mount at or below it, and looks for one before it touches anything there`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t); if (mode === 'temp') f.config.workspace_root = await persistentScratchRoot(t);
+    const backend = await f.create(), handle = await backend.launch(f.spec('mount', mode === 'temp' ? { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } } : {}), f.hooks);
+    const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+    const mounts = [path], touched = standInMounts(t, mounts); f.calls.length = 0;
+    for (const at of [path, join(path, '.git', 'data')]) {
+      mounts[0] = at; assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'mounted_directory' }); assert.deepEqual([f.calls, touched(path)], [[], []]);
+    }
+    if (mode === 'worktree') { mounts[0] = join(await realpath(join(f.repo, '.git', 'worktrees', 'job_mount')), 'data'); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'mounted_directory' }, 'its own Git directory'); }
+    mounts.pop(); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+  });
+}
+
+test('cleanup keeps a clean worktree that is on another branch or on none', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('branch'), f.hooks), path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  for (const change of [['switch', '-c', 'elsewhere'], ['switch', '--detach']]) {
+    await f.git('-C', path, ...change); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'branch_mismatch' }, change.join(' ')); await stat(path);
+  }
+  await f.git('-C', path, 'switch', 'launch/job_branch'); assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+});
+
+test('cleanup says when a worktree could not be checked', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec('failing'), f.hooks), exec = f.ctx.exec; await handle.settle('requested');
+  for (const failing of ['--show-current', 'show-ref', 'status']) {
+    f.ctx.exec = async (argv, opts) => argv.includes(failing) ? { code: 128, stdout: '', stderr: 'fatal' } : exec(argv, opts);
+    assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, failing);
+  }
+  f.ctx.exec = exec; const root = String(f.config.workspace_root);
+  if (process.getuid?.() !== 0) {
+    await chmod(root, 0o600);
+    try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, 'its parent is closed'); } finally { await chmod(root, 0o700); }
+  }
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true });
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'missing_workspace_metadata' });
+});
+
+test('cleanup does not take the repository around a temporary workspace for its own', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  // Its own is damaged, and the one around it has one commit and no change.
+  await rm(join(path, '.git', 'HEAD')); await f.git('init', '-b', 'around', root); await writeFile(join(root, '.git', 'info', 'exclude'), 'job_*\n'); await f.git('-C', root, 'commit', '--allow-empty', '-m', 'around');
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'temp_workspace_not_empty', path });
+});
+
+test('a temporary workspace that cannot be deleted is reported with its path', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' || process.getuid?.() === 0 && 'no directory is closed for this user' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  await handle.settle('requested');
+  const modules = join(String(handle.ref.extra!.workspace), '.git', 'modules'); await mkdir(modules); await chmod(modules, 0);
+  try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'workspace_unverifiable' }, 'what cannot be read is not empty'); } finally { await chmod(modules, 0o700); }
+  for (const what of ['its first commit', 'nothing']) {
+    if (what === 'nothing') await rm(join(String(handle.ref.extra!.workspace), '.git'), { recursive: true });
+    await chmod(root, 0o500);
+    try { assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'removal_failed', path: String(handle.ref.extra!.workspace) }, what); } finally { await chmod(root, 0o700); }
+  }
+});
+
+// The whole repository goes with a temporary workspace, so only one with nothing in it may go.
+for (const [name, change] of [
+  ['an untracked file', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }],
+  ['a file that Git ignores', async (f, ws) => { await writeFile(join(ws, '.git', 'info', 'exclude'), 'out.log\n'); await writeFile(join(ws, 'out.log'), 'work\n'); }],
+  ['a commit whose files are gone again', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'rm', '-q', 'new.txt'); await f.git('-C', ws, 'commit', '-m', 'gone'); }],
+  ['a commit that only the reflog knows', async (f, ws) => { await commitFile(f, ws); await f.git('-C', ws, 'reset', '--hard', 'HEAD~1'); }],
+  ['a file in the launcher\'s own commit, which a sparse checkout leaves out, and no reflog', async (f, ws) => {
+    await f.git('-C', ws, 'config', 'core.logAllRefUpdates', 'false'); await rm(join(ws, '.git', 'logs'), { recursive: true });
+    await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await f.git('-C', ws, 'commit', '--amend', '--no-edit'); await f.git('-C', ws, 'sparse-checkout', 'set', '--no-cone', '/nothing');
+  }],
+  ['a stash', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'stash', '-u'); }],
+  ['a staged file that is gone', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }],
+  ['a tag of a file that is in no commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }],
+  ['a tag of a file, and its own branch gone', async (f, ws) => {
+    await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt')));
+    const branch = await f.git('-C', ws, 'branch', '--show-current'); await f.git('-C', ws, 'switch', '--detach'); await f.git('-C', ws, 'branch', '-D', branch);
+  }],
+  ['a second branch on the launcher\'s own commit', async (f, ws) => { await f.git('-C', ws, 'branch', 'kept'); }],
+  ['a light tag on the launcher\'s own commit', async (f, ws) => { await f.git('-C', ws, 'tag', 'kept'); }],
+  ['a worktree elsewhere', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '-b', 'side', join(f.dir, 'side')); }],
+  ['a worktree elsewhere that is on no branch', async (f, ws) => { await f.git('-C', ws, 'worktree', 'add', '--detach', join(f.dir, 'side')); }],
+  ['its repository in another directory', async (f, ws) => { await f.git('-C', ws, 'init', '--separate-git-dir', join(ws, '..', 'elsewhere')); }],
+  ['a commit in a submodule that was taken out again', async (f, ws) => {
+    await f.git('-C', ws, '-c', 'protocol.file.allow=always', 'submodule', 'add', f.repo, 'lib'); await f.git('-C', join(ws, 'lib'), 'commit', '--allow-empty', '-m', 'only here');
+    await f.git('-C', ws, 'rm', '--cached', '-f', 'lib', '.gitmodules'); for (const path of ['lib', '.gitmodules']) await rm(join(ws, path), { recursive: true });
+  }],
+] as Array<[string, (f: Awaited<ReturnType<typeof fixture>>, workspace: string) => Promise<void>]>) {
+  test(`cleanup keeps a temporary workspace with ${name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t); f.config.workspace_root = await persistentScratchRoot(t);
+    const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+    const path = String(handle.ref.extra!.workspace);
+    await handle.settle('requested'); await change(f, path);
+    assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: false, reason: 'temp_workspace_not_empty', path });
+    assert.ok(await stat(join(path, '.git')));
+  });
+}
+/** Tags a tree with one file that no commit holds; nothing of it is left in the workspace or its index. */
+async function tagTree(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
+  await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.');
+  await f.git('-C', workspace, 'tag', 'kept', await f.git('-C', workspace, 'write-tree'));
+  await f.git('-C', workspace, 'rm', '-q', '-f', 'new.txt');
+}
+async function commitFile(f: Awaited<ReturnType<typeof fixture>>, workspace: string) {
+  await writeFile(join(workspace, 'new.txt'), 'work\n'); await f.git('-C', workspace, 'add', '.'); await f.git('-C', workspace, 'commit', '-m', 'work');
+}
+
+test('cleanup removes a temporary workspace whose branch is gone, when nothing but the launcher\'s own commit is in it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t); f.config.workspace_root = await persistentScratchRoot(t);
+  const backend = await f.create(), handle = await backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks);
+  const path = String(handle.ref.extra!.workspace); await handle.settle('requested');
+  const branch = await f.git('-C', path, 'branch', '--show-current'); await f.git('-C', path, 'switch', '--detach'); await f.git('-C', path, 'branch', '-D', branch);
+  assert.deepEqual(await backend.cleanupWorkspace!(handle.ref), { removed: true }); await assert.rejects(stat(path), { code: 'ENOENT' });
+});
+
+// What a launch leaves that failed before its first commit.
+for (const [name, fails, change, reason] of [
+  ['an empty directory', 'init', async () => {}, undefined],
+  ['an empty repository', 'commit', async () => {}, undefined],
+  ['a file and no repository', 'init', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }, 'temp_workspace_not_empty'],
+  ['a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); }, 'temp_workspace_not_empty'],
+  ['a staged file that is gone in an empty repository', 'commit', async (f, ws) => { await writeFile(join(ws, 'new.txt'), 'work\n'); await f.git('-C', ws, 'add', '.'); await rm(join(ws, 'new.txt')); }, 'temp_workspace_not_empty'],
+  ['a tag of a file in an empty repository', 'commit', async (f, ws) => { await writeFile(join(f.dir, 'loose.txt'), 'work\n'); await f.git('-C', ws, 'tag', 'kept', await f.git('-C', ws, 'hash-object', '-w', join(f.dir, 'loose.txt'))); }, 'temp_workspace_not_empty'],
+  // Two objects and one ref, as after a good launch, but the ref is no commit.
+  ['a tag of a directory in an empty repository', 'commit', async (f, ws) => { await tagTree(f, ws); }, 'temp_workspace_not_empty'],
+  ['something under modules in an empty repository', 'commit', async (f, ws) => { await mkdir(join(ws, '.git', 'modules', 'lib'), { recursive: true }); }, 'temp_workspace_not_empty'],
+] as Array<[string, string, (f: Awaited<ReturnType<typeof fixture>>, workspace: string) => Promise<void>, string | undefined]>) {
+  test(`cleanup ${reason ? 'keeps' : 'removes'} what a failed launch left of a temporary workspace: ${name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t), exec = f.ctx.exec, path = join(root, 'job_temporary');
+    f.ctx.exec = async (argv, opts) => argv.includes(fails) ? { code: 1, stdout: '', stderr: '' } : exec(argv, opts);
+    const backend = await f.create(); await assert.rejects(backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks));
+    f.ctx.exec = exec; await change(f, path);
+    const ref = { backend: backend.id, host: f.ctx.host, id: '', extra: { tag: 'vl-job_temporary' } };
+    assert.deepEqual(await backend.cleanupWorkspace!(ref), reason ? { removed: false, reason, path } : { removed: true });
+    if (reason) await stat(path); else await assert.rejects(stat(path), { code: 'ENOENT' });
+  });
+}
+
+test('an empty temporary directory is never deleted with what is written to it meanwhile', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), root = f.config.workspace_root = await persistentScratchRoot(t), exec = f.ctx.exec, path = join(root, 'job_temporary');
+  f.ctx.exec = async (argv, opts) => argv.includes('init') ? { code: 1, stdout: '', stderr: '' } : exec(argv, opts);
+  const backend = await f.create(); await assert.rejects(backend.launch(f.spec('temporary', { workspaceMode: 'temp', project: { alias: 'temporary', repoRoot: f.repo, baseRef: 'unused-base-ref', scratch: true } }), f.hooks));
+  const real = fsPromises.rmdir, mock = t.mock.method(fsPromises, 'rmdir', async (...args: Parameters<typeof real>) => {
+    if (args[0] === path) await writeFile(join(path, 'late.txt'), 'work\n'); return Reflect.apply(real, fsPromises, args);
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(await backend.cleanupWorkspace!({ backend: backend.id, host: f.ctx.host, id: '', extra: { tag: 'vl-job_temporary' } }), { removed: false, reason: 'temp_workspace_not_empty', path });
+  assert.equal(await readFile(join(path, 'late.txt'), 'utf8'), 'work\n');
 });
 
 test('invalid workspace modes and scratch-metadata combinations reject before Git or workspace mutation', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

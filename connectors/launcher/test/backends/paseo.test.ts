@@ -1,13 +1,14 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
+import { chmod, cp, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
+import { standInMounts } from '../fixtures/mounts.ts';
 import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
@@ -20,13 +21,20 @@ async function run(argv: string[], env?: Record<string, string>, signal?: AbortS
     child.on('error', reject); child.on('close', code => resolve({code:code ?? 1, stdout, stderr}));
   });
 }
-async function harness(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
-  const repo = join(root, 'repo'), ws = join(root, 'ws'); await mkdir(repo); await mkdir(ws);
+// Git makes the repository once and each test gets a copy: a process that starts Git takes about 0.1 s on Windows.
+let made: ReturnType<typeof makeRepo> | undefined;
+after(async () => { if (made) await removeTree((await made).repo); });
+async function makeRepo() {
+  const repo = await mkdtemp(join(tmpdir(), 'paseo-repo-'));
   async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   await git('init', '-b', 'main'); await git('config', 'user.name', 'Test'); await git('config', 'user.email', 'test@example.invalid');
   await writeFile(join(repo, 'file'), 'base'); await git('add', 'file'); await git('-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
-  const base = await git('rev-parse', 'HEAD');
+  return {repo, base:await git('rev-parse', 'HEAD')};
+}
+async function harness(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'paseo-test-')); t.after(() => removeTree(root));
+  const repo = join(root, 'repo'), ws = join(root, 'ws'), first = await (made ??= makeRepo()), base = first.base; await mkdir(ws); await cp(first.repo, repo, {recursive:true, preserveTimestamps:true});
+  async function git(...args:string[]) { const r = await run(['git', '-C', repo, ...args]); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); }
   const stateFile = join(root, 'state.json'), logFile = join(root, 'log.jsonl');
   const state = {presets: [
     {name:'sol', provider_model:'codex/gpt', mode:'full-access'},
@@ -61,7 +69,9 @@ async function harness(t: TestContext) {
   async function save() { await writeFile(stateFile, JSON.stringify(state)); }
   async function entries() { return (await readFile(logFile,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s) as {args:string[]; cwd:string; messageFile?:string; mode?:number; prompt?:string}); }
   async function create() { await save(); return plugin.create(config, ctx); }
-  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, git, save, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
+  // As a settle leaves the directory of the bridge.
+  async function ended() { const now = JSON.parse(await readFile(stateFile,'utf8')); for (const agent of now.agents) agent.archived = true; await writeFile(stateFile, JSON.stringify(now)); }
+  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, git, save, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
 }
 async function take(handle:SessionHandle, count:number, after?:TurnCursor) {
   const it = handle.turns(after)[Symbol.asyncIterator](); const out=[];
@@ -202,7 +212,7 @@ test('findByTag/listOwned read name and see only vl- names', async t => {
   h.ctx.exec=async()=>{throw Error('unreachable');}; await assert.rejects(b.reattach({backend:'paseo',host:'test-host',id:'a1'},h.hooks),/unreachable/);
 });
 test('cleanupWorkspace refuses outside workspace_root, a dirty tree or a missing branch; removes a clean one', async t => {
-  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId); assert.ok(b.cleanupWorkspace);
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId); await h.ended(); assert.ok(b.cleanupWorkspace);
   const clean=b.cleanupWorkspace!.bind(b); assert.equal((await clean({...s.ref,extra:{...s.ref.extra,workspace:h.repo}})).removed,false);
   await symlink(h.repo,join(h.ws,'escape')); assert.equal((await clean({...s.ref,extra:{...s.ref.extra,workspace:join(h.ws,'escape')}})).removed,false);
   await writeFile(join(ws,'dirty'),'dirty'); assert.equal((await clean(s.ref)).removed,false); await rm(join(ws,'dirty'));
@@ -247,10 +257,109 @@ test('settle refuses a non-idle wait without archiving or removing work', async 
 });
 
 test('cleanup refuses a branch checked out in another worktree', async t => {
-  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), elsewhere=join(h.root,'elsewhere');
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), elsewhere=join(h.root,'elsewhere'); await h.ended();
   await h.git('worktree','add','--force',elsewhere,'launch/job_test');
   assert.equal((await b.cleanupWorkspace!(s.ref)).reason,'branch_checked_out_elsewhere');
   await access(join(h.ws,h.spec.jobId)); await access(elsewhere);
+});
+
+test('cleanup knows the worktree by its record when its .git is a link to it, which Git does not remove', { skip: process.platform === 'win32' ? 'Windows lets no user make such a link' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)), dotGit=join(ws,'.git'); await h.ended();
+  const own=await h.git('-C',ws,'rev-parse','--absolute-git-dir'), file=await readFile(dotGit); await rm(dotGit); await symlink(own,dotGit); assert.equal(await h.git('-C',ws,'rev-parse','--git-dir'),'.git');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws}); await access(join(ws,'file'));
+  const elsewhere=join(h.root,'elsewhere'); await h.git('worktree','add','--force',elsewhere,'launch/job_test');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_checked_out_elsewhere'}); await h.git('worktree','remove',elsewhere);
+  await rm(dotGit); await writeFile(dotGit,file); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup does not look into the other worktrees, of which one can lie on a mount that hangs, and still knows their branches', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), exec=h.ctx.exec; await h.ended();
+  await h.git('worktree','add','--detach',join(h.root,'loose')); await h.git('worktree','add','-b','side',join(h.root,'side'));
+  // "git worktree list" looks into each of them, and then not even SIGKILL ends it. Here it fails instead.
+  h.ctx.exec=async(argv,opts)=>argv.includes('list')?{code:-1,stdout:'',stderr:''}:exec(argv,opts);
+  const clean=()=>b.cleanupWorkspace!(s.ref);
+  await h.git('checkout','--ignore-other-worktrees','launch/job_test'); assert.deepEqual(await clean(),{removed:false,reason:'branch_checked_out_elsewhere'});
+  await h.git('checkout','main'); assert.deepEqual(await clean(),{removed:true});
+});
+
+test('cleanup keeps a workspace while another worktree lies in an ignored directory of it', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), side=join(ws,'.worktrees','side'); await h.ended();
+  await writeFile(join(h.repo,'.git','info','exclude'),'.worktrees/\n'); await h.git('worktree','add','-b','side',side);
+  await writeFile(join(side,'file'),'changed'); await writeFile(join(side,'new'),'uncommitted');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'nested_repository'});
+  assert.equal(await readFile(join(side,'file'),'utf8'),'changed'); assert.equal(await readFile(join(side,'new'),'utf8'),'uncommitted');
+  await h.git('worktree','remove','--force',side);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('cleanup keeps a clean workspace while its agent is listed and live, by id or by tag, and when the bridge cannot say', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), clean=b.cleanupWorkspace!.bind(b);
+  const live={removed:false,reason:'session_not_settled'}, byTag={backend:'paseo',host:'test-host',id:'',extra:{tag:h.spec.tag}};
+  for (const status of ['running','idle','error']) {
+    h.state.agents=[{id:s.ref.id,name:'renamed by somebody',status,archived:false}]; await h.save();
+    assert.deepEqual(await clean(s.ref),live,status);
+  }
+  // A launch that lost the answer knows no id, and one after a capacity handoff has an older id in the ledger.
+  h.state.agents=[{id:'a9',name:`${h.spec.tag} test job`,status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(byTag),live); assert.deepEqual(await clean(s.ref),live);
+  h.saved.set(`ref:${h.spec.tag}`,JSON.stringify({...s.ref,id:'a8'})); h.state.agents=[{id:'a8',name:'renamed by somebody',status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(s.ref),live,'the agent that a handoff left in the store');
+  const exec=h.ctx.exec;
+  for (const answer of [{code:1,stdout:'',stderr:''},{code:0,stdout:'{}',stderr:''},undefined]) {
+    h.ctx.exec=async(argv,opts)=>{ if(argv[0]!=='fake-paseo-bridge') return exec(argv,opts); if(!answer) throw Error('unreachable'); return answer; };
+    assert.deepEqual(await clean(s.ref),{removed:false,reason:'unreachable'});
+  }
+  h.ctx.exec=exec; await access(join(ws,'file'));
+  h.state.agents=[{id:s.ref.id,name:h.spec.tag,status:'exited',archived:false},{id:'a2',name:`${h.spec.tag}_other job`,status:'running',archived:false}]; await h.save();
+  assert.deepEqual(await clean(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('cleanup keeps a workspace with a mount at or below it, and looks for one before it touches anything there', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
+  const mounts=[ws], touched=standInMounts(t,mounts); h.calls.length=0;
+  for (const at of [ws,join(ws,'ignored','data')]) {
+    mounts[0]=at; assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'}); assert.deepEqual([h.calls,touched(ws)],[[],[]]);
+  }
+  mounts[0]=join(await realpath(join(h.repo,'.git','worktrees',h.spec.jobId)),'data'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'mounted_directory'},'its own Git directory');
+  mounts.pop(); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
+});
+
+test('a removal gets ten minutes, and one that fails is reported with its path', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
+  await h.git('worktree','lock',ws); h.calls.length=0;
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'removal_failed',path:ws});
+  assert.deepEqual(h.calls.filter(x=>x.argv.includes('remove')).map(x=>x.timeoutMs),[600_000]);
+  await h.git('worktree','unlock',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup tells a workspace that could not be checked from one that is gone or on no branch', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), exec=h.ctx.exec; await h.ended();
+  h.ctx.exec=async(argv,opts)=>argv.includes('status')?{code:128,stdout:'',stderr:'fatal'}:exec(argv,opts);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'});
+  const root=h.config.workspace_root; h.config.workspace_root=join(h.root,'gone'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); h.config.workspace_root=root; h.ctx.exec=exec;
+  await h.git('-C',ws,'switch','--detach'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
+  await h.git('worktree','remove','--force',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'missing_workspace_metadata'});
+});
+
+test('cleanup keeps a workspace while the list of worktrees cannot be read', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'no directory is closed for this user' : false }, async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks); await h.ended();
+  const list=await h.git('-C',join(h.ws,h.spec.jobId),'rev-parse','--path-format=absolute','--git-path','..'); await chmod(list,0o300);
+  try { assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); } finally { await chmod(list,0o700); }
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
+});
+
+test('cleanup keeps, and the settle names, work that "git status" does not show', async t => {
+  const h=await harness(t); h.state.waits=[{agentId:'a1',status:'idle'}]; const b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId);
+  await h.git('config','status.showUntrackedFiles','no'); await writeFile(join(ws,'new'),'uncommitted');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.match((await s.settle('requested')).summary ?? '',/uncommitted changes left/);
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'dirty_workspace'});
+  await rm(join(ws,'new')); await h.git('-C',ws,'update-index','--assume-unchanged','file'); await writeFile(join(ws,'file'),'changed');
+  assert.equal(await h.git('-C',ws,'status','--porcelain'),'');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'files_hidden_from_status'});
+  assert.equal(await readFile(join(ws,'file'),'utf8'),'changed');
+  await h.git('-C',ws,'update-index','--no-assume-unchanged','file'); await h.git('-C',ws,'checkout','--','file');
+  assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true}); await assert.rejects(access(ws));
 });
 
 test('idle rereads with no new text emit no phantom completion and do not reset activity', async t => {
@@ -514,7 +623,7 @@ test('launch through a configured root alias stores canonical provenance and pre
   await symlink(h.ws,alias); h.config.workspace_root=alias;
   const root=await realpath(h.ws), workspace=join(root,h.spec.jobId);
   assert.equal(await realpath(alias),root); assert.notEqual(alias,root);
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks);
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks); await h.ended();
   assert.equal(h.config.workspace_root,alias,'canonical provenance does not rewrite the trusted configuration');
   assert.equal(s.ref.extra?.workspace,workspace);
   for(const key of [`ref:${h.spec.tag}`,`id:${s.ref.id}`]) assert.deepEqual(JSON.parse(h.saved.get(key)!),s.ref);
@@ -531,7 +640,7 @@ test('launch through a configured root alias stores canonical provenance and pre
 test('cleanup through a configured root alias still refuses distinct roots, junction escapes, dirty trees, missing branches and other worktrees', async t => {
   const h=await harness(t), alias=join(h.root,'configured-root');
   await symlink(h.ws,alias); h.config.workspace_root=alias;
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=await realpath(join(h.ws,h.spec.jobId));
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=await realpath(join(h.ws,h.spec.jobId)); await h.ended();
   const clean=b.cleanupWorkspace!.bind(b);
   const distinct=join(h.root,'ws-other'), foreign=join(distinct,h.spec.jobId);
   await mkdir(foreign,{recursive:true}); await writeFile(join(foreign,'keep'),'unrelated work');
@@ -581,7 +690,7 @@ test('a failed launch through a configured root alias preserves canonical proven
 
 test('launch creates a missing configured root before resolving canonical workspace provenance', async t => {
   const h=await harness(t); await rm(h.ws,{recursive:true});
-  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=join(await realpath(h.ws),h.spec.jobId);
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks), workspace=join(await realpath(h.ws),h.spec.jobId); await h.ended();
   assert.equal(s.ref.extra?.workspace,workspace);
   assert.equal((await h.entries()).find(x=>x.args[1]==='launch')!.cwd,process.cwd());
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});

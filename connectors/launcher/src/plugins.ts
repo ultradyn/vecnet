@@ -56,6 +56,9 @@ async function readSecretFile(path: string): Promise<string> {
   return readPrivateFile(path);
 }
 
+/** Waits n turns of the event loop, each with a look at its pipes and children; the first can be one that is under way. */
+function turns(n: number, then: () => void): void { if (n) setImmediate(() => turns(n - 1, then)); else then(); }
+
 export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: string; clock: Clock }): PluginContext {
   const inner = redactingLog(a.log);
   const log: Log = {
@@ -77,9 +80,18 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { ...command, env, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
-        let size = 0, settled = false;
-        const kill = () => { terminateProcess(child, 'SIGKILL', true); };
-        const timer = a.clock.timer(opts.timeoutMs, kill);
+        let size = 0, settled = false, cut = false, drained = false;
+        const kill = () => {
+          // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace.
+          cut ||= !drained;
+          terminateProcess(child, 'SIGKILL', true);
+          // A process that left the group can still hold these, and 'close' would wait for it.
+          child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
+        };
+        // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first,
+        // and what an ended command has written is read to its end. 30 turns read more than 16 MiB; a helper can write for ever.
+        const limit = (rounds: number): void => turns(3, () => { if (settled) return; if (rounds > 1 && child.exitCode !== null && !drained) limit(rounds - 1); else kill(); });
+        const timer = a.clock.timer(opts.timeoutMs, () => limit(10));
         const abort = () => kill();
         opts.signal?.addEventListener('abort', abort, { once: true });
         function finish(fn: () => void) {
@@ -89,16 +101,21 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         function collect(into: Buffer[]) {
           return (chunk: Buffer) => {
             size += chunk.length;
-            if (size > MAX_EXEC_OUTPUT) { kill(); return; }
+            if (size > MAX_EXEC_OUTPUT) { cut = true; kill(); return; }
             into.push(chunk);
           };
         }
-        child.stdout.on('data', collect(out));
-        child.stderr.on('data', collect(err));
         // Never surface spawn errors verbatim: they can quote argv.
         child.on('error', () => finish(() => reject(new Error('exec failed'))));
+        if (!child.stdout) return; // No file descriptor was left for the pipes, and 'error' follows.
+        // Node can see the exit before it reads the output, and it reads only a part of a large one in each turn. A full turn
+        // in which nothing came in shows that the pipes are empty.
+        const drain = (): void => { const before = size; turns(2, () => { if (size === before) drained = true; else drain(); }); };
+        child.on('exit', drain);
+        child.stdout.on('data', collect(out));
+        child.stderr.on('data', collect(err));
         child.on('close', code => finish(() => resolve({
-          code: code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
+          code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
         })));
         child.stdin.on('error', () => { /* the child may exit before reading stdin */ });
         child.stdin.end(opts.stdin ?? '');

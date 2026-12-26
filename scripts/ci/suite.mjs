@@ -12,7 +12,7 @@ import { exportWindowsOwner } from './windows-owner.mjs';
 import {prepareLauncherNode, borrowedLauncherNode, cleanupLauncherNode} from './launcher-node-fixture.mjs';
 import { partition } from './partition.mjs';
 import { bounded, runGoGroup, planGo, unweightedGoRoots, nativeGoLanes, nativeGoWorkers, goGroups, goCompileJobs, goCompileEnvironment } from './schedule.mjs';
-import {planNode} from './node-schedule.mjs';
+import {nodeGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 import {fileURLToPath} from 'node:url';
 
 const [kind, laneText = '0', groupText = '0'] = process.argv.slice(2);
@@ -159,10 +159,10 @@ if (kind === 'prepare-go') {
     console.log(`${kind} group=${group}/4 files=${files.length}/${all.length}: ${files.join(', ')}`);
     execFileSync(process.execPath,['--disable-warning=ExperimentalWarning','--test','--test-reporter=tap','--test-concurrency=2',...files],{stdio:'inherit'});
   }else{
-    partition([],group,4);
+    partition([],group,nodeGroups);
     const timings=JSON.parse(await readFile(new URL('./node-timings.json',import.meta.url),'utf8'));
     const tasks=planNode(all,timings.profiles[process.platform==='win32'?'windows':'linux'])[group];
-    console.log(`node group=${group}/4 tasks=${tasks.length} discoveredFiles=${all.length}`);
+    console.log(`node group=${group}/${nodeGroups} tasks=${tasks.length} discoveredFiles=${all.length}`);
     await bounded(tasks,async task=>{
       const started=performance.now();
       const preload=task.shards>1?['--import',new URL('./node-shard-register.mjs',import.meta.url).href]:[];
@@ -174,6 +174,6 @@ if (kind === 'prepare-go') {
         child.once('close',(code,signal)=>code===0?resolve():reject(new Error(`${task.file} failed: exit=${code} signal=${signal}`)));
       });
       console.log(`ci-node-file file=${task.file} shard=${task.shard}/${task.shards} elapsed_ms=${Math.round(performance.now()-started)}`);
-    });
+    },nodeWorkers(process.platform));
   }
 } else throw new Error(`unknown suite: ${kind}`);

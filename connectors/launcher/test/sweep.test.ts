@@ -75,3 +75,58 @@ test('a launch that failed before any session existed still has its worktree rec
   await sweep(sweepDeps);
   assert.equal(seen.length,1,'a reclaimed tag-only workspace is not retried');
 });
+
+test('workspaces are reclaimed although the backend cannot list its sessions, and a kept temporary one is logged once', async t => {
+  const {deps,clock,job,backend,ledger} = setup(t), log = deps.log as ReturnType<typeof memoryLog>;
+  const caps = await backend.capabilities(); backend.capabilities = async () => ({...caps,workspace:'launcher-dir'});
+  await startLaunch(job(),deps); deps.jobs.report(job().jobId,'succeeded'); clock.advance(604800001);
+  backend.listOwned = async () => { throw new Error('acp_ownership_unknown'); };
+  const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')};
+  const before = log.entries.length;
+  for (const [reason,lines] of [['dirty_workspace',0],['temp_workspace_not_empty',1],['temp_workspace_not_empty',1]] as const) {
+    backend.cleanupWorkspace = async () => ({removed:false,reason});
+    assert.deepEqual((await sweep(sweepDeps)).skipped.map(s => s.reason),['unreachable',reason]);
+    assert.equal(log.entries.length-before,lines);
+  }
+  assert.ok(JSON.stringify(log.entries.at(-1)).includes('/repo'));
+  backend.cleanupWorkspace = async () => ({removed:true});
+  const report = await sweep(sweepDeps); assert.deepEqual(report.workspacesRemoved,['/repo']); assert.deepEqual(report.settled,[]);
+});
+
+test('the log says why a workspace stays once for each reason that a person can act on', async t => {
+  const {deps,clock,job,backend,ledger} = setup(t), log = deps.log as ReturnType<typeof memoryLog>;
+  const caps = await backend.capabilities(); backend.capabilities = async () => ({...caps,workspace:'launcher-dir'});
+  await startLaunch(job(),deps); deps.jobs.report(job().jobId,'succeeded'); clock.advance(604800001);
+  const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')}, before = log.entries.length;
+  const said = () => log.entries.slice(before).map(e => e.msg);
+  const reasons = ['mounted_directory','nested_repository','submodule_not_empty','files_hidden_from_status','temp_workspace_not_empty','workspace_unverifiable','workspace_mismatch','branch_mismatch','removal_failed'];
+  for (const [i,reason] of reasons.entries()) {
+    backend.cleanupWorkspace = async () => ({removed:false,reason});
+    await sweep(sweepDeps); await sweep(sweepDeps);
+    assert.equal(said().length,i+1,reason);
+  }
+  assert.equal(new Set(said()).size,reasons.length);
+  // A list in the line would pass for all there is to look for.
+  assert.match(said()[reasons.indexOf('temp_workspace_not_empty')],/as the launcher guide says/);
+  // Codex and Paseo say this also after a removal that stopped part way, which no repair undoes.
+  assert.match(said()[reasons.indexOf('workspace_unverifiable')],/could not be removed, remove it by hand as the launcher guide says/);
+  // Work that "git status" shows and a bridge that does not answer need no line, and do not make the sweep forget what it said.
+  for (const reason of ['dirty_workspace','unreachable','removal_failed']) { backend.cleanupWorkspace = async () => ({removed:false,reason}); await sweep(sweepDeps); }
+  assert.equal(said().length,reasons.length);
+  assert.ok(log.entries.slice(before).every(e => e.meta?.path === '/repo' && e.meta?.jobId === 'job_one'));
+});
+
+test('the log names a workspace that a person must remove once, by its real path or only by the job', async t => {
+  const {deps,clock,job,backend,ledger} = setup(t), log = deps.log as ReturnType<typeof memoryLog>;
+  const caps = await backend.capabilities(); backend.capabilities = async () => ({...caps,workspace:'launcher-dir'});
+  // Launches that failed: the ledger knows no path, only the tag.
+  for (const jobId of ['job_unknown','job_left']) {
+    ledger.createJob({...job(),jobId,threadId:`thr_${jobId}`,tag:`vl-${jobId}`,state:'ended',sessionRef:null,workspace:null}); ledger.updateJob(jobId,{endedAt:clock.now()});
+  }
+  clock.advance(604800001);
+  backend.cleanupWorkspace = async r => r.extra?.tag === 'vl-job_left' ? {removed:false,reason:'removal_failed',path:'/jobs/job_left'} : {removed:false,reason:'temp_workspace_not_empty'};
+  const sweepDeps = {...deps,graceMs:86400000,retentionMs:604800000,firstSeen:ledger.kv('sweep')}, before = log.entries.length;
+  await sweep(sweepDeps); await sweep(sweepDeps);
+  assert.deepEqual(log.entries.slice(before).map(e => e.meta).sort((a,b) => String(a?.jobId).localeCompare(String(b?.jobId))),[{jobId:'job_left',path:'/jobs/job_left'},{jobId:'job_unknown'}]);
+  assert.notEqual(log.entries.at(-1)!.msg,log.entries.at(-2)!.msg);
+});
