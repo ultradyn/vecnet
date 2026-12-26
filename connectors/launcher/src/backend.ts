@@ -99,6 +99,9 @@ export interface ActivityReport {
   lastActivityAt: string;
 }
 
+/** What settle() throws when it was not refused: the backend gave no answer, or could not be asked. The session may be over, so the
+ * launcher keeps the end, sends the session nothing more and tries again. After any other error the session goes on. */
+export class SettleUnfinished extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];

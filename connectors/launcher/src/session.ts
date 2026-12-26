@@ -3,7 +3,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
-import { MAX_TURN_INPUT_BYTES } from './backend.ts';
+import { MAX_TURN_INPUT_BYTES, SettleUnfinished } from './backend.ts';
 import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
@@ -423,9 +423,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ledger.tx(() => { ledger.updateJob(jobId, { state: 'settling' }); store.set('ending', JSON.stringify(e)); });
       try { e.result = await handle?.settle(mode); }
       catch (error) {
-        // The session can be over all the same: a backend notes that in the ledger too.
+        // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
         const state = handle!.state();
-        let goesOn = !again && !(state.kind === 'ended' && (state.reason === 'settled' || !state.resumable));
+        let goesOn = !again && !(error instanceof SettleUnfinished) && !(state.kind === 'ended' && (state.reason === 'settled' || !state.resumable));
         if (goesOn) try { store.delete('ending'); } catch { goesOn = false; }
         if (goesOn) {
           ending = undefined;

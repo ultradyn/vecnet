@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import plugin from '../../src/backends/codex-app-server/index.ts';
+import plugin, { archivedRefusal } from '../../src/backends/codex-app-server/index.ts';
 import type { CodexConfig } from '../../src/backends/codex-app-server/index.ts';
 import { CodexRpcError, openCodexRpc, readInTurn } from '../../src/backends/codex-app-server/rpc.ts';
 import { openLedger } from '../../src/ledger.ts';
@@ -27,7 +27,7 @@ import { createUploadGate } from '../../src/uploads.ts';
 import { parseQuestion } from '../../src/contract/metadata.ts';
 import { routeApproval } from '../../src/policy.ts';
 import type { Directory } from '../../src/directory.ts';
-import { OWNED_LAUNCH_REFUSAL } from '../../src/backend.ts';
+import { OWNED_LAUNCH_REFUSAL, SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
@@ -1135,6 +1135,76 @@ for (const lost of ['before Codex took it', 'after Codex took it', 'without an a
   });
 }
 
+/** Asks for the end of a job whose session is idle. Returns what the end must be, and the message that asked for it. */
+async function askEnd(s: Awaited<ReturnType<typeof daemonHarness>>, how: 'settle' | 'cancel' | 'idle', job: { jobId: string; thread: string }) {
+  const { h } = s, d = message(job.thread, REQUESTER, how);
+  if (how === 'settle') d.message.metadata = { 'launch.control': 'settle' };
+  if (how === 'cancel') Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });
+  if (how === 'idle') for (let i = 0; i < 65 && !s.f.methods('thread/archive').length; i++) { h.clock.advance(60_000); await settle(5); }
+  else await h.push('delivery', d);
+  return { d: how === 'idle' ? undefined : d, state: how === 'cancel' ? 'cancelled' : 'succeeded', ended: { settle: 'settled', cancel: undefined, idle: 'idle_wrapup' }[how] };
+}
+for (const how of ['settle', 'cancel', 'idle'] as const) for (const lost of ['the connection drops', 'the launcher starts again before the next try', 'the launcher dies'] as const) {
+  test(`a session that Codex archived for a ${how} ends its job once, when ${lost} before the answer`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input);
+    f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
+    const answer = lost === 'the launcher dies' ? f.daemon.holdNextResponse('thread/archive') : undefined;
+    if (!answer) f.daemon.failNext('thread/archive', 'accept-drop');
+    const { d, state, ended } = await askEnd(s, how, job);
+    await (answer ? answer.received : until(() => s.thread().archived === true, 'the archive')); assert.equal(f.owned(`vl-${job.jobId}`).archiving, true);
+    if (lost !== 'the connection drops') {
+      // A post that the restart cut off would go out again with its key.
+      await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent'); await s.restart();
+    }
+    const over = () => h.statuses(job.jobId).filter(x => ['succeeded', 'failed', 'cancelled'].includes(x.state));
+    for (let i = 0; i < 40 && !over().length; i++) { h.clock.advance(1000); await settle(10); }
+    for (let i = 0; i < 5; i++) { h.clock.advance(60_000); await settle(5); }
+    assert.deepEqual(over().map(x => [x.state, (x.output as { ended?: string }).ended]), [[state, ended]]); assert.equal(f.owned(`vl-${job.jobId}`).settled, true);
+    if (d) assert.deepEqual(s.receipts(d.delivery_id).map(r => r.state), ['processed']);
+    assert.equal(h.replies(job.thread).length, 1);
+  });
+}
+
+test('an archive goes out only behind its note, and a settle that could not write it is tried again', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), set = f.ctx.store.set; let refused = 0;
+  f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
+  f.ctx.store.set = (key, value) => { if (refused < 2 && JSON.parse(value).archiving) { refused++; throw new Error('injected'); } set(key, value); };
+  const { d } = await askEnd(s, 'settle', job); await until(() => refused === 1, 'the refused note'); await settle();
+  assert.equal(f.methods('thread/archive').length, 0); assert.deepEqual(s.receipts(d!.delivery_id), []);
+  await until(() => { h.clock.advance(500); return h.statuses(job.jobId).some(x => x.state === 'succeeded'); }, 'the end');
+  assert.equal(refused, 2); assert.equal(f.methods('thread/archive').length, 1);
+  await until(() => s.receipts(d!.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(d!.delivery_id).map(r => r.state), ['processed']);
+});
+
+test('a thread that somebody else archived is not a settle of the launcher', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), { id } = handle.ref;
+  f.daemon.complete(f.daemon.threads.get(id)!.turns[0].id, [final('initial')]); f.daemon.threads.get(id)!.archived = true;
+  // Each refusal takes the note back, so the next one means no more than the first.
+  for (let i = 0; i < 3; i++) await assert.rejects(handle.settle('requested'), { message: `no rollout found for thread id ${id}` });
+  const again = await f.create(); f.daemon.disconnect();
+  await assert.rejects(again.settleOwned!(handle.ref, 'requested'), { message: `no rollout found for thread id ${id}` });
+  await assert.rejects(again.reattach(handle.ref, f.hooks), /is archived/); assert.ok(!f.owned().settled); assert.ok(!f.owned().archiving);
+});
+
+test('a settle that Codex did not answer is told from one that it refused', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks);
+  f.daemon.failNext('thread/archive', { code: -32603, message: 'cannot archive' });
+  await assert.rejects(handle.settle('requested'), error => !(error instanceof SettleUnfinished) && (error as Error).message === 'cannot archive');
+  f.daemon.failNext('thread/archive', 'drop'); await assert.rejects(handle.settle('requested'), SettleUnfinished);
+  f.daemon.failNext('initialize', 'drop'); f.daemon.disconnect(); await assert.rejects(handle.settle('requested'), SettleUnfinished);
+  // Never taken, so the thread is still there to archive.
+  await handle.settle('requested'); assert.equal(f.methods('thread/archive').length, 3); assert.equal(f.owned().settled, true);
+});
+
+test('only the refusals of Codex for this archived thread say that it is archived', () => {
+  const id = '019f0000-0000-7000-8000-000000000001', other = '019f0000-0000-7000-8000-000000000002', error = (message: string, code = -32600, ambiguous = false) => new CodexRpcError(code, message, ambiguous);
+  const gone = `no rollout found for thread id ${id}`, archived = `session ${id} is archived. Run \`codex unarchive ${id}\` to unarchive it first.`;
+  assert.equal(archivedRefusal(error(gone), id, 'thread/archive'), true); assert.equal(archivedRefusal(error(archived), id, 'thread/resume'), true);
+  for (const [message, to] of [[gone, 'thread/resume'], [archived, 'thread/archive'], [gone.replace(id, other), 'thread/archive'], [archived.replaceAll(id, other), 'thread/resume'],
+    [`${gone} yet`, 'thread/archive'], [`the session ${id} is archived.`, 'thread/resume'], ['thread not found', 'thread/archive']] as const) assert.equal(archivedRefusal(error(message), id, to), false, message);
+  for (const e of [error(gone, -32603), error(gone, -1, true), error(gone, -32600, true), new Error(gone)]) assert.equal(archivedRefusal(e, id, 'thread/archive'), false);
+});
+
 test('a job goes on behind an answer over the read limit: it is reported without its text, and later messages and the settle work', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, { jobId, thread } = await launched(h, s.input), turns = s.thread().turns;
   f.daemon.setTurnSize(turns[0].id, 65 * 1024 * 1024, true); f.daemon.complete(turns[0].id, [final('long')]);
@@ -1197,8 +1267,8 @@ test('launch instructions are not called lost while the present connection may s
   const ref = await backend.findByTag(f.spec().tag); assert.ok(ref);
   const sent = f.store.get(key)!, attached = await backend.reattach(ref, f.hooks); if (attached.found === 'none') throw new Error('missing thread');
   // Today a session resumes only on a new connection. Settling and then restoring
-  // its record makes this one resume on the connection that carried the prompt.
-  await attached.handle.settle('cancel'); f.store.set(key, sent); f.daemon.rejectZeroInputResume(true);
+  // its record and thread makes this one resume on the connection that carried the prompt.
+  await attached.handle.settle('cancel'); f.store.set(key, sent); f.daemon.threads.get(ref.id)!.archived = false; f.daemon.rejectZeroInputResume(true);
   const refusal = () => backend.reattach(ref, f.hooks).then(() => assert.fail('resumed'), error => { assert.match(error.message, /^no rollout found/); return error[OWNED_LAUNCH_REFUSAL]?.reason; });
   assert.equal(await refusal(), undefined); assert.equal(f.daemon.connections(), 1);
   f.daemon.disconnect(); await until(() => !f.daemon.peers(), 'the lost connection'); assert.equal(await refusal(), 'no_rollout');

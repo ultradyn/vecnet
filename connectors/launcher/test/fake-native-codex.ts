@@ -140,6 +140,7 @@ export async function startFakeNativeCodex(dir: string) {
     const t = threads.get(params.threadId);
     if (!t) { error(-32602, 'unknown thread'); return; }
     if (method === 'thread/name/set') { t.name = params.name; respond({}); return; }
+    if (method === 'thread/resume' && t.archived) { error(-32600, `session ${t.id} is archived. Run \`codex unarchive ${t.id}\` to unarchive it first.`); return; }
     if (method === 'thread/read' || method === 'thread/resume') {
       if (method === 'thread/resume' && rejectZeroInputResumes && t.turns.length === 0) {
         noRolloutResumeFailures.push(t.id);
@@ -187,7 +188,10 @@ export async function startFakeNativeCodex(dir: string) {
       return;
     }
     if (method === 'thread/unsubscribe') { t.status = { type: 'notLoaded' }; respond({ status: 'unsubscribed' }); return; }
-    if (method === 'thread/archive') { t.archived = true; respond({}); return; }
+    if (method === 'thread/archive') {
+      if (t.archived) { error(-32600, `no rollout found for thread id ${t.id}`); return; }
+      t.archived = true; respond({}); return;
+    }
     error(-32601, `unsupported native method: ${method}`);
   }
   const server = createServer(socket => {

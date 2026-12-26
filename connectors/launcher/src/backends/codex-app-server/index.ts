@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, readInTurn, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -20,6 +20,11 @@ class EffectivePolicyRefusal extends Error {}
 /** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
 class PromptNeverTaken extends Error {}
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
+/** The two refusals that Codex has for an archived thread, one for each request. It gives the first also for a thread that it does not
+ * have, and somebody else can archive one. So they say that a settle has succeeded only when thread/archive was sent before. */
+export function archivedRefusal(e: unknown, id: string, to: 'thread/archive' | 'thread/resume'): boolean {
+  return to === 'thread/archive' ? noRollout(e, id) : e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message.startsWith(`session ${id} is archived.`);
+}
 /** After this time, and with its connection gone, a thread/start that Codex does not list has started nothing. */
 const START_LOST_MS = 60_000;
 /** So long the history can show a turn as interrupted that has only begun, or whose failure is not stored yet. */
@@ -41,6 +46,8 @@ interface Owned {
   tag: string; workspace: string; repo: string; branch: string; preset: string; mode: PermissionMode;
   phase?: 'allocated' | 'start-dispatched' | 'identified' | 'settled';
   startAt?: number;
+  /** thread/archive may have been sent, and Codex did not clearly refuse it. */
+  archiving?: boolean;
   threadSource?: string;
   id?: string; settled?: boolean; initialSent?: boolean; initialSending?: boolean; prompt?: string;
   model?: string; provider?: string; effort?: string;
@@ -108,6 +115,21 @@ export default definePlugin<CodexConfig>({
       const r = await ctx.exec(['git', ...args], { timeoutMs: 60000, signal });
       if (r.code !== 0) throw new Error('Codex workspace git operation failed');
       return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
+    }
+    /** Notes first that the request is on its way, so that a later try, also after a restart, knows what its refusal means. */
+    async function archive(o: Owned): Promise<void> {
+      const id = o.id!, again = o.archiving === true;
+      const noted = (archiving: boolean) => { for (const x of [o, handles.get(id)?.o]) if (x) x.archiving = archiving; };
+      if (!again) {
+        try { save({ ...o, archiving: true }); } catch { throw new SettleUnfinished('ledger_failed'); } // Without its note the request is not sent.
+        noted(true);
+      }
+      try { await call('thread/archive', { threadId: id }); }
+      catch (e) {
+        if (again && archivedRefusal(e, id, 'thread/archive')) return;
+        if (!again && e instanceof CodexRpcError && e.code !== -1) { noted(false); save(o); }
+        throw e;
+      }
     }
     function ref(o: Owned): SessionRef {
       if (!o.id) throw new Error('Codex launch outcome unknown');
@@ -278,7 +300,7 @@ export default definePlugin<CodexConfig>({
     class NativeSession implements SessionHandle {
       readonly ref: SessionRef;
       hooks: SessionHooks;
-      private o: Owned;
+      o: Owned;
       private current: SessionState = { kind: 'starting' };
       private activeTurn?: string;
       /** The last turn that this session interrupted, or that Codex announced as interrupted. */
@@ -465,7 +487,7 @@ export default definePlugin<CodexConfig>({
         else if (await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
         while (ending.has(this.ref.id)) await ending.get(this.ref.id);
-        if (this.o.settled || this.closed.signal.aborted) return;
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted) return;
         this.o.initialSending = true; save(this.o);
         const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });
@@ -586,8 +608,8 @@ export default definePlugin<CodexConfig>({
       async park() { await this.ensure(); await call('thread/unsubscribe', { threadId: this.ref.id }); this.subscribedTo = undefined; this.o.parked = true; save(this.o); this.current = { kind: 'parked', since: ctx.now().toISOString() }; }
       async settle(_mode: string) {
         if (!this.o.settled) await whileEnding(this.ref.id, async () => {
-          await this.interrupt('settle');
-          await call('thread/archive', { threadId: this.ref.id });
+          try { await this.interrupt('settle'); await archive(this.o); }
+          catch (e) { throw e instanceof CodexRpcError && e.code === -1 ? new SettleUnfinished(e.message) : e; }
           this.o.settled = true; this.o.phase = 'settled';
           for (const c of this.pending.values()) c.abort();
           this.close(); this.current = { kind: 'ended', reason: 'settled', resumable: false };
@@ -668,6 +690,7 @@ export default definePlugin<CodexConfig>({
         try {
           const h = await attach(o, hooks); return { found: h.state().kind === 'parked' ? 'parked' : 'live', handle: h };
         } catch (error) {
+          if (o.archiving && archivedRefusal(error, o.id!, 'thread/resume')) { save({ ...o, settled: true, phase: 'settled' }); return { found: 'none' }; }
           // Only a definitive refusal of a proven, still-zero-input launch can
           // authorize failed-launch recovery. Re-read durable flags after RPC.
           const reason = error instanceof EffectivePolicyRefusal ? 'effective_policy' :
@@ -696,7 +719,7 @@ export default definePlugin<CodexConfig>({
             const active = await activeTurn(o.id);
             if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
           }
-          await call('thread/archive', { threadId: o.id });
+          await archive(o);
           save({ ...o, settled: true, phase: 'settled' });
           const h = handles.get(o.id); h?.disconnected(); h?.close();
         });
