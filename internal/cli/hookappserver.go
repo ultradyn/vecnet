@@ -19,6 +19,8 @@ const appServerEntryBytes = 1000
 const appServerReplayLimit = 64
 const appServerClaimLimit = 256
 
+var errAppSmallFirst = errors.New("the claim asks for a small page first")
+
 type appServerOut struct {
 	Version    int               `json:"version"`
 	Stub       string            `json:"stub"`
@@ -269,7 +271,23 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		return polled(page, e)
 	}
 	mayRead := func() bool { return readTime.more(len(claimed) > 0, answered) }
+	open := func(s *hookState, r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
+	// The first read asks for a whole page if a reference waits or the hub is far away,
+	// unless that was too much for an earlier claim. A claim whose time is up saves
+	// nothing, so the mark for the next one is written before the read.
+	wholeFirst := (stateFile{path}).updateMode(a.ctx, func(s *hookState) error {
+		waits := slices.ContainsFunc(s.Replay, func(r replayRef) bool { return open(s, r) })
+		if s.AppCursor == "" || bool(s.AppSmall) || !waits && readTime.limit(answered) != hookPageLimit {
+			return errAppSmallFirst
+		}
+		s.AppSmall = true
+		return nil
+	}, true, false) == nil
+	small := func() bool { return !wholeFirst && len(claimed) == 0 }
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
+		if wholeFirst {
+			s.AppSmall = false // saved only by a claim that ends in time
+		}
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
@@ -360,10 +378,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		// The waiting references come before any newer message. One poll from the
 		// exact predecessor of the first finds them all, unless more than a page lies
 		// between them or some of the cursors are purged.
-		open := func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
 		finish := func(again bool) error {
 			for _, r := range s.Replay {
-				if open(r) {
+				if open(s, r) {
 					more[r.ID] = true
 				}
 			}
@@ -377,7 +394,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		waiting := false // a reference is left for the next claim
 		dropped := false
 		for tried := (map[string]bool{}); !waiting; {
-			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
+			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(s, r) && !tried[r.After] })
 			if i < 0 {
 				break
 			}
@@ -391,11 +408,15 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			tried[first] = true
 			unseen := map[string]bool{}
 			for _, r := range s.Replay {
-				if open(r) {
+				if open(s, r) {
 					unseen[r.ID] = true
 				}
 			}
-			page, e := read(hookRead{after: first, patient: len(claimed) == 0, enough: func(_ envelope.Event, id string) bool {
+			limit := 0
+			if small() {
+				limit = hookPollLimit
+			}
+			page, e := read(hookRead{after: first, limit: limit, patient: len(claimed) == 0, enough: func(_ envelope.Event, id string) bool {
 				delete(unseen, id)
 				return len(unseen) == 0
 			}})
@@ -419,7 +440,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			after := first
 			for i, ev := range page.Events {
-				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(r) }) {
+				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(s, r) }) {
 					p, e := priorityOf(ev)
 					if e != nil {
 						return e
@@ -455,7 +476,11 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		}
 		after := s.AppCursor
 		first := func() hookRead {
-			r := newer(after, readTime.limit(answered))
+			limit := readTime.limit(answered)
+			if small() {
+				limit = hookPollLimit
+			}
+			r := newer(after, limit)
 			r.patient = len(claimed) == 0
 			return r
 		}
@@ -536,6 +561,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			page = next
 		}
+		if !again && !cut && !page.more {
+			s.AppSmall = false // the end of the log
+		}
 		return finish(again || !cut && page.more)
 	})
 	if err != nil {
@@ -543,6 +571,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		// output the engine releases this nonce before it claims again.
 		if len(claimed) == 0 {
 			retry()
+		}
+		// A failure before the end of the time says nothing about the size of the page.
+		if wholeFirst && a.ctx.Err() == nil {
+			_ = codexUpdateState(a.ctx, path, false, func(s *hookState) error { s.AppSmall = false; return nil })
 		}
 		return hookResult{}
 	}

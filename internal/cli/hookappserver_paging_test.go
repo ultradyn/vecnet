@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -217,11 +220,11 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	})
 	t.Run("later claim, nothing arrived", func(t *testing.T) {
 		f := fixture(t, "e1.0")
-		before := string(f.bytes(t))
+		before := f.state(t)
 		stall(f, 1, 0)
 		setHookBudget(t, time.Second)
 		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake")...)
-		if out != "" && !strings.Contains(out, `"retry":true`) || string(f.bytes(t)) != before {
+		if out != "" && !strings.Contains(out, `"retry":true`) || !reflect.DeepEqual(f.state(t), before) {
 			t.Fatalf("output=%q state=%s", out, f.bytes(t))
 		}
 	})
@@ -594,7 +597,8 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 		if out, _ := runHookFormatting(t, f.env, append([]string{"hook"}, f.claimArgs("c2", "wake,wake_idle")...)...); out != "" {
 			t.Fatalf("output=%q, want none", out)
 		}
-		if raw, err := os.ReadFile(f.path + ".kept"); err != nil || string(raw) != before {
+		// Only the mark for a claim whose time is up was written before the read.
+		if raw, err := os.ReadFile(f.path + ".kept"); err != nil || strings.Replace(string(raw), `"app_small":true,`, "", 1) != before {
 			t.Fatalf("state=%s, %v", raw, err)
 		}
 	})
@@ -626,6 +630,122 @@ func TestHookAppServerFailedReadThenFailure(t *testing.T) {
 		}
 		if got := string(f.bytes(t)); got != before {
 			t.Fatalf("state=%s, want it unchanged", got)
+		}
+	})
+}
+
+// runEnded is a claim whose time ends when the hub gets a poll that it does not answer.
+func (f *appHookFixture) runEnded(t *testing.T, nonce, priorities string) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.answerWith(func(_ int, _ http.ResponseWriter, r *http.Request) bool {
+		cancel()
+		<-r.Context().Done()
+		return true
+	})
+	var out, errs bytes.Buffer
+	if code := RunContext(ctx, append([]string{"hook"}, f.claimArgs(nonce, priorities)...), strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] }); code != 0 {
+		t.Fatalf("exit %d, stderr=%q", code, errs.String())
+	}
+	unlock, err := lockPath(t.Context(), f.path+".lock") // its worker outlives it
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	return out.String()
+}
+
+// A claim whose time ended without one event of a whole page leaves a mark. The next
+// ones ask for a small page first, until one reaches the end of the log.
+func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T) {
+	marked := func(f *appHookFixture) bool { return strings.Contains(string(f.bytes(t)), `"app_small":true`) }
+	far := func(t *testing.T) *appHookFixture {
+		f := newAppHookFixture(t)
+		for range 40 {
+			f.add(t, "hold", "later", "")
+		}
+		f.add(t, "wake", "one", "")
+		f.mu.Lock()
+		f.identityWait = 700 * time.Millisecond
+		f.mu.Unlock()
+		endHookPollsAfter(t, 500*time.Millisecond)
+		return f
+	}
+	waiting := func(t *testing.T) *appHookFixture {
+		f := newAppHookFixture(t)
+		for i := range 80 {
+			f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%40 == 0], "text", "")
+		}
+		for f.state(t).AppCursor != "e1.80" {
+			f.run(t, "c0", "wake")
+		}
+		f.add(t, "wake", "new", "")
+		return f
+	}
+	t.Run("new messages", func(t *testing.T) {
+		f := far(t)
+		if out := f.runEnded(t, "c1", "wake"); out != "" || !slices.Equal(f.asked, []string{"e1.0 500"}) || !marked(f) {
+			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+		f.answerWith(nil)
+		out, _ := runHook(t, f.env, f.claimArgs("c2", "wake")...)
+		if s := f.state(t); !strings.Contains(out, `"again":true`) || !slices.Equal(f.asked, []string{"e1.0 32"}) || s.AppCursor != "e1.32" || !marked(f) {
+			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+		f.answerWith(nil)
+		out, _ = runHook(t, f.env, f.claimArgs("c3", "wake")...)
+		if !strings.Contains(out, `"deliveries":["dly_41"]`) || !slices.Equal(f.asked, []string{"e1.32 32"}) || marked(f) {
+			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+		f.answerWith(nil)
+		runHook(t, f.env, f.claimArgs("c4", "wake")...)
+		if !slices.Equal(f.asked, []string{"e1.41 500"}) || marked(f) {
+			t.Fatalf("after the end of the log: polls=%q state=%s", f.asked, f.bytes(t))
+		}
+	})
+	t.Run("messages that waited", func(t *testing.T) {
+		f := waiting(t)
+		if out := f.runEnded(t, "c1", "wake,wake_idle"); out != "" || !slices.Equal(f.asked, []string{"e1.0"}) || !marked(f) {
+			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+		f.answerWith(nil)
+		got, out, _ := f.run(t, "c2", "wake,wake_idle")
+		appHookIDs(t, got, "dly_1", "dly_41", "dly_81")
+		if !slices.Equal(f.asked, []string{"e1.0 32", "e1.40", "e1.80 32"}) || marked(f) {
+			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
+		}
+	})
+	t.Run("a failure keeps the mark as it was", func(t *testing.T) {
+		for _, small := range []bool{false, true} {
+			f := waiting(t)
+			if small {
+				f.runEnded(t, "c1", "wake,wake_idle")
+			}
+			before := string(f.bytes(t))
+			f.answerWith(func(_ int, w http.ResponseWriter, _ *http.Request) bool {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return true
+			})
+			got, out, _ := f.run(t, "c2", "wake,wake_idle")
+			if !got.Retry || marked(f) != small || string(f.bytes(t)) != before {
+				t.Fatalf("small=%t: output=%q state=%s, want %s", small, out, f.bytes(t), before)
+			}
+		}
+	})
+	t.Run("a hook's mark is its own", func(t *testing.T) {
+		f := waiting(t)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(f.bytes(t), &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["poll_short"], fields["poll_small"] = json.RawMessage("true"), json.RawMessage("true")
+		raw, _ := json.Marshal(fields)
+		f.seed(t, string(raw))
+		f.answerWith(nil)
+		f.run(t, "c2", "wake,wake_idle")
+		if s := readHookState(t, f.path); f.asked[0] != "e1.0" || !s.PollShort || !s.PollSmall || s.AppSmall {
+			t.Fatalf("polls=%q state=%+v", f.asked, s)
 		}
 	})
 }

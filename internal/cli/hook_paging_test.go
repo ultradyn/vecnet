@@ -546,13 +546,13 @@ func TestHookSmallMark(t *testing.T) {
 // writer of this one removes them with the identity they were for.
 func TestHookMarksInTheStateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p.json")
-	marked := hookState{PollCursor: "e1.0", Shown: []string{}, PollShort: true, PollSmall: true}
+	marked := hookState{PollCursor: "e1.0", Shown: []string{}, PollShort: true, PollSmall: true, AppSmall: true}
 	seedState(t, path, marked)
-	if s := readHookState(t, path); !s.PollShort || !s.PollSmall {
+	if s := readHookState(t, path); !s.PollShort || !s.PollSmall || !s.AppSmall {
 		t.Fatalf("state=%+v", s)
 	}
 	oldWriter(t, path)
-	if s := readHookState(t, path); s.PollShort || s.PollSmall || s.PollCursor != "e1.0" {
+	if s := readHookState(t, path); s.PollShort || s.PollSmall || s.AppSmall || s.PollCursor != "e1.0" {
 		t.Fatalf("state=%+v", s)
 	}
 	id := hookIdentity{Hub: "http://hub", Caller: "peer_a", Cred: "0123456789abcdef"}
@@ -562,7 +562,7 @@ func TestHookMarksInTheStateFile(t *testing.T) {
 	if err := (stateFile{path}).updateMode(t.Context(), func(s *hookState) error { s.bind(id); return nil }, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_s") {
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_s") || strings.Contains(string(raw), "app_small") {
 		t.Fatalf("a mark survived the reset: %s, %v", raw, err)
 	}
 }
@@ -578,7 +578,7 @@ func TestHookMarkWithAnotherValue(t *testing.T) {
 			if value == "true" { // as an earlier build of this version wrote it
 				small, want = "false", "e1.0 500"
 			}
-			raw := fmt.Sprintf(`{"hub":%q,"caller":"peer_test","cred":%q,"poll_cursor":"e1.0","shown":["dly_1"],"displayed":["dly_1"],"poll_short":%s,"poll_small":%s}`, normalizeHub(hookFixtureHub(t, env)), hookCredential("vn_peer_test"), value, small)
+			raw := fmt.Sprintf(`{"hub":%q,"caller":"peer_test","cred":%q,"poll_cursor":"e1.0","shown":["dly_1"],"displayed":["dly_1"],"poll_short":%s,"poll_small":%s,"app_small":%s}`, normalizeHub(hookFixtureHub(t, env)), hookCredential("vn_peer_test"), value, small, value)
 			seedHook(t, path, "e1.0") // makes the directory
 			if err := cliFixtureWriteFile(path, []byte(raw), 0600); err != nil {
 				t.Fatal(err)

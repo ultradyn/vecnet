@@ -56,8 +56,10 @@ type hookState struct {
 	// log, so the next one asks for a whole page at once.
 	PollShort hookMark `json:"poll_short,omitempty"`
 	// PollSmall says that such a page was too much for the time of a run, so the runs
-	// ask for a small one first, whatever PollShort says.
+	// ask for a small one first, whatever PollShort says. AppSmall says it for the
+	// claims of the Codex app-server, which read from cursors of their own.
 	PollSmall   hookMark `json:"poll_small,omitempty"`
+	AppSmall    hookMark `json:"app_small,omitempty"`
 	hookBinding `json:"-"`
 }
 
@@ -299,7 +301,7 @@ func (f stateFile) updateBy(ctx context.Context, fn func(*hookState) error, stri
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls", "poll_short", "poll_small"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls", "poll_short", "poll_small", "app_small"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -417,7 +419,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
 		s.BacklogClear = false
-		s.PollStalls, s.PollShort, s.PollSmall = 0, false, false
+		s.PollStalls, s.PollShort, s.PollSmall, s.AppSmall = 0, false, false, false
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {
