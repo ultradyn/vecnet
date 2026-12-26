@@ -51,7 +51,7 @@ function page(t, random = () => 0.5, tab = fakeTab()) {
       }));
     },
   };
-  const outage = createOutage();
+  const outage = createOutage(() => Date.now()); // the mocked clock
   const store = createStore({ api, random, tab, outage }), feed = createActivity({ api, random, tab, outage, signal: stop.signal });
   const running = [store.pump(stop.signal), feed.start()];
   Object.assign(w, {
@@ -340,6 +340,21 @@ test('a stream that missed the restart notice waits as the notice says too', () 
     const outage = createOutage(() => at), [a, b] = [outage.stream(random), outage.stream(random)];
     const heard = a.hint(60000), missed = b.lost();
     assert.ok(missed > heard && missed <= heard + 2000, `heard ${heard} ms, missed ${missed} ms`);
+  }
+});
+
+test('a wall clock that is set back or forward does not move the tries', t => {
+  for (const by of [-3600000, -60000, -30000, 3600000]) {
+    let skew = 0;
+    const wall = Date.now, clock = t.mock.method(Date, 'now', () => wall.call(Date) + skew);
+    const outage = createOutage(), [a, b] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+    a.lost();
+    b.lost();
+    skew = by;
+    // 1 s and twice 1.6 s, less the time that this test itself takes.
+    const wait = a.lost();
+    assert.ok(wait > 2600 && wait <= 4200, `set by ${by} ms: the next try is due in ${wait} ms`);
+    clock.mock.restore();
   }
 });
 

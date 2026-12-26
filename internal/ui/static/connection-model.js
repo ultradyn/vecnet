@@ -20,8 +20,9 @@ function retryDelay(ms, random) {
 
 // createOutage is what a page's two streams share about a hub that does not
 // answer: they take turns to try it, and the first that gets through wakes the
-// other. A stream that is down alone doubles its own wait.
-export function createOutage(now = Date.now) {
+// other. A stream that is down alone doubles its own wait. The clock is the one
+// that timers follow: the wall clock may be set back, and the tries put off.
+export function createOutage(now = () => performance.now()) {
   const down = new Set(), sleepers = new Set();
   let tries = 0, last = 0, quietUntil = 0, even = 0, woken = false; // last: when the latest planned try is due; even: tries left at that pace
   return {
@@ -97,8 +98,8 @@ export function createOutage(now = Date.now) {
           const paced = even > 0 && at < quietUntil + GRACE_MS;
           if (paced) { even--; tries = GAPS.length - 1; } else if (quiet) tries = QUIET_TRIES;
           const gap = retryDelay(paced ? EVEN : quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
-          // Never from a time further ahead than the longest hint (72 s with its
-          // random part), which a clock set back leaves.
+          // Never from a time further ahead than the longest hint, which is 72 s with
+          // its random part.
           last = (last > at && last - at <= 3 * MAX ? last : at) + gap;
           return last - at;
         },
