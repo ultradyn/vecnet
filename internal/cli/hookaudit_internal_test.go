@@ -786,3 +786,71 @@ func TestClaudeHookProblemsRenamedMissingBinaryNeedsTargetedRepair(t *testing.T)
 		t.Fatalf("warning offers a reinstall that leaves the dead handler in place: %q", warning)
 	}
 }
+
+// On Windows a name without a path can start a program of the project. Nothing
+// repairs such an installation, so the warning names the command that does, once
+// for each file.
+func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
+	const danger = "Windows can run a program of that name in the project instead"
+	env, getenv := hookAuditEnv(t, "p")
+	root := t.TempDir()
+	t.Chdir(root)
+	installed := filepath.Join(t.TempDir(), "vecnet.exe")
+	if err := os.WriteFile(installed, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, ".claude", "settings.local.json")
+	reinstall := func(flags, file string) string {
+		return "re-run `vecnet hook install --profile p" + flags + " --write --settings " + hookShellWord(file) + "`"
+	}
+	mixed := strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), "--event user-prompt", "--event user-prompt --auto-ack", 1)
+	both := strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"tools/vecnet.exe `, 1)
+	for _, tc := range []struct {
+		name, settings string
+		wants          []string // empty: no warning
+	}{
+		{"name", hookAuditStanza("vecnet", "p", "", hookAuditAll), []string{" start vecnet ", danger, reinstall("", file)}},
+		{"name with its extension and flags", hookAuditStanza("VECNET.exe", "p", " --auto-ack --mcp vecnet-p", hookAuditAll), []string{" start VECNET.exe ", danger, reinstall(" --auto-ack --mcp --settings-only", file)}},
+		{"relative path", hookAuditStanza(`.\vecnet.exe`, "p", "", hookAuditAll), []string{` start .\vecnet.exe `, danger, reinstall("", file)}},
+		{"two spellings", both, []string{" start tools/vecnet.exe, vecnet ", danger, reinstall("", file)}},
+		// A reinstall would leave these handlers, or change their flags.
+		{"another name", hookAuditStanza("vecnet-dev", "p", "", hookAuditAll), []string{" start vecnet-dev ", danger, "absolute path in the affected handlers"}},
+		{"different flags", mixed, []string{" start vecnet ", danger, "absolute path in the affected handlers"}},
+		{"control characters", hookAuditStanza("tools/\x1b[31m\nvecnet\u202e", "p", "", hookAuditAll), []string{danger}},
+		{"absolute path", hookAuditStanza(installed, "p", "", hookAuditAll), nil},
+		{"path from the top of a drive", hookAuditStanza(`\tools\vecnet.exe`, "p", "", hookAuditAll), nil},
+		{"another profile", hookAuditStanza("vecnet", "q", "", hookAuditAll), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookAuditProject(t, root, tc.settings)
+			if got := claudeHookProblems(getenv, "p"); got != nil {
+				t.Errorf("elsewhere: %q", got)
+			}
+			setHookInstallOS(t, "windows")
+			got := claudeHookProblems(getenv, "p")
+			if tc.wants == nil {
+				if got != nil {
+					t.Errorf("problems=%q", got)
+				}
+				return
+			}
+			warning := oneHookProblem(t, got)
+			hookAuditWant(t, warning, append(tc.wants, "profile p in "+file)...)
+			if strings.ContainsAny(warning, "\n\x1b\u202e") {
+				t.Errorf("warning carries control characters: %q", warning)
+			}
+			if strings.Contains(warning, "affected handlers") && strings.Contains(warning, "hook install") {
+				t.Errorf("warning offers a reinstall that does not help: %q", warning)
+			}
+		})
+	}
+	setHookInstallOS(t, "windows")
+	hookAuditProject(t, root, hookAuditStanza("vecnet", "p", "", hookAuditAll))
+	user := hookAuditFile(t, filepath.Join(env["HOME"], ".claude", "settings.json"), hookAuditStanza("vecnet", "p", "", hookAuditAll))
+	got := claudeHookProblems(getenv, "p")
+	if len(got) != 2 {
+		t.Fatalf("problems=%q", got)
+	}
+	hookAuditWant(t, got[0], danger, reinstall("", file))
+	hookAuditWant(t, got[1], danger, reinstall("", user))
+}

@@ -385,7 +385,8 @@ func hookSwappedProblems(state hookInstallState, profile, file, repair string) [
 func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string) []string {
 	var problems []string
 	for _, bin := range state.binaries {
-		// A bare name is vecnet from PATH, which every session resolves anew.
+		// A bare name is vecnet from PATH, which every session resolves anew;
+		// hookBareProgramProblem reports it on Windows.
 		if !filepath.IsAbs(bin) {
 			continue
 		}
@@ -399,6 +400,34 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 		}
 	}
 	return problems
+}
+
+// hookBareProgramProblem names the executables of the profile's handlers in file
+// that are no absolute path, where Windows can run a program of the project
+// instead. Only `hook install` replaces them. repair is as above.
+func hookBareProgramProblem(state hookInstallState, profile, file, repair string) string {
+	if hookInstallOS != "windows" {
+		return ""
+	}
+	var names []string
+	for _, bin := range state.binaries {
+		// Bash reads /c/dir/vecnet.exe as an absolute path.
+		if filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`) {
+			continue
+		}
+		names = append(names, unbidi(flatten(bin)))
+		if !hookSameProgram(bin, "vecnet") {
+			repair = "" // it would leave this handler
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	advice := "Write the absolute path in the affected handlers, in single quotes"
+	if repair != "" {
+		advice = "With vecnet installed, re-run " + repair
+	}
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s start %s without an absolute path: Windows can run a program of that name in the project instead. %s", profile, file, strings.Join(names, ", "), advice)
 }
 
 // claudeHookProblems names what keeps the Claude Code hooks installed for
@@ -443,6 +472,9 @@ func claudeHookProblems(getenv func(string) string, profile string) []string {
 		all.absorb(state)
 		repair := hookRepairAdvice(profile, file, state)
 		dead = append(dead, hookDeadBinaryProblems(state, profile, file, repair)...)
+		if bare := hookBareProgramProblem(state, profile, file, repair); bare != "" {
+			dead = append(dead, bare)
+		}
 		swapped = append(swapped, hookSwappedProblems(state, profile, file, repair)...)
 	}
 	var problems []string
