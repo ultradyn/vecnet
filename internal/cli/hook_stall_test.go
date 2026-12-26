@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -162,6 +163,81 @@ func TestHookStallAfterAPurgedCursorCounts(t *testing.T) {
 	h.run(t, env, time.Now(), "user-prompt")
 	if s := h.settled(t, path); s.PollCursor != "e1.7" || s.PollStalls != 1 {
 		t.Fatalf("state=%+v, want the resumption point and one stall", s)
+	}
+}
+
+// A hook is a process that ends with its time. A run that learns that a cursor is
+// purged must save that before, or the next one would start at the same cursor.
+func TestHookProcessSavesItsPlaceAfterAPurgedCursor(t *testing.T) {
+	const slower = 3 // than the product, for a slow runner
+	setHookBudget(t, slower*hookBudgetProduct)
+	type run struct {
+		name  string
+		cmd   *exec.Cmd
+		out   *bytes.Buffer
+		check func(t *testing.T, out string)
+	}
+	var runs []run
+	add := func(name string, cmd *exec.Cmd, check func(t *testing.T, out string)) {
+		out := &bytes.Buffer{}
+		cmd.Stdout = out
+		runs = append(runs, run{name, cmd, out, check})
+	}
+	for _, wait := range []struct{ purged, next time.Duration }{{300 * time.Millisecond, 3 * time.Second}, {1100 * time.Millisecond, 600 * time.Millisecond}} {
+		answer := func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n > 1 {
+				return !sleepCtx(r.Context(), slower*wait.next)
+			}
+			time.Sleep(slower * wait.purged)
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.1"}}}`)
+			return true
+		}
+		when := fmt.Sprintf(", 409 after %s and the next answer after %s", wait.purged, wait.next)
+		h := (&pagingHub{answer: answer}).deliveries(3, "text")
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		add("hook"+when, hookProcess(t, env), func(t *testing.T, out string) {
+			if s := readHookState(t, path); s.PollCursor != "e1.1" || out != "" {
+				t.Fatalf("state=%+v out=%q", s, out)
+			}
+		})
+		const gone, waits = `{"ID":"dly_gone","After":"e1.0","Priority":"wake"}`, `{"ID":"dly_2","After":"e1.1","Priority":"wake"}`
+		for _, tc := range []struct{ name, state, cursor, replay string }{
+			{"claim", `{"app_cursor":"e1.0"}`, "e1.1", ""},
+			{"claim with a message that waits", `{"app_cursor":"e1.2","replay":[` + gone + `]}`, "e1.2", ""},
+			{"claim with two messages that wait", `{"app_cursor":"e1.2","replay":[` + gone + `,` + waits + `]}`, "e1.2", "dly_2"},
+		} {
+			f := newAppHookFixture(t)
+			for range 3 {
+				f.add(t, "wake", "text", "")
+			}
+			f.answerWith(answer)
+			f.seed(t, tc.state)
+			add(tc.name+when, hookProcess(t, f.env, f.claimArgs("c1", "wake")...), func(t *testing.T, out string) {
+				replay := ""
+				s := f.state(t)
+				for _, r := range s.Replay {
+					replay += r.ID
+				}
+				if s.AppCursor != tc.cursor || replay != tc.replay || len(s.Claims) != 0 || !strings.Contains(out, `"again":true`) {
+					t.Fatalf("state=%+v out=%q", s, out)
+				}
+			})
+		}
+	}
+	for _, r := range runs { // all at once: each takes the whole time of a hook
+		if err := r.cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range runs {
+		t.Run(r.name, func(t *testing.T) {
+			if err := r.cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, r.out.String())
+		})
 	}
 }
 

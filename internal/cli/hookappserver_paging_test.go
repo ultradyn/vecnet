@@ -487,6 +487,29 @@ func TestHookAppServerSavesAPurgedReplayWhenTimeRunsShort(t *testing.T) {
 	appHookIDs(t, got, "dly_1")
 }
 
+// Nor does the claim that saves it go on to newer messages while the next one that waits
+// is still to come.
+func TestHookAppServerNoNewerMessageAfterAPurgedReplay(t *testing.T) {
+	f := newAppHookFixture(t)
+	f.add(t, "wake_idle", "text", "")
+	f.add(t, "wake", "new", "")
+	f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.1","replay":[{"ID":"dly_gone","After":"purged","Priority":"wake"},{"ID":"dly_1","After":"e1.0","Priority":"wake_idle"}]}`)
+	f.purged["purged"] = true
+	f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 2 {
+			hookPartOf(w, r, nil, -1)
+		}
+		return n == 2
+	})
+	got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake,wake_idle")
+	if s := f.state(t); !got.Again || len(got.Deliveries) != 0 || len(f.asked) != 2 || s.AppCursor != "e1.1" || len(s.Replay) != 1 {
+		t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+	}
+	f.answerWith(nil)
+	got, _, _ = f.run(t, "c2", "wake,wake_idle")
+	appHookIDs(t, got, "dly_1", "dly_2")
+}
+
 // A claim that got nowhere must not ask for another: the engine would repeat it
 // without a pause.
 func TestHookAppServerHubThatRepeatsAPage(t *testing.T) {

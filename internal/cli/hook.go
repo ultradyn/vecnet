@@ -1174,17 +1174,19 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				return nil
 			}
 			after = oldest
-			page, e = read(first())
-			// Persist the resumption point even if the one retry fails.
+			// The run now has a place to save, so it does not wait to its end for an event.
+			again := first()
+			again.patient = false
+			page, e = read(again)
 			if e != nil {
-				return nil
+				return nil // the place is saved all the same
 			}
 		}
 		if e != nil {
 			return e
 		}
 		if wholeFirst {
-			s.PollSmall = false // something of the page arrived
+			s.PollSmall = false // something of the page arrived, or a purged cursor took its time
 		}
 		claimed := []envelope.Event{}
 		more, paused := 0, false

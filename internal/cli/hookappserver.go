@@ -415,7 +415,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return a.ctx.Err()
 		}
 		waiting := false // a reference is left for the next claim
-		dropped := false
+		// moved says that a cursor was purged. The claim saves that in any case, or the
+		// next one would spend its time on the same answer. So it is not patient.
+		moved := false
 		for tried := (map[string]bool{}); !waiting; {
 			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
 			if i < 0 {
@@ -423,7 +425,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			// A claim that ends here has got something done, or the engine would
 			// repeat it without a pause. A page that was cut used up the time.
-			if (len(claimed) > 0 || dropped) && !mayRead() {
+			if (len(claimed) > 0 || moved) && !mayRead() {
 				waiting = true
 				break
 			}
@@ -439,12 +441,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if small() {
 				limit = hookPollLimit
 			}
-			page, e := read(hookRead{after: first, limit: limit, patient: len(claimed) == 0, enough: func(_ envelope.Event, id string) bool {
+			page, e := read(hookRead{after: first, limit: limit, patient: len(claimed) == 0 && !moved, enough: func(_ envelope.Event, id string) bool {
 				delete(unseen, id)
 				return len(unseen) == 0
 			}})
 			if hookPurged(e) {
-				dropped = true
+				moved = true
 				s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool {
 					if r.After != first {
 						return false
@@ -460,6 +462,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			}
 			if e != nil {
 				return e
+			}
+			if page.cut && len(page.Events) == 0 {
+				waiting = true // no newer message comes before it
+				break
 			}
 			after := first
 			for i, ev := range page.Events {
@@ -504,11 +510,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				limit = hookPollLimit
 			}
 			r := newer(after, limit)
-			r.patient = len(claimed) == 0
+			r.patient = len(claimed) == 0 && !moved
 			return r
 		}
 		page, e := read(first())
 		if hookPurged(e) {
+			moved = true
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
 			fmt.Fprintf(a.stderr, "vecnet: app-server: cursor purged; resuming from %s\n", hookSafeID(oldest))
