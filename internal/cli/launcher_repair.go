@@ -148,7 +148,7 @@ func launcherValidateMetadata(meta launcherManaged, artifactPath string) error {
 	if !localRegistryHash(digest) || meta.Runtime.Snapshot != filepath.Join(meta.DataPath, "snapshots", digest) || meta.Runtime.Entry != filepath.Join(meta.Runtime.Snapshot, "connectors", "launcher", "src", "main.ts") {
 		return errors.New("managed launcher snapshot path changed")
 	}
-	if meta.Runtime.VecnetBin != meta.PublicBin && meta.Runtime.VecnetBin != filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")) {
+	if meta.Runtime.VecnetBin != meta.PublicBin && meta.Runtime.VecnetBin != launcherPrivateBinary(meta.DataPath, meta.BinarySHA256) {
 		return errors.New("managed launcher binary path changed")
 	}
 	if meta.Runtime.Source != "embedded" && !localRegistryPath(meta.Runtime.Source) {
@@ -179,7 +179,7 @@ func launcherReadPath(path string, private bool) ([]byte, error) {
 	return launcherReadOwned(root, filepath.Base(path), false)
 }
 func launcherValidateNode(path string) error {
-	parent, err := launcherOpenDir(filepath.Dir(path), "", false)
+	parent, err := launcherOpenDirWith(filepath.Dir(path), "", false, true)
 	if err != nil {
 		return err
 	}
@@ -279,11 +279,15 @@ type launcherRepairTarget struct {
 	Files                       map[string][]byte
 }
 
-// Pin the executable inode and compare it with the kernel's running image.
-// If a package changes the pathname again during this repair, defer rather than
-// pairing one binary's embedded assets with another binary's on-disk bytes.
+// The bytes must be those of the running image, whose embedded assets go with
+// them. Linux reads that image itself, wherever it lies and also once a package
+// manager has replaced its path. Windows has only the path: pin the inode, compare
+// it with the running image and defer when a package changed the path again.
 func launcherCurrentBinary() ([]byte, error) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+	if runtime.GOOS == "linux" {
+		return os.ReadFile("/proc/self/exe")
+	}
+	if runtime.GOOS != "windows" {
 		return nil, errors.New("managed launcher repair requires Linux/systemd or Windows Task Scheduler")
 	}
 	executable, err := os.Executable()
@@ -470,8 +474,16 @@ func launcherStage(target launcherRepairTarget) error {
 	if err = launcherStageBinary(target); err != nil {
 		return err
 	}
-	// Persist newly created directory entries all the way to the data boundary.
-	for _, path := range []string{filepath.Dir(filepath.Dir(target.Meta.Runtime.VecnetBin)), target.Meta.DataPath, filepath.Dir(target.Meta.DataPath)} {
+	if err = launcherSyncStaged(target.Meta); err != nil {
+		return err
+	}
+	return launcherValidateSoftware(target.Meta)
+}
+
+// launcherSyncStaged persists newly created directory entries all the way to the
+// data boundary.
+func launcherSyncStaged(meta launcherManaged) error {
+	for _, path := range []string{filepath.Dir(filepath.Dir(meta.Runtime.VecnetBin)), meta.DataPath, filepath.Dir(meta.DataPath)} {
 		root, e := launcherOpenDir(path, "", false)
 		if e != nil {
 			return e
@@ -482,7 +494,7 @@ func launcherStage(target launcherRepairTarget) error {
 			return e
 		}
 	}
-	return launcherValidateSoftware(target.Meta)
+	return nil
 }
 
 // Publish the entire digest directory atomically. An interrupted stage leaves
@@ -506,7 +518,7 @@ func launcherStageBinary(target launcherRepairTarget) error {
 			return e
 		}
 		if len(entries) != 1 || entries[0].Name() != platform.Exe("vecnet") {
-			return errors.New("unexpected private CLI directory content")
+			return fmt.Errorf("unexpected content in %s; remove that directory and try again", dir.Name())
 		}
 		raw, e := launcherReadOwned(dir, platform.Exe("vecnet"), true)
 		if e != nil {
@@ -517,7 +529,7 @@ func launcherStageBinary(target launcherRepairTarget) error {
 			return e
 		}
 		if !bytes.Equal(raw, target.Binary) || launcherCheckMode(dir, platform.Exe("vecnet"), info, 0o500) != nil {
-			return errors.New("immutable private CLI changed")
+			return fmt.Errorf("the private CLI in %s was changed; remove that directory and try again", dir.Name())
 		}
 		return nil
 	}
@@ -583,9 +595,14 @@ func launcherRepairedFrom(recorded, current []byte) bool {
 	return reflect.DeepEqual(before, after)
 }
 
+// launcherPrivateBinary is where the CLI with this digest is kept for launchers.
+func launcherPrivateBinary(data, digest string) string {
+	return filepath.Join(data, "bin", digest, platform.Exe("vecnet"))
+}
+
 // launcherRuntime is where a repair puts the software that meta describes.
 func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
-	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: launcherPrivateBinary(meta.DataPath, meta.BinarySHA256), Source: "embedded", Snapshot: snapshot}
 }
 
 // launcherInstallCommand installs the launcher again with what was chosen for it.

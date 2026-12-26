@@ -268,7 +268,7 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 }
 
 func launcherNodeOutput(ctx context.Context, node string) ([]byte, error) {
-	release, err := launcherPinExecutable(node)
+	release, err := launcherPinNode(node)
 	if err != nil {
 		return nil, err
 	}

@@ -107,7 +107,7 @@ func (a *app) cmdLauncher(args []string) error {
 		if runtime.GOOS == "windows" {
 			return a.launcherWindowsCheck(p, m)
 		}
-		return a.launcherRun(m.Node, "--disable-warning=ExperimentalWarning", m.Entry, "check", "--config", p.Config)
+		return a.launcherRunPinned(launcherPinNode, m.Node, "--disable-warning=ExperimentalWarning", m.Entry, "check", "--config", p.Config)
 	}
 }
 
@@ -369,7 +369,10 @@ func (a *app) launcherRun(bin string, args ...string) error {
 		}
 		bin = resolved
 	}
-	release, err := launcherPinExecutable(bin)
+	return a.launcherRunPinned(launcherPinExecutable, bin, args...)
+}
+func (a *app) launcherRunPinned(pin func(string) (func(), error), bin string, args ...string) error {
+	release, err := pin(bin)
 	if err != nil {
 		return err
 	}

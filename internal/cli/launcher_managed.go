@@ -236,7 +236,7 @@ func (a *app) launcherProjects(root *launcherRoot, p launcherPaths) (config []by
 	return config, roots, nil
 }
 
-func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, unit, config []byte, roots []string, vecnetConfig, searchPath string, publicBinDefault, sourceDefault bool) error {
+func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, unit, config []byte, roots []string, vecnetConfig, searchPath, publicBin string, publicBinDefault, sourceDefault bool) error {
 	root, err := launcherOpenDir(filepath.Dir(p.Manifest), filepath.Dir(p.Manifest), false)
 	if err != nil {
 		return err
@@ -254,7 +254,7 @@ func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, u
 	if err != nil {
 		return err
 	}
-	meta := launcherManaged{Schema: 1, ConfigPath: p.Config, Profile: p.Name, UnitPath: p.Unit, ManifestPath: p.Manifest, DataPath: p.Data, VecnetConfig: vecnetConfig, Home: platform.Home(a.getenv), Path: searchPath, Node: m.Node, PublicBin: m.VecnetBin, PublicBinDefault: publicBinDefault, Source: m.Source, SourceDefault: sourceDefault, UnitSHA256: launcherHash(unit), ManifestSHA256: launcherHash(manifest), ConfigSHA256: launcherHash(config), Version: localSoftwareVersion(), BinarySHA256: launcherHash(bin), ProjectRoots: roots, Assets: assets, Runtime: m}
+	meta := launcherManaged{Schema: 1, ConfigPath: p.Config, Profile: p.Name, UnitPath: p.Unit, ManifestPath: p.Manifest, DataPath: p.Data, VecnetConfig: vecnetConfig, Home: platform.Home(a.getenv), Path: searchPath, Node: m.Node, PublicBin: publicBin, PublicBinDefault: publicBinDefault, Source: m.Source, SourceDefault: sourceDefault, UnitSHA256: launcherHash(unit), ManifestSHA256: launcherHash(manifest), ConfigSHA256: launcherHash(config), Version: localSoftwareVersion(), BinarySHA256: launcherHash(bin), ProjectRoots: roots, Assets: assets, Runtime: m}
 	// Explicit installation is the adoption boundary. Refuse an unsafe sibling;
 	// never use runtime state or a service name alone as ownership evidence.
 	if err = launcherDurableWrite(root, "managed.json", launcherManagedJSON(meta), 0o600); err != nil {
