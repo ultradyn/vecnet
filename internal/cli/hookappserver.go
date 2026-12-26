@@ -271,8 +271,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if a.ctx.Err() != nil {
 			return hookEvents{}, a.ctx.Err()
 		}
-		if e == nil && page.NextCursor == "" && !page.cut {
-			// Saving it would restart at the head of the log, past waiting wakes.
+		if e == nil && page.NextCursor == "" && !(page.cut && len(page.Events) == 0) {
+			// Saving it would restart at the head of the log, past waiting wakes. A first
+			// claim without a cursor of its own can have an empty page cut.
 			e = errors.New("hub answered without a cursor")
 		}
 		hubFailed = e != nil && !hookPurged(e)

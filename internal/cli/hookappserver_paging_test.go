@@ -510,6 +510,28 @@ func TestHookAppServerNoNewerMessageAfterAPurgedReplay(t *testing.T) {
 	appHookIDs(t, got, "dly_1", "dly_2")
 }
 
+// A page that was cut leads to its last whole event. When that one has no cursor, the
+// claim keeps its place, as it does after a whole page without one.
+func TestHookAppServerCutPageWithoutACursor(t *testing.T) {
+	f := newAppHookFixture(t)
+	for range 3 {
+		f.add(t, "wake", "text", "")
+	}
+	f.answerWith(func(_ int, w http.ResponseWriter, r *http.Request) bool {
+		evs := slices.Clone(f.events)
+		evs[1].Cursor = ""
+		hookPartOf(w, r, evs, 2)
+		return true
+	})
+	got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
+	if s := f.state(t); !got.Retry || len(got.Deliveries) != 0 || s.AppCursor != "e1.0" || len(s.Claims) != 0 {
+		t.Fatalf("output=%q state=%+v", out, s)
+	}
+	f.answerWith(nil)
+	got, _, _ = f.run(t, "c2", "wake")
+	appHookIDs(t, got, "dly_1", "dly_2", "dly_3")
+}
+
 // A claim that got nowhere must not ask for another: the engine would repeat it
 // without a pause.
 func TestHookAppServerHubThatRepeatsAPage(t *testing.T) {
