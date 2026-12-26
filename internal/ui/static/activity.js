@@ -5,13 +5,12 @@
 // unreplayed, so a broken or silent connection is simply reopened, and a hidden
 // tab holds none.
 import { createSSEParser } from './activity-model.js';
-import { retryDelay, SHOWN, waitFor } from './connection-model.js';
+import { createOutage, SHOWN, waitFor } from './connection-model.js';
 
-const BACKOFF_FIRST = 1000, BACKOFF_MAX = 30000;
 // Three missed hub heartbeats (15 s, PROTOCOL §2.3) and the stream is dead.
 const SILENT_MS = 45000;
 
-export function createActivity({ api, signal, sleep = waitFor, random = Math.random, tab = SHOWN }) {
+export function createActivity({ api, signal, sleep = waitFor, random = Math.random, tab = SHOWN, outage = createOutage() }) {
   const subs = new Set(), connWatchers = new Set(), restartWatchers = new Set();
   let state = 'connecting';
   const setConn = next => {
@@ -25,7 +24,7 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
     }
   };
   async function loop() {
-    let backoff = BACKOFF_FIRST;
+    const line = outage.stream(random);
     while (!signal.aborted) {
       if (tab.hidden()) {
         setConn('paused');
@@ -69,7 +68,7 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
           }
           let data;
           try { data = JSON.parse(f.data || '{}'); } catch { return; }
-          if (f.event === 'ready') { backoff = BACKOFF_FIRST; setConn('live'); }
+          if (f.event === 'ready') { line.up(true); setConn('live'); }
           emit({ type: f.event, data });
         });
         const decoder = new TextDecoder();
@@ -97,14 +96,12 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
       if (signal.aborted) return;
       if (restartMs !== null) {
         // A restart (§21.3): wait the hint ±20%, not a failure backoff.
-        await sleep(Math.round(restartMs * (0.8 + 0.4 * random())), signal);
-        backoff = BACKOFF_FIRST;
+        await sleep(line.hint(restartMs), signal, outage.or());
         continue;
       }
       if (hid) continue;
       setConn('reconnecting');
-      await sleep(retryDelay(backoff, random), signal, tab);
-      backoff = Math.min(backoff * 2, BACKOFF_MAX);
+      await sleep(line.lost(), signal, outage.or(tab));
     }
   }
   return {

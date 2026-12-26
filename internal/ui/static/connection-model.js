@@ -1,6 +1,81 @@
 // Retry timing shared by the durable event pump and ephemeral activity feed.
-export function retryDelay(backoff, random) {
-  return Math.min(30000, Math.round(backoff * (0.8 + 0.4 * random())));
+const FIRST = 1000, MAX = 30000;
+const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
+const STEADY_MS = 5000; // a stream that lasted this long had a working hub
+const HINT_MIN = 250; // a hub may ask for 0, and still be stopping
+// Between the tries of two streams that are both down. At no time are that more
+// tries than when each doubles its own wait from FIRST to MAX.
+const GAPS = [1000, 1600, 1600, 1600, 1600, 1600, 6000, 8000, 8000, 15000];
+
+function retryDelay(ms, random) {
+  return Math.min(MAX, Math.round(ms * (0.8 + 0.4 * random())));
+}
+
+// createOutage is what a page's two streams share about a hub that does not
+// answer: they take turns to try it, and the first that gets through wakes the
+// other. A stream that is down alone doubles its own wait.
+export function createOutage(now = Date.now) {
+  const down = new Set(), sleepers = new Set();
+  let tries = 0, last = 0, quietUntil = 0, woken = false; // last: when the latest planned try is due
+  return {
+    // For waitFor: ends a wait when tab does, or when the other stream is back.
+    or: (tab = SHOWN) => ({ onChange(fn) { const off = tab.onChange(fn); sleepers.add(fn); return () => { off(); sleepers.delete(fn); }; } }),
+    stream(random) {
+      const me = { wait: FIRST };
+      let since = -Infinity;
+      const fall = () => {
+        const at = now();
+        if (!down.has(me) && at - since >= STEADY_MS) {
+          me.wait = FIRST;
+          woken = false;
+          tries = down.size;
+          if (!tries) last = 0;
+        }
+        down.add(me);
+        return at;
+      };
+      return {
+        down: () => down.has(me),
+        // up: the hub answered. Only a sure answer starts the waits afresh, and
+        // an outage wakes the other stream once, or a hub that hangs up after
+        // each answer would be asked in a loop.
+        up(sure) {
+          if (sure) me.wait = FIRST;
+          if (!down.delete(me)) return;
+          since = now();
+          if (woken || !sleepers.size) return;
+          woken = true;
+          for (const other of down) other.wait = FIRST;
+          for (const fn of [...sleepers]) fn();
+        },
+        // hint and lost return how long to wait: about what the hub asked for
+        // before a restart, or after a failure. Failures soon after a hint do
+        // not grow it.
+        hint(ms) {
+          const again = now() < quietUntil, at = fall();
+          const due = at + Math.round(Math.max(HINT_MIN, ms) * (0.8 + 0.4 * random()));
+          quietUntil = at + ms + GRACE_MS;
+          me.wait = FIRST;
+          last = again && last > at ? Math.min(last, due) : due;
+          return due - at;
+        },
+        lost() {
+          const at = fall(), quiet = at < quietUntil;
+          if (down.size < 2) {
+            const own = retryDelay(quiet ? FIRST : me.wait, random);
+            me.wait = quiet ? FIRST : Math.min(me.wait * 2, MAX);
+            tries = Math.max(tries, 1);
+            last = at + Math.min(own, FIRST);
+            return own;
+          }
+          const gap = retryDelay(quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
+          // Never from a time far ahead, which a clock set back leaves.
+          last = (last > at && last - at <= 2 * MAX ? last : at) + gap;
+          return last - at;
+        },
+      };
+    },
+  };
 }
 
 // Whether the page's tab is hidden. Over HTTP/1.1 a browser opens six

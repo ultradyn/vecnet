@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createActivity } from '../static/activity.js';
+import { connectionState, createOutage } from '../static/connection-model.js';
+import { createStore } from '../static/store.js';
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const refused = () => Object.assign(new Error('refused'), { status: 0 });
+const HINT = 5000;
+
+// A page's two streams against a hub that stops and comes back, on a mocked
+// clock. The hub holds a poll that waits for its 25 s, as the real one does.
+function page(t, random = () => 0.5) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const stop = new AbortController(), held = new Set(), encode = text => new TextEncoder().encode(text);
+  const w = { up: true, only: '', asked: [], cutsHeld: false };
+  const ask = what => { w.asked.push({ at: Date.now(), what }); if (!w.up || (w.only && !what.startsWith(w.only))) throw refused(); };
+  const api = {
+    async events({ signal, wait }) {
+      ask('events ' + wait);
+      const page = { events: [], next_cursor: 'e1.1' };
+      if (!wait) return page;
+      if (w.cutsHeld) throw refused();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => end(() => resolve(page)), wait * 1000);
+        const end = how => { clearTimeout(timer); held.delete(cut); how(); };
+        const cut = ms => end(() => (ms ? resolve({ ...page, hub_restarting: { retry_after_ms: ms } }) : reject(refused())));
+        held.add(cut);
+        signal.addEventListener('abort', () => cut(0), { once: true });
+      });
+    },
+    async activity() {
+      ask('activity');
+      return new Response(new ReadableStream({
+        start(c) {
+          c.enqueue(encode('event: ready\ndata: {}\n\n'));
+          if (w.cutsHeld) { c.close(); return; }
+          const beat = setInterval(() => c.enqueue(encode(': hb\n\n')), 15000);
+          held.add(function cut(ms) {
+            clearInterval(beat);
+            held.delete(cut);
+            if (ms) c.enqueue(encode(`event: hub_restarting\ndata: {"retry_after_ms":${ms}}\n\n`)); else c.error(refused());
+          });
+        },
+      }));
+    },
+  };
+  const outage = createOutage();
+  const store = createStore({ api, random, outage }), feed = createActivity({ api, random, outage, signal: stop.signal });
+  const running = [store.pump(stop.signal), feed.start()];
+  Object.assign(w, {
+    state: () => connectionState(store.conn(), feed.conn()),
+    async pass(ms) {
+      for (let left = ms; left > 0; left -= 50) { t.mock.timers.tick(Math.min(50, left)); for (let i = 0; i < 12; i++) await turn(); }
+    },
+    async go(ms) { w.up = false; w.asked = []; w.since = Date.now(); for (const cut of [...held]) cut(ms); await w.pass(1); },
+    // The time from the hub's return until the page says live.
+    async back() {
+      w.away = w.asked.length;
+      w.up = true;
+      const at = Date.now();
+      while (w.state() !== 'live' && Date.now() - at < 60000) await w.pass(50);
+      return Date.now() - at;
+    },
+    async close() { stop.abort(); for (const cut of [...held]) cut(0); await Promise.all(running); t.mock.timers.reset(); },
+  });
+  return w;
+}
+
+// The requests of two streams that each double their wait from 1 s to 30 s.
+function doubling(ms) {
+  let n = 0;
+  for (let at = 1000, wait = 1000; at <= ms; n++) { wait = Math.min(wait * 2, 30000); at += wait; }
+  return 2 * n;
+}
+
+for (const announced of [false, true]) {
+  const how = announced ? 'an announced restart' : 'a stop without a word';
+  test(`the page is live within 2 s after the hub answers again: ${how}`, { timeout: 20000 }, async t => {
+    for (const random of [() => 0, () => 0.5, () => 1]) {
+      // The hub asks for 5 s before the first try; without a word the first tries start at once.
+      for (const away of announced ? [6000, 8000, 20000, 34000] : [100, 1000, 2500, 5000, 7000]) {
+        const w = page(t, random);
+        await w.pass(1000);
+        assert.equal(w.state(), 'live');
+        await w.go(announced ? HINT : 0);
+        await w.pass(away);
+        assert.notEqual(w.state(), 'live');
+        const took = await w.back();
+        assert.ok(took <= 2000, `away ${away} ms, random ${random()}: live after ${took} ms`);
+        await w.pass(3000);
+        assert.equal(w.state(), 'live');
+        await w.close();
+      }
+    }
+  });
+}
+
+test('the page asks an absent hub no more often than two streams that double their waits', { timeout: 20000 }, async t => {
+  const w = page(t);
+  await w.pass(1000);
+  await w.go(0);
+  for (let at = 500; at <= 300000; at += 500) {
+    await w.pass(500);
+    assert.ok(w.asked.length <= doubling(at), `${w.asked.length} requests in ${at} ms, ${doubling(at)} before`);
+  }
+  assert.ok(w.asked.length > 10, 'it keeps trying');
+  await w.close();
+});
+
+test('a stream whose route alone stays away keeps trying it, less and less often', { timeout: 20000 }, async t => {
+  for (const [only, other] of [['events', 'activity'], ['activity', 'events']]) {
+    const w = page(t);
+    await w.pass(1000);
+    await w.go(0);
+    await w.pass(5000);
+    Object.assign(w, { up: true, only, asked: [] });
+    await w.pass(120000);
+    const tries = w.asked.filter(a => a.what.startsWith(other)).length;
+    assert.ok(tries >= 5 && tries <= 9, `${other}: ${tries} tries in two minutes`);
+    assert.equal(w.state(), 'reconnecting');
+    w.only = '';
+    await w.pass(36000);
+    assert.equal(w.state(), 'live');
+    await w.close();
+  }
+});
+
+test('a stream that missed the restart notice waits as the notice says too', () => {
+  let at = 1e12;
+  const outage = createOutage(() => at), [a, b] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  assert.equal(a.hint(HINT), 5000);
+  assert.equal(b.lost(), 6000);
+  at += 5000;
+  assert.equal(a.lost(), 2000);
+});
+
+test('an answer that a busy stream gets while the hub stops does not cut the announced wait short', () => {
+  const outage = createOutage(() => 1e12), [a, b] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  let woke = 0;
+  a.hint(HINT);
+  outage.or().onChange(() => { woke++; });
+  b.up(true);
+  assert.equal(woke, 0);
+  b.lost();
+  b.up(false);
+  assert.equal(woke, 1);
+});
+
+test('a hub that answers and hangs up at once is not asked in a loop', { timeout: 20000 }, async t => {
+  const w = page(t);
+  await w.pass(1000);
+  w.cutsHeld = true;
+  await w.go(0);
+  await w.pass(3000);
+  w.up = true;
+  await w.pass(1000);
+  const from = w.asked.length;
+  await w.pass(60000);
+  // The activity feed has always asked such a hub once a second.
+  assert.ok(w.asked.length - from <= 80, `${w.asked.length - from} requests in a minute`);
+  w.cutsHeld = false;
+  await w.pass(31000);
+  assert.equal(w.state(), 'live');
+  await w.close();
+});
+
+test('the waits of the page keep their random part', { timeout: 20000 }, async t => {
+  const first = [];
+  for (const random of [() => 0, () => 0.25, () => 0.75, () => 1]) {
+    const w = page(t, random);
+    await w.pass(1000);
+    await w.go(0);
+    await w.pass(8000);
+    first.push(w.asked.slice(0, 3).map(a => a.at - w.since));
+    await w.close();
+  }
+  for (let k = 0; k < 3; k++) assert.equal(new Set(first.map(row => row[k])).size, 4, `try ${k + 1}: ${first.map(row => row[k])}`);
+});
