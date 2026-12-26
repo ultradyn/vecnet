@@ -1339,6 +1339,33 @@ func TestLauncherRepairLeavesAStoppedLauncherStopped(t *testing.T) {
 	}
 }
 
+// Up to 0.3.0 an upgrade noted no restart, and stayed pending only when that had
+// failed. A launcher that is stopped then was not stopped by its user.
+func TestLauncherRepairStartsWhatAnEarlierVersionLeftStopped(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("turned off since=%t", off), func(t *testing.T) {
+			_, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			intent.Schema, intent.RestartAt, intent.Restarting, intent.Enabled = 1, time.Time{}, false, "enabled"
+			intent.Checksum = intent.checksum()
+			if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), "repair-pending.json"), launcherManagedJSON(intent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, value := range map[string]string{"active": "inactive", "enabled": map[bool]string{true: "disabled", false: "enabled"}[off]} {
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); (got == "active") == off {
+				t.Fatalf("the launcher is %s", got)
+			}
+		})
+	}
+}
+
 // The project says it too, until the next repair, and counts as repaired.
 func TestLauncherRepairSaysThatALauncherStaysStopped(t *testing.T) {
 	_, a, _, art, state := launcherUpgradeFixture(t, true)

@@ -25,7 +25,7 @@ import (
 // Only these exact publications may be adopted after an interrupted repair.
 // Active intent is recorded before replacing the unit or runtime manifest.
 type launcherRepairIntent struct {
-	Schema      int    `json:"schema"`
+	Schema      int    `json:"schema"` // 1 up to 0.3.0, which noted no restart
 	OldMetadata []byte `json:"old_metadata"`
 	NewMetadata []byte `json:"new_metadata"`
 	OldManifest []byte `json:"old_manifest"`
@@ -766,7 +766,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if err = launcherDecode(pending, intent); err != nil {
 			return done, err
 		}
-		if intent.Schema != 1 || intent.Checksum != intent.checksum() {
+		if intent.Schema != 1 && intent.Schema != 2 || intent.Checksum != intent.checksum() {
 			return done, errors.New("corrupt launcher repair intent; inspect before retry")
 		}
 		var next launcherManaged
@@ -775,6 +775,10 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		if foreign(next) {
 			return done, errLauncherKept
+		}
+		if intent.Schema == 1 {
+			// Such an upgrade stayed pending only when its restart had failed.
+			intent.Restarting = intent.WasActive
 		}
 		if again != "" && bytes.Equal(current, intent.NewMetadata) {
 			// The record comes last, so that repair had only its intent left to remove.
@@ -929,6 +933,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 	}
 	save := func() error {
+		intent.Schema = 2
 		intent.Checksum = intent.checksum()
 		return launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600)
 	}
@@ -1047,7 +1052,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if err = ctx.Err(); err != nil {
 			return done, err
 		}
-		intent = &launcherRepairIntent{Schema: 1, OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active != "inactive", Enabled: state.Enabled}
+		intent = &launcherRepairIntent{OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active != "inactive", Enabled: state.Enabled}
 		if err = save(); err != nil {
 			return done, err
 		}
@@ -1122,7 +1127,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = reload(&back); err != nil {
 				return done, err
 			}
-			intent = &launcherRepairIntent{Schema: 1, OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting}
+			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting}
 			if err = save(); err != nil {
 				return done, err
 			}
