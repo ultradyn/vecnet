@@ -587,14 +587,26 @@ func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
 	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
 }
 
-func launcherInstallCommand(profile string, start bool) string {
-	quoted, ok := shellQuote(profile)
-	if !ok {
-		quoted = "PROFILE"
+// launcherInstallCommand installs the launcher again with what was chosen for it.
+func launcherInstallCommand(meta launcherManaged, start bool) string {
+	word := func(value, instead string) string {
+		if quoted, ok := shellQuote(value); ok {
+			return quoted
+		}
+		return instead
 	}
-	command := "vecnet --net " + quoted + " launcher install --write"
+	command := "vecnet --net " + word(meta.Profile, "PROFILE") + " launcher install --write"
 	if start {
 		command += " --start"
+	}
+	if _, err := os.Stat(meta.Node); err == nil {
+		command += " --node " + word(meta.Node, "NODE")
+	}
+	if !meta.SourceDefault {
+		command += " --source " + word(meta.Source, "SOURCE")
+	}
+	if !meta.PublicBinDefault {
+		command += " --vecnet-bin " + word(meta.PublicBin, "VECNET")
 	}
 	return command
 }
@@ -715,7 +727,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 	}
 	if !launcherHasProject(meta.ProjectRoots, projectRoot) {
-		return done, errors.New("project root is not enrolled in this managed launcher")
+		forget, ok := shellQuote(projectRoot)
+		if !ok {
+			forget = "with its path"
+		}
+		return done, fmt.Errorf("project is no longer in the launcher's config; run vecnet projects forget %s, or add it to the config and install the launcher again", forget)
 	}
 	resolved, e := localRegistryCanonical(projectRoot)
 	if e != nil || resolved != projectRoot {
@@ -735,7 +751,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var oldRaw []byte
 	if intent != nil {
 		if !bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest) {
-			return done, fmt.Errorf("an upgrade to another version was started and not finished; review the launcher, then run %s", launcherInstallCommand(meta.Profile, intent.WasActive))
+			return done, fmt.Errorf("an upgrade to another version was started and not finished; review the launcher, then run %s", launcherInstallCommand(meta, intent.WasActive))
 		}
 		if err = launcherDecode(intent.OldMetadata, &old); err != nil {
 			return done, err
@@ -758,7 +774,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart it)", launcherInstallCommand(meta.Profile, false))
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(meta, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))

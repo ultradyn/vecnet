@@ -476,6 +476,84 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 	}
 }
 
+// One deleted project must not stop the reinstall after it has replaced the unit.
+func TestLauncherInstallGoesOnWithoutADeletedProject(t *testing.T) {
+	f, a, project, art, _ := launcherRepairFixture(t, false)
+	var config map[string]any
+	if err := json.Unmarshal(launcherTestRead(t, f.paths.Config), &config); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(f.env["HOME"], "deleted-project")
+	config["projects"].(map[string]any)["gone"] = map[string]any{"repo_root": gone, "base_ref": "HEAD"}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := f.run(t, "install", "--write")
+	if code != 0 || !strings.Contains(errs, gone) {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	var meta launcherManaged
+	if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.ProjectRoots) != 1 || meta.ProjectRoots[0] != project {
+		t.Fatalf("recorded projects %v", meta.ProjectRoots)
+	}
+	if err := a.repairLocalProjectsAfterRuntime(nil); err != nil {
+		t.Fatalf("repair after the reinstall: %v", err)
+	}
+	// With no project left there would be no record that a repair could go by.
+	config["projects"] = map[string]any{"gone": map[string]any{"repo_root": gone, "base_ref": "HEAD"}}
+	if raw, err = json.Marshal(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unit := launcherTestRead(t, f.paths.Unit)
+	if code, _, _ := f.run(t, "install", "--write"); code == 0 {
+		t.Fatal("installed a launcher without any project")
+	}
+	if !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) {
+		t.Fatal("the refused reinstall replaced the unit")
+	}
+}
+
+// The command in a refusal must end it, with the Node that was chosen before.
+func TestLauncherRepairNamesACommandThatHelps(t *testing.T) {
+	_, a, project, art, _ := launcherUnrecordedRepair(t, true)
+	raw := launcherTestRead(t, art.Path)
+	var meta launcherManaged
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	removed := project
+	meta.ProjectRoots = []string{filepath.Join(filepath.Dir(project), "zzz-other")}
+	changed := launcherManagedJSON(meta)
+	if err := os.WriteFile(art.Path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	row := art
+	row.Hash = launcherHash(changed)
+	if _, err := a.repairLauncherArtifact(removed, row); err == nil || !strings.Contains(err.Error(), "vecnet projects forget '"+removed+"'") {
+		t.Fatalf("a project that left the launcher: %v", err)
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Path += ":/opt/bin"
+	if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.repairLauncherArtifact(project, art); err == nil || !strings.Contains(err.Error(), "launcher install --write --node '"+meta.Node+"'") {
+		t.Fatalf("the chosen Node is not named: %v", err)
+	}
+}
+
 func TestLauncherManagedRepairResume(t *testing.T) {
 	for _, failure := range []string{"fail-reload", "fail-restart"} {
 		t.Run(failure, func(t *testing.T) {
