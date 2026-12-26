@@ -142,7 +142,8 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 		if err == nil { // too late by a moment
 			db.rollback(tx)
 		}
-		// A slow machine does this too, so it does not blame another process.
+		// A slow machine does this. So does a foreign lock that outlasts wait: the
+		// driver then drops SQLite's code, and the text cannot name the lock.
 		err = fmt.Errorf("%w: the start of the write took longer than %v", ErrBusy, wait)
 	}
 	if err != nil {
