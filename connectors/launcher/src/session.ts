@@ -543,7 +543,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       }
       ledger.updateJob(jobId, { turnCursor: cursor });
     });
-    uploaded = unrecorded = unreadUntil = undefined; missed = false;
+    unrecorded = unreadUntil = undefined; missed = false;
     if (unattached) log.warn('turn text attachment upload failed', { jobId });
     held = false;
     if (fresh && job().sessionKind === 'idle') recovering = false;
@@ -594,7 +594,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (!upload.signal.aborted) { upload.place = deps.uploads.enter(); upload.endsIn(Math.max(0, spare())); }
       }
       if (upload?.place && !upload.place.open && !upload.signal.aborted) return { released: untilReleased(upload.place.ready, upload.signal) };
-      const waited = upload !== undefined; let fresh: boolean;
+      let fresh: boolean;
       try { fresh = await finish(ev, cursor); } finally { upload?.close(); }
       if (fresh && wrapping) {
         // The wrap-up turn finished: settle now, unless new input arrived meanwhile.
@@ -603,8 +603,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       }
       if (fresh) {
         deps.onActivity(jobId);
-        if (job().sessionKind === 'idle') await drive();
-        else if (waited) await drive('steer');
+        await drive(job().sessionKind === 'idle' ? 'start' : 'steer');
       }
       return;
     }

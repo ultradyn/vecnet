@@ -440,6 +440,27 @@ for (const [when, place] of [['while the long text still waits', false], ['once 
     await s.emit(finished('next')); assert.deepEqual(s.consumed(), [[], [d.message.message_id]]); assert.deepEqual(s.sent().slice(2), [['start', [later.delivery_id]]]);
   });
 }
+test('the rest of a long wake message goes to the turn that runs when the turn of its first part has ended', async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { maxInputBytes: 400 } }), send = s.handle.send.bind(s.handle); let runs = 'one';
+  s.handle.state = () => ({ kind: 'turn_running', turnId: runs, since: '' }); s.handle.send = async (...args) => ({ ...await send(...args), turnId: runs });
+  const long = s.message('a'.repeat(500)), next = s.message('next'); await s.lane.handleMessage(long); runs = 'two'; await s.lane.handleMessage(next);
+  assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['steer', [`${long.delivery_id}.part.1`]], ['steer', [next.delivery_id]]]);
+  await s.emit(finished('one')); assert.deepEqual(s.sends.slice(2).map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['steer', [`${long.delivery_id}.part.2`]]]);
+  await s.emit(finished('two')); assert.deepEqual(s.replies().map(r => r.metadata!['launch.consumed']), [[], [long.message.message_id, next.message.message_id]]);
+});
+test('after a restart input waits until the last turn that ended meanwhile is recorded, and is not credited to it', async t => {
+  const s = await setup(t, { attach: false }), before = [s.message('first'), s.message('second')], later = s.message('later');
+  s.ledger.updateJob('job_one', { sessionKind: 'turn_running' }); s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  for (const [i, d] of before.entries()) {
+    s.ledger.addInput({ deliveryId: d.delivery_id, jobId: 'job_one', messageId: d.message.message_id, sender: 'req', text: 'x', priority: 'wake', createdAt: 100 });
+    s.ledger.markInputs([d.delivery_id], { state: 'sent', mode: 'steer', batchId: `b${i}`, turnSeq: 0 });
+    s.ledger.kv('lane:job_one').set(`batch:b${i}`, JSON.stringify({ input: { batchId: `b${i}`, items: [] }, parts: {}, targetTurnId: ['one', 'two'][i] }));
+  }
+  s.lane.attach(s.handle); await tick(); await s.emit(finished('one'));
+  assert.equal(await s.lane.handleMessage(later), 'buffered'); assert.equal(s.sends.length, 0);
+  await s.emit(finished('two')); assert.deepEqual(s.replies().map(r => r.metadata!['launch.consumed']), before.map(d => [d.message.message_id]));
+  assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['start', [later.delivery_id]]]);
+});
 test('a cancel sends none of the input behind a long text whose turn the ledger does not take at first', async t => {
   const s = await waitingUpload(t), record = s.ledger.recordTurn, interrupt = s.handle.interrupt; await s.emit(s.event('long')); await s.lane.handleMessage(s.message('go on'));
   s.handle.interrupt = async () => { throw new Error('unreachable'); };
