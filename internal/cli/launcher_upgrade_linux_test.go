@@ -637,6 +637,50 @@ func TestLauncherRepairTakesOverThatTheLauncherWasStarted(t *testing.T) {
 	}
 }
 
+// An enabled launcher that was stopped comes up with the next boot, also when the
+// machine went down within its upgrade. Neither that upgrade nor a later one is kept out.
+func TestLauncherRepairFinishesAfterABoot(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		for _, later := range []bool{false, true} {
+			t.Run(fmt.Sprintf("published=%t later=%t", published, later), func(t *testing.T) {
+				f, a, project, art, state := launcherUpgradeFixture(t, false)
+				write := func(path, value string) {
+					t.Helper()
+					if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				write(filepath.Join(state, "enabled"), "enabled")
+				unit, manifest := launcherTestRead(t, f.paths.Unit), launcherTestRead(t, f.paths.Manifest)
+				launcherTestOnRestart(t, state, "fail-reload", "")
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+					t.Fatal("a failed service manager counted as done")
+				}
+				os.Remove(filepath.Join(state, "fail-reload"))
+				if !published {
+					write(f.paths.Unit, string(unit))
+					write(f.paths.Manifest, string(manifest))
+				}
+				write(filepath.Join(state, "active"), "active")
+				launcherTestSessions(t, f, 0)
+				versions := []string{"0.3.0", "0.3.1"}
+				if later {
+					versions = versions[1:]
+				}
+				for _, version := range versions {
+					localVersion = version
+					launcherTestBinary(t, []byte("the program of "+version))
+					done, err := a.repairLauncherArtifactFor(project, art, version == "0.3.0" || later)
+					if err != nil || done.Version != version || string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
+						t.Fatalf("%s is kept out: %+v %v", version, done, err)
+					}
+					art = done
+				}
+			})
+		}
+	}
+}
+
 // launcherTestStoppedPending leaves the upgrade of a stopped launcher to 0.3.0 pending.
 func launcherTestStoppedPending(t *testing.T, a *app, project string, art localArtifact, state string) {
 	t.Helper()
