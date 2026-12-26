@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { terminateProcess } from '../../../hub-client/src/platform.ts';
+import { closeAfterExit, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 
 /** Shared notification watches. A pooled child is a trigger, never turn
@@ -81,6 +81,7 @@ export function spawnWatchChild(spec: {
     // An unterminated line must never accumulate without bound.
     if (Buffer.byteLength(buffer) > MAX_LINE_BYTES) { skipping = true; buffer = ''; }
   });
+  closeAfterExit(child);
   // 'close' follows the end of stdout, so the stop line has been read.
   child.once('close', code => {
     const itself = !fenced; // The code of a child that close() ended says nothing.

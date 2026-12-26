@@ -60,6 +60,14 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   return { file: shell, args: ['/d', '/s', '/v:off', '/c', '"' + line + '"'], windowsVerbatimArguments: true };
 }
 
+/** Let 'close' follow the end of the command itself. A process that it started, such as the
+ * program behind the npm command or cmd.exe, can outlive it and hold its output, and 'close'
+ * would wait for that one. What the command wrote is in the pipe when it ends. */
+export function closeAfterExit(child: ChildProcess): void {
+  // After a standstill of this process the pipe is read between the timer and the immediate.
+  child.once('exit', () => setTimeout(() => setImmediate(() => { child.stdout?.destroy(); child.stderr?.destroy(); }), 200));
+}
+
 /** Kill the owned process tree, not just a cmd/npm wrapper. Unix callers that
  * created a detached group retain their negative-PID termination semantics. */
 export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = 'SIGKILL', group = false): void {

@@ -772,6 +772,24 @@ test('a check for which no file descriptor is left fails like any other, and is 
   await h.wake(); assert.equal(h.sends().length, 1);
 });
 
+// The npm command is a wrapper: what it started can outlive it, with the output still open.
+for (const end of ['by itself', 'at its time limit', 'with the engine'] as const) test(`a command that ends ${end} is not waited for when a process holds its output`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), pids = h.plan.trace + '.holders', bin = h.deps.vecnetBin, cli = readFileSync(bin, 'utf8');
+  const holders = () => existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [];
+  const alive = () => holders().filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
+  t.after(() => { for (const pid of alive()) process.kill(pid, 'SIGKILL'); });
+  // Without an end of its own the command has given the whole answer, and that must not count.
+  writeFileSync(bin, cli.replace('exec', `case "$*" in *verify*) /bin/sleep 60 & echo $! >> '${pids}'; ${end === 'by itself' ? '' : `echo '{"verified":true}'; wait;;`} esac\nexec`));
+  const failed = () => h.log.entries.filter(e => e.msg === 'codex_binding_auth_unverified').length;
+  rewriteConfig(h); h.engine.setOverLimit(false); h.clock.advance(1);
+  await eventually(() => holders().length > 0, 'the check has started'); await delay(100); assert.equal(failed(), 0);
+  if (end === 'at its time limit') h.clock.advance(5000);
+  if (end === 'with the engine') await h.engine.stop();
+  else if (end === 'at its time limit') await eventually(() => failed() === 1, 'the check has failed');
+  else { await h.sync(); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(failed(), 0); }
+  assert.ok(alive().includes(holders()[0]), 'it waited for the holder');
+});
+
 test('a watch that cannot be started is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
   t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });

@@ -11,7 +11,7 @@ import { planInput } from '../input-plan.ts';
 import { redactingLog } from '../redact.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
-import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
 import { createWatchPool, createWatchRetry, spawnWatchChild } from '../delivery/watch-pool.ts';
 import type { WatchPool, WatchRequest } from '../delivery/watch-pool.ts';
 import type { RuntimeSnapshot } from './runtime-status.ts';
@@ -538,6 +538,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const timer = clock.timer(timeout, () => terminateProcess(child));
       child.once('error', () => { timer.cancel(); children.delete(child); reject(new Error('hook_failed')); });
       if (!child.stdout) return; // No file descriptor was left for the pipe, and 'error' follows.
+      closeAfterExit(child);
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (part: string) => { text += part; if (Buffer.byteLength(text) > 1_048_576) { tooLarge = true; terminateProcess(child); } });
       child.once('close', code => {

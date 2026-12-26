@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { cliEnvironment, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { KeyValue } from '../backend.ts';
 import { claudeConfigPathValid, spawnClaudeSnapshot } from './claude-status.ts';
@@ -265,6 +265,7 @@ export function spawnClaudeDeliver(env: NodeJS.ProcessEnv, clock: Clock, spawnCh
       resolve(err !== '' ? { exit, stderr: err } : exit);
     };
     const timer = clock.timer(CHILD_TIMEOUT, () => terminateProcess(child));
+    closeAfterExit(child);
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { err = (err + chunk).slice(0, 512); });
     // No pid: the child never ran and no byte could leave. A pid: it ran and
     // may still be writing, so the outcome is unknown.
@@ -292,6 +293,7 @@ export function spawnClaudeInbox(env: NodeJS.ProcessEnv, clock: Clock, spawnChil
     const finish = (value: ClaudeCandidatePage | undefined) => { if (!settled) { settled = true; timer.cancel(); resolve(value); } };
     const timer = clock.timer(FETCH_TIMEOUT, () => terminateProcess(child));
     child.once('error', () => finish(undefined));
+    closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2_097_152) out += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (err.length < 4096) err += chunk; });
     child.once('close', code => {

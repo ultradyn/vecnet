@@ -7,7 +7,7 @@ import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { cliEnvironment, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -52,6 +52,23 @@ test('Windows PATH executable suffix and npm cmd shim preserve argv without shel
   const result = spawnSync(command.file, command.args, { ...command, env, encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), args);
   assert.throws(() => readFileSync(marker), { code: 'ENOENT' });
+});
+test('a command closes soon after its end, with all that it wrote, although a process holds its output', { timeout: 20000 }, async t => {
+  // On Linux more than the stream reads ahead, and less than the pipe holds: the command must not wait for its reader.
+  const size = process.platform === 'linux' ? 80000 : 5000;
+  const holder = `require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })`;
+  const child = spawn(process.execPath, ['-e', `const holder = ${holder}; holder.unref();
+process.stderr.write(String(holder.pid), () => process.stdout.write('x'.repeat(${size}), () => process.exit(3)));`], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = 0, pid = ''; child.stderr.on('data', part => { pid += part; });
+  t.after(() => { if (pid) try { process.kill(Number(pid), 'SIGKILL'); } catch { /* It has ended. */ } });
+  closeAfterExit(child);
+  // Nothing is read yet when the command ends, and then this process stands still for longer than the output is kept.
+  child.once('exit', () => {
+    child.stdout.on('data', part => { out += part.length; });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  });
+  assert.deepEqual(await once(child, 'close'), [3, null]); assert.equal(out, size);
+  assert.ok(process.kill(Number(pid), 0), 'it waited for the holder');
 });
 test('process termination kills an owned subprocess tree', { timeout: 10000 }, async t => {
   const dir = directory(t), heartbeat = join(dir, 'heartbeat');

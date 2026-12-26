@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Clock } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
-import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
 
 export type Owner = Pick<Binding, 'profile' | 'as' | 'hub' | 'caller' | 'codexHome' | 'threadId' | 'configPath' | 'generation'>;
 export function ownerOf(b: Owner): Owner {
@@ -69,6 +69,8 @@ export function acquireGuard(bin: string, env: Record<string, string>, b: Owner,
     const timeout = timer ? undefined : setTimeout(() => terminateProcess(child), 32_000);
     child.once('error', () => { live = false; reject(new Error('ownership_guard_failed')); });
     if (!child.stdout) { clearTimeout(timeout); timer?.cancel(); return; } // No file descriptor was left for the pipes, and 'error' follows.
+    child.once('exit', () => { live = false; }); // The lock is gone with the process.
+    closeAfterExit(child);
     const reader = createInterface({ input: child.stdout });
     const closed = new Promise<void>(done => {
       child.once('close', code => { exitCode = code; live = false; clearTimeout(timeout); timer?.cancel(); reader.close(); if (!ready) reject(new Error('ownership_guard_refused')); done(); });
