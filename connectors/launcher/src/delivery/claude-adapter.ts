@@ -755,6 +755,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       if (++check.failed >= ACK_CHECK_TRIES) return giveUp('failed');
       throw new Error('ack_window_unavailable');
     }
+    if (wanted.length) check.spent = check.failed = 0; // It got its answer, so it holds nothing up.
     return seen;
   }
 

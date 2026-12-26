@@ -750,6 +750,8 @@ test('helper exit 2, signals and unmapped codes are uncertain, never refused', u
     clock.advance(5000);
   }), 4, 'a child timeout is uncertain');
   assert.equal(await spawnExit(t, 'exit 4'), 4);
+  const said = "vecnet: claude deliver: not checked (config): cannot read the config file";
+  assert.deepEqual(await spawnExit(t, `echo '${said}' >&2; exit 4`), { exit: 4, stderr: said + '\n' }, 'bytes may have left, whatever it says');
   assert.equal(await spawnExit(t, 'exit 0'), 0);
   assert.equal(await spawnExit(t, 'exit 3'), 3);
 
@@ -1046,6 +1048,18 @@ test('an ack read that keeps failing after a pause holds no wake for long', asyn
   }
 });
 
+test('an ack check that keeps answering is not given up, however long the helper cannot check its binding', async t => {
+  let acked = false, ready = false, tries = 0, broken = 0; const sent: string[] = [];
+  const { f, wake } = shortage(t, {
+    transport: async frame => { tries++; if (!ready) return { notStarted: true, reason: 'lock', unread: true }; sent.push(frame.messageId); return 0; },
+    fetchAckWindow: async () => { await new Promise<void>(resolve => { f.clock.timer(400, resolve); }); if (broken > 0) { broken--; return undefined; } return { deliveryIds: new Set(acked ? [] : ['dly_' + ulid(1)]), complete: true }; } });
+  f.adapter.start(); await settle(); await wake(1);
+  for (let i = 0; i < 3; i++) { await seconds(f, 1200); broken = 2; } // One check fails now and then, in both sizes.
+  await seconds(f, 300); assert.equal(broken, 0); assert.ok(count(f, 'claude_delivery_scope_failed') >= 3);
+  assert.ok(tries > 30, `${tries} tries`); assert.deepEqual(givenUp(f), []);
+  acked = ready = true; await seconds(f, 70); assert.deepEqual(sent, [], 'its message was acked meanwhile');
+});
+
 test('a binding that can be read only every other time still gets its wakes while the ack read fails', async t => {
   let reads = -1; const { h, fetchAckWindow } = ackedHub();
   const { f, s, wake } = shortage(t, { fetchAckWindow, fetchSnapshot: async () => ({ version: 1, bindings: [++reads % 2 ? unreadRow() : admittedRow()] }) as never });
@@ -1164,6 +1178,12 @@ test('a pause that ends with a refusal ends the claims as before', async t => {
   assert.deepEqual(f.log.entries.find(e => e.msg === 'claude_delivery_binding_recovered')!.meta, { scope: KEY, admitted: false });
   assert.equal(f.pool.recording.active(), 0); f.setSnapshot([admittedRow()]); await seconds(f, 20);
   assert.deepEqual(s.tries, []); assert.equal(count(f, 'claude_delivery_scope_baselined'), 2);
+});
+
+test('a row that names something unread is not admitted, whatever else it says', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  f.setSnapshot([unreadRow('config', { witness: true })]); await seconds(f, 11); await wake(); await seconds(f, 11);
+  assert.deepEqual(s.tries, []); assert.equal(f.adapter.admitted().size, 0); assert.equal(count(f, 'claude_delivery_binding_unread'), 1);
 });
 
 test('only a CLI that names what it could not read keeps a binding, and only one that nothing refuses', async t => {
