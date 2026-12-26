@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,12 +281,100 @@ func launcherTestDeferralOver(t *testing.T, art localArtifact) {
 	}
 }
 
+// An explicit installation settles what a deferral waited for, and a later one
+// does not count from the time of that deferral.
+func TestLauncherInstallEndsADeferral(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	t.Chdir(t.TempDir())
+	silent := func() {
+		t.Helper()
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID = 1 << 30 })
+	}
+	silent()
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+	var d launcherDeferred
+	if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+		t.Fatal(err)
+	}
+	d.Since = d.Since.Add(-30 * 24 * time.Hour)
+	if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := f.run(t, "install", "--write", "--start"); code != 0 {
+		t.Fatal(errs)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range projects {
+		for _, v := range p.Artifacts {
+			if v.Kind == "launcher-profile" {
+				project, art = p.Root, v
+			}
+		}
+	}
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
+		t.Fatalf("after the installation: %v", err)
+	}
+	restarts := strings.Count(launcherTestCommands(t, state), "--user restart ")
+	localVersion = "0.3.1"
+	silent()
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("the next version is not deferred: %v", err)
+	}
+	if strings.Count(launcherTestCommands(t, state), "--user restart ") != restarts {
+		t.Fatal("restarted a launcher that does not say how many sessions it has")
+	}
+}
+
+// Two configuration files can name the same profile.
+func TestLauncherEndsSessionsAsksForEachLauncher(t *testing.T) {
+	var errs bytes.Buffer
+	a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: io.Discard, stderr: &errs}
+	ends := a.launcherEndsSessions(true)
+	one, two := launcherManaged{Profile: "launcher", ConfigPath: "/a/config.toml"}, launcherManaged{Profile: "launcher", ConfigPath: "/b/config.toml"}
+	for _, step := range []struct {
+		meta     launcherManaged
+		sessions int
+		says     int // how often a warning has been written by then
+	}{{one, 2, 1}, {one, 2, 1}, {two, 1, 2}, {one, 3, 3}} {
+		if err := ends(step.meta, launcherSays{sessions: step.sessions}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(errs.String(), "which ends"); got != step.says {
+			t.Fatalf("%d sessions of %s: %d warnings, want %d\n%s", step.sessions, step.meta.ConfigPath, got, step.says, &errs)
+		}
+	}
+	ends = a.launcherEndsSessions(false)
+	if ends(one, launcherSays{sessions: 1}) == nil || ends(two, launcherSays{}) != nil {
+		t.Fatal("the refusal of one launcher counts for the other")
+	}
+}
+
 // A stopped launcher has no sessions, whatever its last file says.
 func TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing(t *testing.T) {
-	f, a, project, art, _ := launcherUpgradeFixture(t, false)
-	launcherTestSessions(t, f, 3)
-	if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
-		t.Fatal(err)
+	for _, deferred := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deferred=%t", deferred), func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, deferred)
+			launcherTestSessions(t, f, 3)
+			if deferred {
+				var pending *launcherDeferredError
+				if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &pending) {
+					t.Fatalf("not deferred: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

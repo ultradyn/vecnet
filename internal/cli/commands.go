@@ -307,7 +307,7 @@ type app struct {
 	localRepairStart   func(*exec.Cmd) error // process port for isolated maintenance tests
 	// launcherEnds is asked before an explicit repair restarts a launcher that says
 	// this. Nil agrees.
-	launcherEnds         func(profile string, says launcherSays) error
+	launcherEnds         func(meta launcherManaged, says launcherSays) error
 	repairNote           func(string) // takes what a repair did that its report has to say
 	localProjectRoot     string       // saved enrollment target during repair; never ownership
 	localEnrollmentRetry bool         // saved intent must never clear durable unbind opt-out

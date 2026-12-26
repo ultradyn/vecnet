@@ -886,6 +886,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var drain launcherDrainRequest
 	defer drain.end()
 	mayRestart := func() error {
+		if automatic {
+			if err := launcherStillDeferred(root, target.Raw); err != nil {
+				return err
+			}
+		}
 		for {
 			asked := time.Now()
 			says := drain.ask(config)
@@ -899,7 +904,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if a.launcherEnds == nil {
 				return nil
 			}
-			if err := a.launcherEnds(meta.Profile, says); err != nil {
+			if err := a.launcherEnds(meta, says); err != nil {
 				return err
 			}
 			// The request can run out while the user thinks about it.
@@ -925,11 +930,6 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	manifest, err := launcherManagedRead(root, "install.json")
 	if err != nil {
 		return done, err
-	}
-	if automatic {
-		if err = launcherStillDeferred(root, target.Raw); err != nil {
-			return done, err
-		}
 	}
 	if intent == nil && bytes.Equal(current, target.Raw) {
 		if !bytes.Equal(unit, target.Unit) || !bytes.Equal(manifest, target.Manifest) {

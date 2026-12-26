@@ -228,14 +228,15 @@ func launcherWriteDrain(root *launcherRoot, pid int) error {
 
 // launcherEndsSessions tells the user of an explicit repair what the restart of a
 // launcher ends, and asks once for each launcher, or again when it became more.
-func (a *app) launcherEndsSessions(yes bool) func(profile string, says launcherSays) error {
-	agreed, refused := map[string]int{}, map[string]error{}
-	return func(profile string, says launcherSays) error {
+func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says launcherSays) error {
+	agreed, refused := map[string]int{}, map[string]error{} // by configuration file: two can name one profile
+	return func(meta launcherManaged, says launcherSays) error {
+		profile, launcher := meta.Profile, meta.ConfigPath
 		sessions := says.sessions
-		if refused[profile] != nil {
-			return refused[profile]
+		if refused[launcher] != nil {
+			return refused[launcher]
 		}
-		if before, ok := agreed[profile]; ok && sessions <= before {
+		if before, ok := agreed[launcher]; ok && sessions <= before {
 			return nil
 		}
 		count := launcherSessionCount(max(sessions, 0))
@@ -261,16 +262,16 @@ func (a *app) launcherEndsSessions(yes bool) func(profile string, says launcherS
 					return err
 				}
 				if answer := strings.ToLower(strings.TrimSpace(line)); answer != "y" && answer != "yes" {
-					refused[profile] = errors.New("not restarted, as you chose; run `vecnet repair` again once its sessions are done")
+					refused[launcher] = errors.New("not restarted, as you chose; run `vecnet repair` again once its sessions are done")
 				}
 			case sessions > 0:
-				refused[profile] = fmt.Errorf("not restarted, because that ends %s; run `vecnet repair --yes` to go on, or wait until they are done", count)
+				refused[launcher] = fmt.Errorf("not restarted, because that ends %s; run `vecnet repair --yes` to go on, or wait until they are done", count)
 			}
 		}
-		if refused[profile] == nil {
-			agreed[profile] = sessions
+		if refused[launcher] == nil {
+			agreed[launcher] = sessions
 		}
-		return refused[profile]
+		return refused[launcher]
 	}
 }
 
