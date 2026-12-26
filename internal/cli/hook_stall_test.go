@@ -213,9 +213,10 @@ func TestHookStallInTheAckCheckCounts(t *testing.T) {
 			h.mu.Lock()
 			hang = false
 			h.mu.Unlock()
-			h.run(t, env, now.Add(20*time.Second), "post-tool", "--auto-ack")
-			if s := h.settled(t, path); s.PollStalls != 0 || len(h.acks) != 1 {
-				t.Fatalf("state=%+v acks=%q, want an ack and no stalls", s, h.acks)
+			// The ack comes a run later, and nothing is shown a second time.
+			_, out := h.run(t, env, now.Add(20*time.Second), "post-tool", "--auto-ack")
+			if s := h.settled(t, path); out != "" || s.PollStalls != 0 || len(h.acks) != 1 {
+				t.Fatalf("out=%q state=%+v acks=%q, want an ack alone and no stalls", out, s, h.acks)
 			}
 		})
 	}

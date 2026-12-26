@@ -919,6 +919,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// reading the cursor, polling and claiming, avoiding stale concurrent
 	// polls moving the cursor backwards.
 	stop := false
+	wholeFirst := false // the first read asks for a whole page
 	e = f.update(ctx, func(s *hookState) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1010,7 +1011,12 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return errHookRateLimited
 		}
 		s.LastPostToolPoll = now
-		s.PollStalls++ // a run whose time is up saves nothing more, so count it now
+		// A run whose time is up saves nothing more, so what the next run must know is
+		// written now: that this one stalled, and that a whole page was too much for it.
+		s.PollStalls++
+		if s.PollShort && !s.PollSmall {
+			s.PollSmall, wholeFirst = true, true
+		}
 		return nil
 	})
 	if stop || e != nil {
@@ -1137,7 +1143,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		first := func() hookRead {
 			r := hookRead{after: after, limit: hookPollLimit}
-			if s.PollShort {
+			if wholeFirst {
 				r = whole()
 			}
 			r.patient = true
@@ -1160,6 +1166,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		if e != nil {
 			return e
+		}
+		if wholeFirst {
+			s.PollSmall = false // something of the page arrived
 		}
 		claimed := []envelope.Event{}
 		more := 0
@@ -1223,7 +1232,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				processed = page.NextCursor
 			}
 			if len(items) == hookMaxItems || !cut && !page.more {
-				s.PollShort = false
+				s.PollShort, s.PollSmall = false, false
 				break
 			}
 			if cut {
@@ -1266,6 +1275,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	inTime := func(s *hookState) error {
 		if ctx.Err() == nil {
 			s.PollStalls = 0
+			if wholeFirst {
+				s.PollSmall = false // a quick failure says nothing about the size of the page
+			}
 		}
 		return nil
 	}

@@ -40,6 +40,10 @@ type pagingHub struct {
 func (h *pagingHub) serve(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if r.URL.Path == "/v1/peers/me" {
+		fmt.Fprint(w, `{"kind":"peer","peer_id":"peer_test"}`)
+		return
+	}
 	if r.URL.Path == "/v1/ack" {
 		var b struct{ Cursor string }
 		_ = json.NewDecoder(r.Body).Decode(&b)
@@ -360,7 +364,7 @@ func TestHookAsksForAWholePageAfterAShortRun(t *testing.T) {
 		h := (&pagingHub{}).receipts(400).deliveries(1, "behind the receipts")
 		env, path := short(t, h)
 		out, _ := runHook(t, env, "--event", "user-prompt")
-		if s := readHookState(t, path); !strings.Contains(out, "behind the receipts") || s.PollShort {
+		if s := readHookState(t, path); !strings.Contains(out, "behind the receipts") || bool(s.PollShort) {
 			t.Fatalf("out=%q state=%+v", out, s)
 		}
 		if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_short") {
@@ -372,11 +376,16 @@ func TestHookAsksForAWholePageAfterAShortRun(t *testing.T) {
 		}
 	})
 	t.Run("all that a run can show", func(t *testing.T) {
-		h := (&pagingHub{}).receipts(40).deliveries(30, "text")
+		// More than a page is left behind them.
+		h := (&pagingHub{}).receipts(40).deliveries(600, "text")
 		env, path := short(t, h)
 		runHook(t, env, "--event", "user-prompt")
 		if s := readHookState(t, path); s.PollShort || s.PollCursor != "e1.48" {
 			t.Fatalf("state=%+v", s)
+		}
+		runHook(t, env, "--event", "user-prompt")
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500", "e1.48 32"}) {
+			t.Fatalf("polls=%q", got)
 		}
 	})
 	t.Run("fewer, because they are long", func(t *testing.T) {
@@ -402,7 +411,7 @@ func TestHookAsksForAWholePageAfterAShortRun(t *testing.T) {
 		}
 		h.mu.Unlock()
 		runHook(t, env, "--event", "user-prompt")
-		if s := readHookState(t, path); !s.PollShort || s.PollCursor != "e1.32" {
+		if s := readHookState(t, path); !s.PollShort || s.PollSmall || s.PollCursor != "e1.32" {
 			t.Fatalf("state=%+v", s)
 		}
 	})
@@ -426,26 +435,162 @@ func TestHookAsksForAWholePageAfterAShortRun(t *testing.T) {
 	})
 }
 
-// A vecnet from before the mark reads the file, and drops it when it writes. A strict
-// writer of this one removes it with the identity it was for.
-func TestHookShortMarkInTheStateFile(t *testing.T) {
+// A whole page can be too much for the time of a run, where a small one is not. No two
+// prompts in a row may then bring nothing.
+func TestHookAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T) {
+	hookCatchSIGPIPE() // its goroutine must not belong to a bubble
+	logs := map[string]*pagingHub{"a message behind 400 other events": (&pagingHub{}).receipts(400).deliveries(1, "text")}
+	for _, others := range []int{12, 31} {
+		h := &pagingHub{}
+		for range hookMaxItems {
+			h.receipts(others).deliveries(1, "text")
+		}
+		logs[fmt.Sprintf("%d messages, %d other events before each", hookMaxItems, others)] = h
+	}
+	for name, log := range logs {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &pagingHub{events: log.events}
+				h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+					page := h.page(r.URL.Query().Get("after"), "")
+					whole := r.URL.Query().Get("limit") == strconv.Itoa(hookPageLimit) && len(page) > 0
+					if whole {
+						hookPartOf(w, r, page, 0)
+					}
+					return whole
+				}
+				env, path, next := hookFarHub(t, 400*time.Millisecond, true, h)
+				want := 0
+				for _, ev := range log.events {
+					if ev.Type == "delivery" {
+						want++
+					}
+				}
+				shown, idle, place := 0, 0, "e1.0"
+				for prompt := 1; shown < want; prompt++ {
+					out, _ := runHook(t, env, "--event", "user-prompt")
+					synctest.Wait() // for the worker of a run whose time was up
+					next()
+					n := len(hookDeliveries.FindAllString(out, -1))
+					s := readHookState(t, path)
+					if shown, idle = shown+n, idle+1; n > 0 || s.PollCursor != place {
+						idle, place = 0, s.PollCursor
+					}
+					if idle > 1 || prompt > 20 {
+						t.Fatalf("%d of %d messages after %d prompts, %d without progress; state=%+v polls=%q", shown, want, prompt, idle, s, h.asked())
+					}
+				}
+				runHook(t, env, "--event", "user-prompt") // a full page was not yet the end of the log
+				if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_s") {
+					t.Fatalf("at the end of the log: state=%s, %v", raw, err)
+				}
+			})
+		})
+	}
+}
+
+// Only a run whose time was up while it waited for a whole page writes that down.
+func TestHookSmallMark(t *testing.T) {
+	run := func(t *testing.T, s hookState, answer func(h *stallHub, n int, w http.ResponseWriter, r *http.Request) bool, args ...string) (*stallHub, string, hookState) {
+		h := newStallHub()
+		h.receipts(40).deliveries(1, "text")
+		h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool { return answer(h, n, w, r) }
+		env, path := hookFixture(t, h.serve)
+		s.PollCursor, s.Shown = "e1.0", []string{}
+		seedState(t, path, s)
+		_, out := h.run(t, env, time.Now(), "user-prompt", args...)
+		return h, out, h.settled(t, path)
+	}
+	hang := func(h *stallHub, r *http.Request) bool {
+		h.end()
+		<-r.Context().Done()
+		return true
+	}
+	t.Run("nothing of a whole page", func(t *testing.T) {
+		h, _, s := run(t, hookState{PollShort: true}, func(h *stallHub, _ int, _ http.ResponseWriter, r *http.Request) bool { return hang(h, r) })
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 500"}) || !bool(s.PollSmall && s.PollShort) || s.PollStalls != 1 || s.PollCursor != "e1.0" {
+			t.Fatalf("polls=%q state=%+v", got, s)
+		}
+	})
+	t.Run("nothing of a small page", func(t *testing.T) {
+		if _, _, s := run(t, hookState{}, func(h *stallHub, _ int, _ http.ResponseWriter, r *http.Request) bool { return hang(h, r) }); s.PollSmall {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("a small page first, and then the end of the log", func(t *testing.T) {
+		h, out, s := run(t, hookState{PollShort: true, PollSmall: true}, func(*stallHub, int, http.ResponseWriter, *http.Request) bool { return false })
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500"}) || !strings.Contains(out, "delivery=dly_41 ") || bool(s.PollSmall || s.PollShort) {
+			t.Fatalf("polls=%q out=%q state=%+v", got, out, s)
+		}
+	})
+	t.Run("a failure keeps it as it was", func(t *testing.T) {
+		for _, small := range []hookMark{false, true} {
+			_, _, s := run(t, hookState{PollShort: true, PollSmall: small}, func(_ *stallHub, _ int, w http.ResponseWriter, _ *http.Request) bool {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return true
+			})
+			if s.PollSmall != small || !s.PollShort {
+				t.Fatalf("state=%+v, want poll_small %t", s, small)
+			}
+		}
+	})
+	t.Run("the page arrived, and the check before the ack hangs", func(t *testing.T) {
+		_, out, s := run(t, hookState{PollShort: true}, func(h *stallHub, n int, _ http.ResponseWriter, r *http.Request) bool { return n == 2 && hang(h, r) }, "--auto-ack")
+		if !strings.Contains(out, "delivery=dly_41 ") || bool(s.PollSmall) || s.PollStalls != 1 {
+			t.Fatalf("out=%q state=%+v", out, s)
+		}
+	})
+}
+
+// A vecnet from before the marks reads the file, and drops them when it writes. A strict
+// writer of this one removes them with the identity they were for.
+func TestHookMarksInTheStateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p.json")
-	seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, PollShort: true})
-	if s := readHookState(t, path); !s.PollShort {
+	marked := hookState{PollCursor: "e1.0", Shown: []string{}, PollShort: true, PollSmall: true}
+	seedState(t, path, marked)
+	if s := readHookState(t, path); !s.PollShort || !s.PollSmall {
 		t.Fatalf("state=%+v", s)
 	}
 	oldWriter(t, path)
-	if s := readHookState(t, path); s.PollShort || s.PollCursor != "e1.0" {
+	if s := readHookState(t, path); s.PollShort || s.PollSmall || s.PollCursor != "e1.0" {
 		t.Fatalf("state=%+v", s)
 	}
 	id := hookIdentity{Hub: "http://hub", Caller: "peer_a", Cred: "0123456789abcdef"}
-	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred, PollCursor: "e1.5", PollShort: true})
+	marked.Hub, marked.Caller, marked.Cred = id.Hub, id.Caller, id.Cred
+	seedState(t, path, marked)
 	id.Hub = "http://other"
 	if err := (stateFile{path}).updateMode(t.Context(), func(s *hookState) error { s.bind(id); return nil }, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_short") {
-		t.Fatalf("the mark survived the reset: %s, %v", raw, err)
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_s") {
+		t.Fatalf("a mark survived the reset: %s, %v", raw, err)
+	}
+}
+
+// A mark with a value that this version does not know counts as not set. The run keeps
+// its place and what it has shown.
+func TestHookMarkWithAnotherValue(t *testing.T) {
+	for _, value := range []string{`true`, `false`, `null`, `1`, `"whole"`, `{"a":[true]}`} {
+		t.Run(value, func(t *testing.T) {
+			h := (&pagingHub{}).deliveries(3, "text")
+			env, path := hookFixture(t, h.serve)
+			small, want := value, "e1.0 32"
+			if value == "true" { // as an earlier build of this version wrote it
+				small, want = "false", "e1.0 500"
+			}
+			raw := fmt.Sprintf(`{"hub":%q,"caller":"peer_test","cred":%q,"poll_cursor":"e1.0","shown":["dly_1"],"displayed":["dly_1"],"poll_short":%s,"poll_small":%s}`, normalizeHub(hookFixtureHub(t, env)), hookCredential("vn_peer_test"), value, small)
+			seedHook(t, path, "e1.0") // makes the directory
+			if err := cliFixtureWriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, _ := runHook(t, env, "--event", "user-prompt")
+			if got := hookDeliveries.FindAllString(out, -1); !slices.Equal(got, []string{"delivery=dly_2 ", "delivery=dly_3 "}) || !slices.Equal(h.asked(), []string{want}) {
+				t.Fatalf("polls=%q out=%q", h.asked(), out)
+			}
+			if s := readHookState(t, path); s.PollCursor != "e1.3" || !slices.Equal(s.Displayed, []string{"dly_1", "dly_2", "dly_3"}) {
+				t.Fatalf("state=%+v", s)
+			}
+		})
 	}
 }
 
