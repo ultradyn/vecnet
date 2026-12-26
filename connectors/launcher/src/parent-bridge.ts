@@ -372,9 +372,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   async function questionNamed(d: Delivery, parent: string, stopping?: AbortSignal): Promise<'stopped' | undefined> {
     const job=ledger.jobByThread(d.message.thread_id), began=clock.now();
     if (!job || parent===job.launchMessageId || !authorized(job,d.message.sender)) return;
-    while (!cancelled.has(job.jobId) && !ledger.questionByMessage(parent) && !ledger.posted(parent)) {
+    while (!cancelled.has(job.jobId) && !ledger.questionByMessage(parent)) {
       const postedAt=ledger.questionPostedAt(job.jobId);
-      if (postedAt===undefined) return;
+      if (postedAt===undefined || ledger.posted(parent)) return; // In this order: posted() reads the whole outbox.
       const until=Math.max(started,Math.min(began,postedAt))+HUB_ANSWER_MS; // A launcher that starts posts it again.
       if (clock.now()>=until) return;
       await new Promise<void>(resolve => {

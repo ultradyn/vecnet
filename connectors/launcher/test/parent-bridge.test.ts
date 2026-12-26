@@ -917,6 +917,12 @@ test('a reply that belongs to no unsent question goes its way at once', async t 
   for (const parent of [s.deliverSend(note).message_id, null]) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
   s.d.message.in_reply_to = 'msg_unknown'; s.deliverSend(s.req); assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated');
 });
+test('the posts of the outbox are looked through only while a question waits for its name', async t => {
+  const s = earlyAnswer(t), posted = s.ledger.posted; let looks = 0; s.ledger.posted = id => { looks++; return posted(id); };
+  s.go(); await s.tick(); assert.equal(s.result(), undefined); assert.equal(looks, 1); s.deliverSend(s.req); await s.tick(); assert.equal(s.result(), 'unrelated'); looks = 0;
+  for (const parent of ['msg_unknown', 'msg_other']) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
+  assert.equal(looks, 0);
+});
 test('a stop ends the wait of an answer without a decision', async t => {
   const s = earlyAnswer(t), stop = new AbortController(); s.go(stop.signal); await s.tick(); stop.abort(); await s.tick(); assert.equal(s.result(), 'stopped'); assert.equal(s.receipt(s.d), undefined);
 });
