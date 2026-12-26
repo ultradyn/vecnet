@@ -99,7 +99,7 @@ func streamOwners(ctx context.Context, q streamOwnerQuery, c auth.Caller, peerFi
 // sender's log (none for a hub-authored message, whose sender is no peer). A cursor past the newest event is 422 invalid_value; one
 // from another epoch is eventlog.ErrCursorPurged. Acking the same cursor
 // twice changes nothing the second time. A credential that ended meanwhile is
-// 403 forbidden.
+// refused (credentialStands).
 func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eventlog.Cursor) error {
 	var notify []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
@@ -170,13 +170,23 @@ func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eve
 	return nil
 }
 
-// credentialStands is 403 forbidden when c's credential has ended since the
-// request was let in: its body may follow much later, and the operator may stop
-// the peer or rotate the credential in between.
+// credentialStands refuses a request whose credential has ended since it was let
+// in: its body may follow much later, and the operator may stop the peer or rotate
+// the credential in between. A stopped peer is 403 forbidden, as for any send. Else
+// it is the 401 of the next request, on which a launcher keeps what it had to post
+// until it has a new credential; a 403 is final for it.
 func (h *Hub) credentialStands(ctx context.Context, tx *sql.Tx, c auth.Caller) error {
 	err := h.Auth.Recheck(ctx, tx, c)
-	if errors.Is(err, auth.ErrUnauthenticated) {
-		return E(http.StatusForbidden, "forbidden", "the credential ended while this request was open, so nothing was changed")
+	if c.PeerID == "" || !errors.Is(err, auth.ErrUnauthenticated) {
+		return err
+	}
+	var stopped bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM peers WHERE peer_id = ? AND disabled = 1)`, c.PeerID).Scan(&stopped); err != nil {
+		return fmt.Errorf("hub: credential's peer: %w", err)
+	}
+	if stopped {
+		return E(http.StatusForbidden, "forbidden", "the peer was stopped while this request was open, so nothing was changed")
 	}
 	return err
 }

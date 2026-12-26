@@ -247,11 +247,11 @@ Sending a frame is not a receipt; the hub's undelivered and dead-letter timers k
 
 ### 2.4 `POST /v1/ack`
 
-Body `{cursor}`. Acknowledges every entry of the caller's log up to and including `cursor`. Every `delivery` entry at or before the cursor that is not yet `accepted` becomes `accepted` (this is how `hold` deliveries reach `accepted`) [T10]. When the credential ends after the request was let in and before the ack is stored, the answer is 403 `forbidden` and nothing changes. MCP `vecnet_ack(cursor)` is the same operation [T06].
+Body `{cursor}`. Acknowledges every entry of the caller's log up to and including `cursor`. Every `delivery` entry at or before the cursor that is not yet `accepted` becomes `accepted` (this is how `hold` deliveries reach `accepted`) [T10]. When the credential ends after the request was let in and before the ack is stored, nothing changes: the answer is 403 `forbidden` when its peer was stopped, else 401 `unauthenticated`. The same holds for receipts, messages, reactions, presence, runtime status, groups, a peer's own avatar and the writes of section 18.4. MCP `vecnet_ack(cursor)` is the same operation [T06].
 
 ### 2.5 `POST /v1/receipts`
 
-Body `{delivery_id, state, note?}`; `state` is `processed`, `failed`, or `read` (a human saw it; optional). Returns 204 [SCH, R06]. Only the Delivery's recipient, or its principal, MAY post; the hub fills the `Receipt`'s remaining fields [T10, R06]. A credential that ends before the receipt is stored gets 403 `forbidden`, as in section 2.4. A repeated `read` for the same Delivery is a no-op (204, no second receipt). Clients never post `accepted`: the hub records it from a push 2xx or a cursor ack [R06]. The hub appends a `receipt` Event to the sender's log [ENV]. MCP `vecnet_receipt(delivery_id, state, note?)` is the same operation [R06].
+Body `{delivery_id, state, note?}`; `state` is `processed`, `failed`, or `read` (a human saw it; optional). Returns 204 [SCH, R06]. Only the Delivery's recipient, or its principal, MAY post; the hub fills the `Receipt`'s remaining fields [T10, R06]. A credential that ends before the receipt is stored is refused as in section 2.4. A repeated `read` for the same Delivery is a no-op (204, no second receipt). Clients never post `accepted`: the hub records it from a push 2xx or a cursor ack [R06]. The hub appends a `receipt` Event to the sender's log [ENV]. MCP `vecnet_receipt(delivery_id, state, note?)` is the same operation [R06].
 
 ### 2.6 `POST /v1/presence`
 

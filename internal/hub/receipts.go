@@ -34,7 +34,7 @@ const MaxReceiptNote = 1024
 // Only the Delivery's recipient, or a principal (or operator) credential of
 // the recipient's principal, may post; anyone else, and an unknown
 // delivery, is 403 not_recipient, and a credential that ended meanwhile is
-// 403 forbidden. processed and failed move the delivery's
+// refused (credentialStands). processed and failed move the delivery's
 // state (from a non-terminal state); read leaves it. A receipt Event, by the
 // recipient, is appended to the sender's log when the sender is a peer
 // (hub-authored and source messages have no log to receive it), and the
