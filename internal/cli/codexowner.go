@@ -28,6 +28,7 @@ func canonicalCodexPath(path string) (string, error) {
 // codexOwnerChanged marks the owner errors that no retry can end: the bindings file
 // is gone, or was read whole, is valid and does not name the owner. Every other
 // error, such as a file that cannot be opened, tells nothing about the owner.
+// codexOwner also marks a binding that only expired, unless it is asked for cleanup.
 type codexOwnerChanged struct{ error }
 
 func (e codexOwnerChanged) Unwrap() error { return e.error }
