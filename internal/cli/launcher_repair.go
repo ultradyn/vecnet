@@ -1054,17 +1054,30 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if intent.Enabled != "enabled" && intent.Enabled != "disabled" {
 			return done, errors.New("corrupt original enablement intent")
 		}
-		if !intent.WasActive && state.Active != "inactive" {
-			return done, fmt.Errorf("the launcher was started during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, true))
+		known := func() error {
+			if !intent.WasActive && state.Active != "inactive" {
+				return fmt.Errorf("the launcher was started during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, true))
+			}
+			if !launcherManagerExec(state, old) && !launcherManagerExec(state, next) {
+				return fmt.Errorf("the launcher service runs another program than the pending repair knows; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
+			}
+			return nil
 		}
-		if !launcherManagerExec(state, old) && !launcherManagerExec(state, next) {
-			return done, fmt.Errorf("the launcher service runs another program than the pending repair knows; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
+		if err = known(); err != nil {
+			return done, err
 		}
-		// A release that does not stay up is often turned off, which holds for the next.
-		intent.Enabled = state.Enabled
 		if err = launcherStage(target); err != nil {
 			return done, err
 		}
+		// Meanwhile the manager may have started the launcher again.
+		if state, err = a.launcherManagerInspect(meta, recovering); err != nil {
+			return done, err
+		}
+		if err = known(); err != nil {
+			return done, err
+		}
+		// A release that does not stay up is often turned off, which holds for the next.
+		intent.Enabled = state.Enabled
 		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" {
 			// That restart has started the launcher, or had not stopped it yet.
 			intent.Restarting = false
@@ -1111,6 +1124,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	}
 	if err = reload(intent); err != nil {
 		return done, err
+	}
+	if intent.WasActive && !started {
+		// The same can have happened since, and then already with the new files.
+		if state, err = a.launcherManagerInspect(meta, true); err != nil {
+			return done, err
+		}
+		if started = state.Active == "active" && launcherRuns(state.PID, target.Meta); started {
+			intent.RestartAt = time.Time{}
+		}
 	}
 	stopped := state.Active == "inactive" && !intent.Restarting
 	if intent.WasActive && !stopped {

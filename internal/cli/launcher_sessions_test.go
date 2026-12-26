@@ -192,6 +192,62 @@ func TestLauncherAutomaticRepairWaitsForALateSession(t *testing.T) {
 	}
 }
 
+// The service manager starts a launcher that ended again after 10 s, also while a
+// repair is at work. It takes jobs then, and is asked like any other.
+func TestLauncherRepairAsksALauncherThatComesUpMeanwhile(t *testing.T) {
+	for _, tc := range []struct {
+		down    string
+		pending bool // an earlier restart failed
+	}{{"activating", false}, {"failed", false}, {"activating", true}, {"failed", true}, {"inactive", true}} {
+		for _, when := range []string{"on-show", "on-reload"} {
+			for _, sessions := range []int{1, 0} {
+				t.Run(fmt.Sprintf("%s pending=%t %s sessions=%d", tc.down, tc.pending, when, sessions), func(t *testing.T) {
+					f, a, project, art, state := launcherUpgradeFixture(t, true)
+					if tc.pending {
+						launcherTestOnRestart(t, state, "fail-restart", "")
+						if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+							t.Fatal("a failed service manager counted as done")
+						}
+						os.Remove(filepath.Join(state, "fail-restart"))
+					}
+					if err := os.WriteFile(filepath.Join(state, "active"), []byte(tc.down), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					launcherTestSessions(t, f, sessions)
+					if err := os.WriteFile(filepath.Join(state, "commands"), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					launcherTestOnRestart(t, state, when, `printf active > "$state/active"`)
+					done, err := a.repairLauncherArtifactFor(project, art, true)
+					log := launcherTestCommands(t, state)
+					restarts := strings.Count(log, "--user restart ")
+					if sessions == 0 {
+						if err != nil || done.Version != "0.3.0" || restarts != 1 {
+							t.Fatalf("%d restarts, %+v %v", restarts, done, err)
+						}
+						return
+					}
+					var deferred *launcherDeferredError
+					if !errors.As(err, &deferred) || deferred.sessions != 1 || restarts != 0 {
+						t.Fatalf("%d restarts, %v", restarts, err)
+					}
+					if when == "on-show" && strings.Contains(log, "daemon-reload") {
+						t.Fatalf("published before it asked: %s", log)
+					}
+					if _, err := os.Stat(filepath.Join(f.paths.State, launcherDrainFile)); !os.IsNotExist(err) {
+						t.Fatalf("the launcher still takes no job: %v", err)
+					}
+					// The next pass finds it running, and waits for its session as well.
+					launcherTestDeferralOver(t, art)
+					if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+						t.Fatalf("the next pass: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
 // An upgrade does not wait for ever for a number that never comes, whatever the
 // reason, and also not when other versions come out meanwhile. A session that the
 // launcher does name is waited for.

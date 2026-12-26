@@ -554,6 +554,24 @@ func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
 	}
 }
 
+// Once the new unit is loaded the service manager itself starts the new version of a
+// launcher that was down. It needs no other restart, whatever sessions it has.
+func TestLauncherRepairKeepsANewLauncherThatCameUpByItself(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	if err := os.WriteFile(filepath.Join(state, "active"), []byte("activating"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pid := launcherTestProcess(t, f)
+	launcherTestOnRestart(t, state, "on-reload", fmt.Sprintf(`umask 077; printf active > "$state/active"; echo %d > "$state/pid"; printf '{"schema":1,"pid":%d,"process_start":"","started_at":1,"written_at":%%s,"sessions":2}\n' "$(/bin/date +%%s%%3N)" > "$status"`, pid, pid))
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+		t.Fatal("restarted a launcher that already runs the new version")
+	}
+}
+
 // systemd goes on with a restart when the call that asked for it has given up.
 func TestLauncherRepairAcceptsASlowRestart(t *testing.T) {
 	f, a, project, art, state := launcherUpgradeFixture(t, true)
