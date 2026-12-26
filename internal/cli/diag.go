@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"time"
 )
@@ -54,22 +55,24 @@ type diagReader struct {
 	sleep  func(context.Context, time.Duration) bool
 }
 
+type diagRecord struct {
+	Sequence uint64         `json:"sequence"`
+	Time     string         `json:"time"`
+	Kind     string         `json:"kind"`
+	Fields   map[string]any `json:"fields"`
+}
+
 func (d *diagReader) run() error {
 	outage := reconnectStatus{out: d.a.stderr, name: "diag mcp", now: d.now}
-	var after uint64 // the last record printed, and its time
-	var afterTime string
+	var after uint64
+	var last diagRecord // the record numbered after
 	var ring string
 	continuing := false
 	failures := 0
 	for {
 		var page struct {
-			Records []struct {
-				Sequence uint64         `json:"sequence"`
-				Time     string         `json:"time"`
-				Kind     string         `json:"kind"`
-				Fields   map[string]any `json:"fields"`
-			} `json:"records"`
-			Ring string `json:"ring"` // empty from an older hub
+			Records []diagRecord `json:"records"`
+			Ring    string       `json:"ring"` // empty from an older hub
 		}
 		// An older hub does not name its ring. It is asked for the last record
 		// again: when that is not first on the page, all that the hub has is new,
@@ -109,7 +112,7 @@ func (d *diagReader) run() error {
 		}
 		full := len(page.Records) == asked
 		if again {
-			if len(page.Records) == 0 || page.Records[0].Sequence != after || page.Records[0].Time != afterTime {
+			if len(page.Records) == 0 || !reflect.DeepEqual(page.Records[0], last) {
 				after = 0
 				continue
 			}
@@ -118,7 +121,7 @@ func (d *diagReader) run() error {
 		continuing = true
 		for _, rec := range page.Records {
 			if rec.Sequence > after {
-				after, afterTime = rec.Sequence, rec.Time
+				after, last = rec.Sequence, rec
 			}
 			if d.a.json {
 				if err := json.NewEncoder(d.a.stdout).Encode(rec); err != nil {
