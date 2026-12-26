@@ -32,6 +32,8 @@ const RELOAD_MS = 10_000, CHILD_TIMEOUT = 5000, FETCH_TIMEOUT = 8000, STAGE_BATC
  * most every ACK_OBSERVE_MS, of an ACK_WINDOW-event window from the hub's
  * acked cursor. */
 export const ACK_OBSERVE_MS = 60_000, ACK_WINDOW = 200;
+/** How long a claim that cannot be started may hold the ones behind it. */
+const START_HOLD_MS = 3_600_000;
 /** Settled states a confirmed hub ack may retire. `uncertain` waits for an
  * operator; `reserved`/`attempting` are live. */
 const RETIRABLE = new Set<ClaudeClaimState>(['released', 'refused', 'held', 'expired']);
@@ -797,6 +799,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     if (!page || !Array.isArray(page.events)) throw new Error('candidates_unavailable');
     const existing = index.ids;
+    // The delay of an earlier claim can end during that read. The pass that its end
+    // has queued sends that claim first, and then the ones staged here.
+    const earlier = (index.byScope.get(row.binding_key) ?? []).some(({ claim }) => claim.state === 'reserved');
     let cursor = progress.cursor;
     const staged: Array<{ claim: ClaudeClaimRecord; raw: string }> = [];
     let stalled = false;
@@ -853,7 +858,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     kv.set(scopeKey, JSON.stringify(progress));
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
-    for (const { claim, raw } of staged) await attempt(row, claim, raw);
+    if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
     if (stalled) throw new Error('stalled_unknown_event');
   }
 
@@ -862,7 +867,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * disposition. Exit 0 is write-completed and never presentation proof. The
    * durable row is re-read before every write: an operator resolution that
    * landed mid-attempt supersedes this copy and is never overwritten. A
-   * helper that never ran leaves the claim reserved for a later pass. */
+   * helper that never ran leaves the claim reserved for a later pass, but not
+   * for longer than START_HOLD_MS while others wait behind it. */
   async function attempt(row: ClaudeSnapshotBinding, claim: ClaudeClaimRecord, baseline?: string): Promise<void> {
     if (!running || starts.waiting()) return;
     if (superseded(claim, baseline)) return;
@@ -885,6 +891,13 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         claim.state = 'reserved';
         log.info('claude_delivery_start_failed', { deliveryId: claim.deliveryId, scope: claim.scope, ...(result.reason ? { reason: result.reason } : {}) });
         if (running) starts.failed({ kind: 'reconnect', ...(result.reason ? { reason: result.reason } : {}) });
+        // Without this it could hold the later ones for good, because nobody may ack its
+        // message. The last one that waits is kept: it still wakes the session.
+        if (clock.now() - claim.createdAt >= START_HOLD_MS && index.byScope.get(claim.scope)?.some(other => other.claim.state === 'reserved')) {
+          claim.state = 'expired';
+          claim.dispositionReason = 'never_started';
+          log.info('claude_delivery_claim_expired', { deliveryId: claim.deliveryId, scope: claim.scope, reason: claim.dispositionReason });
+        }
         return;
       }
       starts.worked();

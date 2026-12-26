@@ -899,6 +899,38 @@ test('a send that works ends a shortage: the next one is told of again and begin
   assert.deepEqual(told().slice(2), ['claude_delivery_start_failing']);
 });
 
+test('a later wake does not overtake the one whose delay ends while its pass reads the inbox', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  s.starts = () => false; await wake(); f.clock.advance(900); assert.equal(s.tries.length, 1);
+  s.starts = () => true; s.reading = () => { s.reading = () => {}; f.clock.advance(200); };
+  await wake(); await seconds(f, 1); assert.deepEqual(s.sent, [1, 2]);
+});
+
+test('a claim that can never be started holds the later ones only until its message is gone from the hub', async t => {
+  let first = 1;
+  const { f, s, wake } = shortage(t, { fetchAckWindow: async () => ({ deliveryIds: new Set([1, 2].filter(n => n >= first).map(n => 'dly_' + ulid(n))), complete: true }) });
+  f.adapter.start(); await settle(); s.starts = n => n !== 1; await wake(); await wake();
+  await seconds(f, 600); assert.deepEqual(s.sent, []); assert.deepEqual(f.kv.claims().map(c => c.state), ['reserved', 'reserved']);
+  first = 2; await seconds(f, 130); assert.deepEqual(s.sent, [2]); assert.equal(f.kv.claim('dly_' + ulid(1)), undefined);
+});
+
+test('a claim that can never be started holds the later ones for an hour when the hub does not tell that its message is gone', async t => {
+  const { f, s, wake } = shortage(t, { fetchAckWindow: async () => ({ deliveryIds: new Set<string>(), complete: false }) });
+  f.adapter.start(); await settle(); s.starts = n => n !== 1; await wake(); await wake(); await wake();
+  await seconds(f, 3590); assert.deepEqual(s.sent, []); assert.equal(f.kv.claim('dly_' + ulid(1))!.state, 'reserved');
+  await seconds(f, 140); assert.deepEqual(s.sent, [2, 3]);
+  const { state, disposition, dispositionReason } = f.kv.claim('dly_' + ulid(1))!;
+  assert.deepEqual([state, disposition, dispositionReason], ['expired', undefined, 'never_started']);
+  const tries = s.tries.length; await seconds(f, 200); assert.equal(s.tries.length, tries, 'and it is not tried again');
+});
+
+test('a shortage of hours leaves the newest wake, which goes out after it', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  s.starts = () => false; for (let i = 0; i < 3; i++) await wake();
+  await seconds(f, 3 * 3600); assert.deepEqual(f.kv.claims().map(c => c.state), ['expired', 'expired', 'reserved']);
+  s.starts = () => true; await seconds(f, 70); assert.deepEqual(s.sent, [3]);
+});
+
 // Phase 2 task 5: the host's scoped children run against the binding's own
 // config, and a scope's first admission (no progress record, a new
 // generation, or an empty cursor) baselines at the hub head and promotes
