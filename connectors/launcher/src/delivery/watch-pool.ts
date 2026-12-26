@@ -98,14 +98,15 @@ export function spawnWatchChild(spec: {
 }
 
 /** The name of a system error, such as ENOENT. Its message can quote a path. */
-function systemCode(error: unknown): { reason?: string } {
+export function systemCode(error: unknown): { reason?: string } {
   const { code } = obj(error);
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? { reason: code } : {};
 }
 
 const WATCH_DELAYS = [1, 2, 4, 8, 15, 30, 60], WATCH_WORKS_MS = 60_000;
 /** When one binding's watch may start again. The delay grows with each watch
- * that ends early. A wake, a minute of life or a changed config ends the count. */
+ * that ends early. A wake, a minute of life or a changed config ends the count.
+ * The Claude adapter also counts with it the sends that it cannot start. */
 export interface WatchRetry {
   waiting(): boolean;
   started(): void;

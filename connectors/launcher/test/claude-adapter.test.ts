@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { Log } from '../../hub-client/src/ports.ts';
 import { createClaudeDeliveryAdapter, claudeDeliveryCanaryAllowed, claudeInboxArgs, claudeDeliverArgs, spawnClaudeDeliver, spawnClaudeInbox, CLAUDE_PENDING_LIMIT } from '../src/delivery/claude-adapter.ts';
 import type { ClaudeCandidatePage, ClaudeClaimRecord, ClaudeDeliveryAdapterDeps, ClaudeDeliveryFrame, ClaudeDeliveryScopeCoordinates, DeliverExit, DeliverResult } from '../src/delivery/claude-adapter.ts';
+import { createWatchPool } from '../src/delivery/watch-pool.ts';
 import type { WatchPool, WatchRequest, WakeEvent, WatchEnd } from '../src/delivery/watch-pool.ts';
 
 // Task 7 (claude delivery chain): the hosted native pointer-delivery adapter.
@@ -769,7 +771,7 @@ test('helper exit 2, signals and unmapped codes are uncertain, never refused', u
 
 test('exit 5 is a definite pre-write refusal', unixChild, async t => {
   assert.equal(await spawnExit(t, 'exit 5'), 5, 'the helper refusal passes through');
-  assert.equal(await spawnExit(t, undefined), 5, 'a child that never spawned wrote nothing');
+  assert.deepEqual(await spawnExit(t, undefined), { notStarted: true, reason: 'ENOENT' }, 'a child that never ran refused nothing');
   // An error event on a child that DID spawn (a failed kill on the timeout
   // emits one) is never a refusal: that child may be mid-write.
   let child: ChildProcess | undefined;
@@ -811,7 +813,7 @@ test('a refusal surfaces the helper stderr, bounded, in the refused_before_write
 
   const overflow = deliverStub(t, `printf '%0.sx' $(seq 1 600) >&2\nexit 5`);
   const capped = await spawnClaudeDeliver({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: overflow }, fakeClock(1000))(frame);
-  assert.equal(typeof capped === 'number' ? capped : capped.stderr.length, 512, 'the capture is bounded at 512 bytes');
+  assert.equal(typeof capped === 'object' && 'stderr' in capped ? capped.stderr.length : capped, 512, 'the capture is bounded at 512 bytes');
 
   const f = fixture(t, {
     transport: async frame2 => { f.transportCalls.push(frame2); return { exit: 5, stderr: 'vecnet: claude deliver: the recipient opted out\nvecnet: claude deliver: see claude status\n' }; },
@@ -829,6 +831,44 @@ test('a refusal surfaces the helper stderr, bounded, in the refused_before_write
   assert.equal((line.meta as Record<string, unknown>).helperStderr,
     'vecnet: claude deliver: the recipient opted out vecnet: claude deliver: see claude status',
     'the log line carries the refusal reason trimmed to one line');
+});
+
+/** What a start gives that the system refuses: no pid and an 'error' event, or an exception. */
+const refusedStart = (code: string) => {
+  if (code === 'ENOMEM') throw Object.assign(new Error('spawn ENOMEM'), { code });
+  const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null });
+  process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn ' + code), { code })); child.emit('close', -24); });
+  return child as unknown as ChildProcess;
+};
+const seconds = async (f: Fixture, count: number) => { for (let i = 0; i < count; i++) { f.clock.advance(1000); for (let n = 0; n < 12; n++) await new Promise(resolve => setImmediate(resolve)); } };
+
+for (const code of ['EMFILE', 'ENOMEM']) test(`a send whose command cannot be started once (${code}) goes out once, before a later one`, unixChild, async t => {
+  const bin = deliverStub(t, 'exit 0'), sent: string[] = []; let refused = 0;
+  const f = fixture(t, { transport: undefined, env: { HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: bin }, spawnChild: ((file: string, args: readonly string[], options: object) => {
+    assert.ok(args.includes('deliver')); if (!refused++) return refusedStart(code);
+    sent.push(args[args.indexOf('--message-id') + 1]); return spawn(file, args, options);
+  }) as typeof spawn });
+  f.setPages([{ events: [deliveryEvent('e1.1', 1), deliveryEvent('e1.2', 2)] }]);
+  f.adapter.start(); await settle(); f.pool.recording.notify('exclusive:claude:' + KEY, { priority: 'wake' }); await settle();
+  assert.equal(refused, 1); assert.deepEqual(f.kv.claims().map(c => [c.state, c.disposition]), [['reserved', undefined], ['reserved', undefined]]);
+  await seconds(f, 1);
+  for (let i = 0; i < 200 && f.kv.claims().some(c => c.state !== 'released'); i++) await settle(10);
+  assert.deepEqual(f.kv.claims().map(c => [c.state, c.disposition]), [['released', 'attempted'], ['released', 'attempted']]);
+  await seconds(f, 60); await settle(); assert.deepEqual(sent, ['msg_' + ulid(1), 'msg_' + ulid(2)]);
+});
+
+test('a send whose command never starts is tried less and less often, until the hub no longer has the message', async t => {
+  let tries = 0, waits = true;
+  const f = fixture(t, { transport: undefined, spawnChild: (() => { tries++; return refusedStart('EMFILE'); }) as unknown as typeof spawn,
+    fetchAckWindow: async () => ({ deliveryIds: new Set(waits ? ['dly_' + ulid(1)] : []), complete: true }) });
+  f.setPages([{ events: [deliveryEvent('e1.1', 1)] }]);
+  f.adapter.start(); await settle(); f.pool.recording.notify('exclusive:claude:' + KEY, { priority: 'wake' }); await settle();
+  await seconds(f, 60); assert.ok(tries >= 5 && tries <= 7, `got ${tries} tries in a minute`);
+  await seconds(f, 240); assert.ok(tries <= 11, `got ${tries} tries in five minutes`);
+  assert.equal(f.kv.claim('dly_' + ulid(1))!.state, 'reserved');
+  assert.deepEqual(f.log.entries.filter(e => e.level === 'warn'), [{ level: 'warn', msg: 'claude_delivery_start_failing', meta: { failures: 3, reason: 'EMFILE' } }]);
+  waits = false; await seconds(f, 70); const last = tries;
+  assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'the claim has ended'); await seconds(f, 120); assert.equal(tries, last);
 });
 
 // Phase 2 task 5: the host's scoped children run against the binding's own
@@ -1121,6 +1161,22 @@ test('a watch that ends at once waits longer each time, and the passes go on', a
   assert.deepEqual(told()[1], { level: 'warn', msg: 'claude_delivery_watch_recovered', meta: { scope: KEY } }); assert.equal(told().length, 2);
   recording.end(scope, { kind: 'reconnect' }); await f.adapter.stop(); const last = recording.requests.length;
   f.clock.advance(300_000); await settle(); assert.equal(recording.requests.length, last, 'nothing is started after stop');
+});
+
+test('a new generation does not wait for the delay of the old one', async t => {
+  const f = fixture(t), { recording } = f.pool, scope = 'exclusive:claude:' + KEY; let failing = true;
+  const pass = async (count: number) => { for (let i = 0; i < count; i++) { await seconds(f, 1); if (failing) recording.end(scope, { kind: 'reconnect', code: 1 }); } };
+  f.adapter.start(); await settle(); recording.end(scope, { kind: 'reconnect', code: 1 }); await pass(65);
+  const before = recording.requests.length; failing = false; f.setSnapshot([admittedRow({ generation: OTHER_GEN })]);
+  await pass(10); assert.deepEqual(recording.requests.slice(before).map(r => r.revision), [OTHER_GEN], 'its watch starts at the next pass');
+  await pass(120); assert.equal(recording.requests.length, before + 1);
+});
+
+test('a watch whose command cannot be built is not warned of at every try', async t => {
+  const log = memoryLog(), pool = createWatchPool({ log }); t.after(() => pool.close());
+  const f = fixture(t, { pool, log, env: { HOME: '/nonexistent', VECNET_BIN: '/nonexistent/\0vecnet' } });
+  f.adapter.start(); await settle(); await seconds(f, 300);
+  assert.deepEqual(log.entries.filter(e => e.level === 'warn'), [{ level: 'warn', msg: 'claude_delivery_watch_failing', meta: { scope: KEY, failures: 3 } }]);
 });
 
 test('a head page carrying events is not a baseline: it retries', async t => {
