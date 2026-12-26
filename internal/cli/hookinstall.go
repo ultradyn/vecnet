@@ -207,33 +207,42 @@ func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, prog
 	cwd, _ := os.Getwd()
 	projects := []string{a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot}
 	starts := append(slices.Clone(projects), cwd)
-	// The background repair starts in the root of a drive, which is a project only if
-	// the hooks go there. Without a target they go into the working directory.
-	if top := hookResolvePath(cwd); target == "" || filepath.Dir(top) != top || hookSamePath(filepath.Dir(target), top) {
-		projects = append(projects, cwd)
-	}
+	// The directories of target, as given and resolved: a link can lead into a project
+	// or out of it, and both ends count.
+	var dirs []string
 	if target != "" {
 		starts = append(starts, target) // for pi it can be a directory
-		dir := hookResolvePath(filepath.Dir(target))
-		if filepath.Base(dir) == "extensions" { // of pi
+		dir, _ := filepath.Abs(filepath.Dir(target))
+		dirs = []string{dir, hookResolvePath(dir), filepath.Dir(hookResolvePath(target))}
+	}
+	// The background repair starts in the root of a drive, which is a project only if
+	// the hooks go there. Without a target they go into the working directory.
+	if top := hookResolvePath(cwd); target == "" || filepath.Dir(top) != top || slices.ContainsFunc(dirs, func(dir string) bool { return hookSamePath(dir, top) }) {
+		projects = append(projects, cwd)
+	}
+	for _, dir := range dirs {
+		if strings.EqualFold(filepath.Base(dir), "extensions") { // of pi
 			dir = filepath.Dir(dir)
 		}
-		if slices.Contains([]string{".claude", ".codex", ".pi"}, filepath.Base(dir)) {
-			projects = append(projects, filepath.Dir(dir))
+		if slices.ContainsFunc([]string{".claude", ".codex", ".pi"}, func(name string) bool { return strings.EqualFold(name, filepath.Base(dir)) }) {
+			projects, starts = append(projects, filepath.Dir(dir)), append(starts, filepath.Dir(dir))
 		}
 	}
 	for _, start := range starts {
 		if start == "" {
 			continue
 		}
-		// Every checkout above counts: a planted .git must not end the search.
-		for dir := hookResolvePath(start); ; dir = filepath.Dir(dir) {
-			git := filepath.Join(dir, ".git")
-			if _, err := os.Lstat(git); err == nil {
-				projects = append(projects, dir, hookGitFileCheckout(git, dir))
-			}
-			if filepath.Dir(dir) == dir {
-				break
+		given, _ := filepath.Abs(start)
+		for _, dir := range []string{given, hookResolvePath(start)} {
+			// Every checkout above counts: a planted .git must not end the search.
+			for ; ; dir = filepath.Dir(dir) {
+				git := filepath.Join(dir, ".git")
+				if _, err := os.Lstat(git); err == nil {
+					projects = append(projects, dir, hookGitFileCheckout(git, hookResolvePath(dir)))
+				}
+				if filepath.Dir(dir) == dir {
+					break
+				}
 			}
 		}
 	}
@@ -1549,7 +1558,7 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		return err
 	}
 	if !o.has("rollback") { // which restores a file and names no program
-		program, err := a.hookBin(bin, target, expected != "" || a.localEnrollmentRetry)
+		program, err := a.hookBin(bin, path, expected != "" || a.localEnrollmentRetry) // not target, which has lost the links
 		if err != nil {
 			// Hooks that are left alone need no program either.
 			if check != nil {

@@ -227,6 +227,66 @@ func TestWindowsHookRefusalNamesWhatWasTyped(t *testing.T) {
 	}
 }
 
+type hookProjectRow struct {
+	name, cwd, session, settings string // home is HOME, and profile is USERPROFILE
+	clients, skipped             []string
+}
+
+// linkedHookRows are settings that a link leads to or away from. The project is
+// where the person named them and where they are.
+func linkedHookRows(t *testing.T, at func(string) string) []hookProjectRow {
+	t.Helper()
+	for _, name := range []string{"inside/bin/vecnet.exe", "inside/conf/other", "repo/bin/vecnet.exe", "repo/pkg/other", "far/pkg/other", "to/bin/vecnet.exe", "half/bin/vecnet.exe",
+		"dotfiles/pi/extensions/other", "home/dotfiles/claude/other", "deep/er/beside/bin/vecnet.exe", "deep/er/worktree/other"} {
+		hookBinFile(t, at(name))
+	}
+	for name, text := range map[string]string{"dotfiles/x.json": "{}\n", "to/.codex/x.json": "{}\n", "dotfiles/x.ts": piExtensionMarker + "\n", "to/.codex/x.ts": piExtensionMarker + "\n",
+		"deep/er/worktree/.git": "gitdir: ../beside/.git/worktrees/worktree\n"} {
+		hookBinFile(t, at(name))
+		if err := os.WriteFile(at(name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"repo/.git", "home/dotfiles/.git"} {
+		if err := os.Mkdir(at(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, link := range [][2]string{
+		{"inside/.codex", "inside/conf"}, {"repo/pkg/.pi", "dotfiles/pi"}, {"repo/far", "far/pkg"}, {"short", "repo/pkg"}, {"deep/er/worktree/far", "far/pkg"}, {"short worktree", "deep/er/worktree"}, {"home/.claude", "home/dotfiles/claude"},
+		{"repo/pkg/.claude/x.json", "dotfiles/x.json"}, {"repo/pkg/.claude/x.ts", "dotfiles/x.ts"}, {"from/x.json", "to/.codex/x.json"}, {"from/x.ts", "to/.codex/x.ts"},
+		{"half/.codex/x.json", "dotfiles/x.json"}, {"half/.codex/x.ts", "dotfiles/x.ts"}, {"half codex", "half/.codex"},
+	} {
+		if err := os.MkdirAll(filepath.Dir(at(link[0])), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(at(link[1]), at(link[0])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := []string{"pi", "claude", "codex"}
+	rows := []hookProjectRow{
+		{"elsewhere for a client directory linked inside the project", "elsewhere", "", "inside/.codex/x.ts", all, []string{at("inside/bin"), at("elsewhere")}},
+		{"in that directory for a relative path", "inside/.codex", "", "./x.ts", all, []string{at("inside/bin")}},
+		{"elsewhere for that directory itself", "elsewhere", "", "inside/.codex/", []string{"pi"}, []string{at("inside/bin"), at("elsewhere")}},
+		{"elsewhere for a client directory linked out of the project", "elsewhere", "", "repo/pkg/.pi/extensions/x.ts", all, []string{at("repo/bin"), at("elsewhere")}},
+		{"elsewhere for that directory through a link to the project", "elsewhere", "", "short/.pi/extensions/x.ts", all, []string{at("repo/bin"), at("elsewhere")}},
+		{"elsewhere for a linked project below a repository", "elsewhere", "", "repo/far/.codex/x.ts", all, []string{at("repo/bin"), at("elsewhere")}},
+		{"in a linked project below a repository", "repo/far", "", "", all, []string{at("repo/bin")}},
+		// The .git of a worktree names the main checkout from where it is, not from the link.
+		{"elsewhere for a linked project in a worktree behind a link", "elsewhere", "", "short worktree/far/.codex/x.ts", all, []string{at("deep/er/beside/bin"), at("elsewhere")}},
+		// As people keep their dotfiles, in a repository below their own directory.
+		{"elsewhere for linked settings of the user", "elsewhere", "", "home/.claude/x.ts", all, []string{at("home"), at("elsewhere")}},
+	}
+	for ext, clients := range map[string][]string{".json": {"claude", "codex"}, ".ts": {"pi"}} {
+		rows = append(rows,
+			hookProjectRow{"elsewhere for a linked file below a repository", "elsewhere", "", "repo/pkg/.claude/x" + ext, clients, []string{at("repo/bin"), at("elsewhere")}},
+			hookProjectRow{"elsewhere for a link to a file of a project", "elsewhere", "", "from/x" + ext, clients, []string{at("to/bin"), at("elsewhere")}},
+			hookProjectRow{"elsewhere for a linked file through a link to its directory", "elsewhere", "", "half codex/x" + ext, clients, []string{at("half/bin"), at("elsewhere")}})
+	}
+	return rows
+}
+
 // All of the project can hold a planted program, not only the directory that the
 // installer was started in.
 func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
@@ -249,7 +309,8 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	ofProject := []string{project, at("project/tools"), at("project/sub/deep"), at("project/npm")}
-	if os.Symlink(at("project/tools"), at("link")) == nil { // Windows can refuse it.
+	links := os.Symlink(at("project/tools"), at("link")) == nil // Windows can refuse it.
+	if links {
 		hookBinFile(t, at("links/other"))
 		if err := os.Symlink(at("project/vecnet.exe"), at("links/vecnet.exe")); err != nil {
 			t.Fatal(err)
@@ -259,10 +320,7 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // Without git, which would answer that project is no repository.
 	ofBoth := append(slices.Clone(ofProject), at("elsewhere"), at("elsewhere/bin"))
 	all := []string{"pi", "claude", "codex"}
-	for _, tc := range []struct {
-		name, cwd, session, settings string // home is HOME, and profile is USERPROFILE
-		clients, skipped             []string
-	}{
+	rows := []hookProjectRow{
 		{"at the top", "project", "", "", all, ofProject},
 		{"in a subdirectory", "project/sub", "", "", all, ofProject},
 		{"in a linked worktree", "linked", "", "", all, append(slices.Clone(ofProject), at("linked"))},
@@ -276,7 +334,18 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		{"at home", "home", "", "user.ts", all, []string{at("home")}},
 		{"at home with another HOME", "profile", "", "user.ts", all, []string{at("profile")}},
 		{"at home for the settings of the user", "home", "", "home/.codex/hooks.json", []string{"claude", "codex"}, []string{at("home")}},
-	} {
+	}
+	// A project chooses the letters of its directories, and Windows ignores case.
+	for i, dir := range []string{".Claude", ".Codex", ".pi/Extensions"} {
+		top := fmt.Sprintf("letters%d/", i)
+		hookBinFile(t, at(top+"bin/vecnet.exe"))
+		hookBinFile(t, at(top+dir+"/other"))
+		rows = append(rows, hookProjectRow{"elsewhere for " + dir, "elsewhere", "", top + dir + "/x.ts", all, []string{at(top + "bin"), at("elsewhere")}})
+	}
+	if links && hookRegularFile(at("link/vecnet.exe")) { // Under Wine they lead nowhere.
+		rows = append(rows, linkedHookRows(t, at)...)
+	}
+	for _, tc := range rows {
 		for _, client := range tc.clients {
 			t.Run(tc.name+" "+client, func(t *testing.T) {
 				cliFixtureChdir(t, at(tc.cwd))
@@ -292,8 +361,10 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 					if client != "codex" {
 						args = append(args, "--profile", "p")
 					}
-					if tc.settings != "" {
-						args = append(args, "--settings", at(tc.settings))
+					if strings.HasPrefix(tc.settings, "./") {
+						args = append(args, "--settings", tc.settings)
+					} else if tc.settings != "" { // at would drop a separator at the end
+						args = append(args, "--settings", root+string(filepath.Separator)+filepath.FromSlash(tc.settings))
 					}
 					err := a.cmdHookInstall(args)
 					return said.String(), err
