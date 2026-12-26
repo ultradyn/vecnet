@@ -23,8 +23,11 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
   const refreshed = new Set<() => void>();
   // Serialize snapshots so a slow, older response cannot undo a retirement.
   let pending: Promise<void> = Promise.resolve();
-  function refresh(signal?: AbortSignal): Promise<void> {
+  // The refresh for directory events whose request has not begun. Events that come before that share it.
+  let queued: Promise<void> | undefined;
+  function refresh(signal?: AbortSignal, begins?: () => void): Promise<void> {
     const update = pending.then(async () => {
+      begins?.();
       let peers: DirectoryEntry[];
       try { peers = await deps.hub.peers(signal); }
       catch (err) {
@@ -55,12 +58,12 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
     createdBy: id => entries.get(id)?.created_by,
     operatorPeerId: () => [...entries.values()].find(p => p.kind === 'operator')?.peer_id,
     isOperator: id => entries.get(id)?.kind === 'operator',
-    refresh,
+    refresh: signal => refresh(signal),
     async ensureKnown(id, signal) {
       if (!entries.has(id)) await refresh(signal);
       return entries.has(id);
     },
-    async onDirectoryUpdated(_data) { await refresh(); },
+    onDirectoryUpdated(_data) { return queued ??= refresh(undefined, () => { queued = undefined; }); },
     onRemoved(fn) { listeners.add(fn); },
     onRefreshed(fn) { refreshed.add(fn); },
   };

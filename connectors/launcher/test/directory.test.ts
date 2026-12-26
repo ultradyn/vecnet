@@ -82,3 +82,27 @@ test('a failed refresh keeps the hub error, so a caller can tell an outage from 
   await assert.rejects(dir.ensureKnown('peer_new'),err => err instanceof Error && err.message === 'directory refresh failed');
   assert.equal(log.text().includes('vn_peer_secret-from-hub'),false);
 });
+
+test('directory events share the refresh that has not begun; one that comes later gets a newer snapshot', async () => {
+  const answers: Array<(peers: DirectoryEntry[] | Error) => void> = [], log = memoryLog();
+  const dir = createDirectory({hub:{peers: () => new Promise((resolve,reject) => {
+    answers.push(peers => { if (peers instanceof Error) reject(peers); else resolve(peers); });
+  })},log});
+  const turn = () => new Promise(resolve => setImmediate(resolve)), event = () => dir.onDirectoryUpdated({});
+  const running = event(); await turn();
+  assert.equal(answers.length,1);
+  const during = Array.from({length:30},event);
+  // Behind the running one and one more, not behind thirty. It keeps a request of its own.
+  const known = dir.ensureKnown('peer_new');
+  answers[0]([]); await running; await turn();
+  assert.equal(answers.length,2);
+  const later = event();
+  answers[1](new Error('hub down'));
+  assert.equal((await Promise.allSettled(during)).filter(x => x.status === 'rejected').length,30,'each caller hears of the failure');
+  await turn(); assert.equal(answers.length,3);
+  answers[2]([directoryEntry({peer_id:'peer_new'})]);
+  assert.equal(await known,true); await turn();
+  assert.equal(answers.length,4,'the event that came after a request had begun has its own');
+  answers[3]([]); await later; await turn();
+  assert.equal(answers.length,4); assert.equal(dir.get('peer_new'),undefined);
+});
