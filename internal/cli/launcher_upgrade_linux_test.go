@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -580,5 +581,95 @@ func TestLauncherRepairBelowAnyStatePath(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// launcherTestTerminal returns the user's end of a terminal and the end of a command.
+func launcherTestTerminal(t *testing.T) (user, command *os.File) {
+	t.Helper()
+	user, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { user.Close() })
+	if err := unix.IoctlSetPointerInt(int(user.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := unix.IoctlGetInt(int(user.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { command.Close() })
+	return user, command
+}
+
+// In a terminal only a yes restarts a launcher with sessions, and the launcher takes
+// no new job while the question stands.
+func TestLauncherExplicitRepairAsksInATerminal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer string // empty: the user interrupts the command
+		ok     bool
+	}{
+		"yes": {"y\n", true}, "yes in full": {"YES\n", true}, "no": {"n\n", false}, "enter": {"\n", false}, "other": {"yess\n", false},
+		"end of input": {"\x04", false}, "interrupt": {"", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _, _, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSessions(t, f, 2)
+			drain := filepath.Join(f.paths.State, launcherDrainFile)
+			paths := []string{f.paths.Unit, f.paths.Manifest, art.Path}
+			var before [][]byte
+			for _, path := range paths {
+				before = append(before, launcherTestRead(t, path))
+			}
+			user, terminal := launcherTestTerminal(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader, errs := io.Pipe()
+			code := make(chan int, 1)
+			go func() {
+				code <- RunContext(ctx, []string{"repair"}, terminal, terminal, errs, func(k string) string { return f.env[k] })
+				errs.Close()
+			}()
+			said, asked := "", bytes.NewBuffer(nil)
+			for buf := make([]byte, 4096); !strings.Contains(said, "restart it now? [y/N] "); said = asked.String() {
+				n, err := reader.Read(buf)
+				if asked.Write(buf[:n]); err != nil {
+					t.Fatalf("no question: %v %q", err, asked)
+				}
+			}
+			if !strings.Contains(said, "ends 2 active sessions") {
+				t.Errorf("the question does not say what ends: %q", said)
+			}
+			if _, err := os.Stat(drain); err != nil {
+				t.Errorf("the launcher takes jobs while the question stands: %v", err)
+			}
+			go io.Copy(io.Discard, reader)
+			if tc.answer == "" {
+				cancel()
+				defer user.Write([]byte("\n")) // ends the read that the command left behind
+			} else if _, err := user.WriteString(tc.answer); err != nil {
+				t.Fatal(err)
+			}
+			got := <-code
+			restarted := strings.Contains(launcherTestCommands(t, state), "--user restart ")
+			if (got == 0) != tc.ok || restarted != tc.ok {
+				t.Fatalf("exit %d, restarted %t", got, restarted)
+			}
+			for i, path := range paths {
+				if bytes.Equal(before[i], launcherTestRead(t, path)) == tc.ok {
+					t.Errorf("%s: changed %t", path, !tc.ok)
+				}
+			}
+			for _, path := range []string{drain, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("%s is left: %v", path, err)
+				}
+			}
+		})
 	}
 }
