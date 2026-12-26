@@ -75,6 +75,8 @@ Add it (or answer the prompt) so the re-arming waiter never blocks on approval. 
 ## Limits
 
 - **No native daemon push.** The planned sidecar/`agentapi` path (design Slice 3) is deferred: plugin sidecars do not run under `agy` 1.5.13, and `agentapi` authenticates only with the per-session `ANTIGRAVITY_CSRF_TOKEN`/`LS_ADDRESS` environment that `agy` gives `run_command` children. Vecnet never reads, stores or forwards those, so hooks plus `vecnet_wait` are the delivery surface.
-- **Subagents never receive deliveries** (above); they read the inbox only if the root session's tools are explicitly invoked there.
+- **Subagents never receive deliveries** (above); they read the inbox only if the root session's tools are explicitly invoked there. Two exceptions, seen with `agy` 1.6.4: a subagent that you address directly (`@self:NAME text`) and a `/btw` side question can take a waiting message, which the main conversation then does not show.
+- **`/clear` and `/fork` while a `vecnet_wait` is pending:** the hidden conversation keeps the wait. When a message arrives, it runs a turn there and takes the binding back, and the conversation you see does not show the message. Prompt once in the new conversation and then ask it to call `vecnet_inbox`: messages stay there until they are acked.
+- **Headless runs:** `agy -p` may not end while the agent keeps a `vecnet_wait` running. Do not use the wait there.
 - **Per-worktree install** (above); `vecnet repair` does not manage these files.
 - Launcher-owned sessions ride ACP instead: see [Set up Antigravity (`agy`) through ACP](launcher.md#set-up-antigravity-agy-through-acp) (`vecnet --net PROFILE launcher setup --backend acp --acp-command /abs/path/to/agy --acp-arg=acp --acp-provider agy --acp-mode default …`).

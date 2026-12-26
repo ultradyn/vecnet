@@ -71,7 +71,9 @@ For idle wakeups, have a Claude Code Monitor run the watch command for the same 
 vecnet --net P watch --for-monitor
 ```
 
-A Claude Code Monitor expires after at most 30 minutes, so the agent must re-arm it every time it expires. That is lossless: a restarted watch first replays every delivery after the acked cursor, including ones the hook already showed, so nothing that arrived between monitors is missed; at worst a delivery appears twice (§13.7). The watch has no session id and never changes the hook's session binding (§13.9).
+A Claude Code Monitor expires after at most 30 minutes, so the agent must re-arm it every time it expires. A restarted watch first replays every delivery after the acked cursor, including ones the hook already showed, so it prints what arrived between monitors; a delivery can appear twice (§13.7). The watch has no session id and never changes the hook's session binding (§13.9).
+
+Claude Code limits what a Monitor shows (seen with 2.1.318 to 2.1.357). It cuts each line after 500 characters and adds `...(truncated)`; the end of a long message is then missing, and so is the `blob get` marker of a spilled one. Lines printed within 200 ms arrive as one notification of at most 3,000 characters, and it drops notifications that come faster than about one every two seconds. vecnet counts a line as shown once it has printed it, so the hook does not repeat what was cut or dropped. Nothing is lost on the hub: `vecnet --net P inbox` lists the deliveries that are not acked, with their text, up to 500 events at a time. Read them before you ack.
 
 Use one agent per profile. Sessions sharing a profile share shown-state, so a delivery claimed by one live session will be skipped by the others. A principal-wide hook and a watch narrowed with `--as` use different state files and do not dedupe against each other (§13.9).
 
