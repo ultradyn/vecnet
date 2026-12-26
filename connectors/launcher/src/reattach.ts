@@ -78,7 +78,8 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     const refusal = error instanceof Error ? (error as Error & { [OWNED_LAUNCH_REFUSAL]?: OwnedLaunchRefusal })[OWNED_LAUNCH_REFUSAL] : undefined;
     const current = deps.ledger.job(job.jobId)!;
     const known = current.sessionRef, proof = refusal?.ref;
-    if (!wait && job.backend === 'codex-app-server' && current.state === 'launching' && current.terminal === null &&
+    // Also for a running job: its launch prompt can still be without an answer.
+    if (!wait && job.backend === 'codex-app-server' && current.terminal === null &&
         refusal && ['effective_policy','no_rollout'].includes(refusal.reason) && known && proof &&
         known.backend === backend.id && proof.backend === known.backend && proof.host === known.host && proof.id === known.id &&
         Object.keys(known.extra ?? {}).length === Object.keys(proof.extra ?? {}).length &&

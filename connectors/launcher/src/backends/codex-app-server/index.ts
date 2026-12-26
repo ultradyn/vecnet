@@ -17,6 +17,11 @@ type Obj = Record<string, any>;
 const obj = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
 class EffectivePolicyRefusal extends Error {}
+/** Codex has no record of a thread whose launch prompt got no answer, so it never took the prompt. */
+class PromptNeverTaken extends Error {}
+const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
+/** After this time, and with its connection gone, a thread/start that Codex does not list has started nothing. */
+const START_LOST_MS = 60_000;
 // The hub takes attachments up to 25 MiB, and redaction can add to a text.
 const textLimit = 24 * 1024 * 1024, keptText = 8 * 1024 * 1024;
 /** A result as it waits to be handed on: in UTF-8, because one character outside
@@ -33,6 +38,7 @@ function attachable(text: string): Buffer {
 interface Owned {
   tag: string; workspace: string; repo: string; branch: string; preset: string; mode: PermissionMode;
   phase?: 'allocated' | 'start-dispatched' | 'identified' | 'settled';
+  startAt?: number;
   threadSource?: string;
   id?: string; settled?: boolean; initialSent?: boolean; initialSending?: boolean; prompt?: string;
   model?: string; provider?: string; effort?: string;
@@ -67,7 +73,7 @@ export default definePlugin<CodexConfig>({
     const home = await realpath(config.codex_home);
     let connection: CodexRpc | undefined, connecting: Promise<CodexRpc> | undefined;
     const handles = new Map<string, NativeSession>();
-    /** Inputs that the current connection carried and that got no usable answer. */
+    /** Inputs, and the tags of launches, that the current connection carried and that got no usable answer. */
     const unanswered = new Set<string>();
     /** Threads that a settle is ending. A launch prompt waits for the outcome:
      * it must not go out behind thread/archive. */
@@ -128,7 +134,10 @@ export default definePlugin<CodexConfig>({
       const page = await turnPage(id, { limit: 5, itemsView: 'notLoaded' });
       return { turns: page.turns.map(t => ({ id: t.id as string, status: t.status })), next: page.next };
     }
-    const activeTurn = async (id: string) => (await recentTurns(id)).turns.find(t => t.status === 'inProgress');
+    const activeTurn = async (id: string) => {
+      try { return (await recentTurns(id)).turns.find(t => t.status === 'inProgress'); }
+      catch (e) { if (!(e instanceof CodexRpcError) || !e.message.startsWith(`thread ${id} is not materialized yet`)) throw e; } // No turn yet.
+    };
     /** What pick keeps of every whole turn, newest first. A turn that cannot be
      * read whole comes as unread: one over the limit, and with slowTries one that
      * ran into the time limit that often. It comes in the summary view, or
@@ -194,15 +203,20 @@ export default definePlugin<CodexConfig>({
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
-      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched.
+      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched, or it started nothing.
       if (!o.threadSource) throw new Error('Codex launch ownership unresolved');
-      let cursor: string | undefined, count = 0;
+      const now = ctx.now().getTime();
+      if (o.startAt === undefined) { o.startAt = now; save(o); } // From an older launcher.
+      // Both hold before the first page is read. On the connection that carried the request, Codex may still get to it.
+      const over = now - o.startAt >= START_LOST_MS && !unanswered.has(o.tag);
+      let cursor: string | undefined, count = 0, listed = false;
       const seen = new Set<string>(), matches: Obj[] = [];
       do {
         const r = await call('thread/list', { cwd: o.workspace, sourceKinds: ['appServer'], limit: 100, ...(cursor ? { cursor } : {}) });
         if (!Array.isArray(r.data) || r.data.some((t: unknown) => !t || typeof t !== 'object' || typeof obj(t).id !== 'string' || typeof obj(t).cwd !== 'string') ||
             (r.nextCursor !== undefined && r.nextCursor !== null && (typeof r.nextCursor !== 'string' || !r.nextCursor))) throw new Error('Codex returned invalid thread listing');
         matches.push(...r.data.filter((t: Obj) => t.cwd === o.workspace));
+        listed ||= r.data.some((t: Obj) => t.threadSource === o.threadSource);
         count += r.data.length;
         if (count > 100000 || seen.size > 1000) throw new Error('Codex thread listing exceeds launcher limit');
         cursor = r.nextCursor ?? undefined;
@@ -211,6 +225,7 @@ export default definePlugin<CodexConfig>({
       } while (cursor);
       // Scan every page before mutating any candidate. Cwd alone is not proof,
       // even for a launcher-created worktree; the persisted nonce is required.
+      if (over && !listed) { o.phase = 'allocated'; save(o); return undefined; }
       if (matches.length !== 1 || matches[0].threadSource !== o.threadSource) throw new Error('Codex launch identity unresolved or ambiguous');
       o.id = matches[0].id; o.phase = 'identified'; save(o);
       await call('thread/name/set', { threadId: o.id, name: o.title ?? o.tag });
@@ -341,7 +356,10 @@ export default definePlugin<CodexConfig>({
             if (turn.doubt) absent = false;
           }
           if (absent && obj((await this.refresh()).status).type === 'idle' && (await recentTurns(this.ref.id)).turns[0]?.id === newest) return;
-        } catch (e) { if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); /* Throws when Codex cannot be reached. */ }
+        } catch (e) {
+          if (!this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken();
+          if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); // Throws when Codex cannot be reached.
+        }
         throw new Error('input_unresolved');
       }
       /** One turn/start or turn/steer. Only a clear refusal allows another. */
@@ -480,6 +498,11 @@ export default definePlugin<CodexConfig>({
         if (from.withoutPrompt) this.initialDone();
         try { if (!this.o.settled) await this.startInitial(); }
         catch (e) {
+          if (e instanceof PromptNeverTaken) {
+            yield { cursor: after ?? { value: '{}' }, event: { type: 'process_exited', at: ctx.now().toISOString(), code: null, resumable: false,
+              reason: 'the launch instructions never reached Codex; launch again if the work is still needed' } };
+            return;
+          }
           if (!(e instanceof Error) || e.message !== 'input_unresolved') throw e;
           throw Object.assign(e, { cursor: JSON.stringify({ withoutPrompt: true }) });
         }
@@ -593,12 +616,13 @@ export default definePlugin<CodexConfig>({
           await git(['init', '-b', spec.branch, workspace], signal);
           await git(['-C', workspace, '-c', 'user.name=vecnet launcher', '-c', 'user.email=launcher@localhost', 'commit', '--allow-empty', '-m', 'Initialize temporary launcher workspace'], signal);
         } else { o.branch = await git(['-C', repo, 'branch', '--show-current']); save(o); }
-        o.phase = 'start-dispatched'; save(o);
+        o.phase = 'start-dispatched'; o.startAt = ctx.now().getTime(); save(o);
         let result: Obj, r: CodexRpc;
-        try { r = await rpc(); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
+        try { r = await rpc(); unanswered.add(o.tag); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
           config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } },
           ephemeral: false, runtimeWorkspaceRoots: [workspace] }, 15000); }
-        catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { o.phase = 'allocated'; save(o); } throw e; }
+        catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(o.tag); o.phase = 'allocated'; save(o); } throw e; }
+        unanswered.delete(o.tag);
         if (typeof obj(result.thread).id !== 'string') throw new Error('Codex returned no thread id');
         o.id = result.thread.id; o.phase = 'identified';
         o.model = typeof result.model === 'string' ? result.model : typeof result.thread.model === 'string' ? result.thread.model : preset.model;
@@ -607,7 +631,10 @@ export default definePlugin<CodexConfig>({
         save(o);
         const h = new NativeSession(o, hooks); handles.set(o.id!, h); h.update(await h.subscribe(r, result));
         await call('thread/name/set', { threadId: o.id, name: spec.title });
-        await h.startInitial(); return h;
+        try { await h.startInitial(); }
+        // Codex may have the prompt: turns() finds out, as after a restart.
+        catch (e) { if (!(e instanceof CodexRpcError && e.ambiguous && o.initialSending)) throw e; }
+        return h;
       },
       async reattach(r, hooks) {
         if (r.backend !== 'codex-app-server' || r.host !== ctx.host) return { found: 'none' };
@@ -619,8 +646,7 @@ export default definePlugin<CodexConfig>({
           // Only a definitive refusal of a proven, still-zero-input launch can
           // authorize failed-launch recovery. Re-read durable flags after RPC.
           const reason = error instanceof EffectivePolicyRefusal ? 'effective_policy' :
-            error instanceof CodexRpcError && !error.ambiguous && error.code === -32600 &&
-            error.message === `no rollout found for thread id ${o.id}` ? 'no_rollout' : undefined;
+            noRollout(error, o.id!) ? 'no_rollout' : undefined;
           if (reason) {
             let proof: Owned | undefined;
             try { proof = cleanupOwner(r); } catch { /* No cleanup authority. */ }
@@ -641,10 +667,7 @@ export default definePlugin<CodexConfig>({
           // to read). Archive that exact recorded id directly. An uncertain input
           // dispatch instead requires history and interruption before archiving.
           if (o.initialSent || o.initialSending) {
-            const active = await activeTurn(o.id).catch(e => {
-              if (e instanceof CodexRpcError && e.message.startsWith(`thread ${o.id} is not materialized yet`)) return; // No turn yet.
-              throw e;
-            });
+            const active = await activeTurn(o.id);
             if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
           }
           await call('thread/archive', { threadId: o.id });
