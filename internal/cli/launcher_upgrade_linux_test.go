@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -571,6 +572,68 @@ func TestLauncherRepairKeepsANewLauncherThatCameUpByItself(t *testing.T) {
 	}
 	if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
 		t.Fatal("restarted a launcher that already runs the new version")
+	}
+}
+
+// A launcher that was stopped when its upgrade began may be started before the
+// upgrade is done, after a crash of the repair or by hand. That holds no version out.
+func TestLauncherRepairTakesOverThatTheLauncherWasStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runs     bool // the process already has the files of the pending version
+		sessions int
+		later    bool
+		restarts int
+	}{
+		{"runs the pending version", true, 2, false, 0},
+		{"runs the version before it", false, 0, false, 1},
+		{"runs the pending version, and a later one comes", true, 0, true, 1},
+		{"a session, and a later one comes", true, 1, true, 0},
+		{"a session of the version before it", false, 1, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, false)
+			launcherTestOnRestart(t, state, "fail-reload", "")
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+				t.Fatal("a failed service manager counted as done")
+			}
+			if err := os.Remove(filepath.Join(state, "fail-reload")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "active"), []byte("active"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			launcherTestSessions(t, f, tc.sessions)
+			if tc.runs {
+				pid := launcherTestProcess(t, f)
+				if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(pid)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = pid, procStart(pid) })
+			}
+			if tc.later {
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+			}
+			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; n != tc.restarts {
+				t.Fatalf("%d restarts, %v", n, err)
+			}
+			if tc.sessions > 0 && (tc.later || !tc.runs) {
+				var deferred *launcherDeferredError
+				if !errors.As(err, &deferred) || deferred.sessions != tc.sessions {
+					t.Fatalf("not deferred: %v", err)
+				}
+				return
+			}
+			if err != nil || done.Version != localVersion {
+				t.Fatalf("kept out: %+v %v", done, err)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
 	}
 }
 
