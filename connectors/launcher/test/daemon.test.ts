@@ -362,6 +362,19 @@ test('a backend check that never ends gets another one, and does not stop the ch
   await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'ready after the second check');
 });
 
+test('a requester that was removed is retired although the refresh for its directory event failed; a stop ends the wait for the second request', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), failures = () => h.log.entries.filter(e => e.msg === 'directory refresh failed').length;
+  h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' })]);
+  h.hub.failNext('/v1/peers', 503); await h.push('directory_updated', {}); await until(() => failures() > 0, 'the failed refresh');
+  h.clock.advance(5000);
+  await until(() => h.replies(thread).some(r => /^The requester was retired/.test(r.content.text)), 'the note of the retirement');
+  assert.equal(h.backend.sessions().find(s => s.spec.jobId === jobId)!.interrupts, 1);
+  h.hub.failNext('/v1/peers', 503); const before = failures();
+  await h.push('directory_updated', {}); await until(() => failures() > before, 'another failed refresh');
+  const calls = h.peersCalls(); await h.daemon.stop();
+  h.clock.advance(5000); await settle(); assert.equal(h.peersCalls(), calls);
+});
+
 test('a fatal event stream end stops the daemon: stopped settles, exit code 1, offline presence', async t => {
   const h = await harness(t);
   await h.daemon.stop();

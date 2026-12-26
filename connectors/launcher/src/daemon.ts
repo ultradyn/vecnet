@@ -268,7 +268,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     first = new Map(checks);
 
     // 4. Directory, outbox, reports, parent bridge.
-    const dir = createDirectory({ hub, log });
+    const dir = createDirectory({ hub, log, clock });
     let directoryLoaded = false;
     try { await dir.refresh(); directoryLoaded = true; } catch { log.warn('directory unavailable at startup; refreshing on demand'); }
     const outbox = createOutbox({ ledger, hub, clock, log });
