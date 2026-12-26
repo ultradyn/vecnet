@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,6 +150,10 @@ admin (operator credential):
   principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
        default scopes for peers it creates later; replaces both lists, as peer scope does
   principal list
+  principal rotate <prn> [--confirm-revoke]
+       prints a new secret, once; the old one, its open streams and the event subscriptions
+       made with it end at once. OAuth logins and secrets that its peers hold themselves stay.
+       The operator's own principal holds the secret in use here and asks for --confirm-revoke
   peer add --kind K --name N [--principal PRN]
   peer invite [--name N [--open-name]] [--kind K] [--principal PRN] [--ttl 24h] [--profile P] [--copy]
        adds the peer and prints a short block to paste to the agent (token valid --ttl,
@@ -2307,12 +2312,13 @@ func (a *app) emitObject(out map[string]any, keys ...string) error {
 }
 
 func (a *app) cmdPrincipal(args []string) error {
-	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list"
+	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list | principal rotate <prn> [--confirm-revoke]"
 	specs := map[string]map[string]flagKind{
 		"add":    {"name": strFlag},
 		"limits": {"max-peers": strFlag, "creates-per-hour": strFlag, "kinds": strFlag},
 		"scope":  {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
 		"list":   {},
+		"rotate": {"confirm-revoke": boolFlag},
 	}
 	// Parse the complete slice so flag values cannot be mistaken for a
 	// subcommand, and flags may appear before or after any positional.
@@ -2406,8 +2412,45 @@ func (a *app) cmdPrincipal(args []string) error {
 				p.PrincipalID, displayText(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
 		}
 		return nil
+	case "rotate":
+		if len(o.pos) != 1 {
+			return usageErr(usage)
+		}
+		return a.principalRotate(o.pos[0], o.has("confirm-revoke"))
 	}
 	return usageErr(usage)
+}
+
+// principalRotate prints id's new secret. The operator's own principal holds the
+// credential that this command runs with, and the hub gives out no other: whoever
+// loses that answer is locked out, so its rotation needs confirm.
+func (a *app) principalRotate(id string, confirm bool) error {
+	var body struct {
+		Peers []opapi.PeerRow `json:"peers"`
+	}
+	if err := a.call(http.MethodGet, "/v1/admin/peers", nil, &body); err != nil {
+		return err
+	}
+	own := slices.ContainsFunc(body.Peers, func(p opapi.PeerRow) bool { return p.Peer.Kind == "operator" && p.PrincipalID == id })
+	if own && !confirm {
+		return usageErr(id + " is the operator's own principal, and its secret is the one in use here; nothing was changed. " +
+			"The new secret is shown once, and without it nobody can administer the hub. Re-run with --confirm-revoke, and save what it prints")
+	}
+	var out map[string]any
+	if err := a.call(http.MethodPost, "/v1/admin/principals/"+pathEscape(id)+"/rotate", nil, &out); err != nil {
+		return err
+	}
+	if err := a.emitObject(out, "secret"); err != nil {
+		return err
+	}
+	if own {
+		where := "the config"
+		if path, name, _, err := a.profileSelection(); err == nil {
+			where = "profile " + name + " in " + path
+		}
+		fmt.Fprintf(a.stderr, "the operator secret from before no longer works; save the new one in %s, and use it wherever else the old one was, such as the web UI\n", where)
+	}
+	return nil
 }
 
 func (a *app) principalRows() ([]opapi.PrincipalRow, error) {
