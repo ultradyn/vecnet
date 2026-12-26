@@ -43,8 +43,8 @@ require('node:child_process').spawn(process.execPath, ['-e', ${program(dir, `fs.
 for (const caller of ['report', 'exec', 'guard']) {
   test(`a process ends after it cancelled commands 0 to 200 ms after their start: ${caller}`, { timeout: 30_000 }, async t => {
     const dir = directory(t), pids = join(dir, 'pids'); mkdirSync(pids);
-    // The program starts late, as behind a slow shim.
-    const bin = nodeCommand(join(dir, 'command'), `require('node:child_process').spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 50)'], { windowsHide: true });
+    // The program starts late, as behind a slow shim. What delays it shares the output, so that it counts as held when it is missed.
+    const bin = nodeCommand(join(dir, 'command'), `require('node:child_process').spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 50)'], { windowsHide: true, stdio: 'inherit' });
 require('node:child_process').spawn(process.execPath, ['-e', ${program(dir, `fs.writeFileSync(${JSON.stringify(pids)} + '/' + process.pid, '');`)}], { windowsHide: true, stdio: 'inherit' });`);
     const held = await endsAfter(t, caller, bin, dir, '10', '0', '5', '20', '50', '100', '200'), started = readdirSync(pids).map(Number);
     // taskkill can miss a program that is just being started. Until it runs it is not among the started ones, but it holds the
