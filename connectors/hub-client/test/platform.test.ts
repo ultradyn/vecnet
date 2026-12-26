@@ -84,7 +84,7 @@ test('the entries of a Windows PATH may be quoted, whole or at one end, and hold
     ['C:\\a;D:\\b c\\', ['C:\\a', 'D:\\b c\\']], [';;C:\\a;;', ['C:\\a']], ['', []],
     ['"C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ["'C:\\b c';D:\\d", ['C:\\b c', 'D:\\d']],
     ['C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ['"C:\\b c;D:\\d', ['C:\\b c', 'D:\\d']],
-    ['"C:\\semi;colon";D:\\d', ['C:\\semi;colon', 'D:\\d']], ["C:\\it's;D:\\d", ["C:\\it's", 'D:\\d']], ['"";D:\\d', ['D:\\d']],
+    ['"C:\\semi;colon";D:\\d', ['C:\\semi;colon', 'D:\\d']], ["'C:\\semi;colon';D:\\d", ['C:\\semi;colon', 'D:\\d']], ["C:\\it's;D:\\d", ["C:\\it's", 'D:\\d']], ['"";D:\\d', ['D:\\d']],
   ] as const) assert.deepEqual(windowsPathEntries(path), entries, path);
 });
 test('on Windows a program is found through a quoted entry of PATH, and through one with a stray quote', t => {
