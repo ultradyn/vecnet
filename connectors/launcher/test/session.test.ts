@@ -329,9 +329,9 @@ test('a text gives its place to the next one when it is uploaded, and one of 1 M
   assert.equal(s.deps.uploads.enter().open, true);
 });
 /** A long text waits, and the backend runs the turn `next` already. */
-async function nextTurnRuns(t: TestContext, turnId: string | undefined = 'next') {
-  const s = await waitingUpload(t, { kind: 'turn_running' }); await s.emit(s.event('long'));
-  s.handle.state = () => ({ kind: 'turn_running', turnId, since: '' }) as SessionState;
+async function nextTurnRuns(t: TestContext, kind: 'turn_running' | 'idle' = 'turn_running') {
+  const s = await waitingUpload(t, { kind }); await s.emit(s.event('long'));
+  s.handle.state = () => ({ kind: 'turn_running', turnId: 'next', since: '' });
   return { ...s, sent: () => s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), consumed: () => s.turns().map(r => r.metadata!['launch.consumed']) };
 }
 test('a wake message that comes while a long text waits steers the turn that already runs, and is credited to that turn', async t => {
@@ -409,6 +409,16 @@ for (const name of ['fails', 'gets no answer'] as const) {
     s.others[0].leave(); for (let n = 0; n < 12; n++) { s.clock.advance(1000); await tick(); }
     assert.ok(tries > 3); assert.equal(s.sends.length, 0); assert.deepEqual(s.statuses(), []);
     s.handle.interrupt = real; s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0); assert.equal(s.turns().length, 1);
+  });
+}
+for (const [when, place] of [['while the long text still waits', false], ['once the long text is out', true]] as const) {
+  test(`a steer that is sent again ${when} does not start a turn with the queued messages beside the turn that runs`, async t => {
+    const s = await nextTurnRuns(t, 'idle'), later = s.message('later', 'wake_idle'), d = s.message('wrong directory'), send = s.handle.send.bind(s.handle);
+    await s.lane.handleMessage(later); s.handle.send = async (...args) => { await send(...args); throw new Error('answer lost'); };
+    await assert.rejects(s.lane.handleMessage(d)); s.handle.send = send; if (place) { s.others[0].leave(); await tick(); }
+    s.clock.advance(1000); await tick(); assert.deepEqual(s.sent(), [['steer', [d.delivery_id]], ['steer', [d.delivery_id]]]);
+    if (!place) { s.others[0].leave(); await tick(); }
+    await s.emit(finished('next')); assert.deepEqual(s.consumed(), [[], [d.message.message_id]]); assert.deepEqual(s.sent().slice(2), [['start', [later.delivery_id]]]);
   });
 }
 test('a cancel sends none of the input behind a long text whose turn the ledger does not take at first', async t => {

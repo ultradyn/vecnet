@@ -744,10 +744,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const ready = handle && !recovering && !held && !promptOpen && !uncertain(), behind = upload && handle?.state().kind;
-        // Behind a waiting text the stored kind is still that of its turn.
-        const kind = !ready || behind && !['turn_running', 'waiting_approval'].includes(behind) ? 'launching' : behind ?? job().sessionKind ?? 'starting';
-        const planned = planInput(m.priority, kind, deps.caps);
+        const ready = handle && !recovering && !held && !promptOpen && !uncertain();
+        // While a long text waits, the stored kind is still that of its turn.
+        const planned = planInput(m.priority, ready ? (upload ? handle!.state().kind : job().sessionKind) ?? 'starting' : 'launching', deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn
         // input here until the running turn ends, so later holds can still be
         // prepended. Persisted native batches from older lanes remain replayable.
