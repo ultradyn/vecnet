@@ -871,6 +871,34 @@ test('a send whose command never starts is tried less and less often, until the 
   assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'the claim has ended'); await seconds(f, 120); assert.equal(tries, last);
 });
 
+/** An adapter over the messages of `events`. Its sends start only while `starts` says so for the message's number. */
+function shortage(t: TestContext, deps: Partial<ClaudeDeliveryAdapterDeps> = {}) {
+  const s = { starts: (_n: number) => true, tries: [] as { at: number; n: number }[], sent: [] as number[], events: [] as ReturnType<typeof deliveryEvent>[], reading: () => {} };
+  const f = fixture(t, {
+    transport: async frame => {
+      const n = Number(frame.messageId.slice(4)); s.tries.push({ at: f.clock.now(), n });
+      if (!s.starts(n)) return { notStarted: true, reason: 'EMFILE' };
+      s.sent.push(n); return 0;
+    },
+    fetchCandidates: async (_c, cursor) => {
+      s.reading(); if (cursor === 'head') return { events: [], nextCursor: 'e1.0' };
+      return { events: s.events.slice(Number(cursor!.slice(3))) };
+    }, ...deps });
+  const wake = async () => { s.events.push(deliveryEvent('e1.' + (s.events.length + 1), s.events.length + 1)); f.pool.recording.notify('exclusive:claude:' + KEY, { priority: 'wake' }); await settle(); };
+  return { f, s, wake };
+}
+
+test('a send that works ends a shortage: the next one is told of again and begins with short delays', async t => {
+  const { f, s, wake } = shortage(t), told = () => f.log.entries.filter(e => e.level === 'warn').map(e => e.msg);
+  f.adapter.start(); await settle();
+  s.starts = () => false; await wake(); await seconds(f, 40); assert.deepEqual(told(), ['claude_delivery_start_failing']);
+  s.starts = () => true; await seconds(f, 30); assert.deepEqual(s.sent, [1]);
+  assert.deepEqual(told(), ['claude_delivery_start_failing', 'claude_delivery_start_recovered']);
+  s.starts = () => false; s.tries.length = 0; await wake(); const from = s.tries[0].at; await seconds(f, 16);
+  assert.deepEqual(s.tries.map(x => Math.round((x.at - from) / 1000)), [0, 1, 3, 7, 15]);
+  assert.deepEqual(told().slice(2), ['claude_delivery_start_failing']);
+});
+
 // Phase 2 task 5: the host's scoped children run against the binding's own
 // config, and a scope's first admission (no progress record, a new
 // generation, or an empty cursor) baselines at the hub head and promotes
