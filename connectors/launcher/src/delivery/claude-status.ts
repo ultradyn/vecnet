@@ -16,8 +16,10 @@ export type ClaudeBindingState = 'registered' | 'unsupported' | 'opted_out' | 'b
  * per-profile canary opt-in (Phase 2 task 3) — the sole durable gate on a
  * native write. Booleans only; a snapshot row without `canary` (a master-era
  * CLI) is still valid and reads as `false`, so native delivery stays
- * fail-closed while passive status keeps publishing. */
-export interface ClaudeSnapshotAdmission { live: boolean; policy: boolean; version_qualified: boolean; canary: boolean; witness?: boolean }
+ * fail-closed while passive status keeps publishing. `unread` is one word for
+ * what the CLI could not read, present only when nothing that it did read
+ * refuses the binding. An older CLI never sends it. */
+export interface ClaudeSnapshotAdmission { live: boolean; policy: boolean; version_qualified: boolean; canary: boolean; witness?: boolean; unread?: string }
 /** The coordinates the shared host needs to open its own scoped CLI children
  * for this recipient: the profile name, the binding's own absolute config
  * path (Phase 2 task 5: every child runs with `VECNET_CONFIG` set to it,

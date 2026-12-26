@@ -9,9 +9,6 @@ func validateClaudeRoot(root claudeRoot) error { return errClaudeUnsupported }
 
 func claudeRootAncestry(root claudeRoot) error { return errClaudeUnsupported }
 
-// claudeSessionRecordValid has no session registry evidence to check here.
-func claudeSessionRecordValid(root claudeRoot) error { return errClaudeUnsupported }
-
 // claudeProcessFenced fails closed: without qualified platform evidence no
 // transition that requires fencing may proceed.
 func claudeProcessFenced(b claudeBinding) bool { return false }
@@ -23,11 +20,14 @@ func claudePIDNamespace() string { return "" }
 // builder returns the same typed unsupported refusal as validateClaudeRoot.
 func claudeBootID() string { return "" }
 
+func claudeBootEvidence() (string, error) { return "", errClaudeUnsupported }
+
 // Without qualified platform evidence no heartbeat can name a live writer
 // and no singleton probe can confirm the shared host, so status fails closed.
-func claudeHostLive(pid int, start string) bool { return false }
+func claudeProcessIs(pid int, start string) error { return errClaudeUnsupported }
 
-func claudeSingletonHeld(lock string) bool { return false }
+func claudeSingletonHeld(lock string) (held, known bool) { return false, true }
 
-// Without platform process evidence, no stored uid can be confirmed.
-func claudeProcUser(pid, uid int) error { return errClaudeUnsupported }
+// Without platform process evidence no root is proven, which is a refusal and
+// not something that could not be read for a moment.
+func claudeRootLive(root claudeRoot) error { return errClaudeUnsupported }
