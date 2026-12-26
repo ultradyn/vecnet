@@ -745,7 +745,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 						continue
 					}
 					if e == errLauncherKept {
-						keep(art, art.Version)
+						keep(art, done.Version)
 					}
 					completed[art.Path] = localArtifactRepair{Before: art, After: done}
 					continue

@@ -338,7 +338,7 @@ func launcherDesired(old launcherManaged) (launcherRepairTarget, error) {
 		target.Meta.Assets[name] = launcherHash(raw)
 	}
 	snapshot := filepath.Join(old.DataPath, "snapshots", digest)
-	target.Meta.Runtime = launcherInstall{Node: old.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(old.DataPath, "bin", target.Meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+	target.Meta.Runtime = launcherRuntime(target.Meta, snapshot)
 	target.Manifest = launcherManagedJSON(target.Meta.Runtime)
 	target.Meta.ManifestSHA256 = launcherHash(target.Manifest)
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], target.Meta.Runtime, old.ConfigPath, old.VecnetConfig, old.Home, old.Path)
@@ -565,11 +565,42 @@ func launcherPublishCAS(root *launcherRoot, name string, old, new []byte) error 
 	return launcherDurableWriteIf(root, name, new, 0o600, platform.Unchanged(filepath.Join(root.Name(), name), old, true, changed))
 }
 
+// launcherRepairedFrom reports that current is what a repair made of the recorded
+// generation. vecnet 0.2.8 repaired the launcher but did not record that while
+// something else in the project could not be repaired.
+func launcherRepairedFrom(recorded, current []byte) bool {
+	var before, after launcherManaged
+	if launcherDecode(recorded, &before) != nil || launcherDecode(current, &after) != nil {
+		return false
+	}
+	snapshot := filepath.Join(after.DataPath, "snapshots", filepath.Base(after.Runtime.Snapshot))
+	if after.Runtime != launcherRuntime(after, snapshot) {
+		return false
+	}
+	after.Version, after.BinarySHA256, after.Assets, after.Runtime = before.Version, before.BinarySHA256, before.Assets, before.Runtime
+	after.ManifestSHA256, after.UnitSHA256 = before.ManifestSHA256, before.UnitSHA256
+	return reflect.DeepEqual(before, after)
+}
+
+// launcherRuntime is where a repair puts the software that meta describes.
+func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
+	return launcherInstall{Node: meta.Node, Entry: filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), VecnetBin: filepath.Join(meta.DataPath, "bin", meta.BinarySHA256, platform.Exe("vecnet")), Source: "embedded", Snapshot: snapshot}
+}
+
+func launcherInstallCommand(profile string) string {
+	quoted, ok := shellQuote(profile)
+	if !ok {
+		quoted = "PROFILE"
+	}
+	return "vecnet --net " + quoted + " launcher install --write"
+}
+
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
 
 // repairLauncherArtifactFor never writes the registry. MAIN owns the per-project
 // registry CAS and only receives a refreshed artifact after verification.
-// An automatic call returns errLauncherKept for the launcher of another build.
+// An automatic call returns errLauncherKept, and the row of the launcher that is
+// there, for the launcher of another build.
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
@@ -659,6 +690,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if e != nil || launcherHash(baseline) != artifact.Hash {
 				return done, errors.New("managed metadata hash changed; no exact generation receipt")
 			}
+			// Without this the launcher of such a project could never be upgraded.
+			// Everything on disk is checked against what is found here.
+			if launcherRepairedFrom(baseline, current) {
+				baseline = current
+			}
 		}
 	}
 	var meta launcherManaged
@@ -670,6 +706,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	}
 	if automatic {
 		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && localOtherBinary(meta.BinarySHA256) {
+			done.Hash, done.Version = launcherHash(baseline), meta.Version
 			return done, errLauncherKept
 		}
 	}
@@ -717,7 +754,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, errors.New("managed metadata differs from verified target")
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart it)", launcherInstallCommand(meta.Profile))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))

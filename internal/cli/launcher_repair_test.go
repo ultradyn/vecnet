@@ -258,6 +258,178 @@ func TestLauncherManagedRepairRefusesDrift(t *testing.T) {
 	}
 }
 
+// launcherUnrecordedRepair leaves what vecnet 0.2.8 left when its repair moved
+// the launcher but could not finish the project: a newer generation on disk, its
+// receipt, and an inventory row that still has the generation before it.
+func launcherUnrecordedRepair(t *testing.T, active bool) (launcherFixture, *app, string, localArtifact, string) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.7")
+	f, a, project, art, state := launcherRepairFixture(t, active)
+	localVersion = "0.2.8"
+	if _, err := a.repairLauncherArtifact(project, art); err != nil {
+		t.Fatal(err)
+	}
+	if art.Hash == launcherHash(launcherTestRead(t, art.Path)) {
+		t.Fatal("the fixture did not move the launcher")
+	}
+	localVersion = "0.3.0"
+	if err := os.WriteFile(filepath.Join(state, "commands"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f, a, project, art, state
+}
+
+// A launcher that nothing can upgrade stays on the release whose bugs the
+// upgrade is for.
+func TestLauncherRepairUpgradesAGenerationMissingFromTheInventory(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		t.Run(fmt.Sprintf("background=%t", background), func(t *testing.T) {
+			active := background
+			_, a, project, art, state := launcherUnrecordedRepair(t, active)
+			between := launcherTestRead(t, art.Path)
+			done, err := a.repairLauncherArtifactFor(project, art, background)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := launcherTestRead(t, art.Path)
+			var meta launcherManaged
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				t.Fatal(err)
+			}
+			if meta.Version != "0.3.0" || done.Version != "0.3.0" || done.Hash != launcherHash(raw) {
+				t.Fatalf("not upgraded: %s, %+v", meta.Version, done)
+			}
+			if strings.Contains(string(launcherTestRead(t, filepath.Join(state, "commands"))), "--user restart ") != active {
+				t.Fatal("the upgrade did not keep the service as it was")
+			}
+			history := filepath.Join(filepath.Dir(art.Path), "repair-history")
+			if !bytes.Equal(between, launcherTestRead(t, filepath.Join(history, launcherHash(between)+".json"))) {
+				t.Fatal("no receipt of the replaced generation")
+			}
+		})
+	}
+}
+
+// Only what a repair itself replaces may differ from the recorded generation.
+func TestLauncherRepairRefusesAnUnrecordedChange(t *testing.T) {
+	f, a, project, art, state := launcherUnrecordedRepair(t, true)
+	repaired := launcherTestRead(t, art.Path)
+	for name, change := range map[string]func(*launcherManaged){
+		"node":          func(m *launcherManaged) { m.Node = "/usr/bin/other"; m.Runtime.Node = m.Node },
+		"path":          func(m *launcherManaged) { m.Path += ":/opt/bin" },
+		"config":        func(m *launcherManaged) { m.ConfigSHA256 = strings.Repeat("a", 64) },
+		"projects":      func(m *launcherManaged) { m.ProjectRoots = append(m.ProjectRoots, "/zzz") },
+		"source choice": func(m *launcherManaged) { m.SourceDefault = false },
+		"cli choice":    func(m *launcherManaged) { m.PublicBinDefault = !m.PublicBinDefault },
+		"public cli":    func(m *launcherManaged) { m.PublicBin = "/usr/bin/other" },
+		"source":        func(m *launcherManaged) { m.Source = "/other" },
+		"own runtime":   func(m *launcherManaged) { m.Runtime.Source = "/other" },
+		"public binary": func(m *launcherManaged) { m.Runtime.VecnetBin = m.PublicBin },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var meta launcherManaged
+			if err := json.Unmarshal(repaired, &meta); err != nil {
+				t.Fatal(err)
+			}
+			change(&meta)
+			raw := launcherManagedJSON(meta)
+			if err := os.WriteFile(art.Path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			unit, manifest := launcherTestRead(t, f.paths.Unit), launcherTestRead(t, f.paths.Manifest)
+			_, err := a.repairLauncherArtifact(project, art)
+			if err == nil || !strings.Contains(err.Error(), "managed metadata differs from verified target") {
+				t.Fatalf("accepted a change that no repair makes: %v", err)
+			}
+			if !strings.Contains(err.Error(), "launcher install --write") {
+				t.Fatalf("no way out named: %v", err)
+			}
+			if !bytes.Equal(raw, launcherTestRead(t, art.Path)) || !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) || !bytes.Equal(manifest, launcherTestRead(t, f.paths.Manifest)) {
+				t.Fatal("the refusal changed a file")
+			}
+			if len(launcherTestRead(t, filepath.Join(state, "commands"))) != 0 {
+				t.Fatal("the refusal asked the service manager")
+			}
+		})
+	}
+}
+
+// What is on disk is still checked against the generation that is found there.
+func TestLauncherRepairChecksAnUnrecordedGeneration(t *testing.T) {
+	f, a, project, art, state := launcherUnrecordedRepair(t, true)
+	raw := launcherTestRead(t, art.Path)
+	var meta launcherManaged
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"unit", "manifest", "config", "snapshot", "binary", "dropins"} {
+		t.Run(kind, func(t *testing.T) {
+			path := map[string]string{"unit": f.paths.Unit, "manifest": f.paths.Manifest, "config": f.paths.Config, "snapshot": meta.Runtime.Entry, "binary": meta.Runtime.VecnetBin, "dropins": filepath.Join(state, "dropins")}[kind]
+			before := launcherTestRead(t, path)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := func(raw []byte) {
+				t.Helper()
+				if err := errors.Join(os.Chmod(path, 0o700), os.WriteFile(path, raw, 0o700), os.Chmod(path, info.Mode())); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write([]byte("changed by hand\n"))
+			defer write(before)
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("replaced a customized launcher")
+			}
+			if !bytes.Equal(raw, launcherTestRead(t, art.Path)) || string(launcherTestRead(t, path)) != "changed by hand\n" {
+				t.Fatal("the refusal changed a file")
+			}
+		})
+	}
+}
+
+// An older copy of vecnet must not take the launcher back by the same way.
+func TestLauncherAutomaticRepairKeepsANewerUnrecordedGeneration(t *testing.T) {
+	_, a, project, art, _ := launcherUnrecordedRepair(t, true)
+	raw := launcherTestRead(t, art.Path)
+	localVersion = "0.2.7"
+	kept, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != errLauncherKept {
+		t.Fatalf("automatic repair by an older release: %v", err)
+	}
+	if kept.Version != "0.2.8" || kept.Hash != launcherHash(raw) {
+		t.Fatalf("the record names another launcher: %+v", kept)
+	}
+	if !bytes.Equal(raw, launcherTestRead(t, art.Path)) {
+		t.Fatal("an older release replaced the launcher")
+	}
+}
+
+// A crash of 0.2.8 or of this repair in the middle is finished by the next one.
+func TestLauncherRepairResumesFromAnUnrecordedGeneration(t *testing.T) {
+	for _, failure := range []string{"fail-reload", "fail-restart"} {
+		t.Run(failure, func(t *testing.T) {
+			_, a, project, art, state := launcherUnrecordedRepair(t, true)
+			if err := os.WriteFile(filepath.Join(state, failure), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("a failed service manager counted as done")
+			}
+			if err := os.Remove(filepath.Join(state, failure)); err != nil {
+				t.Fatal(err)
+			}
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done.Version != "0.3.0" || done.Hash != launcherHash(launcherTestRead(t, art.Path)) || string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
+				t.Fatalf("not finished: %+v", done)
+			}
+		})
+	}
+}
+
 func TestLauncherManagedRepairResume(t *testing.T) {
 	for _, failure := range []string{"fail-reload", "fail-restart"} {
 		t.Run(failure, func(t *testing.T) {
