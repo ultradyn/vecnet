@@ -229,7 +229,22 @@ func TestClaudeSnapshotRefusalWinsOverUnread(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		},
+		"session row too large": func(f *claudeUnreadFixture) {
+			if err := os.WriteFile(f.session, []byte(strings.Repeat(" ", 64<<10+1)), 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"sessions is a file": func(f *claudeUnreadFixture) {
+			f.move(f.sessions)
+			if err := os.WriteFile(f.sessions, nil, 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		},
 		"no socket": func(f *claudeUnreadFixture) { f.socket = f.move(f.socket) },
+		"no socket, claude config root not known": func(f *claudeUnreadFixture) {
+			f.socket = f.move(f.socket)
+			f.closeConfigRoot()
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newClaudeUnreadFixture(t)
@@ -252,6 +267,19 @@ func TestClaudeSnapshotStillWithdrawsWhatWasRead(t *testing.T) {
 		},
 		"config directory gone": func(f *claudeUnreadFixture) {
 			if err := os.RemoveAll(filepath.Dir(f.config)); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"config is a link to nothing": func(f *claudeUnreadFixture) {
+			away := f.move(f.config)
+			if err := os.Symlink(away+".gone", f.config); err != nil {
+				f.t.Fatal(err)
+			}
+		},
+		"config directory is a file": func(f *claudeUnreadFixture) {
+			dir := filepath.Dir(f.config)
+			f.move(dir)
+			if err := os.WriteFile(dir, nil, 0o600); err != nil {
 				f.t.Fatal(err)
 			}
 		},
@@ -567,12 +595,12 @@ func TestClaudeDeliverConnectionNotChecked(t *testing.T) {
 	}
 }
 
-// TestClaudeRootGoneLeavesItsFilesAlone: they may be on a mount that hangs, and
-// one snapshot answers for every binding. Opening the fifo would block for good.
-func TestClaudeRootGoneLeavesItsFilesAlone(t *testing.T) {
+// TestClaudeSnapshotWaitsForNoFile: one snapshot answers for every binding. A
+// session row that is a fifo is refused, not waited for.
+func TestClaudeSnapshotWaitsForNoFile(t *testing.T) {
 	f := newClaudeUnreadFixture(t)
-	f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].PID = 1 << 30 })
-	if err := unix.Mkfifo(filepath.Join(f.sessions, strconv.Itoa(1<<30)+".json"), 0o600); err != nil {
+	f.move(f.session)
+	if err := unix.Mkfifo(f.session, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan claudeUnreadRow, 1)
@@ -580,9 +608,59 @@ func TestClaudeRootGoneLeavesItsFilesAlone(t *testing.T) {
 	select {
 	case r := <-done:
 		if r.State != "blocked" || r.Admission["unread"] != nil {
-			t.Fatalf("a root that is gone: %+v", r)
+			t.Fatalf("the binding is not refused: %+v", r)
 		}
 	case <-time.After(20 * time.Second):
-		t.Fatal("the snapshot opened the session row of a process that is gone")
+		t.Error("the snapshot waits for the session row")
+		if fd, err := unix.Open(f.session, unix.O_WRONLY|unix.O_NONBLOCK, 0); err == nil { // Lets it end.
+			unix.Close(fd)
+		}
+		<-done
+	}
+}
+
+// TestClaudeRootRefusedLeavesItsFilesAlone: what lies below a root that is
+// refused already is not opened. It can be on a mount that hangs.
+func TestClaudeRootRefusedLeavesItsFilesAlone(t *testing.T) {
+	for name, c := range map[string]struct {
+		prepare func(*claudeUnreadFixture)
+		opened  bool
+	}{
+		"the process is gone": {func(f *claudeUnreadFixture) {
+			f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].PID = 1 << 30 })
+			f.move(f.session)
+			f.session = filepath.Join(f.sessions, strconv.Itoa(1<<30)+".json")
+			if err := os.WriteFile(f.session, nil, 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		}, false},
+		"the config root is open to others": {func(f *claudeUnreadFixture) { f.chmod(filepath.Dir(f.sessions), 0o777) }, false},
+		"the config root is a symlink": {func(f *claudeUnreadFixture) {
+			root := filepath.Dir(f.sessions)
+			if err := os.Symlink(f.move(root), root); err != nil {
+				f.t.Fatal(err)
+			}
+		}, false},
+		"nothing is wrong": {func(*claudeUnreadFixture) {}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaudeUnreadFixture(t)
+			c.prepare(f)
+			watch, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+			if err != nil {
+				t.Skip("no inotify:", err)
+			}
+			defer unix.Close(watch)
+			if _, err := unix.InotifyAddWatch(watch, f.session, unix.IN_OPEN); err != nil {
+				t.Fatal(err)
+			}
+			if r := f.row(); r.admitted() != c.opened || r.Admission["unread"] != nil {
+				t.Fatalf("the binding: %+v", r)
+			}
+			n, err := unix.Read(watch, make([]byte, 4096))
+			if opened := n > 0; opened != c.opened {
+				t.Fatalf("the session row was opened: %v, want %v (%v)", opened, c.opened, err)
+			}
+		})
 	}
 }

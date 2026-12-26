@@ -70,15 +70,22 @@ func validateClaudeRoot(root claudeRoot) error {
 	if root.UID != os.Geteuid() {
 		return usageErr("claude root claims another OS user")
 	}
+	// What lies below a root that is refused already is not looked at: it can be
+	// on a mount that hangs, and one snapshot answers for every binding.
+	refused := func(err error) bool { return err != nil && claudeUnreadWhat(err) == "" }
 	live := claudeRootLive(root)
-	if live != nil && claudeUnreadWhat(live) == "" {
-		return live // Its files are not looked at: they can be on a mount that hangs.
+	if refused(live) {
+		return live
+	}
+	config := claudeConfigRootValid(root.ConfigRoot, root.UID)
+	if refused(config) {
+		return config
 	}
 	var socket error
 	if root.SocketPath != "" {
 		socket = claudeSocketValid(root.SocketPath, root.UID)
 	}
-	return claudeVerdict(live, claudeConfigRootValid(root.ConfigRoot, root.UID), claudeSessionRecordValid(root), socket)
+	return claudeVerdict(live, config, claudeSessionRecordValid(root), socket)
 }
 
 // claudeRootLive proves the root's process: this boot, a live pid with the
@@ -177,7 +184,8 @@ func claudeSessionRecordValid(root claudeRoot) error {
 	}
 	defer unix.Close(dir)
 	name := strconv.Itoa(root.PID) + ".json"
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// O_NONBLOCK: a fifo is refused by its type below, not waited for.
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if claudePathGone(err) || errors.Is(err, unix.ELOOP) { // ELOOP: the row is a symlink.
 		return usageErr(missing)
 	} else if err != nil {
