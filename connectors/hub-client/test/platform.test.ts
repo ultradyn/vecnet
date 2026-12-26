@@ -7,7 +7,7 @@ import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -60,7 +60,7 @@ function windowsLookup(t: Parameters<typeof directory>[0], ...names: string[]) {
   for (const name of names) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), ''); }
   t.after(() => { Object.defineProperty(process, 'platform', platform); });
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
-  const env = { PATH: [join(dir, 'first'), join(dir, 'second')].join(delimiter), PATHEXT: '.COM;.EXE;.BAT;.CMD;.JS', SystemRoot: dir };
+  const env = { PATH: [join(dir, 'first'), join(dir, 'second')].join(';'), PATHEXT: '.COM;.EXE;.BAT;.CMD;.JS', SystemRoot: dir };
   return { dir, env, run: (...argv: string[]) => commandInvocation(argv, env, dir), look: (more: object) => commandInvocation(['tool'], { ...env, ...more }, dir).file };
 }
 test('on Windows a bare name finds the npm shim, never the shell script beside it or in an earlier PATH directory', t => {
@@ -72,11 +72,25 @@ test('on Windows a bare name finds the npm shim, never the shell script beside i
 test('on Windows a bare name that PATH does not have starts nothing from the working directory, and fails like a missing program', t => {
   // Windows itself looks for a bare name in the working directory first, and so does cmd.exe.
   const { dir, env, run } = windowsLookup(t, 'first/script', 'script.EXE', 'absent.EXE', 'absent.CMD', 'planted.BAT');
+  env.PATH = `;;${env.PATH};`; // An empty entry does not mean the working directory either.
   for (const name of ['script', 'absent', 'absent.EXE', 'absent.CMD', 'planted', 'planted.BAT', 'nowhere']) {
     const command = run(name, 'x'); assert.ok(isAbsolute(command.file) && command.file.includes(name), command.file); assert.deepEqual(command.args, ['x']);
     const { error } = spawnSync(command.file, command.args, { ...command, cwd: dir, env });
     assert.equal((error as NodeJS.ErrnoException | undefined)?.code, 'ENOENT', name);
   }
+});
+test('the entries of a Windows PATH may be quoted, whole or at one end, and hold a semicolon in quotes', () => {
+  for (const [path, entries] of [
+    ['C:\\a;D:\\b c\\', ['C:\\a', 'D:\\b c\\']], [';;C:\\a;;', ['C:\\a']], ['', []],
+    ['"C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ["'C:\\b c';D:\\d", ['C:\\b c', 'D:\\d']],
+    ['C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ['"C:\\b c;D:\\d', ['C:\\b c', 'D:\\d']],
+    ['"C:\\semi;colon";D:\\d', ['C:\\semi;colon', 'D:\\d']], ["C:\\it's;D:\\d", ["C:\\it's", 'D:\\d']], ['"";D:\\d', ['D:\\d']],
+  ] as const) assert.deepEqual(windowsPathEntries(path), entries, path);
+});
+test('on Windows a program is found through a quoted entry of PATH, and through one with a stray quote', t => {
+  const { dir, look } = windowsLookup(t, 'with space/tool.EXE', 'semi;colon/tool.EXE'), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon');
+  for (const entry of [plain, `"${plain}"`, `'${plain}'`, `${plain}"`, `"${plain}`]) assert.equal(look({ PATH: `${join(dir, 'missing')};${entry}` }), join(plain, 'tool.EXE'), entry);
+  assert.equal(look({ PATH: `"${semi}";${plain}` }), join(semi, 'tool.EXE'));
 });
 test('on Windows an app of the Microsoft Store is found in PATH by its bare name', t => {
   const { dir, run } = windowsLookup(t, 'first/other'), alias = join(dir, 'first', 'app.EXE'), { statSync, lstatSync } = fs;
@@ -105,7 +119,7 @@ test('on Windows a path without an extension means the shim or program with that
 });
 test('a batch file refuses a line break and a too long command in plain words, without the text of the arguments', t => {
   const { run } = windowsLookup(t, 'first/tool.CMD', 'first/native.EXE');
-  for (const [arg, says] of [['secret\nwhoami', /^tool\.CMD is a batch file, which cannot take an argument with a line break\./], ['secret'.repeat(1400), /^the command is too long for the batch file tool\.CMD: cmd\.exe takes 8000 characters, and quoting can make an argument several times longer\./i]] as const) {
+  for (const [arg, says] of [['secret\nwhoami', /^tool\.CMD is a batch file, which cannot take an argument with a line break\./], ['secret'.repeat(1400), /^the command with its quoting is too long for the batch file tool\.CMD\./i]] as const) {
     assert.throws(() => run('tool', arg), (error: Error) => says.test(error.message) && / Use a native \.exe\b/.test(error.message) && !error.message.includes('secret'));
     assert.deepEqual(run('native', arg).args, [arg]);
   }

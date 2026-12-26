@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { lstatSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join, resolve, win32 } from 'node:path';
+import { isAbsolute, join, resolve, win32 } from 'node:path';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export function envValue(env: Environment, name: string, platform = process.platform): string | undefined {
@@ -31,16 +31,21 @@ function isProgram(path: string): boolean {
     catch (error) { return (error as NodeJS.ErrnoException).code === 'EACCES' && lstatSync(path).isSymbolicLink(); }
   } catch { return false; }
 }
+/** The directories in a Windows PATH, as Node and libuv find them: an entry that begins with a quote may hold a semicolon,
+ * and one quote goes from each end. A quote that nothing closes ends with its entry. Without the empty entries, which would
+ * mean the working directory. */
+export function windowsPathEntries(path: string): string[] {
+  return (path.match(/(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
+}
 function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.isAbsolute(command);
   // A child without a PATH of its own gets the one of this process.
-  const paths = explicit ? [''] : (envValue(env, 'PATH') ?? envValue(process.env, 'PATH') ?? '').split(delimiter).map(p => p.replace(/^"(.*)"$/, '$1'));
+  const paths = explicit ? [''] : windowsPathEntries(envValue(env, 'PATH') ?? envValue(process.env, 'PATH') ?? '');
   const listed = (envValue(env, 'PATHEXT') ?? '').split(';').map(e => e.trim()).filter(e => /^\.(exe|com|cmd|bat)$/i.test(e));
   const extensions = listed.length ? listed : ['.COM', '.EXE', '.BAT', '.CMD'];
   // npm puts a shell script with the bare name beside each .cmd, and Windows cannot run it.
   const suffixes = /\.(exe|com|cmd|bat)$/i.test(command) ? [''] : explicit ? [...extensions, ''] : extensions;
   for (const path of paths) for (const suffix of suffixes) {
-    if (!explicit && !path) continue; // Do not implicitly execute a cwd replacement.
     const candidate = resolve(cwd, path, command + suffix);
     if (isProgram(candidate)) return candidate;
   }
@@ -72,7 +77,7 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   const shell = join(systemRoot(env), 'System32', 'cmd.exe');
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
   // cmd's 8191-character limit includes its wrapper.
-  if (line.length > 8000) throw new Error(`The command is too long for the batch file ${name}: cmd.exe takes 8000 characters, and quoting can make an argument several times longer. ${instead}`);
+  if (line.length > 8000) throw new Error(`The command with its quoting is too long for the batch file ${name}. ${instead}`);
   return { file: shell, args: ['/d', '/s', '/v:off', '/c', '"' + line + '"'], windowsVerbatimArguments: true };
 }
 
