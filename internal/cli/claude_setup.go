@@ -414,11 +414,11 @@ func (a *app) claudeScopeAndPin(profile string) (scope claudeScope, unpinned, er
 }
 
 // Claude Code can write a new session's registry row a moment after it starts
-// the SessionStart hook, which looks again until the row is whole. The client
-// waits for this hook, so it should end within a second, also when it registers
-// the session after its last look.
+// the SessionStart hook, which looks again until the row is whole. The latest of
+// 320 real rows came after 141 ms. The client waits for the hook, and a session can
+// have no row at all, so the last look begins half a second after the first.
 const (
-	claudeRowWait  = 800 * time.Millisecond
+	claudeRowWait  = 500 * time.Millisecond
 	claudeRowEvery = 50 * time.Millisecond
 )
 

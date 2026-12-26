@@ -86,7 +86,7 @@ session hook registers the root. `hook install` writes three hooks. The
 silent SessionStart one performs the passive registration when a session
 starts (no hub request, no output). Claude Code can write the session's own
 registry row a moment after it has started the hook, so the hook waits up to
-0.8 seconds for it. A session whose row comes later is not registered until its
+half a second for it. A session whose row comes later is not registered until its
 first prompt. The first verified user prompt can also
 register or renew it before the ordinary legacy delivery path,
 byte-identically. An install made before the SessionStart hook existed
