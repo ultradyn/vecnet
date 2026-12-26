@@ -127,6 +127,9 @@ func TestHookPollTime(t *testing.T) {
 	if !run.more(true, 0) || !newHookReadTime(t.Context()).more(true, time.Hour) {
 		t.Fatal("no time at the start of a run")
 	}
+	if run.more(true, 50*time.Minute) || !run.more(false, 50*time.Minute) {
+		t.Fatal("only a run that holds messages gives up a read that would end too late")
+	}
 	end, _ := ctx.Deadline()
 	if last, save := end.Sub(run.last).Round(time.Minute), end.Sub(run.save).Round(time.Minute); last != 20*time.Minute || save != 12*time.Minute {
 		t.Fatalf("the last read of an hour starts %s and ends %s before the end, want 20 and 12 minutes", last, save)
