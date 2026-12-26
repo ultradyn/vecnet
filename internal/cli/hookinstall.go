@@ -1440,7 +1440,8 @@ var errHooksKept = errors.New("hooks belong to a build that this one may not rep
 
 // An unattended repair carries the inspected preimage through lock acquisition.
 // check, if not nil, runs under the lock and stops the installation with its
-// error: an installer records its hooks before it releases the lock.
+// error: an installer records its hooks before it releases the lock. Without a
+// program to install it runs without the lock, and nothing is written.
 func (a *app) installCodexHooksExpected(path, bin string, o opts, expected string, check func() error) error {
 	target, err := hookTarget(path)
 	if err != nil {

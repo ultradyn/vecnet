@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -495,5 +497,46 @@ func TestWindowsSavedSetupLeavesHooksWithoutAProgram(t *testing.T) {
 		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
 			t.Errorf("rolled back %t: hooks changed: %s %v", rolledBack, after, err)
 		}
+	}
+}
+
+// npx runs a copy that will disappear, so saved setup looks for the installed one.
+func TestWindowsSavedSetupNamesTheInstalledProgram(t *testing.T) {
+	localSetupPlainDirectoryGit(t)
+	root, project := windowsHookProject(t)
+	native := npmVecnet(t, filepath.Join(root, "npm"))
+	previous := localExecutable
+	localExecutable = func() (string, error) { return filepath.Join(root, "temp", platform.Exe("vecnet")), nil }
+	t.Cleanup(func() { localExecutable = previous })
+	f := newBindFixture(t)
+	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.now = time.Now().UTC()
+	f.env["CODEX_THREAD_ID"] = bindT1
+	f.bind("p", bindT1)
+	writeSetupStatus(t, f)
+	a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return f.env[k] }, localRuntime: func(context.Context) error { return nil }}
+	intent := prepareEnrollmentFixture(t, a, "p")
+	commitEnrollmentFixture(t, a, intent, "peer_A")
+	path := filepath.Join(project, ".codex", "hooks.json")
+
+	f.env["PATH"] = filepath.Join(root, "empty")
+	if got := a.reconcileLocalEnrollment(*intent); got.State != "pending" || !strings.Contains(got.Reason, "npm install -g vecnet") {
+		t.Fatalf("without an installed vecnet: %#v", got)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("a refused setup wrote hooks: %v", err)
+	}
+	f.env["PATH"] = filepath.Join(root, "npm")
+	if got := a.reconcileLocalEnrollment(*intent); got.State != "ready" || got.Reason != "" {
+		t.Fatalf("with an installed vecnet: %#v", got)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+		t.Fatalf("hooks call %q, want only %s", got, native)
 	}
 }
