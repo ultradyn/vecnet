@@ -402,7 +402,7 @@
         "TestSendAdvisoryMalformedMetadataNeverFailsSuccessfulSend": 0.01,
         "TestWatchMovingRejectionOmitsHubURL": 0.01,
         "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 18.22,
-        "TestCodexAuthorityRejectsUnverifiableRows": 0.06,
+        "TestCodexAuthorityRejectsUnverifiableRows": 4.08,
         "TestInboxDisplayPreservesUnknownOrForeignState": 0.14,
         "TestLauncherFixtureNodeReadOnlyBorrow": 0.46,
         "TestLauncherManagedRepairRefusesDrift": 0.97,
@@ -1281,7 +1281,7 @@
         "TestInboxLineMarksSpilledPreview": 0.01,
         "TestHookInstallOtherHomeClaudeDirIsOrdinary": 0.01,
         "TestHookInstallSessionStartCarriesInstallFlags": 0.01,
-        "TestMCPRelayAgyAckOfOnePageStillWakes": 1.45,
+        "TestMCPRelayAgyAckOfOnePageStillWakes": 5.87,
         "TestMCPRelayRefusalIsBounded": 0.03,
         "TestCodexBindNewGenerationForSameThread": 0.04,
         "TestDiagFollowSurvivesRestart": 0.01,
@@ -1778,7 +1778,7 @@
         "TestLauncherRepairSaysOnlyWhatItRestarted": 5.87,
         "TestLauncherRepairStartsALauncherAtTheStartLimit": 1.34,
         "TestLauncherRepairTakesOverALauncherThatDoesNotStayUp": 0.89,
-        "TestLauncherRepairTakesOverThatTheLauncherWasStarted": 2.12,
+        "TestLauncherRepairTakesOverThatTheLauncherWasStarted": 7.64,
         "TestLauncherUnaskedRestartIsNamedOnce": 0.01,
         "TestLauncherRepairLeavesAStoppedLauncherStopped": 3.76,
         "TestLauncherRepairLetsGoOfAProjectThatLeftTheLauncher": 4.35,
@@ -1787,7 +1787,7 @@
         "TestLauncherRepairRefusesAnUnrecordedChange": 1.04,
         "TestLauncherRepairReportsALauncherWithoutProjects": 1,
         "TestLauncherRepairResumesFromAnUnrecordedGeneration": 1.62,
-        "TestLauncherRepairSaysForDaysThatItRestartedUnasked": 1.52,
+        "TestLauncherRepairSaysForDaysThatItRestartedUnasked": 5.31,
         "TestLauncherRepairSaysNothingOfARestartWithANumber": 0.97,
         "TestLauncherRepairSaysThatALauncherStaysStopped": 0.61,
         "TestLauncherRepairStartsWhatAnEarlierVersionLeftStopped": 0.48,
@@ -1867,7 +1867,42 @@
         "TestWatchEndsWithoutRecordOfPrintedLine": 0.03,
         "TestWatchGoesOnWithBusyMessageCache": 0.01,
         "TestWatchLateFirstUsePinKeepsMove": 0.01,
-        "TestWatchWaitsForBusyRecordOfPrintedLine": 0.11
+        "TestWatchWaitsForBusyRecordOfPrintedLine": 0.11,
+        "TestClaudeDeliveriesSaysWhatItCannotKnow": 0.08,
+        "TestClaudeHookProblemsNamesBareProgramsOnWindows": 0.02,
+        "TestClaudeSetupSessionStartGivesUp": 0.63,
+        "TestClaudeSetupSessionStartRefusesAtOnce": 0.71,
+        "TestClaudeSetupSessionStartWaitsForItsRow": 0.79,
+        "TestCodexHubBudgetProductValue": 0.01,
+        "TestDocumentedWindowsHooksAreTheInstalledForm": 0.01,
+        "TestHooksAreInstalledForThisSystem": 0.01,
+        "TestHooksKeepTheNameElsewhere": 0.01,
+        "TestInboxAsksTheHubForItsLimit": 1.09,
+        "TestSavedSetupLeavesABareNameElsewhere": 0.06,
+        "TestWindowsBackupOfOneProgramByTwoNames": 0.01,
+        "TestWindowsBackupOfTheUserOutlivesOneProgramByTwoNames": 0.18,
+        "TestWindowsBareHooksDoNotWork": 0.05,
+        "TestWindowsHookRefusalNamesWhatWasTyped": 0.01,
+        "TestWindowsHookRollbackNeedsNoProgram": 0.05,
+        "TestWindowsHooksDropWhatWindowsDrops": 0.08,
+        "TestWindowsHooksNameAnAbsoluteProgram": 0.01,
+        "TestWindowsHooksNameOnlyAnExe": 0.09,
+        "TestWindowsHooksOfNoExeDoNotWork": 0.01,
+        "TestWindowsHooksSayWhatPathLedTo": 0.12,
+        "TestWindowsHooksSkipProgramsOfTheProject": 1.6,
+        "TestWindowsHooksTakeProgramsBelowTheRootOfADrive": 0.02,
+        "TestWindowsHooksWarnOfAProgramInAWorktree": 0.01,
+        "TestWindowsMCPServerIsAnAbsoluteProgram": 0.04,
+        "TestWindowsPathEntries": 0.01,
+        "TestWindowsPiExtensionNamesAnAbsoluteProgram": 0.01,
+        "TestWindowsRepairNamesAnAbsoluteProgram": 0.02,
+        "TestWindowsRepairSkipsALinkToAWorktree": 0.01,
+        "TestWindowsRepairSkipsAProgramInAWorktree": 0.04,
+        "TestWindowsRepairSkipsProgramsOfEveryProject": 0.08,
+        "TestWindowsSavedSetupLeavesHooksWithoutAProgram": 0.05,
+        "TestWindowsSavedSetupNamesTheInstalledProgram": 0.29,
+        "TestWindowsSettingsKeepOtherPrograms": 0.01,
+        "TestWindowsSettingsNameAnAbsoluteProgram": 0.34
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -4096,7 +4131,8 @@
         "TestEnableHTTP2PingsLeavesOtherTransportsAlone": 0.01,
         "TestSlowUploadOutlivesHTTP2Pings": 0.03,
         "TestUploadQueueIsShortEnoughForHTTP2Pings": 4,
-        "TestDialErrorKeepsItsType": 0.01
+        "TestDialErrorKeepsItsType": 0.01,
+        "TestSlowPageArrivesInPieces": 0.01
       }
     },
     "packageElapsed": {},
@@ -5548,7 +5584,41 @@
         "TestWatchGoesOnWithBusyMessageCache": 0.08,
         "TestWatchLateFirstUsePinKeepsMove": 0.06,
         "TestWatchRecordOutlastsReader": 0.28,
-        "TestWatchWaitsForBusyRecordOfPrintedLine": 0.24
+        "TestWatchWaitsForBusyRecordOfPrintedLine": 0.24,
+        "TestClaudeDeliveriesSaysWhatItCannotKnow": 0.48,
+        "TestClaudeHookProblemsNamesBareProgramsOnWindows": 0.06,
+        "TestCodexHubBudgetProductValue": 0.01,
+        "TestDocumentedWindowsHooksAreTheInstalledForm": 0.01,
+        "TestHooksAreInstalledForThisSystem": 0.01,
+        "TestHooksKeepTheNameElsewhere": 0.03,
+        "TestInboxAsksTheHubForItsLimit": 5.65,
+        "TestLauncherRepairSaysThatALauncherStaysStopped": 0.01,
+        "TestSavedSetupLeavesABareNameElsewhere": 0.4,
+        "TestWindowsBackupOfOneProgramByTwoNames": 0.01,
+        "TestWindowsBackupOfTheUserOutlivesOneProgramByTwoNames": 1.75,
+        "TestWindowsBareHooksDoNotWork": 0.16,
+        "TestWindowsHookRefusalNamesWhatWasTyped": 0.01,
+        "TestWindowsHookRollbackNeedsNoProgram": 0.3,
+        "TestWindowsHooksDropWhatWindowsDrops": 0.82,
+        "TestWindowsHooksNameAnAbsoluteProgram": 0.08,
+        "TestWindowsHooksNameOnlyAnExe": 0.54,
+        "TestWindowsHooksOfNoExeDoNotWork": 0.01,
+        "TestWindowsHooksSayWhatPathLedTo": 1.32,
+        "TestWindowsHooksSkipProgramsOfTheProject": 3.25,
+        "TestWindowsHooksTakeProgramsBelowTheRootOfADrive": 0.05,
+        "TestWindowsHooksWarnOfAProgramInAWorktree": 0.02,
+        "TestWindowsMCPServerIsAnAbsoluteProgram": 0.14,
+        "TestWindowsPathEntries": 0.01,
+        "TestWindowsPiExtensionDoesNotStartAPlantedProgram": 0.25,
+        "TestWindowsPiExtensionNamesAnAbsoluteProgram": 0.07,
+        "TestWindowsRepairNamesAnAbsoluteProgram": 0.17,
+        "TestWindowsRepairSkipsALinkToAWorktree": 0.02,
+        "TestWindowsRepairSkipsAProgramInAWorktree": 0.22,
+        "TestWindowsRepairSkipsProgramsOfEveryProject": 0.26,
+        "TestWindowsSavedSetupLeavesHooksWithoutAProgram": 0.3,
+        "TestWindowsSavedSetupNamesTheInstalledProgram": 2.56,
+        "TestWindowsSettingsKeepOtherPrograms": 0.01,
+        "TestWindowsSettingsNameAnAbsoluteProgram": 1.56
       },
       "github.com/XertroV/vecnet/internal/hub": {
         "TestHistoryGCImplicitLoopParent": 9.87,
@@ -8050,7 +8120,8 @@
         "TestEnableHTTP2PingsLeavesOtherTransportsAlone": 0.01,
         "TestSlowUploadOutlivesHTTP2Pings": 0.02,
         "TestUploadQueueIsShortEnoughForHTTP2Pings": 6.01,
-        "TestDialErrorKeepsItsType": 0.01
+        "TestDialErrorKeepsItsType": 0.01,
+        "TestSlowPageArrivesInPieces": 0.01
       }
     },
     "packageElapsed": {},
@@ -9415,6 +9486,97 @@
       "windows": {
         "added": 10
       }
+    },
+    {
+      "rule": "roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; hints of launcher tests that no longer exist are dropped; no other field changed",
+      "linux": {
+        "added": 36,
+        "raised": 4
+      },
+      "windows": {
+        "added": 35,
+        "raised": 0
+      },
+      "dropped": [],
+      "sources": [
+        {
+          "sha": "5c3df55811d0f7eccefe9ffde98ea836a7979568",
+          "run": 52018670085,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 160838037509,
+              "name": "test-go-linux (0)",
+              "sha256": "e0341584115e3b0061d3e3cba4cfb25ec7022709a821c1c06c341e80e344ac9e"
+            },
+            {
+              "id": 160838037582,
+              "name": "test-go-linux (1)",
+              "sha256": "74f45ed8292aa409cdd46267f40c02e65732e09d56b01d1fdc943eb8acd6adb6"
+            },
+            {
+              "id": 160837920431,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "cbbe453986787da0c267e30e5e080de0d735eb6fab70b0a6e2564bb75e66d8a3"
+            },
+            {
+              "id": 160837920301,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "a7b60bfa1c1830af43cb151e7a6d935f8ca3bc2dd1604bc34fc3a844bc3876fb"
+            },
+            {
+              "id": 160837920320,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "4e62133f487ededbf8bb0e13c0baff5200b725d37b700557e461961375b0ad34"
+            },
+            {
+              "id": 160837920355,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "e98ee5e8c93ad1d5020312a06798fadefc98dfb530ca5d36e438331fa695e531"
+            },
+            {
+              "id": 160837920434,
+              "name": "test-go-windows-arm (4)",
+              "sha256": "84e7462172ec0c4c57ce1319b0de855b9e712c0bbe1ce6a039df6592edcbcde0"
+            },
+            {
+              "id": 160837920435,
+              "name": "test-go-windows-arm (5)",
+              "sha256": "026cdb32fb8a89fb015f73a7a01b5736b01ea8c56fab9a1fb8b32678e1206c5c"
+            },
+            {
+              "id": 160837990142,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "2f04330e8570f74bf38887c2b81fcce36688d7be4293f97ebb63a19edc71919f"
+            },
+            {
+              "id": 160837990117,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "79175646e89153e2df81b7eabb6d80acdbc3ed775c891e17457fb1f40728a513"
+            },
+            {
+              "id": 160837990390,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "0e48cc911c210f09037750c84ae41d48f73257946d8969fe1c30e4b27fa7fe83"
+            },
+            {
+              "id": 160837990049,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "147e9596c90361dbe5541ab0888301ce14d460ebbec9ef601139265d0abefb9f"
+            },
+            {
+              "id": 160837990038,
+              "name": "test-go-windows-x64 (4)",
+              "sha256": "fde87dbb2dd0c492f9d89effef6d25dcd9851d03a711b00ef03d0db2e1d5b10b"
+            },
+            {
+              "id": 160837990073,
+              "name": "test-go-windows-x64 (5)",
+              "sha256": "2804b0fc627955e505cd52821dacecdab8fc42a7fac67742c9e5c55b7fcc6645"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
