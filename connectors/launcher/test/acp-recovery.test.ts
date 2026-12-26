@@ -15,6 +15,7 @@ import { parseConfig } from '../src/config.ts';
 import { startLaunch, recoverFailedLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
 import { createLane } from '../src/session.ts';
+import { createUploadGate } from '../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import { threadDelivery } from './fixtures.ts';
@@ -123,7 +124,7 @@ test('I2 real lane drains delayed authoritative process exit after lost state, f
   f.ledger.addInput({ deliveryId: pending.delivery_id, jobId: f.job().jobId, messageId: pending.message.message_id, sender: 'peer_parent', text: 'pending input', priority: 'hold', createdAt: f.clock.now() });
   const lane = createLane(f.job(), { ledger: f.ledger, outbox: f.outbox, jobs: f.jobs, clock: f.clock, log: f.log, self: 'peer_launcher', caps: await f.backend.capabilities(),
     dir: { name: id => id, isOperator: id => id === 'peer_operator', operatorPeerId: () => 'peer_operator' },
-    hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } }, async deliver() { return { pushed: false }; }, onActivity() {}, onEnded() {} });
+    hub: { async fetchBlob() { throw new Error('no blobs'); }, async putBlob() { throw new Error('no blobs'); } }, uploads: createUploadGate(), async deliver() { return { pushed: false }; }, onActivity() {}, onEnded() {} });
   t.after(async () => { releaseClose?.(); await lane.stop(); });
   lane.attach(wrapped);
   await until(() => observed.some(e => e.type === 'state' && e.state.kind === 'ended') && closeHeld, 'lost state consumed before held close');

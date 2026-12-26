@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { directoryEntry, memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { DirectoryEntry } from '../../hub-client/src/wire.ts';
 import type { LaunchPermission } from '../src/backend.ts';
 import type { LaunchRequest } from '../src/contract/launch-input.ts';
@@ -25,7 +25,7 @@ function config(): LauncherConfig {
     projects:{vecnet4:{repo_root:'/fake/vecnet4',base_ref:'master'}},policies:{default:{projects:['vecnet4']}}});
 }
 async function setup(peers: DirectoryEntry[] = [directoryEntry({peer_id:peer,created_by:principal})]) {
-  const dir = createDirectory({hub:{async peers() {return peers;}},log:memoryLog()});
+  const dir = createDirectory({hub:{async peers() {return peers;}},log:memoryLog(),clock:fakeClock()});
   await dir.refresh();
   const caps = await createFakeBackend({id:'t3',caps:{backgroundTasks:'opaque',presets:[{id:'sol',provider:'fake',model:'fake'}]}}).capabilities();
   return {dir,cfg:config(),sender:peer,now,launchesLastHour:0,
