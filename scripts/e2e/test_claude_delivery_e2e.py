@@ -523,24 +523,50 @@ class ReportTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def git(self, repo, *argv):
+        """Git with no repository and no configuration of whoever runs this test in reach."""
+        env = harness.git_env() | dict(GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null',
+                                       GIT_CEILING_DIRECTORIES=str(self.root))
+        return subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c',
+                               'core.hooksPath=/dev/null', *argv], check=True, capture_output=True, text=True, env=env).stdout
+
+    def repository(self, name):
+        repo = self.root / name
+        repo.mkdir()
+        self.git(repo, 'init', '-q')
+        (repo / 'adapter.ts').write_text(name)
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-q', '-m', name)
+        return repo
+
     def test_a_tree_with_changes_is_not_reported_as_its_commit(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            def git(*argv):
-                subprocess.run(['git', '-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.hooksPath=/dev/null',
-                                *argv], check=True, capture_output=True)
-            adapter = Path(tmp) / 'adapter.ts'
-            git('init', '-q')
-            adapter.write_text('one')
-            git('add', '.')
-            git('commit', '-q', '-m', 'one')
-            clean = harness.source_state(tmp)
-            self.assertRegex(clean['commit'], '^[0-9a-f]{40}$')
-            self.assertIs(clean['modified'], False)
-            adapter.write_text('two')
-            self.assertEqual(harness.source_state(tmp), clean | dict(modified=True))
-            git('checkout', '-q', '.')
-            adapter.with_name('new.go').write_text('package main')
-            self.assertIs(harness.source_state(tmp)['modified'], True)
+        repo = self.repository('one')
+        clean = harness.source_state(repo)
+        self.assertRegex(clean['commit'], '^[0-9a-f]{40}$')
+        self.assertIs(clean['modified'], False)
+        (repo / 'adapter.ts').write_text('two')
+        self.assertEqual(harness.source_state(repo), clean | dict(modified=True))
+        self.git(repo, 'checkout', '-q', '.')
+        (repo / 'new.go').write_text('package main')
+        self.assertIs(harness.source_state(repo)['modified'], True)
+
+    def test_a_repository_named_in_the_environment_is_neither_read_nor_changed(self):
+        # As git sets them for hooks, aliases and `rebase --exec` in a linked worktree. They beat -C.
+        other = self.repository('other')
+
+        def state():
+            return [self.git(other, *argv) for argv in (('for-each-ref',), ('ls-files', '-s'), ('status', '--porcelain'))]
+        (other / 'staged').write_text('mine')
+        self.git(other, 'add', 'staged')
+        before = state()
+        with mock.patch.dict(os.environ, GIT_DIR=f'{other}/.git', GIT_INDEX_FILE=f'{other}/.git/index', GIT_WORK_TREE=str(other)):
+            repo = self.repository('one')
+            source = harness.source_state(repo)
+        self.assertEqual(state(), before)
+        self.assertEqual(source, dict(commit=self.git(repo, 'rev-parse', 'HEAD').strip(), modified=False))
 
 
 class ClientTests(unittest.TestCase):

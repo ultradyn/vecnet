@@ -96,9 +96,15 @@ def log(msg: str) -> None:
     say(f"[e2e {time.strftime('%H:%M:%S')}] {msg}")
 
 
+def git_env() -> dict:
+    """The environment for git, and for go build, which starts it. Git sets GIT_DIR
+    for hooks, aliases and `rebase --exec` in a linked worktree, and it beats -C."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
 def must(cmd: str, what: str) -> str:
     with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                          start_new_session=True) as p:
+                          start_new_session=True, env=git_env()) as p:
         try:
             out, _ = p.communicate()
         except BaseException:
