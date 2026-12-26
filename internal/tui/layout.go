@@ -437,7 +437,8 @@ func (m *Model) connStyle() lipgloss.Style {
 	return m.th.Fg(theme.Conn(m.Conn))
 }
 
-// viewStatus is the mode chip, the screen's hints and who the operator is.
+// viewStatus is the mode chip, the screen's hints and who the operator is. The
+// hints give way to the operator's name.
 func (m *Model) viewStatus(w int) string {
 	th := m.th
 	chip := th.Mode(m.Mode.String()).Render(" " + m.Mode.String() + " ")
@@ -452,7 +453,30 @@ func (m *Model) viewStatus(w int) string {
 	who := th.Fg(theme.Muted).Render(fmt.Sprintf("%s@vecnet · %s · prio ", name, presence)) +
 		th.Fg(theme.Priority(m.Prio)).Render(prio) + " "
 	room := w - lipgloss.Width(chip) - lipgloss.Width(who) - 2
-	return fit(chip+"  "+fit(hintLine(th, m.active().Hints()), room)+who, w)
+	return fit(chip+"  "+fit(hintLine(th, fitHints(m.active().Hints(), room-1)), room)+who, w)
+}
+
+// fitHints drops hints from the end until the rest fits in w cells. In a string
+// of keys alone each key is a hint, and so is a pair such as `[ ]`.
+func fitHints(hints string, w int) string {
+	keysOnly := !strings.Contains(hints, "  ")
+	for _, word := range strings.Fields(hints) {
+		keysOnly = keysOnly && hintKey(word)
+	}
+	for lipgloss.Width(hints) > w {
+		cut := strings.LastIndex(hints, "  ")
+		if keysOnly {
+			cut = strings.LastIndex(hints, " ")
+			if strings.HasSuffix(hints, "[ ]") || strings.HasSuffix(hints, "( )") {
+				cut = strings.LastIndex(hints[:cut], " ")
+			}
+		}
+		if cut < 0 {
+			return ""
+		}
+		hints = hints[:cut]
+	}
+	return hints
 }
 
 // hintLine draws a Hints() string: pairs are separated by two spaces, and a

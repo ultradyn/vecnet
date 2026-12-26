@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/opapi"
@@ -843,6 +844,76 @@ func TestPane(t *testing.T) {
 	if got := Pane(th, "t", 1, 1, true, "x"); got != "" {
 		t.Fatalf("degenerate pane: %q", got)
 	}
+}
+
+// The status line keeps the operator's name whole and gives up whole hints.
+func TestStatusLineDropsWholeHints(t *testing.T) {
+	check := func(t *testing.T, m *Model, w int) string {
+		t.Helper()
+		plainAt(t, m, 80, 24) // a screen picks its hints by the width it last drew
+		all := m.active().Hints()
+		line := ansi.Strip(m.viewStatus(w))
+		if got := lipgloss.Width(line); got != w {
+			t.Fatalf("%d cells, want %d: %q", got, w, line)
+		}
+		_, rest, _ := strings.Cut(line, " "+m.Mode.String()+" ")
+		hints, _, ok := strings.Cut(rest, " max@vecnet")
+		if !ok {
+			t.Fatalf("no room between the hints and the name at %d: %q", w, line)
+		}
+		hints = strings.TrimSpace(hints)
+		next := strings.TrimPrefix(all, hints)
+		if !strings.HasPrefix(all, hints) || next != "" && hints != "" && next[0] != ' ' {
+			t.Fatalf("%q is not made of whole hints of %q", hints, all)
+		}
+		if words := strings.Fields(next); len(words) > 0 && strings.Contains("])", words[0]) {
+			t.Fatalf("%q ends inside a pair of keys", hints)
+		}
+		if strings.Contains(all, "  ") && next != "" && hints != "" && !strings.HasPrefix(next, "  ") {
+			t.Fatalf("%q ends inside a hint of %q", hints, all)
+		}
+		return line
+	}
+	for _, prio := range []string{"wake", "wake_idle", "hold"} {
+		for _, w := range []int{80, 60, 40} {
+			t.Run(fmt.Sprintf("%s %d", prio, w), func(t *testing.T) {
+				_, m, p := chatOpen(t)
+				m.Prio = prio
+				for i := range m.screens {
+					p.press(fmt.Sprint(i + 1))
+					line := check(t, m, w)
+					if w >= 60 && !strings.HasSuffix(line, "· prio "+prio+" ") {
+						t.Fatalf("tab %d: %q", i+1, line)
+					}
+				}
+				p.press("2", "i")
+				check(t, m, w)
+				p.press("esc")
+				submit(p, "prefs")
+				check(t, m, w)
+			})
+		}
+	}
+	t.Run("keys alone", func(t *testing.T) {
+		for _, tc := range []struct {
+			w    int
+			want string
+		}{{36, "i [ ] j/k R a e m s f o n ( ) :react"}, {35, "i [ ] j/k R a e m s f o n ( )"}, {28, "i [ ] j/k R a e m s f o n"}, {8, "i [ ]"}, {4, "i"}, {0, ""}, {-3, ""}} {
+			if got := fitHints("i [ ] j/k R a e m s f o n ( ) :react", tc.w); got != tc.want {
+				t.Errorf("%d cells: %q, want %q", tc.w, got, tc.want)
+			}
+		}
+	})
+	t.Run("a long name", func(t *testing.T) {
+		_, m, _ := chatOpen(t)
+		m.Data.Inbox.Me.Name = strings.Repeat("operator", 12)
+		for _, w := range []int{80, 60, 40, 12, 9, 3} {
+			line := ansi.Strip(m.viewStatus(w))
+			if got := lipgloss.Width(line); got != w || w >= 40 && !strings.Contains(line, "operator") {
+				t.Fatalf("%d cells at %d: %q", got, w, line)
+			}
+		}
+	})
 }
 
 func TestStubScreens(t *testing.T) {
