@@ -119,6 +119,69 @@ var errHookInstallMCP = usageErr("hook install --mcp: profile must be 1-24 lette
 // hookClaudeTimeout bounds each `claude mcp` run of `hook install --mcp --write`.
 var hookClaudeTimeout = 10 * time.Second
 
+// hookInstallOS is the system that hooks are installed for; tests choose it.
+var hookInstallOS = runtime.GOOS
+
+// hookInstallBin returns the program that installed hooks and MCP servers name.
+// Windows looks for a bare name in the working directory, which is the project,
+// before PATH, and no client asks before it starts a hook. So there it is an
+// absolute path, found through search, or the installation is refused.
+func hookInstallBin(bin, search string) (string, error) {
+	if hookInstallOS != "windows" || filepath.IsAbs(bin) {
+		return bin, nil
+	}
+	const why = "on Windows a hook names its program by an absolute path, because Windows would run one of the same name in the project instead"
+	if strings.ContainsAny(bin, `/\:`) {
+		return "", &refusedError{msg: "hook install: " + bin + " is not an absolute path: " + why + `; pass the whole path, as in --bin C:\...\vecnet.exe`}
+	}
+	name := hookProgramName(bin)
+	for _, dir := range windowsPathEntries(search) {
+		dir = filepath.Clean(dir)
+		// Package managers put the project's node_modules\.bin on PATH for what they run.
+		if !filepath.IsAbs(dir) || filepath.Base(dir) == ".bin" && filepath.Base(filepath.Dir(dir)) == "node_modules" || hookSamePath(dir, ".") {
+			continue
+		}
+		program := filepath.Join(dir, name+".exe")
+		if !hookRegularFile(program) && name == "vecnet" && hookRegularFile(filepath.Join(dir, "vecnet.cmd")) {
+			// npm's command is a batch file. Node cannot start it without a shell,
+			// and it runs a bare node; npm/bin/run.cjs finds the same program.
+			program = filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
+		}
+		if hookRegularFile(program) && !inTemporary(program) {
+			return program, nil
+		}
+	}
+	return "", &refusedError{msg: "hook install: PATH leads to no installed " + name + ".exe: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
+}
+
+// hookProgramName is bin without the extension that Windows would add.
+func hookProgramName(bin string) string {
+	if ext := filepath.Ext(bin); strings.EqualFold(ext, ".exe") || strings.EqualFold(ext, ".cmd") {
+		return strings.TrimSuffix(bin, ext)
+	}
+	return bin
+}
+
+func hookRegularFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+var windowsPathEntry = regexp.MustCompile(`(?:"[^"]*"|'[^']*')[^;]*|[^;]+`)
+var windowsPathQuote = regexp.MustCompile(`^["']|["']$`)
+
+// windowsPathEntries reads PATH as windowsPathEntries in
+// connectors/hub-client/src/platform.ts does, which says why.
+func windowsPathEntries(path string) []string {
+	var dirs []string
+	for _, entry := range windowsPathEntry.FindAllString(path, -1) {
+		if dir := windowsPathQuote.ReplaceAllString(entry, ""); dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
 // defaultBin returns a persistent executable path when it is the vecnet
 // binary. Test executables and go-run binaries use PATH's vecnet instead.
 // The warning is returned so installation can send it only to stderr.
@@ -147,7 +210,7 @@ func inTemporary(path string) bool {
 		return true
 	}
 	dirs := []string{os.TempDir()}
-	if runtime.GOOS != "windows" {
+	if hookInstallOS != "windows" {
 		dirs = append(dirs, "/tmp", "/private/tmp")
 	}
 	return slices.ContainsFunc(dirs, func(dir string) bool { return hookPathBelow(path, dir) })

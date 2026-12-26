@@ -329,6 +329,9 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(home)
 		os.Exit(1)
 	}
+	if hookInstallOS == "windows" {
+		hookInstallOS = "linux" // Most tests write a bare vecnet; those of the rule for Windows choose it.
+	}
 	code := m.Run()
 	if home != "" { // Not in a copy that a test starts, in a directory of its choice.
 		if err := strayHooks("."); err != nil {
