@@ -25,7 +25,8 @@ const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.a
 export function archivedRefusal(e: unknown, id: string, to: 'thread/archive' | 'thread/resume'): boolean {
   return to === 'thread/archive' ? noRollout(e, id) : e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message.startsWith(`session ${id} is archived.`);
 }
-/** After this time, and with its connection gone, a thread/start that Codex does not list has started nothing. */
+/** After this time, and with its connection gone, a thread/start that Codex does not list has left no thread with the
+ * instructions. An empty thread can remain: Codex lists none without a turn. */
 const START_LOST_MS = 60_000;
 /** So long the history can show a turn as interrupted that has only begun, or whose failure is not stored yet. */
 const UNSURE_MS = 5000;
@@ -234,7 +235,7 @@ export default definePlugin<CodexConfig>({
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
-      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched, or it started nothing.
+      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched, or it left no thread with the instructions.
       if (!o.threadSource) throw new Error('Codex launch ownership unresolved');
       const now = ctx.now().getTime();
       if (o.startAt === undefined) { o.startAt = now; save(o); } // From an older launcher.
