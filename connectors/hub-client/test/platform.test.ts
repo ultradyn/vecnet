@@ -200,16 +200,24 @@ test('process termination kills an owned subprocess tree', { timeout: 10000 }, a
 });
 test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' });
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, { spawn: start } = childProcess; let limit: number | undefined;
-  const mocked = t.mock.method(childProcess, 'spawn', (_file: string, _args: string[], options: SpawnOptions) => {
-    limit = options.timeout; return start(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { ...options, timeout: limit && limit / 50 });
-  });
-  const restore = () => { Object.defineProperty(process, 'platform', platform); mocked.mock.restore(); syncBuiltinESMExports(); };
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, { spawn: start } = childProcess, { timeout } = AbortSignal; let limit: number | undefined;
+  const mocks = [t.mock.method(childProcess, 'spawn', (_file: string, _args: string[], options: SpawnOptions) => start(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options)),
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => { limit = ms; return Reflect.apply(timeout, AbortSignal, [ms / 50]); })];
+  const restore = () => { Object.defineProperty(process, 'platform', platform); for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); };
   t.after(() => { restore(); child.kill('SIGKILL'); });
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
   const ended = once(child, 'exit').then(() => 'ended'); terminateProcess(child); restore();
   assert.equal(await Promise.race([ended, new Promise(resolve => { setTimeout(resolve, 5000, 'still runs').unref(); })]), 'ended');
   assert.equal(limit, 5000);
+});
+test('a taskkill that cannot be started leaves no timer behind on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' }), root = process.env.SystemRoot;
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, timers = () => process.getActiveResourcesInfo().filter(name => name === 'Timeout').length;
+  const restore = () => { Object.defineProperty(process, 'platform', platform); if (root === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = root; };
+  t.after(() => { restore(); child.kill('SIGKILL'); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); process.env.SystemRoot = directory(t);
+  const before = timers(), ended = once(child, 'exit'); terminateProcess(child); restore();
+  await ended; assert.equal(timers(), before);
 });
 test('an exited process is not ended by its id on Windows, where a new process may have it', async t => {
   const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });
