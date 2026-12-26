@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import childProcess, { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
+import fs, { chmodSync, writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1609,15 +1610,70 @@ test('unsent rows of an ended binding are dropped, and the new one sends their w
   assert.deepEqual(h.kv.keys().filter(key => /^(?:inflight|claiming|releasing):/.test(key)), []);
 });
 
-test('an authority file that cannot be read still quarantines the row of an earlier generation', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+const authorityOf = (h: RecoveryHarness) => join(dirname(h.plan.trace), '.local', 'state', 'vecnet', 'codex', 'bindings.json');
+/** No descriptor is left for the authority file, once, when `place` in the engine asks whose binding it is. */
+function shortageAt(t: TestContext, place: string) {
+  const { openSync } = fs, asks = new RegExp(`at ownsBinding .*\\n\\s+at (?:async )?(?:Object\\.)?${place} `), hit = { count: 0 };
+  t.after(() => { fs.openSync = openSync; syncBuiltinESMExports(); });
+  fs.openSync = ((path: string, ...rest: [number]) => {
+    if (!hit.count && String(path).endsWith('/bindings.json') && asks.test(new Error().stack!)) {
+      hit.count++; throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    }
+    return openSync(path, ...rest);
+  }) as typeof openSync; syncBuiltinESMExports();
+  return hit;
+}
+const w1 = { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] };
+async function sentWithin(h: RecoveryHarness, seconds: number) {
+  for (let i = 0; i < seconds * 2 && !h.sends().length; i++) { await h.tick(500); await delay(5); }
+  await h.tick(minute); // Nothing sends it again.
+}
+
+for (const place of ['recallEarlierBindings', 'verifyAdmission', 'openWatch', 'startWatch', 'push', 'transmit']) test(`an authority file that cannot be opened once in ${place} does not end the binding`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); await h.engine.stop();
+  const guard = place === 'transmit' ? { guardFailure: 'refuse' } : {}, hit = shortageAt(t, place);
+  beside(h, { ...w1, ...guard }); await h.relaunch();
+  for (let i = 0; i < 100 && !hit.count; i++) { await h.tick(100); await delay(10); }
+  assert.equal(hit.count, 1); beside(h, w1);
+  assert.notEqual((h.engine.liveness() as { reason?: string }).reason, 'ownership_changed'); assert.equal(h.sends().length, 0);
+  await sentWithin(h, 40);
+  assert.deepEqual(sentIds(h), ['vecnet_w1'], 'sent once'); assert.deepEqual(h.engine.liveness(), { live: true });
+  if (place === 'transmit') assert.ok(h.releases().length, 'the claim of the failed guard is released');
+});
+
+for (const fault of ['cannot be opened once', 'is not valid for a while'] as const) test(`the row of an earlier binding waits for an authority file that ${fault} at the start`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
-  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
-  await rebind(h);
-  const path = join(dirname(h.plan.trace), '.local', 'state', 'vecnet', 'codex', 'bindings.json'), good = readFileSync(path, 'utf8');
-  writeFileSync(path, '{'); await h.relaunch(); await eventually(() => h.engine.state() === 'ready'); await h.sync();
-  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.ok(h.kv.get('inflight:' + sent.key));
-  await h.engine.stop(); writeFileSync(path, good); await h.restart();
-  assert.deepEqual(h.engine.liveness(), { live: true });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0]; assert.equal(h.sends().length, 1);
+  await rebind(h); const path = authorityOf(h), good = readFileSync(path, 'utf8'), opens = h.opens;
+  const hit = fault === 'cannot be opened once' ? shortageAt(t, 'recallEarlierBindings') : undefined;
+  if (!hit) writeFileSync(path, '{');
+  await h.relaunch(); await h.sync();
+  if (hit) assert.equal(hit.count, 1);
+  else { for (let i = 0; i < 20; i++) await h.tick(1000); }
+  assert.equal(h.opens, opens, 'nothing is started before the file has told whose the row is');
+  assert.equal(quarantines(h), 0); assert.ok(h.kv.get('inflight:' + sent.key));
+  if (!hit) writeFileSync(path, good);
+  for (let i = 0; i < 200 && h.engine.state() !== 'ready'; i++) { await h.tick(100); await delay(5); }
+  await connected(h, 3);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(h.engine.setAside(), ['w1']); assert.equal(quarantines(h), 0);
+  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
+  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+});
+
+// The connector's reload retires such an engine, but only at its next look.
+for (const state of ['refused', 'not valid', 'gone', "another owner's"] as const) test(`a binding whose authority file is ${state} for a moment ${state === 'refused' || state === 'not valid' ? 'goes on after it' : 'has ended'}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), path = authorityOf(h), good = readFileSync(path, 'utf8'), watches = runsOf(h, 'watch');
+  if (state === 'refused') chmodSync(path, 0o644);
+  if (state === 'not valid') writeFileSync(path, '{');
+  if (state === 'gone') unlinkSync(path);
+  if (state === "another owner's") writeFileSync(path, good.replaceAll('a'.repeat(32), 'b'.repeat(32)));
+  beside(h, w1); for (let i = 0; i < 5; i++) await h.tick(1000);
+  h.engine.setOverLimit(false); await h.tick(1000);
+  const lasts = state === 'refused' || state === 'not valid';
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: lasts ? 'identity_unverified' : 'ownership_changed' }); assert.equal(h.sends().length, 0);
+  writeFileSync(path, good); chmodSync(path, 0o600); await sentWithin(h, 40);
+  assert.deepEqual(h.engine.liveness(), lasts ? { live: true } : { live: false, reason: 'ownership_changed' });
+  assert.deepEqual(sentIds(h), lasts ? ['vecnet_w1'] : []); if (!lasts) assert.equal(runsOf(h, 'watch'), watches);
 });
 
 // The connector reads the file every 10 s, so it does not see a path that is back

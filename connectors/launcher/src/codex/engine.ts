@@ -1,4 +1,4 @@
-import { acquireGuard, authorityPath, ownerArgs, ownerOf, sameOwner, validOwner, verifyOwner } from './ownership.ts';
+import { acquireGuard, ownerArgs, ownerOf, sameOwner, validOwner, verifyOwner } from './ownership.ts';
 import type { Owner } from './ownership.ts';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -96,9 +96,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   const configPath = b.configPath;
   const owner = ownerOf(b);
   if (b.configPath) env.VECNET_CONFIG = b.configPath;
-  let ownershipChanged = !validOwner(owner) || !authorityPath(d.env);
+  let ownershipChanged = !validOwner(owner);
   let rootVerified = false, watchVerified = false, authenticatedConfig: string | undefined;
-  let running = false, rpc: CodexRpc | undefined, watchSub: (() => void) | undefined;
+  let running = false, recalled = false, rpc: CodexRpc | undefined, watchSub: (() => void) | undefined;
   // A private pool keeps standalone engines self-contained; a shared pool lets
   // verified identical streams reuse one notification child (delivery/watch-pool).
   const ownsWatchPool = d.watchPool === undefined;
@@ -167,10 +167,25 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
 
   function enqueue(fn: () => Promise<void>) {
-    queue = queue.then(async () => { if (running) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
+    queue = queue.then(async () => { if (running && recalled) await fn(); }).catch(() => { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); });
   }
-  /** Expiry is not a new owner: reason() reports it, and a renewal ends it. */
-  const ownsBinding = () => verifyOwner(env, owner, d.euid, -Infinity);
+  /** Expiry is not a new owner: reason() reports it, and a renewal ends it. Without the
+   * file nobody knows, so that counts as a failed check, and only a new owner is final. */
+  function ownsBinding(): boolean {
+    const found = verifyOwner(env, owner, d.euid, -Infinity);
+    if (found === 'owner') return true;
+    if (found === 'unknown') { unverified(); return false; }
+    if (!ownershipChanged) log.warn('codex_binding_ownership_changed', { threadId: b.threadId });
+    ownershipChanged = true; stopWatch();
+    return false;
+  }
+  function unverified() {
+    authenticatedConfig = undefined; stopWatch();
+    log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
+    // Without a watch no wake announces itself, so do not wait for the heartbeat.
+    // After a refused credential (watchStopped) only a config change or a renewal helps.
+    if (!watchStopped) scheduleDeliveryRetry();
+  }
   const quarantined = new Set<string>();
   function quarantine(key: string) {
     ownershipChanged = true; stopWatch();
@@ -184,10 +199,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   let searchedTo: unknown; // The newest turn that findArrived() has seen.
   const ownersKey = 'owners:' + JSON.stringify([owner.configPath, owner.codexHome, owner.threadId]);
   /** Only an owner that the authority file has named before can have ended. A row of
-   * any other one, or a file that cannot be read, is left for parseRow() to quarantine. */
-  function recallEarlierBindings() {
+   * any other one is left for parseRow() to quarantine. False: the file cannot be read. */
+  function recallEarlierBindings(): boolean {
     setAside.clear(); searchedTo = undefined;
-    if (ownershipChanged || !ownsBinding()) return;
+    if (ownershipChanged || !ownsBinding()) return ownershipChanged;
     let owners: Owner[] = [];
     try { owners = (JSON.parse(kv.get(ownersKey) ?? '[]') as unknown[]).filter(validOwner); } catch { /* Start a new list. */ }
     for (const prefix of ['claiming:', 'releasing:', 'inflight:']) for (const key of kv.keys(prefix)) {
@@ -204,10 +219,22 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (sent.claim === r.claim) { kv.delete('inflight:' + r.key); kv.delete('diagnostic:unresolved:' + r.key); }
       kv.delete(key);
     }
-    if (sameOwner(owners.at(-1), owner)) return;
+    if (sameOwner(owners.at(-1), owner)) return true;
     // A receipt that never comes keeps its row, and that row needs its owner here.
     const earlier = owners.filter(o => !sameOwner(o, owner)), open = [...setAside.values()];
     kv.set(ownersKey, JSON.stringify([...earlier.filter((o, i) => i >= earlier.length - 31 || open.some(r => sameOwner(r.owner, o))), owner]));
+    return true;
+  }
+  /** Until the rows of an earlier binding are known, any look at the rows could take one
+   * for damage and quarantine it. So nothing begins before that, and the retry tries again. */
+  function begin() {
+    try { recalled = recallEarlierBindings(); }
+    catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); scheduleDeliveryRetry(); }
+    if (!recalled) return;
+    heartbeat(); scheduleSettlementRetry();
+    // Unsent claims need only Go, including when Codex is unreachable or
+    // refused by the version gate. Release them before any RPC recovery.
+    enqueue(async () => { await recoverClaims(); await connect(); });
   }
   function forget(key: string) {
     kv.delete('diagnostic:unresolved:' + key.slice('inflight:'.length)); kv.delete(key);
@@ -448,7 +475,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (identityChanged) return 'identity_changed';
     if (!rootVerified) return 'unverified_thread';
     if (clock.now() >= b.expiresAt) return 'expired';
-    if (authenticatedConfig !== configSignature()) return 'identity_unverified';
+    if (!recalled || authenticatedConfig !== configSignature()) return 'identity_unverified';
     if (watchStopped) return 'watch_stopped';
     if (requireSubscription && unresolved().length) return 'delivery_unresolved';
     // push() waits for this row, so say so once a few releases have failed.
@@ -537,6 +564,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     const ms = [1000, 2000, 4000, 8000, 15000][Math.min(deliveryRetryIndex++, 4)];
     deliveryRetry = clock.timer(ms, () => {
       deliveryRetry = undefined;
+      if (!recalled) { begin(); return; }
       // A failed check may have stopped the watch; the heartbeat is a minute away.
       enqueue(async () => {
         try {
@@ -1071,9 +1099,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       let guard;
       try { guard = await acquireGuard(d.vecnetBin, env, owner, r.claim, r.attempt, clock); }
       catch {
-        if (!ownsBinding()) {
-          ownershipChanged = true; stopWatch(); log.warn('codex_binding_ownership_changed', { threadId: b.threadId }); return;
-        }
+        if (!ownsBinding() && ownershipChanged) return;
         // No turn RPC ran, so this attempt is unsent even if the guard died
         // after writing its marker. Releasing settles that marker as rejected.
         // The guard may also have seen another identity: verify that again now.
@@ -1226,7 +1252,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!liveness().live || proofBlocksDelivery()) { scheduleDeliveryRetry(); return; }
     if (action === 'steer' && (turn?.status !== 'inProgress' || typeof turn.id !== 'string')) { scheduleHistoryRetry(); return; }
     historyRetryIndex = 0;
-    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
+    if (!ownsBinding()) return;
     for (const p of priorities) announced.delete(p); // A failed claim sets the retry index instead.
     const nonce = randomBytes(12).toString('hex');
     kv.set('claiming:' + nonce, JSON.stringify({ owner, threadId: b.threadId, at: clock.now() }));
@@ -1280,21 +1306,14 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   async function verifyAdmission(force = false) {
     if (!running || ownershipChanged || identityChanged || !rootVerified || clock.now() >= b.expiresAt) return;
-    if (!ownsBinding()) { ownershipChanged = true; stopWatch(); return; }
+    if (!ownsBinding()) return;
     const signature = configSignature();
     if (force || authenticatedConfig !== signature) try {
       if (signature === 'missing') throw new Error('binding_path_missing');
       const result = obj(await runHook(['verify', ...ownerArgs(owner)], false, 'codex'));
       if (result.verified !== true || signature !== configSignature()) throw new Error('ownership_unverified');
       authenticatedConfig = signature;
-    } catch {
-      authenticatedConfig = undefined; stopWatch();
-      log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
-      // Without a watch no wake announces itself, so do not wait for the heartbeat.
-      // After a refused credential (watchStopped) only a config change or a renewal helps.
-      if (!watchStopped) scheduleDeliveryRetry();
-      return;
-    }
+    } catch { unverified(); return; }
     // The binding can be live again from here on, as after an outage or a renewal, and
     // perhaps no other event follows. connect() opens the watch itself, after recovery.
     if (connectionState === 'ready' && !watchSub && !watchStopped) openWatch();
@@ -1309,17 +1328,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     // A pending ambiguity marker must be settled by exact-thread recovery before
     // even the notification stream is started under this owner.
     if (rows().some(r => r.state !== 'pending') || ownershipChanged) return;
-    if (!ownsBinding()) {
-      ownershipChanged = true; stopWatch();
-      log.warn('codex_binding_ownership_changed', { threadId: b.threadId });
-      return;
-    }
+    if (!ownsBinding()) return;
     watchVerified = true;
     startWatch();
   }
   function startWatch() {
     if (!running || watchSub || watchRetry.waiting() || !watchVerified || !rootVerified || ownershipChanged || identityChanged || clock.now() >= b.expiresAt) return;
-    if (!ownsBinding()) { ownershipChanged = true; return; }
+    if (!ownsBinding()) return;
     const invocation = commandInvocation([d.vecnetBin, ...baseArgs, 'watch', '--json'], env);
     // The bounded CLI check proves only the pinned hub and caller; it returns
     // no pinned hub key or verified stream tuple, so the stream this command
@@ -1374,12 +1389,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     start() { if (running) { enqueue(async () => { await recover(); arm(0); }); return; }
       cancelCompletionRecovery(); completionRows.clear();
       completionPending = false;
-      // Before anything that is queued already can read the rows.
-      try { recallEarlierBindings(); } catch { log.warn('codex_engine_operation_failed', { threadId: b.threadId }); }
-      running = true; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry.reset(); watchVerified = false; heartbeat(); scheduleSettlementRetry();
-      // Unsent claims need only Go, including when Codex is unreachable or
-      // refused by the version gate. Release them before any RPC recovery.
-      enqueue(async () => { await recoverClaims(); await connect(); }); },
+      running = true; recalled = false; reconnect = undefined; gap = undefined; deliveryRetry = undefined; deliveryRetryIndex = rejections = failedReleases = 0; warmCheck = undefined; historyRetry = undefined; historyRetryIndex = 0; scanRetry = undefined; scanRetryIndex = 0; watchStopped = undefined; watchRetry.reset(); watchVerified = false;
+      begin(); // Before anything that is queued already can read the rows.
+    },
     async stop() {
       if (!running) return;
       running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry.reset(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
@@ -1398,8 +1410,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (ownsWatchPool) await watchPool.close();
       // Drain the killed claim before releasing its nonce: Go may still be
       // committing it. Keep accepted/ambiguous inflight rows for recovery.
-      await recoverClaims(Infinity);
-      for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
+      if (recalled) {
+        await recoverClaims(Infinity);
+        for (const r of rows()) if (waitingRetry.has(r.key)) await releaseInflight(r);
+      }
       await unsubscribe(); const connection = rpc; rpc = undefined; connection?.close();
       noteErrorAgain();
     },

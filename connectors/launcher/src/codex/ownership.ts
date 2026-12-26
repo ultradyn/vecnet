@@ -40,13 +40,16 @@ export function authorityPath(env: Record<string, string>): string | undefined {
     return expected;
   } catch { return; }
 }
-/** A row whose config or home is away, or leads elsewhere, still names its owner: the
+/** `changed` only if the file is gone, or was read whole and does not name this owner. A
+ * file that cannot be read, or is refused or not valid, tells nothing: `unknown`.
+ * A row whose config or home is away, or leads elsewhere, still names its owner: the
  * path can come back. Go admits nothing meanwhile. */
-export function verifyOwner(env: Record<string, string>, owner: Owner, euid: number, now: number): boolean {
-  const path = authorityPath(env);
-  if (!path || !validOwner(owner)) return false;
-  const file = readBindings(path, euid, env);
-  return file.state === 'ok' && [...file.bindings, ...file.stored].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now);
+export function verifyOwner(env: Record<string, string>, owner: Owner, euid: number, now: number): 'owner' | 'changed' | 'unknown' {
+  if (!validOwner(owner)) return 'changed';
+  const file = readBindings(authorityPath(env), euid, env);
+  if (file.state === 'absent') return 'changed';
+  if (file.state !== 'ok') return 'unknown';
+  return [...file.bindings, ...file.stored].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now) ? 'owner' : 'changed';
 }
 export function ownerArgs(b: Owner): string[] {
   return ['--thread', b.threadId, '--codex-home', b.codexHome, '--expect-generation', b.generation ?? '', '--expect-hub', b.hub, '--expect-caller', b.caller];
