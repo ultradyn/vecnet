@@ -796,23 +796,25 @@ func TestWindowsBackupOfTheUserOutlivesOneProgramByTwoNames(t *testing.T) {
 	}
 }
 
-// Hooks that a person copies from the guides run in the shell of the client, and
-// the installer knows them as its own.
+// Hooks that a person copies from the guide run in the shell of the client, and
+// the installer knows them as its own. CI's Go jobs have the files directly in
+// docs, not docs/connectors.
 func TestDocumentedWindowsHooksAreTheInstalledForm(t *testing.T) {
 	const bin = `C:\path\to\vecnet.exe`
-	for guide, want := range map[string]string{
-		"claude-code.md": hookCommand(bin, "P", "user-prompt", false, ""),
-		"codex.md":       "& '" + bin + "' hook --client codex --event user-prompt", // as codexHookWord on Windows
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "WINDOWS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := string(raw)
+	for _, want := range []string{
+		hookCommand(bin, "P", "user-prompt", false, ""),
+		"& '" + bin + "' hook --client codex --event user-prompt", // as codexHookWord on Windows
 	} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "connectors", guide))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, rest, _ := strings.Cut(string(raw), "`\"command\": ")
+		_, rest, _ = strings.Cut(rest, "`\"command\": ")
 		quoted, _, _ := strings.Cut(rest, "`")
 		var command string
 		if err := json.Unmarshal([]byte(quoted), &command); err != nil || command != want {
-			t.Errorf("%s shows %s (%v), want the command %s", guide, quoted, err, want)
+			t.Errorf("the guide shows %s (%v), want the command %s", quoted, err, want)
 		}
 	}
 }

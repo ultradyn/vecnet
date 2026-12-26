@@ -129,6 +129,42 @@ compatible provider adapter, keeping peer data only in the untrusted/tool role.
 Check an inert marker in a disposable root end to end, not just task state or
 RPC acceptance, when changing Codex or the model-provider bridge.
 
+## Hooks and MCP servers
+
+`vecnet hook install` writes the absolute path of `vecnet.exe` into hooks, pi extensions
+and MCP registrations. Windows can look for a bare name in the project first, and would
+then run a `vecnet.exe` that someone put there. The installer finds the program through
+`PATH`, also behind npm's `vecnet.cmd`, but takes none from the project or the current
+directory. If there is no other it refuses: run `npm install -g vecnet`, or pass
+`--bin C:\...\vecnet.exe`.
+
+It never writes the path of a batch file (`.cmd` or `.bat`). npm's starts `node` by its
+bare name, so a `node.exe` in the project could run, and pi cannot start a batch file at
+all. If `--bin` names npm's `vecnet.cmd`, the installer writes the `vecnet.exe` behind it
+and says so. It refuses every other batch file.
+
+Hooks that you add by hand need the absolute path of an `.exe` too, in single quotes. Each
+backslash is doubled, because the file is JSON:
+
+- Claude Code runs hooks in Bash: `"command": "'C:\\path\\to\\vecnet.exe' hook --profile P --event user-prompt"`
+- Codex runs hooks in PowerShell: `"command": "& 'C:\\path\\to\\vecnet.exe' hook --client codex --event user-prompt"`
+
+Or run the installer without `--write` and copy what it prints.
+
+An installation of an earlier version can still have the bare name or a batch file.
+Replace it with the command that made it, for each profile and project:
+
+```powershell
+vecnet hook install --profile P --write                # Claude Code hooks
+vecnet hook install --profile P --mcp --write          # Claude Code hooks and MCP server
+vecnet hook install --client pi --profile P --write    # pi extension
+vecnet hook install --client codex --write             # Codex hooks; `vecnet repair` does it too
+```
+
+A command that names a profile warns of such Claude Code hooks, but on Windows never into a
+pipe. To see the warnings, run one such as `vecnet --net P whoami` in a terminal, or send
+its stderr to a file, in cmd.exe with `2> warnings.txt`.
+
 ## Launchers
 
 `launcher setup`, `install`, `status`, `check` and managed software repair are
