@@ -20,7 +20,9 @@ test('buildInfoLine includes dirty version, hash, date, and age', () => {
   assert.equal(buildInfoLine(null, 0), 'vecnet dev');
   // A release from npm knows its version only.
   assert.equal(buildInfoLine({ version: '0.3.0', commit: 'unknown', commit_date: 'unknown' }, 0), 'vecnet 0.3.0');
-  assert.equal(buildInfoLine({ version: '0.3.0', commit: 'aaaa111', commit_date: 'unknown' }, 0), 'vecnet 0.3.0 · aaaa111');
+  for (const commit_date of ['unknown', null, undefined]) {
+    assert.equal(buildInfoLine({ version: '0.3.0', commit: 'aaaa111', commit_date }, 1e12), 'vecnet 0.3.0 · aaaa111');
+  }
 });
 
 const A = { ok: true, version: '0.2.6', commit: 'aaaa111', commit_date: '2026-12-01T00:00:00Z' };
