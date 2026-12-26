@@ -399,6 +399,45 @@ func TestLauncherUpgradeRemovesOldPrivateCopies(t *testing.T) {
 	}
 }
 
+// A failed release leaves a newer copy than the one that ran before.
+func TestLauncherUpgradeKeepsTheCopyThatRanBefore(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	bin := filepath.Join(f.paths.Data, "bin")
+	upgrade := func(version string, fails bool) string {
+		t.Helper()
+		program := []byte("the program of " + version)
+		launcherTestBinary(t, program)
+		localVersion = version
+		failure := filepath.Join(state, "fail-restart")
+		if fails {
+			if err := os.WriteFile(failure, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(failure)
+		}
+		done, err := a.repairLauncherArtifact(project, art)
+		if (err != nil) != fails {
+			t.Fatalf("%s: %v", version, err)
+		}
+		if err == nil {
+			art = done
+		}
+		return launcherHash(program)
+	}
+	before := upgrade("0.3.0", false)
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(bin, before), old, old); err != nil {
+		t.Fatal(err)
+	}
+	upgrade("0.3.1", true)
+	current := upgrade("0.3.2", false)
+	for name, digest := range map[string]string{"0.3.0, which ran before": before, "0.3.2, which runs": current} {
+		if _, err := os.Stat(filepath.Join(bin, digest, "vecnet")); err != nil {
+			t.Errorf("the copy of %s: %v", name, err)
+		}
+	}
+}
+
 // launcherTestProcess starts a process that looks like the launcher which a repair
 // by the running version starts, and returns its id. It waits for input.
 func launcherTestProcess(t *testing.T, f launcherFixture) int {

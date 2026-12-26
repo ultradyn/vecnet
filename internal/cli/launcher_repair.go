@@ -1165,7 +1165,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	_ = root.Remove(launcherDeferredFile)
-	launcherPruneBinaries(ctx, target.Meta)
+	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version
 	return done, nil

@@ -21,13 +21,14 @@ const (
 var launcherCopyName = regexp.MustCompile(`[0-9a-f]{64}`)
 
 // launcherPruneBinaries removes old private copies of the CLI. All launchers of
-// this user share them, so one that any unit, record or process names stays, and
-// so does the newest of the others, which is the one before. Nothing is reported:
-// what cannot be judged or removed now is left for the next upgrade.
-func launcherPruneBinaries(ctx context.Context, meta launcherManaged) {
+// this user share them, so one that any unit, record or process names stays. So do
+// the copy with the digest before, which ran until now, and the newest of the
+// others. Nothing is reported: what cannot be judged or removed now is left for the
+// next upgrade.
+func launcherPruneBinaries(ctx context.Context, meta launcherManaged, before string) {
 	ctx, cancel := context.WithTimeout(ctx, launcherPruneLimit)
 	defer cancel()
-	used := map[string]bool{}
+	used := map[string]bool{before: true}
 	note := func(raw []byte) {
 		for _, name := range launcherCopyName.FindAll(raw, -1) {
 			used[string(name)] = true
