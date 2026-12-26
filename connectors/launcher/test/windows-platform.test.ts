@@ -728,20 +728,24 @@ function lookupIn(cwd: string, env: NodeJS.ProcessEnv): string {
 test('the native Codex lookup never takes a codex.exe through the working directory of the launcher', t => {
   const dir = sandbox(t), drive = windows ? dir.slice(0, 2) : 'C:';
   // A drive without a slash means the working directory on it. Elsewhere it is the name of a directory.
-  for (const planted of ['', 'tools', npmCodex, join('roaming', npmCodex), ...(windows ? [] : [drive, join(drive, npmCodex)])]) {
+  // A path without its drive is on that of the working directory.
+  const driveless = windows ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/')] : [];
+  for (const planted of ['', 'tools', npmCodex, join('roaming', npmCodex), join('AppData', 'Roaming', npmCodex), ...(windows ? [] : [drive, join(drive, npmCodex)])]) {
     mkdirSync(join(dir, planted), { recursive: true }); writeFileSync(join(dir, planted, 'codex.exe'), '');
   }
-  for (const entry of ['', '""', "''", '"', "'", ';', '.', '"."', './', drive, `"${drive}"`, 'tools', '"tools"', '"tools', '.\\tools', './tools']) for (const PATH of [entry, `${entry};${join(dir, 'missing')}`, `${join(dir, 'missing')};${entry}`]) {
+  for (const entry of ['', '""', "''", '"', "'", ';', '.', '"."', './', drive, `"${drive}"`, 'tools', '"tools"', '"tools', '.\\tools', './tools', ...driveless]) for (const PATH of [entry, `${entry};${join(dir, 'missing')}`, `${join(dir, 'missing')};${entry}`]) {
     assert.throws(() => lookupIn(dir, { PATH }), { message: 'codex_native_binary_unavailable' }, PATH);
   }
-  for (const APPDATA of ['', '.', drive, 'roaming', './roaming']) assert.throws(() => lookupIn(dir, { APPDATA }), { message: 'codex_native_binary_unavailable' }, APPDATA);
+  for (const APPDATA of ['', '.', drive, 'roaming', './roaming', ...driveless.map(path => path + '/roaming')]) assert.throws(() => lookupIn(dir, { APPDATA }), { message: 'codex_native_binary_unavailable' }, APPDATA);
+  for (const user of ['', '.', drive, ...driveless]) for (const key of ['HOME', 'USERPROFILE']) assert.throws(() => lookupIn(dir, { [key]: user }), { message: 'codex_native_binary_unavailable' }, `${key}=${user}`);
 });
-test('the native Codex lookup takes an absolute entry of PATH, also a quoted one, and an absolute APPDATA', t => {
-  const dir = sandbox(t), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon'), npm = join(dir, 'roaming', npmCodex);
-  for (const path of [plain, semi, npm]) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'codex.exe'), ''); }
+test('the native Codex lookup takes an absolute entry of PATH, also a quoted one, and an absolute APPDATA and HOME', t => {
+  const dir = sandbox(t), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon'), npm = join(dir, 'roaming', npmCodex), home = join(dir, 'user', 'AppData', 'Roaming', npmCodex);
+  for (const path of [plain, semi, npm, home]) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'codex.exe'), ''); }
   for (const entry of [plain, `"${plain}"`, `'${plain}'`, `${plain}"`, `"${plain}`]) assert.equal(lookupIn(dir, { PATH: `${join(dir, 'missing')};${entry}` }), join(plain, 'codex.exe'), entry);
   assert.equal(lookupIn(dir, { PATH: `"${semi}";${plain}` }), join(semi, 'codex.exe'));
   assert.equal(lookupIn(dir, { APPDATA: join(dir, 'roaming') }), join(npm, 'codex.exe'));
+  for (const key of ['HOME', 'USERPROFILE']) assert.equal(lookupIn(dir, { [key]: join(dir, 'user') }), join(home, 'codex.exe'), key);
 });
 
 test('Windows held helper receives only the CLI environment allowlist, not session or auth data', { skip: !windows }, async t => {
