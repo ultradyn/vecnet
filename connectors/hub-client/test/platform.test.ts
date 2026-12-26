@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { cliEnvironment, commandInvocation, envValue, terminateProcess, userHome } from '../src/platform.ts';
+import { dirname, isAbsolute, join } from 'node:path';
+import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -44,14 +44,139 @@ test('Windows PATH executable suffix and npm cmd shim preserve argv without shel
   const script = join(dir, 'argv.mjs'), marker = join(dir, 'must-not-exist');
   writeFileSync(script, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
   writeFileSync(join(bin, 'fixture.CMD'), `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+  writeFileSync(join(bin, 'fixture'), '#!/bin/sh\nexit 1\n'); // npm puts one beside each shim, and Windows cannot run it.
   const env = { ...process.env, PATH: bin + ';' + dirname(process.execPath) };
   const args = ['', 'hello world', '🌊', '"quoted"', 'foo&bar', '%PATH%', '!test!', `& echo owned > "${marker}"`, '{"json":"x"}', 'C:\\tail\\'];
-  assert.throws(() => commandInvocation(['fixture', 'text\r\nwhoami'], env), /newline/);
-  assert.throws(() => commandInvocation(['fixture', 'x'.repeat(8192)], env), /input_too_large/);
+  assert.throws(() => commandInvocation(['fixture', 'text\r\nwhoami'], env), /line break/);
+  assert.throws(() => commandInvocation(['fixture', 'x'.repeat(8192)], env), /too long/);
   const command = commandInvocation(['fixture', ...args], env);
   const result = spawnSync(command.file, command.args, { ...command, env, encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), args);
   assert.throws(() => readFileSync(marker), { code: 'ENOENT' });
+});
+/** What npm, and pnpm and yarn, write as the .cmd of a script. Without a node.exe beside it cmd.exe looks for "node". */
+const shims = {
+  npm: ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0', '', 'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '', 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\agent.mjs" %*', ''],
+  pnpm: ['@SETLOCAL', '@IF EXIST "%~dp0\\node.exe" (', '  "%~dp0\\node.exe"  "%~dp0\\agent.mjs" %*', ') ELSE (', '  @SET PATHEXT=%PATHEXT:;.JS;=;%', '  node  "%~dp0\\agent.mjs" %*', ')', ''],
+};
+test('the shims of npm, pnpm and yarn on Windows run the node of PATH, never one in the working directory', { skip: process.platform !== 'win32' }, t => {
+  const dir = directory(t), bin = join(dir, 'space bin'); mkdirSync(bin);
+  writeFileSync(join(bin, 'agent.mjs'), 'process.stdout.write(JSON.stringify([process.execPath.toLowerCase(), ...process.argv.slice(2)])); process.exitCode = 7;');
+  for (const [name, lines] of Object.entries(shims)) writeFileSync(join(bin, name + '.cmd'), lines.join('\r\n'));
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: bin + ';' + dirname(process.execPath) }; delete env.NoDefaultCurrentDirectoryInExePath;
+  const args = ['', 'hello world', '"quoted"', 'foo&bar|^x', '%PATH%', '!test!', '(a) <b>', '{"json":"x"}', 'C:\\tail\\'];
+  const right = `7 ${JSON.stringify([process.execPath.toLowerCase(), ...args])}`, results: Record<string, string> = {}, expected: Record<string, string> = {};
+  for (const planted of ['node.exe', 'node.cmd', 'node.bat']) {
+    const cwd = join(dir, 'with ' + planted), path = join(cwd, planted); mkdirSync(cwd);
+    if (planted === 'node.exe') copyFileSync(process.execPath, path); // The script tells which program runs it.
+    else writeFileSync(path, `@echo planted ${planted}\r\n`);
+    for (const name of Object.keys(shims)) {
+      const command = commandInvocation([name, ...args], env, cwd);
+      const result = spawnSync(command.file, command.args, { ...command, cwd, env, encoding: 'utf8', windowsHide: true });
+      results[`${name}, planted ${planted}`] = `${result.status} ${result.stdout}${result.stderr}`; expected[`${name}, planted ${planted}`] = right;
+    }
+  }
+  assert.deepEqual(results, expected);
+});
+/** Looks commands up as on Windows, among empty files with these names. */
+function windowsLookup(t: Parameters<typeof directory>[0], ...names: string[]) {
+  const dir = directory(t), platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  for (const name of names) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), ''); }
+  t.after(() => { Object.defineProperty(process, 'platform', platform); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  const env = { PATH: [join(dir, 'first'), join(dir, 'second')].join(';'), PATHEXT: '.COM;.EXE;.BAT;.CMD;.JS', SystemRoot: dir };
+  return { dir, env, run: (...argv: string[]) => commandInvocation(argv, env, dir), look: (more: object) => commandInvocation(['tool'], { ...env, ...more }, dir).file };
+}
+test('on Windows a bare name finds the npm shim, never the shell script beside it or in an earlier PATH directory', t => {
+  const { dir, run } = windowsLookup(t, 'first/tool', 'second/tool', 'second/tool.CMD', 'first/native', 'first/native.EXE', 'first/script');
+  const shim = run('tool', 'x'); assert.equal(shim.file, join(dir, 'System32', 'cmd.exe'));
+  assert.ok(shim.windowsVerbatimArguments && shim.args.at(-1)!.replaceAll('^', '').includes(join(dir, 'second', 'tool.CMD')), shim.args.at(-1));
+  assert.deepEqual(run('native', 'x'), { file: join(dir, 'first', 'native.EXE'), args: ['x'] });
+});
+test('on Windows cmd.exe is told to skip the working directory before it reads the batch file', t => {
+  const { run } = windowsLookup(t, 'first/tool.CMD');
+  for (const command of ['tool', './first/tool', './first/tool.CMD']) assert.match(run(command, 'x').args.at(-1)!, /^"set NoDefaultCurrentDirectoryInExePath=1&[^&]*tool\.CMD /i, command);
+});
+test('on Windows a bare name that PATH does not have starts nothing from the working directory, and fails like a missing program', t => {
+  // Windows itself looks for a bare name in the working directory first, and so does cmd.exe.
+  const { dir, env, run } = windowsLookup(t, 'first/script', 'script.EXE', 'absent.EXE', 'absent.CMD', 'planted.BAT');
+  env.PATH = `;;${env.PATH};`; // An empty entry does not mean the working directory either.
+  for (const name of ['script', 'absent', 'absent.EXE', 'absent.CMD', 'planted', 'planted.BAT', 'nowhere']) {
+    const command = run(name, 'x'); assert.ok(isAbsolute(command.file) && command.file.includes(name), command.file); assert.deepEqual(command.args, ['x']);
+    const { error } = spawnSync(command.file, command.args, { ...command, cwd: dir, env });
+    assert.equal((error as NodeJS.ErrnoException | undefined)?.code, 'ENOENT', name);
+  }
+});
+test('the entries of a Windows PATH may be quoted, whole or at one end, and hold a semicolon in quotes', () => {
+  for (const [path, entries] of [
+    ['C:\\a;D:\\b c\\', ['C:\\a', 'D:\\b c\\']], [';;C:\\a;;', ['C:\\a']], ['', []],
+    ['"C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ["'C:\\b c';D:\\d", ['C:\\b c', 'D:\\d']],
+    ['C:\\b c";D:\\d', ['C:\\b c', 'D:\\d']], ['"C:\\b c;D:\\d', ['C:\\b c', 'D:\\d']],
+    ['"C:\\semi;colon";D:\\d', ['C:\\semi;colon', 'D:\\d']], ["'C:\\semi;colon';D:\\d", ['C:\\semi;colon', 'D:\\d']], ["C:\\it's;D:\\d", ["C:\\it's", 'D:\\d']], ['"";D:\\d', ['D:\\d']],
+    ['C:\\a";D:\\b"', ['C:\\a', 'D:\\b']], ['"C:\\a"\\b;D:\\d', ['C:\\a"\\b', 'D:\\d']], ['"C:\\it\'s;x";D:\\d', ["C:\\it's;x", 'D:\\d']],
+    ['""C:\\a"";D:\\d', ['"C:\\a"', 'D:\\d']], [' C:\\a ;D:\\d', [' C:\\a ', 'D:\\d']],
+  ] as const) assert.deepEqual(windowsPathEntries(path), entries, path);
+});
+test('on Windows a program is found through a quoted entry of PATH, and through one with a stray quote', t => {
+  const { dir, look } = windowsLookup(t, 'with space/tool.EXE', 'semi;colon/tool.EXE'), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon');
+  for (const entry of [plain, `"${plain}"`, `'${plain}'`, `${plain}"`, `"${plain}`]) assert.equal(look({ PATH: `${join(dir, 'missing')};${entry}` }), join(plain, 'tool.EXE'), entry);
+  assert.equal(look({ PATH: `"${semi}";${plain}` }), join(semi, 'tool.EXE'));
+});
+test('on Windows an app of the Microsoft Store is found in PATH by its bare name', t => {
+  const { dir, run } = windowsLookup(t, 'first/other'), alias = join(dir, 'first', 'app.EXE'), { statSync, lstatSync } = fs;
+  // Node reads such an alias as a link that it cannot follow.
+  const mocks = [t.mock.method(fs, 'statSync', (path: string) => { if (path === alias) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return statSync(path); }),
+    t.mock.method(fs, 'lstatSync', (path: string) => path === alias ? { isSymbolicLink: (): boolean => true } : lstatSync(path))];
+  t.after(() => { for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
+  assert.deepEqual(run('app', 'x'), { file: alias, args: ['x'] });
+});
+test('on Windows a bare name is looked up in the PATH of this process when the child is given none, as Windows does', t => {
+  const { dir, env, look } = windowsLookup(t, 'first/tool.EXE'), path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; }); process.env.PATH = env.PATH;
+  assert.equal(look({ PATH: undefined }), join(dir, 'first', 'tool.EXE'));
+  assert.notEqual(look({ PATH: '' }), join(dir, 'first', 'tool.EXE'));
+});
+test('on Windows a PATHEXT with spaces, or without any usable extension, still finds the shim', t => {
+  const { dir, look } = windowsLookup(t, 'first/tool', 'first/tool.CMD');
+  for (const PATHEXT of ['.COM; .EXE; .CMD', ' .CMD ', '', ';', '.JS;.PY', undefined]) assert.equal(look({ PATHEXT }), join(dir, 'System32', 'cmd.exe'), String(PATHEXT));
+  assert.notEqual(look({ PATHEXT: '.EXE' }), join(dir, 'System32', 'cmd.exe'));
+});
+test('on Windows a path without an extension means the shim or program with that name, and the exact file only without one', t => {
+  const { dir, run } = windowsLookup(t, 'npm/agent', 'npm/agent.CMD', 'npm/alone', 'npm/native', 'npm/native.EXE');
+  for (const path of [join(dir, 'npm', 'agent'), './npm/agent']) assert.equal(run(path).file, join(dir, 'System32', 'cmd.exe'), path);
+  assert.equal(run(join(dir, 'npm', 'native')).file, join(dir, 'npm', 'native.EXE'));
+  assert.equal(run(join(dir, 'npm', 'alone')).file, join(dir, 'npm', 'alone'));
+});
+test('a batch file refuses a line break and a too long command in plain words, without the text of the arguments', t => {
+  const { run } = windowsLookup(t, 'first/tool.CMD', 'first/native.EXE');
+  for (const [arg, says] of [['secret\nwhoami', /^tool\.CMD is a batch file, which cannot take an argument with a line break\./], ['secret'.repeat(1400), /^the command with its quoting is too long for the batch file tool\.CMD\./i]] as const) {
+    assert.throws(() => run('tool', arg), (error: Error) => says.test(error.message) && / Use a native \.exe\b/.test(error.message) && !error.message.includes('secret'));
+    assert.deepEqual(run('native', arg).args, [arg]);
+  }
+});
+test('a command closes soon after its end, with all that it wrote, although a process holds its output', { timeout: 20000 }, async t => {
+  // On Linux more than the stream reads ahead, and less than the pipe holds: the command must not wait for its reader.
+  const size = process.platform === 'linux' ? 80000 : 5000;
+  const holder = `require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })`;
+  const child = spawn(process.execPath, ['-e', `const holder = ${holder}; holder.unref();
+process.stderr.write(String(holder.pid), () => process.stdout.write('x'.repeat(${size}), () => process.exit(3)));`], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = 0, pid = ''; child.stderr.on('data', part => { pid += part; });
+  t.after(() => { if (pid) try { process.kill(Number(pid), 'SIGKILL'); } catch { /* It has ended. */ } });
+  closeAfterExit(child);
+  // Nothing is read yet when the command ends, and then this process stands still for longer than the output is kept.
+  child.once('exit', () => {
+    child.stdout.on('data', part => { out += part.length; });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  });
+  assert.deepEqual(await once(child, 'close'), [3, null]); assert.equal(out, size);
+  assert.ok(process.kill(Number(pid), 0), 'it waited for the holder');
+});
+test('the wait for held output does not keep this process alive', async () => {
+  const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }), counts: number[] = [];
+  const count = () => { counts.push(process.getActiveResourcesInfo().filter(name => name === 'Timeout').length); };
+  child.once('exit', count); closeAfterExit(child); child.once('exit', count); // Only what closeAfterExit() does lies between the two.
+  await once(child, 'exit'); assert.equal(counts[1], counts[0]);
 });
 test('process termination kills an owned subprocess tree', { timeout: 10000 }, async t => {
   const dir = directory(t), heartbeat = join(dir, 'heartbeat');

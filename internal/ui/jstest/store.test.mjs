@@ -206,7 +206,8 @@ test('503 reconnect keeps the last cursor and shows one reconnecting state per o
   const seen = [];
   h.store.onConn(state => seen.push(state));
   await h.run();
-  assert.deepEqual(h.calls.slice(1, 4), Array(3).fill({ after: 'e3.4', wait: 25 }));
+  // The first poll that the hub answers must not be held for 25 s.
+  assert.deepEqual(h.calls.slice(1, 4), [25, 0, 0].map(wait => ({ after: 'e3.4', wait })));
   assert.deepEqual(h.acks, ['e3.4', 'e3.5']);
   assert.deepEqual(seen, ['live', 'reconnecting', 'live', 'stopped']);
 });
@@ -487,6 +488,7 @@ test('5xx backs off 1,2,4…30 s with fake sleep; success resets', async () => {
   const h = hub([
     down(), () => (states.push(h.store.conn()), down()), down(), down(), down(), down(), down(),
     () => (states.push(h.store.conn()), { events: [], next_cursor: 'e1.1' }),
+    { events: [], next_cursor: 'e1.1' }, // a held poll that ends well: the hub is back
     () => (states.push(h.store.conn()), down()),
     new APIError(0, 'network', 'unreachable'),
     { events: [], next_cursor: 'e1.1' },
@@ -502,7 +504,7 @@ test('reconnect delays have bounded jitter, cap at 30 s and reset after recovery
     const down = () => new APIError(503, 'unavailable', 'restarting');
     const h = hub([
       ...Array.from({ length: 8 }, down),
-      { events: [], next_cursor: 'e1.1' }, down(),
+      { events: [], next_cursor: 'e1.1' }, { events: [], next_cursor: 'e1.1' }, down(),
     ], { random });
     await h.run();
     assert.ok(h.sleeps[0] >= 800 && h.sleeps[0] <= 1200);

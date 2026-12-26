@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { openDeliveryLease } from '../src/codex/connector-status.ts';
-import { createClaudeStatus } from '../src/delivery/claude-status.ts';
+import { createClaudeSnapshots, createClaudeStatus } from '../src/delivery/claude-status.ts';
 import type { ClaudeSnapshot } from '../src/delivery/claude-status.ts';
 import { until } from './daemon-harness.ts';
 
@@ -155,4 +155,41 @@ test('an old snapshot without admission.canary stays valid as canary=false and n
     await other.stop();
     assert.equal(existsSync(s.sidecar), false, `canary ${String(bad)} published a sidecar`);
   }
+});
+
+test('what the CLI could not read keeps the row valid and never reaches the strict sidecar', unix, async t => {
+  const s = fixture(t), lease = await openDeliveryLease(s.authority, euid, { env: s.env });
+  assert.ok(lease); t.after(() => lease!.close());
+  const row = { binding_key: 'ab'.repeat(32), generation: '01'.repeat(16), state: 'blocked' as const, reason: 'cannot read the claude session registry row' };
+  const status = createClaudeStatus({ ...s, fetchSnapshot: async () => ({ version: 1, bindings: [{ ...row,
+    admission: { live: true, policy: true, version_qualified: true, canary: true, witness: true, unread: 'session' } }] }) });
+  status.start(); await until(() => existsSync(s.sidecar), 'sidecar published');
+  assert.deepEqual(JSON.parse(readFileSync(s.sidecar, 'utf8')).bindings, [row]); await status.stop();
+});
+
+test('the status publisher takes the snapshot of the delivery adapter only while that is recent and good', async () => {
+  const clock = fakeClock(100_000), good = (generation: string) => ({ version: 1 as const, bindings: [{ binding_key: 'ab'.repeat(32), generation: generation.repeat(32), state: 'registered' as const }] });
+  const answers: (() => Promise<ClaudeSnapshot | undefined>)[] = []; let runs = 0;
+  const snapshots = createClaudeSnapshots({ clock, run: () => { runs++; return answers.shift()!(); } });
+  const answer = (value: unknown) => { answers.push(async () => value as ClaudeSnapshot | undefined); };
+  // Nothing to take yet, as when no delivery adapter runs.
+  answer(good('1')); assert.deepEqual(await snapshots.recent(), good('1')); answer(good('2')); assert.deepEqual(await snapshots.recent(), good('2')); assert.equal(runs, 2);
+  // One that still runs is awaited, and the next one replaces it.
+  let done!: (value: ClaudeSnapshot) => void; answers.push(() => new Promise(resolve => { done = resolve; }));
+  const fresh = snapshots.fresh(), recent = snapshots.recent(); done(good('3'));
+  assert.deepEqual([await fresh, await recent], [good('3'), good('3')]); assert.equal(runs, 3);
+  clock.advance(5000); answer(good('4')); assert.deepEqual(await snapshots.fresh(), good('4'), 'the adapter never takes an old one'); assert.equal(runs, 4);
+  clock.advance(11_999); assert.deepEqual(await snapshots.recent(), good('4')); assert.equal(runs, 4);
+  clock.advance(1); answer(good('5')); assert.deepEqual(await snapshots.recent(), good('5')); assert.equal(runs, 5);
+  for (const bad of [undefined, { version: 1, bindings: [{}] }]) {
+    answer(bad); await snapshots.fresh(); answer(good('6')); assert.deepEqual(await snapshots.recent(), good('6'));
+  }
+  assert.equal(runs, 9);
+});
+
+test('the status publisher takes no snapshot from the future after the clock was set back', async () => {
+  let now = 100_000, runs = 0;
+  const snapshots = createClaudeSnapshots({ clock: { now: () => now }, run: async () => { runs++; return snapshot; } });
+  await snapshots.fresh(); await snapshots.recent(); assert.equal(runs, 1);
+  now -= 1; await snapshots.recent(); assert.equal(runs, 2); now -= 3_600_000; await snapshots.recent(); assert.equal(runs, 3);
 });

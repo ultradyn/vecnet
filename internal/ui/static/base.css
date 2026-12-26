@@ -227,7 +227,7 @@ a.plink:hover,span.plink:hover{color:var(--violet);border-bottom-color:var(--vio
 :root[data-theme=light]{scrollbar-color:var(--line2) var(--bg)}
 :root[data-theme=light]:hover{scrollbar-color:#3d4a73 var(--bg)}
 :root[data-theme=light] :is(#login,#toast,.skip,.notices,.side,main:not(:has(>#view>.rx-pick)),#view:has(>.rx-pick)>*,aside){filter:invert(1) hue-rotate(180deg)}
-/* The reaction picker shows over the Details button, so a thread's main is not
+/* The reaction picker shows over the Details panel, so a thread's main is not
    one layer: its rows have the filter, and its scrollbar the inverted colours.
    A highlighted message (.msg.target) reaches 12px past the list. */
 :root[data-theme=light] main:has(>#view>.rx-pick){background:none;scrollbar-color:#bdc8e7 transparent}

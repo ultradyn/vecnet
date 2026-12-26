@@ -814,6 +814,9 @@ func (h *Hub) resolveSender(ctx context.Context, tx *sql.Tx, c auth.Caller, as s
 	if err != nil {
 		return sender{}, err
 	}
+	if err := h.credentialStands(ctx, tx, c); err != nil {
+		return sender{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE peers SET last_seen=? WHERE peer_id=?`, h.nowStr(), snd.peer); err != nil {
 		return sender{}, fmt.Errorf("hub: observe peer action: %w", err)
 	}

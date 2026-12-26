@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,7 +21,6 @@ import (
 	"github.com/XertroV/vecnet/internal/egress"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/mcpdiag"
-	"github.com/XertroV/vecnet/internal/store"
 )
 
 // Limits on client registration, which anyone may attempt. maxClients is the
@@ -176,16 +174,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errTooManyClients):
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "registration is closed for now")
 		return
-	case errors.Is(err, store.ErrBusy):
-		// The answer of every other write, 503 storage_busy, with an error code
-		// that OAuth clients know.
-		slog.Warn("storage busy", "err", err)
-		w.Header().Set("Retry-After", "1")
-		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
-			"storage_busy: the hub's database is busy, so nothing was registered; try again in a second")
-		return
 	case err != nil:
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "internal")
+		writeOAuthFailure(w, r, err, "nothing was registered")
 		return
 	}
 	hosts := make([]string, 0, len(m.RedirectURIs))

@@ -337,6 +337,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	if err != nil {
 		return nil, err
 	}
+	cleanup := context.WithoutCancel(ctx) // drop deletes also when the credential has ended
 	ctx = events.WithSubscriber(ctx, principal.Caller)
 	sub, created, err := s.Events.Upsert(ctx, events.Subscription{
 		PrincipalKind: kind, PrincipalID: id, PeerID: peer, Name: p.Name, URL: p.Delivery.URL,
@@ -353,7 +354,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 		if !created {
 			return
 		}
-		if err := s.Events.Delete(context.WithoutCancel(ctx), kind, id, p.Delivery.URL, p.Name, args); err != nil {
+		if err := s.Events.Delete(cleanup, kind, id, p.Delivery.URL, p.Name, args); err != nil {
 			slog.Error("mcp: drop unverified subscription", "subscription", sub.ID, "err", err)
 		}
 	}
@@ -477,7 +478,8 @@ func (s *Server) auditSubscribe(ctx context.Context, sub events.Subscription) er
 
 // eventsUnsubscribe deletes the caller's subscription with this key; the key
 // includes the principal, so another account's call touches nothing, and it
-// answers {} whether or not a row existed.
+// answers {} whether or not a row existed. If the caller's credential ends before
+// the delete, the error is auth.ErrUnauthenticated and the row stays.
 func (s *Server) eventsUnsubscribe(ctx context.Context, _ *Session, req *Request) (any, error) {
 	if req.IsNotification() {
 		return nil, nil
@@ -529,7 +531,7 @@ func (s *Server) eventsUnsubscribe(ctx context.Context, _ *Session, req *Request
 	if findErr != nil && !errors.Is(findErr, events.ErrNotFound) {
 		return nil, findErr
 	}
-	if err := s.Events.Delete(ctx, kind, id, p.Delivery.URL, p.Name, args); err != nil {
+	if err := s.Events.Delete(events.WithSubscriber(ctx, principal.Caller), kind, id, p.Delivery.URL, p.Name, args); err != nil {
 		return nil, fmt.Errorf("mcp: unsubscribe: %w", err)
 	}
 	events.LogLifecycle("events.unsubscribe", sub, map[string]any{"method": "events/unsubscribe", "result": "unsubscribed"})

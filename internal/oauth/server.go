@@ -10,6 +10,8 @@ package oauth
 
 import (
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -120,6 +122,32 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 	oauthReason(w, code)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
+}
+
+// writeOAuthFailure answers a request that the hub itself could not carry out, and
+// logs the cause, of which the answer says nothing. A write that could not start is
+// the 503 of every other write, with an error code that OAuth clients know; undone
+// says what it left.
+func writeOAuthFailure(w http.ResponseWriter, r *http.Request, err error, undone string) {
+	if errors.Is(err, store.ErrBusy) {
+		slog.Warn("storage busy", "err", err)
+		w.Header().Set("Retry-After", "1")
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
+			"storage_busy: the hub's database is busy, so "+undone+"; try again in a second")
+		return
+	}
+	logFailure(r, err)
+	writeOAuthError(w, http.StatusInternalServerError, "server_error", "internal")
+}
+
+// logFailure logs err as an error of the hub, unless the client hung up: that ends
+// the request's context, and whatever the request was doing fails with it.
+func logFailure(r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		slog.Info("oauth: the client hung up", "err", err)
+		return
+	}
+	slog.Error("oauth: internal error", "err", err)
 }
 
 // authServerMetadata is RFC 8414.

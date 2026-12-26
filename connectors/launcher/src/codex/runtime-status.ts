@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
 import { ownerArgs, ownerOf, validOwner } from './ownership.ts';
-import { cliEnvironment, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 
 /** Public, bounded metadata only. Never serialize a binding or an RPC error. */
 export interface RuntimeSnapshot {
@@ -49,9 +49,7 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
     };
     child.once('error', () => finish(false));
     child.stdout.setEncoding('utf8').on('data', (part: string) => { if (output.length < 1024) output += part; });
-    // A process that the command started can outlive it and hold the output, and 'close' would wait for that one. What the
-    // command wrote is in the pipe by now; after a standstill the pipe is read between the timer and the immediate.
-    child.once('exit', () => setTimeout(() => setImmediate(() => child.stdout.destroy()), 200).unref());
+    closeAfterExit(child);
     child.once('close', code => finish(code === 0 || (refusedReason(output) && 'reason_refused')));
     child.stdin.on('error', () => {});
     signal.addEventListener('abort', kill, { once: true });

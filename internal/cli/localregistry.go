@@ -378,9 +378,10 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
 	defer cancel()
 	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
-	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery.
+	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery; its
+	// limit for the search holds, as for the hooks (hookGit).
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "GIT_") {
+		if !strings.HasPrefix(e, "GIT_") || strings.HasPrefix(e, "GIT_CEILING_DIRECTORIES=") {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}

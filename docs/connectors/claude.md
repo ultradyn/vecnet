@@ -84,7 +84,10 @@ prints `credentials saved; automatic setup unsupported: …` — the profile is
 enrolled, but session registration stays on the legacy hook path until a
 session hook registers the root. `hook install` writes three hooks. The
 silent SessionStart one performs the passive registration when a session
-starts (no hub request, no output); the first verified user prompt can also
+starts (no hub request, no output). Claude Code can write the session's own
+registry row a moment after it has started the hook, so the hook waits up to
+half a second for it. A session whose row comes later is not registered until its
+first prompt. The first verified user prompt can also
 register or renew it before the ordinary legacy delivery path,
 byte-identically. An install made before the SessionStart hook existed
 registers on the first prompt until `hook install` is run again. Vecnet
@@ -144,7 +147,10 @@ vecnet --net P claude resolve <delivery-id> --expect-generation G --retry --conf
 owns (`delivery.sqlite` beside the bindings authority): opaque ids, states,
 dispositions and reasons for the addressed scope — never message bodies,
 credentials or scope coordinates. At most 256 rows are shown; only the oldest
-settled rows are hidden and the truncation is noted.
+settled rows are hidden and the truncation is noted. `state=released
+disposition=attempted` means that the wake was handed to Claude Code; whether
+the session took it is not known; the message stays in the inbox until it is
+acknowledged.
 
 The ledger is a live SQLite database the delivery daemon writes to. Opening
 `delivery.sqlite` read-write while the daemon runs — for example a plain
@@ -221,10 +227,33 @@ What an admitted scope does:
   inbox, and still witnessed by the config at the binding's own stored path
   (the profile, hub, pinned identity and caller witness). More than one
   qualifying row admits none.
+- **A binding that cannot be checked** is neither admitted nor withdrawn. That
+  is so when nothing that was read refuses it, but its config, the saved hub
+  keys, the boot id, the process entry, the Claude config directory, the session
+  row or the socket could not be read, or a file is empty or only half written.
+  A file that is gone does refuse it. Until it can be checked the host sends and
+  stages nothing for it, and keeps its claims, its cursor and its watch. It logs
+  `claude_delivery_binding_unread` once, with a word for what could not be read,
+  and `claude_delivery_binding_recovered` when that is over. Then it goes on
+  where it was, also with the wakes that came in meanwhile, but first it reads
+  the inbox from the hub's acked cursor: a wake whose message was acked in the
+  meantime is not sent. The wakes wait for that check, but not for long: when it
+  has failed twice or taken 15 seconds since its last answer, or needs more than
+  5 reads of at most 200 events, the host logs `claude_delivery_ack_check_given_up` once and sends
+  them all in their order, so one whose message was already acked can come once
+  more. A runtime snapshot that fails as a whole leads to no such check, so that
+  can happen after it too.
 - **Pinned children.** Every child the host runs for that scope (the inbox
   read, the watch and the ack-window read) runs with `VECNET_CONFIG` set to
   the binding's own config, never the daemon's default. A binding whose
   config path is missing or not absolute is never admitted.
+- **A watch that keeps ending** is started again after 1, 2, 4, 8, 15, 30 and
+  then every 60 seconds, while the host still reads the inbox every 10
+  seconds. The third failure in a row is logged once as
+  `claude_delivery_watch_failing`, with the exit code, and
+  `claude_delivery_watch_recovered` follows when the watch works again. To see
+  why it fails, run `vecnet --net P watch --json`, with `VECNET_CONFIG` set to
+  the binding's config file if that is not your default one.
 - **New arrivals only.** Every admission baselines at head. A scope's first
   admission, every re-admission after the canary or policy was withdrawn and
   returned (including a config-witness lapse), and the first admitted pass
@@ -270,12 +299,23 @@ window. Exit codes:
 | ---- | ------- | -------------------- |
 | 0 | Full write and EOF flush. Never proof the session showed it. | `released` / `attempted` |
 | 3 | Connect failed; zero bytes. | `refused` / `connect_refused_or_timeout` |
-| 5 | Refused before any write: resolution, admission, generation, config witness, lock wait (one second), socket type, frame size, peer identity, the pre-write recheck, or the one-second window expiring before the write began; zero bytes. | `refused` / `refused_before_write` |
+| 5 | Refused before any write: resolution, admission, generation, config witness, lock wait (one second), socket type, frame size, peer identity, the pre-write recheck, or the one-second window expiring before the write began; zero bytes. | `refused` / `refused_before_write`, or none if stderr says `not checked` (below) |
 | 4 | Write failure, partial write, or a recovered internal fault: bytes may have left. | `uncertain` / `write_failed_or_outcome_unknown` |
 | 2 | Flag parsing only. | as 4 |
 
 The host also treats a signal, a timeout or any unmapped code as `uncertain`
-(4), and a child that never spawned as a definite refusal (5). Older claims
+(4). If the child cannot be started, for example because the daemon is out of
+file descriptors, nothing was sent. The same holds when it exits with 5 and its
+stderr begins with `vecnet: claude deliver: not checked`: it could not read
+something that decides the binding, get the lock, or open a connection because
+the system is short of file descriptors or memory, and nothing that it did read
+refuses the binding. The claim stays `reserved` and is tried
+again after 1, 2, 4, 8, 15, 30 and then every 60 seconds, and later claims wait
+behind it. If it still cannot be started an hour after it was reserved, and
+later ones wait, it becomes `expired` with the reason `never_started`; its
+message stays in the inbox. The third failure in a row is logged once as
+`claude_delivery_start_failing`, and `claude_delivery_start_recovered` follows
+when a send starts again. Older claims
 may still carry the earlier reason string `write_failed_or_partial`; it
 means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
 `attempting` claim is never resent automatically.
@@ -290,7 +330,9 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   The flag is inferred from absence, so it also covers a delivery the hub
   expired or purged unacked; it is not a confirmation the hub sent. A
   truncated or failed read marks nothing. Live (`reserved`/`attempting`)
-  claims are never marked.
+  claims are never marked, except that a `reserved` claim whose send cannot
+  be started, or that waited while its binding could not be checked, becomes
+  `expired` (`gone_before_start`) once its delivery is absent.
 - **Retirement.** In the claim's own scope only, a marked claim in a settled
   state (`released`, `refused`, `held` or `expired`) is deleted, and only if
   its stored bytes are unchanged since the host read them, so an operator
@@ -301,12 +343,13 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   canary-opted, unwitnessed or gone), even when nothing is admitted: a
   `reserved` claim becomes `released` with the reason
   `fenced_scope_not_admitted`, and an `attempting` one becomes `uncertain`
-  (`restart_may_have_written`). A pass whose snapshot cannot be read changes
-  nothing, and it does not end an admission: if the scope is admitted again
-  on the next readable pass, the host resumes its stored cursor rather than
-  rebaselining. A withdrawal hidden entirely behind unreadable passes can
-  therefore still be promoted when it ends; any pass that proves the scope
-  withdrawn drains it and forces a rebaseline.
+  (`restart_may_have_written`). A pass whose snapshot cannot be read, or says
+  that the binding could not be checked, changes nothing, and it does not end an
+  admission: if the scope is admitted again on the next readable pass, the host
+  resumes its stored cursor rather than rebaselining. A withdrawal hidden
+  entirely behind unreadable passes can therefore still be promoted when it
+  ends; any pass that proves the scope withdrawn drains it and forces a
+  rebaseline.
 
 ## Disable and enable
 

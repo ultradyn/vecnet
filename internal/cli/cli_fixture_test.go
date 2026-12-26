@@ -202,6 +202,18 @@ func extendLocalInventoryBudget(t *testing.T) {
 	setLocalInventoryBudget(t, 20*time.Second)
 }
 
+// codexHubBudgetProduct is the limit vecnet ships for its questions about a
+// Codex binding, read before any test changes codexHubBudget.
+var codexHubBudgetProduct = codexHubBudget
+
+// extendCodexHubBudget gives one test's binds the time a slow runner needs.
+func extendCodexHubBudget(t *testing.T) {
+	t.Helper()
+	previous := codexHubBudget
+	codexHubBudget = 20 * time.Second
+	t.Cleanup(func() { codexHubBudget = previous })
+}
+
 // hookBudgetProduct is the hook deadline vecnet ships, read before any test
 // changes hookBudget.
 var hookBudgetProduct = hookBudget
@@ -323,8 +335,20 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	home, err := isolateCLITests()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hide the real clients and settings: %v\n", err)
+		os.RemoveAll(home)
+		os.Exit(1)
+	}
 	code := m.Run()
-	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir} {
+	if home != "" { // Not in a copy that a test starts, in a directory of its choice.
+		if err := strayHooks("."); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir, home} {
 		if dir == "" {
 			continue
 		}

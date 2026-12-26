@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // cookieName holds the sealed subject of a returning principal.
@@ -94,7 +96,17 @@ func deadEnd(w http.ResponseWriter, code, message string) {
 	writePage(w, http.StatusBadRequest, page{Code: code, Error: message}, "")
 }
 
-func serverError(w http.ResponseWriter, err error) {
+// serverError is the page for a request that the hub itself could not carry out. It
+// logs the cause, of which the page says nothing.
+func serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrBusy) {
+		slog.Warn("storage busy", "err", err)
+		w.Header().Set("Retry-After", "1")
+		writePage(w, http.StatusServiceUnavailable, page{Code: "temporarily_unavailable",
+			Error: "The hub is busy, so nothing was changed. Try again in a few seconds."}, "")
+		return
+	}
+	logFailure(r, err)
 	writePage(w, http.StatusInternalServerError, page{Code: "server_error", Error: "Something went wrong on the hub."}, "")
 }
 
@@ -259,7 +271,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 		deadEnd(w, "temporarily_unavailable", "The hub is not accepting new applications right now.")
 		return
 	case err != nil:
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	if !slices.Contains(c.Redirects, redirectURI) || !s.redirectAllowed(redirectURI) {
@@ -293,7 +305,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 	scope = AuthorizationScopes
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	pg, err := s.consentForm(authRequest{
@@ -302,7 +314,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 		ExpiresMs: s.now().Add(requestTTL).UnixMilli(),
 	}, c, p, "")
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	oauthReason(w, "consent_required")
@@ -355,7 +367,7 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 	var paused hub.PausedSubscriptions
 	switch worth, err := s.linkCodeWorth(ctx, r); {
 	case err != nil:
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	case worth == linkLocked:
 		s.lockedPage(w, r, req, s.Hub.DotLinkLocked())
@@ -396,7 +408,7 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	paused.Log()
@@ -404,7 +416,7 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.Hub.Log.Notify(bound, p.PrnID) // the principal's peer set changed
 	}
 	if err := s.setConsentCookie(w, p.Subject); err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	if bound != "" {
@@ -466,7 +478,7 @@ func (s *Server) refuseLink(w http.ResponseWriter, r *http.Request, req authRequ
 	if strings.TrimSpace(r.PostForm.Get("link_code")) != "" {
 		p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 		if err != nil {
-			serverError(w, err)
+			serverError(w, r, err)
 			return
 		}
 		if p == nil {
@@ -485,12 +497,12 @@ func (s *Server) refuseLink(w http.ResponseWriter, r *http.Request, req authRequ
 func (s *Server) refreshConsent(w http.ResponseWriter, r *http.Request, req authRequest) {
 	c, err := s.storedClient(r.Context(), req.ClientID)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	msg := "The peer this browser would approve changed. Enter a link code to continue."
@@ -499,7 +511,7 @@ func (s *Server) refreshConsent(w http.ResponseWriter, r *http.Request, req auth
 	}
 	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	oauthReason(w, "consent_changed")
@@ -532,17 +544,17 @@ func (s *Server) lockedPage(w http.ResponseWriter, r *http.Request, req authRequ
 func (s *Server) formPage(w http.ResponseWriter, r *http.Request, req authRequest, status int, msg string) {
 	c, err := s.storedClient(r.Context(), req.ClientID)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	writePage(w, status, pg, req.RedirectURI)

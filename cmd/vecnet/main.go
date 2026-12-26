@@ -28,6 +28,12 @@ const (
 	sendBuffer     = 128 << 10
 )
 
+// readFrame is the largest HTTP/2 frame the client asks for. It is the smallest
+// there may be: a frame is handed on only when all of it has arrived, and a
+// server can put a whole page of messages in one of Go's default 1 MiB, which a
+// hook on a slow link would then never read.
+const readFrame = 16 << 10
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 }
@@ -39,11 +45,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 
 // enableHTTP2Pings makes every client that uses the default transport drop a
 // dead HTTP/2 connection. Without it a timed-out request leaves the connection
-// in use, and each retry goes onto it. It also applies sendBuffer.
+// in use, and each retry goes onto it. It also applies sendBuffer and readFrame.
 // Call it before the first request.
 func enableHTTP2Pings(after, reply time.Duration) {
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: after, PingTimeout: reply}
+		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: after, PingTimeout: reply, MaxReadFrameSize: readFrame}
 		dial := tr.DialContext
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := dial(ctx, network, addr)

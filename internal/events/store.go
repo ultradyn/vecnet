@@ -141,10 +141,10 @@ func (st *Store) now() time.Time {
 
 type subscriberKey struct{}
 
-// WithSubscriber ties the writes of an events/subscribe to the credential that
-// asked for it: with this context Upsert, SetCursor and MarkVerifiedAt write
-// nothing and return auth.ErrUnauthenticated once that credential has ended. The
-// callback decides how long a subscribe waits after its authentication, and what
+// WithSubscriber ties the writes of an events/subscribe or events/unsubscribe to the
+// credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt
+// and Delete write nothing and return auth.ErrUnauthenticated once that credential has
+// ended. The callback decides how long either waits after its authentication, and what
 // ended the credential has paused its subscriptions by then.
 func WithSubscriber(ctx context.Context, c auth.Caller) context.Context {
 	return context.WithValue(ctx, subscriberKey{}, c)
@@ -339,6 +339,9 @@ func (st *Store) Delete(ctx context.Context, principalKind, principalID, url, na
 		return err
 	}
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStands(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM meta WHERE key IN (
 			 SELECT 'events_refresh_schedule:' || sub_id FROM event_subscriptions

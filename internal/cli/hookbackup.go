@@ -233,8 +233,9 @@ func writeCodexHookBackup(dir *os.File, name, target string, raw []byte) error {
 
 // pruneCodexHookBackups keeps the newest backups of target and the first that has
 // something of the user's in it: when hooks change often, only that one still holds
-// the user's file as it was. While there is none, it keeps the first of no file or
-// one with nothing in it. A backup that cannot be read stays. The caller holds the
+// the user's file as it was. While there is none, it keeps the first of no file, of
+// one with nothing in it, or of one with only the handlers of a renamed vecnet
+// (codexHookWorth). A backup that cannot be read stays. The caller holds the
 // target's lock.
 func (a *app) pruneCodexHookBackups(target string) {
 	dir, err := a.hookStateDirectory(false)

@@ -72,6 +72,14 @@ async function draws(v, fn) {
   return n;
 }
 
+test('the reply box names peers without their control and direction characters', async t => {
+  const v = await view(t);
+  v.hub.peers[1].name = 'a\u202enn\u0007\u001b[2J\u2066';
+  v.store.invalidate('peers');
+  await v.settled();
+  assert.equal(v.root.querySelector('textarea').placeholder, 'Message ann[2J, bob');
+});
+
 test('a store notification that carries nothing new does not redraw the thread', async t => {
   const v = await view(t);
   assert.equal(v.list.querySelectorAll('.msg').length, 3);
