@@ -50,7 +50,7 @@ test('discovered inventory splits only the measured large files, each shard in i
   windows:{[paseo]:4,[windowsFile]:4,[daemon]:4,'connectors/launcher/test/deadline.test.ts':4,'connectors/launcher/test/dispatch.test.ts':2,
    'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':4},
   // Windows skips the tests of the Codex engine files.
-   linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':4,
+   linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/backends/codex-app-server.test.ts':4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':4,
     'connectors/launcher/test/codex-engine-system-error.test.ts':4},
  };
  const added='connectors/launcher/test/new-unprofiled-file.test.ts';
