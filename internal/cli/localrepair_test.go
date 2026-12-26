@@ -482,6 +482,61 @@ func TestLocalRepairDoesNotAdvanceAppliedVersionOnRuntimeFailure(t *testing.T) {
 		t.Fatal("successful file stage was not retained")
 	}
 }
+
+// The runtime belongs to all projects, so its failure is told once.
+func TestLocalRepairTellsARuntimeFailureOnce(t *testing.T) {
+	a, root, home := localRegistryFixture(t)
+	unit := filepath.Join(home, ".config/systemd/user/vecnet-codex-delivery.service")
+	if err := cliFixtureMkdirAll(filepath.Dir(unit), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(unit, []byte("[Service]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{root, filepath.Join(filepath.Dir(root), "second"), filepath.Join(filepath.Dir(root), "changed by hand")}
+	for i, root := range roots {
+		if i > 0 {
+			if err := cliFixtureMkdir(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(root, "hooks.json")
+		raw := localPolicyHooks
+		if i == 2 {
+			raw = `{"hooks":{}}`
+		}
+		if err := cliFixtureWriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		worker := *a
+		worker.localProjectRoot = root
+		if _, err := worker.observeLocalProject("old", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.registerLocalArtifactForProject(root, path, "codex-hooks", "old", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const failure = "a launcher is running"
+	a.localRuntime = func(context.Context) error { return errors.New(failure) }
+	err := a.cmdLocalRepair(nil)
+	if err == nil || strings.Count(err.Error(), failure) != 1 {
+		t.Fatalf("the failure is not told once: %v", err)
+	}
+	// Another failure of a project is still told with its directory.
+	if !strings.Contains(err.Error(), roots[2]+": managed hooks were customized") {
+		t.Errorf("the failure of one project is missing: %v", err)
+	}
+	projects, err := a.localProjects()
+	if err != nil || len(projects) != len(roots) {
+		t.Fatalf("%d projects, %v", len(projects), err)
+	}
+	for _, p := range projects {
+		if p.Status == "ready" || p.Root != roots[2] && !strings.Contains(p.Error, failure) {
+			t.Errorf("%s is %s: %s", p.Root, p.Status, p.Error)
+		}
+	}
+}
 func TestLocalLegacyRetirementRejectsUnrecognizedEmptySchema(t *testing.T) {
 	for _, raw := range []string{`{"version":1}`, `{"version":1,"bindings":null}`, `{"version":1,"bindings":[],"owners":[1]}`, `{"version":2,"bindings":[]}`} {
 		t.Run(raw, func(t *testing.T) {

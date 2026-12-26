@@ -656,7 +656,7 @@ func (a *app) dropLocalProjects(roots []string) error {
 }
 
 // repairRegisteredProjects returns the projects that are missing apart from the
-// failures. An automatic pass leaves artifacts of a build it may not replace,
+// failures, which leave out runtimeErr. An automatic pass leaves artifacts of a build it may not replace,
 // and their project records, exactly as they are, and describes them in kept.
 func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferred []localRepairDeferred, kept []string, err error) {
 	projects, err := a.localProjects()
@@ -792,7 +792,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		}
 		if status == "ready" && runtimeErr != nil && len(p.Artifacts) > 0 {
 			status = "pending"
-			why = "managed runtime upgrade pending: " + runtimeErr.Error()
+			why = runtimePending(runtimeErr)
 		}
 		why, err = a.finishLocalProjectRepair(p.Root, completed, status, why, runtimeErr)
 		if err != nil {
@@ -801,7 +801,11 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 		if missing {
 			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
 		} else if why != "" {
-			failures = append(failures, fmt.Errorf("%s: %s", p.Root, why), a.claimLocalLaunchers(p.Root, completed))
+			// The caller tells the failure of the runtime, once for all projects.
+			if runtimeErr == nil || why != runtimePending(runtimeErr) {
+				failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))
+			}
+			failures = append(failures, a.claimLocalLaunchers(p.Root, completed))
 		}
 	}
 	// Hook files outside the projects that registered them, such as the user-level
@@ -828,6 +832,8 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	failures = append(failures, brokenLocalHooks(projects, reported))
 	return deferred, kept, errors.Join(append(failures, a.dropLocalProjects(gone))...)
 }
+
+func runtimePending(err error) string { return "managed runtime upgrade pending: " + err.Error() }
 
 // keptLocalArtifact names an artifact and the build that it belongs to.
 func keptLocalArtifact(art localArtifact) string {
@@ -1435,7 +1441,7 @@ func (a *app) finishLocalProjectRepair(root string, completed map[string]localAr
 			}
 			if runtimeErr != nil && len(current.Artifacts) > 0 {
 				status = "pending"
-				why = "managed runtime upgrade pending: " + runtimeErr.Error()
+				why = runtimePending(runtimeErr)
 			}
 		}
 		if status == "ready" {
