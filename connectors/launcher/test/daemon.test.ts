@@ -29,6 +29,17 @@ test('a launch that is nested too deep gets a failed receipt at once, although n
   await until(() => h.receipts().length > 0, 'the receipt'); assert.deepEqual(h.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'nested too deep' }]); assert.equal(h.launches(), 0);
 });
 
+for (const [which, busy] of [['the first look', 1], ['a later look', 2]] as const) {
+  test(`the sender of a delivery that ${which} at the queue sets aside gets its receipt, although nothing else wakes the outbox`, async t => {
+    const h = await harness(t); await settle(); h.daemon.crash(); const db = new DatabaseSync(join(h.dir, 'ledger.sqlite')), exec = DatabaseSync.prototype.exec; let left: number = busy;
+    db.exec(`DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{"state":')`); db.close();
+    // Another process writes, at the opening too.
+    DatabaseSync.prototype.exec = function (sql) { if (left > 0 && sql === 'BEGIN IMMEDIATE' && new Error().stack!.includes('setUnreadableAside')) { left--; throw Object.assign(new Error('database is locked'), { errcode: 5 }); } exec.call(this, sql); };
+    t.after(() => { DatabaseSync.prototype.exec = exec; }); await h.restart(); await settle();
+    for (let n = 0; n < 9 && !h.receipts().length; n++) await tick(h, 10_000);
+    assert.equal(left, 0); assert.deepEqual(h.receipts(), [{ delivery_id: 'dly_torn', state: 'failed', note: 'not readable' }]);
+  });
+}
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
   const h = await harness(t);
   // After startup, hang the launch path's capability read: the accept tx has

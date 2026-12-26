@@ -274,7 +274,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     async run(signal) {
       const threads = new Set<string>();
       const running = new Set<Promise<void>>();
-      let unread = false;
+      let unread = false, first = true;
       signal.addEventListener('abort', kick, { once: true });
       while (!signal.aborted) {
         kicked = false;
@@ -288,7 +288,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           continue;
         }
         if (unread) log.info('delivery queue read again');
-        unread = false;
+        if (unread || first) outbox.kick(); // This look can have set a delivery aside, with a receipt for its sender.
+        unread = first = false;
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
