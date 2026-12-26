@@ -25,12 +25,26 @@ func canonicalCodexPath(path string) (string, error) {
 	return platform.Canonical(p)
 }
 
+// codexOwnerChanged marks the owner errors that no retry can end: the bindings file
+// is gone, or was read whole, is valid and does not name the owner. Every other
+// error, such as a file that cannot be opened, tells nothing about the owner.
+type codexOwnerChanged struct{ error }
+
+func (e codexOwnerChanged) Unwrap() error { return e.error }
+
+func codexReadError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return codexOwnerChanged{err}
+	}
+	return err
+}
+
 // Caller holds the authority's lock until all effects have completed. Every row
 // is validated: an invalid or conflicting authority cannot grant partial access.
 func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, error) {
 	var none codexBinding
 	if !codexThreadID.MatchString(o.str("thread")) || !codexGeneration.MatchString(o.str("expect-generation")) || !filepath.IsAbs(o.str("codex-home")) {
-		return none, usageErr("unverifiable Codex ownership; run codex setup")
+		return none, codexOwnerChanged{usageErr("unverifiable Codex ownership; run codex setup")} // No file can name it.
 	}
 	path, err := codexBindingsPath(a.getenv)
 	if err != nil {
@@ -38,7 +52,7 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 	}
 	file, err := readCodexAuthority(path)
 	if err != nil {
-		return none, err
+		return none, codexReadError(err)
 	}
 	config, err := configPath(a.getenv)
 	if err != nil {
@@ -73,11 +87,11 @@ func (a *app) codexOwner(o opts, now time.Time, cleanup ...bool) (codexBinding, 
 				}
 			}
 		}
-		return none, usageErr("Codex owner not registered")
+		return none, codexOwnerChanged{usageErr("Codex owner not registered")}
 	}
 	b := *found
 	if b.ConfigPath != config || !codexSamePath(b.CodexHome, o.str("codex-home")) || b.ThreadID != o.str("thread") || b.Generation != o.str("expect-generation") || b.Hub != normalizeHub(o.str("expect-hub")) || b.Caller != o.str("expect-caller") || (!(len(cleanup) > 0 && cleanup[0]) && !now.Before(b.ExpiresAt)) {
-		return none, usageErr("Codex ownership changed or expired")
+		return none, codexOwnerChanged{usageErr("Codex ownership changed or expired")}
 	}
 	if err := codexRowUsable(b, config, path); err != nil {
 		return none, err
@@ -134,7 +148,7 @@ func (a *app) lockCodexOwner() (string, func(), error) {
 	}
 	// Missing authority must not create one through a delivery operation.
 	if _, err := readCodexBindings(path); err != nil {
-		return "", nil, err
+		return "", nil, codexReadError(err)
 	}
 	unlock, err := lockCodexAuthority(a.ctx, path, lockPath)
 	return path, unlock, err
