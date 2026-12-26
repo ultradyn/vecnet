@@ -172,13 +172,18 @@ func claudePathGone(err error) bool {
 // directory that holds it. The sessions directory may be a symlink, so the
 // row is opened through the directory that was checked, never by path again.
 func claudeSessionRecordValid(root claudeRoot) error {
-	const missing = "claude session registry has no row for this process under its config root"
+	missing := func(err error) error {
+		if errors.Is(err, unix.ENOENT) {
+			return errClaudeRowMissing
+		}
+		return usageErr(errClaudeRowMissing.Error()) // Something else is in its place.
+	}
 	unread := func(err error) error {
 		return claudeUnreadErr("session", "cannot read the claude session registry row: "+err.Error())
 	}
 	dir, err := unix.Open(filepath.Join(root.ConfigRoot, "sessions"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if claudePathGone(err) {
-		return usageErr(missing)
+		return missing(err)
 	} else if err != nil {
 		return unread(err)
 	}
@@ -187,7 +192,7 @@ func claudeSessionRecordValid(root claudeRoot) error {
 	// O_NONBLOCK: a fifo is refused by its type below, not waited for.
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if claudePathGone(err) || errors.Is(err, unix.ELOOP) { // ELOOP: the row is a symlink.
-		return usageErr(missing)
+		return missing(err)
 	} else if err != nil {
 		return unread(err)
 	}

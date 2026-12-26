@@ -1901,7 +1901,7 @@ func (w *watcher) poll(wait int) (pollBody, error) {
 		defer cancel()
 		worker.ctx = ctx
 	}
-	body, err := worker.poll(w.c, w.cursor, wait)
+	body, err := worker.poll(w.c, w.cursor, wait, 0)
 	if err != nil && !w.moveDue.IsZero() && !time.Now().Before(w.moveDue) {
 		return body, errMoveDue
 	}

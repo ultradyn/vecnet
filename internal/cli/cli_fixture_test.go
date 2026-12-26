@@ -202,6 +202,18 @@ func extendLocalInventoryBudget(t *testing.T) {
 	setLocalInventoryBudget(t, 20*time.Second)
 }
 
+// codexHubBudgetProduct is the limit vecnet ships for its questions about a
+// Codex binding, read before any test changes codexHubBudget.
+var codexHubBudgetProduct = codexHubBudget
+
+// extendCodexHubBudget gives one test's binds the time a slow runner needs.
+func extendCodexHubBudget(t *testing.T) {
+	t.Helper()
+	previous := codexHubBudget
+	codexHubBudget = 20 * time.Second
+	t.Cleanup(func() { codexHubBudget = previous })
+}
+
 // hookBudgetProduct is the hook deadline vecnet ships, read before any test
 // changes hookBudget.
 var hookBudgetProduct = hookBudget

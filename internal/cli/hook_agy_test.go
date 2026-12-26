@@ -720,7 +720,10 @@ func TestHookAgyOutputShape(t *testing.T) {
 func TestHookAgyNeverRegistersClaude(t *testing.T) {
 	var calls atomic.Int32
 	old := hookClaudeRegister
-	hookClaudeRegister = func(*app, context.Context, string, []byte) localSetupResult { calls.Add(1); return localSetupResult{} }
+	hookClaudeRegister = func(*app, context.Context, string, []byte, time.Duration) localSetupResult {
+		calls.Add(1)
+		return localSetupResult{}
+	}
 	t.Cleanup(func() { hookClaudeRegister = old })
 	env, path, _ := agyHub(t)
 	seedSession(t, path, boundTo("c1-root"))

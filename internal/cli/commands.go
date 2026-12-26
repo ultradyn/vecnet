@@ -105,6 +105,9 @@ messaging:
        requires Node >=22.18, Linux user systemd or Windows Task Scheduler, and a supported app-server host; docs/connectors/codex-appserver.md
   claude canary enable|disable                    needs --net P; per-profile native canary opt-in (local record, no hub request)
        one peer recipient per user, never --as or a principal; never clears an opt-out
+  claude deliveries [--json]                      needs --net P; the wakes tried for this profile's Claude sessions, from the local record
+       state=released disposition=attempted means that the wake was handed to Claude Code; whether the session took it
+       is not known; the message stays in the inbox until it is acknowledged
   projects list [--json] | projects forget PATH
        private local installation inventory; forgetting leaves hooks and ownership intact
   repair [--status] [--json]
@@ -1783,11 +1786,11 @@ type pollBody struct {
 // leaves out ?after=, so the hub starts at the stream's shared acked cursor
 // (or its oldest retained event when nothing was acked) [PROTOCOL §2.3];
 // the CLI never builds a cursor of its own (§1.3: cursors are opaque).
-func (a *app) poll(c *client, after string, wait int) (pollBody, error) {
+func (a *app) poll(c *client, after string, wait, limit int) (pollBody, error) {
 	var body pollBody
 	ctx, cancel := context.WithTimeout(a.ctx, requestTimeout+time.Duration(wait)*time.Second)
 	defer cancel()
-	err := c.doNoTimeout(ctx, http.MethodGet, "/v1/events", a.pollQuery(after, wait, 0), nil, &body)
+	err := c.doNoTimeout(ctx, http.MethodGet, "/v1/events", a.pollQuery(after, wait, limit), nil, &body)
 	if err == nil {
 		err = hubnotice.ValidateBatch(body.Events, a.receivedHTTP(c))
 	}
@@ -1839,12 +1842,18 @@ func (a *app) cmdInbox(args []string) error {
 	if err != nil {
 		return err
 	}
+	ask := 0
+	if limit > 0 {
+		// One more than is printed shows whether there are more. The hub refuses
+		// to be asked for more than its cap.
+		ask = min(limit, hookPageLimit-1) + 1
+	}
 	after, explicit := o.str("since"), o.has("since")
-	body, err := a.poll(c, after, 0)
+	body, err := a.poll(c, after, 0, ask)
 	if oldest, ok := oldestCursor(err); ok && !explicit {
 		// The hub's acked cursor is below retention or from a rebuilt log.
 		a.warn("acked cursor is no longer valid; reading from %s (re-sync threads with `vecnet thread`)", oldest)
-		body, err = a.poll(c, oldest, 0)
+		body, err = a.poll(c, oldest, 0, ask)
 	}
 	if err != nil {
 		return err

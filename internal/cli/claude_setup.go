@@ -413,13 +413,38 @@ func (a *app) claudeScopeAndPin(profile string) (scope claudeScope, unpinned, er
 	return scope, unpinned, nil
 }
 
+// Claude Code can write a new session's registry row a moment after it starts
+// the SessionStart hook, which looks again until the row is whole. The latest of
+// 320 real rows came after 141 ms. The client waits for the hook, and a session can
+// have no row at all, so the last look begins half a second after the first.
+const (
+	claudeRowWait  = 500 * time.Millisecond
+	claudeRowEvery = 50 * time.Millisecond
+)
+
+// claudeRowPause waits until the next look at the row, or reports that no time
+// is left for one. A variable, so that tests need not wait.
+var claudeRowPause = func(ctx context.Context, until time.Time) bool {
+	if time.Until(until) < claudeRowEvery {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(claudeRowEvery):
+		return true
+	}
+}
+
 // claudeRegisterHook registers the exact Claude root a hook payload
 // speaks for. It consumes the already-read hook data (never reopening
 // stdin), maps the payload's agent_id to the CLAUDE_AGENT_ID evidence key
 // so child agents are refused, and performs no hub lookup. It writes
 // nothing to the hook's output: a refusal leaves the legacy path
-// byte-identical.
-func (a *app) claudeRegisterHook(ctx context.Context, profile string, raw []byte) localSetupResult {
+// byte-identical. While the session's registry row is all that is missing, it
+// makes the whole attempt again until wait is over.
+func (a *app) claudeRegisterHook(ctx context.Context, profile string, raw []byte, wait time.Duration) localSetupResult {
+	until := time.Now().Add(wait)
 	var input struct {
 		SessionID string `json:"session_id"`
 		AgentID   string `json:"agent_id"`
@@ -453,7 +478,30 @@ func (a *app) claudeRegisterHook(ctx context.Context, profile string, raw []byte
 		return claudeSetupResultFor(err)
 	}
 	_, err = worker.registerClaudeRoot(ctx, scope, root)
+	if wait > 0 && claudeRowUnready(err) && worker.claudeRowWanted(scope, root) {
+		for claudeRowUnready(err) && claudeRowPause(ctx, until) {
+			_, err = worker.registerClaudeRoot(ctx, scope, root)
+		}
+	}
 	return claudeSetupResultFor(err)
+}
+
+// claudeRowUnready reports a registry row that is not there yet, is half
+// written or could not be read.
+func claudeRowUnready(err error) bool {
+	return errors.Is(err, errClaudeRowMissing) || claudeUnreadWhat(err) == "session"
+}
+
+// claudeRowWanted reports whether the session could register if it had its row.
+// These refusals come after the row in registerClaudeRoot, so it did not get to
+// them, and nobody should wait for them. The registry is replaced whole, so this
+// look at it needs no lock; the registration itself checks everything again.
+func (a *app) claudeRowWanted(scope claudeScope, root claudeRoot) bool {
+	if claudeRootAncestry(root) != nil || a.claudeScopeWitness(scope) != nil {
+		return false
+	}
+	doc, err := a.readClaudeBindingsDocument()
+	return err == nil && a.claudeOptedOut(doc, scope) == nil
 }
 
 // claudeRegistrationEvidence reports whether this process carries Claude

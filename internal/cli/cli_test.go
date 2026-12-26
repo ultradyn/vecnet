@@ -1526,6 +1526,8 @@ func TestUsageListsInboxNoDisplayProof(t *testing.T) {
 	for _, want := range []string{
 		"inbox [--since CURSOR] [--ack] [--limit N] [--include-sender-chain] [--no-display-proof]",
 		"claude canary enable|disable",
+		"claude deliveries [--json]",
+		"whether the session took it\n       is not known",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("usage lacks %q:\n%s", want, out)
