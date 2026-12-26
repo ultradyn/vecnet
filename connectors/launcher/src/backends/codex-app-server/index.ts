@@ -540,10 +540,11 @@ export default definePlugin<CodexConfig>({
         if (!this.o.settled) await whileEnding(this.ref.id, async () => {
           await this.interrupt('settle');
           await call('thread/archive', { threadId: this.ref.id });
-          this.o.settled = true; this.o.phase = 'settled'; save(this.o);
+          this.o.settled = true; this.o.phase = 'settled';
           for (const c of this.pending.values()) c.abort();
           this.close(); this.current = { kind: 'ended', reason: 'settled', resumable: false };
         });
+        save(this.o); // Last, and again at the next try: the thread is archived, also when the ledger fails here.
         let headSha: string | undefined;
         try { headSha = await git(['-C', this.o.workspace, 'rev-parse', 'HEAD']); } catch { /* workspace retained */ }
         return { branch: this.o.branch, headSha, workspaceKept: true, transcriptRef: `codex:${this.ref.id}` };

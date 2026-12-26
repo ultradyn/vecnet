@@ -1403,3 +1403,92 @@ test('a late handle that cannot be settled stays marked, so that the retries set
   assert.deepEqual([job.state, job.reattachPending], ['ended', true]); assert.equal(s.ledger.counts().open, 0);
   assert.ok(s.log.entries.some(e => e.msg === 'late session cleanup unavailable' && e.meta!.jobId === s.job.jobId));
 });
+
+/** The ledger refuses the write that ends the job, the first `times` times. */
+function refuseEnd(s: Awaited<ReturnType<typeof setup>>, times = Infinity) {
+  const update = s.ledger.updateJob; let left = times;
+  s.ledger.updateJob = (id, patch) => { if (patch.sessionKind === 'ended' && left-- > 0) throw new Error('disk full'); update(id, patch); };
+  return () => { left = 0; };
+}
+const results = (s: Awaited<ReturnType<typeof setup>>) => s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text);
+for (const how of ['settle', 'cancel'] as const) {
+  test(`a ${how} that ended the session is finished by the lane itself when the ledger did not take the end of the job`, async t => {
+    const s = await setup(t), send = s.handle.send.bind(s.handle); let over = 0;
+    s.handle.send = async (...args) => { if (s.handle.state().kind === 'ended') over++; return send(...args); };
+    refuseEnd(s, 3); if (how === 'cancel') await s.lane.cancel('req'); else await s.lane.settle('requested', 'settled', { note: 'kept' });
+    assert.deepEqual(s.statuses(), []); const d = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'refused');
+    s.clock.advance(1000); await tick(); s.clock.advance(1999); await tick(); assert.deepEqual(s.statuses(), []); // The waits of a cancel: 1, 2 and 4 s.
+    s.clock.advance(1); await tick(); assert.deepEqual(s.statuses(), []); s.clock.advance(4000); await tick();
+    assert.deepEqual(s.statuses().map(x => x.state), [how === 'cancel' ? 'cancelled' : 'succeeded']); assert.equal(s.ended(), 1);
+    if (how === 'settle') assert.equal((s.statuses()[0].output as Record<string, unknown>).note, 'kept');
+    assert.deepEqual(s.calls, how === 'cancel' ? ['interrupt', 'settle:cancel'] : ['settle:requested'], 'the session is ended once');
+    assert.equal(over, 0); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'session_ended' }]);
+    s.clock.advance(120_000); await tick(); assert.equal(s.statuses().length, 1);
+  });
+}
+test('a settle that waits for the ledger takes its state from there after a restart, without the session', async t => {
+  const s = await setup(t); s.ledger.addInput({ deliveryId: 'dly_old', jobId: 'job_one', messageId: 'msg_old', sender: 'req', text: 'old', priority: 'hold', createdAt: 100 });
+  const heal = refuseEnd(s); await s.lane.settle('requested', 'settled', { note: 'kept' }); await s.lane.stop(); assert.deepEqual(s.statuses(), []); heal();
+  const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); await tick();
+  const [status] = s.statuses(), out = status.output as Record<string, unknown>; assert.equal(s.statuses().length, 1);
+  assert.deepEqual([status.state, out.ended, out.note, out.head_sha, out.summary], ['succeeded', 'settled', 'kept', 'abc', 'Bearer [redacted]']);
+  assert.deepEqual(s.receipts(), [{ delivery_id: 'dly_old', state: 'failed', note: 'session_ended' }]); assert.deepEqual(s.calls, ['settle:requested']);
+});
+for (const how of ['settle', 'cancel'] as const) {
+  test(`a result that the ledger did not take is posted once when a ${how} ends the job, and the session is not ended before that`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn; s.ledger.recordTurn = () => { throw new Error('disk full'); };
+    await s.emit(finished('one', 'the result')); if (how === 'cancel') await s.lane.cancel('req'); else await s.lane.settle('requested', 'settled');
+    for (let n = 0; n < 20; n++) { s.clock.advance(1000); await tick(); }
+    assert.ok(!s.calls.some(c => c.startsWith('settle')), 'a restart could still read the turn'); assert.deepEqual(s.statuses(), []);
+    s.ledger.recordTurn = record; s.clock.advance(30_000); await tick(); s.clock.advance(30_000); await tick();
+    assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [how === 'cancel' ? 'cancelled' : 'succeeded']);
+  });
+  test(`a turn that ended while the launcher was down is posted before a ${how} ends the job`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' }), turns = s.handle.turns.bind(s.handle); let slow = true;
+    s.handle.turns = async function* (after, signal) { if (slow) { slow = false; throw new Error('unreachable'); } yield* turns(after, signal); };
+    s.publish(finished('one', 'the result')); s.lane.attach(s.handle); if (how === 'cancel') await s.lane.cancel('req'); else await s.lane.settle('requested', 'settled');
+    await s.lane.handleMessage(s.message('go on'));
+    for (let n = 0; n < 4; n++) { s.clock.advance(1000); await tick(); }
+    assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [how === 'cancel' ? 'cancelled' : 'succeeded']); assert.equal(s.sends.length, 0);
+  });
+  test(`a ${how} waits 10 s at most for a turn that the backend does not give`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' }); s.handle.state = () => ({ kind: 'idle' }) as SessionState; s.lane.attach(s.handle);
+    if (how === 'cancel') await s.lane.cancel('req'); else await s.lane.settle('requested', 'settled');
+    for (let n = 0; n < 9; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []);
+    s.clock.advance(1000); await tick(); assert.equal(s.statuses().length, 1);
+  });
+}
+test('a message whose answer was lost is not sent again behind a cancel, also when a turn is held for it, and gets the receipt of that turn', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt; let tries = 0;
+  s.handle.send = async (...args) => { tries++; await send(...args); throw new Error('answer lost'); }; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  const d = s.message('go on'); await assert.rejects(s.lane.handleMessage(d)); void s.emit(finished('T', 'the result', [d.delivery_id])); await tick();
+  await s.lane.cancel('req'); for (let n = 0; n < 10; n++) { s.clock.advance(1000); await tick(); }
+  assert.equal(tries, 1); s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
+  assert.deepEqual(results(s), ['the result']); assert.equal(tries, 1); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+});
+test('a turn that ends while a cancel from before a restart is tried again is reported', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), interrupt = s.handle.interrupt; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  await s.lane.cancel('req'); await s.lane.stop(); const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick();
+  await s.emit(finished('T', 'the result')); s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
+  assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+});
+test('a thread that expired ends the job, although an idle settle that still wants a wrap-up turn waits for the ledger', async t => {
+  const s = await setup(t, { input: { idle: { wrapup_turn: true } } }), set = s.ledger.updateJob, tx = s.ledger.tx; let bad = true;
+  s.ledger.tx = fn => { if (bad) throw new Error('disk full'); return tx(fn); }; await s.lane.settle('wrapup', 'idle_wrapup'); bad = false; s.ledger.updateJob = set;
+  await s.lane.settle('wrapup', 'expired'); assert.equal(s.sends.length, 0); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).error]), [['failed', 'expired']]);
+});
+test('a backend that refuses the first settle keeps the session, and nothing of that end is left', async t => {
+  const s = await setup(t), settle = s.handle.settle; s.handle.settle = async () => { throw new Error('busy'); };
+  await assert.rejects(s.lane.settle('requested', 'settled')); s.handle.settle = settle; s.clock.advance(120_000); await tick(); assert.deepEqual(s.statuses(), []);
+  assert.equal(await s.lane.handleMessage(s.message('go on')), 'relayed'); await s.lane.stop();
+  const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); assert.deepEqual(s.statuses(), []);
+});
+test('a turn that the ledger does not take is let go before the stream reads it again, and a settle meanwhile still posts it', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn, turns = s.handle.turns.bind(s.handle), given: WeakRef<object>[] = []; let kept = -1;
+  setFlagsFromString('--expose-gc'); const gc: () => void = runInNewContext('gc');
+  s.handle.turns = async function* (after, signal) { await tick(); gc(); kept = given.filter(r => r.deref()).length; for await (const item of turns(after, signal)) { const event = { ...item.event }; given.push(new WeakRef(event)); yield { ...item, event }; } };
+  s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  await s.emit(finished('one', 'the result')); s.clock.advance(1000); await tick(); s.clock.advance(1000); await tick(); assert.ok(given.length >= 1); assert.equal(kept, 0);
+  s.clock.advance(1000); await s.lane.settle('requested', 'settled'); s.ledger.recordTurn = record; for (let n = 0; n < 12; n++) { s.clock.advance(1000); await tick(); }
+  assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+});

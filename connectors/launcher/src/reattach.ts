@@ -2,6 +2,7 @@ import { OWNED_LAUNCH_REFUSAL } from './backend.ts';
 import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
+import { storedEnd } from './session.ts';
 import { clearPending, markPending, pendingDue, recordRunning, recoverFailedLaunch, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
@@ -31,11 +32,25 @@ function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
   });
   return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
 }
+/** The backend does not have the session any more. When the launcher itself was ending it, the lane still
+ * records that end, with a handle that has nothing left to do. */
+function gone(job: JobRow, deps: LaunchDeps): ReattachOutcome {
+  const ref = job.sessionRef;
+  if (!ref || job.state === 'ended' || !storedEnd(deps.ledger,job.jobId)) return lost(job,deps);
+  clearPending(job.jobId,deps);
+  return {job:deps.ledger.job(job.jobId)!,outcome:'live',handle:{
+    ref,state:() => ({kind:'ended',reason:'settled',resumable:false}),async send() { throw new Error('session ended'); },
+    async *turns() {},async interrupt() {},async settle() { return {workspaceKept:true}; },
+    async activity() { return {turnRunning:false,openApprovals:0,queuedInputs:0,backgroundTasks:{known:0,observable:false},lastActivityAt:new Date(job.lastActivityAt).toISOString()}; },
+  }};
+}
 function unreachable(job: JobRow, deps: LaunchDeps): ReattachOutcome {
   markPending(job.jobId,deps);
   return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
 }
 async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome> {
+  // The backend no longer finds it, but its end is known: the lane records it.
+  if (job.state !== 'ended' && storedEnd(deps.ledger,job.jobId) === 'over') return {job,outcome:'unreachable'};
   const backend = deps.backends.get(job.backend);
   if (!backend) return lost(job,deps,'backend_missing');
   // Read before the backend is asked: what it says before its first check has ended ends no job.
@@ -53,7 +68,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     // unreachable, subsequent retries address this exact session directly.
     if (!job.sessionRef) deps.ledger.updateJob(job.jobId,{sessionRef:ref});
     const result = await backend.reattach(ref,deps.hooks(deps.ledger.job(job.jobId)!));
-    if (result.found === 'none') return wait ? unreachable(job,deps) : lost(job,deps);
+    if (result.found === 'none') return wait ? unreachable(job,deps) : gone(job,deps);
     if (!recordRunning(job,result.handle,deps)) {
       await settleLateHandle(deps.ledger.job(job.jobId)!,result.handle,deps);
       return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};

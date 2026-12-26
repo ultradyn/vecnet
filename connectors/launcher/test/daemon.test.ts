@@ -20,6 +20,7 @@ import { pluginContext } from '../src/plugins.ts';
 import { createFakeBackend } from './fake-backend.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
+import type { Delivery } from '../../hub-client/src/wire.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
 test('a crash after the accept tx and before startLaunch → restart launches exactly once', async t => {
@@ -1265,4 +1266,28 @@ test('the daemon routes on the path as requested, so a link out of ~/.config sti
       fidelity: { kind: 'reported', command: 'none', paths: 'reported', host: 'none' }, backend_raw: {} } });
   await until(() => h.sends().some(s => s.kind === 'approval_request'), 'approval_request');
   assert.deepEqual(h.sends().find(s => s.kind === 'approval_request')!.recipients, [OPERATOR]);
+});
+
+const JOB_ENDS = "json_extract(NEW.data, '$.sessionKind') = 'ended'";
+for (const restart of [false, true]) {
+  test(`a settle whose end the ledger did not take ends the job once${restart ? ' after a restart' : ''}, with one receipt for the settle and one for later input`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+    const heal = failWrites(h, 'UPDATE ON jobs', JOB_ENDS), control = message(thread, REQUESTER, 'settle'), late = message(thread, REQUESTER, 'go on');
+    control.message.metadata = { 'launch.control': 'settle' }; await h.push('delivery', control); await until(() => h.backend.sessions()[0].settles === 1, 'the settle'); await h.push('delivery', late); await settle();
+    await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the receipt noted as sent'); // Else a restart posts it again, with the same key.
+    assert.equal(h.statuses(jobId).length, 2); if (restart) await h.restart(); heal();
+    for (let n = 0; n < 40 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(jobId).slice(2).map(s => [s.state, (s.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]);
+    await until(() => h.receipts().filter(r => [control.delivery_id, late.delivery_id].includes(r.delivery_id)).length === 2, 'the receipts'); h.clock.advance(120_000); await settle();
+    const of = (d: Delivery) => h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => [r.state, r.note]);
+    assert.deepEqual([of(control), of(late)], [[['processed', undefined]], [['failed', 'session_ended']]]); assert.equal(h.statuses(jobId).length, 3); assert.equal(h.backend.sessions()[0].settles, 1);
+  });
+}
+test('a launcher that dies between the end of the session and its record reports the end that was asked for, not an unknown outcome', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+  const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'ending' AND json_extract(NEW.value, '$.result') IS NOT NULL"), healJob = failWrites(h, 'UPDATE ON jobs', JOB_ENDS);
+  const control = message(thread, REQUESTER, 'settle'); control.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', control); await until(() => h.backend.sessions()[0].settles === 1, 'the settle'); await settle(); h.daemon.crash(); heal(); healJob(); await h.restart();
+  await until(() => h.statuses(jobId).length === 3, 'the final status'); assert.deepEqual([h.statuses(jobId)[2].state, (h.statuses(jobId)[2].output as Record<string, unknown>).ended], ['succeeded', 'settled']);
+  await until(() => h.receipts().some(r => r.delivery_id === control.delivery_id), 'the receipt'); assert.deepEqual(h.receipts().filter(r => r.delivery_id === control.delivery_id).map(r => r.state), ['processed']);
 });
