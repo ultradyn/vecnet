@@ -61,11 +61,13 @@ export interface Ledger {
   putQuestion(r: QuestionRow): void; question(id: string): QuestionRow | undefined;
   questionByMessage(messageId: string): QuestionRow | undefined; updateQuestion(id: string, patch: Partial<QuestionRow>): void;
   openQuestions(jobId?: string): QuestionRow[];
+  questionUnsent(jobId: string): boolean;                                   // one, open or closed, whose post the hub has not answered
   escalationThread(jobId: string): string | null; setEscalationThread(jobId: string, threadId: string): void;
   counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): number; // unique key: a second enqueue of a key is a no-op returning the first id
   enqueued(key: string): boolean;                                           // in any state: sent rows stay
+  posted(messageId: string): boolean;                                       // the hub's id of a post that was sent
   pendingOutbox(limit: number, now: number): OutboxRow[];                   // state pending and notBefore <= now, in id order
   markOutbox(id: number, state: "sent" | "failed", result?: unknown): void; deferOutbox(id: number, notBefore: number): void;
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
@@ -199,6 +201,8 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     questionByMessage: id => rows<QuestionRow>('questions', "json_extract(data, '$.messageId') = ?", [id])[0],
     updateQuestion(id, changes) { patch<QuestionRow>('questions', id, changes); },
     openQuestions: job => rows<QuestionRow>('questions', "json_extract(data, '$.state') = 'open'" + (job === undefined ? '' : " AND json_extract(data, '$.jobId') = ?"), job === undefined ? [] : [job]),
+    questionUnsent: job => db.prepare(`SELECT 1 FROM questions q JOIN outbox o ON o.key = 'vl.' || q.id WHERE o.state = 'pending' AND json_extract(q.data, '$.jobId') = ?
+      AND json_extract(q.data, '$.messageId') IS NULL LIMIT 1`).get(job) !== undefined,
     escalationThread: job => db.prepare('SELECT thread FROM escalation WHERE job = ?').get(job)?.thread as string ?? null,
     setEscalationThread(job, thread) { db.prepare('INSERT INTO escalation VALUES (?, ?) ON CONFLICT(job) DO UPDATE SET thread=excluded.thread').run(job, thread); },
     counts() {
@@ -219,6 +223,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       return Number(db.prepare('SELECT id FROM outbox WHERE key = ?').get(key)!.id);
     },
     enqueued: key => db.prepare('SELECT 1 FROM outbox WHERE key = ?').get(key) !== undefined,
+    posted: id => db.prepare("SELECT 1 FROM outbox WHERE json_extract(result, '$.message_id') = ? LIMIT 1").get(id) !== undefined,
     pendingOutbox: (limit, now) => outboxRows("state = 'pending' AND not_before <= ?", [now], limit),
     // attempts counts completed dispatch cycles (retryHub's internal retries share a cycle).
     markOutbox(id, state, result) { db.prepare('UPDATE outbox SET state = ?, result = ?, attempts = attempts + 1 WHERE id = ?').run(state, JSON.stringify(result) ?? null, id); },

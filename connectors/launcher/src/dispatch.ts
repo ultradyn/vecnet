@@ -216,7 +216,9 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
     const job = ledger.jobByThread(m.thread_id);
     if (job) {
-      if (await deps.bridge.handleThreadReply(d) === 'consumed') { done(row); return; }
+      const reply = await deps.bridge.handleThreadReply(d, signal);
+      if (reply === 'stopped') return; // It stays queued for the next start.
+      if (reply === 'consumed') { done(row); return; }
       const lane = job.state === 'ended' ? undefined : deps.lane(job.jobId);
       // The lane runs controls (launch.control) through its durable control path,
       // which also posts the processed/not_relayed receipt and fences a redelivery.

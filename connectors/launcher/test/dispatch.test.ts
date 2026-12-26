@@ -6,6 +6,7 @@ import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
+import type { SendResponse } from '../../hub-client/src/wire.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
@@ -620,3 +621,20 @@ test('the launch Delivery is turn one\'s input: processed with turn one, listed 
   await until(() => h.receipts().some(r => r.delivery_id === lost.d.delivery_id), 'launch delivery receipt');
   assert.deepEqual(h.receipts().filter(r => r.delivery_id === lost.d.delivery_id), [{ delivery_id: lost.d.delivery_id, state: 'failed', note: 'session_ended' }]);
 });
+
+for (const restart of [false, true]) {
+  test(`an answer that overtakes the hub's answer to the question's own post ${restart ? 'and waits when the launcher restarts is not taken for a new message' : 'reaches the agent as the answer'}`, { timeout: 30_000 }, async t => {
+    // As the hub does: one message for one key.
+    const named = new Map<string, SendResponse>(); let id = '', release = () => {}; const held = new Promise<void>(resolve => { release = resolve; });
+    t.after(() => release()); // Before the harness stops its launcher, which waits for this answer.
+    const h = await harness(t, { answered: async (req, res) => { const first = named.get(req.idempotency_key) ?? res; named.set(req.idempotency_key, first); if (req.metadata?.['launch.question']) { id = first.message_id; await held; } return first; } });
+    const { jobId, thread } = await launched(h), sent = () => h.backend.sessions()[0].sent.length; h.backend.finishTurn(jobId, 'first'); await until(() => h.replies(thread).length === 1, 'the reply');
+    const answer = h.backend.ask(jobId, { requestId: 'q1', blocking: true, questions: [{ id: 'color', text: 'Which?', options: [{ label: 'Red' }, { label: 'Blue' }], allowOther: false, secret: false }] });
+    await until(() => id !== '', 'the question'); const d = message(thread, REQUESTER, 'Blue'); d.message.in_reply_to = id; await h.push('delivery', d); await settle();
+    const mine = () => h.receipts().filter(r => r.delivery_id === d.delivery_id); assert.deepEqual(mine(), []); assert.equal(sent(), 0);
+    if (restart) { await h.restart(); await settle(); assert.deepEqual(mine(), []); assert.equal(sent(), 0); }
+    release(); await until(() => mine().length > 0, 'the receipt'); await settle(); assert.deepEqual(mine().map(r => r.state), ['processed']); assert.equal(sent(), 0);
+    if (!restart) assert.deepEqual(await answer, { answers: { color: 'Blue' }, answeredBy: REQUESTER });
+    else assert.equal(h.replies(thread).filter(r => /Your answer was not applied/.test(r.content.text)).length, 1);
+  });
+}

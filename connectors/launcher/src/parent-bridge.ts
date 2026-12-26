@@ -24,12 +24,15 @@ export interface ParentBridge {
   /** workspaceRoot may be a function: it is read when each prompt arrives, so a session's worktree recorded after launch applies. */
   hooksFor(job: JobRow, workspaceRoot: string | (() => string), onEvent: (ev: TurnEvent) => void): SessionHooks;
   handleApprovalResponse(d: Delivery): Promise<'consumed' | 'unrelated'>;
-  handleThreadReply(d: Delivery): Promise<'consumed' | 'unrelated'>;
+  /** stopped: the launcher stops before it is known whether d answers a question. */
+  handleThreadReply(d: Delivery, stopping?: AbortSignal): Promise<'consumed' | 'unrelated' | 'stopped'>;
   open(jobId: string): { approvals: number; questions: number };
   abandonAll(jobId: string, reason: 'session_ended' | 'restart'): void;
 }
 const TIMEOUT = 'no answer from requester; use your best judgement and say what you assumed';
 const SECRET = 'secrets cannot be provided through vecnet';
+/** As long as the hub client waits for the answer to one request. */
+const HUB_ANSWER_MS = 30_000;
 const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0,24);
 const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
 type Alarm = { cancel(): void };
@@ -77,6 +80,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const opening = new Map<string, string>();
   const waiting = new Map<string, string[]>();
   const kv = ledger.kv('parent-bridge');
+  // Replies that wait until the hub has answered the post of a question.
+  const unsure = new Set<() => void>();
 
   function send(req: SendRequest, tag: string) { outbox.enqueue('send',req.idempotency_key,req,tag); outbox.kick(); }
   function jobMessage(job: JobRow): Pick<SendRequest, 'thread_id' | 'in_reply_to' | 'recipients' | 'priority'> {
@@ -334,6 +339,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     if (questionId && ledger.question(questionId)) {
       ledger.updateQuestion(questionId,{messageId:res.message_id});noteReplaced(card(ledger.question(questionId)!));
     }
+    for (const look of [...unsure]) look();
     const id=req.approval_request?.approval_id, approval=id ? ledger.approval(id) : undefined;
     if (id && approval) {
       ledger.tx(() => {
@@ -356,7 +362,24 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     }
     const questionId=(req.metadata?.['launch.question'] as {question_id?:string} | undefined)?.question_id;
     if (questionId) timeoutQuestion(questionId);
+    for (const look of [...unsure]) look();
   });
+
+  /** The requester can answer a question before the hub's answer to its post has named it here.
+   * Waits for that answer while d replies to a message that nobody here knows. */
+  async function questionNamed(d: Delivery, parent: string, stopping?: AbortSignal): Promise<'stopped' | undefined> {
+    const job=ledger.jobByThread(d.message.thread_id), until=clock.now()+HUB_ANSWER_MS;
+    if (!job || parent===job.launchMessageId || !authorized(job,d.message.sender)) return;
+    while (clock.now()<until && ledger.questionUnsent(job.jobId) && !ledger.questionByMessage(parent) && !ledger.posted(parent)) {
+      await new Promise<void>(resolve => {
+        const look=() => {alarm.cancel();unsure.delete(look);stopping?.removeEventListener('abort',look);resolve();};
+        const alarm=clock.timer(until-clock.now(),look);
+        unsure.add(look);stopping?.addEventListener('abort',look,{once:true});
+        if (stopping?.aborted) look();
+      });
+      if (stopping?.aborted) return 'stopped';
+    }
+  }
 
   function matchesThread(d: Delivery, row: ApprovalRow): boolean {
     // The operator can answer before the hub's reply to the opener names its thread.
@@ -427,9 +450,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       }
       receipt(d);return 'consumed';
     },
-    async handleThreadReply(d) {
+    async handleThreadReply(d,stopping) {
       if (d.message.kind!=='message') return 'unrelated';
       const parent=d.message.in_reply_to;
+      if (parent && await questionNamed(d,parent,stopping)) return 'stopped';
       const row=parent ? ledger.approvalByRequestMessage(parent) : undefined;
       if (row && matchesThread(d,row)) {
         const decision=parseDecision(d.message.metadata);
