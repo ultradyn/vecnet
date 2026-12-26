@@ -148,9 +148,11 @@ export interface ClaudeDeliveryAdapterDeps {
 }
 
 /** The child environment for one scope: the daemon's CLI environment with
- * `VECNET_CONFIG` pinned to the binding's own config. */
+ * `VECNET_CONFIG` pinned to the binding's own config, and without local
+ * maintenance: a repair by the daemon's private CLI copy would point the
+ * user's hooks at that copy. Not every service unit sets the variable. */
 export function claudeScopeEnv(base: Record<string, string>, coordinates: ClaudeDeliveryScopeCoordinates): Record<string, string> {
-  return { ...base, VECNET_CONFIG: coordinates.config };
+  return { ...base, VECNET_CONFIG: coordinates.config, VECNET_LOCAL_MAINTENANCE: '0' };
 }
 
 /** The host kill switch for the pointer-only canary: `=0` constructs no

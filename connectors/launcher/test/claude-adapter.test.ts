@@ -836,16 +836,16 @@ test('a refusal surfaces the helper stderr, bounded, in the refused_before_write
 // generation, or an empty cursor) baselines at the hub head and promotes
 // only later arrivals. Earlier unacked deliveries stay on the legacy path.
 
-test('children run against the binding config, not the daemon default', unixChild, async t => {
+test('children run against the binding config, not the daemon default, and never start local maintenance', unixChild, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'vn-claude-config-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'vecnet');
   const envLog = join(dir, 'envs.log');
-  // Every child records its argv and VECNET_CONFIG; the inbox answers one
-  // empty page at a fixed head, the watch idles.
+  // Every child records its argv, VECNET_CONFIG and VECNET_LOCAL_MAINTENANCE;
+  // the inbox answers one empty page at a fixed head, the watch idles.
   writeFileSync(bin, [
     '#!/bin/sh',
-    `printf '%s|%s\\n' "$VECNET_CONFIG" "$*" >> ${JSON.stringify(envLog)}`,
+    `printf '%s|%s|%s\\n' "$VECNET_CONFIG" "$VECNET_LOCAL_MAINTENANCE" "$*" >> ${JSON.stringify(envLog)}`,
     'case "$*" in',
     `  *inbox*) printf '%s\\n' '{"events":[],"next_cursor":"e1.7"}' ;;`,
     '  *watch*) exec sleep 30 ;;',
@@ -877,6 +877,8 @@ test('children run against the binding config, not the daemon default', unixChil
   assert.ok(seen.some(l => l.includes('watch')), `a watch child ran: ${seen}`);
   for (const line of seen) {
     assert.equal(line.split('|')[0], BIND_CONFIG, `a child ran against the daemon default: ${line}`);
+    // `inbox` would otherwise start a repair that points the user's hooks at this daemon's own CLI.
+    assert.equal(line.split('|')[1], '0', `a child may start local maintenance: ${line}`);
   }
   await adapter.stop();
 });
