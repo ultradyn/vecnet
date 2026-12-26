@@ -284,8 +284,31 @@ func launcherTestDeferralOver(t *testing.T, art localArtifact) {
 // An explicit installation settles what a deferral waited for, and a later one
 // does not count from the time of that deferral.
 func TestLauncherInstallEndsADeferral(t *testing.T) {
-	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	f, a, _, _, state := launcherUpgradeFixture(t, true)
 	t.Chdir(t.TempDir())
+	// Installed without options, so that the same command makes the record that the
+	// upgrade is to make.
+	install := func(version string, args ...string) (project string, art localArtifact) {
+		t.Helper()
+		localVersion = version
+		if code, _, errs := f.run(t, append([]string{"install", "--write"}, args...)...); code != 0 {
+			t.Fatal(errs)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range projects {
+			for _, v := range p.Artifacts {
+				if v.Kind == "launcher-profile" {
+					project, art = p.Root, v
+				}
+			}
+		}
+		return project, art
+	}
+	project, art := install("0.2.8")
+	localVersion = "0.3.0"
 	silent := func() {
 		t.Helper()
 		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID = 1 << 30 })
@@ -304,19 +327,9 @@ func TestLauncherInstallEndsADeferral(t *testing.T) {
 	if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, errs := f.run(t, "install", "--write", "--start"); code != 0 {
-		t.Fatal(errs)
-	}
-	projects, err := a.localProjects()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range projects {
-		for _, v := range p.Artifacts {
-			if v.Kind == "launcher-profile" {
-				project, art = p.Root, v
-			}
-		}
+	project, art = install("0.3.0", "--start")
+	if launcherHash(launcherTestRead(t, art.Path)) != d.Target {
+		t.Fatal("the installation made another record than the upgrade")
 	}
 	if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
 		t.Fatalf("after the installation: %v", err)
