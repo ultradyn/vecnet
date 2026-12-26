@@ -82,7 +82,7 @@ test('on Windows an app of the Microsoft Store is found in PATH by its bare name
   const { dir, run } = windowsLookup(t, 'first/other'), alias = join(dir, 'first', 'app.EXE'), { statSync, lstatSync } = fs;
   // Node reads such an alias as a link that it cannot follow.
   const mocks = [t.mock.method(fs, 'statSync', (path: string) => { if (path === alias) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return statSync(path); }),
-    t.mock.method(fs, 'lstatSync', (path: string) => path === alias ? { isSymbolicLink: () => true } : lstatSync(path))];
+    t.mock.method(fs, 'lstatSync', (path: string) => path === alias ? { isSymbolicLink: (): boolean => true } : lstatSync(path))];
   t.after(() => { for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   assert.deepEqual(run('app', 'x'), { file: alias, args: ['x'] });
 });
