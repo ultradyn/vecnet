@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -80,13 +81,24 @@ func (r *launcherRoot) MkdirAll(name string, mode fs.FileMode) error {
 }
 func (r *launcherRoot) Rename(old, new string) error { return r.RenameIf(old, new, nil) }
 
-// RenameIf is Rename with a check on Windows, as platform.ReplaceIf has it.
+// RenameIf is Rename with a check right before it, as platform.ReplaceIf has it.
 func (r *launcherRoot) RenameIf(old, new string, check func() error) error {
 	if runtime.GOOS == "windows" {
 		if !filepath.IsLocal(old) || !filepath.IsLocal(new) {
 			return usageErr("invalid launcher publication path")
 		}
 		return platform.ReplaceIf(filepath.Join(r.Name(), old), filepath.Join(r.Name(), new), platform.BusyLimit, check)
+	}
+	end := time.Now().Add(platform.BusyLimit)
+	for asked := 1; check != nil; asked++ {
+		err := check()
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, platform.ErrChanging) || asked > 1 && !time.Now().Before(end) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	return r.Root.Rename(old, new)
 }
