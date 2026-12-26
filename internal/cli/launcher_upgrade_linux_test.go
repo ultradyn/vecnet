@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // npm makes its directories and the program group-writable under umask 002. The
@@ -240,5 +242,79 @@ func TestLauncherNodeInAGroupWritableDirectory(t *testing.T) {
 				t.Fatalf("repair: %v\ninstall: %d %s", err, code, errs)
 			}
 		})
+	}
+}
+
+// Every upgrade adds a copy of about 20 MB. The one in use and the one before it
+// stay, and so does what another launcher or a running process still needs.
+func TestLauncherUpgradeRemovesOldPrivateCopies(t *testing.T) {
+	f, a, project, art, _ := launcherRepairFixture(t, false)
+	bin := filepath.Join(f.paths.Data, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	digest := func(c string) string { return strings.Repeat(c, 64) }
+	add := func(name string, age time.Duration) string {
+		t.Helper()
+		dir := filepath.Join(bin, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "vecnet"), []byte(name), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(dir, "vecnet")
+	}
+	add(digest("1"), 96*time.Hour)
+	add(digest("2"), 72*time.Hour)
+	running := add(digest("3"), 90*time.Hour)
+	other := add(digest("4"), 90*time.Hour)
+	add(digest("5"), 48*time.Hour) // the one before
+	add(digest("6"), 90*time.Hour) // an unfinished repair of another profile
+	add(launcherCopyTemp+"killed", 72*time.Hour)
+	add(launcherCopyTemp+"working", time.Minute)
+	add("notes", 96*time.Hour)
+	unit := filepath.Join(filepath.Dir(f.paths.Unit), "vecnet-launcher-p-0123456789abcdef.service")
+	if err := os.WriteFile(unit, []byte("Environment=\"VECNET_BIN="+other+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(filepath.Dir(filepath.Dir(art.Path)), "p-0123456789abcdef", "repair-pending.json")
+	if err := os.Mkdir(filepath.Dir(pending), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pending, launcherManagedJSON(launcherRepairIntent{NewUnit: []byte(filepath.Join(bin, digest("6"), "vecnet"))}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// It waits for input that never comes.
+	child := exec.Command("/bin/sh", "-c", "read line", filepath.Join(f.paths.Data, "snapshots", digest("7"), "connectors/launcher/src/main.ts"))
+	child.Env = []string{"VECNET_BIN=" + running}
+	if _, err := child.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+
+	if _, err := a.repairLauncherArtifact(project, art); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Base(filepath.Dir(launcherTestMeta(t, f).Runtime.VecnetBin))
+	entries, err := os.ReadDir(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	want := []string{current, digest("3"), digest("4"), digest("5"), digest("6"), launcherCopyTemp + "working", "notes"}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("left\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

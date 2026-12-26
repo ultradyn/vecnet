@@ -725,5 +725,6 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if err = a.registerLauncherInstallation(p, m, []byte(unit), projectConfig, projectRoots, vecnetConfig, searchPath, publicBin, binDefault, !o.has("source")); err != nil {
 		return err
 	}
+	launcherPruneBinaries(a.ctx, launcherManaged{ConfigPath: p.Config, UnitPath: p.Unit, DataPath: p.Data})
 	return a.emitValue(plan)
 }

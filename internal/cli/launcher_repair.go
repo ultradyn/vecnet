@@ -534,11 +534,14 @@ func launcherStageBinary(target launcherRepairTarget) error {
 		return nil
 	}
 	if _, e := parent.Lstat(name); e == nil {
+		// Its time is that of its last use, by which old copies are removed.
+		now := time.Now()
+		_ = parent.Chtimes(name, now, now)
 		return validate()
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	tmp := launcherTempName(".cli-")
+	tmp := launcherTempName(launcherCopyTemp)
 	if err = parent.Mkdir(tmp, 0o700); err != nil {
 		return err
 	}
@@ -594,6 +597,9 @@ func launcherRepairedFrom(recorded, current []byte) bool {
 	after.ManifestSHA256, after.UnitSHA256 = before.ManifestSHA256, before.UnitSHA256
 	return reflect.DeepEqual(before, after)
 }
+
+// launcherCopyTemp starts the name of a copy that is being made or removed.
+const launcherCopyTemp = ".cli-"
 
 // launcherPrivateBinary is where the CLI with this digest is kept for launchers.
 func launcherPrivateBinary(data, digest string) string {
@@ -1014,6 +1020,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherSyncDir(root); err != nil {
 		return done, err
 	}
+	launcherPruneBinaries(ctx, target.Meta)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version
 	return done, nil
