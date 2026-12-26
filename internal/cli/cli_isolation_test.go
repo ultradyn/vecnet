@@ -15,7 +15,8 @@ import (
 
 // cliIsolated marks the environment that isolateCLITests made. A copy of the
 // test binary that a test starts inherits it and keeps the home and the
-// variables that its test chose.
+// variables that its test chose. A test that gives such a copy an environment
+// without os.Environ adds it.
 const cliIsolated = "CLI_TEST_ISOLATED"
 
 // cliRealClients are the programs that must not be on the PATH of the tests:
