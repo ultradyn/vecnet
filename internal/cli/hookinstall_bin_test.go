@@ -394,6 +394,7 @@ func TestWindowsSettingsNameAnAbsoluteProgram(t *testing.T) {
 	npm, renamed, empty := filepath.Join(root, "npm"), filepath.Join(root, "renamed"), filepath.Join(root, "empty")
 	native, dev := npmVecnet(t, npm), filepath.Join(renamed, "vecnet-dev.exe")
 	hookBinFile(t, dev)
+	moved := func(name string) string { return filepath.Join(root, "moved", name) }
 	for _, client := range []string{"claude", "codex"} {
 		for _, tc := range []struct{ bin, old, search, want string }{
 			{"", "vecnet", npm, native},
@@ -402,8 +403,17 @@ func TestWindowsSettingsNameAnAbsoluteProgram(t *testing.T) {
 			{"vecnet-dev", "vecnet-dev", renamed, dev},
 			{"vecnet-dev.exe", "vecnet-dev", renamed, dev},
 			{dev, "vecnet-dev.exe", empty, dev},
+			{"", "VECNET", npm, native},
+			{"", moved("VECNET.exe"), npm, native},
+			{"", moved("vecnet.cmd"), npm, native},
+			{"", `.\vecnet.exe`, npm, native},
+			{"VECNET", moved("vecnet.exe"), npm, native},
+			{"vecnet-dev", `.\vecnet-dev.exe`, renamed, dev},
+			{"vecnet-dev", "tools/vecnet-dev", renamed, dev},
+			{"vecnet-dev", moved("vecnet-dev.exe"), renamed, dev},
+			{"vecnet-dev", moved("Vecnet-Dev.cmd"), renamed, dev},
 		} {
-			t.Run(client+" "+filepath.Base(tc.bin)+" over "+tc.old, func(t *testing.T) {
+			t.Run(client+" "+filepath.Base(tc.bin)+" over "+strings.TrimPrefix(tc.old, root), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "sub", "hooks.json")
 				args := []string{"--client", client, "--settings", path}
 				if client == "claude" {
@@ -589,6 +599,30 @@ func TestWindowsHooksWarnOfAProgramInAWorktree(t *testing.T) {
 		}
 		if said, err := windowsHookInstall(root, []string{dir}, args...); err != nil || strings.Count(said, worktreeBinWarning) != 1 {
 			t.Errorf("%s: %v\n%s", client, err, said)
+		}
+	}
+}
+
+// Handlers of one program that an earlier version left side by side are counted once.
+func TestWindowsBackupOfOneProgramByTwoNames(t *testing.T) {
+	setHookInstallOS(t, "linux")
+	var raw []byte
+	for _, bin := range []string{"vecnet-dev", filepath.Join(t.TempDir(), "vecnet-dev.exe"), "tools/Vecnet-Dev.exe", "VECNET", "vecnet"} {
+		var err error
+		if raw, _, err = mergeCodexHooks(raw, bin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := hookPrograms(t, raw); len(got) != 15 {
+		t.Fatalf("hooks call %q", got)
+	}
+	for _, goos := range []string{"linux", "windows"} {
+		setHookInstallOS(t, goos)
+		if got := codexHookWorth(raw); got != 1 {
+			t.Errorf("%s: worth %d, want 1", goos, got)
+		}
+		if got := codexHookWorth([]byte(strings.Replace(string(raw), "{", `{"mine":1,`, 1))); got != 2 {
+			t.Errorf("%s: worth %d with a key of the user, want 2", goos, got)
 		}
 	}
 }

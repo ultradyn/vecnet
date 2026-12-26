@@ -1241,13 +1241,15 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 		return false
 	}
 	base := filepath.Base(word)
-	return base == "vecnet" || base == "vecnet.exe" || word == bin || hookBareName(word, bin)
+	return base == "vecnet" || base == "vecnet.exe" || hookSameProgram(word, "vecnet") || hookSameProgram(word, bin)
 }
 
-// hookBareName reports whether word is the bare name that vecnet up to 0.3.0
-// wrote on Windows where it now writes the path bin.
-func hookBareName(word, bin string) bool {
-	return hookInstallOS == "windows" && filepath.IsAbs(bin) && !strings.ContainsAny(word, `/\:`) && strings.EqualFold(hookProgramName(word), hookProgramName(filepath.Base(bin)))
+// hookSameProgram reports whether two spellings name one program. On Windows only
+// the file name counts, without case: vecnet up to 0.3.0 wrote bare names and
+// relative paths there, and a renamed vecnet that moved replaces its own handlers.
+func hookSameProgram(a, b string) bool {
+	name := func(path string) string { return hookProgramName(path[strings.LastIndexAny(path, `/\:`)+1:]) }
+	return a == b || hookInstallOS == "windows" && strings.EqualFold(name(a), name(b))
 }
 
 func mergeHookSettings(existing []byte, bin, profile string, autoAck bool, mcp string) (out []byte, changed bool, err error) {
