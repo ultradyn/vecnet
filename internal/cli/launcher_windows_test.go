@@ -848,17 +848,28 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 // Each drift case is an independent root so native whole-root scheduling can
 // place it without a seven-fixture indivisible straggler. Assertions stay shared.
 func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
-	_, a, manager, project, art := launcherWindowsRepairFixture(t, false, true)
-	manager.failRegister = true
-	if _, err := a.repairLauncherArtifact(project, art); err == nil {
-		t.Fatal("did not leave pending repair")
-	}
-	manager.failRegister, manager.state.Enabled = false, false
-	if _, err := a.repairLauncherArtifact(project, art); err != nil {
-		t.Fatal(err)
-	}
-	if manager.state.Enabled || manager.state.Active {
-		t.Fatalf("turned on again: %+v", manager.state)
+	for name, tc := range map[string]struct {
+		active  bool
+		prepare func(*launcherFakeTasks)
+	}{
+		"a stopped launcher":               {false, func(m *launcherFakeTasks) { m.failRegister = true }},
+		"a release that ends at its start": {true, func(m *launcherFakeTasks) { m.ends = true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, a, manager, project, art := launcherWindowsRepairFixture(t, tc.active, true)
+			tc.prepare(manager)
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("did not leave pending repair")
+			}
+			manager.failRegister, manager.ends = false, false
+			manager.state.Active, manager.state.Enabled = false, false
+			if _, err := a.repairLauncherArtifact(project, art); err != nil {
+				t.Fatal(err)
+			}
+			if manager.state.Enabled || manager.state.Active {
+				t.Fatalf("turned on again: %+v", manager.state)
+			}
+		})
 	}
 }
 func TestLauncherWindowsRepairPendingDriftActive(t *testing.T) {

@@ -1078,7 +1078,21 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		// A release that does not stay up is often turned off, which holds for the next.
+		off := intent.WasActive && intent.Enabled == "enabled" && state.Enabled == "disabled" && (state.Active == "inactive" || state.Active == "failed")
 		intent.Enabled = state.Enabled
+		if off {
+			// It was down already, so that nothing else shows that its user stopped it.
+			if state.Active == "failed" {
+				if _, err = a.launcherManager("reset-failed", filepath.Base(meta.UnitPath)); err != nil {
+					return done, err
+				}
+				state.Active = "inactive"
+			}
+			intent.Restarting = false
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
 		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" && runtime.GOOS != "windows" {
 			// That restart has started the launcher, or had not stopped it yet.
 			intent.Restarting = false

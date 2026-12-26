@@ -98,6 +98,7 @@ case "$2" in
    umask 077; /bin/mkdir -p "${status%%/*}"
    printf '{"schema":1,"pid":%%s,"process_start":"","started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/cat "$state/pid")" "$(/bin/date +%%s%%3N)" > "$status"
   fi ;;
+ reset-failed) if [ "$(/bin/cat "$state/active")" = failed ]; then printf inactive > "$state/active"; fi ;;
  *) exit 1 ;;
 esac
 `, shellLauncherTestQuote(state), shellLauncherTestQuote(f.paths.Unit), shellLauncherTestQuote(f.paths.Manifest), shellLauncherTestQuote(filepath.Join(f.paths.State, launcherStatusFile)), shellLauncherTestQuote(log))
@@ -1388,6 +1389,7 @@ func TestLauncherRepairTakesOverWhetherTheLauncherIsEnabled(t *testing.T) {
 		{"enabled", "disabled", "inactive", false},
 		{"disabled", "enabled", "inactive", true},
 		{"enabled", "disabled", "activating", true}, // without --now it goes on
+		{"enabled", "disabled", "failed", true},     // which --now does not change
 	} {
 		t.Run(fmt.Sprintf("%s then %s %s later=%t", tc.was, tc.now, tc.active, tc.later), func(t *testing.T) {
 			_, a, project, art, state := launcherUpgradeFixture(t, true)
@@ -1425,8 +1427,32 @@ func TestLauncherRepairTakesOverWhetherTheLauncherIsEnabled(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
 				t.Fatalf("still pending: %v", err)
 			}
+			if _, err := a.repairLauncherArtifact(project, done); err != nil {
+				t.Fatalf("the next repair: %v", err)
+			}
 		})
 	}
+	// Also when the restart by the repair itself was what failed.
+	t.Run("a failed restart", func(t *testing.T) {
+		_, a, project, art, state := launcherUpgradeFixture(t, true)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "fail-restart", "")
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("a failed service manager counted as done")
+		}
+		os.Remove(filepath.Join(state, "fail-restart"))
+		for name, value := range map[string]string{"active": "inactive", "enabled": "disabled", "commands": ""} {
+			if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.0" || strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+			t.Fatalf("%+v %v\n%s", done, err, launcherTestCommands(t, state))
+		}
+	})
 }
 
 func TestLauncherManagedRepairCancellation(t *testing.T) {
