@@ -57,6 +57,8 @@ Every installed command handler has `"timeout": 5` seconds as an outer bound. Pr
 }
 ```
 
+On Windows, write the absolute path of `vecnet.exe` in place of `vecnet` if you add the hooks by hand: Windows can look for a bare name in the project first, and would then run a `vecnet.exe` that someone put there.
+
 The `SessionStart` hook only registers the session root for native delivery ([Claude passive status](claude.md)): it prints nothing, claims nothing and contacts no hub. The two delivery hooks are unchanged.
 
 To write a different settings file, pass its path explicitly; global settings also require `--settings` (§13.9):
@@ -103,6 +105,8 @@ To register the relay by hand, or for another profile layout:
 ```sh
 claude mcp add --scope local vecnet-P -- vecnet --net P mcp
 ```
+
+On Windows, write the absolute path of `vecnet.exe` after `--` here too, for the same reason as in the hooks.
 
 With an explicit config file, add `--env VECNET_CONFIG=/abs/path/config.toml` after the name (before it, the variadic option would swallow the name). Any other MCP client runs `vecnet --net P mcp` as a stdio server the same way. The relay refuses an operator profile.
 
