@@ -756,6 +756,23 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			t.Fatalf("output=%q state=%s", out, f.bytes(t))
 		}
 	})
+	t.Run("a part in time", func(t *testing.T) {
+		f := waiting(t)
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 3)
+			}
+			return n == 1
+		})
+		// The save would drop a mark again, so this looks before it.
+		marked, previous := false, hookAfterPoll
+		defer func() { hookAfterPoll = previous }()
+		hookAfterPoll = func() { marked = marked || f.marked(t) }
+		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
+		if !strings.Contains(out, `"deliveries":["dly_1"]`) || marked || f.marked(t) {
+			t.Fatalf("output=%q marked=%t state=%s", out, marked, f.bytes(t))
+		}
+	})
 	t.Run("a late failure", func(t *testing.T) {
 		f := waiting(t)
 		before := string(f.bytes(t))
