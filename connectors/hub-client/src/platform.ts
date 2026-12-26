@@ -27,7 +27,8 @@ function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.isAbsolute(command);
   const paths = explicit ? [''] : (envValue(env, 'PATH') ?? '').split(delimiter).map(p => p.replace(/^"(.*)"$/, '$1'));
   const extensions = (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(e => /^\.(exe|com|cmd|bat)$/i.test(e));
-  const suffixes = /\.(exe|com|cmd|bat)$/i.test(command) ? [''] : ['', ...extensions];
+  // npm puts a shell script with the bare name beside each .cmd, and Windows cannot run it.
+  const suffixes = /\.(exe|com|cmd|bat)$/i.test(command) ? [''] : explicit ? [...extensions, ''] : extensions;
   for (const path of paths) for (const suffix of suffixes) {
     if (!explicit && !path) continue; // Do not implicitly execute a cwd replacement.
     const candidate = resolve(cwd, path, command + suffix);
@@ -53,10 +54,13 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args: argv.slice(1) };
   // cmd treats CR/LF as command separators even through some batch wrappers.
   // Protocol payloads belong on stdin or in JSON-escaped argv, never shell lines.
-  if (argv.some(arg => /[\r\n]/.test(arg))) throw new Error('batch_argument_newline');
+  // The messages name the file only: an argument can hold a prompt.
+  const name = win32.basename(file), instead = 'Use a native .exe, or node.exe with the path of the script.';
+  if (argv.some(arg => /[\r\n]/.test(arg))) throw new Error(`${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
   const shell = join(envValue(env, 'SystemRoot') || 'C:\\Windows', 'System32', 'cmd.exe');
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
-  if (line.length > 8000) throw new Error('input_too_large'); // cmd's 8191-character limit includes its wrapper.
+  // cmd's 8191-character limit includes its wrapper.
+  if (line.length > 8000) throw new Error(`The command is too long for the batch file ${name}: cmd.exe takes 8000 characters. ${instead}`);
   return { file: shell, args: ['/d', '/s', '/v:off', '/c', '"' + line + '"'], windowsVerbatimArguments: true };
 }
 
