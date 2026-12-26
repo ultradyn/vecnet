@@ -581,6 +581,60 @@ func TestLauncherRepairSupersedesAFailedUpgrade(t *testing.T) {
 	}
 }
 
+// A release that repairs a broken launcher always has other launcher files.
+func TestLauncherRepairSupersedesOtherLauncherFiles(t *testing.T) {
+	const main = "connectors/launcher/src/main.ts"
+	for name, change := range map[string]func(map[string][]byte){
+		"one changed":   func(files map[string][]byte) { files[main] = append([]byte("// 0.2.9\n"), files[main]...) },
+		"one file more": func(files map[string][]byte) { files["connectors/launcher/src/added.ts"] = []byte("export {};\n") },
+		"one file less": func(files map[string][]byte) { delete(files, "connectors/launcher/package.json") },
+	} {
+		for _, automatic := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s automatic=%t", name, automatic), func(t *testing.T) {
+				f, a, project, art, _, intent := launcherFailedUpgrade(t, true)
+				var next launcherManaged
+				if err := json.Unmarshal(intent.NewMetadata, &next); err != nil {
+					t.Fatal(err)
+				}
+				files, _, err := launcherAssets("embedded")
+				if err != nil {
+					t.Fatal(err)
+				}
+				change(files)
+				_, digest, err := launcherAssetDigest(files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next.Assets = map[string]string{}
+				for name, raw := range files {
+					next.Assets[name] = launcherHash(raw)
+				}
+				next.Runtime = launcherRuntime(next, filepath.Join(next.DataPath, "snapshots", digest))
+				unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], next.Runtime, next.ConfigPath, next.VecnetConfig, next.Home, next.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				intent.NewUnit, intent.NewManifest = []byte(unit), launcherManagedJSON(next.Runtime)
+				next.UnitSHA256, next.ManifestSHA256 = launcherHash(intent.NewUnit), launcherHash(intent.NewManifest)
+				intent.NewMetadata = launcherManagedJSON(next)
+				intent.Checksum = intent.checksum()
+				for path, raw := range map[string][]byte{f.paths.Unit: intent.NewUnit, f.paths.Manifest: intent.NewManifest, filepath.Join(filepath.Dir(art.Path), "repair-pending.json"): launcherManagedJSON(intent)} {
+					if err := os.WriteFile(path, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := a.repairLauncherArtifactFor(project, art, automatic); err != nil {
+					t.Fatal(err)
+				}
+				meta := launcherTestMetaAt(t, art.Path)
+				if err := launcherValidateSoftware(meta); err != nil || meta.Version != "0.3.0" {
+					t.Fatalf("installed %s: %v", meta.Version, err)
+				}
+			})
+		}
+	}
+}
+
 // systemd starts a release that ends at its start again and again, which is no
 // failed state: that release must not keep the next one out either.
 func TestLauncherRepairSupersedesAReleaseThatKeepsEnding(t *testing.T) {

@@ -222,7 +222,7 @@ func launcherValidateSoftware(meta launcherManaged) error {
 		return err
 	}
 	if !reflect.DeepEqual(hashes, meta.Assets) {
-		return errors.New("launcher snapshot changed; preserve customized runtime")
+		return fmt.Errorf("the launcher files in %s were changed; to give these changes up, remove that directory, then run %s", meta.Runtime.Snapshot, launcherInstallCommand(meta, true))
 	}
 	// Bind the snapshot name to its complete framed inventory, not just filenames.
 	root, err := launcherOpenDir(meta.Runtime.Snapshot, meta.Runtime.Snapshot, false)
@@ -272,7 +272,7 @@ func launcherValidateSoftware(meta launcherManaged) error {
 		return err
 	}
 	if launcherHash([]byte(unit)) != meta.UnitSHA256 {
-		return errors.New("launcher service template or environment changed")
+		return fmt.Errorf("the recorded launcher service is not what this version writes for it; run %s", launcherInstallCommand(meta, true))
 	}
 	return nil
 }
@@ -822,7 +822,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	superseded := intent != nil && (!bytes.Equal(intent.NewMetadata, target.Raw) || !bytes.Equal(intent.NewUnit, target.Unit) || !bytes.Equal(intent.NewManifest, target.Manifest))
 	if superseded {
 		// Its files are taken back below, so they must be exactly what a repair of
-		// the installed launcher writes.
+		// the installed launcher writes. A decode into the copy above would write into
+		// the asset map that it shares with target.
+		next = launcherManaged{}
 		if err = launcherDecode(intent.NewMetadata, &next); err != nil {
 			return done, err
 		}
