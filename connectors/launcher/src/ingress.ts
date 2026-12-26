@@ -6,7 +6,7 @@ const ACK_INTERVAL_MS = 1000;
 const LONGEST_ACK_WAIT_MS = 60_000;
 /** SQLite reads JSON of at most 1000 levels, and a ledger row adds one to those of its delivery.
  * The hub refuses more than 256 since v0.3.0, but an older one lets them through. */
-const MAX_NESTING = 900;
+const MAX_NESTING = 999;
 
 function isDelivery(x: unknown): x is Delivery {
   if (!x || typeof x !== 'object') return false;
