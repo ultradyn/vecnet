@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import type { Clock } from '../../hub-client/src/ports.ts';
+import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, Priority, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, QuestionAnswer, KeyValue } from './backend.ts';
 import type { LaunchInput } from './contract/launch-input.ts';
@@ -71,7 +71,7 @@ export interface Ledger {
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
   kv(ns: string): KeyValue;
 }
-export function openLedger(path: string, clock: Clock): Ledger {
+export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>): Ledger {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
@@ -96,6 +96,18 @@ export function openLedger(path: string, clock: Clock): Ledger {
           not_before INTEGER NOT NULL, result TEXT, created_at INTEGER NOT NULL);
         PRAGMA user_version = 1;
         COMMIT;`);
+    }
+    // Here, so that ledgers from before get them too. The version stays 1: older builds refuse any other, and can use these.
+    // The first holds the state itself: SQLite does not use an index on the ids of the queued rows for this lookup.
+    try {
+      db.exec(`CREATE INDEX IF NOT EXISTS ingress_state ON ingress(json_extract(data, '$.state'));
+        CREATE INDEX IF NOT EXISTS inputs_job_state ON inputs(json_extract(data, '$.jobId'), json_extract(data, '$.state'));
+        CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE state = 'pending';`);
+    } catch (err) {
+      // They only make lookups faster. The low byte is the SQLite result code, without its extension.
+      const reason = new Map([[5, 'busy'], [13, 'disk full']]).get(Number((err as { errcode?: number }).errcode) & 0xff);
+      if (!reason) throw err;
+      log?.warn('ledger opened without its indexes, so its lookups are slower; the next start makes them', { reason });
     }
   } catch (err) { db.close(); throw err; }
 
@@ -207,7 +219,7 @@ export function openLedger(path: string, clock: Clock): Ledger {
       return Number(db.prepare('SELECT id FROM outbox WHERE key = ?').get(key)!.id);
     },
     enqueued: key => db.prepare('SELECT 1 FROM outbox WHERE key = ?').get(key) !== undefined,
-    pendingOutbox: (limit, now) => outboxRows('state = ? AND not_before <= ?', ['pending', now], limit),
+    pendingOutbox: (limit, now) => outboxRows("state = 'pending' AND not_before <= ?", [now], limit),
     // attempts counts completed dispatch cycles (retryHub's internal retries share a cycle).
     markOutbox(id, state, result) { db.prepare('UPDATE outbox SET state = ?, result = ?, attempts = attempts + 1 WHERE id = ?').run(state, JSON.stringify(result) ?? null, id); },
     deferOutbox(id, at) { db.prepare('UPDATE outbox SET not_before = ?, attempts = attempts + 1 WHERE id = ?').run(at, id); },
@@ -217,7 +229,13 @@ export function openLedger(path: string, clock: Clock): Ledger {
         get: key => db.prepare('SELECT value FROM kv WHERE ns = ? AND key = ?').get(ns, key)?.value as string | undefined,
         set(key, value) { db.prepare('INSERT INTO kv VALUES (?, ?, ?) ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value').run(ns, key, value); },
         delete(key) { db.prepare('DELETE FROM kv WHERE ns = ? AND key = ?').run(ns, key); },
-        keys: (prefix = '') => db.prepare('SELECT key FROM kv WHERE ns = ? ORDER BY key').all(ns).map(r => r.key as string).filter(key => key.startsWith(prefix)),
+        keys(prefix = '') {
+          // The keys lie in the order of their bytes, so those with the prefix end where its last character is one higher.
+          // Without that end for no prefix, and for a last character that is not ASCII, where one higher may be no character.
+          const last = prefix.charCodeAt(prefix.length - 1), end = last < 0x7f ? [prefix.slice(0, -1) + String.fromCharCode(last + 1)] : [];
+          return db.prepare(`SELECT key FROM kv WHERE ns = ? AND key >= ?${end.length ? ' AND key < ?' : ''} ORDER BY key`).all(ns, prefix, ...end)
+            .map(r => r.key as string).filter(key => key.startsWith(prefix));
+        },
       };
     },
   };

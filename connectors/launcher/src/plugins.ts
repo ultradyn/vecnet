@@ -9,7 +9,7 @@ import { validateSchema } from './contract/metadata.ts';
 import type { Schema } from './contract/metadata.ts';
 import type { Ledger } from './ledger.ts';
 import { redactText, redactingLog, scrubEnv } from './redact.ts';
-import { checkRoute } from './route-check.ts';
+import { createRouteChecks } from './route-check.ts';
 import { readPrivateFile } from './private-files.ts';
 import { commandInvocation, terminateProcess } from '../../hub-client/src/platform.ts';
 
@@ -71,7 +71,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
     now: () => new Date(a.clock.now()),
     sleep: (ms, signal) => a.clock.sleep(ms, signal),
     redact: s => redactText(s).text,
-    checkRoute: (route, signal) => checkRoute(route, { readFile: readPrivateFile }, signal),
+    checkRoute: createRouteChecks({ readFile: readPrivateFile, now: () => a.clock.now() }),
     exec(argv, opts) {
       return new Promise((resolve, reject) => {
         if (!argv.length || !argv[0]) { reject(new Error('exec needs a command')); return; }

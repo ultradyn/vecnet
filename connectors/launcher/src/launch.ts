@@ -12,6 +12,8 @@ export interface LaunchDeps {
   beforeRecordRef?: (jobId: string) => void;
   /** Wakes the outbox after a direct ledger enqueue (the unreachable note). */
   kick?: () => void;
+  /** Whether no check of this backend has ended since the start. Until then only a session that it finds counts. */
+  unanswered?: (backend: string) => boolean;
 }
 
 /** How often the daemon looks at the jobs that wait for their reattach. */
@@ -50,7 +52,8 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
       deps.ledger.enqueue('send',key,{
         idempotency_key:key,kind:'message',thread_id:job.threadId,in_reply_to:job.launchMessageId,
         recipients:[job.requester],priority:'wake_idle',
-        content:{text:'backend unreachable; the session will be reattached when it returns'},
+        content:{text:job.state === 'accepted' ? 'backend not ready; the job will be started when it is' :
+          'backend unreachable; the session will be reattached when it returns'},
       },job.jobId);
       pending.noted = true; store.set(job.jobId,JSON.stringify(pending));
     });
