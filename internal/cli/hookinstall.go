@@ -123,14 +123,14 @@ var hookClaudeTimeout = 10 * time.Second
 var hookInstallOS = runtime.GOOS
 
 // hookInstallBin returns the program that installed hooks and MCP servers name.
-// Windows looks for a bare name in the working directory, which is the project,
-// before PATH, and no client asks before it starts a hook. So there it is an
-// absolute path, found through search, or the installation is refused.
+// Windows can look for a bare name in the working directory, which is the
+// project, before PATH. So there it is an absolute path, found through search,
+// or the installation is refused.
 func hookInstallBin(bin, search string) (string, error) {
 	if hookInstallOS != "windows" || filepath.IsAbs(bin) {
 		return bin, nil
 	}
-	const why = "on Windows a hook names its program by an absolute path, because Windows would run one of the same name in the project instead"
+	const why = "on Windows a hook names its program by an absolute path, because Windows can run one of the same name in the project instead"
 	if strings.ContainsAny(bin, `/\:`) {
 		return "", &refusedError{msg: "hook install: " + bin + " is not an absolute path: " + why + `; pass the whole path, as in --bin C:\...\vecnet.exe`}
 	}
@@ -1196,7 +1196,7 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 // hookBareName reports whether word is the bare name that vecnet up to 0.3.0
 // wrote on Windows where it now writes the path bin.
 func hookBareName(word, bin string) bool {
-	return hookInstallOS == "windows" && !strings.ContainsAny(word, `/\:`) && strings.EqualFold(hookProgramName(word), hookProgramName(filepath.Base(bin)))
+	return hookInstallOS == "windows" && filepath.IsAbs(bin) && !strings.ContainsAny(word, `/\:`) && strings.EqualFold(hookProgramName(word), hookProgramName(filepath.Base(bin)))
 }
 
 func mergeHookSettings(existing []byte, bin, profile string, autoAck bool, mcp string) (out []byte, changed bool, err error) {

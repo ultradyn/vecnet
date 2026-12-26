@@ -149,6 +149,7 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 		{"other files of that name", "vecnet", []string{at("script"), at("com")}, ""},
 		{"another name in the npm package", "vecnet-dev", []string{at("npm")}, ""},
 		{"relative path", "tools/vecnet.exe", []string{at("installed")}, ""},
+		{"relative path below an entry", "installed/vecnet.exe", []string{root}, ""},
 		{"relative path of Windows", `.\vecnet.exe`, []string{at("installed")}, ""},
 		{"working directory of a drive", "C:vecnet.exe", []string{at("installed")}, ""},
 	} {
@@ -412,6 +413,21 @@ func TestWindowsRepairNamesAnAbsoluteProgram(t *testing.T) {
 	}
 	if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
 		t.Fatalf("hooks call %q, want only %s", got, native)
+	}
+}
+
+func TestWindowsHooksWarnOfAProgramInAWorktree(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	dir := filepath.Join(root, ".worktrees", "x")
+	hookBinFile(t, filepath.Join(dir, "vecnet.exe"))
+	for _, client := range []string{"pi", "claude", "codex"} {
+		args := []string{"--client", client, "--settings", filepath.Join(root, "hooks.ts")}
+		if client != "codex" {
+			args = append(args, "--profile", "p")
+		}
+		if said, err := windowsHookInstall(root, []string{dir}, args...); err != nil || strings.Count(said, worktreeBinWarning) != 1 {
+			t.Errorf("%s: %v\n%s", client, err, said)
+		}
 	}
 }
 
