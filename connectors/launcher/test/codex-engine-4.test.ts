@@ -1693,6 +1693,18 @@ for (const cause of ['its config led elsewhere', 'the hub was away'] as const) t
   await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
 
+// The first check fails, so there is no watch that could announce what waits.
+for (const seconds of [4, 12]) test(`a wake that waits when the connector starts during an outage is sent within 10 s of a hub that returns after ${seconds} s`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), away = h.plan.trace + '.identity-lost', before = runsOf(h, 'watch');
+  await h.engine.stop(); writeFileSync(away, '');
+  beside(h, { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] });
+  await h.relaunch(); await eventually(() => h.engine.state() === 'ready'); await connected(h, seconds);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' }); assert.equal(runsOf(h, 'watch'), before);
+  unlinkSync(away); await connected(h, 8); await watchStarted(h, before + 1);
+  for (let i = 0; i < 20 && !h.sends().length; i++) { await h.tick(100); await delay(10); }
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
 // Not the retry of a failed check, but the next event finds the binding in order.
 for (const cause of ['a failed check', 'a start while expired', 'its watch ended while expired'] as const) test(`a binding that is live again after ${cause} has its watch at once`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const started = cause === 'a start while expired';
