@@ -179,7 +179,7 @@ func TestHookProcessSavesItsPlaceAfterAPurgedCursor(t *testing.T) {
 	var runs []run
 	dir := t.TempDir()
 	add := func(name string, cmd *exec.Cmd, check func(t *testing.T, out string)) {
-		out, err := os.Create(filepath.Join(dir, fmt.Sprint(len(runs)))) // Wine has no pipe that a hook writes to
+		out, err := os.Create(filepath.Join(dir, fmt.Sprint(len(runs)))) // under Wine a hook cannot write to a pipe
 		if err != nil {
 			t.Fatal(err)
 		}
