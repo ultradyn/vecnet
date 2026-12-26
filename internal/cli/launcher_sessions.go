@@ -55,10 +55,15 @@ type launcherUnasked struct {
 }
 
 // unaskedStill leaves out what is over: after seven days, and once a later version
-// has replaced that launcher.
+// has replaced that launcher. One restart is named once.
 func (a *app) unaskedStill(all []launcherUnasked) []launcherUnasked {
 	projects, _ := a.localProjects()
+	var named []launcherUnasked
 	return slices.DeleteFunc(all, func(u launcherUnasked) bool {
+		if slices.ContainsFunc(named, func(v launcherUnasked) bool { return u.Launcher == v.Launcher && u.At.Equal(v.At) }) {
+			return true
+		}
+		named = append(named, u)
 		return time.Since(u.At).Abs() >= launcherUnaskedKept || slices.ContainsFunc(projects, func(p localProject) bool {
 			return slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool {
 				return art.Path == u.Launcher && selfupdate.Newer(art.Version, u.Version)

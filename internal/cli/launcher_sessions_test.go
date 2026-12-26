@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -572,6 +573,19 @@ func TestLauncherRepairSaysForDaysThatItRestartedUnasked(t *testing.T) {
 	launcherTestBinary(t, []byte("the program of 0.3.2"))
 	if got := repair(); strings.Contains(got, said) {
 		t.Fatalf("after the next upgrade: %s", got)
+	}
+}
+
+// The entry of a restart is saved at once and comes again with the report of its pass,
+// also when that pass restarts another launcher after it.
+func TestLauncherUnaskedRestartIsNamedOnce(t *testing.T) {
+	home, now := t.TempDir(), time.Now().UTC()
+	a := &app{ctx: context.Background(), getenv: func(k string) string { return map[string]string{"HOME": home}[k] }}
+	one, two := launcherUnasked{Launcher: "/a/managed.json", Version: "0.3.0", At: now}, launcherUnasked{Launcher: "/b/managed.json", Version: "0.3.0", At: now}
+	again := one
+	again.At = now.Add(time.Second)
+	if got := a.unaskedStill([]launcherUnasked{one, two, one, two, again}); !slices.Equal(got, []launcherUnasked{one, two, again}) {
+		t.Fatalf("%+v", got)
 	}
 }
 

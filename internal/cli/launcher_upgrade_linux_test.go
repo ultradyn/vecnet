@@ -793,6 +793,95 @@ func TestLauncherRepairLeavesALauncherThatWasStartedAndStopped(t *testing.T) {
 	}
 }
 
+// The report names a restart without a number of sessions once, and only when the
+// process with those sessions is gone.
+func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
+	const said = "had not said for 24 hours how many it has"
+	for name, tc := range map[string]struct {
+		fails string // what the restart does at first
+		cut   bool   // the repair ended with it, before it could say anything
+		runs  bool   // and the restart went on without it
+	}{
+		"it did not happen":              {"exit 1", false, false},
+		"it ended the launcher":          {`printf failed > "$state/active"; exit 1`, false, false},
+		"it was cut off before it":       {"exit 1", true, false},
+		"it was cut off after the start": {"exit 1", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			localPolicyBudget(t)
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSpeaks(t, 100*time.Millisecond, nil)
+			launcherTestStatus(t, f, func(s *launcherSessions) { s.PID = 1 << 30; s.WrittenAt = 1 })
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("not deferred: %v", err)
+			}
+			launcherTestDeferredFor(t, art, 25*time.Hour)
+			script := filepath.Join(f.env["PATH"], "systemctl")
+			raw := bytes.Replace(launcherTestRead(t, script), []byte(" restart) "), []byte(` restart) if [ -f "$state/refuse" ]; then . "$state/refuse"; fi; `), 1)
+			if err := os.WriteFile(script, raw, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			run := func(args ...string) (int, string) {
+				var out bytes.Buffer
+				return RunContext(t.Context(), append([]string{"repair"}, args...), strings.NewReader(""), &out, io.Discard, func(k string) string { return f.env[k] }), out.String()
+			}
+			lines := func() int {
+				t.Helper()
+				code, out := run("--status")
+				if code != 0 {
+					t.Fatalf("exit %d: %s", code, out)
+				}
+				return strings.Count(out, said)
+			}
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			launcherTestOnRestart(t, state, "refuse", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; %s", pending, tc.fails))
+			for pass := range 2 {
+				if code, _ := run("--background"); code == 0 || lines() != 0 {
+					t.Fatalf("failed pass %d: exit %d, %d lines", pass, code, lines())
+				}
+				if tc.cut {
+					break
+				}
+			}
+			os.Remove(filepath.Join(state, "refuse"))
+			if tc.cut {
+				if err := os.Rename(filepath.Join(state, "begun"), pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.runs {
+				child := launcherTestProcess(t, f)
+				if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				launcherTestSessions(t, f, 0)
+				launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = child, procStart(child) })
+			}
+			// The line is on the disk before the repair waits for the new process.
+			dir, err := a.localRegistryDirectory(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := filepath.Join(dir.Name(), "repair-status.json")
+			dir.Close()
+			launcherTestOnRestart(t, state, "on-show", `/bin/cp '`+report+`' "$state/report"`)
+			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+			for pass := range 3 {
+				if code, _ := run("--background"); code != 0 || lines() != 1 {
+					t.Fatalf("pass %d: exit %d, %d lines", pass, code, lines())
+				}
+				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != 1 {
+					t.Fatalf("pass %d: %d lines while it waited", pass, n)
+				}
+			}
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; (n == 0) != tc.runs || n > 1 {
+				t.Fatalf("%d restarts", n)
+			}
+		})
+	}
+}
+
 // systemd goes on with a restart when the call that asked for it has given up.
 func TestLauncherRepairAcceptsASlowRestart(t *testing.T) {
 	f, a, project, art, state := launcherUpgradeFixture(t, true)

@@ -1106,7 +1106,16 @@ func (a *app) cmdLocalRepair(args []string) error {
 		}
 	}
 	var unasked []launcherUnasked
-	a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+	a.repairUnasked = func(u launcherUnasked) {
+		unasked = append(unasked, u)
+		// At once, because this repair can end before its own report.
+		last, _ := a.lastLocalRepair()
+		if last.State == "" {
+			last.State = "not_run"
+		}
+		last.Unasked = a.unaskedStill(append(last.Unasked, u))
+		_ = a.writeLocalState("repair-status.json", mustLocalJSON(last))
+	}
 	automatic := o.has("background")
 	if automatic {
 		// An explicit repair, or one by a newer copy, may have run since this

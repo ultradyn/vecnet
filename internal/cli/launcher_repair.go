@@ -39,7 +39,10 @@ type launcherRepairIntent struct {
 	// its user or ended for good, and is not started.
 	RestartAt  time.Time `json:"restart_at,omitzero"`
 	Restarting bool      `json:"restarting,omitempty"`
-	Checksum   string    `json:"checksum"`
+	// Unasked is why that restart was begun without a number of sessions. It goes into
+	// the report once the process that had them is gone.
+	Unasked  string `json:"unasked,omitempty"`
+	Checksum string `json:"checksum"`
 }
 
 func (p launcherRepairIntent) checksum() string {
@@ -941,6 +944,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		intent.Checksum = intent.checksum()
 		return launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600)
 	}
+	// restarted notes that the restart that intent began is over. said is set when it
+	// brought the process that runs now.
+	restarted := func(version string, said bool) {
+		if said && intent.Unasked != "" && a.repairUnasked != nil {
+			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, launcherUnknownLimit.Hours(), intent.Unasked)})
+		}
+		intent.Restarting, intent.Unasked = false, ""
+	}
 	// Each reload can take a good part of the time for which one request holds.
 	reload := func(intent *launcherRepairIntent) error {
 		drain.renew()
@@ -1097,14 +1108,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		intent.Enabled = state.Enabled
 		if off || intent.Schema == 1 && state.Active == "failed" {
 			// Neither is started. Once a failed state is reset, only this still shows it.
-			intent.Restarting = false
+			restarted("", false)
 			if err = save(); err != nil {
 				return done, err
 			}
 		}
 		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" && runtime.GOOS != "windows" {
 			// That restart has started the launcher, or had not stopped it yet.
-			intent.Restarting = false
+			restarted(next.Version, launcherRuns(state.PID, next))
 			if err = save(); err != nil {
 				return done, err
 			}
@@ -1131,7 +1142,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = reload(&back); err != nil {
 				return done, err
 			}
-			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting}
+			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting, Unasked: intent.Unasked}
 			if err = save(); err != nil {
 				return done, err
 			}
@@ -1155,6 +1166,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		if started = state.Active == "active" && launcherRuns(state.PID, target.Meta); started {
+			restarted(target.Meta.Version, true)
 			intent.RestartAt = time.Time{}
 		}
 	}
@@ -1168,6 +1180,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = mayRestart(); err != nil {
 				return done, err
 			}
+			intent.Unasked = unasked
 		}
 		if !started || intent.RestartAt.IsZero() {
 			intent.RestartAt, intent.Restarting = time.Now().UTC(), !started
@@ -1176,16 +1189,18 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 		if !started {
-			if unasked != "" && a.repairUnasked != nil {
-				a.repairUnasked(launcherUnasked{artifact.Path, target.Meta.Version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), target.Meta.Version, launcherUnknownLimit.Hours(), unasked)})
-			}
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
+				if now, e := a.launcherManagerInspect(target.Meta, true); e == nil && now.Active == "active" && now.PID == state.PID && intent.Unasked != "" {
+					// It still runs, and whoever restarts it later is not this repair.
+					intent.Unasked = ""
+					err = errors.Join(err, save())
+				}
 				return done, err
 			}
-			if intent.Restarting = runtime.GOOS == "windows"; !intent.Restarting {
-				if err = save(); err != nil {
-					return done, err
-				}
+			restarted(target.Meta.Version, true)
+			intent.Restarting = runtime.GOOS == "windows"
+			if err = save(); err != nil {
+				return done, err
 			}
 		}
 		// The service manager is content as soon as the process exists.
