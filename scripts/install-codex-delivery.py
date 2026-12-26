@@ -10,9 +10,11 @@ import tempfile
 import time
 
 
-def unit_quote(value):
-    # systemd quoting is not shell quoting. Disable specifier expansion as well.
-    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+def unit_quote(value, argument=False):
+    # systemd quoting is not shell quoting. Disable specifier expansion as well. systemd
+    # expands $ in the arguments of ExecStart=, but not in its program path or Environment=.
+    value = str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+    return '"' + (value.replace('$', '$$') if argument else value) + '"'
 
 
 def atomic_copy(source, target, mode, backup=True):
@@ -87,7 +89,7 @@ def main():
         '[Service]', 'Type=simple', 'UMask=0077',
         *['Environment=' + unit_quote(key + '=' + value) for key, value in env.items()],
         'ExecStart=' + unit_quote(node) + ' --disable-warning=ExperimentalWarning --experimental-strip-types ' +
-        unit_quote(release / 'connectors/launcher/src/codex/delivery-main.ts'),
+        unit_quote(release / 'connectors/launcher/src/codex/delivery-main.ts', argument=True),
         'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=45',
         '[Install]', 'WantedBy=default.target', '',
     ])
