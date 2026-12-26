@@ -1,9 +1,12 @@
 package oauth_test
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -150,6 +153,7 @@ func TestServerErrorsAreLogged(t *testing.T) {
 			t.Errorf("answer = %d %q %q", got.status, got.Error, got.Description)
 		}
 		wantLogged(t, logs, "no such table: oauth_tokens", old.RefreshToken, env.URL)
+		wantLogged(t, logs, `"level":"ERROR"`)
 	})
 	for name, ask := range map[string]func() (*http.Response, string){
 		"authorize": func() (*http.Response, string) { return b.authorize(b.query(verifierB)) },
@@ -161,6 +165,47 @@ func TestServerErrorsAreLogged(t *testing.T) {
 				t.Errorf("answer = %d\n%s", resp.StatusCode, page)
 			}
 			wantLogged(t, logs, "no such table: oauth_principals", form, b.cookie.Value, chatgptRedirect)
+			wantLogged(t, logs, `"level":"ERROR"`)
 		})
+	}
+}
+
+// A client that hangs up is no failure of the hub: its request ends without an
+// ERROR line, and what it held stays good.
+func TestClientHangUpIsNoHubError(t *testing.T) {
+	env := testhub.Start(t)
+	b, _, old := login(t, env)
+	link := linkCode(t, env, newDot(t, env, "other-dot"))
+	_, page := b.authorize(b.query(verifierB))
+	form := sealedRequest(t, page)
+	mux := http.NewServeMux()
+	env.OAuth.Mount(mux)
+	gone, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	for name, tc := range map[string]struct {
+		path, contentType, body, secret string
+	}{
+		"token": {"/oauth/token", "application/x-www-form-urlencoded",
+			url.Values{"grant_type": {"refresh_token"}, "refresh_token": {old.RefreshToken}, "client_id": {b.client}}.Encode(), old.RefreshToken},
+		"register": {"/oauth/register", "application/json", `{"redirect_uris":["` + chatgptRedirect + `"]}`, chatgptRedirect},
+		"consent": {"/oauth/authorize", "application/x-www-form-urlencoded",
+			url.Values{"request": {form}, "approve": {"1"}, "link_code": {link}}.Encode(), link},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := oauthLogs(t)
+			r := httptest.NewRequestWithContext(gone, http.MethodPost, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Content-Type", tc.contentType)
+			mux.ServeHTTP(httptest.NewRecorder(), r)
+			wantLogged(t, logs, "context canceled", tc.secret)
+			if got := logs.String(); strings.Contains(got, `"level":"ERROR"`) {
+				t.Errorf("a hang-up is logged as an error: %s", got)
+			}
+		})
+	}
+	if got := b.refresh(old.RefreshToken); got.status != http.StatusOK {
+		t.Errorf("the refresh token after the hang-up: %d %s", got.status, got.Error)
+	}
+	if resp, page := b.consent(form, link); resp.StatusCode != http.StatusFound {
+		t.Errorf("the link code after the hang-up: %d\n%s", resp.StatusCode, page)
 	}
 }
