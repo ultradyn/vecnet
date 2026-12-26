@@ -913,6 +913,15 @@ test('waiting wakes go out in the order they came in, also when their delivery i
   s.starts = () => true; await seconds(f, 70); assert.deepEqual(s.sent, [5, 3, 4]);
 });
 
+test('waiting wakes go out in the order they came in, also when this clock is set back or stands still', async t => {
+  const { f, s, wake } = shortage(t); f.adapter.start(); await settle();
+  s.starts = () => false; await wake(5); await wake(3); await seconds(f, 5);
+  const now = f.clock.now; f.clock.now = () => now() - 10_000;
+  await wake(4); await wake(2);
+  assert.deepEqual(f.kv.claims().map(c => c.state), ['reserved', 'reserved', 'reserved', 'reserved']);
+  s.starts = () => true; await seconds(f, 70); assert.deepEqual(s.sent, [5, 3, 4, 2]);
+});
+
 test('a claim that can never be started holds the later ones only until its message is gone from the hub', async t => {
   let first = 1;
   const { f, s, wake } = shortage(t, { fetchAckWindow: async () => ({ deliveryIds: new Set([1, 2].filter(n => n >= first).map(n => 'dly_' + ulid(n))), complete: true }) });

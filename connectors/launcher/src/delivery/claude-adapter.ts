@@ -719,7 +719,7 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * retain and surface `uncertain`, never resend. */
   async function recoverScope(row: ClaudeSnapshotBinding, rebaseline: boolean): Promise<void> {
     // The ledger gives them by delivery id, which falls when the hub's clock is set back.
-    // Equal times keep that order.
+    // stageScope() gives each a later createdAt than the ones that waited before it.
     const waiting = [...(index.byScope.get(row.binding_key) ?? [])].sort((a, b) => a.claim.createdAt - b.claim.createdAt);
     for (const { claim, raw } of waiting) {
       if (inFlight.has(claim.deliveryId)) continue;
@@ -804,7 +804,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     const existing = index.ids;
     // The delay of an earlier claim can end during that read. The pass that its end
     // has queued sends that claim first, and then the ones staged here.
-    const earlier = (index.byScope.get(row.binding_key) ?? []).some(({ claim }) => claim.state === 'reserved');
+    const reserved = (index.byScope.get(row.binding_key) ?? []).filter(({ claim }) => claim.state === 'reserved');
+    const earlier = reserved.length > 0;
+    let latest = Math.max(...reserved.map(({ claim }) => claim.createdAt)); // -Infinity without any
     let cursor = progress.cursor;
     const staged: Array<{ claim: ClaudeClaimRecord; raw: string }> = [];
     let stalled = false;
@@ -846,7 +848,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
         v: 1, deliveryId: event.deliveryId, messageId: event.messageId, threadId: event.threadId,
         msgId: randomBytes(16).toString('hex'), scope: row.binding_key, generation: row.generation,
         cursor: event.cursor, predecessor, priority: 'wake', state: 'reserved', attemptId: randomBytes(16).toString('hex'),
-        hubAckObserved: false, createdAt: now, updatedAt: now,
+        // recoverScope() sorts by createdAt, and this machine's clock can be set back or stand still.
+        hubAckObserved: false, createdAt: latest = Math.max(now, latest + 1), updatedAt: now,
       };
       const raw = save(claim); // Durable reservation before anything else can happen.
       log.info('claude_delivery_claim_reserved', { deliveryId: claim.deliveryId, scope: claim.scope });
