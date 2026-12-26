@@ -423,7 +423,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			return a.ctx.Err()
 		}
 		waiting := false // a reference is left for the next claim
-		// moved says that a cursor was purged. The claim saves that in any case, or the
+		// moved says that a cursor was purged. The claim then has something to save, or the
 		// next one would spend its time on the same answer. So it is not patient.
 		moved := false
 		for tried := (map[string]bool{}); !waiting; {
