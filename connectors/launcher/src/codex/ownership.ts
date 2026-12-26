@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Clock } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
-import { cliEnvironment, closeAfterExit, commandInvocation, endInput, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
 
 export type Owner = Pick<Binding, 'profile' | 'as' | 'hub' | 'caller' | 'codexHome' | 'threadId' | 'configPath' | 'generation'>;
 export function ownerOf(b: Owner): Owner {
@@ -82,7 +82,7 @@ export function acquireGuard(bin: string, env: Record<string, string>, b: Owner,
       ready = true;
       resolve({ valid: () => live && !settled,
         async finish(outcome) {
-          if (!settled) { settled = true; endInput(child.stdin, outcome === 'ambiguous' ? undefined : outcome + '\n'); }
+          if (!settled) { settled = true; child.stdin.end(outcome === 'ambiguous' ? undefined : outcome + '\n'); }
           await closed;
           if (exitCode !== 0) throw new Error('ownership_guard_lost');
         } });

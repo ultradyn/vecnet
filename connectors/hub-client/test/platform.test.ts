@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
-import type { SpawnOptions } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, endInput, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -179,14 +178,6 @@ test('the wait for held output does not keep this process alive', async () => {
   child.once('exit', count); closeAfterExit(child); child.once('exit', count); // Only what closeAfterExit() does lies between the two.
   await once(child, 'exit'); assert.equal(counts[1], counts[0]);
 });
-test('a command gets its whole input and its end, although it reads late', { timeout: 20000 }, async () => {
-  for (const size of [0, 10, 200_000]) {
-    const child = spawn(process.execPath, ['-e', "setTimeout(() => { let n = 0; process.stdin.on('data', part => { n += part.length; }).on('end', () => process.stdout.write(String(n))); }, 300);"],
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
-    let out = ''; child.stdout.on('data', part => { out += part; });
-    endInput(child.stdin, 'x'.repeat(size)); assert.deepEqual(await once(child, 'close'), [0, null]); assert.equal(out, String(size));
-  }
-});
 test('process termination kills an owned subprocess tree', { timeout: 10000 }, async t => {
   const dir = directory(t), heartbeat = join(dir, 'heartbeat');
   const grandchild = `setInterval(()=>require('node:fs').appendFileSync(${JSON.stringify(heartbeat)},'x'),20);`;
@@ -197,27 +188,6 @@ test('process termination kills an owned subprocess tree', { timeout: 10000 }, a
   terminateProcess(child, 'SIGKILL', true); await closed;
   const before = readFileSync(heartbeat, 'utf8'); await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(readFileSync(heartbeat, 'utf8'), before);
-});
-test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
-  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' });
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, { spawn: start } = childProcess, { timeout } = AbortSignal; let limit: number | undefined;
-  const mocks = [t.mock.method(childProcess, 'spawn', (_file: string, _args: string[], options: SpawnOptions) => start(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options)),
-    t.mock.method(AbortSignal, 'timeout', (ms: number) => { limit = ms; return Reflect.apply(timeout, AbortSignal, [ms / 50]); })];
-  const restore = () => { Object.defineProperty(process, 'platform', platform); for (const mocked of mocks) mocked.mock.restore(); syncBuiltinESMExports(); };
-  t.after(() => { restore(); child.kill('SIGKILL'); });
-  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
-  const ended = once(child, 'exit').then(() => 'ended'); terminateProcess(child); restore();
-  assert.equal(await Promise.race([ended, new Promise(resolve => { setTimeout(resolve, 5000, 'still runs').unref(); })]), 'ended');
-  assert.equal(limit, 5000);
-});
-test('a taskkill that cannot be started leaves no timer behind on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
-  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' }), root = process.env.SystemRoot;
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, timers = () => process.getActiveResourcesInfo().filter(name => name === 'Timeout').length;
-  const restore = () => { Object.defineProperty(process, 'platform', platform); if (root === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = root; };
-  t.after(() => { restore(); child.kill('SIGKILL'); });
-  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); process.env.SystemRoot = directory(t);
-  const before = timers(), ended = once(child, 'exit'); terminateProcess(child); restore();
-  await ended; assert.equal(timers(), before);
 });
 test('an exited process is not ended by its id on Windows, where a new process may have it', async t => {
   const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });

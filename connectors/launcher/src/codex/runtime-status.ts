@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
 import { ownerArgs, ownerOf, validOwner } from './ownership.ts';
-import { cliEnvironment, closeAfterExit, commandInvocation, endInput, terminateProcess } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess } from '../../../hub-client/src/platform.ts';
 
 /** Public, bounded metadata only. Never serialize a binding or an RPC error. */
 export interface RuntimeSnapshot {
@@ -55,7 +55,7 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
     signal.addEventListener('abort', kill, { once: true });
     // Close the spawn/listener race if cancellation happened synchronously.
     if (signal.aborted) kill();
-    endInput(child.stdin, body);
+    child.stdin.end(body);
   });
 }
 

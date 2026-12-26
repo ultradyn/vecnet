@@ -11,7 +11,7 @@ import type { Ledger } from './ledger.ts';
 import { redactText, redactingLog, scrubEnv } from './redact.ts';
 import { createRouteChecks } from './route-check.ts';
 import { readPrivateFile } from './private-files.ts';
-import { commandInvocation, endInput, terminateProcess } from '../../hub-client/src/platform.ts';
+import { commandInvocation, terminateProcess } from '../../hub-client/src/platform.ts';
 
 const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
 
@@ -119,7 +119,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
         })));
         child.stdin.on('error', () => { /* the child may exit before reading stdin */ });
-        endInput(child.stdin, opts.stdin);
+        child.stdin.end(opts.stdin ?? '');
       });
     },
   };
