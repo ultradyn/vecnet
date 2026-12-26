@@ -274,6 +274,34 @@ export function createClaudeStatus(o: {
   };
 }
 
+/** The host's one source of snapshots. The delivery adapter decides admission
+ * from its snapshot, so it always takes a fresh one. The status publisher can
+ * use that one too: its sidecar counts for 30 s. */
+export interface ClaudeSnapshots {
+  fresh(): Promise<ClaudeSnapshot | undefined>;
+  /** The last fresh one if it is recent and good, or else a new one. */
+  recent(): Promise<ClaudeSnapshot | undefined>;
+}
+/** Longer than the adapter's interval of 10 s and one slow run. */
+const RECENT_MS = 12_000;
+export function createClaudeSnapshots(o: { clock: Pick<Clock, 'now'>; run: () => Promise<ClaudeSnapshot | undefined> }): ClaudeSnapshots {
+  let last: { at: number; snapshot: Promise<ClaudeSnapshot | undefined> } | undefined;
+  return {
+    fresh() {
+      last = { at: o.clock.now(), snapshot: o.run() };
+      return last.snapshot;
+    },
+    async recent() {
+      const age = last && o.clock.now() - last.at;
+      if (age !== undefined && age >= 0 && age < RECENT_MS) {
+        const snapshot = await last!.snapshot.catch(() => undefined);
+        if (validSnapshot(snapshot)) return snapshot;
+      }
+      return o.run();
+    },
+  };
+}
+
 /** The elected host's snapshot source: one bounded private CLI child. Neither
  * the command line nor any child output is ever logged. */
 export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise<ClaudeSnapshot | undefined> {

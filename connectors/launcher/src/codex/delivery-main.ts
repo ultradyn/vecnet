@@ -5,7 +5,7 @@ import { userHome } from '../../../hub-client/src/platform.ts';
 import { localPlatform } from '../private-files.ts';
 import { codexAuthority, codexRecoveryPath } from './connector.ts';
 import { claudeDeliveryCanaryAllowed } from '../delivery/claude-adapter.ts';
-import { createClaudeStatus, spawnClaudeSnapshot } from '../delivery/claude-status.ts';
+import { createClaudeStatus } from '../delivery/claude-status.ts';
 import { startDeliveryHost } from '../delivery/host.ts';
 import type { DeliveryHost } from '../delivery/host.ts';
 
@@ -52,7 +52,7 @@ async function main(): Promise<void> {
       // the durable per-profile canary record (`claude enable` cannot set
       // it); VECNET_CLAUDE_DELIVERY_CANARY=0 is the kill switch.
       claudeDeliveryCanary: claudeDeliveryCanaryAllowed(env, log),
-      auxiliary: nativeAdmissions => createClaudeStatus({ env, clock: systemClock, log, fetchSnapshot: spawnClaudeSnapshot(env), nativeAdmissions }),
+      auxiliary: (nativeAdmissions, fetchSnapshot) => createClaudeStatus({ env, clock: systemClock, log, fetchSnapshot, nativeAdmissions }),
     });
     await Promise.race([interrupted, host.stopped]);
   } finally {

@@ -9,7 +9,7 @@ import { createEventStream } from '../../hub-client/src/stream.ts';
 import type { SendRequest } from '../../hub-client/src/wire.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PermissionMode, SessionHandle, SettleResult } from './backend.ts';
 import { claudeDeliveryCanaryAllowed } from './delivery/claude-adapter.ts';
-import { createClaudeStatus, spawnClaudeSnapshot } from './delivery/claude-status.ts';
+import { createClaudeStatus } from './delivery/claude-status.ts';
 import { startDeliveryHost } from './delivery/host.ts';
 import { ConfigError, parseDuration } from './config.ts';
 import type { LauncherConfig } from './config.ts';
@@ -573,7 +573,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       // durable per-profile canary record; VECNET_CLAUDE_DELIVERY_CANARY=0 is
       // the kill switch. Passive status marks the adapter's admissions.
       claudeDeliveryCanary: claudeDeliveryCanaryAllowed(deliveryEnv, log),
-      auxiliary: nativeAdmissions => createClaudeStatus({ env: deliveryEnv, clock, log, fetchSnapshot: spawnClaudeSnapshot(deliveryEnv), nativeAdmissions }),
+      auxiliary: (nativeAdmissions, fetchSnapshot) => createClaudeStatus({ env: deliveryEnv, clock, log, fetchSnapshot, nativeAdmissions }),
     });
     // A dead delivery host must fail the embedded service as well, not leave a
     // healthy-looking launcher process that can never publish readiness again.
