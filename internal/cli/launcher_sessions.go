@@ -154,15 +154,16 @@ func launcherStateDir(config []byte) (string, error) {
 	return c.State, nil
 }
 
-// launcherReadStatusFile reads what Node wrote. Windows gives the files of an
-// elevated process to the group Administrators, which may be the owner here, as for
-// shared software: it can change every file of the user anyway. No other user may
-// write to the file, and its directory is private.
-func launcherReadStatusFile(root *launcherRoot) ([]byte, error) {
+// launcherReadFromNode reads a file that the launcher's Node wrote itself. Windows
+// gives the files of an elevated process to the group Administrators, so the owner
+// may be one that may own shared software. Such an account can change every file of
+// the user anyway. A file that another user can write is refused; one that others
+// can read is not, so this is not for secrets.
+func launcherReadFromNode(root *launcherRoot, name string) ([]byte, error) {
 	if runtime.GOOS != "windows" {
-		return launcherManagedRead(root, launcherStatusFile)
+		return launcherManagedRead(root, name)
 	}
-	return launcherReadOwned(root, launcherStatusFile, false)
+	return launcherReadOwned(root, name, false)
 }
 
 // launcherReadStatus returns what the last launcher process wrote, whether it
@@ -173,7 +174,7 @@ func launcherReadStatus(config []byte) (status launcherSessions, err error) {
 		return status, err
 	}
 	defer root.Close()
-	raw, err := launcherReadStatusFile(root)
+	raw, err := launcherReadFromNode(root, launcherStatusFile)
 	if err != nil {
 		return status, err
 	}
@@ -191,7 +192,7 @@ type launcherSays struct {
 // the file is not from a process that still runs.
 func launcherReadSessions(root *launcherRoot) (says launcherSays, pid int) {
 	unknown := func(why string) (launcherSays, int) { return launcherSays{sessions: -1, why: why}, 0 }
-	raw, err := launcherReadStatusFile(root)
+	raw, err := launcherReadFromNode(root, launcherStatusFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return unknown("this version does not say how many")
 	}

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -559,6 +560,54 @@ for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000
 	drain.end()
 	ask("draining false, accepts true")
 	// The number decides about a restart, so nobody else may be able to write it.
+	launcherTestOpenToAll(t, status)
+	if got := drain.ask(config); got.sessions != -1 || !strings.Contains(got.why, "accessible to another Windows user") {
+		t.Fatalf("a status that everyone can write: %+v", got)
+	}
+}
+
+// The restart of a launcher ends with this file, which the code of the task writes.
+func TestLauncherWindowsReadsTheStartOfARealNode(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(f.paths.Config)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(f.env["HOME"], "entry.mjs")
+	if err := os.WriteFile(entry, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	def := launcherTaskDefinition{Schema: 1, Name: "vecnet-launcher-test", Executable: node, Args: []string{"", entry, "run", "--config", f.paths.Config}}
+	request, path := launcherTaskStartRequest(def), filepath.Join(dir, "launcher-active.json")
+	boot := base64.StdEncoding.EncodeToString(launcherManagedJSON(map[string]any{"args": def.Args, "request": request, "host_pid": 1, "host_created": "1", "ack": path}))
+	cmd := exec.CommandContext(t.Context(), node, "--input-type=module", "--eval", launcherWindowsBootstrap)
+	cmd.Env = launcherTaskEnvironment(map[string]string{"HOME": f.env["HOME"], "USERPROFILE": f.env["HOME"], "PATH": filepath.Dir(node), "VECNET_LAUNCHER_BOOTSTRAP": boot})
+	cmd.Dir = f.env["HOME"]
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	t.Logf("as private state: %v", platform.CheckPath(path, false, true)) // refused after an elevated process
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if ack, err := launcherReadStartAck(root, request, def); err != nil || ack.PID == 0 {
+		t.Fatalf("the CLI reads %+v: %v", ack, err)
+	}
+	launcherTestOpenToAll(t, path)
+	if _, err := launcherReadStartAck(root, request, def); err == nil || !strings.Contains(err.Error(), "accessible to another Windows user") {
+		t.Fatalf("a start that everyone can write: %v", err)
+	}
+}
+
+// launcherTestOpenToAll lets every user write to the file.
+func launcherTestOpenToAll(t *testing.T, path string) {
+	t.Helper()
 	open, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
 	if err != nil {
 		t.Fatal(err)
@@ -567,11 +616,8 @@ for await (const _ of createInterface({ input: process.stdin })) { ahead += 2000
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := windows.SetNamedSecurityInfo(status, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
 		t.Fatal(err)
-	}
-	if got := drain.ask(config); got.sessions != -1 || !strings.Contains(got.why, "accessible to another Windows user") {
-		t.Fatalf("a status that everyone can write: %+v", got)
 	}
 }
 func TestLauncherWindowsRepairRejectsTaskAndPublicationDrift(t *testing.T) {
