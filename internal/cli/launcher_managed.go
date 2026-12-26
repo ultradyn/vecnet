@@ -10,8 +10,10 @@ import (
 	"github.com/XertroV/vecnet/internal/platform"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -189,7 +191,52 @@ func launcherSnapshotInventory(snapshot string) (map[string]string, error) {
 	return hashes, err
 }
 
-func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, unit []byte, vecnetConfig, searchPath string, publicBinDefault, sourceDefault bool) error {
+// launcherProjects reads the launcher's config and the roots of its projects. A
+// project that was deleted is left out with a warning, unless none remains.
+func (a *app) launcherProjects(root *launcherRoot, p launcherPaths) (config []byte, roots []string, err error) {
+	config, err = launcherManagedRead(root, filepath.Base(p.Config))
+	if err != nil {
+		return nil, nil, err
+	}
+	var cfg struct {
+		Projects map[string]struct {
+			RepoRoot string `json:"repo_root"`
+			Scratch  bool   `json:"scratch"`
+		} `json:"projects"`
+	}
+	if err = json.Unmarshal(config, &cfg); err != nil {
+		return nil, nil, err
+	}
+	roots = []string{}
+	var missing error
+	for _, alias := range slices.Sorted(maps.Keys(cfg.Projects)) {
+		project := cfg.Projects[alias]
+		if project.Scratch {
+			continue
+		}
+		worker := *a
+		worker.localProjectRoot = project.RepoRoot
+		identity, e := worker.localProjectIdentity()
+		if errors.Is(e, os.ErrNotExist) {
+			missing = fmt.Errorf("launcher project %s is missing: %w", alias, e)
+			a.warn("%v; it is left out until you restore it and install the launcher again", missing)
+			continue
+		}
+		if e != nil {
+			return nil, nil, e
+		}
+		if !slices.Contains(roots, identity.Root) {
+			roots = append(roots, identity.Root)
+		}
+	}
+	if missing != nil && len(roots) == 0 {
+		return nil, nil, missing
+	}
+	sort.Strings(roots)
+	return config, roots, nil
+}
+
+func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, unit, config []byte, roots []string, vecnetConfig, searchPath string, publicBinDefault, sourceDefault bool) error {
 	root, err := launcherOpenDir(filepath.Dir(p.Manifest), filepath.Dir(p.Manifest), false)
 	if err != nil {
 		return err
@@ -199,37 +246,6 @@ func (a *app) registerLauncherInstallation(p launcherPaths, m launcherInstall, u
 	if err != nil {
 		return err
 	}
-	config, err := launcherManagedRead(root, filepath.Base(p.Config))
-	if err != nil {
-		return err
-	}
-	var cfg struct {
-		Projects map[string]struct {
-			RepoRoot string `json:"repo_root"`
-			Scratch  bool   `json:"scratch"`
-		} `json:"projects"`
-	}
-	if err = json.Unmarshal(config, &cfg); err != nil {
-		return err
-	}
-	roots := []string{}
-	seen := map[string]bool{}
-	for _, project := range cfg.Projects {
-		if project.Scratch {
-			continue
-		}
-		worker := *a
-		worker.localProjectRoot = project.RepoRoot
-		identity, e := worker.localProjectIdentity()
-		if e != nil {
-			return e
-		}
-		if !seen[identity.Root] {
-			seen[identity.Root] = true
-			roots = append(roots, identity.Root)
-		}
-	}
-	sort.Strings(roots)
 	bin, err := os.ReadFile(m.VecnetBin)
 	if err != nil {
 		return err

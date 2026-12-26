@@ -403,6 +403,17 @@ func TestLauncherAutomaticRepairKeepsANewerUnrecordedGeneration(t *testing.T) {
 	if !bytes.Equal(raw, launcherTestRead(t, art.Path)) {
 		t.Fatal("an older release replaced the launcher")
 	}
+	// The inventory gets that launcher too, or the next release meets the old row.
+	if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects) != 1 || len(projects[0].Artifacts) != 1 || projects[0].Artifacts[0].Hash != launcherHash(raw) || projects[0].Artifacts[0].Version != "0.2.8" {
+		t.Fatalf("recorded %+v", projects)
+	}
 }
 
 // A crash of 0.2.8 or of this repair in the middle is finished by the next one.
@@ -473,6 +484,198 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 				t.Fatalf("launcher %s is %s", meta.Version, got)
 			}
 		})
+	}
+}
+
+// One deleted project must not stop the reinstall after it has replaced the unit.
+func TestLauncherInstallGoesOnWithoutADeletedProject(t *testing.T) {
+	f, a, project, art, _ := launcherRepairFixture(t, false)
+	var config map[string]any
+	if err := json.Unmarshal(launcherTestRead(t, f.paths.Config), &config); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(f.env["HOME"], "deleted-project")
+	config["projects"].(map[string]any)["gone"] = map[string]any{"repo_root": gone, "base_ref": "HEAD"}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := f.run(t, "install", "--write")
+	if code != 0 || !strings.Contains(errs, gone) {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	var meta launcherManaged
+	if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.ProjectRoots) != 1 || meta.ProjectRoots[0] != project {
+		t.Fatalf("recorded projects %v", meta.ProjectRoots)
+	}
+	if err := a.repairLocalProjectsAfterRuntime(nil); err != nil {
+		t.Fatalf("repair after the reinstall: %v", err)
+	}
+	// With no project left there would be no record that a repair could go by.
+	config["projects"] = map[string]any{"gone": map[string]any{"repo_root": gone, "base_ref": "HEAD"}}
+	if raw, err = json.Marshal(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unit := launcherTestRead(t, f.paths.Unit)
+	if code, _, _ := f.run(t, "install", "--write"); code == 0 {
+		t.Fatal("installed a launcher without any project")
+	}
+	if !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) {
+		t.Fatal("the refused reinstall replaced the unit")
+	}
+}
+
+// A project that was taken out of the launcher keeps nothing to upgrade there. Its
+// record must go, or repair refuses for good; its other records stay.
+func TestLauncherRepairLetsGoOfAProjectThatLeftTheLauncher(t *testing.T) {
+	for _, unrecorded := range []bool{false, true} {
+		for _, automatic := range []bool{false, true} {
+			t.Run(fmt.Sprintf("unrecorded=%t automatic=%t", unrecorded, automatic), func(t *testing.T) {
+				localPolicyVersion(t, "0.2.7")
+				f, a, project, art, _ := launcherRepairFixture(t, false)
+				install := func(change func(projects map[string]any)) {
+					t.Helper()
+					var config map[string]any
+					if err := json.Unmarshal(launcherTestRead(t, f.paths.Config), &config); err != nil {
+						t.Fatal(err)
+					}
+					change(config["projects"].(map[string]any))
+					raw, err := json.Marshal(config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(f.paths.Config, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if code, _, errs := f.run(t, "install", "--write"); code != 0 {
+						t.Fatal(errs)
+					}
+				}
+				rows := func() map[string][]localArtifact {
+					t.Helper()
+					projects, err := a.localProjects()
+					if err != nil {
+						t.Fatal(err)
+					}
+					found := map[string][]localArtifact{}
+					for _, p := range projects {
+						if p.Status == "pending" || p.Status == "deferred" {
+							t.Errorf("%s is %s: %s", p.Root, p.Status, p.Error)
+						}
+						found[p.Root] = p.Artifacts
+					}
+					return found
+				}
+				left := filepath.Join(f.env["HOME"], "left-project")
+				hooks := filepath.Join(left, ".codex", "hooks.json")
+				if err := os.MkdirAll(filepath.Dir(hooks), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(hooks, []byte(localPolicyCopyHooks(t)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				install(func(projects map[string]any) {
+					projects["left"] = map[string]any{"repo_root": left, "base_ref": "HEAD"}
+				})
+				if err := a.registerLocalArtifactForProject(left, hooks, "codex-hooks", "0.2.7", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if got := rows(); len(got[left]) != 2 || len(got[project]) != 1 {
+					t.Fatalf("setup recorded %+v", got)
+				}
+				localVersion = "0.2.8"
+				if unrecorded {
+					if _, err := a.repairLauncherArtifact(project, rows()[project][0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				install(func(projects map[string]any) { delete(projects, "left") })
+				// An older release decides nothing about this launcher by itself.
+				localVersion = "0.2.7"
+				if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
+					t.Fatal(err)
+				}
+				if got := rows(); len(got[left]) != 2 {
+					t.Fatalf("an older release changed the record: %+v", got[left])
+				}
+				localVersion = "0.3.0"
+				for range 2 {
+					if _, _, err := a.repairRegisteredProjects(nil, automatic); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := rows()
+				if len(got[left]) != 1 || got[left][0].Path != hooks {
+					t.Fatalf("records of the project that left: %+v", got[left])
+				}
+				if len(got[project]) != 1 || got[project][0].Version != "0.3.0" || got[project][0].Hash != launcherHash(launcherTestRead(t, art.Path)) {
+					t.Fatalf("records of the project that stayed: %+v", got[project])
+				}
+				// Back in the launcher, it is recorded again.
+				install(func(projects map[string]any) {
+					projects["left"] = map[string]any{"repo_root": left, "base_ref": "HEAD"}
+				})
+				if got := rows(); len(got[left]) != 2 {
+					t.Fatalf("records of the project that came back: %+v", got[left])
+				}
+			})
+		}
+	}
+}
+
+// An installation may add the project again while a repair is still deciding.
+func TestLauncherRecordOfANewerInstallationStays(t *testing.T) {
+	_, a, project, art, _ := launcherRepairFixture(t, false)
+	seen := art
+	seen.Hash = strings.Repeat("a", 64)
+	if err := a.dropLocalLauncher(project, seen); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := a.localProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects) != 1 || len(projects[0].Artifacts) != 1 {
+		t.Fatalf("dropped a record that it had not seen: %+v", projects)
+	}
+}
+
+// The command in a refusal must end it, with the Node that was chosen before.
+func TestLauncherRepairNamesACommandThatHelps(t *testing.T) {
+	_, a, project, art, _ := launcherUnrecordedRepair(t, true)
+	raw := launcherTestRead(t, art.Path)
+	var meta launcherManaged
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Path += ":/opt/bin"
+	if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := "launcher install --write --node '" + meta.Node + "'"
+	if _, err := a.repairLauncherArtifact(project, art); err == nil || !strings.Contains(err.Error(), "differs from verified target") || !strings.Contains(err.Error(), command) {
+		t.Fatalf("the chosen Node is not named: %v", err)
+	}
+	// An installation that stopped before it recorded itself leaves no receipt.
+	lost := art
+	lost.Hash = strings.Repeat("a", 64)
+	if _, err := a.repairLauncherArtifact(project, lost); err == nil || !strings.Contains(err.Error(), "no exact generation receipt") || !strings.Contains(err.Error(), command) {
+		t.Fatalf("no way out without a receipt: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(filepath.Dir(art.Path), "repair-history")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.repairLauncherArtifact(project, lost); err == nil || !strings.Contains(err.Error(), command) {
+		t.Fatalf("no way out without any receipts: %v", err)
 	}
 }
 
