@@ -53,7 +53,8 @@ export function idleVerdict(i: IdleInput, now: number, cfg: LauncherConfig['idle
 }
 
 export interface IdleClock {
-  track(jobId: string): void;
+  /** deadlineAt as the ledger has it: the deadline must also hold for a session that no probe can ask. */
+  track(jobId: string, deadlineAt?: number): void;
   touch(jobId: string): void;
   untrack(jobId: string): void;
   stop(): void;
@@ -170,9 +171,10 @@ export function createIdleClock(deps: {
     }
   }
   return {
-    track(jobId) {
+    track(jobId, deadlineAt) {
       if (stopped || jobs.has(jobId)) return;
-      const job: Tracked = { running: false, touched: false, touchedAt: -Infinity };
+      const job: Tracked = { running: false, touched: false, touchedAt: -Infinity,
+        ...(deadlineAt === undefined ? {} : { deadlineCheckAt: deadlineAt - cfg.deadline_margin_ms }) };
       jobs.set(jobId, job);
       arm(jobId, job, clock.now());
     },

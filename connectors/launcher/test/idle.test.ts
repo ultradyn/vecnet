@@ -363,3 +363,12 @@ test('a failed idle settlement retries at the deadline without re-probing or log
   assert.equal(log.text().includes('secret settle body'), false);
   clock.advance(200); await flush(); assert.equal(calls.length, 2); idle.stop();
 });
+
+test('a session that no probe can ask is settled at the deadline that the clock got when it began', async () => {
+  const clock = fakeClock(), calls: unknown[] = []; let probes = 0;
+  const idle = createIdleClock({clock, cfg, log: memoryLog(), async probe() { probes++; throw new Error('unreachable'); },
+    async park() { assert.fail('parked'); }, async settle(job, why) { calls.push([clock.now(), job, why]); }});
+  idle.track('one', hour); for (let n = 0; n < 54; n++) { clock.advance(minute); await flush(); }
+  assert.ok(probes > 50); assert.deepEqual(calls, []);
+  clock.advance(minute); await flush(); assert.deepEqual(calls, [[55 * minute, 'one', {reason: 'deadline'}]]); idle.stop();
+});

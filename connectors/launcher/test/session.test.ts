@@ -1582,3 +1582,32 @@ test('input goes on after the launch prompt arrived while the job could not be r
   state.away = true; arrive(); await tick(); state.away = false; for (let n = 0; n < 5; n++) { s.clock.advance(1000); await tick(); }
   assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]); assert.deepEqual(errors, []);
 });
+
+const GIVEN_UP = { error: 'outcome_unknown', reason: 'deadline' };
+for (const call of ['send', 'settle'] as const) {
+  test(`a job is given up at its deadline while its backend does not answer a ${call}, and the answer that comes later changes nothing`, async t => {
+    const s = await setup(t), own = s.handle[call].bind(s.handle) as (...args: unknown[]) => Promise<unknown>; let answer = () => {};
+    Object.assign(s.handle, { [call]: async (...args: unknown[]) => { await new Promise<void>(resolve => { answer = resolve; }); return own(...args); } });
+    const first = s.message('one'), work = call === 'send' ? s.lane.handleMessage(first) : s.lane.settle('requested', 'settled'); void work.catch(() => {}); await tick();
+    const later = s.message('two'), queued = s.lane.handleMessage(later); await tick(); assert.deepEqual(s.receipts(), []);
+    await s.lane.expire(); await s.lane.expire(); await assert.rejects(work); assert.equal(await queued, 'refused');
+    assert.deepEqual(s.statuses().map(x => [x.state, x.output]), [['failed', GIVEN_UP]]); assert.equal(s.ended(), 1); assert.equal(s.ledger.job('job_one')!.reattachPending, true);
+    answer(); await tick(); s.clock.advance(120_000); await tick();
+    assert.equal(s.statuses().length, 1); const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, job.sessionKind], ['ended', 'idle']);
+    assert.deepEqual(s.receipts(), [...(call === 'send' ? [first] : []), later].map(d => ({ delivery_id: d.delivery_id, state: 'failed', note: 'session_ended' })));
+  });
+}
+test('a finished turn that the ledger did not take yet goes out when the job is given up at its deadline', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn; s.ledger.recordTurn = () => { throw new Error('disk full'); };
+  await s.emit(finished('one', 'the result')); await assert.rejects(s.lane.expire()); assert.deepEqual(s.statuses(), []); s.ledger.recordTurn = record;
+  await s.lane.expire(); assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.output), [GIVEN_UP]);
+});
+test('a turn that the ledger never takes does not keep a job past its deadline', async t => {
+  const s = await setup(t, { kind: 'turn_running' }); s.ledger.recordTurn = () => { throw new Error('disk full'); }; await s.emit(finished('one', 'the result'));
+  for (let n = 0; n < 3; n++) await assert.rejects(s.lane.expire()); await s.lane.expire(); assert.deepEqual(s.statuses().map(x => x.output), [GIVEN_UP]);
+});
+test('a settle whose session is over keeps its own outcome at the deadline', async t => {
+  const s = await setup(t), heal = refuseEnd(s); await s.lane.settle('requested', 'settled', { note: 'kept' }); assert.deepEqual(s.statuses(), []);
+  heal(); await s.lane.expire(); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended, (x.output as Record<string, unknown>).note]), [['succeeded', 'settled', 'kept']]);
+  assert.equal(s.ledger.job('job_one')!.reattachPending, false); s.clock.advance(120_000); await tick(); assert.equal(s.statuses().length, 1);
+});

@@ -32,7 +32,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { harness, launch, launched, message, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -2433,6 +2433,33 @@ test('a launcher that restarts before it found out that Codex never took the lau
   assert.equal((await startLaunch(h.job(), h.deps)).ok, true); assert.equal(h.job().state, 'running'); await h.restart();
   assert.equal((await reattachAll(h.deps))[0].outcome, 'lost'); assert.equal(h.job().terminal, 'failed'); assert.deepEqual(h.reports(), ['accepted', 'running', 'failed']);
   assert.equal([...f.daemon.threads.values()][0].archived, true); assert.equal(f.methods('turn/start').length, 1);
+});
+const NO_POLICY = 'the launch instructions never reached Codex, which no longer has the permissions of this launch (Codex effective sandbox mismatch); launch again if the work is still needed';
+for (const restart of [false, true]) {
+  test(`a launch whose prompt was lost with Codex ends as failed when Codex comes back without its policy${restart ? ', also when the launcher restarts meanwhile' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s; f.daemon.failNext('turn/start', 'drop');
+    f.daemon.retainStartPolicy(policy => { setImmediate(() => { policy.sandbox = { type: 'readOnly', networkAccess: false }; }); });
+    const d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => f.methods('turn/start').length === 1, 'the prompt');
+    if (restart) { await until(() => h.statuses(jobId).length === 2, 'the running job'); await s.restart(); }
+    await s.pass(() => h.statuses(jobId).some(x => x.state === 'failed'), 'the end'); assert.ok(h.clock.now() < T0 + 600_000);
+    const out = h.statuses(jobId).at(-1)!.output as Record<string, unknown>; assert.match(String(out.reason), restart ? /effective_policy/ : /./); if (!restart) assert.deepEqual(out, { error: 'session_exited', reason: NO_POLICY });
+    await until(() => s.receipts(d.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(d.delivery_id).map(r => r.state), ['failed']);
+    for (let n = 0; n < 5; n++) { h.clock.advance(60_000); await settle(5); } assert.equal(h.statuses(jobId).filter(x => x.state === 'failed').length, 1); assert.equal(f.methods('turn/start').length, 1);
+  });
+}
+test('a policy that Codex reports wrong does not end a session that holds a turn', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s; f.daemon.failNext('turn/start', 'accept-drop'); f.daemon.retainStartPolicy(policy => { setImmediate(() => { policy.sandbox = { type: 'readOnly', networkAccess: false }; }); });
+  const d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => h.statuses(jobId).length === 2, 'the running job');
+  for (let n = 0; n < 60; n++) { h.clock.advance(5000); await settle(4); } assert.deepEqual(h.statuses(jobId).map(x => x.state), ['accepted', 'running']); assert.equal(s.thread().archived, false);
+});
+test('a launch whose prompt was lost with Codex ends before its deadline when Codex stays away', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, naming = f.daemon.holdNextResponse('thread/name/set'); f.daemon.failNext('turn/start', 'drop');
+  const d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  await naming.received; for (let n = 0; n < 5000; n++) f.daemon.failNext('initialize', 'drop'); naming.release();
+  await until(() => h.statuses(jobId).length === 2, 'the running job'); const later = message(d.message.thread_id, REQUESTER, 'go on'); await h.push('delivery', later);
+  h.clock.advance(86_400_000 - 420_000); await settle(30); while (h.clock.now() < T0 + 86_400_000) { h.clock.advance(5000); await settle(4); }
+  await until(() => h.statuses(jobId).length === 3, 'the end'); assert.deepEqual(h.statuses(jobId)[2].output, { error: 'outcome_unknown', reason: 'deadline' });
+  for (const x of [d, later]) { await until(() => s.receipts(x.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(x.delivery_id), [{ delivery_id: x.delivery_id, state: 'failed', note: 'session_ended' }]); }
 });
 test('a session whose launch instructions Codex never took can be cancelled before that is found out', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create(); f.daemon.rejectZeroInputResume(true); f.daemon.failNext('turn/start', 'drop');

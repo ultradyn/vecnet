@@ -17,7 +17,7 @@ type Obj = Record<string, any>;
 const obj = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
 class EffectivePolicyRefusal extends Error {}
-/** Codex has no record of a thread whose launch prompt got no answer, so it never took the prompt. */
+/** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
 class PromptNeverTaken extends Error {}
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
 /** After this time, and with its connection gone, a thread/start that Codex does not list has started nothing. */
@@ -135,6 +135,11 @@ export default definePlugin<CodexConfig>({
     async function recentTurns(id: string) {
       const page = await turnPage(id, { limit: 5, itemsView: 'notLoaded' });
       return { turns: page.turns.map(t => ({ id: t.id as string, status: t.status })), next: page.next };
+    }
+    /** Whether Codex has the thread, no turn in it, and nothing under way. */
+    async function untouched(id: string): Promise<boolean> {
+      const { status } = obj((await call('thread/read', { threadId: id, includeTurns: false })).thread), recent = await recentTurns(id);
+      return ['idle', 'notLoaded'].includes(obj(status).type) && !recent.turns.length && !recent.next;
     }
     const activeTurn = async (id: string) => {
       try { return (await recentTurns(id)).turns.find(t => t.status === 'inProgress'); }
@@ -365,7 +370,12 @@ export default definePlugin<CodexConfig>({
           }
           if (absent && obj((await this.refresh()).status).type === 'idle' && (await recentTurns(this.ref.id)).turns[0]?.id === newest) return;
         } catch (e) {
-          if (!this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken();
+          if (!this.o.initialSent && !unanswered.has(clientId)) {
+            if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+            // A Codex that starts again forgets the policy of a thread without a turn.
+            if (e instanceof EffectivePolicyRefusal && await untouched(this.ref.id)) throw new PromptNeverTaken(
+              `the launch instructions never reached Codex, which no longer has the permissions of this launch (${e.message}); launch again if the work is still needed`);
+          }
           if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); // Throws when Codex cannot be reached.
         }
         throw new Error('input_unresolved');
@@ -507,8 +517,7 @@ export default definePlugin<CodexConfig>({
         try { if (!this.o.settled) await this.startInitial(); }
         catch (e) {
           if (e instanceof PromptNeverTaken) {
-            yield { cursor: after ?? { value: '{}' }, event: { type: 'process_exited', at: ctx.now().toISOString(), code: null, resumable: false,
-              reason: 'the launch instructions never reached Codex; launch again if the work is still needed' } };
+            yield { cursor: after ?? { value: '{}' }, event: { type: 'process_exited', at: ctx.now().toISOString(), code: null, resumable: false, reason: e.message } };
             return;
           }
           if (!(e instanceof Error) || e.message !== 'input_unresolved') throw e;
@@ -666,8 +675,9 @@ export default definePlugin<CodexConfig>({
           if (reason) {
             let proof: Owned | undefined;
             try { proof = cleanupOwner(r); } catch { /* No cleanup authority. */ }
-            // Without a rollout Codex holds no turn, so a lost send did not arrive.
-            const unsent = proof && !proof.initialSent && (!proof.initialSending || reason === 'no_rollout' && !unanswered.has(proof.tag + '-initial'));
+            // Codex has no rollout of the thread, or no turn in it: a lost send did not arrive.
+            const unsent = proof && !proof.initialSent && (!proof.initialSending || !unanswered.has(proof.tag + '-initial') &&
+              (reason === 'no_rollout' || await untouched(o.id!).catch(() => false)));
             if (proof && !proof.settled && unsent && error instanceof Error) {
               Object.defineProperty(error, OWNED_LAUNCH_REFUSAL, { value: { ref: ref(proof), reason } });
             }

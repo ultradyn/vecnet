@@ -65,6 +65,10 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
   if (job.state !== 'ended' && now >= unattachedEnd(job,deps) - LAST_TRIES_MS && now < job.deadlineAt) return true;
   return deps.clock.now() >= pending.nextAt;
 }
+/** The output of a job that ends at its deadline although its session could not be ended. One that is still 'accepted' was never started. */
+export function unknownEnd(job: JobRow): Record<string, unknown> {
+  return {error:job.state === 'accepted' ? 'backend_unhealthy' : 'outcome_unknown',reason:'deadline'};
+}
 /** A round of reattaches, one job after the other. A single one can take minutes. */
 export interface ReattachPass { began: number; running: boolean }
 /** Whether an unattached job is to end now, given the last pass. */
